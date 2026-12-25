@@ -100,8 +100,8 @@ async function settle(ms = 0) {
   });
 }
 
-async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
-  const saveDraft = vi.fn(async (next: StudioFlow) => next);
+async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }, options: { saveDraft?: (next: StudioFlow) => Promise<StudioFlow> } = {}) {
+  const saveDraft = vi.fn(options.saveDraft ?? (async (next: StudioFlow) => next));
   const publishFlow = vi.fn(async () => undefined);
   const dataSource = {
     listFlowSummaries: async () => [{ slug: flow.slug, title: flow.title, status: 'active' }],
@@ -381,7 +381,7 @@ describe('item 9: a repeating key blocks Publish without a key-up listener', () 
     await click(button(host, 'Publish'));
     await settle(80);
     expect(publishFlow).not.toHaveBeenCalled();
-    expect(statusTexts(host)).toContain(PUBLISH_WAIT_MESSAGE);
+    expect(statusTexts(host)).not.toContain(PUBLISH_WAIT_MESSAGE);
     await settle(700);
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true, cancelable: true }));
@@ -442,6 +442,198 @@ describe('item 10: the skip link with unsaved work', () => {
     await click(button(document.body, 'Leave without saving'));
     await settle(40);
     expect(go.mock.calls.map(call => call[0])).toEqual([-2]);
+    Reflect.deleteProperty(window.history, 'length');
+  });
+});
+
+
+describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () => {
+  it('shows leftover error and removed branch exits in Goes to and removes them', async () => {
+    const leftoverFlow = flowOf(
+      [
+        { id: 'http1', type: 'http_request', title: 'Call API', onError: 'stop' },
+        { id: 'next', type: 'noop', title: 'Next' },
+        { id: 'alert', type: 'noop', title: 'Tell the team' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'http1' },
+        { from: 'http1', port: 'out', to: 'next' },
+        { from: 'http1', port: 'error', to: 'alert' },
+      ],
+    );
+    const { host } = await mount(leftoverFlow, { mode: 'edit', node: 'http1' });
+    const list = goesTo(host)!;
+    expect(list.textContent).toContain('Exit no longer used');
+    expect(list.textContent).toContain('Tell the team');
+    const removeBtn = Array.from(list.querySelectorAll<HTMLButtonElement>('button')).find(btn =>
+      (btn.getAttribute('aria-label') ?? '').includes('Exit no longer used to Tell the team'),
+    );
+    expect(removeBtn).toBeTruthy();
+    await click(removeBtn);
+    expect(goesTo(host)?.textContent).not.toContain('Exit no longer used');
+    expect(goesTo(host)?.textContent).toContain('Next');
+  });
+
+  it('moves focus to the next Remove line button, not the last, when removing the first of several lines', async () => {
+    const multiBranch = flowOf(
+      [
+        {
+          id: 'sw',
+          type: 'switch',
+          title: 'Route',
+          cases: [
+            { port: 'c1', label: 'One' },
+            { port: 'c2', label: 'Two' },
+            { port: 'c3', label: 'Three' },
+          ],
+        },
+        { id: 'n1', type: 'noop', title: 'First' },
+        { id: 'n2', type: 'noop', title: 'Second' },
+        { id: 'n3', type: 'noop', title: 'Third' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'sw' },
+        { from: 'sw', port: 'c1', to: 'n1' },
+        { from: 'sw', port: 'c2', to: 'n2' },
+        { from: 'sw', port: 'c3', to: 'n3' },
+      ],
+    );
+    const { host } = await mount(multiBranch, { mode: 'edit', node: 'sw' });
+    const buttonsBefore = Array.from(goesTo(host)!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttonsBefore).toHaveLength(3);
+    await click(buttonsBefore[0]);
+    await settle(20);
+    const focused = document.activeElement as HTMLElement | null;
+    expect(focused?.getAttribute('aria-label')).toContain('Second');
+  });
+
+  it('keeps Published message when Enter is held on Publish and clears Wait a moment once ready', async () => {
+    const { host, publishFlow } = await mount(publishableFlow(), { mode: 'view' });
+    await click(button(host, 'Edit'));
+    await settle(150);
+    await click(button(host, 'Publish'));
+    expect(statusTexts(host)).toContain(PUBLISH_WAIT_MESSAGE);
+    await settle(550);
+    expect(statusTexts(host)).not.toContain(PUBLISH_WAIT_MESSAGE);
+
+    await click(button(host, 'Publish'));
+    await settle(80);
+    const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'),
+    );
+    if (confirm) await click(confirm);
+    await settle(80);
+    expect(publishFlow).toHaveBeenCalledTimes(1);
+    expect(statusTexts(host)).toContain('Published active flow version.');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    });
+    await click(button(host, 'Publish'));
+    await settle(80);
+    expect(publishFlow).toHaveBeenCalledTimes(1);
+    expect(statusTexts(host)).toContain('Published active flow version.');
+    expect(statusTexts(host)).not.toContain(PUBLISH_WAIT_MESSAGE);
+  });
+
+  it('scrolls the panel into view at 390 px, returns to the canvas on close, respects reduced motion, and does not scroll at 1440 px', async () => {
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scrollSpy });
+    const origWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+      window.matchMedia = vi.fn((query: string) => ({
+        matches: query.includes('767px') || query.includes('reduced-motion'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      const { host } = await mount(sameTargetFlow(), { mode: 'edit' });
+      scrollSpy.mockClear();
+      await click(host.querySelector<HTMLButtonElement>('.studio-check-button'));
+      await settle(30);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start', behavior: 'auto' });
+
+      scrollSpy.mockClear();
+      await click(host.querySelector<HTMLButtonElement>('[aria-label="Close check"]'));
+      await settle(30);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start', behavior: 'auto' });
+
+      window.matchMedia = vi.fn((query: string) => ({
+        matches: query.includes('767px'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      scrollSpy.mockClear();
+      await click(button(host, 'Test'));
+      await settle(80);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' });
+
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+      window.matchMedia = vi.fn((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      scrollSpy.mockClear();
+      await click(host.querySelector<HTMLButtonElement>('.studio-check-button'));
+      await settle(30);
+      expect(scrollSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it('Save draft and leave goes to the list when there is no earlier page, and stays on failed save', async () => {
+    const go = stubHistoryGo();
+    Object.defineProperty(window.history, 'length', { configurable: true, get: () => 2 });
+    let shouldFail = true;
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' }, {
+      saveDraft: async next => {
+        if (shouldFail) throw new Error('Disk full');
+        return next;
+      },
+    });
+    const { replace } = stubNavigation();
+    await editSomething(host);
+    await pressBack();
+    expect(leaveOpen()).toBe(true);
+    await click(button(document.body, 'Save draft and leave'));
+    await settle(60);
+    expect(replace).not.toHaveBeenCalled();
+    expect(leaveOpen()).toBe(true);
+
+    await click(button(document.body, 'Stay'));
+    await settle(30);
+    expect(leaveOpen()).toBe(false);
+
+    shouldFail = false;
+    await pressBack();
+    expect(leaveOpen()).toBe(true);
+    await click(button(document.body, 'Save draft and leave'));
+    await settle(80);
+    expect(replace).toHaveBeenCalledWith('/');
+    expect(go).not.toHaveBeenCalledWith(-2);
     Reflect.deleteProperty(window.history, 'length');
   });
 });

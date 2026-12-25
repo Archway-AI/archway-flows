@@ -110,7 +110,15 @@ import {
   type NumbersState,
 } from '../lib/flow-analytics';
 import type { AnalyticsResult, OverlapsResult } from '../lib/insights-api';
-import { createPanelFocus, focusButtonByLabel, focusLost, focusPanelTitle, focusStrandedOnHistoryStep } from '../lib/panel-focus';
+import {
+  createPanelFocus,
+  focusButtonByLabel,
+  focusLost,
+  focusPanelTitle,
+  focusStrandedOnHistoryStep,
+  isNarrowViewport,
+  preferredScrollBehavior,
+} from '../lib/panel-focus';
 import { resolveRightPanel } from '../lib/right-panel';
 import {
   createCommitGate,
@@ -1936,13 +1944,35 @@ export function FlowsStudioWorkspace({
     document.addEventListener('click', onClick, true);
     return () => document.removeEventListener('click', onClick, true);
   }, []);
+  const publishWaitTimerRef = useRef(0);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat) editPublishGuard.markEdit();
+      if (event.repeat) editPublishGuard.markRepeat();
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.clearTimeout(publishWaitTimerRef.current);
+    };
   }, [editPublishGuard]);
+  const prevPhonePanelRef = useRef<{ panel: typeof rightPanel; tab: InspectorTab; step: string }>({
+    panel: rightPanel,
+    tab: panelTab,
+    step: selectedNodeId,
+  });
+  useEffect(() => {
+    const prev = prevPhonePanelRef.current;
+    prevPhonePanelRef.current = { panel: rightPanel, tab: panelTab, step: selectedNodeId };
+    if (!isNarrowViewport(window)) return;
+    const behavior = preferredScrollBehavior(window);
+    if (rightPanel !== 'none' && (prev.panel !== rightPanel || (rightPanel === 'step' && (prev.tab !== panelTab || prev.step !== selectedNodeId)))) {
+      const panel = rootRef.current?.querySelector<HTMLElement>('.studio-inspector:not([hidden])');
+      panel?.scrollIntoView?.({ block: 'start', behavior });
+    } else if (prev.panel !== 'none' && rightPanel === 'none') {
+      const target = canvasFocusTarget(prev.step) ?? rootRef.current?.querySelector<HTMLElement>('.studio-canvas');
+      target?.scrollIntoView?.({ block: 'start', behavior });
+    }
+  }, [rightPanel, panelTab, selectedNodeId]);
   useEffect(() => {
     const onPop = () => backGuardRef.current?.onPopState();
     window.addEventListener('popstate', onPop);
@@ -2067,10 +2097,17 @@ export function FlowsStudioWorkspace({
     void handleSaveDraft().finally(restore);
   });
   publishHandlerRef.current = guardBusy(isBusy, () => {
-    if (!editPublishGuard.allowsPublish()) {
+    const blockReason = editPublishGuard.publishBlockReason();
+    if (blockReason === 'repeat') return;
+    if (blockReason === 'edit') {
       setStatusMessage(PUBLISH_WAIT_MESSAGE);
+      window.clearTimeout(publishWaitTimerRef.current);
+      publishWaitTimerRef.current = window.setTimeout(() => {
+        setStatusMessage(prev => (prev === PUBLISH_WAIT_MESSAGE ? '' : prev));
+      }, Math.max(1, editPublishGuard.remainingWaitMs()));
       return;
     }
+    window.clearTimeout(publishWaitTimerRef.current);
     if (publishBlocked(checkReport)) {
       openCheck({ focusFirst: true });
       return;

@@ -22,7 +22,9 @@ export function GoesToList({
     if (wanted === null) return;
     focusIndex.current = null;
     const removable = buttonsRef.current.filter((button): button is HTMLButtonElement => button !== null && button.isConnected);
-    const next = buttonsRef.current[wanted] ?? removable[removable.length - 1];
+    const next =
+      buttonsRef.current.slice(wanted).find((button): button is HTMLButtonElement => button !== null && button.isConnected) ??
+      removable[removable.length - 1];
     if (next) next.focus();
     else headingRef.current?.focus();
   }, [signature]);

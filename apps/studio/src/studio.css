@@ -5058,19 +5058,7 @@ a {
 @media (max-width: 767px) {
   .studio-workbench > .studio-inspector,
   .studio-workbench > .studio-inspector.is-floating {
-    position: fixed;
-    right: 0;
-    bottom: 0;
-    left: 0;
-    z-index: 30;
-    width: 100%;
-    max-height: 70vh;
-    max-height: 70dvh;
-    margin: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    border-top: 1px solid var(--ds-line);
-    box-shadow: var(--ds-shadow-card);
+    scroll-margin-top: 64px;
   }
 }
 

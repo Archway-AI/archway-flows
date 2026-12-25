@@ -3,8 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createBackGuard, type BackGuardHistory } from '../back-guard';
 import { createEditPublishGuard, PUBLISH_WAIT_MESSAGE } from '../editor-actions';
-import { buildGoesToRows, removeLineTo } from '../goes-to';
-import { focusLiveControl, focusStrandedOnHistoryStep } from '../panel-focus';
+import { buildGoesToRows, GOES_TO_REMOVED_EXIT, removeLineTo } from '../goes-to';
+import { focusLiveControl, focusStrandedOnHistoryStep, isNarrowViewport, preferredScrollBehavior } from '../panel-focus';
 import type { StudioFlow } from '../types';
 import { createHashLinkHandler, type LinkClickEvent } from '../workspace-guards';
 
@@ -224,15 +224,101 @@ describe('item 5: step times line up', () => {
   });
 });
 
-describe('item 7: the step panel on a phone', () => {
-  it('pins the panel inside the visible viewport', () => {
-    const start = css.lastIndexOf('@media (max-width: 767px) {\n  .studio-workbench > .studio-inspector');
-    expect(start).toBeGreaterThan(0);
-    const block = css.slice(start, css.indexOf('\n}\n', start));
-    expect(block).toContain('position: fixed;');
-    expect(block).toContain('bottom: 0;');
-    expect(block).toContain('max-height: 70dvh;');
-    expect(block).toContain('overflow-y: auto;');
+describe('item 7: narrow viewport detection and scroll behavior', () => {
+  it('detects narrow screens at 390 px and ignores desktop 1440 px, respecting reduced motion', () => {
+    expect(isNarrowViewport({ innerWidth: 390 })).toBe(true);
+    expect(isNarrowViewport({ innerWidth: 1440 })).toBe(false);
+    expect(isNarrowViewport({ innerWidth: 1440, matchMedia: q => ({ matches: q.includes('767px') }) })).toBe(true);
+    expect(preferredScrollBehavior({ matchMedia: () => ({ matches: false }) })).toBe('smooth');
+    expect(preferredScrollBehavior({ matchMedia: q => ({ matches: q.includes('reduced-motion') }) })).toBe('auto');
+  });
+});
+
+describe('leftover exits, save-and-leave without history, and repeat publish guard', () => {
+  it('lists a leftover error exit and a removed branch case as Exit no longer used and removes them', () => {
+    const stepWithLeftoverError = flowWith(
+      [
+        { id: 'http1', type: 'http_request', title: 'Call API', onError: 'stop' },
+        { id: 'next', type: 'noop', title: 'Next' },
+        { id: 'alert', type: 'noop', title: 'Tell the team' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'http1' },
+        { from: 'http1', port: 'out', to: 'next' },
+        { from: 'http1', port: 'error', to: 'alert' },
+      ],
+    );
+    const rows = buildGoesToRows(stepWithLeftoverError, 'http1');
+    const leftover = rows.find(r => r.port === 'error');
+    expect(leftover).toMatchObject({ exit: GOES_TO_REMOVED_EXIT, port: 'error', targetId: 'alert', targetTitle: 'Tell the team' });
+    const cleaned = removeLineTo(stepWithLeftoverError, 'http1', 'alert', 'error');
+    expect(cleaned.edges.some(e => e.port === 'error')).toBe(false);
+    expect(cleaned.edges.some(e => e.from === 'http1' && e.port === 'out')).toBe(true);
+
+    const switchWithRemovedCase = flowWith(
+      [
+        { id: 'sw', type: 'switch', title: 'Route', cases: [{ port: 'case_a', label: 'VIP' }] },
+        { id: 'vip', type: 'noop', title: 'VIP lane' },
+        { id: 'old', type: 'noop', title: 'Old lane' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'sw' },
+        { from: 'sw', port: 'case_a', to: 'vip' },
+        { from: 'sw', port: 'case_removed', to: 'old' },
+      ],
+    );
+    const swRows = buildGoesToRows(switchWithRemovedCase, 'sw');
+    expect(swRows.find(r => r.port === 'case_removed')).toMatchObject({
+      exit: GOES_TO_REMOVED_EXIT,
+      port: 'case_removed',
+      targetId: 'old',
+      targetTitle: 'Old lane',
+    });
+    expect(removeLineTo(switchWithRemovedCase, 'sw', 'old', 'case_removed').edges.some(e => e.port === 'case_removed')).toBe(false);
+  });
+
+  it('calls onNoEarlierPage on Save draft and leave even after disarm reduced armed state', () => {
+    const go = vi.fn();
+    const onNoEarlierPage = vi.fn();
+    let proceed: (() => void) | null = null;
+    const history: BackGuardHistory = {
+      state: null,
+      length: 2,
+      pushState: vi.fn(),
+      replaceState: vi.fn(),
+      go,
+    };
+    const guard = createBackGuard({
+      history,
+      href: () => '/flows/a',
+      isUnsaved: () => true,
+      request: fn => {
+        proceed = fn;
+        return true;
+      },
+      onNoEarlierPage,
+    });
+    guard.arm();
+    guard.onPopState();
+    expect(proceed).not.toBeNull();
+    guard.disarm();
+    proceed!();
+    expect(onNoEarlierPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes repeat blocks from edit blocks without replacing published status', () => {
+    let clock = 0;
+    const guard = createEditPublishGuard(() => clock);
+    guard.markRepeat();
+    clock += 200;
+    expect(guard.publishBlockReason()).toBe('repeat');
+    expect(guard.allowsPublish()).toBe(false);
+    clock += 450;
+    expect(guard.publishBlockReason()).toBeNull();
+    guard.markEdit();
+    clock += 250;
+    expect(guard.publishBlockReason()).toBe('edit');
+    expect(guard.remainingWaitMs()).toBe(350);
   });
 });
 

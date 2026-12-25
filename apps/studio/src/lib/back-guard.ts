@@ -70,7 +70,7 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
         const depth = armed ? 2 : 1;
         armed = false;
         input.onLeaving?.();
-        if (input.history.length <= depth && input.onNoEarlierPage) {
+        if (input.history.length <= 2 && input.onNoEarlierPage) {
           input.onNoEarlierPage();
           return;
         }

@@ -91,3 +91,22 @@ export function focusStrandedOnHistoryStep(input: {
   if (!stranded) return false;
   return focusLiveControl(input.root, input.selectors);
 }
+
+export function isNarrowViewport(win: {
+  readonly innerWidth?: number;
+  readonly matchMedia?: (query: string) => { readonly matches: boolean };
+}): boolean {
+  if (typeof win.matchMedia === 'function' && win.matchMedia('(max-width: 767px)').matches) {
+    return true;
+  }
+  return typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth <= 767;
+}
+
+export function preferredScrollBehavior(win: {
+  readonly matchMedia?: (query: string) => { readonly matches: boolean };
+}): ScrollBehavior {
+  if (typeof win.matchMedia === 'function' && win.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return 'auto';
+  }
+  return 'smooth';
+}
