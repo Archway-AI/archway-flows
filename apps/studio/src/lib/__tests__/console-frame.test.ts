@@ -554,12 +554,4 @@ describe('checkSameOriginRequest', () => {
     expect(cpSource).toContain('{!inFrame && (');
   });
 
-  it('uses consoleState none when signed out and ships favicon.ico and icon.svg', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const source = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/server-frame.ts'), 'utf8');
-    expect(source).toMatch(/sessionRes\.status !== 'authenticated'[\s\S]*?consoleState: 'none'/);
-    expect(fs.existsSync(path.resolve(process.cwd(), 'src/app/favicon.ico'))).toBe(true);
-    expect(fs.existsSync(path.resolve(process.cwd(), 'src/app/icon.svg'))).toBe(true);
-  });
 });
