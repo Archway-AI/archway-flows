@@ -21,7 +21,10 @@ const secrets = [
 const hasAuthorizationSecret = (value: string): boolean => {
   if (/\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+\S/i.test(value)) return true;
   for (const match of value.matchAll(/\b(?:Bearer|Basic)\s+([A-Za-z0-9_+/.=~-]+)/gi)) {
-    const token = (match[1] ?? '').replace(/\.+$/, '');
+    const word = match[1] ?? '';
+    let end = word.length;
+    while (end > 0 && word[end - 1] === '.') end--;
+    const token = word.slice(0, end);
     if (token.length < 8) continue;
     const plainWord = /^[A-Z]+$/.test(token) || /^[A-Za-z][a-z]+$/.test(token);
     if (token.length >= 24 || !plainWord) return true;
