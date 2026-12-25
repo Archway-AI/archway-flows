@@ -173,7 +173,8 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
     } finally {
       setTyping(false);
       const active = typeof document === 'undefined' ? null : document.activeElement;
-      if (!active || active === document.body || (active instanceof HTMLButtonElement && active.disabled)) {
+      const hasSelection = typeof window !== 'undefined' && Boolean(window.getSelection?.()?.toString());
+      if (!hasSelection && (!active || active === document.body || (active instanceof HTMLButtonElement && active.disabled))) {
         composerRef.current?.focus();
       }
     }

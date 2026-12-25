@@ -926,17 +926,10 @@ function isSecretHeaderField(name: string, value: unknown): boolean {
   return isSecretField(name, value) || (/\s/.test(name) && isSensitiveKey(name.replace(/\s+/g, '-')));
 }
 
-const QUERY_KEY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const QUERY_KEY_FILE_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]{2,5}$/;
-const QUERY_KEY_YEAR_SLUG_RE = /^[a-z]+(?:[_-][a-z]+)+[_-](?:19|20)\d{2}$/;
-
 function looksLikeQueryKeySecret(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const text = value.trim();
   if (text.length < 16 || /\s/.test(text) || isN8nExpressionString(text)) return false;
-  if (QUERY_KEY_UUID_RE.test(text) || QUERY_KEY_FILE_PATH_RE.test(text) || QUERY_KEY_YEAR_SLUG_RE.test(text)) {
-    return false;
-  }
   return /[A-Za-z]/.test(text) && /\d/.test(text);
 }
 
@@ -3070,9 +3063,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         const warnedKeys = new Set<string>();
         for (const [k, v] of sensitiveQueryEntries) {
           parsedUrl.searchParams.delete(k, v);
-          strippedCredentials += 1;
           if (!warnedKeys.has(k)) {
             warnedKeys.add(k);
+            strippedCredentials += 1;
             warnings.push({
               nodeName: rawNode.name,
               nodeId,

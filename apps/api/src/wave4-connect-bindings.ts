@@ -368,7 +368,7 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
     };
     const persisted = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
       const current = await readStored(client);
-      if (!current || current.url !== binding.url) return false;
+      if (!current || current.url !== binding.url || current.authKind !== binding.authKind || current.credentialRef !== binding.credentialRef) return false;
       await writeBinding(client, identity.orgId, profileSlug, { ...tested, displayName: current.displayName, enabled: current.enabled });
       return true;
     });

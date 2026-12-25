@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BINDING_AUTH_KINDS,
   BINDING_STATUS_LABELS,
@@ -40,6 +40,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [bindings, setBindings] = useState<ConnectBinding[]>(initialBindings ?? []);
   const [loading, setLoading] = useState(!initialBindings);
   const [error, setError] = useState<string | null>(null);
+  const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState(initialEditor ?? null);
   const [editorErrors, setEditorErrors] = useState<Record<string, string>>(initialEditor?.errors ?? {});
   const [saving, setSaving] = useState(false);
@@ -47,9 +48,24 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [toggling, setToggling] = useState<ReadonlySet<string>>(() => new Set());
   const [deleting, setDeleting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
-  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, () => {
-    if (!saving) setEditor(null);
-  });
+  const editorSessionRef = useRef(0);
+  const closeEditor = useCallback(() => {
+    editorSessionRef.current += 1;
+    setEditor(null);
+  }, []);
+  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, closeEditor);
+
+  const setCardError = (slug: string, message: string): void => {
+    setCardErrors(current => ({ ...current, [slug]: message }));
+  };
+
+  const clearCardError = (slug: string): void => {
+    setCardErrors(current => {
+      if (!(slug in current)) return current;
+      const { [slug]: _removed, ...rest } = current;
+      return rest;
+    });
+  };
 
   const refresh = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -69,22 +85,27 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
 
   const save = async (): Promise<void> => {
     if (!editor || saving) return;
+    const session = editorSessionRef.current;
     setSaving(true);
     const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
     const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, editor.mode === 'add' ? bindings : undefined);
     setSaving(false);
     if (outcome.ok) {
       setBindings(current => upsertBinding(current, outcome.binding));
-      setEditor(null);
-      setEditorErrors({});
-      setError(null);
+      clearCardError(outcome.binding.profileSlug);
+      if (editorSessionRef.current === session) {
+        setEditor(null);
+        setEditorErrors({});
+      }
       return;
     }
-    setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
+    if (editorSessionRef.current === session) {
+      setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
+    }
   };
 
   const toggle = async (binding: ConnectBinding): Promise<void> => {
-    if (toggling.has(binding.profileSlug)) return;
+    if (toggling.has(binding.profileSlug) || deleting === binding.profileSlug) return;
     const next = !binding.enabled;
     setToggling(current => new Set([...current, binding.profileSlug]));
     setBindings(current => setBindingEnabled(current, binding.profileSlug, next));
@@ -92,10 +113,10 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       const outcome = await saveBindingFlow(api, draftFromBinding(binding), next);
       if (outcome.ok) {
         setBindings(current => upsertBinding(current, outcome.binding));
-        setError(null);
+        clearCardError(binding.profileSlug);
       } else {
         setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
-        setError(outcome.message ?? 'Could not update the binding.');
+        setCardError(binding.profileSlug, outcome.message ?? 'Could not update the binding.');
       }
     } finally {
       setToggling(current => {
@@ -128,9 +149,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       await api.deleteBinding(profileSlug);
       setBindings(current => removeBinding(current, profileSlug));
       setConfirmDelete(null);
-      setError(null);
+      clearCardError(profileSlug);
     } catch (caught) {
-      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
+      setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
     } finally {
       setDeleting(current => (current === profileSlug ? null : current));
     }
@@ -193,11 +214,16 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
                   {binding.lastError}
                 </p>
               )}
+              {cardErrors[binding.profileSlug] && (
+                <p className="w5b-error" role="alert">
+                  {cardErrors[binding.profileSlug]}
+                </p>
+              )}
               <div className="w5b-actions">
                 <button type="button" className="w5b-button" disabled={testing.has(binding.profileSlug) || deleting === binding.profileSlug} onClick={() => void runTest(binding)}>
                   {testing.has(binding.profileSlug) ? 'Testing' : 'Test connection'}
                 </button>
-                <button type="button" className="w5b-button" disabled={toggling.has(binding.profileSlug) || deleting === binding.profileSlug} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
+                <button type="button" className="w5b-button" aria-disabled={toggling.has(binding.profileSlug) || deleting === binding.profileSlug || undefined} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
                   {binding.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button type="button" className="w5b-button" disabled={deleting === binding.profileSlug} onClick={() => { setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
@@ -273,7 +299,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
               <button type="submit" className="w5b-button w5b-button-primary" disabled={saving}>
                 {saving ? 'Saving' : 'Save binding'}
               </button>
-              <button type="button" className="w5b-button" disabled={saving} onClick={() => setEditor(null)}>
+              <button type="button" className="w5b-button" onClick={closeEditor}>
                 Cancel
               </button>
             </div>

@@ -79,7 +79,7 @@ export function TemplateRows({
           </div>
           {canCreate && (
             <Button
-              aria-label={`Use template: ${template.title}`}
+              aria-label={copying === template.slug ? `Creating ${template.title}` : `Use template: ${template.title}`}
               disabled={copying !== null}
               onClick={() => void copy(template)}
             >
