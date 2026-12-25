@@ -297,7 +297,7 @@ function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccou
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
-  options?: { readonly liveOnly?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null },
+  options?: { readonly liveOnly?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null; readonly connectedAccountsUnavailable?: boolean },
 ): ValidationSummary {
   const result = validateFlowDefinition(flow, {
     strict: true,
@@ -306,6 +306,19 @@ export function validateStudioFlow(
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];
+  if (options?.connectedAccountsUnavailable) {
+    const unavailFinding: FlowValidationFinding = {
+      rule: 'ACCOUNT_LIST_UNAVAILABLE',
+      severity: 'warning',
+      path: '$.tenant',
+      message: 'Connected accounts could not be loaded, so account checks did not run.',
+    };
+    const key = `${unavailFinding.rule}:${unavailFinding.path}:${unavailFinding.message}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(unavailFinding);
+    }
+  }
   if (options?.connectedAccounts !== undefined) {
     for (const finding of collectAccountFindings(flow, options.connectedAccounts ?? null)) {
       const key = `${finding.rule}:${finding.path}:${finding.message}`;

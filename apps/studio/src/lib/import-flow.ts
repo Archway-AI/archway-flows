@@ -1,7 +1,6 @@
 import {
   applyN8nCredentialMappings,
   auditFlowAccountRequirements,
-  findStepsNeedingConnectedAccount,
   importN8nWorkflow,
   importShopifyFlow,
   isValidSecretRef,
@@ -691,6 +690,7 @@ export interface ImportAccountState {
   readonly developerRows: readonly CredentialMappingRowState[];
   readonly stepsNeedingAccount: readonly ImportAccountStep[];
   readonly blockingError: string;
+  readonly triggerSignInExcluded: boolean;
 }
 
 const GENERIC_CREDENTIAL_RE = /^(http|oauth|oAuth)/;
@@ -709,10 +709,11 @@ export function serviceLabelFor(mapping: Pick<N8nCredentialMapping, 'credentialT
   return words.join(' ') || mapping.credentialName.trim() || 'Web service';
 }
 
-export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[]): ImportAccountNeed[] {
+export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[], excludeTriggerId?: string): ImportAccountNeed[] {
   const groups = new Map<string, N8nCredentialMapping[]>();
   for (const mapping of mappings) {
     if (mapping.targetFlowNodeId === '') continue;
+    if (excludeTriggerId && !mapping.resolved && mapping.targetFlowNodeId === excludeTriggerId) continue;
     const key = `credential:${mapping.credentialType}:${mapping.credentialName}`;
     const group = groups.get(key) ?? [];
     group.push(mapping);
@@ -792,10 +793,11 @@ export function seedImportAccountDrafts(
   mappings: readonly N8nCredentialMapping[],
   accounts: readonly ConnectedAccount[] | null,
   current: Readonly<Record<string, CredentialMappingDraft>> = createCredentialMappingDrafts(mappings),
+  excludeTriggerId?: string,
 ): Record<string, CredentialMappingDraft> {
   let drafts: Record<string, CredentialMappingDraft> = { ...current };
   if (!accounts) return drafts;
-  const needs = groupImportAccountNeeds(mappings);
+  const needs = groupImportAccountNeeds(mappings, excludeTriggerId);
   const resolvedWebNeeds = needs.filter(
     n => n.steps.length > 0 && n.mappingIds.some(id => {
       const m = mappings.find(item => item.id === id);
@@ -826,9 +828,11 @@ export function resolveImportAccounts(
   mappings: readonly N8nCredentialMapping[],
   accounts: readonly ConnectedAccount[] | null,
   drafts: Readonly<Record<string, CredentialMappingDraft>>,
+  triggerId?: string,
 ): ImportAccountState {
+  const triggerSignInExcluded = triggerId !== undefined && mappings.some(m => !m.resolved && m.targetFlowNodeId === triggerId);
   const enabled = (accounts ?? []).filter(account => account.enabled);
-  const rows = groupImportAccountNeeds(mappings).map(need => {
+  const rows = groupImportAccountNeeds(mappings, triggerId).map(need => {
     const fits = fittingAccounts(need, enabled);
     const account = chosenAccount(needDrafts(need, mappings, drafts), accounts);
     return {
@@ -837,10 +841,11 @@ export function resolveImportAccounts(
       others: enabled.filter(item => item.credentialRef !== undefined && !fits.includes(item)),
       chosen: account ? account.profileSlug : '',
       connected: account !== null && account.status === 'connected',
-      needsSignIn: account !== null && account.status !== 'connected',
+      needsSignIn: account !== null && account.status === 'unauthorized',
     };
   });
-  const resolved = resolveCredentialMappingRows(mappings, drafts);
+  const visibleMappings = mappings.filter(m => !(triggerId && !m.resolved && m.targetFlowNodeId === triggerId));
+  const resolved = resolveCredentialMappingRows(visibleMappings, drafts);
   const connectedIds = new Set(rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
   const applied = resolved.rows.filter(row => connectedIds.has(row.mapping.id) || isEdited(row.mapping, row.draft));
   const invalid = applied.find(row => !row.ready);
@@ -852,8 +857,8 @@ export function resolveImportAccounts(
     : profiles.size > 1
       ? 'A flow uses one connection for its web requests. Choose the same account for these steps.'
       : '';
-  const stepsNeedingAccount = rows.filter(row => !row.connected).flatMap(row => row.need.steps);
-  return { rows, developerRows: resolved.rows, stepsNeedingAccount, blockingError };
+  const stepsNeedingAccount = rows.filter(row => row.chosen === '' || row.needsSignIn).flatMap(row => row.need.steps);
+  return { rows, developerRows: resolved.rows, stepsNeedingAccount, blockingError, triggerSignInExcluded };
 }
 
 export function applyImportAccounts(
@@ -862,12 +867,14 @@ export function applyImportAccounts(
   accounts: readonly ConnectedAccount[] | null,
   drafts: Readonly<Record<string, CredentialMappingDraft>>,
 ): { ok: true; definition: StudioFlow; stepsNeedingAccount: readonly ImportAccountStep[] } | { ok: false; error: string } {
-  const state = resolveImportAccounts(mappings, accounts, drafts);
+  const triggerId = typeof definition.trigger?.id === 'string' ? definition.trigger.id : undefined;
+  const state = resolveImportAccounts(mappings, accounts, drafts, triggerId);
   if (state.blockingError) return { ok: false, error: state.blockingError };
-  const connectedRows = new Set(state.rows.filter(row => row.connected).flatMap(row => row.need.mappingIds));
+  const chosenRows = new Set(state.rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
   const applied = mappings.filter(mapping => {
+    if (triggerId && !mapping.resolved && mapping.targetFlowNodeId === triggerId) return false;
     const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
-    return connectedRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
+    return chosenRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
   });
   let result: StudioFlow = definition;
   if (applied.length > 0) {
@@ -881,19 +888,12 @@ export function applyImportAccounts(
   const existingRec: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing as Record<string, unknown> : {};
   const nextMappings: Record<string, unknown> = { ...existingRec };
 
-  const connectedNodeIds = new Set<string>();
-  for (const row of state.rows) {
-    if (row.connected) {
-      for (const step of row.need.steps) connectedNodeIds.add(step.nodeId);
-    }
-  }
-
   for (const row of state.rows) {
     for (const mappingId of row.need.mappingIds) {
       const mapping = mappings.find(m => m.id === mappingId);
       if (!mapping || mapping.targetFlowNodeId === '') continue;
       const draft = Object.hasOwn(drafts, mappingId) ? drafts[mappingId]! : seedCredentialDraft(mapping);
-      if (row.connected) {
+      if (row.chosen !== '') {
         for (const [key, val] of Object.entries(nextMappings)) {
           if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === mapping.targetFlowNodeId) {
             const rec = val as Record<string, unknown>;
@@ -910,6 +910,7 @@ export function applyImportAccounts(
           connectProfile: draft.connectProfile,
           credentialRef: draft.credentialRef,
           open: true,
+          resolved: mapping.resolved,
         };
       }
     }

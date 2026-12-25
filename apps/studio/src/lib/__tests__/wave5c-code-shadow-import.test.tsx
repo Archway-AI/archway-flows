@@ -1140,7 +1140,7 @@ describe('Wave 5C import upgrades', () => {
     expect(html).toContain('Used by Fetch');
     expect(html).toContain('<select');
     expect(html).toMatch(/<option value="orders-api" selected="">Orders API<\/option>/);
-    expect(html).toContain('1 of 1 connected');
+    expect(html).toContain('1 of 1 chosen');
     const applied = applyImportAccounts(preview.definition!, preview.credentialMappings, accounts, drafts);
     if (!applied.ok) throw new Error(applied.error);
     expect(JSON.stringify(applied.definition)).toContain('connect:orders-api/');
@@ -1197,7 +1197,7 @@ describe('Wave 5C import upgrades', () => {
       expect(findStepsNeedingAccount(applied.definition, accounts ?? []).map(step => step.title)).toEqual(['Fetch']);
     }
     const missingHtml = checklist(resolveImportAccounts(preview.credentialMappings, [], seedImportAccountDrafts(preview.credentialMappings, [])), []);
-    expect(missingHtml).toContain('1 step still needs a connected account. The draft opens anyway, and Check lists it. Only publishing waits.');
+    expect(missingHtml).toContain('1 step still needs an account. The draft opens anyway, and Check lists it. Only publishing waits.');
     const unavailableHtml = checklist(resolveImportAccounts(preview.credentialMappings, null, createCredentialMappingDrafts(preview.credentialMappings)), null);
     expect(unavailableHtml).toContain('You can still finish the import and choose accounts later.');
   });

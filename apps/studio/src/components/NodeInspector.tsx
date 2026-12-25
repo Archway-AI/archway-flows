@@ -594,21 +594,41 @@ export function NodeInspector({
       )}
 
       {(() => {
-        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED');
-        if (!needsAccount) return null;
+        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED' || f.rule === 'FORBIDDEN_SECRET_PROFILE');
         const eligible = connectedAccounts
-          ? connectedAccounts.filter(a => a.enabled && a.status === 'connected' && a.credentialRef)
+          ? connectedAccounts.filter(a => a.enabled && a.status !== 'unauthorized' && a.credentialRef)
           : [];
-        if (node.type === 'http_request' && eligible.length > 0 && onAssignStepAccount) {
-          return (
-            <section className="studio-inspector-section" aria-label="Step account">
+        const currentRef = (() => {
+          const walk = (v: unknown, d: number): string | undefined => {
+            if (d > 16 || !v || typeof v !== 'object') return undefined;
+            if (!Array.isArray(v)) {
+              const rec = v as Record<string, unknown>;
+              if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef)) return rec.$secretRef;
+              for (const child of Object.values(rec)) { const found = walk(child, d + 1); if (found) return found; }
+            }
+            return undefined;
+          };
+          return walk(node, 0);
+        })();
+        const currentSlug = eligible.find(a => a.credentialRef === currentRef)?.profileSlug ?? '';
+        const hasOpenMark = (() => {
+          const cm = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>).credentialMappings : undefined;
+          if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return false;
+          return Object.values(cm as Record<string, unknown>).some(e => e && typeof e === 'object' && !Array.isArray(e) && (e as Record<string, unknown>).nodeId === node.id && (e as Record<string, unknown>).open === true);
+        })();
+        const showMenu = node.type === 'http_request' && (currentRef !== undefined || needsAccount) && eligible.length > 0 && Boolean(onAssignStepAccount);
+        const showReimportNote = !showMenu && needsAccount && hasOpenMark && node.type !== 'for_each';
+        if (!showMenu && !showReimportNote) return null;
+        return (
+          <section className="studio-inspector-section" aria-label="Step account">
+            {showMenu && onAssignStepAccount && (
               <label className="studio-field">
                 <span className="studio-field-label">Connected account</span>
                 <select
                   aria-label="Step connected account"
                   className="studio-input"
                   disabled={disabled}
-                  value=""
+                  value={currentSlug}
                   onChange={event => {
                     const account = eligible.find(a => a.profileSlug === event.target.value);
                     if (account) onAssignStepAccount(node.id, account);
@@ -620,12 +640,10 @@ export function NodeInspector({
                   ))}
                 </select>
               </label>
-            </section>
-          );
-        }
-        return (
-          <section className="studio-inspector-section" aria-label="Step account">
-            <p className="studio-help">Connect the account, then import the file again.</p>
+            )}
+            {showReimportNote && (
+              <p className="studio-help">Connect the account, then import the file again.</p>
+            )}
           </section>
         );
       })()}
@@ -1660,11 +1678,6 @@ export function NodeInspector({
                     }
                   />
                 </label>
-                {authConfig.kind === 'connect' && !authConfig.key && (
-                  <p className="studio-help">
-                    Connect the account, then import the file again.
-                  </p>
-                )}
               </>
             )}
 

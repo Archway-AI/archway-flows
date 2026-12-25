@@ -19,14 +19,11 @@ test('walks into for_each body.nodes and finds credentials', () => {
   const findings = auditFlowAccountRequirements(definition, [
     { profileSlug: 'klaviyo', enabled: true, status: 'unauthorized' },
   ]);
-  assert.equal(findings.length, 2);
-  const inner = findings.find(f => f.nodeId === 'inner');
-  assert.ok(inner);
-  assert.equal(inner.path, '$.nodes.0.body.nodes.0');
-  assert.equal(inner.severity, 'error');
-  assert.equal(inner.reason, 'account_blocked');
-  assert.equal(findings[0].nodeId, 'loop');
-  assert.equal(findings[0].path, '$.nodes.0');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].nodeId, 'inner');
+  assert.equal(findings[0].path, '$.nodes.0.body.nodes.0');
+  assert.equal(findings[0].severity, 'error');
+  assert.equal(findings[0].reason, 'account_blocked');
 });
 
 test('detects credential in trigger config', () => {
@@ -169,4 +166,174 @@ test('http_request with empty connectProfile but connected credentialRef is not 
     { profileSlug: 'api-service', enabled: true, status: 'connected', credentialRef: 'connect:api-service/token' },
   ]);
   assert.equal(findings.filter(f => f.reason === 'import_open').length, 0);
+});
+
+test('authentication None after import clears import_open and allows publish', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'send', type: 'http_request', title: 'Send' },
+    ],
+    ui: {
+      credentialMappings: {
+        'open:m1': { nodeId: 'send', connectProfile: 'klaviyo', credentialRef: 'connect:klaviyo/api_key', open: true },
+      },
+    },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'klaviyo', enabled: true, status: 'connected', credentialRef: 'connect:klaviyo/api_key' },
+  ]);
+  assert.equal(findings.filter(f => f.reason === 'import_open').length, 0);
+});
+
+test('typing a new account+key on imported HTTP step clears import_open even if old note remains', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'send', type: 'http_request', title: 'Send', headers: { Authorization: { $secretRef: 'connect:new-account/new_key' } } },
+    ],
+    ui: {
+      credentialMappings: {
+        'open:m1': { nodeId: 'send', connectProfile: 'klaviyo', credentialRef: 'connect:klaviyo/old_key', open: true },
+      },
+    },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'new-account', enabled: true, status: 'connected', credentialRef: 'connect:new-account/new_key' },
+  ]);
+  assert.equal(findings.filter(f => f.reason === 'import_open').length, 0);
+});
+
+test('non-open note in credentialMappings counts for nothing even if its profile is disabled', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'send', type: 'http_request', title: 'Send', headers: { Authorization: { $secretRef: 'connect:good/api_key' } } },
+    ],
+    ui: {
+      credentialMappings: {
+        m1: { nodeId: 'send', connectProfile: 'disabled', credentialRef: 'connect:disabled/api_key', open: false },
+      },
+    },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'good', enabled: true, status: 'connected', credentialRef: 'connect:good/api_key' },
+    { profileSlug: 'disabled', enabled: false, status: 'connected', credentialRef: 'connect:disabled/api_key' },
+  ]);
+  assert.equal(findings.length, 0);
+});
+
+test('app steps (connect_tool, query, refresh_entity) check tenant.connectProfileSlug', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 'tool', type: 'connect_tool', title: 'Tool Step' },
+      { id: 'query', type: 'query', title: 'Query Step' },
+      { id: 'refresh', type: 'refresh_entity', title: 'Refresh Step' },
+    ],
+    tenant: { connectProfileSlug: 'acme' },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'acme', enabled: false, status: 'connected' },
+  ]);
+  assert.equal(findings.length, 3);
+  for (const f of findings) {
+    assert.equal(f.severity, 'error');
+    assert.equal(f.reason, 'account_blocked');
+  }
+});
+
+test('app poll trigger (source.kind === connect_tool) checks tenant.connectProfileSlug', () => {
+  const definition = {
+    trigger: { id: 'poll', type: 'poll', title: 'Poll', source: { kind: 'connect_tool', tool: 'acme_list' } },
+    nodes: [],
+    tenant: { connectProfileSlug: 'acme' },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'acme', enabled: true, status: 'unauthorized' },
+  ]);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].nodeId, 'poll');
+  assert.equal(findings[0].severity, 'error');
+  assert.equal(findings[0].reason, 'account_blocked');
+});
+
+test('app steps inside for_each check tenant.connectProfileSlug', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      {
+        id: 'loop', type: 'for_each', title: 'Loop',
+        body: {
+          nodes: [
+            { id: 'inner_tool', type: 'connect_tool', title: 'Inner Tool' },
+          ],
+        },
+      },
+    ],
+    tenant: { connectProfileSlug: 'acme' },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'acme', enabled: false, status: 'connected' },
+  ]);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].nodeId, 'inner_tool');
+  assert.equal(findings[0].severity, 'error');
+});
+
+test('app steps inside embedded subflow check inner tenant', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      {
+        id: 'sub', type: 'subflow', title: 'Subflow',
+        definition: {
+          tenant: { connectProfileSlug: 'inner-acme' },
+          nodes: [
+            { id: 'inner_query', type: 'query', title: 'Inner Query' },
+          ],
+        },
+      },
+    ],
+    tenant: { connectProfileSlug: 'outer' },
+  };
+  const findings = auditFlowAccountRequirements(definition, [
+    { profileSlug: 'outer', enabled: true, status: 'connected' },
+    { profileSlug: 'inner-acme', enabled: true, status: 'unauthorized' },
+  ]);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].nodeId, 'inner_query');
+  assert.equal(findings[0].reason, 'account_blocked');
+});
+
+test('no row, default, degraded, and unreachable produce warnings only (never error)', () => {
+  const makeFlow = (profile) => ({
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [
+      { id: 's', type: 'noop', title: 'S', config: { key: { $secretRef: `connect:${profile}/k` } } },
+    ],
+  });
+  const noRow = auditFlowAccountRequirements(makeFlow('nope'), []);
+  assert.equal(noRow.length, 1);
+  assert.equal(noRow[0].severity, 'warning');
+  assert.equal(noRow[0].reason, 'account_unknown');
+
+  const def = auditFlowAccountRequirements(makeFlow('d'), [
+    { profileSlug: 'd', enabled: true, status: 'connected', credentialRef: 'connect:d/k' },
+  ]);
+  assert.equal(def.length, 0);
+
+  const degraded = auditFlowAccountRequirements(makeFlow('d'), [
+    { profileSlug: 'd', enabled: true, status: 'degraded' },
+  ]);
+  assert.equal(degraded.length, 1);
+  assert.equal(degraded[0].severity, 'warning');
+  assert.equal(degraded[0].reason, 'account_degraded');
+
+  const unreachable = auditFlowAccountRequirements(makeFlow('d'), [
+    { profileSlug: 'd', enabled: true, status: 'unreachable' },
+  ]);
+  assert.equal(unreachable.length, 1);
+  assert.equal(unreachable[0].severity, 'warning');
+  assert.equal(unreachable[0].reason, 'account_degraded');
 });

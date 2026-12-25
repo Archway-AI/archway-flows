@@ -167,7 +167,7 @@ test('Postgres 18 API: publish allows hand-built flows without saved bindings or
           'open:klaviyo': {
             nodeId: 'send_http',
             connectProfile: 'default',
-            credentialRef: 'connect:default/http_bearer_klaviyo',
+            credentialRef: 'connect:default/api_key',
             open: true,
           },
         },
@@ -191,7 +191,7 @@ test('Postgres 18 API: publish allows hand-built flows without saved bindings or
           'open:loop_http': {
             nodeId: 'send_http',
             connectProfile: 'default',
-            credentialRef: 'connect:default/http_bearer_klaviyo',
+            credentialRef: 'connect:default/api_key',
             open: true,
           },
         },
@@ -216,4 +216,142 @@ test('Postgres 18 API: publish allows hand-built flows without saved bindings or
   const unauthBody = (await unauthRes.json()) as { ok: boolean; message?: string; steps?: string[] };
   assert.match(unauthBody.message ?? '', /Send order/);
   assert.deepEqual(unauthBody.steps, ['send_http']);
+});
+
+test('Postgres 18 API: app steps and subflows block before tool lookup, unknown import publishes, auth None and stripped webhook publish', async t => {
+  const pool = await connectPool(t);
+  if (!pool) return;
+  const orgId = `org_app_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const headers = { authorization: 'Bearer admin', 'content-type': 'application/json' };
+  let discoveryCalls = 0;
+  const { exportTop25ConnectTools } = await import('@archwayai/flows-extensions');
+  const topTools = exportTop25ConnectTools();
+  const getOrderTool = topTools.find(tool => tool.name === 'shopify_get_order')!;
+  const addTagTool = topTools.find(tool => tool.name === 'shopify_add_order_tag')!;
+  assert.ok(getOrderTool && addTagTool);
+  const app = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    ingressResolver: async () => null,
+    controlPlaneRateLimiter: new TenantRateLimiter({ capacity: 100_000, refillPerSec: 10_000 }),
+    ingressRateLimiter: new TenantRateLimiter({ capacity: 100_000, refillPerSec: 10_000 }),
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId, actorId: 'adm_app', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) { return { workflowId: req.workflowId, runId: `run_${randomUUID()}`, alreadyExists: false }; },
+      async listConnectTools(req) {
+        discoveryCalls += 1;
+        if (req.connectProfileSlug === 'hubspot-off' || req.connectProfileSlug === 'hubspot-unauth') {
+          return { liveAvailable: false, tools: [], skippedCount: 0, truncated: false, reason: 'connect_discovery_unavailable' };
+        }
+        return {
+          liveAvailable: true,
+          tools: [
+            { name: getOrderTool.name, schemaHash: getOrderTool.schemaHash, sideEffects: getOrderTool.sideEffects, inputSchema: {} },
+            { name: addTagTool.name, schemaHash: addTagTool.schemaHash, sideEffects: addTagTool.sideEffects, inputSchema: {} },
+          ],
+          skippedCount: 0,
+          truncated: false,
+        };
+      },
+    },
+  });
+
+  await seedBinding(pool, orgId, 'hubspot-off', { displayName: 'HubSpot', enabled: false, lastStatus: 'connected', credentialRef: 'connect:hubspot-off/api_key' });
+  const queryOff = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'app-disabled',
+    title: 'app-disabled',
+    tenant: { connectProfileSlug: 'hubspot-off' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'app_step', title: 'Fetch order', type: 'query', tool: getOrderTool.name, schemaHash: getOrderTool.schemaHash, args: { order_id: { $expr: 'trigger.order_id' } } }],
+    edges: [{ from: 'start', port: 'out', to: 'app_step' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers, body: JSON.stringify({ slug: queryOff.slug, title: queryOff.title }) })).status, 201);
+  assert.equal((await app.request(`/v1/flows/${queryOff.slug}/versions`, { method: 'POST', headers, body: JSON.stringify(queryOff) })).status, 201);
+  discoveryCalls = 0;
+  const disabledApp = await app.request(`/v1/flows/${queryOff.slug}/publish`, { method: 'POST', headers, body: '{}' });
+  assert.equal(disabledApp.status, 422, await disabledApp.clone().text());
+  const disabledAppBody = (await disabledApp.json()) as { ok: boolean; message?: string; steps?: string[] };
+  assert.match(disabledAppBody.message ?? '', /Fetch order/);
+  assert.deepEqual(disabledAppBody.steps, ['app_step']);
+  assert.equal(discoveryCalls, 0);
+
+  await seedBinding(pool, orgId, 'hubspot-unauth', { displayName: 'HubSpot', enabled: true, lastStatus: 'unauthorized', credentialRef: 'connect:hubspot-unauth/api_key' });
+  const connectOff = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'app-unauth',
+    title: 'app-unauth',
+    tenant: { connectProfileSlug: 'hubspot-unauth' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'tag_step', title: 'Tag order', type: 'connect_tool', tool: addTagTool.name, schemaHash: addTagTool.schemaHash, sideEffects: 'idempotent', args: { order_id: { $expr: 'trigger.order_id' }, tag: 'vip' } }],
+    edges: [{ from: 'start', port: 'out', to: 'tag_step' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers, body: JSON.stringify({ slug: connectOff.slug, title: connectOff.title }) })).status, 201);
+  assert.equal((await app.request(`/v1/flows/${connectOff.slug}/versions`, { method: 'POST', headers, body: JSON.stringify(connectOff) })).status, 201);
+  discoveryCalls = 0;
+  const unauthApp = await app.request(`/v1/flows/${connectOff.slug}/publish`, { method: 'POST', headers, body: '{}' });
+  assert.equal(unauthApp.status, 422, await unauthApp.clone().text());
+  const unauthAppBody = (await unauthApp.json()) as { ok: boolean; message?: string; steps?: string[] };
+  assert.match(unauthAppBody.message ?? '', /Tag order/);
+  assert.deepEqual(unauthAppBody.steps, ['tag_step']);
+  assert.equal(discoveryCalls, 0);
+
+  await seedBinding(pool, orgId, 'sub-acct', { displayName: 'Sub Account', enabled: true, lastStatus: 'connected', credentialRef: 'connect:sub-acct/api_key' });
+  const childPublished = await createAndPublish(app, headers, makeHttpFlow('child-sub', 'sub-acct'));
+  assert.equal(childPublished.status, 200, await childPublished.clone().text());
+  const childBody = (await childPublished.json()) as { flow_version_id: string };
+  await seedBinding(pool, orgId, 'sub-acct', { displayName: 'Sub Account', enabled: false, lastStatus: 'connected', credentialRef: 'connect:sub-acct/api_key' });
+  const parentCallingOffSub = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'parent-sub',
+    title: 'Parent Sub',
+    tenant: { connectProfileSlug: 'sub-acct' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'call_child', title: 'Call child', type: 'subflow', flowSlug: 'child-sub', flowVersionId: childBody.flow_version_id }],
+    edges: [{ from: 'start', port: 'out', to: 'call_child' }],
+  };
+  const parentRes = await createAndPublish(app, headers, parentCallingOffSub);
+  assert.equal(parentRes.status, 422, await parentRes.clone().text());
+  const parentBody = (await parentRes.json()) as { ok: boolean; message?: string; steps?: string[] };
+  assert.match(parentBody.message ?? '', /child-sub/);
+
+  await seedBinding(pool, orgId, 'newly-saved', { displayName: 'Klaviyo', enabled: true, lastStatus: 'unknown', credentialRef: 'connect:newly-saved/api_key' });
+  const chosenUnknown = await createAndPublish(app, headers, makeHttpFlow('import-chosen-unknown', 'newly-saved'));
+  assert.equal(chosenUnknown.status, 200, await chosenUnknown.clone().text());
+
+  const authNoneAfterImport = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'auth-none-after-import',
+    title: 'Auth None',
+    tenant: { connectProfileSlug: 'no-row-profile' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'plain', title: 'Plain', type: 'http_request', method: 'GET', url: 'https://api.example.com/data' }],
+    edges: [{ from: 'start', port: 'out', to: 'plain' }],
+    ui: {
+      credentialMappings: {
+        'open:klaviyo': {
+          nodeId: 'plain',
+          connectProfile: 'no-row-profile',
+          credentialRef: 'connect:no-row-profile/http_bearer_klaviyo',
+          open: true,
+        },
+      },
+    },
+  };
+  const authNoneRes = await createAndPublish(app, headers, authNoneAfterImport);
+  assert.equal(authNoneRes.status, 200, await authNoneRes.clone().text());
+
+  const webhookStripped = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'wh-stripped',
+    title: 'Webhook stripped',
+    tenant: { connectProfileSlug: 'no-row-profile' },
+    trigger: { id: 'start', type: 'webhook' },
+    nodes: [{ id: 'plain2', title: 'Plain', type: 'http_request', method: 'GET', url: 'https://api.example.com/data' }],
+    edges: [{ from: 'start', port: 'out', to: 'plain2' }],
+  };
+  const whRes = await createAndPublish(app, headers, webhookStripped);
+  assert.equal(whRes.status, 200, await whRes.clone().text());
 });

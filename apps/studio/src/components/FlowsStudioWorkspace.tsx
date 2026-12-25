@@ -709,6 +709,7 @@ export function FlowsStudioWorkspace({
   );
 
   const [connectedAccounts, setConnectedAccounts] = useState<readonly ConnectedAccount[] | null>(null);
+  const [connectedAccountsUnavailable, setConnectedAccountsUnavailable] = useState(false);
   const cancelAccountRefreshRef = useRef<(() => void) | undefined>(undefined);
   const refreshConnectedAccounts = useCallback(() => {
     cancelAccountRefreshRef.current?.();
@@ -717,10 +718,14 @@ export function FlowsStudioWorkspace({
     getDefaultWave5cClient()
       .fetchConnectedAccounts()
       .then(result => {
-        if (active) setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
+        if (!active) return;
+        setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
+        setConnectedAccountsUnavailable(result.status !== 'ok');
       })
       .catch(() => {
-        if (active) setConnectedAccounts(null);
+        if (!active) return;
+        setConnectedAccounts(null);
+        setConnectedAccountsUnavailable(true);
       });
     return () => {
       active = false;
@@ -743,14 +748,14 @@ export function FlowsStudioWorkspace({
     try {
       return {
         summary: liveConnectAvailable
-          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, connectedAccounts })
-          : validateStudioFlow(flow, effectiveConnectTools, { connectedAccounts }),
+          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, connectedAccounts, connectedAccountsUnavailable })
+          : validateStudioFlow(flow, effectiveConnectTools, { connectedAccounts, connectedAccountsUnavailable }),
         failed: false,
       };
     } catch {
       return { summary: null, failed: true };
     }
-  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts]);
+  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable]);
   const validation = useMemo(
     () =>
       validationResult.summary ?? {
@@ -2536,14 +2541,21 @@ export function FlowsStudioWorkspace({
             connectedAccounts={connectedAccounts}
             onAssignStepAccount={editable ? (nodeId, account) => {
               const next = JSON.parse(JSON.stringify(flow)) as StudioFlow;
-              const setRef = (obj: unknown, depth: number): void => {
-                if (depth > 32 || !obj || typeof obj !== 'object') return;
-                if (Array.isArray(obj)) { for (const item of obj) setRef(item, depth + 1); return; }
+              const setRef = (obj: unknown, depth: number): boolean => {
+                if (depth > 32 || !obj || typeof obj !== 'object') return false;
+                if (Array.isArray(obj)) {
+                  let hit = false;
+                  for (const item of obj) if (setRef(item, depth + 1)) hit = true;
+                  return hit;
+                }
                 const rec = obj as Record<string, unknown>;
+                let hit = false;
                 if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef) && account.credentialRef) {
                   rec.$secretRef = account.credentialRef;
+                  hit = true;
                 }
-                for (const child of Object.values(rec)) setRef(child, depth + 1);
+                for (const child of Object.values(rec)) if (setRef(child, depth + 1)) hit = true;
+                return hit;
               };
               const updateNodes = (list: unknown[], depth: number): boolean => {
                 if (depth > 8) return false;
@@ -2551,7 +2563,14 @@ export function FlowsStudioWorkspace({
                   if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
                   const rec = item as Record<string, unknown>;
                   if (rec.id === nodeId) {
-                    setRef(rec, 0);
+                    const replaced = setRef(rec, 0);
+                    if (!replaced && rec.type === 'http_request' && account.credentialRef) {
+                      const headers = rec.headers && typeof rec.headers === 'object' && !Array.isArray(rec.headers)
+                        ? { ...(rec.headers as Record<string, unknown>) }
+                        : {};
+                      headers.Authorization = { $secretRef: account.credentialRef };
+                      rec.headers = headers;
+                    }
                     return true;
                   }
                   if (rec.type === 'for_each' && rec.body && typeof rec.body === 'object' && !Array.isArray(rec.body) && Array.isArray((rec.body as Record<string, unknown>).nodes)) {

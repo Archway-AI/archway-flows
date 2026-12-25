@@ -7850,6 +7850,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const pubSubflows = candidate
         ? await loadExternalSubflowsForDefinitions(identity.orgId, [candidate.definition_json])
         : {};
+      if (candidate) {
+        const def = candidate.definition_json;
+        const earlyAccountCheck = await withOrgTx(deps.pool, identity.orgId, async (earlyClient) => {
+          return findPublishAccountFindings(earlyClient, def, pubSubflows);
+        });
+        if (earlyAccountCheck.length > 0) {
+          const stepIds = earlyAccountCheck.map(f => f.stepId);
+          const message = earlyAccountCheck.length === 1
+            ? `${earlyAccountCheck[0]!.message} Connect the account or choose another one.`
+            : `${earlyAccountCheck.length} steps need a connected account before this flow can go live. Connect the accounts or choose other ones.`;
+          return c.json({ ok: false, message, steps: stepIds, findings: earlyAccountCheck }, 422);
+        }
+      }
       const candidateRequiresV2 =
         candidate !== null && definitionRequiresV2Bridge(candidate.definition_json, pubSubflows);
       const isLegacyRollback =
@@ -7919,7 +7932,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
-        const accountFindings = await findPublishAccountFindings(client, version.definition_json);
+        const accountFindings = await findPublishAccountFindings(client, version.definition_json, pubSubflows);
         if (accountFindings.length > 0) {
           const stepIds = accountFindings.map(f => f.stepId);
           const message = accountFindings.length === 1

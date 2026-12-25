@@ -97,7 +97,7 @@ describe('Review 43 imports: accounts', () => {
     const healthy = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk')];
     const twoState = resolveImportAccounts(two, healthy, seedImportAccountDrafts(two, healthy));
     const ok = checklist(twoState, healthy);
-    expect(ok).toContain('0 of 2 connected');
+    expect(ok).toContain('0 of 2 chosen');
     expect(ok).toContain('A flow can use one account for its web requests.');
   });
 
@@ -491,5 +491,181 @@ describe('Review 43 code editor', () => {
     const nested = `export default () => ${'`${'.repeat(200)}1${'}`'.repeat(200)};`;
     const result = await runCodePreviewGuarded(nested, 'javascript', {}, { flush: noop, runner: async () => ({ ok: true, logs: [], returned: false, durationMs: 1, truncated: false }) });
     expect(result).toMatchObject({ stage: 'compile', ok: false, error: 'This code is nested too deeply to preview.' });
+  });
+});
+
+describe('Import and publish account requirements', () => {
+  it('unknown account chosen in import sets NO open:true mark and produces warning only', () => {
+    const defs = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'test-import',
+      title: 'Test',
+      tenant: { connectProfileSlug: 'slack' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [{ id: 'node_a', type: 'http_request', title: 'Post', headers: { Authorization: { $secretRef: 'connect:slack/api_key' } } }],
+      edges: [{ from: 'start', to: 'node_a', port: 'out' }],
+    } as unknown as StudioFlow;
+    const maps = [mapping('a', 'slackOAuth2Api', 'Slack Token', 'slack', { resolved: true })];
+    const unknownAcct = [account('slack', 'Slack', { status: 'unknown' as 'connected' })];
+    const drafts = seedImportAccountDrafts(maps, unknownAcct);
+    const need = groupImportAccountNeeds(maps)[0]!;
+    const chosen = chooseImportAccount(drafts, need, maps, unknownAcct[0]!);
+    const applied = applyImportAccounts(defs, maps, unknownAcct, chosen);
+    if (!applied.ok) throw new Error(applied.error);
+    const ui = applied.definition.ui as Record<string, unknown>;
+    const creds = ui.credentialMappings as Record<string, Record<string, unknown>>;
+    const openEntries = Object.values(creds).filter(e => e.open === true);
+    expect(openEntries).toHaveLength(0);
+    const findings = auditFlowAccountRequirements(applied.definition, [
+      { profileSlug: 'slack', enabled: true, status: 'unknown', credentialRef: 'connect:slack/api_key' },
+    ]);
+    expect(findings.some(f => f.reason === 'account_blocked')).toBe(false);
+    expect(findings.some(f => f.reason === 'import_open')).toBe(false);
+    expect(findings.some(f => f.reason === 'account_degraded')).toBe(true);
+    expect(findings.every(f => f.severity === 'warning')).toBe(true);
+  });
+
+  it('webhook trigger with own sign-in excluded from rows, shows notice, no Check errors', () => {
+    const webhookTriggerMapping = mapping('trig', 'webhookAuth', 'Webhook Auth', 'shopify', {
+      resolved: false,
+      targetFlowNodeId: 'webhook_start',
+    });
+    const stepMapping = mapping('a', 'slackOAuth2Api', 'Slack Token', 'slack', {
+      resolved: true,
+      targetFlowNodeId: 'node_a',
+    });
+    const allMappings = [webhookTriggerMapping, stepMapping];
+    const needs = groupImportAccountNeeds(allMappings, 'webhook_start');
+    expect(needs.every(n => n.steps.every(s => s.nodeId !== 'webhook_start'))).toBe(true);
+    const accounts = [account('slack', 'Slack')];
+    const state = resolveImportAccounts(allMappings, accounts, seedImportAccountDrafts(allMappings, accounts), 'webhook_start');
+    expect(state.triggerSignInExcluded).toBe(true);
+    expect(state.rows.every(r => r.need.steps.every(s => s.nodeId !== 'webhook_start'))).toBe(true);
+    const html = renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={state.rows}
+        developerRows={state.developerRows}
+        accountsState={{ phase: 'ok', accounts }}
+        connectionsHref="/connect"
+        blockingError={state.blockingError}
+        triggerSignInExcluded={state.triggerSignInExcluded}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+    expect(html).toContain("sign-in is not brought in");
+  });
+
+  it('app step on disabled/unauthorized account refused by Check with ACCOUNT_REQUIRED', () => {
+    const appFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'app-flow',
+      title: 'App',
+      tenant: { connectProfileSlug: 'hubspot' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        { id: 'query1', type: 'query', title: 'Query leads' },
+      ],
+      edges: [{ from: 'start', to: 'query1', port: 'out' }],
+    } as unknown as StudioFlow;
+    const disabled = validateStudioFlow(appFlow, undefined, {
+      connectedAccounts: [{ profileSlug: 'hubspot', enabled: false, status: 'connected' }],
+    });
+    expect(disabled.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    expect(disabled.ok).toBe(false);
+    const unauthed = validateStudioFlow(appFlow, undefined, {
+      connectedAccounts: [{ profileSlug: 'hubspot', enabled: true, status: 'unauthorized' }],
+    });
+    expect(unauthed.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+    expect(unauthed.ok).toBe(false);
+    const connected = validateStudioFlow(appFlow, undefined, {
+      connectedAccounts: [{ profileSlug: 'hubspot', enabled: true, status: 'connected' }],
+    });
+    expect(connected.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+  });
+
+  it('connectedAccountsUnavailable: true emits one ACCOUNT_LIST_UNAVAILABLE warning', () => {
+    const flow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'sync',
+      title: 'Sync',
+      tenant: { connectProfileSlug: 'test' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [
+        { id: 'send', type: 'noop', title: 'Send', config: { headers: { Authorization: { $secretRef: 'connect:klaviyo/real_key' } } } },
+      ],
+      edges: [{ from: 'start', to: 'send', port: 'out' }],
+    } as unknown as StudioFlow;
+    const result = validateStudioFlow(flow, undefined, { connectedAccountsUnavailable: true });
+    const unavail = result.findings.filter(f => f.rule === 'ACCOUNT_LIST_UNAVAILABLE');
+    expect(unavail).toHaveLength(1);
+    expect(unavail[0]!.severity).toBe('warning');
+    expect(result.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+    expect(result.ok).toBe(true);
+  });
+
+  it('marks unauthorized chosen account as attention while counting unknown chosen account as ready', () => {
+    const maps = [mapping('a', 'slackOAuth2Api', 'Slack Token', 'slack', { resolved: true })];
+    const unauth = [account('slack', 'Slack', { status: 'unauthorized' as 'connected' })];
+    const need = groupImportAccountNeeds(maps)[0]!;
+    const unauthDrafts = chooseImportAccount(seedImportAccountDrafts(maps, unauth), need, maps, unauth[0]!);
+    const unauthState = resolveImportAccounts(maps, unauth, unauthDrafts);
+    const unauthHtml = renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={unauthState.rows}
+        developerRows={unauthState.developerRows}
+        accountsState={{ phase: 'ok', accounts: unauth }}
+        connectionsHref="/connect/federation"
+        blockingError={unauthState.blockingError}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+    expect(unauthHtml).toContain('is-attention');
+    expect(unauthHtml).toContain('Needs a new sign-in');
+    expect(unauthHtml).toContain('Sign in again in Connections');
+    expect(unauthHtml).toContain('0 of 1 chosen');
+
+    const unknownAcct = [account('slack', 'Slack', { status: 'unknown' as 'connected' })];
+    const unknownDrafts = chooseImportAccount(seedImportAccountDrafts(maps, unknownAcct), need, maps, unknownAcct[0]!);
+    const unknownState = resolveImportAccounts(maps, unknownAcct, unknownDrafts);
+    const unknownHtml = renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={unknownState.rows}
+        developerRows={unknownState.developerRows}
+        accountsState={{ phase: 'ok', accounts: unknownAcct }}
+        connectionsHref="/connect/federation"
+        blockingError={unknownState.blockingError}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+    expect(unknownHtml).toContain('is-ready');
+    expect(unknownHtml).toContain('Not checked yet');
+    expect(unknownHtml).toContain('1 of 1 chosen');
+  });
+
+  it('omits 0 of 0 chosen when only the webhook trigger had sign-in', () => {
+    const trigOnly = [mapping('trig', 'webhookAuth', 'Webhook Auth', 'shopify', { resolved: false, targetFlowNodeId: 'webhook_start' })];
+    const accounts = [account('slack', 'Slack')];
+    const drafts = seedImportAccountDrafts(trigOnly, accounts, undefined, 'webhook_start');
+    const state = resolveImportAccounts(trigOnly, accounts, drafts, 'webhook_start');
+    expect(state.rows).toHaveLength(0);
+    expect(state.developerRows).toHaveLength(0);
+    expect(state.triggerSignInExcluded).toBe(true);
+    const html = renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={state.rows}
+        developerRows={state.developerRows}
+        accountsState={{ phase: 'ok', accounts }}
+        connectionsHref="/connect/federation"
+        blockingError={state.blockingError}
+        triggerSignInExcluded={state.triggerSignInExcluded}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+    expect(html).toContain("sign-in is not brought in");
+    expect(html).not.toContain('0 of 0 chosen');
   });
 });
