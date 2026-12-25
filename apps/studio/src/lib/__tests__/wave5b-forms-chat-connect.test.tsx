@@ -32,6 +32,7 @@ import {
   readOrCreateSessionId,
   safeLogoUrl,
   shouldSubmitOnKey,
+  NUMBER_TOO_LONG_MESSAGE,
   validateFormValues,
   type PublicFormMeta,
 } from '../wave5b-forms';
@@ -116,6 +117,15 @@ describe('Wave 5B hosted form runner', () => {
     expect(numOutcome.ok).toBe(false);
     if (!numOutcome.ok) expect(numOutcome.fieldErrors.score).toBe('Enter a valid number');
     expect(api.submitPublicForm).not.toHaveBeenCalled();
+  });
+
+  it('refuses numbers over 15 significant digits or non-zero values that underflow to zero', () => {
+    for (const bad of ['12345678901234567890', '1234567890123456', '1e-400', '1e400']) {
+      expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: bad, agree: true }).score, bad).toBe(NUMBER_TOO_LONG_MESSAGE);
+    }
+    for (const ok of ['123456789012345', '0', '-0', '0.00', '1e3', '0.0000015']) {
+      expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: ok, agree: true }), ok).toEqual({});
+    }
   });
 
   it('renders every supported field type and escapes hostile metadata', () => {

@@ -148,6 +148,17 @@ export function initialFormValues(fields: readonly PublicFormField[]): FormValue
   return values;
 }
 
+export const NUMBER_TOO_LONG_MESSAGE = 'This number is too long. Ask the shop how to send it.';
+
+function isNumberTooLong(value: string, parsed: number): boolean {
+  if (!Number.isFinite(parsed)) return true;
+  const mantissa = value.replace(/^[+-]/, '').split(/[eE]/)[0] ?? '';
+  const digits = mantissa.replace('.', '');
+  const isZero = /^0+$/.test(digits);
+  if (!isZero && parsed === 0) return true;
+  return digits.replace(/^0+/, '').length > 15;
+}
+
 export function validateFormValues(fields: readonly PublicFormField[], values: FormValues): Record<string, string> {
   const errors: Record<string, string> = {};
   for (const field of fields) {
@@ -163,7 +174,10 @@ export function validateFormValues(fields: readonly PublicFormField[], values: F
     }
     if ((field.type === 'string' || field.type === 'textarea') && value.length > MAX_STRING_LENGTH) errors[field.name] = `Use ${MAX_STRING_LENGTH} characters or fewer`;
     else if (field.type === 'email' && (value.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(value))) errors[field.name] = 'Enter a valid email address';
-    else if (field.type === 'number' && (!NUMBER_PATTERN.test(value) || !Number.isFinite(Number(value)))) errors[field.name] = 'Enter a valid number';
+    else if (field.type === 'number') {
+      if (!NUMBER_PATTERN.test(value)) errors[field.name] = 'Enter a valid number';
+      else if (isNumberTooLong(value, Number(value))) errors[field.name] = NUMBER_TOO_LONG_MESSAGE;
+    }
     else if (field.type === 'integer' && (!INTEGER_PATTERN.test(value) || !Number.isSafeInteger(Number(value)))) errors[field.name] = 'Enter a whole number';
     else if (field.type === 'select' && !field.options.some(option => option.value === value)) errors[field.name] = 'Choose one of the listed options';
   }

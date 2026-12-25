@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { signWebhookBody, verifyWebhookSignature } from './webhook-signature.js';
 
@@ -73,25 +73,62 @@ export function signForwardedClient(address: string, secret: string, timestampSe
   return signWebhookBody(`forwarded-client:${address}`, forwardedClientKey(secret), timestampSec);
 }
 
+export function parseForwardedClientSecrets(
+  env: Record<string, string | undefined>,
+  internalSecrets: readonly (string | undefined)[] = [],
+): string[] {
+  const primary = env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET?.trim();
+  const previous = env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS
+    ?.split(',')
+    .map(v => v.trim())
+    .filter(Boolean) ?? [];
+  const secrets = [...(primary ? [primary] : []), ...previous];
+  for (const secret of secrets) {
+    if (Buffer.byteLength(secret, 'utf8') < 32) {
+      throw new Error('ARCHWAY_FLOWS_FORWARDED_IP_SECRET and ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS values must each be at least 32 bytes');
+    }
+  }
+  const internalBufs = internalSecrets
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map(s => Buffer.from(s.trim(), 'utf8'));
+  for (const secret of secrets) {
+    const secretBuf = Buffer.from(secret, 'utf8');
+    for (const intBuf of internalBufs) {
+      if (secretBuf.byteLength === intBuf.byteLength && timingSafeEqual(secretBuf, intBuf)) {
+        throw new Error('ARCHWAY_FLOWS_FORWARDED_IP_SECRET must not equal ARCHWAY_FLOWS_INTERNAL_SECRET');
+      }
+    }
+  }
+  return secrets;
+}
+
 export interface ClientAddressInput {
   readonly header: (name: string) => string | undefined;
   readonly peer?: string | undefined;
   readonly trustedHeader?: TrustedProxyHeader | undefined;
   readonly trustedHops?: number | undefined;
   readonly forwardedSecrets?: readonly string[];
+  readonly onForwardedAddressIgnored?: (reason: 'unconfigured' | 'invalid_signature') => void;
   readonly nowSec?: number;
 }
 
 export function resolveClientKey(input: ClientAddressInput): string {
   const forwarded = input.header(FORWARDED_CLIENT_HEADER)?.trim();
-  const signature = input.header(FORWARDED_CLIENT_SIGNATURE_HEADER);
-  if (forwarded && signature && input.forwardedSecrets?.length) {
-    const verified = input.forwardedSecrets.some(secret =>
-      secret.length > 0 &&
-      verifyWebhookSignature(`forwarded-client:${forwarded}`, signature, forwardedClientKey(secret), input.nowSec === undefined ? {} : { nowSec: input.nowSec }),
-    );
-    const normalized = verified ? normalizeClientAddress(forwarded) : null;
-    if (normalized) return normalized;
+  const signature = input.header(FORWARDED_CLIENT_SIGNATURE_HEADER)?.trim();
+  if (signature) {
+    if (!input.forwardedSecrets?.length) {
+      input.onForwardedAddressIgnored?.('unconfigured');
+    } else if (forwarded) {
+      const verified = input.forwardedSecrets.some(secret =>
+        secret.length > 0 &&
+        verifyWebhookSignature(`forwarded-client:${forwarded}`, signature, forwardedClientKey(secret), input.nowSec === undefined ? {} : { nowSec: input.nowSec }),
+      );
+      const normalized = verified ? normalizeClientAddress(forwarded) : null;
+      if (normalized) return normalized;
+      input.onForwardedAddressIgnored?.('invalid_signature');
+    } else {
+      input.onForwardedAddressIgnored?.('invalid_signature');
+    }
   }
   if (input.trustedHeader) {
     const normalized = normalizeClientAddress(input.header(input.trustedHeader));

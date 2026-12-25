@@ -20,7 +20,7 @@ import {
   exceedsJsonDepth,
   clientAddress,
   createSlidingWindowLimiter,
-  forwardedIpSecretConfig,
+  readBoundedBytes,
   normalizeIp,
   projectMetadata,
   projectSubmitRequest,
@@ -306,6 +306,49 @@ describe('public proxy body deadline and malformed bodies', () => {
     }
   });
 
+  it('returns 408 and 413 promptly even when body reader cancel never resolves', async () => {
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{'));
+      },
+      cancel() {
+        return new Promise(() => {});
+      },
+    });
+    const started = Date.now();
+    const timedOut = await readBoundedBytes(stalledStream, 65_536, 50);
+    expect(timedOut).toEqual({ ok: false, reason: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(500);
+
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(256));
+      },
+      cancel() {
+        return new Promise(() => {});
+      },
+    });
+    const tooLarge = await readBoundedBytes(oversizedStream, 64, 5_000);
+    expect(tooLarge).toEqual({ ok: false, reason: 'too_large' });
+
+    const upstream = vi.fn();
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const handler = createPublicHandler({ bodyTimeoutMs: 50, env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' } });
+    const hangingReq = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{'));
+      },
+      cancel() {
+        return new Promise(() => {});
+      },
+    });
+    const reqStart = Date.now();
+    const res = await handler(publicRequest('tok_hangcncl', { body: hangingReq }), paramsOf('tok_hangcncl'));
+    expect(res.status).toBe(408);
+    expect(Date.now() - reqStart).toBeLessThan(500);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
   it('uses a 10 second default body deadline', () => {
     expect(BODY_READ_TIMEOUT_MS).toBe(10_000);
   });
@@ -440,27 +483,6 @@ describe('signed visitor address forwarding', () => {
     expect(post.status).toBe(503);
     const get = await handler(publicRequest('tok_fwdsec02', { method: 'GET' }), paramsOf('tok_fwdsec02'));
     expect(get.status).toBe(503);
-    expect(upstream).not.toHaveBeenCalled();
-  });
-
-  it('treats ARCHWAY_FLOWS_FORWARDED_IP_SECRET equal to ARCHWAY_FLOWS_INTERNAL_SECRET as invalid', () => {
-    const secret = 'a'.repeat(32);
-    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: secret })).toEqual({ kind: 'invalid' });
-    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: ` ${secret} `, ARCHWAY_FLOWS_INTERNAL_SECRET: ` ${secret} ` })).toEqual({ kind: 'invalid' });
-    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: 'b'.repeat(32) })).toEqual({ kind: 'set', secret });
-    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: '' })).toEqual({ kind: 'set', secret });
-    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret })).toEqual({ kind: 'set', secret });
-  });
-
-  it('answers 503 when ARCHWAY_FLOWS_FORWARDED_IP_SECRET equals ARCHWAY_FLOWS_INTERNAL_SECRET without calling the API', async () => {
-    const upstream = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
-    globalThis.fetch = upstream as unknown as typeof fetch;
-    const secret = 'a'.repeat(32);
-    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: secret } });
-    const post = await handler(publicRequest('tok_samekey01'), paramsOf('tok_samekey01'));
-    expect(post.status).toBe(503);
-    const getResp = await handler(publicRequest('tok_samekey01', { method: 'GET' }), paramsOf('tok_samekey01'));
-    expect(getResp.status).toBe(503);
     expect(upstream).not.toHaveBeenCalled();
   });
 

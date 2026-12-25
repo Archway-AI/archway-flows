@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
 import {
   FIELD_NAME_PATTERN,
@@ -159,12 +159,6 @@ export function forwardedIpSecretConfig(env: Env = process.env): ForwardedIpSecr
   const secret = env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET?.trim() ?? '';
   if (!secret) return { kind: 'unset' };
   if (Buffer.byteLength(secret, 'utf8') < MIN_FORWARDED_IP_SECRET_BYTES) return { kind: 'invalid' };
-  const internalSecret = env.ARCHWAY_FLOWS_INTERNAL_SECRET?.trim() ?? '';
-  if (internalSecret) {
-    const secretBuf = Buffer.from(secret, 'utf8');
-    const internalBuf = Buffer.from(internalSecret, 'utf8');
-    if (secretBuf.byteLength === internalBuf.byteLength && timingSafeEqual(secretBuf, internalBuf)) return { kind: 'invalid' };
-  }
   return { kind: 'set', secret };
 }
 
