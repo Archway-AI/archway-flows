@@ -38,9 +38,6 @@ export function AppStepsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
 
   return (
     <div className="studio-page studio-steps">
-      <p className="studio-page-lead">
-        What each app can start, look up, or do inside an automation.
-      </p>
       <ResourceView value={resource} retry={retry}>
         {(manifests: ExtensionManifest[]) => <AppList manifests={manifests} retry={retry} />}
       </ResourceView>

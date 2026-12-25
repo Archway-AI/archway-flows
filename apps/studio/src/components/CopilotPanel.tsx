@@ -153,7 +153,6 @@ export function CopilotPanel({
         <div className="studio-panel-header">
           <div>
             <h2>Flow copilot</h2>
-            <p className="studio-muted">Schema-locked synthesis with dry-run proof</p>
           </div>
           <button
             type="button"

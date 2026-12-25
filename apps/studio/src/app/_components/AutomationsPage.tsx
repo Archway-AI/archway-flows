@@ -237,7 +237,6 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
 
   return (
     <div className="studio-page studio-auto">
-      <p className="studio-page-lead">Automate routine checks, alerts and approvals.</p>
       {!canCreate && <ViewOnlyNote />}
       {resource.state === 'loading' && <Loading />}
       {resource.state === 'error' && (

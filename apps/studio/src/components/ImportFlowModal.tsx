@@ -809,7 +809,7 @@ export function ImportFlowModal({
           <div>
             <h2 id="studio-import-modal-title">Import workflow or Connect pack</h2>
             <p className="studio-muted">
-              Import n8n v1/v2 workflows, Shopify Flow exports, or OpenAPI 3.x Connect packs. Raw credentials are stripped and invalid documents stay blocked.
+              Passwords and keys are removed from what you import.
             </p>
           </div>
           <button

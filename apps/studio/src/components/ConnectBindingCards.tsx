@@ -270,7 +270,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       <div className="w5b-row-between">
         <div>
           <h2 className="w5b-card-title">Connect MCP bindings</h2>
-          <p className="w5b-muted">Changes apply immediately without restarting the service.</p>
+          <p className="w5b-muted">Changes apply immediately.</p>
         </div>
         <button ref={addButtonRef} type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
           Add binding

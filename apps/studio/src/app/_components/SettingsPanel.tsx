@@ -18,10 +18,6 @@ export function SettingsPanel({
 
   return (
     <div className="studio-page">
-      <p className="studio-muted">
-        Manage how {appName} connects to your organization, Action Ledger approvals, and external connectors.
-      </p>
-
       <div className="studio-settings-grid">
         <section className="studio-settings-card" aria-label="Organization connection">
           <h2>Organization</h2>
@@ -50,9 +46,6 @@ export function SettingsPanel({
 
         <section className="studio-settings-card" aria-label="Connected services">
           <h2>Connected services</h2>
-          <p className="studio-muted">
-            Provider credentials stay in Archway Connect and approvals stay in Action Ledger.
-          </p>
           <div className="studio-sign-in-actions">
             {connectConsoleUrl && (
               <a
@@ -82,9 +75,6 @@ export function SettingsPanel({
         {frame?.consoleConfigured && frame.signedIn && (
           <section className="studio-settings-card" aria-label="Session">
             <h2>Session</h2>
-            <p className="studio-muted">
-              Signing out ends your {appName} session on this browser without signing out of Archway Console.
-            </p>
             <form method="post" action="/api/auth/sign-out">
               <button type="submit" className="studio-button">
                 Sign out

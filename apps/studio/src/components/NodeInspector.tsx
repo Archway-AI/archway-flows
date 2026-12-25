@@ -2059,7 +2059,6 @@ export function NodeInspector({
                 </button>
               </div>
             </div>
-            <p className="studio-help">Expression or JSON passed as input to run(input).</p>
             {codeExprInput ? (
               <ExpressionEditor
                 label="Input payload"
@@ -2278,7 +2277,6 @@ export function NodeInspector({
       {isTrigger && onOpenFlowSettings && (
         <section className="studio-inspector-section" aria-label="Flow settings">
           <h3>Flow settings</h3>
-          <p className="studio-muted">Title, description, Connect profile, consent and error flow.</p>
           <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
             Open flow settings
           </button>

@@ -3535,12 +3535,10 @@ a {
   background-color: var(--ds-hover);
 }
 
-.studio-auto-choices strong,
-.studio-auto-choices small {
+.studio-auto-choices strong {
   display: block;
 }
 
-.studio-auto-choices small,
 .studio-auto-field small {
   color: var(--ds-muted);
   font-size: 0.8125rem;
