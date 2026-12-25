@@ -1,0 +1,66 @@
+export interface FocusTarget {
+  readonly isConnected: boolean;
+  focus: (options?: FocusOptions) => void;
+}
+
+export interface PanelRoot {
+  querySelector: (selector: string) => FocusTarget | null;
+}
+
+export const PANEL_TITLE_SELECTOR = '[data-panel-title]';
+
+export function focusPanelTitle(root: PanelRoot | null | undefined): boolean {
+  const title = root?.querySelector(PANEL_TITLE_SELECTOR);
+  if (!title) return false;
+  title.focus({ preventScroll: true });
+  return true;
+}
+
+export function createPanelFocus(input: {
+  readonly active: () => FocusTarget | null;
+  readonly body: () => FocusTarget | null;
+}) {
+  let origin: FocusTarget | null = null;
+  const usable = (element: FocusTarget | null): element is FocusTarget =>
+    Boolean(element) && element!.isConnected && element !== input.body();
+  return {
+    remember(element?: FocusTarget | null) {
+      if (origin?.isConnected) return;
+      const candidate = element ?? input.active();
+      origin = usable(candidate) ? candidate : null;
+    },
+    hasOrigin: () => Boolean(origin?.isConnected),
+    restore(fallback: () => FocusTarget | null | undefined): boolean {
+      const target = origin;
+      origin = null;
+      const next = usable(target) ? target : (fallback() ?? null);
+      if (!next) return false;
+      next.focus();
+      return true;
+    },
+    clear() {
+      origin = null;
+    },
+  };
+}
+
+export function focusLost(active: { readonly isConnected: boolean } | null, body: unknown): boolean {
+  return !active || active === body || !active.isConnected;
+}
+
+export interface LabeledButtons {
+  querySelectorAll: (selector: string) => ArrayLike<FocusTarget & { readonly textContent: string | null }>;
+}
+
+export function focusButtonByLabel(root: LabeledButtons | null | undefined, labels: readonly string[]): boolean {
+  if (!root) return false;
+  const buttons = Array.from(root.querySelectorAll('button'));
+  for (const label of labels) {
+    const match = buttons.find(button => (button.textContent ?? '').trim() === label);
+    if (match) {
+      match.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
+}

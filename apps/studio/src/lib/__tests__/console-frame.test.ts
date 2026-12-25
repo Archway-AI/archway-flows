@@ -395,7 +395,7 @@ describe('Step shape classification', () => {
     const approval = classifyFlowStep('approval', { type: 'approval' });
     expect(approval.shape).toBe('approval');
     expect(approval.appSlug).toBe('action-ledger');
-    expect(approval.subtitle).toBe('Approval · Action Ledger');
+    expect(approval.subtitle).toBe('Action Ledger');
 
     const campaignsFlow = classifyFlowStep('subflow', { type: 'subflow', flowSlug: 'campaigns-send-order-delay' });
     expect(campaignsFlow.shape).toBe('message');

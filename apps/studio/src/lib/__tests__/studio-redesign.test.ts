@@ -5,7 +5,8 @@ import { computeVisibleCenterX, HOST_THEME_ATTRIBUTES, isCanvasDeleteTarget, mea
 import { isCanvasKey } from '../../components/FlowNodeCard';
 import { resolveWorkspaceConnectTools } from '../../components/FlowsStudioWorkspace';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { computeAutoLayout, estimateNodeHeight, insertNodeIntoFlow, isValidPortConnection, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, type StudioGraphNode } from '../graph';
+import { rectsOverlap, stepObstacles } from '../edge-layout';
+import { computeAutoLayout, estimateNodeHeight, getOutputPortsForNode, insertNodeIntoFlow, isValidPortConnection, LAYER_SPACING_X, listOpenOutputPorts, reactFlowToFlow, resolveNonOverlappingPosition, roundCoordinate, STEP_FOOTPRINT_HEIGHT, STEP_FOOTPRINT_WIDTH, type StudioGraphNode } from '../graph';
 import {
   createTemplateCopy,
   nextTemplateCopySlug,
@@ -264,7 +265,7 @@ describe('contextual node insertion', () => {
     expect(result.flow.edges).toContainEqual({ from: 'done', port: 'out', to: 'notify' });
     expect(result.flow.nodes.map(node => node.id)).toEqual(['check', 'done', 'notify']);
     const positions = result.flow.ui?.positions as Record<string, { x: number; y: number }>;
-    expect(positions.notify).toEqual({ x: before.done!.x + 380, y: before.done!.y });
+    expect(positions.notify).toEqual({ x: before.done!.x + LAYER_SPACING_X, y: before.done!.y });
     expect(positions.done).toEqual(before.done);
   });
 
@@ -626,8 +627,8 @@ describe('editor layout and canvas theme CSS', () => {
   it('styles the floating inspector, path highlight and branch pills', () => {
     expect(css).toMatch(/\.studio-inspector\.is-floating \{[^}]*border-radius: var\(--ds-radius-lg\);[^}]*overflow: hidden;/);
     expect(css).toMatch(/\.studio-inspector-body \{[^}]*min-height: 0;[^}]*overflow-y: auto;/);
-    expect(css).toMatch(/\.studio-flow-node\.is-on-path \{[^}]*border-color: var\(--studio-accent\);/);
-    expect(css).toMatch(/\.studio-flow-node\.is-path-failed \{[^}]*border-color: var\(--studio-status-error\);/);
+    expect(css).toMatch(/\.studio-flow-node\.is-on-path \.studio-node-tile \{[^}]*border-color: var\(--studio-accent\);/);
+    expect(css).toMatch(/\.studio-flow-node\.is-path-failed \.studio-node-tile \{[^}]*border-color: var\(--studio-status-error\);/);
     expect(css).toContain('.studio-branch-pill.is-true');
     expect(css).toContain('.studio-branch-pill.is-false');
   });
@@ -644,11 +645,12 @@ describe('editor layout and canvas theme CSS', () => {
     expect(narrow).toMatch(/\.studio-workbench > \.studio-inspector\.is-floating \{[^}]*position: static;[^}]*max-height: 55%;/);
   });
 
-  it('anchors the Test workflow button inside the canvas so it rides above the dry-run dock', () => {
+  it('anchors the canvas controls inside the positioned canvas', () => {
     expect(css).toMatch(/\.studio-canvas \{[^}]*position: relative;/);
     const canvas = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
-    expect(canvas).toContain('color="var(--studio-canvas-dot)"');
-    expect(canvas).toMatch(/<\/ReactFlow>\s*\{overlay\}\s*<\/div>/);
+    expect(canvas).not.toContain('<Background');
+    expect(canvas).toContain('resolveFitViewport(');
+    expect(canvas).toMatch(/<\/ReactFlow>\s*<CanvasControls[\s\S]*?\/>\s*\{overlay\}\s*<\/div>/);
   });
 });
 
@@ -754,7 +756,7 @@ describe('round 2 review regressions', () => {
 
   it('keeps the shared mobile action bar clearance under the editor', () => {
     const css = readFileSync(new URL('../../studio.css', import.meta.url), 'utf8');
-    const desktop = css.slice(css.indexOf('@media (min-width: 48.0625rem) {'));
+    const desktop = css.slice(css.indexOf('@media (min-width: 48.0625rem) {\n  .aui-frame:has'));
     expect(desktop).toMatch(/^@media \(min-width: 48\.0625rem\) \{\s*\.aui-frame:has\(\.studio-frame-body > \.studio-workspace\) \.aui-frame__main \{\s*padding: 0;/);
     const mobile = css.slice(css.indexOf('@media (max-width: 48rem) {'));
     expect(mobile).toMatch(/\.aui-frame__main \{\s*padding-top: 0;\s*padding-right: 0;\s*padding-left: 0;\s*\}/);
@@ -843,8 +845,9 @@ describe('round 3 review regressions', () => {
     expect(workspace).toContain('testRunActive={dryRunMatchesDraft}');
     expect(workspace).toContain('testRunStale={isDryRunStale(Boolean(dryRun), dryRunMatchesDraft)}');
     expect(workspace).toContain('onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}');
-    const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
-    expect(inspector).toContain('Workflow changed since last test');
+    const results = readFileSync(new URL('../../components/TestResultsPanel.tsx', import.meta.url), 'utf8');
+    expect(results).toContain('Workflow changed since last test');
+    expect(workspace).toContain('stale={!dryRunMatchesDraft}');
   });
 
   it('never saves a new draft version when testing an unchanged workflow', () => {
@@ -941,10 +944,13 @@ describe('round 3 review regressions', () => {
     expect(canvas).toContain('runStatus: step?.status');
   });
 
-  it('places a contextual insert below a tall 10-case switch without overlap', () => {
+  it('places a contextual insert beside a tall 10-case switch without overlap', () => {
     const tall = { id: 'route', type: 'switch', cases: switchCases };
     const height = estimateNodeHeight(tall);
-    expect(height).toBe(391);
+    expect(height).toBe(STEP_FOOTPRINT_HEIGHT);
+    const ports = getOutputPortsForNode(tall);
+    expect(ports).toEqual([...switchCases.map(entry => entry.port), 'default']);
+    const routeX = 380 + LAYER_SPACING_X;
     const flow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'tall',
@@ -952,22 +958,25 @@ describe('round 3 review regressions', () => {
       trigger: { id: 'start', type: 'manual' },
       nodes: [{ id: 'prep', type: 'noop' }, tall],
       edges: [{ from: 'start', port: 'out', to: 'prep' }],
-      ui: { positions: { start: { x: 0, y: 0 }, prep: { x: 380, y: 0 }, route: { x: 760, y: 0 } } },
+      ui: { positions: { start: { x: 0, y: 0 }, prep: { x: 380, y: 0 }, route: { x: routeX, y: 0 } } },
     };
     const result = insertNodeIntoFlow(flow, { id: 'next', type: 'noop' }, { source: { nodeId: 'prep', port: 'out' } });
-    const position = (result.flow.ui?.positions as Record<string, { x: number; y: number }>).next!;
+    const positions = result.flow.ui?.positions as Record<string, { x: number; y: number }>;
+    const position = positions.next!;
     expect(result.connected).toBe(true);
-    expect(position.x).toBe(760);
-    expect(position.y).toBeGreaterThanOrEqual(391 + 40);
-    expect(position.y).toBeGreaterThanOrEqual(height + 40);
+    expect(position.x).toBe(routeX);
+    expect(positions.route).toEqual({ x: routeX, y: 0 });
+    const placed = stepObstacles(position, 'right');
+    const switchRects = stepObstacles(positions.route!, 'right');
+    expect(placed.some(rect => switchRects.some(other => rectsOverlap(rect, other)))).toBe(false);
   });
 
-  it('docks the picker on narrow screens and resets the rail and Test CTA offsets', () => {
+  it('docks the picker on narrow screens and keeps no rail or bottom test buttons', () => {
     const css = readFileSync(new URL('../../studio.css', import.meta.url), 'utf8');
     const narrow = css.slice(css.indexOf('@media (max-width: 48rem)'));
     expect(narrow).toMatch(/\.studio-stage\.has-drawer > \.studio-picker \{[^}]*position: static;[^}]*width: 100%;[^}]*max-height: 60dvh;[^}]*box-shadow: none;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer \.studio-tool-rail \{\s*right: 1rem;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer \.studio-stage-cta \{\s*left: 50%;\s*transform: translateX\(-50%\);/);
+    expect(css).not.toContain('studio-tool-rail');
+    expect(css).not.toContain('studio-stage-cta');
   });
 
   it('follows the host color scheme when no Flows frame provides one', () => {
@@ -1134,10 +1143,9 @@ describe('round 4 review regressions', () => {
     expect(view.edgeOnPath({ source: 'prep', target: 'pause', port: 'out' })).toBe(true);
   });
 
-  it('offsets the tool rail past the overlaid inspector at tablet widths', () => {
-    const tablet = sliceBetween(css, '@media (min-width: 48.0625rem) and (max-width: 64rem) {', '@media (max-width: 48rem)');
-    expect(tablet).toMatch(/\.studio-workbench\.has-side-panel \{\s*--panel-width: [^;]+;/);
-    expect(tablet).toMatch(/\.studio-workbench\.has-side-panel \.studio-tool-rail \{\s*right: calc\(var\(--panel-width\) \+ 16px\);/);
+  it('floats one panel over the canvas instead of offsetting a tool rail at tablet widths', () => {
+    expect(css).not.toContain('--panel-width');
+    expect(css).toMatch(/@media \(min-width: 48\.0625rem\) \{\s*\.studio-workbench > \.studio-inspector,/);
     expect(workspace).toContain("studio-workbench${showSidePanel && !showPicker ? ' has-side-panel' : ''}");
   });
 
@@ -1158,32 +1166,29 @@ describe('round 4 review regressions', () => {
     const unsummarized = resolveTestResultsView({ steps: [], runStatus: 'failed', active: true, stale: false, step: undefined, isTrigger: true });
     expect(unsummarized.kind === 'failed-before-execution' && unsummarized.errorSummary).toBe('The test run failed before any step ran.');
     expect(resolveTestResultsView({ steps: [], runStatus: 'succeeded', active: true, stale: false, step: undefined, isTrigger: true }).kind).toBe('trigger-start');
-    const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
-    expect(inspector).toContain("view.kind === 'failed-before-execution'");
-    expect(inspector).toContain('<span>{view.errorSummary}</span>');
+    const results = readFileSync(new URL('../../components/TestResultsPanel.tsx', import.meta.url), 'utf8');
+    expect(results).toContain('Test run failed before any step ran. {run.errorSummary}');
     expect(workspace).toContain('testRunStatus={dryRun?.status}');
     expect(workspace).toContain('testRunErrorSummary={dryRun?.errorSummary}');
   });
 
-  it('keeps the selection stroke on executed and failed condition hexagons', () => {
-    const selected = css.indexOf(
-      '.studio-flow-node.is-shape-check.is-selected .studio-check-outline polygon,\n.studio-flow-node.is-shape-check.is-selected.is-on-path',
-    );
-    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-on-path .studio-check-outline polygon {'));
-    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-path-failed .studio-check-outline polygon {'));
+  it('keeps the selection ring on executed and failed condition hexagons', () => {
+    const selected = css.indexOf('.studio-flow-node.is-shape-check.is-selected .studio-check-ring {');
+    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check:is(.is-state-done, .is-on-path) .studio-check-shape {'));
+    expect(selected).toBeGreaterThan(css.indexOf('.studio-flow-node.is-shape-check.is-state-failed .studio-check-shape {'));
     const rule = css.slice(selected, css.indexOf('}', selected));
-    expect(rule).toContain('.studio-flow-node.is-shape-check.is-selected.is-path-failed .studio-check-outline polygon');
-    expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 3;\s*filter: drop-shadow/);
+    expect(rule).toMatch(/stroke: var\(--studio-node-selected\);\s*stroke-width: 2;/);
   });
 });
 
 describe('round 5 review regressions', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-  it('marks the picker, inspector and dry-run drawer as nokey so canvas Backspace and Delete stay out', () => {
+  it('marks the picker, inspector, Check panel and canvas controls as nokey so canvas Backspace and Delete stay out', () => {
     expect(read('../../components/NodePalette.tsx')).toContain('className="studio-picker nokey"');
     expect(read('../../components/NodeInspector.tsx')).toContain('className="studio-inspector studio-panel is-floating nokey"');
-    expect(read('../../components/DryRunDrawer.tsx')).toContain('className="studio-inspector-section nokey"');
+    expect(read('../../components/CheckPanel.tsx')).toContain('className="studio-inspector studio-panel studio-check-panel is-floating nokey"');
+    expect(read('../../components/FlowCanvas.tsx')).toContain('className="studio-canvas-controls nokey"');
   });
 
   it('refuses historical highlighting and pinning for runs whose steps were not recorded for this flow', () => {
@@ -1270,10 +1275,9 @@ describe('round 5 review regressions', () => {
     expect(pinFeedbackKey({ runKey: 'run-2', stepIndex: 2, nodeId: 'each_body' })).not.toBe(first);
     expect(pinFeedbackKey({ runKey: 'run-1', stepIndex: 2, nodeId: 'other' })).not.toBe(first);
     expect(pinFeedbackKey({ runKey: 'run-1', stepIndex: null, nodeId: 'each_body' })).toBe('run-1:latest:each_body');
-    const inspector = read('../../components/NodeInspector.tsx');
-    expect(inspector).toContain('const visiblePinState = pinState?.key === feedbackKey ? pinState : null;');
-    expect(inspector).toContain('feedbackKey={testFeedbackKey}');
-    expect(read('../../components/FlowsStudioWorkspace.tsx')).toContain('testRunId={dryRun?.id}');
+    const results = read('../../components/TestResultsPanel.tsx');
+    expect(results).toContain("const pinKey = `${run?.id ?? ''}:${activeIndex ?? ''}`;");
+    expect(results).toContain('const visiblePinState = pinState?.key === pinKey ? pinState : null;');
   });
 
   it('puts the trigger on path after a successful trigger-only test run', () => {
@@ -1353,14 +1357,15 @@ describe('Codex round 6 regressions', () => {
   });
 
   it('keeps canvas keyboard shortcuts away from add-next buttons, the tool rail and the Test CTA', () => {
-    const card = read('../../components/FlowNodeCard.tsx');
-    expect(card).toContain('className="studio-node-add nodrag nopan nokey"');
-    expect(card).toMatch(/onKeyDown=\{event => \{\s*if \(isCanvasKey\(event\.key\)\) event\.stopPropagation\(\);/);
+    const edge = read('../../components/FlowEdge.tsx');
+    expect(edge).toContain('className="studio-edge-plus nodrag nopan nokey"');
+    expect(edge).toMatch(/function stopCanvasKeys\(event: KeyboardEvent<HTMLButtonElement>\) \{\s*if \(isCanvasKey\(event\.key\)\) event\.stopPropagation\(\);/);
+    expect(edge).toContain('onKeyDown={stopCanvasKeys}');
     for (const key of ['Enter', ' ', 'ArrowLeft', 'ArrowDown', 'Backspace', 'Delete']) expect(isCanvasKey(key)).toBe(true);
     for (const key of ['Tab', 'Escape', 'a']) expect(isCanvasKey(key)).toBe(false);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<div className="studio-tool-rail nokey" role="toolbar"');
-    expect(workspace).toContain('<div className="studio-stage-cta nokey">');
+    expect(workspace).toContain('<header className="studio-editor-bar nokey">');
+    expect(read('../../components/FlowCanvas.tsx')).toContain('<div className="studio-canvas-controls nokey" role="toolbar"');
   });
 
   it('offers no contextual next step from a stop_and_error node unless its error strategy continues or routes', () => {
@@ -1416,11 +1421,11 @@ describe('Codex round 6 regressions', () => {
     expect(isEdgeOnPath(hold, { source: 'hold', target: 'end', port: 'timeout' })).toBe(false);
   });
 
-  it('keeps at least 240px of canvas on narrow screens and hides the dry-run dock while the picker is open', () => {
+  it('keeps at least 240px of canvas on narrow screens and has no dry-run dock under it', () => {
     const css = read('../../studio.css');
     const narrow = css.slice(css.indexOf('@media (max-width: 48rem)'));
     expect(narrow).toMatch(/\.studio-stage > \.studio-canvas \{\s*flex: 1 0 240px;\s*min-height: 240px;/);
-    expect(narrow).toMatch(/\.studio-stage\.has-drawer > \.studio-dryrun-dock \{\s*display: none;/);
+    expect(css).not.toContain('studio-dryrun-dock');
   });
 
   it('lets the nearest explicit ancestor theme win on a frameless canvas', () => {
@@ -1440,7 +1445,7 @@ describe('Codex round 6 regressions', () => {
 
   it('keeps Flow settings mounted but hidden while the picker is open so Escape can restore focus', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>');
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
     const openPicker = workspace.slice(workspace.indexOf('const openPicker = useCallback('), workspace.indexOf('const tabRef = useRef(tab);'));
     expect(openPicker).not.toContain('setSettingsOpen(false)');
   });
@@ -1547,8 +1552,8 @@ describe('Codex round 7 regressions', () => {
 
   it('keeps Backspace and Delete inside the sticky note and Flow settings panels', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Sticky note settings" hidden={showPicker}>');
-    expect(workspace).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Flow settings" hidden={showPicker}>');
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Sticky note settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
     expect(workspace).not.toMatch(/className="studio-inspector studio-panel" aria-label=/);
   });
 
@@ -1614,7 +1619,7 @@ describe('Codex round 7 regressions', () => {
     const result = resolveNonOverlappingPosition({ x: 0, y: 0 }, taken);
     expect(result.x).toBeGreaterThan(0);
     expect(result.y).toBe(0);
-    const overlaps = taken.some(box => result.x < box.x + 280 && result.x + 280 > box.x && result.y < box.y + 180 && result.y + 180 > box.y);
+    const overlaps = taken.some(box => result.x < box.x + STEP_FOOTPRINT_WIDTH && result.x + STEP_FOOTPRINT_WIDTH > box.x && result.y < box.y + STEP_FOOTPRINT_HEIGHT && result.y + STEP_FOOTPRINT_HEIGHT > box.y);
     expect(overlaps).toBe(false);
   });
 });
@@ -1980,8 +1985,7 @@ describe('Codex round 9 regressions', () => {
     };
     expect(await notice(async () => { commitLocalPin({ flow, nodeId: '__proto__', payload: {}, ledger }); })).toBe('Reserved node ID');
 
-    expect(read('../../components/DryRunDrawer.tsx')).toMatch(/try \{\s*await onPinOutput\(detail\.nodeId, detail\.output\);\s*setPinNotice\(`Pinned output for \$\{detail\.nodeId\}\.`\);\s*\} catch \(reason\) \{\s*setPinNotice\(reason instanceof Error \? reason\.message/);
-    expect(read('../../components/NodeInspector.tsx')).toMatch(/try \{\s*await onPinOutput\(node\.id, step\.output\);\s*setPinState\(\{ key, status: 'saved', valueKey: pinValueKey\(step\.output\) \}\);\s*\} catch \(reason\) \{\s*setPinState\(\{\s*key,\s*status: 'error',/);
+    expect(read('../../components/TestResultsPanel.tsx')).toMatch(/try \{\s*await onPinOutput\(nodeId, output\);\s*setPinState\(\{ key: pinKey, status: 'saved', valueKey: pinValueKey\(output\) \}\);\s*\} catch \(reason\) \{\s*setPinState\(\{ key: pinKey, status: 'error', message: reason instanceof Error \? reason\.message/);
     expect(read('../../components/RunInspector.tsx')).toMatch(/try \{\s*await onPinOutput\(step\.nodeId, step\.output\);\s*setPinNotice\(`Pinned output for \$\{step\.nodeId\}\.`\);\s*\} catch \(reason\) \{\s*setError\(/);
     expect(read('../../components/PinDataPanel.tsx')).toMatch(/if \(onCommitPin\) \{\s*await onCommitPin\(node\.id, parsed\);/);
     expect(read('../../components/NodeInspector.tsx')).not.toMatch(/onCommitPin\([^)]*\)\.catch\(/);
@@ -2018,8 +2022,8 @@ describe('Codex round 9 regressions', () => {
     expect(palette).toMatch(/useEffect\(\(\) => \{\s*const active = document\.activeElement;\s*previousFocusRef\.current = resolvePickerOpener\([\s\S]*?searchRef\.current\?\.focus\(\);\s*\}, \[focusToken\]\);/);
     expect(palette).toMatch(/const previous = previousFocusRef\.current;[\s\S]*?if \(previous\?\.isConnected && focusLost\) previous\.focus\(\);/);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource \} = \{\}\) => \{\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
-    expect(workspace).toContain('onAddNext={tab === \'editor\' ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}');
+    expect(workspace).toMatch(/const openPicker = useCallback\(\s*\(options: \{ source\?: PendingNodeSource; returnFocusKey\?: string \} = \{\}\) => \{\s*if \(jsonDirtyRef\.current\) \{\s*setErrorMessage\(JSON_BLOCK_MESSAGE\);\s*return;\s*\}\s*pickerReturnKeyRef\.current = options\.returnFocusKey \?\? null;\s*setPendingSource\(options\.source \?\? null\);\s*setPickerOpen\(true\);\s*setCopilotOpen\(false\);\s*setPickerFocusToken\(token => token \+ 1\);/);
+    expect(workspace).toContain('onAddNext={tab === \'editor\' && !jsonDirty ? (nodeId, port, splice, returnFocusKey) => openPicker({ source: { nodeId, port, ...splice }, ...(returnFocusKey ? { returnFocusKey } : {}) }) : undefined}');
   });
 
   it('gives dimmed edges at least 3:1 contrast against the canvas in light and dark themes', () => {
@@ -2058,8 +2062,8 @@ describe('Codex round 9 regressions', () => {
     expect(contrast('#70707a', '#1c1c21')).toBeCloseTo(3.46, 2);
     const dimmed = css.match(/\.studio-edge-dimmed:not\(\.selected\):not\(:focus-visible\) \.react-flow__edge-path \{[^}]*\}/)?.[0] ?? '';
     expect(dimmed).toContain('stroke: var(--studio-edge-dimmed);');
-    expect(dimmed).toContain('stroke-width: 1;');
-    expect(dimmed).toContain('stroke-dasharray: 4 3;');
+    expect(dimmed).toContain('stroke-width: 1.25;');
+    expect(dimmed).not.toContain('stroke-dasharray');
     expect(dimmed).toContain('opacity: 1;');
     expect(dimmed).not.toContain('opacity: 0.45');
     const dimmedLabel = css.match(/\.studio-edge-dimmed \.react-flow__edge-text \{[^}]*\}/)?.[0] ?? '';
@@ -2377,7 +2381,7 @@ describe('Codex round 10 regressions', () => {
     expect(isCanvasKey('Backspace')).toBe(true);
     expect(isCanvasKey('Delete')).toBe(true);
     const copilot = read('../../components/CopilotPanel.tsx');
-    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot">');
+    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? \'\' : undefined}>');
     for (const file of ['FlowsStudioWorkspace', 'CopilotPanel', 'RunInspector', 'NodeInspector', 'NodePalette']) {
       const source = read(`../../components/${file}.tsx`);
       const asides = [...source.matchAll(/<aside\b[^>]*className="([^"]*)"/g)].map(match => match[1]!);
@@ -2442,7 +2446,7 @@ describe('Codex round 10 regressions', () => {
     expect(read('../../components/NodeInspector.tsx')).toContain("{pathState === 'cancelled' && <span className=\"studio-path-badge is-cancelled\">Cancelled</span>}");
     expect(read('../../components/FlowNodeCard.tsx')).toMatch(/data\.pathState === 'cancelled'\s*\?\s*' is-path-cancelled'/);
     const css = read('../../studio.css');
-    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \{[^}]*border-style: dashed;/);
+    expect(css).toMatch(/\.studio-flow-node\.is-path-cancelled \.studio-node-tile \{[^}]*border-style: solid;/);
     expect(css).toMatch(/\.studio-path-badge\.is-cancelled \{[^}]*color: var\(--studio-status-warn\);/);
     expect(css).toMatch(/\.studio-node-status\.is-cancelled \{/);
     expect(read('../../../../../DESIGN.md')).toContain('`Cancelled`');
@@ -2710,13 +2714,14 @@ describe('Codex round 11 regressions', () => {
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: true })).toEqual(['Backspace', 'Delete']);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: false })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('onFocus={event => setCanvasFocused(isCanvasDeleteTarget(event.target, event.currentTarget))}');
+    expect(source).toContain('onFocus={handleCanvasFocus}');
+    expect(source).toContain('setCanvasFocused(isCanvasDeleteTarget(event.target, canvas));');
     expect(source).toContain('onBlur={event => setCanvasFocused(isCanvasDeleteTarget(event.relatedTarget as Element | null, event.currentTarget))}');
     expect(source).toContain(`const NON_CANVAS_KEY_TARGET = '.nokey, .react-flow__controls, input, textarea, select, [contenteditable="true"], [contenteditable=""]';`);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<header className="studio-toolbar nokey">');
+    expect(workspace).toContain('<header className="studio-editor-bar nokey">');
     expect(workspace).toContain("className={errorMessage ? 'studio-banner is-error nokey' : 'studio-banner nokey'}");
-    expect(workspace.match(/<div className="studio-banner nokey" role="status">/g) ?? []).toHaveLength(2);
+    expect(workspace.match(/<div className="studio-banner nokey" role="status">/g) ?? []).toHaveLength(3);
   });
 
   it('centers a new node and its + handle in the canvas area left of a tablet overlay', () => {
@@ -3158,7 +3163,7 @@ describe('Codex round 12 regressions', () => {
     ).toEqual([{ nodeId: 'fetch', payload: null }]);
 
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/const commitFlow = useCallback\(\(candidate: StudioFlow, options\?: \{ preserveJsonDraft\?: boolean \}\) => \{\s*const next = pruneOrphanPins\(candidate\);/);
+    expect(workspace).toMatch(/const commitFlow = useCallback\(\(candidate: StudioFlow, options\?: \{ preserveJsonDraft\?: boolean; applyingJson\?: boolean \}\) => \{[\s\S]*?const next = pruneOrphanPins\(candidate\);/);
     expect(workspace).toContain('...listOrphanPinIds(afterLocalPrune)');
   });
 
@@ -3205,7 +3210,7 @@ describe('Codex round 12 regressions', () => {
     expect(isCanvasDeleteTarget(node, canvas)).toBe(true);
     expect(resolveDeleteKeyCode({ editable: true, interactiveDelete: true, canvasFocused: isCanvasDeleteTarget(zoomIn, canvas) })).toBeNull();
     const source = read('../../components/FlowCanvas.tsx');
-    expect(source).toContain('<Controls className="nokey" />');
+    expect(source).toContain('<div className="studio-canvas-controls nokey" role="toolbar" aria-label="Canvas controls">');
     expect(source).toContain("'.nokey, .react-flow__controls, ");
   });
 
@@ -3222,9 +3227,10 @@ describe('Codex round 12 regressions', () => {
     history = pushHistory(history, applyLocalPin(history.present, 'fetch', { status: 500 }));
     expect(pinConfirmationVisible(confirmation, currentKey(history.present))).toBe(false);
     expect(pinConfirmationVisible({ status: 'saving' }, currentKey(history.present))).toBe(false);
-    const inspector = read('../../components/NodeInspector.tsx');
-    expect(inspector).toContain('{pinConfirmationVisible(visiblePinState, pinnedValueKey) && <span className="studio-muted">Pinned as test data.</span>}');
-    expect(inspector).toContain('pinnedValueKey={flow.pinData && Object.hasOwn(flow.pinData, node.id) ? pinValueKey(flow.pinData[node.id]) : null}');
+    const results = read('../../components/TestResultsPanel.tsx');
+    expect(results).toContain('{pinConfirmationVisible(visiblePinState, pinnedValueKey(step.nodeId)) && (');
+    expect(results).toContain('pinnedData && Object.hasOwn(pinnedData, nodeId) ? pinValueKey(pinnedData[nodeId]) : null');
+    expect(read('../../components/FlowsStudioWorkspace.tsx')).toContain('pinnedData={flow.pinData}');
   });
 
   it('wraps a long name inside its row in the list of automations', () => {
@@ -3265,7 +3271,7 @@ describe('Codex round 12 regressions', () => {
     expect(updateTabBody).toContain('setSettingsOpen(false);');
     const addBody = workspace.slice(workspace.indexOf('function addPaletteItem('), workspace.indexOf('function addDropItem('));
     expect(addBody).toContain('setSettingsOpen(false);');
-    const jumpBody = workspace.slice(workspace.indexOf('function jumpToFirstFinding('), workspace.indexOf('async function handleSaveDraft('));
-    expect(jumpBody.indexOf('setSettingsOpen(false);')).toBeGreaterThan(-1);
+    const checkBody = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
+    expect(checkBody.indexOf('setSettingsOpen(false);')).toBeGreaterThan(-1);
   });
 });

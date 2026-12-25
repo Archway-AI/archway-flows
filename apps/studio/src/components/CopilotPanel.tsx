@@ -148,7 +148,7 @@ export function CopilotPanel({
   const isStale = Boolean(draftState && draftState.sourceFingerprint !== flowFingerprint);
 
   return (
-    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot">
+    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? '' : undefined}>
       {!inFrame && (
         <div className="studio-panel-header">
           <div>
@@ -300,7 +300,7 @@ export function CopilotPanel({
           )}
           {hasUnappliedJson && (
             <p className="studio-help" role="status">
-              Apply or discard pending raw JSON edits before applying a Copilot draft.
+              Apply or discard your JSON first.
             </p>
           )}
           {isStale && (

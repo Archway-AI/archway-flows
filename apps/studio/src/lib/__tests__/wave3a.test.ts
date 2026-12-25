@@ -693,7 +693,7 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(dialogSrc).toContain('from an OpenAPI file');
     expect(directorySrc).toContain('<ImportFlowModal');
     expect(workspaceSrc).toContain('<ImportFlowModal');
-    expect(workspaceSrc).toContain('Test with custom input');
+    expect(workspaceSrc).toContain('onOpenCustomData={() => setTriggerTesterOpen(true)}');
     expect(workspaceSrc).toContain('<TriggerTesterModal');
     expect(triggerModalSrc).toContain('Run dry-run with payload');
     expect(triggerModalSrc).toContain('Pin as trigger fixture');

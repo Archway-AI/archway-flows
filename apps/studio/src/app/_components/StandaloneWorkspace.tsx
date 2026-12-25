@@ -1,9 +1,10 @@
 'use client';
 
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlowsStudioWorkspace, type StudioQueryState } from '../../components/FlowsStudioWorkspace';
 import { getStudioDataSource } from '../../lib/studio-data-source';
+import { applyQueryChange } from '../../lib/workspace-guards';
 import type { StudioFlow } from '../../lib/types';
 
 export function StandaloneWorkspace({
@@ -44,16 +45,19 @@ export function StandaloneWorkspace({
     };
   }, [slug, attempt, dataSource]);
 
+  const searchRef = useRef(params.toString());
+  const paramsKey = params.toString();
+  useEffect(() => {
+    searchRef.current = paramsKey;
+  }, [paramsKey]);
+
   const handleQueryChange = useCallback(
     (query: Partial<StudioQueryState>) => {
-      const next = new URLSearchParams(params.toString());
-      for (const [key, value] of Object.entries(query)) {
-        if (value) next.set(key, String(value));
-        else next.delete(key);
-      }
+      const next = applyQueryChange(searchRef.current, query);
+      searchRef.current = next.toString();
       router.replace(`${pathname}${next.size ? `?${next}` : ''}`, { scroll: false });
     },
-    [params, pathname, router],
+    [pathname, router],
   );
 
   if (error) {
