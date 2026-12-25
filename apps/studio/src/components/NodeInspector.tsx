@@ -1,7 +1,8 @@
 'use client';
 
-import { AlertCircle, AlertTriangle, ExternalLink, LoaderCircle, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { handlePanelEscape } from '../lib/menu-keys';
+import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   WEBHOOK_PROVIDERS,
@@ -14,11 +15,10 @@ import { scopedToolObservationKey } from '../lib/upstream-schema';
 import { buildConnectPollTriggerNode, buildPollArgsSchema, inferPollToolConfig, isPollableConnectTool, sanitizePollArgs } from '../lib/poll-config';
 import {
   applyCodeInputEdit,
-  applyFilterDraftEdit,
   getFilterFieldKey,
   isCodeInputExpr,
   resolveCodeInputView,
-  resolveFilterDraftView,
+  switchCaseDraftKey,
   switchCodeInputMode,
   type CodeInputDraftEntry,
   type CodeInputModeCache,
@@ -54,13 +54,23 @@ import { computeUpstreamPaths, upstreamIds } from '../lib/upstream-schema';
 import {
   buildHoldUntilPreviewPayload,
   buildPreviewContext,
-  previewFilter,
   useBrowserWasmKernel,
 } from '../lib/wasm-preview';
+import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, type ConditionPlace, type FilterDraftEntry } from '../lib/condition-builder';
 import { handleTablistKeyDown } from '../lib/tabs';
-import { computeStepTestSignature, formatStepDuration, formatStepOutput, latestStepByNode, pinConfirmationVisible, pinFeedbackKey, pinValueKey, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan, type TestResultsView } from '../lib/test-path';
+import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
+import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
+import { applyRunMode, shouldShowRunMode } from '../lib/run-mode';
+import { ReentryPolicyField } from './ReentryPolicyField';
+import { GoesToList } from './GoesToList';
+import { buildGoesToRows, removeLineTo } from '../lib/goes-to';
+import { offersReentryPolicy, type ReentryDraftEntry } from '../lib/reentry-policy';
+import { RunModeField } from './RunModeField';
+import { StepMetricsPanel } from './StepMetricsPanel';
+import { TriggerAnomalyChart } from './TriggerAnomalyChart';
 import { PinDataPanel } from './PinDataPanel';
+import { ConditionBuilder } from './ConditionBuilder';
 import { ExpressionEditor } from './ExpressionEditor';
 import { SchemaForm, type JsonSchema } from './SchemaForm';
 
@@ -95,8 +105,10 @@ interface NodeInspectorProps {
   onCodeInputDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
   codeInputModes?: Record<string, CodeInputModeCache>;
   onCodeInputModesChange?: Dispatch<SetStateAction<Record<string, CodeInputModeCache>>>;
-  filterDrafts?: Record<string, CodeInputDraftEntry>;
-  onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, CodeInputDraftEntry>>>;
+  filterDrafts?: Record<string, FilterDraftEntry>;
+  onFilterDraftsChange?: Dispatch<SetStateAction<Record<string, FilterDraftEntry>>>;
+  reentryDrafts?: Record<string, ReentryDraftEntry>;
+  onReentryDraftsChange?: Dispatch<SetStateAction<Record<string, ReentryDraftEntry>>>;
   onCommitPin?: (nodeId: string, payload: unknown | null) => Promise<void>;
   prepareStepTest?: () => StepTestPlan;
   onChange: (node: StudioNode) => void;
@@ -107,160 +119,21 @@ interface NodeInspectorProps {
   testRunActive?: boolean;
   testRunStale?: boolean;
   testRunStatus?: string;
-  testRunId?: string;
   testRunErrorSummary?: string;
-  testBusy?: boolean;
   hidden?: boolean;
-  onTestWorkflow?: () => void;
-  onPinOutput?: (nodeId: string, output: unknown) => Promise<void>;
+  tab?: InspectorTab;
+  onTabChange?: (tab: InspectorTab) => void;
+  testResults?: ReactNode;
+  stepTitle?: string;
+  onOpenFlowSettings?: (() => void) | undefined;
+  numbers?: NumbersState;
 }
 
-type InspectorTab = 'configuration' | 'results';
+const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
 
-const INSPECTOR_TABS: readonly InspectorTab[] = ['configuration', 'results'];
+export type InspectorTab = 'setup' | 'results';
 
-function NodeTestResults({
-  node,
-  view,
-  feedbackKey,
-  testBusy,
-  pinnedValueKey,
-  onTestWorkflow,
-  onPinOutput,
-}: {
-  node: StudioNode;
-  view: TestResultsView;
-  feedbackKey: string;
-  testBusy: boolean;
-  pinnedValueKey: string | null;
-  onTestWorkflow?: () => void;
-  onPinOutput?: (nodeId: string, output: unknown) => Promise<void>;
-}) {
-  const [pinState, setPinState] = useState<{ key: string; status: 'saving' | 'saved' | 'error'; message?: string; valueKey?: string } | null>(null);
-  const visiblePinState = pinState?.key === feedbackKey ? pinState : null;
-  const pinned = pinnedValueKey !== null;
-
-  if (view.kind === 'idle') {
-    const testRunStale = view.stale;
-    return (
-      <section className="studio-inspector-section studio-test-empty" aria-label="Test results">
-        <h3>{testRunStale ? 'Workflow changed since last test' : 'No test results yet'}</h3>
-        <p className="studio-muted">
-          {testRunStale
-            ? 'Those results came from an earlier version of this workflow. Test again to see what this step receives and returns now.'
-            : 'Test the workflow to see what this step receives and returns.'}
-        </p>
-        {onTestWorkflow && (
-          <button
-            type="button"
-            className="studio-button studio-primary"
-            disabled={testBusy}
-            aria-busy={testBusy}
-            onClick={onTestWorkflow}
-          >
-            {testBusy ? <LoaderCircle size={14} className="studio-spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-            <span>{testBusy ? 'Testing workflow…' : 'Test workflow'}</span>
-          </button>
-        )}
-      </section>
-    );
-  }
-
-  if (view.kind === 'failed-before-execution') {
-    return (
-      <section className="studio-inspector-section studio-test-results" aria-label="Test results">
-        <div className="studio-test-meta">
-          <span className="studio-node-status is-failed mono">failed</span>
-        </div>
-        <h3>Test run failed before any step ran</h3>
-        <p className="studio-test-error" role="alert">
-          <AlertCircle size={14} aria-hidden="true" />
-          <span>{view.errorSummary}</span>
-        </p>
-      </section>
-    );
-  }
-
-  if (view.kind === 'trigger-start') {
-    return (
-      <section className="studio-inspector-section studio-test-empty" aria-label="Test results">
-        <h3>Started the test run</h3>
-        <p className="studio-muted">The trigger supplied the test payload. Select a later step to see what it received and returned.</p>
-      </section>
-    );
-  }
-
-  if (view.kind === 'not-reached') {
-    return (
-      <section className="studio-inspector-section studio-test-empty" aria-label="Test results">
-        <h3>Not reached</h3>
-        <p className="studio-muted">The last test run took a different path, so this step did not run.</p>
-      </section>
-    );
-  }
-
-  const step = view.step;
-  const outputText = formatStepOutput(step.output);
-  const stepDuration = formatStepDuration(step);
-  const canPin = Boolean(onPinOutput) && step.output !== undefined && step.output !== null;
-
-  async function handlePin() {
-    if (!onPinOutput) return;
-    const key = feedbackKey;
-    setPinState({ key, status: 'saving' });
-    try {
-      await onPinOutput(node.id, step.output);
-      setPinState({ key, status: 'saved', valueKey: pinValueKey(step.output) });
-    } catch (reason) {
-      setPinState({
-        key,
-        status: 'error',
-        message: reason instanceof Error ? reason.message : 'Unable to pin this output.',
-      });
-    }
-  }
-
-  return (
-    <section className="studio-inspector-section studio-test-results" aria-label="Test results">
-      <div className="studio-test-meta">
-        <span className={`studio-node-status is-${step.status} mono`}>{step.status.replaceAll('_', ' ')}</span>
-        {stepDuration && <span className="studio-test-chip mono">{stepDuration}</span>}
-        {step.skippedWrite && <span className="studio-test-chip">Write skipped</span>}
-        {(step.usedPinData || pinned) && <span className="studio-test-chip">Pinned</span>}
-      </div>
-      {step.error && (
-        <p className="studio-test-error" role="alert">
-          <AlertCircle size={14} aria-hidden="true" />
-          <span>{step.error}</span>
-        </p>
-      )}
-      <div className="studio-field">
-        <span className="studio-field-label">Output</span>
-        {outputText ? (
-          <pre className="studio-test-output mono">{outputText}</pre>
-        ) : (
-          <p className="studio-muted">This step returned no output.</p>
-        )}
-        {step.outputTruncated && <p className="studio-muted">Output was truncated for display.</p>}
-      </div>
-      {canPin && (
-        <div className="studio-toolbar-group">
-          <button
-            type="button"
-            className="studio-button"
-            disabled={visiblePinState?.status === 'saving'}
-            onClick={() => void handlePin()}
-          >
-            <Pin size={13} aria-hidden="true" />
-            <span>{visiblePinState?.status === 'saving' ? 'Pinning…' : 'Pin this output'}</span>
-          </button>
-          {pinConfirmationVisible(visiblePinState, pinnedValueKey) && <span className="studio-muted">Pinned as test data.</span>}
-        </div>
-      )}
-      {visiblePinState?.status === 'error' && <p className="studio-test-error">{visiblePinState.message}</p>}
-    </section>
-  );
-}
+const INSPECTOR_TABS: readonly InspectorTab[] = ['setup', 'results'];
 
 export function NodeInspector({
   hidden = false,
@@ -282,6 +155,8 @@ export function NodeInspector({
   onCodeInputModesChange,
   filterDrafts: controlledFilterDrafts,
   onFilterDraftsChange,
+  reentryDrafts: controlledReentryDrafts,
+  onReentryDraftsChange,
   onCommitPin,
   prepareStepTest,
   onChange,
@@ -292,13 +167,17 @@ export function NodeInspector({
   testRunActive = false,
   testRunStale = false,
   testRunStatus,
-  testRunId,
   testRunErrorSummary,
-  testBusy = false,
-  onTestWorkflow,
-  onPinOutput,
+  tab,
+  onTabChange,
+  testResults,
+  stepTitle,
+  onOpenFlowSettings,
+  numbers,
 }: NodeInspectorProps) {
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('configuration');
+  const [localTab, setLocalTab] = useState<InspectorTab>('setup');
+  const inspectorTab = tab ?? localTab;
+  const setInspectorTab = onTabChange ?? setLocalTab;
   const testStep = useMemo(
     () => (selectedTestStep?.nodeId === node.id ? selectedTestStep : latestStepByNode(testSteps).get(node.id)),
     [selectedTestStep, testSteps, node.id],
@@ -317,16 +196,14 @@ export function NodeInspector({
     [testRunActive, testRunStale, testStep, isTrigger, testSteps, testRunStatus, testRunErrorSummary],
   );
   const pathState = testResultsView.pathState;
-  const testFeedbackKey = pinFeedbackKey({
-    runKey: testRunId,
-    stepIndex: testStep ? testSteps.indexOf(testStep) : null,
-    nodeId: node.id,
-  });
+  const offerRunMode = !isTrigger && shouldShowRunMode(node);
+  const goesToRows = useMemo(() => buildGoesToRows(flow, node.id), [flow, node.id]);
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
   const [confirmRepinKey, setConfirmRepinKey] = useState<string | null>(null);
-  const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
+  const [localFilterDrafts, setLocalFilterDrafts] = useState<Record<string, FilterDraftEntry>>({});
+  const [localReentryDrafts, setLocalReentryDrafts] = useState<Record<string, ReentryDraftEntry>>({});
   const [localCodeDrafts, setLocalCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [localCodeInputDrafts, setLocalCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [localCodeInputModes, setLocalCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
@@ -410,6 +287,8 @@ export function NodeInspector({
   const setCodeInputDrafts = onCodeInputDraftsChange ?? setLocalCodeInputDrafts;
   const codeInputModes = controlledCodeInputModes ?? localCodeInputModes;
   const setCodeInputModes = onCodeInputModesChange ?? setLocalCodeInputModes;
+  const reentryDrafts = controlledReentryDrafts ?? localReentryDrafts;
+  const setReentryDrafts = onReentryDraftsChange ?? setLocalReentryDrafts;
   const filterDrafts = controlledFilterDrafts ?? localFilterDrafts;
   const setFilterDrafts = onFilterDraftsChange ?? setLocalFilterDrafts;
 
@@ -455,24 +334,44 @@ export function NodeInspector({
     () => buildPreviewContext(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
     [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
   );
-  const filterFieldKey = getFilterFieldKey(node, isTrigger);
-  const activeFilterValue = filterFieldKey ? node[filterFieldKey] : undefined;
-  const isExprCondition = filterFieldKey === 'condition' && isCodeInputExpr(activeFilterValue);
-  const filterView = filterFieldKey && !isExprCondition
-    ? resolveFilterDraftView(activeFilterValue, filterDrafts[node.id], isTrigger)
-    : null;
-  const activeFilterPreview = useMemo(() => {
-    if (!filterFieldKey || activeFilterValue === undefined || isExprCondition || filterView?.error) return null;
-    const targetContext = isTrigger
-      ? previewBundle.triggerPayload
-      : node.type === 'hold_until'
-        ? buildHoldUntilPreviewPayload(node, previewBundle.triggerPayload, {
-            context: previewBundle.context,
-            pinData: flow.pinData,
-          })
-        : previewBundle.context;
-    return previewFilter(activeFilterValue, targetContext, wasmKernel);
-  }, [filterFieldKey, activeFilterValue, isExprCondition, filterView?.error, isTrigger, node, flow.pinData, previewBundle, wasmKernel]);
+  const filterFieldKey = getFilterFieldKey(node, isTrigger)
+    ?? (isTrigger && TRIGGER_FILTER_TYPES.has(node.type) ? 'filter' : null);
+  const conditionPlace: ConditionPlace | null = isTrigger
+    ? 'trigger'
+    : node.type === 'branch' || node.type === 'switch' || node.type === 'hold_until'
+      ? node.type
+      : null;
+  const pinnedHoldEvent = node.type === 'hold_until' ? flow.pinData?.[node.id] : undefined;
+  const conditionFields = useMemo(() => {
+    if (conditionPlace === 'trigger') {
+      return buildTriggerFilterFields(flow, manifests, runSteps, connectTools, observedSchemas);
+    }
+    if (conditionPlace === 'hold_until') return buildHoldUntilFields(node, manifests, pinnedHoldEvent);
+    return conditionPlace ? buildConditionFields(expressionPaths, conditionPlace) : [];
+  }, [flow, node, manifests, runSteps, connectTools, observedSchemas, expressionPaths, conditionPlace, pinnedHoldEvent]);
+  const conditionPreviewContext = useMemo(() => {
+    const holdEventPinned = node.type === 'hold_until' && Object.hasOwn(flow.pinData ?? {}, node.id);
+    const hasTestData = holdEventPinned
+      || Object.values(previewBundle.sources).some(source => source === 'pinned' || source === 'recorded');
+    if (!hasTestData) return undefined;
+    if (isTrigger) return previewBundle.triggerPayload;
+    if (node.type === 'hold_until') {
+      return buildHoldUntilPreviewPayload(node, previewBundle.triggerPayload, {
+        context: previewBundle.context,
+        pinData: flow.pinData,
+      });
+    }
+    return previewBundle.context;
+  }, [isTrigger, node, flow.pinData, previewBundle]);
+  const commitCondition = (key: string, next: unknown) => {
+    const nextNode: StudioNode = { ...node };
+    if (next === undefined) delete nextNode[key];
+    else nextNode[key] = next;
+    if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
+      delete nextNode.condition;
+    }
+    onChange(nextNode);
+  };
   const schema = match?.inputSchema as JsonSchema | undefined;
   const relevantPickers = useMemo(() => {
     if (match?.pickers && match.pickers.length > 0) return match.pickers;
@@ -517,19 +416,18 @@ export function NodeInspector({
   }
 
   return (
-    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden}>
+    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined} tabIndex={-1}>
       <div className="studio-inspector-head">
         <div className="studio-panel-header studio-inspector-header">
           <div className="studio-inspector-title">
-            <h2>{isTrigger ? 'Trigger settings' : 'Node settings'}</h2>
-            <p className="studio-muted">{node.type.replaceAll('_', ' ')}</p>
+            <h2 tabIndex={-1} data-panel-title>{stepTitle || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
+            <p className="studio-muted">{isTrigger ? 'What starts this flow' : node.type.replaceAll('_', ' ')}</p>
           </div>
           <div className="studio-panel-header-end studio-inspector-header-end">
             {pathState === 'on-path' && <span className="studio-path-badge is-on-path">On path</span>}
             {pathState === 'failed' && <span className="studio-path-badge is-failed">Failed</span>}
             {pathState === 'cancelled' && <span className="studio-path-badge is-cancelled">Cancelled</span>}
             {pathState === 'not-reached' && <span className="studio-path-badge is-not-reached">Not reached</span>}
-            <span className="studio-code-tag studio-inspector-node-id mono" title={node.id}>{node.id}</span>
             {onClose && (
               <button type="button" className="studio-icon-button studio-inspector-close" aria-label="Close inspector" onClick={onClose}>
                 <X size={15} aria-hidden="true" />
@@ -541,20 +439,20 @@ export function NodeInspector({
           <div
             className="studio-segmented"
             role="tablist"
-            aria-label="Inspector view"
+            aria-label="Step panel view"
             onKeyDown={event => handleTablistKeyDown(event, INSPECTOR_TABS, inspectorTab, setInspectorTab)}
           >
             <button
               type="button"
               role="tab"
-              id="studio-inspector-tab-configuration"
-              aria-controls="studio-inspector-panel-configuration"
+              id="studio-inspector-tab-setup"
+              aria-controls="studio-inspector-panel-setup"
               className="studio-segment-btn"
-              aria-selected={inspectorTab === 'configuration'}
-              tabIndex={inspectorTab === 'configuration' ? 0 : -1}
-              onClick={() => setInspectorTab('configuration')}
+              aria-selected={inspectorTab === 'setup'}
+              tabIndex={inspectorTab === 'setup' ? 0 : -1}
+              onClick={() => setInspectorTab('setup')}
             >
-              Configuration
+              Setup
             </button>
             <button
               type="button"
@@ -579,28 +477,7 @@ export function NodeInspector({
         aria-labelledby="studio-inspector-tab-results"
         hidden={inspectorTab !== 'results'}
       >
-        {inspectorTab === 'results' && (
-          <NodeTestResults
-            node={node}
-            view={testResultsView}
-            feedbackKey={testFeedbackKey}
-            testBusy={testBusy}
-            pinnedValueKey={flow.pinData && Object.hasOwn(flow.pinData, node.id) ? pinValueKey(flow.pinData[node.id]) : null}
-            onTestWorkflow={onTestWorkflow}
-            onPinOutput={onPinOutput}
-          />
-        )}
-      </div>
-
-      <div
-        className="studio-inspector-body"
-        role="tabpanel"
-        id="studio-inspector-panel-configuration"
-        aria-labelledby="studio-inspector-tab-configuration"
-        hidden={inspectorTab !== 'configuration'}
-      >
-
-      {!isTrigger && dataSource.testStep && (
+      {inspectorTab === 'results' && !isTrigger && dataSource.testStep && (
         <section className="studio-inspector-section" aria-label="Single step test">
           <div className="studio-toolbar-group">
             <button
@@ -678,6 +555,17 @@ export function NodeInspector({
         </section>
       )}
 
+      {inspectorTab === 'results' && testResults}
+      </div>
+
+      <div
+        className="studio-inspector-body"
+        role="tabpanel"
+        id="studio-inspector-panel-setup"
+        aria-labelledby="studio-inspector-tab-setup"
+        hidden={inspectorTab !== 'setup'}
+      >
+
       {findings.length > 0 && (
         <section className="studio-inspector-section" aria-label="Validation findings">
           <h3>Validation</h3>
@@ -693,7 +581,6 @@ export function NodeInspector({
                   <AlertTriangle size={14} aria-hidden="true" />
                 )}
                 <div>
-                  <strong className="mono">{finding.rule}</strong>
                   <p>{finding.message}</p>
                 </div>
               </li>
@@ -704,7 +591,7 @@ export function NodeInspector({
 
       <section className="studio-inspector-section">
         <label className="studio-field">
-          <span className="studio-field-label">Display label</span>
+          <span className="studio-field-label">Title</span>
           <input
             className="studio-input"
             disabled={disabled}
@@ -1443,6 +1330,28 @@ export function NodeInspector({
             </div>
           );
         })()}
+
+        {isTrigger && numbers?.status === 'ready' && isDropAnomaly(numbers.analytics.anomaly) && (
+          <TriggerAnomalyChart anomaly={numbers.analytics.anomaly} series={numbers.analytics.dailySeries} />
+        )}
+
+        {isTrigger && offersReentryPolicy(node.type) && (
+          <ReentryPolicyField
+            node={node}
+            disabled={disabled}
+            draft={reentryDrafts[node.id]}
+            onDraftChange={entry =>
+              setReentryDrafts(current => {
+                if (entry === undefined) {
+                  const { [node.id]: _dropped, ...rest } = current;
+                  return rest;
+                }
+                return { ...current, [node.id]: entry };
+              })
+            }
+            onChange={onChange}
+          />
+        )}
       </section>
 
       {!isTrigger && node.type === 'http_request' && (() => {
@@ -1933,53 +1842,6 @@ export function NodeInspector({
         );
       })()}
 
-      {filterFieldKey && !isExprCondition && filterView && (
-        <section className="studio-inspector-section" aria-label="Condition filter preview">
-          <div className="studio-field-heading">
-            <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition filter'}</h3>
-            {activeFilterPreview && (
-              <span
-                className={`studio-validation-pill${activeFilterPreview.ok ? (activeFilterPreview.matched ? ' is-ok' : ' is-warn') : ' is-error'}`}
-                role="status"
-              >
-                <span className="mono">{activeFilterPreview.engine.toUpperCase()}</span>
-                <span>
-                  {activeFilterPreview.ok
-                    ? activeFilterPreview.matched
-                      ? 'Matches (true)'
-                      : 'No match (false)'
-                    : activeFilterPreview.error}
-                </span>
-              </span>
-            )}
-          </div>
-          <textarea
-            aria-label={isTrigger ? 'Trigger filter JSON' : node.type === 'hold_until' ? 'Resume event filter JSON' : 'Condition filter JSON'}
-            className="studio-textarea mono"
-            rows={5}
-            spellCheck={false}
-            disabled={disabled}
-            value={filterView.raw}
-            onChange={event => {
-              const result = applyFilterDraftEdit(event.target.value, filterView.formatted, isTrigger);
-              setFilterDrafts(current => ({ ...current, [node.id]: result.entry }));
-              if (result.ok) {
-                const nextNode: StudioNode = { ...node, [filterFieldKey]: result.parsed };
-                if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
-                  delete nextNode.condition;
-                }
-                onChange(nextNode);
-              }
-            }}
-          />
-          {filterView.error && (
-            <p className="studio-help" role="alert">
-              {filterView.error}
-            </p>
-          )}
-        </section>
-      )}
-
       {isCodeNode && (() => {
         const isWasmMode = typeof node.wasmBase64 === 'string' || node.transformSpec !== undefined;
         const literalValue = codeInputView?.raw ?? 'null';
@@ -2235,12 +2097,76 @@ export function NodeInspector({
         </section>
       )}
 
-      {!isTrigger && (
-        <section className="studio-inspector-section">
-          <h3>Reliability and governance</h3>
+      {filterFieldKey && conditionPlace && (
+        <section className="studio-inspector-section" aria-label="Condition filter preview">
+          <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}</h3>
+          <ConditionBuilder
+            key={node.id}
+            place={conditionPlace}
+            label={isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}
+            value={node[filterFieldKey]}
+            disabled={disabled}
+            fields={conditionFields}
+            draft={filterDrafts[node.id]}
+            onDraftChange={entry => setFilterDrafts(current => ({ ...current, [node.id]: entry }))}
+            previewContext={conditionPreviewContext}
+            wasmKernel={wasmKernel}
+            expressionPaths={expressionPaths}
+            allowedIds={allowedIds}
+            onChange={next => commitCondition(filterFieldKey, next)}
+          />
+        </section>
+      )}
 
+      {node.type === 'switch' && Array.isArray(node.cases) && (
+        <section className="studio-inspector-section" aria-label="Switch cases">
+          <h3>Paths</h3>
+          {node.cases.map((entry, index) => {
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+            const record = entry as Record<string, unknown>;
+            const caseKey = record.condition === undefined && record.when !== undefined ? 'when' : 'condition';
+            const caseName = String(record.port ?? record.name ?? `Path ${index + 1}`);
+            return (
+              <div className="studio-condition-case" key={`${node.id}:${index}`}>
+                <h4>{caseName}</h4>
+                <ConditionBuilder
+                  place="switch"
+                  label={`Path ${caseName}`}
+                  value={record[caseKey]}
+                  disabled={disabled}
+                  fields={conditionFields}
+                  draft={filterDrafts[switchCaseDraftKey(node.id, index)]}
+                  onDraftChange={entry => setFilterDrafts(current => ({ ...current, [switchCaseDraftKey(node.id, index)]: entry }))}
+                  previewContext={conditionPreviewContext}
+                  wasmKernel={wasmKernel}
+                  expressionPaths={expressionPaths}
+                  allowedIds={allowedIds}
+                  onChange={next => {
+                    const cases = (node.cases as unknown[]).map((item, at) => (at === index ? { ...record, [caseKey]: next } : item));
+                    onChange({ ...node, cases });
+                  }}
+                />
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {goesToRows.length > 0 && (
+        <GoesToList rows={goesToRows} editable={!disabled} onRemove={targetId => commitFlow(removeLineTo(flow, node.id, targetId))} />
+      )}
+
+      {offerRunMode && (
+        <section className="studio-inspector-section" aria-label="When this step runs">
+          <RunModeField node={node} disabled={disabled} onChange={mode => onChange(applyRunMode(node, mode))} />
+        </section>
+      )}
+
+      {!isTrigger && (
+        <section className="studio-inspector-section" aria-label="If it fails">
+          <h3>If it fails</h3>
           <label className="studio-field">
-            <span className="studio-field-label">On error strategy</span>
+            <span className="studio-field-label">What happens next</span>
             <select
               className="studio-input"
               value={String(onError.strategy ?? 'fail')}
@@ -2252,12 +2178,56 @@ export function NodeInspector({
                 })
               }
             >
-              <option value="fail">Fail run</option>
-              <option value="continue">Continue</option>
-              <option value="route">Route to error port</option>
+              <option value="fail">Stop the run</option>
+              <option value="continue">Go on with the next step</option>
+              <option value="route">Take the If it fails path</option>
             </select>
           </label>
+        </section>
+      )}
 
+      <StepMetricsPanel numbers={numbers} nodeId={node.id} isTrigger={isTrigger} />
+
+      <PinDataPanel
+        key={node.id}
+        flow={flow}
+        node={node}
+        disabled={disabled}
+        dataSource={dataSource}
+        onChange={commitFlow}
+        onCommitPin={onCommitPin}
+      />
+
+      {isTrigger && onOpenFlowSettings && (
+        <section className="studio-inspector-section" aria-label="Flow settings">
+          <h3>Flow settings</h3>
+          <p className="studio-muted">Title, description, Connect profile, consent and error flow.</p>
+          <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
+            Open flow settings
+          </button>
+        </section>
+      )}
+
+      <details className="studio-inspector-section studio-developer-details">
+        <summary>For developers</summary>
+        <dl className="studio-developer-list">
+          <dt>Step ID</dt>
+          <dd className="mono">{node.id}</dd>
+          {typeof node.tool === 'string' && (
+            <>
+              <dt>Tool name</dt>
+              <dd className="mono">{node.tool}</dd>
+            </>
+          )}
+          {typeof node.schemaHash === 'string' && (
+            <>
+              <dt>Schema hash</dt>
+              <dd className="mono">{node.schemaHash}</dd>
+            </>
+          )}
+        </dl>
+        {!isTrigger && (
+          <>
           <label className="studio-field">
             <span className="studio-field-label">Side effects</span>
             <select
@@ -2317,18 +2287,13 @@ export function NodeInspector({
               </a>
             )}
           </div>
-        </section>
-      )}
-
-      <PinDataPanel
-        key={node.id}
-        flow={flow}
-        node={node}
-        disabled={disabled}
-        dataSource={dataSource}
-        onChange={commitFlow}
-        onCommitPin={onCommitPin}
-      />
+          </>
+        )}
+        <div className="studio-field">
+          <span className="studio-field-label">Step JSON</span>
+          <pre className="studio-pre mono">{JSON.stringify(node, null, 2)}</pre>
+        </div>
+      </details>
 
       {!isTrigger && onDelete && (
         <div className="studio-inspector-footer">

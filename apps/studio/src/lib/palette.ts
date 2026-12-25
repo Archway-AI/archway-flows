@@ -412,8 +412,9 @@ export function isTriggerPaletteItem(item: PaletteItem): boolean {
   return item.category === 'Triggers';
 }
 
-export function resolvePickerItems(items: readonly PaletteItem[], contextual: boolean): readonly PaletteItem[] {
-  return contextual ? items.filter(item => !isTriggerPaletteItem(item)) : items;
+export function resolvePickerItems(items: readonly PaletteItem[], contextual: boolean, splicing = false): readonly PaletteItem[] {
+  if (!contextual) return items;
+  return items.filter(item => !isTriggerPaletteItem(item) && !(splicing && item.type === 'stop_and_error'));
 }
 
 export function isImeComposingKeyEvent(event: { nativeEvent?: { isComposing?: boolean }; keyCode?: number }): boolean {

@@ -1,5 +1,7 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
+import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -146,12 +148,12 @@ export class FlowsApiClient {
     if (!relative && !base) throw new Error('Invalid API base URL');
     this.baseUrl = relative ? raw.replace(/\/+$/, '') : appendPath(base!, ''); this.token = config.token; this.fetcher = config.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
-  private async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  private async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' });
     const token = typeof this.token === 'function' ? await this.token() : this.token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body !== undefined) headers.set('Content-Type', 'application/json');
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) })
       .catch(() => { throw new FlowsApiError(NO_ANSWER, 0, null); });
     const text = await response.text(); let result: unknown; let readable = true;
     try { result = text ? JSON.parse(text) : null; } catch { result = { error: text || response.statusText }; readable = false; }
@@ -194,6 +196,14 @@ export class FlowsApiClient {
       `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
     );
   }
+  getFlowAnalytics(slug: string, windowDays?: number, signal?: AbortSignal) {
+    const query = windowDays === undefined ? '' : `?windowDays=${encodeURIComponent(String(windowDays))}`;
+    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/analytics${query}`, 'GET', undefined, signal);
+  }
+  auditFlow(slug: string, definition?: StudioFlow) {
+    return this.request<unknown>(`/v1/flows/${safeSegment(slug, 'slug')}/audit`, 'POST', definition ? { definition } : {});
+  }
+  getFlowOverlaps() { return this.request<unknown>('/v1/flows/overlaps'); }
   getObservedSchemas(slug: string) {
     return this.request<StudioObservedSchemas & { ok: true; flowSlug: string }>(
       `/v1/flows/${safeSegment(slug, 'slug')}/observed-schemas`,
@@ -483,8 +493,9 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const record = await client.getFlow(slug);
       return object(record.pin_data) ? structuredClone(record.pin_data) : {};
     },
-    async createNewFlow(flow) {
-      if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
+    async createNewFlow(draft) {
+      if (scanRawSecrets(draft).length) throw new Error('Raw secrets are forbidden in flow definitions');
+      const flow = stampNewFlowDirection(draft);
       await createFlowWithFirstVersion(flow);
       return structuredClone(flow);
     },
@@ -622,5 +633,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         ...(res.byScopedTool && typeof res.byScopedTool === 'object' ? { byScopedTool: res.byScopedTool } : {}),
       };
     },
+    fetchFlowAnalytics: (slug, windowDays) => fetchFlowAnalytics(slug, windowDays, { client }),
+    runServerAudit: (slug, definition) => runFlowServerAudit(slug, definition, { client }),
+    fetchFlowOverlaps: () => fetchFlowOverlaps({ client }),
   };
 }

@@ -51,6 +51,44 @@ docker compose -f compose.quickstart.yml up --build
 
 For single-host Linux systemd production deployments with atomic nightly Postgres and blob backups (supporting optional `age` encryption), see [deploy/single-host/README.md](deploy/single-host/README.md).
 
+## Public Forms and Chat
+
+Public form and chat links (`/v1/ingress/forms/{token}`, `/v1/ingress/chat/{token}`) apply these limits per link, before the organization quota is used:
+
+| Limit | Default | Organization setting |
+| --- | --- | --- |
+| Open runs per link | 25 | `max_open_runs_per_link` |
+| Runs per UTC day per link | 1,000 | `max_runs_per_day_per_link` |
+| Paid chat answers per UTC day per link (chat flows with an `agent` or `agent_loop` step, including steps inside subflows) | 200 | `max_paid_chat_answers_per_day_per_link` |
+
+A link over a limit answers `429` with `{"ok":false,"error":"link_limit_exceeded"}` and a `Retry-After` header. Other links and automations of the organization are not affected. Operators set the values with a signed `PUT /internal/orgs/{orgId}/link-limits`; each value sent must be a positive integer, an open-run value must stay below the organization concurrent run quota, a daily run value below the organization daily run quota, and the paid answer value at or below the daily run value. A `null` value restores the default. The response lists the configured values and, under `effective`, the values in force.
+
+Each request uses the lower of the configured value and a tenth of the matching organization quota (at least 1), so each link stays well below a small or lowered organization quota. The monthly run quota of the organization counts for all links together. The paid answer limit never exceeds the daily run limit in force. Pending runs that never started and are older than 5 minutes are marked `timed_out` before the open-run limit is checked. A run counts against the daily limits of the UTC day it started, and a run that fails to start is taken off that day. A retried run that had timed out must fit within the open-run limit.
+
+At most 2 synchronous replies wait at the same time for each link and caller address. A further message answers `429` with `sync_ingress_busy`.
+
+A chat message or form submission sent again with the same `messageId`, `submissionId` or `x-idempotency-key` returns the stored reply of the flow's `respond_to_webhook` step only when the content matches the first request: `message`, `sessionId` and `metadata` for chat, `fields` for forms, and the signed-in user on `authenticated` links. Any other request with that ID answers `409` with `idempotency_conflict`.
+
+A required `boolean` form field must be `true`.
+
+### Caller address
+
+Rate limits are counted per caller address. The API reads the address only from a source you configure:
+
+| Setting | Source |
+| --- | --- |
+| `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` | One header that the edge overwrites: `cf-connecting-ip`, `do-connecting-ip`, `true-client-ip` or `x-real-ip`. |
+| `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` | The number of trusted proxies in front of the API. The address is the entry that many places from the right of `X-Forwarded-For`. A shorter list gives no address. |
+| `x-archway-forwarded-for` with `x-archway-forwarded-signature` | An address signed with `ARCHWAY_FLOWS_FORWARDED_IP_SECRET` (minimum 32 bytes) by a trusted caller of the API. Used only when the signature is valid. Set `ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS` (comma-separated) during key rotation. |
+
+With none of these configured, `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for` are ignored, callers are counted by the connection's peer address, and the API logs one warning at startup. IPv6 addresses are counted per `/64` and `::ffff:` addresses are read as IPv4.
+
+| Host | Header to configure |
+| --- | --- |
+| Cloudflare (proxied) | `cf-connecting-ip`, only when the origin accepts connections from Cloudflare alone |
+| DigitalOcean App Platform | `do-connecting-ip` (it carries the client address; `X-Forwarded-For` reflects the ingress server) |
+| Nginx or Caddy reverse proxy | `x-real-ip`, only when the proxy sets it from `$remote_addr` |
+
 ## Local Development and Verification
 
 ```sh

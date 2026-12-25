@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { GET, POST } from '../../app/api/flows/[...path]/route';
+import { DELETE, GET, POST } from '../../app/api/flows/[...path]/route';
 
 describe('FlowsApiClient browser fetch receiver safety', () => {
   const originalFetch = globalThis.fetch;
@@ -189,5 +189,44 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '1';
     expect((await GET(unauth, { params: Promise.resolve({ path: ['v1', 'flows'] }) })).status).toBe(200);
     expect(seenAuth).toEqual(['Bearer caller-oidc-jwt', 'Bearer static-admin-token']);
+  });
+
+  it('lets the overlap, analytics and audit routes through and refuses the other methods', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
+    process.env.ARCHWAY_FLOWS_TOKEN = 'static-admin-token';
+    process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '1';
+    const seen: { url: string; method: string }[] = [];
+    globalThis.fetch = vi.fn(async (url, init) => {
+      seen.push({ url: String(url), method: String(init?.method ?? 'GET') });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const headers = { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' };
+    const call = (handler: typeof GET, method: string, path: string[]) =>
+      handler(
+        new NextRequest(`http://127.0.0.1:4102/api/flows/${path.join('/')}`, {
+          method,
+          headers,
+          ...(method === 'POST' ? { body: '{}' } : {}),
+        }),
+        { params: Promise.resolve({ path }) },
+      );
+
+    expect((await call(GET, 'GET', ['v1', 'flows', 'overlaps'])).status).toBe(200);
+    expect((await call(GET, 'GET', ['v1', 'flows', 'welcome', 'analytics'])).status).toBe(200);
+    expect((await call(POST, 'POST', ['v1', 'flows', 'welcome', 'audit'])).status).toBe(200);
+    expect(seen.map(item => `${item.method} ${new URL(item.url).pathname}`)).toEqual([
+      'GET /v1/flows/overlaps',
+      'GET /v1/flows/welcome/analytics',
+      'POST /v1/flows/welcome/audit',
+    ]);
+
+    const before = seen.length;
+    expect((await call(DELETE, 'DELETE', ['v1', 'flows', 'overlaps'])).status).toBe(403);
+    expect((await call(POST, 'POST', ['v1', 'flows', 'overlaps'])).status).toBe(403);
+    expect((await call(POST, 'POST', ['v1', 'flows', 'welcome', 'analytics'])).status).toBe(403);
+    expect((await call(GET, 'GET', ['v1', 'flows', 'welcome', 'audit'])).status).toBe(403);
+    expect((await call(DELETE, 'DELETE', ['v1', 'flows', 'welcome', 'audit'])).status).toBe(403);
+    expect((await call(GET, 'GET', ['v1', 'flows', 'welcome', 'analytics', 'extra'])).status).toBe(403);
+    expect(seen).toHaveLength(before);
   });
 });

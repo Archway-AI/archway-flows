@@ -83,8 +83,15 @@ export function TriggerTesterModal({
   const lockedRef = useRef(false);
   lockedRef.current = busy || pinning || submitting;
 
+  const resetKeyRef = useRef(`${flow.slug}|${flow.trigger.id}|${flow.trigger.type}|${flow.trigger.provider ?? ''}`);
   useEffect(() => {
-    if (!open) return;
+    const key = `${flow.slug}|${flow.trigger.id}|${flow.trigger.type}|${flow.trigger.provider ?? ''}`;
+    if (resetKeyRef.current === key) {
+      setPinNotice('');
+      setActionError('');
+      return;
+    }
+    resetKeyRef.current = key;
     const pinned = flow.pinData?.[flow.trigger.id];
     setMode(resolveDefaultTriggerMode(flow.trigger));
     setWebhookDraft(createInitialWebhookDraft(flow.trigger, pinned));

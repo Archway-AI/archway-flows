@@ -1,4 +1,5 @@
 import { validateKernelFilter } from '@archwayai/flows-config';
+import { storedConditionError } from './condition-incomplete';
 
 export interface CodeSourceDraft {
   code?: string;
@@ -84,6 +85,14 @@ export function resolveFilterDraftView(
   return { raw: formatted, error: '', formatted };
 }
 
+export function filterBlockerMessage(
+  value: unknown,
+  draft: CodeInputDraftEntry | undefined,
+  isTrigger: boolean,
+): string {
+  return resolveFilterDraftView(value, draft, isTrigger).error || storedConditionError(value);
+}
+
 export function applyFilterDraftEdit(
   raw: string,
   previousFormatted: string,
@@ -119,21 +128,35 @@ export function applyFilterDraftEdit(
   }
 }
 
+export function switchCaseDraftKey(nodeId: string, index: number): string {
+  return `${nodeId}:case:${index}`;
+}
+
 export function derivePendingFilterDraftErrors(
-  flow: { trigger: { id: string; type: string; filter?: unknown; condition?: unknown }; nodes: readonly { id: string; type: string; filter?: unknown; condition?: unknown }[] },
+  flow: { trigger: { id: string; type: string; filter?: unknown; condition?: unknown }; nodes: readonly { id: string; type: string; filter?: unknown; condition?: unknown; cases?: unknown }[] },
   drafts: Readonly<Record<string, CodeInputDraftEntry>>,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   const check = (node: { id: string; type: string; filter?: unknown; condition?: unknown }, isTrigger: boolean) => {
-    const key = getFilterFieldKey(node, isTrigger);
+    const key = getFilterFieldKey(node, isTrigger) ?? (isTrigger ? 'filter' : null);
     if (!key) return;
     const rawVal = key === 'filter' ? node.filter : node.condition;
-    if (key === 'condition' && isCodeInputExpr(rawVal)) return;
-    const view = resolveFilterDraftView(rawVal, drafts[node.id], isTrigger);
-    if (view.error) errors[node.id] = view.error;
+    const message = filterBlockerMessage(rawVal, drafts[node.id], isTrigger);
+    if (message) errors[node.id] = message;
   };
   check(flow.trigger, true);
-  for (const node of flow.nodes) check(node, false);
+  for (const node of flow.nodes) {
+    check(node, false);
+    if (node.type !== 'switch' || !Array.isArray(node.cases)) continue;
+    node.cases.forEach((entry: unknown, index: number) => {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return;
+      const record = entry as Record<string, unknown>;
+      const caseKey = record.condition !== undefined ? 'condition' : record.when !== undefined ? 'when' : null;
+      if (!caseKey) return;
+      const message = filterBlockerMessage(record[caseKey], drafts[switchCaseDraftKey(node.id, index)], false);
+      if (message && errors[node.id] === undefined) errors[node.id] = message;
+    });
+  }
   return errors;
 }
 
@@ -144,7 +167,7 @@ export function pruneRecordByNodeIds<T>(
   const active = new Set(nodes.map(node => node.id));
   const next: Record<string, T> = {};
   for (const [id, value] of Object.entries(record)) {
-    if (active.has(id)) next[id] = value;
+    if (active.has(id) || active.has(id.split(':case:')[0])) next[id] = value;
   }
   return next;
 }
