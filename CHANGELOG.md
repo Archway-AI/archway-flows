@@ -4,6 +4,9 @@ All notable changes to Archway Flows are documented in this file.
 
 ## [Unreleased]
 
+### Security hardening
+- Added `sql/0010_harden_definer_search_path_and_temp.sql` and updated `sql/setup-app-role.sql` to pin `SET search_path = pg_catalog, pg_temp` on every control-plane SQL function (`public.fl_lookup_subscription_by_token_hash`, `public.fl_reject_immutable_change`, `public.fl_consume_run_quota`, and `public.fl_record_step_usage`) and revoke `TEMPORARY ON DATABASE` from `PUBLIC` and `flows_app`. Existing installations apply `sql/0010_harden_definer_search_path_and_temp.sql` with the other transactional migrations between `sql/0009_enc_kv_webhook_secret_ref.sql` and `sql/setup-app-role.sql`.
+
 ### Public forms and chat
 - Limits per link for open runs (25), runs per UTC day (1,000) and paid chat answers per UTC day (200), set per organization with `PUT /internal/orgs/{orgId}/link-limits`. A link over a limit answers `429` `link_limit_exceeded`.
 - Link limits in force are the lower of the configured value and a tenth of the matching organization quota (at least 1), so each link stays well below a small or lowered organization quota. The monthly run quota of the organization counts for all links together. `null` resets the default without checking untouched values, and the response lists the values in force under `effective`.
