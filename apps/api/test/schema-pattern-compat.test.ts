@@ -59,7 +59,6 @@ async function openHarness(t: { skip(reason?: string): void }) {
         },
         async signalEvent(req) {
           signals.push({ workflowId: req.workflowId, eventName: req.eventName, payload: req.payload });
-          return { signaled: true };
         },
       },
       ...overrides,
