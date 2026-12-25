@@ -888,6 +888,38 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     const summary = validateStudioFlow(applied.definition, undefined, { connectedAccounts: accounts });
     expect(summary.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
     expect(summary.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
+
+    const signedOutAccounts = [account('orders', 'Orders', { status: 'unauthorized' })];
+    const blockedSummary = validateStudioFlow(applied.definition, undefined, { connectedAccounts: signedOutAccounts });
+    expect(blockedSummary.findings.some(f => f.rule === 'ACCOUNT_REQUIRED' && f.severity === 'error')).toBe(true);
+    expect(blockedSummary.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
+  });
+
+  it('strips space-named and key query fields while keeping harmless query parameters and showing the warning', () => {
+    const plainKey = 'plain_demo_value_987654';
+    const cases = [
+      doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'api key', value: plainKey }, { name: 'page', value: '1' }] } }),
+      doc({ url: `https://api.example.com/v1/orders?api%20key=${plainKey}&page=1` }),
+      doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'key', value: plainKey }, { name: 'page', value: '1' }] } }),
+      doc({ url: `https://api.example.com/v1/orders?key=${plainKey}&page=1` }),
+    ];
+    for (const sample of cases) {
+      const { preview, definition } = importDoc(sample);
+      const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+      const types = importNodeTypes(definition);
+      const state = resolveImportAccounts(maps, [], {}, undefined, types);
+      const html = render(state, []);
+      expect(html).toContain('The key typed into this step is not brought in. Set the sign-in in the step.');
+      const applied = applyImportAccounts(definition, maps, [], {});
+      if (!applied.ok) throw new Error(applied.error);
+      const saved = applied.definition.nodes.find(n => n.id === 'fetch') as unknown as { url?: string };
+      expect(JSON.stringify(applied.definition)).not.toContain(plainKey);
+      expect(String(saved.url)).toContain('page=1');
+    }
+    const harmless = importDoc(doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'page', value: '2' }] } }));
+    expect(harmless.preview.kind === 'flow' ? harmless.preview.credentialMappings : []).toHaveLength(0);
+    const harmlessStep = harmless.definition.nodes.find(n => n.id === 'fetch') as unknown as { url?: string };
+    expect(String(harmlessStep.url)).toContain('page=2');
   });
 
   it('says a key typed into several headers or a query is not brought in and warns in Check', () => {

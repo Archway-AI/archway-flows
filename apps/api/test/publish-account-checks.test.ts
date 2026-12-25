@@ -438,4 +438,57 @@ test('Postgres 18 API: app steps and subflows block before tool lookup, unknown 
   assert.equal(oneOpenRes.status, 422, await oneOpenRes.clone().text());
   const oneOpenBody = (await oneOpenRes.json()) as { steps?: string[] };
   assert.deepEqual(oneOpenBody.steps, ['open_step']);
+
+  const blockedWithSecondKey = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'blocked-with-second-key',
+    title: 'Blocked With Second Key',
+    tenant: { connectProfileSlug: 'hubspot-off' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fetch', title: 'Fetch', type: 'http_request', method: 'GET', url: 'https://api.example.com/v1', headers: { Authorization: { $secretRef: 'connect:hubspot-off/api_key' } } },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'fetch' }],
+    ui: {
+      credentialMappings: {
+        'unbrought:m2': {
+          nodeId: 'fetch',
+          nodeType: 'http_request',
+          inlineUnbrought: true,
+          baselineRefs: ['connect:hubspot-off/api_key'],
+        },
+      },
+    },
+  };
+  const blockedSecondRes = await createAndPublish(app, headers, blockedWithSecondKey);
+  assert.equal(blockedSecondRes.status, 422, await blockedSecondRes.clone().text());
+  const blockedSecondBody = (await blockedSecondRes.json()) as { steps?: string[] };
+  assert.deepEqual(blockedSecondBody.steps, ['fetch']);
+
+  await seedBinding(pool, orgId, 'hubspot-unauth', { displayName: 'HubSpot Unauth', enabled: true, lastStatus: 'unauthorized', credentialRef: 'connect:hubspot-unauth/api_key' });
+  const signedOutWithSecondKey = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'signed-out-with-second-key',
+    title: 'Signed Out With Second Key',
+    tenant: { connectProfileSlug: 'hubspot-unauth' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fetch', title: 'Fetch', type: 'http_request', method: 'GET', url: 'https://api.example.com/v1', headers: { Authorization: { $secretRef: 'connect:hubspot-unauth/api_key' } } },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'fetch' }],
+    ui: {
+      credentialMappings: {
+        'unbrought:m2': {
+          nodeId: 'fetch',
+          nodeType: 'http_request',
+          inlineUnbrought: true,
+          baselineRefs: ['connect:hubspot-unauth/api_key'],
+        },
+      },
+    },
+  };
+  const signedOutSecondRes = await createAndPublish(app, headers, signedOutWithSecondKey);
+  assert.equal(signedOutSecondRes.status, 422, await signedOutSecondRes.clone().text());
+  const signedOutSecondBody = (await signedOutSecondRes.json()) as { steps?: string[] };
+  assert.deepEqual(signedOutSecondBody.steps, ['fetch']);
 });

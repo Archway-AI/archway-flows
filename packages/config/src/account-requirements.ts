@@ -43,17 +43,25 @@ export function auditFlowAccountRequirements(
     if (app && isRec(tenant) && typeof tenant.connectProfileSlug === 'string') profiles.add(tenant.connectProfileSlug);
     if (app && isRec(raw) && typeof raw.connectProfileSlug === 'string') profiles.add(raw.connectProfileSlug);
     const used = [...profiles].map(profile => rows?.get(profile));
+    const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : raw.id;
+    const isImportOpen = open.some(
+      note => note.nodeId === raw.id && (refs.has(String(note.credentialRef)) || (raw.type === 'noop' && (!note.nodeType || note.nodeType === 'noop'))),
+    );
+    const hasUnbrought = unbrought.some(
+      note => note.nodeId === raw.id && (!note.nodeType || note.nodeType === raw.type) && ![...refs].some(ref => !(Array.isArray(note.baselineRefs) && note.baselineRefs.includes(ref))),
+    );
     const reason: AccountFindingReason | null =
-      open.some(note => note.nodeId === raw.id && (refs.has(String(note.credentialRef)) || (raw.type === 'noop' && (!note.nodeType || note.nodeType === 'noop')))) ? 'import_open'
-      : unbrought.some(note => note.nodeId === raw.id && (!note.nodeType || note.nodeType === raw.type) && ![...refs].some(ref => !(Array.isArray(note.baselineRefs) && note.baselineRefs.includes(ref)))) ? 'import_unbrought'
+      isImportOpen ? 'import_open'
       : !rows ? null
       : used.some(row => row && (!row.enabled || row.status === 'unauthorized')) ? 'account_blocked'
       : used.some(row => !row) ? 'account_unknown'
       : used.some(row => row!.status !== 'connected') ? 'account_degraded'
       : null;
     if (reason) {
-      const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : raw.id;
       findings.push({ nodeId: raw.id, title, index, path, reason, severity: reason === 'import_open' || reason === 'account_blocked' ? 'error' : 'warning' });
+    }
+    if (hasUnbrought) {
+      findings.push({ nodeId: raw.id, title, index, path, reason: 'import_unbrought', severity: 'warning' });
     }
     const list = Array.isArray(body) ? body : isRec(body) && Array.isArray(body.nodes) ? body.nodes : [];
     list.forEach((child, i) => visit(child, i, Array.isArray(body) ? `${path}.body.${i}` : `${path}.body.nodes.${i}`, tenant, depth + 1));

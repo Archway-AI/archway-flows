@@ -406,4 +406,14 @@ test('an unbrought typed-in key warns without blocking and clears once the step 
   };
   const both = auditFlowAccountRequirements(withLoginAndSecondTypedKey, connected);
   assert.deepEqual(both.map(f => [f.reason, f.severity]), [['import_unbrought', 'warning']]);
+
+  const signedOut = [{ profileSlug: 'api-service', enabled: true, status: 'unauthorized' }];
+  const disabled = [{ profileSlug: 'api-service', enabled: false, status: 'connected' }];
+  for (const state of [signedOut, disabled]) {
+    const blockedAndUnbrought = auditFlowAccountRequirements(withLoginAndSecondTypedKey, state);
+    assert.deepEqual(
+      blockedAndUnbrought.map(f => [f.reason, f.severity]),
+      [['account_blocked', 'error'], ['import_unbrought', 'warning']],
+    );
+  }
 });

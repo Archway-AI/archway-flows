@@ -3798,6 +3798,44 @@ test('a header whose name has spaces is skipped with a warning and keeps no plai
   assert.equal(result.report.warnings.some(w => w.code === 'N8N_HTTP_INVALID_HEADER_NAME'), true);
 });
 
+test('query parameters and URL query strings with space-bearing secret names or key are stripped while harmless params stay', () => {
+  const plainKey = 'plain_demo_value_987654';
+  const paramWf = httpWorkflow({
+    sendQuery: true,
+    queryParameters: { parameters: [{ name: 'api key', value: plainKey }, { name: 'page', value: '1' }] },
+  });
+  const urlWf = httpWorkflow({});
+  urlWf.nodes[1].parameters.url = `https://api.partner.test/v1/orders?api%20key=${plainKey}&page=1`;
+  const jsonWf = httpWorkflow({
+    sendQuery: true,
+    specifyQuery: 'json',
+    jsonQuery: JSON.stringify({ 'api key': plainKey, page: '1' }),
+  });
+  const keyParamWf = httpWorkflow({
+    sendQuery: true,
+    queryParameters: { parameters: [{ name: 'key', value: plainKey }, { name: 'page', value: '1' }] },
+  });
+  const keyUrlWf = httpWorkflow({});
+  keyUrlWf.nodes[1].parameters.url = `https://api.partner.test/v1/orders?key=${plainKey}&page=1`;
+  for (const wf of [paramWf, urlWf, jsonWf, keyParamWf, keyUrlWf]) {
+    const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.equal(JSON.stringify(step).includes(plainKey), false);
+    assert.equal(JSON.stringify(result).includes(plainKey), false);
+    assert.equal(String(step.url).includes('page=1'), true);
+    assert.equal(result.credentialMappings.some(m => m.resolved === false && m.targetFlowNodeId === 'call'), true);
+  }
+  const harmlessWf = httpWorkflow({
+    sendQuery: true,
+    queryParameters: { parameters: [{ name: 'page', value: '2' }, { name: 'sort', value: 'asc' }] },
+  });
+  const harmless = importN8nWorkflow(harmlessWf, { connectProfileSlug: 'acme' });
+  const harmlessStep = harmless.definition.nodes.find(n => n.id === 'call');
+  assert.equal(String(harmlessStep.url).includes('page=2'), true);
+  assert.equal(String(harmlessStep.url).includes('sort=asc'), true);
+  assert.equal(harmless.credentialMappings.length, 0);
+});
+
 test('typed-in keys that cannot go to one header stay unresolved and are never attached to the step', () => {
   const cases = [
     httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`], ['X-API-Key', typedKey])),
