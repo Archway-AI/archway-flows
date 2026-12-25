@@ -11,6 +11,7 @@ import {
 import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
+import { pruneStaleCredentialMappings } from '../lib/import-flow';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
   derivePendingCodeInputErrors,
@@ -912,18 +913,19 @@ export function FlowsStudioWorkspace({
   const commitFlow = useCallback((candidate: StudioFlow, options?: { preserveJsonDraft?: boolean; applyingJson?: boolean }) => {
     if (!commitGate(options)) return;
     const next = pruneOrphanPins(candidate);
-    latestFlowRef.current = next;
+    const committed = pruneStaleCredentialMappings(next);
+    latestFlowRef.current = committed;
     flowRevision.current += 1;
-    setHistory(prev => pushHistory(prev, next));
+    setHistory(prev => pushHistory(prev, committed));
     if (!(options?.preserveJsonDraft && jsonDirtyRef.current)) {
       setJsonDirty(false);
     }
     setErrorMessage('');
-    setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
-    setReentryDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
+    setCodeDrafts(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setCodeInputModes(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [committed.trigger, ...committed.nodes]));
+    setReentryDrafts(prev => pruneRecordByNodeIds(prev, [committed.trigger, ...committed.nodes]));
   }, []);
 
   const pruneStaleHttpPins = useCallback(

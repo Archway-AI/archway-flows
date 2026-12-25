@@ -354,4 +354,56 @@ test('Postgres 18 API: app steps and subflows block before tool lookup, unknown 
   };
   const whRes = await createAndPublish(app, headers, webhookStripped);
   assert.equal(whRes.status, 200, await whRes.clone().text());
+
+  const oldUnresolvedAuthNone = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'auth-none-old-unresolved',
+    title: 'Auth None Old Unresolved',
+    tenant: { connectProfileSlug: 'no-row-profile' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'plain3', title: 'Plain', type: 'http_request', method: 'GET', url: 'https://api.example.com/data' }],
+    edges: [{ from: 'start', port: 'out', to: 'plain3' }],
+    ui: {
+      credentialMappings: {
+        'open:old': {
+          nodeId: 'plain3',
+          nodeType: 'http_request',
+          connectProfile: 'no-row-profile',
+          credentialRef: 'connect:no-row-profile/old_key',
+          open: true,
+          resolved: false,
+        },
+        'unbrought:query': {
+          nodeId: 'plain3',
+          nodeType: 'http_request',
+          inlineUnbrought: true,
+        },
+      },
+    },
+  };
+  const oldUnresolvedRes = await createAndPublish(app, headers, oldUnresolvedAuthNone);
+  assert.equal(oldUnresolvedRes.status, 200, await oldUnresolvedRes.clone().text());
+
+  const reusedCodeId = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'reused-code-id',
+    title: 'Reused Code Id',
+    tenant: { connectProfileSlug: 'no-row-profile' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'old_http', title: 'Computed', type: 'code', language: 'javascript', code: 'return { ok: true };' }],
+    edges: [{ from: 'start', port: 'out', to: 'old_http' }],
+    ui: {
+      credentialMappings: {
+        'open:http': {
+          nodeId: 'old_http',
+          nodeType: 'http_request',
+          connectProfile: 'no-row-profile',
+          credentialRef: 'connect:no-row-profile/http_key',
+          open: true,
+        },
+      },
+    },
+  };
+  const reusedCodeRes = await createAndPublish(app, headers, reusedCodeId);
+  assert.equal(reusedCodeRes.status, 200, await reusedCodeRes.clone().text());
 });

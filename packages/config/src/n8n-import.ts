@@ -2761,6 +2761,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const convertedNodes: RecordValue[] = [];
   const rejectedLoopIds = new Set<string>();
   const severedNodeIds = new Set<string>();
+  const inlineHeaderBindings = new Map<string, string>();
   const upstreamItemBound = (sourceId: string): number => {
     const seen = new Set<string>();
     let cursor = sourceId;
@@ -3135,6 +3136,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       }
 
       const headersOut: RecordValue = {};
+      const strippedHeaderNames: string[] = [];
       let promotedIdempotencyKey: RecordValue | undefined;
       if (params.sendHeaders === true && isRecord(params.headerParameters) && Array.isArray(params.headerParameters.parameters)) {
         for (const entry of params.headerParameters.parameters) {
@@ -3159,6 +3161,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           const hVal = translateExpressionValue(entry.value, nodeId);
           if (isSecretField(hName, hVal)) {
             strippedCredentials += 1;
+            strippedHeaderNames.push(hName);
             warnings.push({
               nodeName: rawNode.name,
               nodeId,
@@ -3363,6 +3366,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         fallbackNodes += 1;
         converted = { id: nodeId, type: 'noop', title: rawNode.name };
       } else {
+        if (authPlan.kind === 'none' && strippedHeaderNames.length === 1 && !isCleartextHttpUrl(url)) {
+          const inlineCredentials = inlineHttpCredentials(params);
+          const [only] = inlineCredentials;
+          if (inlineCredentials.length === 1 && only !== undefined && only.type !== 'httpQueryAuth' && only.name === strippedHeaderNames[0]) {
+            inlineHeaderBindings.set(nodeId, strippedHeaderNames[0]!);
+          }
+        }
         if (!isReadOnly && !promotedIdempotencyKey && !skipPayloadDigest) {
           warnings.push({
             nodeName: rawNode.name,
@@ -4585,6 +4595,18 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const suffix = holdsSecret
         ? `cred_${credentialMappings.length}`
         : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
+      const isLive = active && target !== undefined && rawNode.disabled !== true;
+      const inlineHeader = source.inline && isLive && !holdsSecret && targetId === sourceNodeId ? inlineHeaderBindings.get(sourceNodeId) : undefined;
+      const canInlineBind = inlineHeader !== undefined && source.name === inlineHeader && target?.type === 'http_request' && !FORBIDDEN_KEYS.has(inlineHeader);
+      const suggestedRef = boundRef ?? `connect:${canInlineBind ? connectProfileSlug : suggestion.profile}/${suggestion.key}_${suffix}`;
+      let inlineBound = false;
+      if (canInlineBind) {
+        const step = (Array.isArray(definition.nodes) ? definition.nodes : []).find((node): node is RecordValue => isRecord(node) && node.id === targetId);
+        if (step !== undefined && isValidSecretRef(suggestedRef)) {
+          step.headers = { ...(isRecord(step.headers) ? step.headers : {}), [inlineHeader]: { $secretRef: suggestedRef } };
+          inlineBound = true;
+        }
+      }
       credentialMappings.push({
         id,
         n8nNodeId: scrub(rawNode.id),
@@ -4592,11 +4614,11 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         n8nNodeType: rawNode.type.slice(0, 160),
         credentialType,
         credentialName: scrub(source.name) || credentialType,
-        suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
-        suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
+        suggestedConnectProfile: boundRef !== undefined || inlineBound ? connectProfileSlug : suggestion.profile,
+        suggestedCredentialRef: suggestedRef,
         targetFlowNodeId: target === undefined ? '' : targetId,
-        required: active && target !== undefined && rawNode.disabled !== true,
-        resolved: boundRef !== undefined,
+        required: isLive,
+        resolved: boundRef !== undefined || inlineBound,
       });
     }
   }

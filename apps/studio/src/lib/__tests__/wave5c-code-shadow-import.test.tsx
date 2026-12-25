@@ -1074,7 +1074,7 @@ describe('Wave 5C import upgrades', () => {
       {
         name: 'Fetch',
         type: 'n8n-nodes-base.httpRequest',
-        parameters: { method: 'GET', url: 'https://api.example.com/orders' },
+        parameters: { method: 'GET', url: 'https://api.example.com/orders', authentication: 'genericCredentialType', genericAuthType: 'httpHeaderAuth' },
         credentials: { httpHeaderAuth: { id: '1', name: 'Orders API' } },
         position: [200, 0],
       },

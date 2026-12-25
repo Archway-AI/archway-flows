@@ -337,3 +337,56 @@ test('no row, default, degraded, and unreachable produce warnings only (never er
   assert.equal(unreachable[0].severity, 'warning');
   assert.equal(unreachable[0].reason, 'account_degraded');
 });
+
+const connected = [{ profileSlug: 'api-service', enabled: true, status: 'connected', credentialRef: 'connect:api-service/token' }];
+
+test('a mark flagged unresolved with no secret on the step no longer blocks a web request', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [{ id: 'send', type: 'http_request', title: 'Send' }],
+    ui: { credentialMappings: { 'open:m1': { nodeId: 'send', credentialRef: 'connect:api-service/used', open: true, resolved: false } } },
+  };
+  assert.equal(auditFlowAccountRequirements(definition, connected).filter(f => f.reason === 'import_open').length, 0);
+});
+
+test('one used and one old login with Authentication None clears the mark and a typed-in key clears it too', () => {
+  const marks = {
+    'open:used': { nodeId: 'send', credentialRef: 'connect:api-service/used', open: true, resolved: true },
+    'open:old': { nodeId: 'send', credentialRef: 'connect:api-service/old', open: true, resolved: false },
+  };
+  const none = { trigger: { id: 'start', type: 'manual', title: 'Start' }, nodes: [{ id: 'send', type: 'http_request', title: 'Send' }], ui: { credentialMappings: marks } };
+  assert.equal(auditFlowAccountRequirements(none, connected).filter(f => f.severity === 'error').length, 0);
+  const typed = { ...none, nodes: [{ id: 'send', type: 'http_request', title: 'Send', headers: { 'X-Api-Key': { $secretRef: 'connect:api-service/typed' } } }] };
+  assert.equal(auditFlowAccountRequirements(typed, connected).filter(f => f.severity === 'error').length, 0);
+});
+
+test('a mark still counts while the step holds the key the import wrote', () => {
+  const definition = {
+    trigger: { id: 'start', type: 'manual', title: 'Start' },
+    nodes: [{ id: 'send', type: 'http_request', title: 'Send', headers: { 'X-Api-Key': { $secretRef: 'connect:api-service/placeholder' } } }],
+    ui: { credentialMappings: { 'open:m1': { nodeId: 'send', credentialRef: 'connect:api-service/placeholder', open: true, resolved: true } } },
+  };
+  const findings = auditFlowAccountRequirements(definition, connected);
+  assert.deepEqual(findings.map(f => f.reason), ['import_open']);
+});
+
+test('a placeholder step only counts a mark that was written for a placeholder', () => {
+  const nodes = [{ id: 'send', type: 'noop', title: 'Send' }];
+  const trigger = { id: 'start', type: 'manual', title: 'Start' };
+  const mark = nodeType => ({ nodeId: 'send', credentialRef: 'connect:api-service/x', open: true, ...(nodeType ? { nodeType } : {}) });
+  const reasons = note => auditFlowAccountRequirements({ trigger, nodes, ui: { credentialMappings: { a: note } } }, connected).map(f => f.reason);
+  assert.deepEqual(reasons(mark()), ['import_open']);
+  assert.deepEqual(reasons(mark('noop')), ['import_open']);
+  assert.deepEqual(reasons(mark('http_request')), []);
+});
+
+test('an unbrought typed-in key warns without blocking and clears once the step holds a sign-in', () => {
+  const trigger = { id: 'start', type: 'manual', title: 'Start' };
+  const ui = { credentialMappings: { 'unbrought:m1': { nodeId: 'send', nodeType: 'http_request', inlineUnbrought: true } } };
+  const bare = auditFlowAccountRequirements({ trigger, nodes: [{ id: 'send', type: 'http_request', title: 'Send' }], ui }, connected);
+  assert.deepEqual(bare.map(f => [f.reason, f.severity]), [['import_unbrought', 'warning']]);
+  const signedIn = auditFlowAccountRequirements({ trigger, nodes: [{ id: 'send', type: 'http_request', title: 'Send', headers: { Authorization: { $secretRef: 'connect:api-service/token' } } }], ui }, connected);
+  assert.deepEqual(signedIn, []);
+  const asCode = auditFlowAccountRequirements({ trigger, nodes: [{ id: 'send', type: 'code', title: 'Send' }], ui }, connected);
+  assert.deepEqual(asCode, []);
+});

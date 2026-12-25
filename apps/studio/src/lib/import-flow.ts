@@ -661,8 +661,11 @@ export function applyCredentialMappingDrafts(
   return { ok: true, definition: mapped as unknown as StudioFlow };
 }
 
+export type ImportAccountNeedKind = 'account' | 'unused' | 'ai' | 'unbrought';
+
 export interface ImportAccountNeed {
   readonly key: string;
+  readonly kind: ImportAccountNeedKind;
   readonly serviceLabel: string;
   readonly matchKeys: readonly string[];
   readonly suggestedProfile: string;
@@ -687,6 +690,7 @@ export interface ImportAccountRow {
 
 export interface ImportAccountState {
   readonly rows: readonly ImportAccountRow[];
+  readonly otherNeeds: readonly ImportAccountNeed[];
   readonly developerRows: readonly CredentialMappingRowState[];
   readonly stepsNeedingAccount: readonly ImportAccountStep[];
   readonly blockingError: string;
@@ -709,17 +713,50 @@ export function serviceLabelFor(mapping: Pick<N8nCredentialMapping, 'credentialT
   return words.join(' ') || mapping.credentialName.trim() || 'Web service';
 }
 
-export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[], excludeTriggerId?: string): ImportAccountNeed[] {
-  const groups = new Map<string, N8nCredentialMapping[]>();
+const AI_STEP_TYPES = new Set(['agent', 'agent_loop', 'llm']);
+
+export type ImportNodeTypes = ReadonlyMap<string, string>;
+
+export function importNodeTypes(definition: { readonly nodes?: unknown; readonly trigger?: unknown } | null | undefined): ImportNodeTypes {
+  const types = new Map<string, string>();
+  const visit = (raw: unknown, depth: number): void => {
+    if (depth > 8 || !raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.id === 'string' && typeof rec.type === 'string') types.set(rec.id, rec.type);
+    const body = rec.body;
+    const list = Array.isArray(body) ? body : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes) ? (body as Record<string, unknown>).nodes as unknown[] : [];
+    for (const child of list) visit(child, depth + 1);
+  };
+  visit(definition?.trigger, 0);
+  if (Array.isArray(definition?.nodes)) for (const node of definition.nodes) visit(node, 0);
+  return types;
+}
+
+function needKindOf(mapping: N8nCredentialMapping, nodeTypes: ImportNodeTypes | undefined): ImportAccountNeedKind {
+  if (!mapping.required) return 'unused';
+  if (mapping.resolved || !nodeTypes) return 'account';
+  const type = nodeTypes.get(mapping.targetFlowNodeId);
+  if (type !== undefined && AI_STEP_TYPES.has(type)) return 'ai';
+  if (type === 'http_request') return 'unbrought';
+  return 'account';
+}
+
+export function groupImportAccountNeeds(
+  mappings: readonly N8nCredentialMapping[],
+  excludeTriggerId?: string,
+  nodeTypes?: ImportNodeTypes,
+): ImportAccountNeed[] {
+  const groups = new Map<string, { kind: ImportAccountNeedKind; items: N8nCredentialMapping[] }>();
   for (const mapping of mappings) {
     if (mapping.targetFlowNodeId === '') continue;
     if (excludeTriggerId && !mapping.resolved && mapping.targetFlowNodeId === excludeTriggerId) continue;
-    const key = `credential:${mapping.credentialType}:${mapping.credentialName}`;
-    const group = groups.get(key) ?? [];
-    group.push(mapping);
+    const kind = needKindOf(mapping, nodeTypes);
+    const key = `credential:${mapping.credentialType}:${mapping.credentialName}${kind === 'account' ? '' : `:${kind}`}`;
+    const group = groups.get(key) ?? { kind, items: [] };
+    group.items.push(mapping);
     groups.set(key, group);
   }
-  return [...groups.entries()].map(([key, group]) => {
+  return [...groups.entries()].map(([key, { kind, items: group }]) => {
     const first = group[0]!;
     const serviceLabel = serviceLabelFor(first);
     const steps = new Map<string, ImportAccountStep>();
@@ -728,12 +765,13 @@ export function groupImportAccountNeeds(mappings: readonly N8nCredentialMapping[
     }
     return {
       key,
+      kind,
       serviceLabel,
       matchKeys: [...new Set([squash(serviceLabel), squash(first.suggestedConnectProfile)].filter(item => item !== ''))],
       suggestedProfile: first.suggestedConnectProfile,
       mappingIds: group.map(mapping => mapping.id),
       steps: [...steps.values()],
-      required: group.some(mapping => mapping.required),
+      required: kind !== 'unused',
     };
   });
 }
@@ -794,10 +832,11 @@ export function seedImportAccountDrafts(
   accounts: readonly ConnectedAccount[] | null,
   current: Readonly<Record<string, CredentialMappingDraft>> = createCredentialMappingDrafts(mappings),
   excludeTriggerId?: string,
+  nodeTypes?: ImportNodeTypes,
 ): Record<string, CredentialMappingDraft> {
   let drafts: Record<string, CredentialMappingDraft> = { ...current };
   if (!accounts) return drafts;
-  const needs = groupImportAccountNeeds(mappings, excludeTriggerId);
+  const needs = groupImportAccountNeeds(mappings, excludeTriggerId, nodeTypes).filter(need => need.kind === 'account');
   const resolvedWebNeeds = needs.filter(
     n => n.steps.length > 0 && n.mappingIds.some(id => {
       const m = mappings.find(item => item.id === id);
@@ -829,10 +868,13 @@ export function resolveImportAccounts(
   accounts: readonly ConnectedAccount[] | null,
   drafts: Readonly<Record<string, CredentialMappingDraft>>,
   triggerId?: string,
+  nodeTypes?: ImportNodeTypes,
 ): ImportAccountState {
   const triggerSignInExcluded = triggerId !== undefined && mappings.some(m => !m.resolved && m.targetFlowNodeId === triggerId);
   const enabled = (accounts ?? []).filter(account => account.enabled);
-  const rows = groupImportAccountNeeds(mappings, triggerId).map(need => {
+  const allNeeds = groupImportAccountNeeds(mappings, triggerId, nodeTypes);
+  const otherNeeds = allNeeds.filter(need => need.kind !== 'account');
+  const rows = allNeeds.filter(need => need.kind === 'account').map(need => {
     const fits = fittingAccounts(need, enabled);
     const account = chosenAccount(needDrafts(need, mappings, drafts), accounts);
     return {
@@ -844,7 +886,7 @@ export function resolveImportAccounts(
       needsSignIn: account !== null && account.status === 'unauthorized',
     };
   });
-  const visibleMappings = mappings.filter(m => !(triggerId && !m.resolved && m.targetFlowNodeId === triggerId));
+  const visibleMappings = mappings.filter(m => !(triggerId && !m.resolved && m.targetFlowNodeId === triggerId) && needKindOf(m, nodeTypes) === 'account');
   const resolved = resolveCredentialMappingRows(visibleMappings, drafts);
   const connectedIds = new Set(rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
   const applied = resolved.rows.filter(row => connectedIds.has(row.mapping.id) || isEdited(row.mapping, row.draft));
@@ -858,7 +900,7 @@ export function resolveImportAccounts(
       ? 'A flow uses one connection for its web requests. Choose the same account for these steps.'
       : '';
   const stepsNeedingAccount = rows.filter(row => row.chosen === '' || row.needsSignIn).flatMap(row => row.need.steps);
-  return { rows, developerRows: resolved.rows, stepsNeedingAccount, blockingError, triggerSignInExcluded };
+  return { rows, otherNeeds, developerRows: resolved.rows, stepsNeedingAccount, blockingError, triggerSignInExcluded };
 }
 
 export function applyImportAccounts(
@@ -868,11 +910,13 @@ export function applyImportAccounts(
   drafts: Readonly<Record<string, CredentialMappingDraft>>,
 ): { ok: true; definition: StudioFlow; stepsNeedingAccount: readonly ImportAccountStep[] } | { ok: false; error: string } {
   const triggerId = typeof definition.trigger?.id === 'string' ? definition.trigger.id : undefined;
-  const state = resolveImportAccounts(mappings, accounts, drafts, triggerId);
+  const nodeTypes = importNodeTypes(definition);
+  const state = resolveImportAccounts(mappings, accounts, drafts, triggerId, nodeTypes);
   if (state.blockingError) return { ok: false, error: state.blockingError };
   const chosenRows = new Set(state.rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
   const applied = mappings.filter(mapping => {
     if (triggerId && !mapping.resolved && mapping.targetFlowNodeId === triggerId) return false;
+    if (needKindOf(mapping, nodeTypes) !== 'account') return false;
     const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
     return chosenRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
   });
@@ -909,15 +953,46 @@ export function applyImportAccounts(
           nodeId: mapping.targetFlowNodeId,
           connectProfile: draft.connectProfile,
           credentialRef: draft.credentialRef,
+          ...(nodeTypes.has(mapping.targetFlowNodeId) ? { nodeType: nodeTypes.get(mapping.targetFlowNodeId) } : {}),
           open: true,
           resolved: mapping.resolved,
         };
       }
     }
   }
+  for (const need of state.otherNeeds) {
+    if (need.kind !== 'unbrought') continue;
+    for (const mappingId of need.mappingIds) {
+      const mapping = mappings.find(m => m.id === mappingId);
+      if (!mapping) continue;
+      nextMappings[`unbrought:${mappingId}`] = { nodeId: mapping.targetFlowNodeId, nodeType: 'http_request', inlineUnbrought: true };
+    }
+  }
 
   result = { ...result, ui: { ...ui, credentialMappings: nextMappings } } as StudioFlow;
   return { ok: true, definition: result, stepsNeedingAccount: state.stepsNeedingAccount };
+}
+
+export function pruneStaleCredentialMappings<T extends { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown }>(flow: T): T {
+  const ui = flow.ui;
+  if (!ui || typeof ui !== 'object' || Array.isArray(ui)) return flow;
+  const notes = (ui as Record<string, unknown>).credentialMappings;
+  if (!notes || typeof notes !== 'object' || Array.isArray(notes)) return flow;
+  const types = importNodeTypes(flow);
+  const kept: Record<string, unknown> = {};
+  let changed = false;
+  for (const [key, note] of Object.entries(notes as Record<string, unknown>)) {
+    if (note && typeof note === 'object' && !Array.isArray(note)) {
+      const rec = note as Record<string, unknown>;
+      const type = typeof rec.nodeId === 'string' ? types.get(rec.nodeId) : undefined;
+      if (typeof rec.nodeId === 'string' && (type === undefined || (typeof rec.nodeType === 'string' && rec.nodeType !== type))) {
+        changed = true;
+        continue;
+      }
+    }
+    kept[key] = note;
+  }
+  return changed ? { ...flow, ui: { ...(ui as Record<string, unknown>), credentialMappings: kept } } : flow;
 }
 
 export function findStepsNeedingAccount(

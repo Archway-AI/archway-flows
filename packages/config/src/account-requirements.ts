@@ -1,4 +1,4 @@
-export type AccountFindingReason = 'import_open' | 'account_blocked' | 'account_unknown' | 'account_degraded';
+export type AccountFindingReason = 'import_open' | 'import_unbrought' | 'account_blocked' | 'account_unknown' | 'account_degraded';
 export interface AccountRequirementFinding {
   readonly nodeId: string;
   readonly title: string;
@@ -32,6 +32,7 @@ export function auditFlowAccountRequirements(
   const rows = bindings && new Map(bindings.map(row => [row.profileSlug, row]));
   const mappings = isRec(definition.ui) && isRec(definition.ui.credentialMappings) ? Object.values(definition.ui.credentialMappings) : [];
   const open = mappings.filter((note): note is Rec => isRec(note) && note.open === true);
+  const unbrought = mappings.filter((note): note is Rec => isRec(note) && note.inlineUnbrought === true && note.open !== true);
 
   const visit = (raw: unknown, index: number, path: string, tenant: unknown, depth: number): void => {
     if (depth > 8 || !isRec(raw) || typeof raw.id !== 'string') return;
@@ -43,7 +44,8 @@ export function auditFlowAccountRequirements(
     if (app && isRec(raw) && typeof raw.connectProfileSlug === 'string') profiles.add(raw.connectProfileSlug);
     const used = [...profiles].map(profile => rows?.get(profile));
     const reason: AccountFindingReason | null =
-      open.some(note => note.nodeId === raw.id && (raw.type === 'noop' || refs.has(String(note.credentialRef)) || (note.resolved === false && refs.size === 0))) ? 'import_open'
+      open.some(note => note.nodeId === raw.id && (refs.has(String(note.credentialRef)) || (raw.type === 'noop' && (!note.nodeType || note.nodeType === 'noop')))) ? 'import_open'
+      : unbrought.some(note => note.nodeId === raw.id && refs.size === 0 && (!note.nodeType || note.nodeType === raw.type)) ? 'import_unbrought'
       : !rows ? null
       : used.some(row => row && (!row.enabled || row.status === 'unauthorized')) ? 'account_blocked'
       : used.some(row => !row) ? 'account_unknown'

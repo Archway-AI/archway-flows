@@ -3764,3 +3764,56 @@ test('ordinary percent-encoded URLs and percent signs are preserved', () => {
   assert.equal(definition.nodes[0].url, url);
   assert.equal(definition.ui.notes[0].text, content);
 });
+
+const headerParams = (...entries) => ({ sendHeaders: true, headerParameters: { parameters: entries.map(([name, value]) => ({ name, value })) } });
+const typedKey = ['sk', 'live', 'ABCDEFGHIJKLMNOP1234567890'].join('_');
+
+test('a key typed into one header binds to the step and is chosen through the account window', async () => {
+  const result = importN8nWorkflow(httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`])), { connectProfileSlug: 'acme' });
+  const [mapping] = result.credentialMappings;
+  assert.equal(result.credentialMappings.length, 1);
+  assert.equal(mapping.resolved, true);
+  assert.equal(mapping.required, true);
+  const step = result.definition.nodes.find(n => n.id === 'call');
+  assert.deepEqual(step.headers.Authorization, { $secretRef: mapping.suggestedCredentialRef });
+  assert.equal(scanRawSecrets(result.definition).length, 0);
+  assert.equal(JSON.stringify(result).includes(typedKey), false);
+  await assertParity(result);
+  const applied = applyN8nCredentialMappings(result.definition, [
+    { id: mapping.id, suggestedCredentialRef: mapping.suggestedCredentialRef, targetFlowNodeId: 'call', resolved: true, connectProfile: 'orders', credentialKey: 'orders_key' },
+  ]);
+  assert.deepEqual(applied.nodes.find(n => n.id === 'call').headers.Authorization, { $secretRef: 'connect:orders/orders_key' });
+});
+
+test('a key typed into a single custom key header also binds', () => {
+  const result = importN8nWorkflow(httpWorkflow(headerParams(['X-API-Key', typedKey], ['Accept', 'application/json'])), { connectProfileSlug: 'acme' });
+  const step = result.definition.nodes.find(n => n.id === 'call');
+  assert.equal(result.credentialMappings[0].resolved, true);
+  assert.deepEqual(step.headers['X-API-Key'], { $secretRef: result.credentialMappings[0].suggestedCredentialRef });
+  assert.equal(step.headers.Accept, 'application/json');
+});
+
+test('typed-in keys that cannot go to one header stay unresolved and are never attached to the step', () => {
+  const cases = [
+    httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`], ['X-API-Key', typedKey])),
+    httpWorkflow({ sendQuery: true, queryParameters: { parameters: [{ name: 'api_key', value: typedKey }] } }),
+    httpWorkflow(headerParams(['X-API-Key', typedKey]), undefined),
+  ];
+  cases[2].nodes[1].parameters.url = `https://user:${typedKey}@api.example.com/v1/items`;
+  for (const workflow of cases) {
+    const result = importN8nWorkflow(workflow, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.ok(result.credentialMappings.length > 0);
+    assert.equal(result.credentialMappings.every(m => m.resolved === false && m.required === true), true);
+    assert.equal(JSON.stringify(step.headers ?? {}).includes('$secretRef'), false);
+    assert.equal(JSON.stringify(result).includes(typedKey), false);
+  }
+});
+
+test('an inactive login and a disabled step are listed as not required', () => {
+  const inactive = importN8nWorkflow(httpWorkflow({}, { httpHeaderAuth: { id: '1', name: 'Old login' } }));
+  assert.deepEqual(inactive.credentialMappings.map(m => [m.required, m.resolved]), [[false, false]]);
+  const disabled = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  disabled.nodes[1].disabled = true;
+  assert.equal(importN8nWorkflow(disabled).credentialMappings.every(m => m.required === false), true);
+});

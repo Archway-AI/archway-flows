@@ -17,9 +17,11 @@ import {
   resolveImportAccounts,
   seedImportAccountDrafts,
   summarizeImportReach,
+  importNodeTypes,
   syncCredentialRefProfile,
   type CredentialMappingDraft,
   type CredentialMappingRowState,
+  type ImportAccountNeed,
   type ImportAccountRow,
   type ImportAccountStep,
   type ImportGraphPreview,
@@ -136,8 +138,23 @@ function AccountRow({
   );
 }
 
+function OtherNeedRow({ need }: { need: ImportAccountNeed }) {
+  return (
+    <li className="w5c-import-credential">
+      <div className="w5c-import-credential-head">
+        <span className="w5c-import-status">
+          <span>Not used</span>
+        </span>
+        <strong>{need.serviceLabel}</strong>
+        <span className="studio-muted">{`On ${stepList(need.steps)}`}</span>
+      </div>
+    </li>
+  );
+}
+
 export function CredentialMappingChecklist({
   rows,
+  otherNeeds = [],
   developerRows,
   accountsState,
   connectionsHref = '/settings',
@@ -149,6 +166,7 @@ export function CredentialMappingChecklist({
   onCheckAgain,
 }: {
   rows: readonly ImportAccountRow[];
+  otherNeeds?: readonly ImportAccountNeed[];
   developerRows: readonly CredentialMappingRowState[];
   accountsState: ConnectedAccountsState;
   connectionsHref?: string;
@@ -160,7 +178,11 @@ export function CredentialMappingChecklist({
   onCheckAgain?: () => void;
 }) {
   const baseId = useId();
-  const chosenCount = rows.filter(row => row.chosen !== '' && !row.needsSignIn).length;
+  const chosenCount = rows.filter(row => row.chosen !== '').length;
+  const signInCount = rows.filter(row => row.needsSignIn).length;
+  const unusedNeeds = otherNeeds.filter(need => need.kind === 'unused');
+  const hasAiNeed = otherNeeds.some(need => need.kind === 'ai');
+  const hasUnbroughtNeed = otherNeeds.some(need => need.kind === 'unbrought');
   const waiting = rows.filter(row => row.chosen === '' || row.needsSignIn).flatMap(row => row.need.steps);
   return (
     <section className="w5c-import-section" aria-labelledby={`${baseId}-title`}>
@@ -171,6 +193,7 @@ export function CredentialMappingChecklist({
         {rows.length > 0 && (
           <span className="studio-test-chip">
             {chosenCount} of {rows.length} chosen
+            {signInCount > 0 && `, ${signInCount} ${signInCount === 1 ? 'needs' : 'need'} a new sign-in`}
           </span>
         )}
         {onCheckAgain && (
@@ -205,6 +228,23 @@ export function CredentialMappingChecklist({
             />
           ))}
         </ul>
+      )}
+      {unusedNeeds.length > 0 && (
+        <ul className="w5c-import-credentials">
+          {unusedNeeds.map(need => (
+            <OtherNeedRow key={need.key} need={need} />
+          ))}
+        </ul>
+      )}
+      {hasAiNeed && (
+        <p className="studio-muted">
+          {"AI steps use the flow's account. Set it in Flow settings."}
+        </p>
+      )}
+      {hasUnbroughtNeed && (
+        <p className="studio-muted">
+          The key typed into this step is not brought in. Set the sign-in in the step.
+        </p>
       )}
       {triggerSignInExcluded && (
         <p className="studio-muted">
@@ -609,22 +649,26 @@ export function ImportFlowModal({
   const previewTriggerId = preview?.kind === 'flow' && preview.definition?.trigger?.id
     ? String(preview.definition.trigger.id)
     : undefined;
+  const previewNodeTypes = useMemo(
+    () => importNodeTypes(preview?.kind === 'flow' ? preview.definition : null),
+    [preview],
+  );
   const [credentialDraftKey, setCredentialDraftKey] = useState(credentialKey);
   const [accountsDraftKey, setAccountsDraftKey] = useState(accountsKey);
   const [credentialDrafts, setCredentialDrafts] = useState<Record<string, CredentialMappingDraft>>(() =>
-    seedImportAccountDrafts(credentialMappings, connectedAccounts, undefined, previewTriggerId),
+    seedImportAccountDrafts(credentialMappings, connectedAccounts, undefined, previewTriggerId, previewNodeTypes),
   );
   if (credentialDraftKey !== credentialKey) {
     setCredentialDraftKey(credentialKey);
     setAccountsDraftKey(accountsKey);
-    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts, undefined, previewTriggerId));
+    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts, undefined, previewTriggerId, previewNodeTypes));
   } else if (accountsDraftKey !== accountsKey) {
     setAccountsDraftKey(accountsKey);
-    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId));
+    setCredentialDrafts(seedImportAccountDrafts(credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId, previewNodeTypes));
   }
   const accountState = useMemo(
-    () => resolveImportAccounts(credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId),
-    [credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId],
+    () => resolveImportAccounts(credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId, previewNodeTypes),
+    [credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId, previewNodeTypes],
   );
 
   const reach = useMemo(
@@ -1020,9 +1064,10 @@ export function ImportFlowModal({
                   <ImportGraphPreviewSvg graph={preview.graph} />
                 )}
 
-                {preview.kind === 'flow' && preview.credentialMappings.length > 0 && (
+                {preview.kind === 'flow' && preview.ok && preview.credentialMappings.length > 0 && (
                   <CredentialMappingChecklist
                     rows={accountState.rows}
+                    otherNeeds={accountState.otherNeeds}
                     developerRows={accountState.developerRows}
                     accountsState={accountsState}
                     connectionsHref={buildConnectionsHref(connectConsoleUrl)}

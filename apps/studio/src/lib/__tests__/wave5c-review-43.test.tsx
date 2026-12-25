@@ -19,7 +19,10 @@ import {
   findStepsNeedingAccount,
   fittingAccounts,
   groupImportAccountNeeds,
+  importNodeTypes,
   plainImportText,
+  previewStudioImport,
+  pruneStaleCredentialMappings,
   resolveImportAccounts,
   seedImportAccountDrafts,
   summarizeImportReach,
@@ -624,7 +627,7 @@ describe('Import and publish account requirements', () => {
     expect(unauthHtml).toContain('is-attention');
     expect(unauthHtml).toContain('Needs a new sign-in');
     expect(unauthHtml).toContain('Sign in again in Connections');
-    expect(unauthHtml).toContain('0 of 1 chosen');
+    expect(unauthHtml).toContain('1 of 1 chosen, 1 needs a new sign-in');
 
     const unknownAcct = [account('slack', 'Slack', { status: 'unknown' as 'connected' })];
     const unknownDrafts = chooseImportAccount(seedImportAccountDrafts(maps, unknownAcct), need, maps, unknownAcct[0]!);
@@ -667,5 +670,210 @@ describe('Import and publish account requirements', () => {
     );
     expect(html).toContain("sign-in is not brought in");
     expect(html).not.toContain('0 of 0 chosen');
+  });
+});
+
+describe('Import accounts for unused logins, typed-in keys and AI steps', () => {
+  const typedKey = ['sk', 'live', 'ABCDEFGHIJKLMNOP1234567890'].join('_');
+  const doc = (callParams: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    name: 'Order Sync',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {}, position: [0, 0] },
+      {
+        name: 'Fetch',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: { method: 'GET', url: 'https://api.example.com/orders', ...callParams },
+        position: [200, 0],
+        ...extra,
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  const importDoc = (value: unknown) => {
+    const preview = previewStudioImport({ tab: 'n8n', rawText: JSON.stringify(value), slug: 'order-sync' });
+    if (preview.kind !== 'flow' || !preview.definition) throw new Error('expected a flow preview');
+    return { preview, definition: preview.definition as StudioFlow };
+  };
+  const render = (state: ReturnType<typeof resolveImportAccounts>, accounts: readonly ConnectedAccount[]) =>
+    renderToStaticMarkup(
+      <CredentialMappingChecklist
+        rows={state.rows}
+        otherNeeds={state.otherNeeds}
+        developerRows={state.developerRows}
+        accountsState={{ phase: 'ok', accounts }}
+        connectionsHref="/connect/federation"
+        blockingError={state.blockingError}
+        onChooseAccount={noop}
+        onDeveloperChange={noop}
+      />,
+    );
+  const marksOf = (definition: StudioFlow) =>
+    Object.values(((definition.ui as Record<string, unknown> | undefined)?.credentialMappings ?? {}) as Record<string, Record<string, unknown>>);
+  const audit = (definition: StudioFlow) =>
+    auditFlowAccountRequirements(definition, [{ profileSlug: 'orders', enabled: true, status: 'connected', credentialRef: 'connect:orders/orders_key' }]);
+
+  it('lists the login of a disabled step as not used and never counts, selects or marks it', () => {
+    const { preview, definition } = importDoc(
+      doc(
+        { authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' },
+        { disabled: true, credentials: { httpBearerAuth: { id: '1', name: 'Orders' } } },
+      ),
+    );
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+    expect(maps.map(m => m.required)).toEqual([false]);
+    const accounts = [account('orders', 'Orders')];
+    const drafts = seedImportAccountDrafts(maps, accounts);
+    const state = resolveImportAccounts(maps, accounts, drafts, undefined, importNodeTypes(definition));
+    expect(state.rows).toHaveLength(0);
+    expect(state.otherNeeds.map(n => [n.kind, n.required])).toEqual([['unused', false]]);
+    expect(state.stepsNeedingAccount).toEqual([]);
+    expect(state.blockingError).toBe('');
+    const html = render(state, accounts);
+    expect(html).toContain('Not used');
+    expect(html).not.toContain('<select');
+    expect(html).not.toContain('Connect ');
+    expect(html).not.toContain('chosen');
+    const applied = applyImportAccounts(definition, maps, accounts, drafts);
+    if (!applied.ok) throw new Error(applied.error);
+    expect(marksOf(applied.definition).some(mark => mark.open === true)).toBe(false);
+    expect(applied.stepsNeedingAccount).toEqual([]);
+    expect(findStepsNeedingAccount(applied.definition, accounts)).toEqual([]);
+  });
+
+  it('keeps an old unused login out of the count when Authentication is None with a used login', () => {
+    const { preview, definition } = importDoc(
+      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }, { credentials: { httpHeaderAuth: { id: '2', name: 'Old key' } } }),
+    );
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+    expect(maps.map(m => m.required).sort()).toEqual([false, true]);
+    const accounts = [account('orders', 'Orders')];
+    const state = resolveImportAccounts(maps, accounts, seedImportAccountDrafts(maps, accounts, undefined, undefined, importNodeTypes(definition)), undefined, importNodeTypes(definition));
+    expect(state.rows).toHaveLength(1);
+    expect(state.otherNeeds.map(n => n.kind)).toEqual(['unused']);
+    const left = applyImportAccounts(definition, maps, [], {});
+    if (!left.ok) throw new Error(left.error);
+    expect(marksOf(left.definition).filter(mark => mark.open === true)).toHaveLength(1);
+    const step = left.definition.nodes.find(n => n.id === 'fetch') as Record<string, unknown>;
+    const { headers: _removed, ...none } = step;
+    const noAuth = { ...left.definition, nodes: left.definition.nodes.map(n => (n.id === 'fetch' ? none : n)) } as unknown as StudioFlow;
+    expect(audit(noAuth).filter(f => f.severity === 'error')).toEqual([]);
+  });
+
+  it('wires a typed-in header to the chosen account, flags it when left open and clears on Authentication None', () => {
+    const { preview, definition } = importDoc(
+      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }),
+    );
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+    expect(maps).toHaveLength(1);
+    expect(maps[0]!.resolved).toBe(true);
+    const types = importNodeTypes(definition);
+    const accounts = [account('orders', 'Orders')];
+    const chosen = chooseImportAccount({}, groupImportAccountNeeds(maps, undefined, types)[0]!, maps, accounts[0]!);
+    const done = applyImportAccounts(definition, maps, accounts, chosen);
+    if (!done.ok) throw new Error(done.error);
+    const wired = done.definition.nodes.find(n => n.id === 'fetch') as unknown as { headers: Record<string, unknown> };
+    expect(wired.headers.Authorization).toEqual({ $secretRef: 'connect:orders/real_key' });
+    expect(done.stepsNeedingAccount).toEqual([]);
+    expect(JSON.stringify(done.definition)).not.toContain(typedKey);
+
+    const later = applyImportAccounts(definition, maps, accounts, {});
+    if (!later.ok) throw new Error(later.error);
+    expect(marksOf(later.definition).filter(mark => mark.open === true && mark.nodeType === 'http_request')).toHaveLength(1);
+    expect(findStepsNeedingAccount(later.definition, accounts).map(s => s.nodeId)).toEqual(['fetch']);
+    const step = later.definition.nodes.find(n => n.id === 'fetch') as Record<string, unknown>;
+    const { headers: _gone, ...none } = step;
+    const cleared = { ...later.definition, nodes: later.definition.nodes.map(n => (n.id === 'fetch' ? none : n)) } as unknown as StudioFlow;
+    expect(findStepsNeedingAccount(cleared, accounts)).toEqual([]);
+  });
+
+  it('says a key typed into several headers or a query is not brought in and warns in Check', () => {
+    for (const params of [
+      { sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }, { name: 'X-API-Key', value: typedKey }] } },
+      { sendQuery: true, queryParameters: { parameters: [{ name: 'api_key', value: typedKey }] } },
+    ]) {
+      const { preview, definition } = importDoc(doc(params));
+      const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+      const accounts = [account('orders', 'Orders')];
+      const types = importNodeTypes(definition);
+      const drafts = seedImportAccountDrafts(maps, accounts, undefined, undefined, types);
+      const state = resolveImportAccounts(maps, accounts, drafts, undefined, types);
+      expect(state.rows).toHaveLength(0);
+      expect(state.otherNeeds.length).toBeGreaterThan(0);
+      expect(state.otherNeeds.every(n => n.kind === 'unbrought')).toBe(true);
+      const html = render(state, accounts);
+      expect(html).toContain('The key typed into this step is not brought in. Set the sign-in in the step.');
+      expect(html).not.toContain('Connected');
+      expect(html).not.toContain('<select');
+      const applied = applyImportAccounts(definition, maps, accounts, drafts);
+      if (!applied.ok) throw new Error(applied.error);
+      expect(marksOf(applied.definition).some(mark => mark.open === true)).toBe(false);
+      expect(findStepsNeedingAccount(applied.definition, accounts)).toEqual([]);
+      const summary = validateStudioFlow(applied.definition, undefined, { connectedAccounts: accounts });
+      const warning = summary.findings.find(f => f.rule === 'ACCOUNT_STATUS_WARNING');
+      expect(warning?.severity).toBe('warning');
+      expect(warning?.message).toBe('The key typed into this step is not brought in. Set the sign-in in the step.');
+      expect(summary.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+    }
+  });
+
+  it('tells the user that AI steps use the flow account and neither blocks nor marks them', () => {
+    const maps = [mapping('ai1', 'openAiApi', 'OpenAI account', 'openai', { targetFlowNodeId: 'assistant', n8nNodeName: 'Assistant' })];
+    const definition = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'ai-flow',
+      title: 'AI',
+      tenant: { connectProfileSlug: 'openai' },
+      trigger: { id: 'start', type: 'manual', title: 'Start' },
+      nodes: [{ id: 'assistant', type: 'agent', title: 'Assistant' }],
+      edges: [{ from: 'start', to: 'assistant', port: 'out' }],
+    } as unknown as StudioFlow;
+    const accounts = [account('openai', 'OpenAI')];
+    const types = importNodeTypes(definition);
+    const drafts = seedImportAccountDrafts(maps, accounts, undefined, undefined, types);
+    const state = resolveImportAccounts(maps, accounts, drafts, undefined, types);
+    expect(state.rows).toHaveLength(0);
+    expect(state.otherNeeds.map(n => n.kind)).toEqual(['ai']);
+    expect(state.stepsNeedingAccount).toEqual([]);
+    expect(state.blockingError).toBe('');
+    const html = render(state, accounts);
+    expect(html).toContain("AI steps use the flow&#x27;s account. Set it in Flow settings.");
+    expect(html).not.toContain('Connected');
+    expect(html).not.toContain('<select');
+    const applied = applyImportAccounts(definition, maps, accounts, drafts);
+    if (!applied.ok) throw new Error(applied.error);
+    expect(marksOf(applied.definition)).toEqual([]);
+    expect(validateStudioFlow(applied.definition, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+  });
+
+  it('records the step type on open marks and prunes marks for deleted or retyped steps', () => {
+    const { preview, definition } = importDoc(
+      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }),
+    );
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+    const left = applyImportAccounts(definition, maps, [], {});
+    if (!left.ok) throw new Error(left.error);
+    const marks = marksOf(left.definition).filter(mark => mark.open === true);
+    expect(marks.map(mark => mark.nodeType)).toEqual(['http_request']);
+    expect(pruneStaleCredentialMappings(left.definition)).toBe(left.definition);
+
+    const reused = { ...left.definition, nodes: left.definition.nodes.map(n => (n.id === 'fetch' ? { id: 'fetch', type: 'noop', title: 'Fresh step' } : n)) } as unknown as StudioFlow;
+    const prunedReuse = pruneStaleCredentialMappings(reused);
+    expect(marksOf(prunedReuse)).toEqual([]);
+    expect(audit(prunedReuse).filter(f => f.severity === 'error')).toEqual([]);
+
+    const asCode = { ...left.definition, nodes: left.definition.nodes.map(n => (n.id === 'fetch' ? { id: 'fetch', type: 'code', title: 'Fetch' } : n)) } as unknown as StudioFlow;
+    expect(marksOf(pruneStaleCredentialMappings(asCode))).toEqual([]);
+
+    const deleted = { ...left.definition, nodes: left.definition.nodes.filter(n => n.id !== 'fetch') } as unknown as StudioFlow;
+    expect(marksOf(pruneStaleCredentialMappings(deleted))).toEqual([]);
+  });
+
+  it('counts a signed-out chosen account and says it needs a new sign-in', () => {
+    const maps = [mapping('a', 'slackOAuth2Api', 'Slack', 'slack', { resolved: false })];
+    const signedOut = [account('slack', 'Slack', { status: 'unauthorized' })];
+    const need = groupImportAccountNeeds(maps)[0]!;
+    const drafts = chooseImportAccount(seedImportAccountDrafts(maps, signedOut), need, maps, signedOut[0]!);
+    const state = resolveImportAccounts(maps, signedOut, drafts);
+    expect(render(state, signedOut)).toContain('1 of 1 chosen, 1 needs a new sign-in');
   });
 });
