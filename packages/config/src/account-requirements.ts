@@ -45,7 +45,7 @@ export function auditFlowAccountRequirements(
     const used = [...profiles].map(profile => rows?.get(profile));
     const reason: AccountFindingReason | null =
       open.some(note => note.nodeId === raw.id && (refs.has(String(note.credentialRef)) || (raw.type === 'noop' && (!note.nodeType || note.nodeType === 'noop')))) ? 'import_open'
-      : unbrought.some(note => note.nodeId === raw.id && refs.size === 0 && (!note.nodeType || note.nodeType === raw.type)) ? 'import_unbrought'
+      : unbrought.some(note => note.nodeId === raw.id && (!note.nodeType || note.nodeType === raw.type) && ![...refs].some(ref => !(Array.isArray(note.baselineRefs) && note.baselineRefs.includes(ref)))) ? 'import_unbrought'
       : !rows ? null
       : used.some(row => row && (!row.enabled || row.status === 'unauthorized')) ? 'account_blocked'
       : used.some(row => !row) ? 'account_unknown'

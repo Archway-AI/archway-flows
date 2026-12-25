@@ -15,6 +15,7 @@ import {
 import {
   applyImportAccounts,
   chooseImportAccount,
+  clearInlineUnbroughtForNode,
   describeImportIssue,
   findStepsNeedingAccount,
   fittingAccounts,
@@ -742,7 +743,10 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
 
   it('keeps an old unused login out of the count when Authentication is None with a used login', () => {
     const { preview, definition } = importDoc(
-      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }, { credentials: { httpHeaderAuth: { id: '2', name: 'Old key' } } }),
+      doc(
+        { authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' },
+        { credentials: { httpBearerAuth: { id: '1', name: 'Orders' }, httpHeaderAuth: { id: '2', name: 'Old key' } } },
+      ),
     );
     const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
     expect(maps.map(m => m.required).sort()).toEqual([false, true]);
@@ -759,31 +763,131 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     expect(audit(noAuth).filter(f => f.severity === 'error')).toEqual([]);
   });
 
-  it('wires a typed-in header to the chosen account, flags it when left open and clears on Authentication None', () => {
-    const { preview, definition } = importDoc(
-      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }),
-    );
+  it('leaves a typed-in Authorization header out on fixed and computed addresses, warns in window and Check, and clears when set or dismissed', () => {
+    const fixedDoc = doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } });
+    const computedDoc = {
+      ...fixedDoc,
+      nodes: [
+        fixedDoc.nodes[0],
+        {
+          ...fixedDoc.nodes[1],
+          parameters: { ...(fixedDoc.nodes[1]!.parameters as Record<string, unknown>), url: '={{ $json.body.url }}' },
+        },
+      ],
+    };
+    const accounts = [account('orders', 'Orders')];
+    for (const sample of [fixedDoc, computedDoc]) {
+      const { preview, definition } = importDoc(sample);
+      const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+      expect(maps).toHaveLength(1);
+      expect(maps[0]!.resolved).toBe(false);
+      const types = importNodeTypes(definition);
+      const drafts = seedImportAccountDrafts(maps, accounts, undefined, undefined, types);
+      const state = resolveImportAccounts(maps, accounts, drafts, undefined, types);
+      expect(state.rows).toHaveLength(0);
+      expect(state.otherNeeds.map(n => n.kind)).toEqual(['unbrought']);
+      const html = render(state, accounts);
+      expect(html).toContain('The key typed into this step is not brought in. Set the sign-in in the step.');
+      expect(html).not.toContain('Connected');
+      expect(html).not.toContain('<select');
+
+      const applied = applyImportAccounts(definition, maps, accounts, drafts);
+      if (!applied.ok) throw new Error(applied.error);
+      const saved = applied.definition.nodes.find(n => n.id === 'fetch') as Record<string, unknown>;
+      expect(JSON.stringify(saved.headers ?? {})).not.toContain('$secretRef');
+      expect(JSON.stringify(applied.definition)).not.toContain(typedKey);
+      expect(marksOf(applied.definition).some(m => m.open === true)).toBe(false);
+
+      const checkBefore = validateStudioFlow(applied.definition, undefined, { connectedAccounts: accounts });
+      expect(checkBefore.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+      expect(checkBefore.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
+
+      const withSignIn = {
+        ...applied.definition,
+        tenant: { connectProfileSlug: 'orders' },
+        nodes: applied.definition.nodes.map(n =>
+          n.id === 'fetch' ? { ...n, headers: { Authorization: { $secretRef: 'connect:orders/real_key' } } } : n,
+        ),
+      } as unknown as StudioFlow;
+      expect(validateStudioFlow(withSignIn, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(false);
+
+      const keptNone = clearInlineUnbroughtForNode(applied.definition, 'fetch');
+      expect(validateStudioFlow(keptNone, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(false);
+    }
+  });
+
+  it('opens the draft when one of two real logins is chosen, keeps the other open, and refuses two different chosen accounts', () => {
+    const twoLoginsDoc = {
+      name: 'Two Logins',
+      nodes: [
+        { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {}, position: [0, 0] },
+        {
+          name: 'Send Klaviyo',
+          type: 'n8n-nodes-base.httpRequest',
+          parameters: { method: 'GET', url: 'https://a.klaviyo.com/api/profiles', authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' },
+          credentials: { httpBearerAuth: { id: '1', name: 'Klaviyo' } },
+          position: [200, 0],
+        },
+        {
+          name: 'Send Zendesk',
+          type: 'n8n-nodes-base.httpRequest',
+          parameters: { method: 'GET', url: 'https://example.zendesk.com/api/v2/tickets', authentication: 'genericCredentialType', genericAuthType: 'httpHeaderAuth' },
+          credentials: { httpHeaderAuth: { id: '2', name: 'Zendesk' } },
+          position: [400, 0],
+        },
+      ],
+      connections: {
+        Start: { main: [[{ node: 'Send Klaviyo', type: 'main', index: 0 }]] },
+        'Send Klaviyo': { main: [[{ node: 'Send Zendesk', type: 'main', index: 0 }]] },
+      },
+    };
+    const { preview, definition } = importDoc(twoLoginsDoc);
     const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
-    expect(maps).toHaveLength(1);
-    expect(maps[0]!.resolved).toBe(true);
+    const types = importNodeTypes(definition);
+    const accounts = [account('klaviyo', 'Klaviyo'), account('zendesk', 'Zendesk')];
+    const needs = groupImportAccountNeeds(maps, undefined, types);
+    expect(needs).toHaveLength(2);
+
+    const oneChosen = chooseImportAccount({}, needs[0]!, maps, accounts[0]!);
+    const oneResult = applyImportAccounts(definition, maps, accounts, oneChosen);
+    expect(oneResult.ok).toBe(true);
+    if (!oneResult.ok) return;
+    expect(oneResult.definition.tenant?.connectProfileSlug).toBe('klaviyo');
+    expect(oneResult.stepsNeedingAccount.map(s => s.nodeId)).toEqual(['send_zendesk']);
+    expect(findStepsNeedingAccount(oneResult.definition, accounts).map(s => s.nodeId)).toEqual(['send_zendesk']);
+    const checkOne = validateStudioFlow(oneResult.definition, undefined, { connectedAccounts: accounts });
+    expect(checkOne.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(true);
+
+    const twoDifferent = chooseImportAccount(oneChosen, needs[1]!, maps, accounts[1]!);
+    const refused = applyImportAccounts(definition, maps, accounts, twoDifferent);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.error).toContain('one connection');
+    }
+  });
+
+  it('warns about a second typed-in key even on a step that also has a real login', () => {
+    const comboDoc = doc(
+      {
+        authentication: 'genericCredentialType',
+        genericAuthType: 'httpBearerAuth',
+        sendHeaders: true,
+        headerParameters: { parameters: [{ name: 'X-API-Key', value: typedKey }] },
+      },
+      { credentials: { httpBearerAuth: { id: '1', name: 'Orders' } } },
+    );
+    const { preview, definition } = importDoc(comboDoc);
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
     const types = importNodeTypes(definition);
     const accounts = [account('orders', 'Orders')];
-    const chosen = chooseImportAccount({}, groupImportAccountNeeds(maps, undefined, types)[0]!, maps, accounts[0]!);
-    const done = applyImportAccounts(definition, maps, accounts, chosen);
-    if (!done.ok) throw new Error(done.error);
-    const wired = done.definition.nodes.find(n => n.id === 'fetch') as unknown as { headers: Record<string, unknown> };
-    expect(wired.headers.Authorization).toEqual({ $secretRef: 'connect:orders/real_key' });
-    expect(done.stepsNeedingAccount).toEqual([]);
-    expect(JSON.stringify(done.definition)).not.toContain(typedKey);
-
-    const later = applyImportAccounts(definition, maps, accounts, {});
-    if (!later.ok) throw new Error(later.error);
-    expect(marksOf(later.definition).filter(mark => mark.open === true && mark.nodeType === 'http_request')).toHaveLength(1);
-    expect(findStepsNeedingAccount(later.definition, accounts).map(s => s.nodeId)).toEqual(['fetch']);
-    const step = later.definition.nodes.find(n => n.id === 'fetch') as Record<string, unknown>;
-    const { headers: _gone, ...none } = step;
-    const cleared = { ...later.definition, nodes: later.definition.nodes.map(n => (n.id === 'fetch' ? none : n)) } as unknown as StudioFlow;
-    expect(findStepsNeedingAccount(cleared, accounts)).toEqual([]);
+    const needs = groupImportAccountNeeds(maps, undefined, types);
+    const accountNeed = needs.find(n => n.kind === 'account')!;
+    const chosen = chooseImportAccount({}, accountNeed, maps, accounts[0]!);
+    const applied = applyImportAccounts(definition, maps, accounts, chosen);
+    if (!applied.ok) throw new Error(applied.error);
+    const summary = validateStudioFlow(applied.definition, undefined, { connectedAccounts: accounts });
+    expect(summary.findings.some(f => f.rule === 'ACCOUNT_REQUIRED')).toBe(false);
+    expect(summary.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
   });
 
   it('says a key typed into several headers or a query is not brought in and warns in Check', () => {
@@ -847,7 +951,10 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
 
   it('records the step type on open marks and prunes marks for deleted or retyped steps', () => {
     const { preview, definition } = importDoc(
-      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'Authorization', value: `Bearer ${typedKey}` }] } }),
+      doc(
+        { authentication: 'genericCredentialType', genericAuthType: 'httpBearerAuth' },
+        { credentials: { httpBearerAuth: { id: '1', name: 'Orders' } } },
+      ),
     );
     const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
     const left = applyImportAccounts(definition, maps, [], {});

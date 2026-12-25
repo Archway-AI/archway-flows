@@ -1036,9 +1036,12 @@ function httpAuthCredentialType(params: RecordValue): string | null {
   return null;
 }
 
+const VALID_HTTP_HEADER_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 function inlineHttpCredentials(params: RecordValue): Array<{ type: string; name: string }> {
   const found: Array<{ type: string; name: string }> = [];
-  const isCredential = (name: string, value: unknown): boolean => isSecretField(name, value);
+  const isCredential = (name: string, value: unknown): boolean =>
+    isSecretField(name, value) || (/\s/.test(name) && isSecretField(name.replace(/\s+/g, '-'), value));
   const entriesOf = (list: unknown): Array<[string, unknown]> =>
     isRecord(list) && Array.isArray(list.parameters)
       ? list.parameters.flatMap((entry): Array<[string, unknown]> => (isRecord(entry) && typeof entry.name === 'string' ? [[entry.name.trim(), entry.value]] : []))
@@ -2761,7 +2764,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const convertedNodes: RecordValue[] = [];
   const rejectedLoopIds = new Set<string>();
   const severedNodeIds = new Set<string>();
-  const inlineHeaderBindings = new Map<string, string>();
   const upstreamItemBound = (sourceId: string): number => {
     const seen = new Set<string>();
     let cursor = sourceId;
@@ -3136,13 +3138,23 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       }
 
       const headersOut: RecordValue = {};
-      const strippedHeaderNames: string[] = [];
       let promotedIdempotencyKey: RecordValue | undefined;
       if (params.sendHeaders === true && isRecord(params.headerParameters) && Array.isArray(params.headerParameters.parameters)) {
         for (const entry of params.headerParameters.parameters) {
           if (!isRecord(entry) || typeof entry.name !== 'string') continue;
           const hName = entry.name.trim();
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
+          if (!VALID_HTTP_HEADER_RE.test(hName)) {
+            const rawVal = translateExpressionValue(entry.value, nodeId);
+            if (isSecretField(hName.replace(/\s+/g, '-'), rawVal)) strippedCredentials += 1;
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_INVALID_HEADER_NAME',
+              message: `Skipped invalid HTTP header "${safeLabel(hName)}" on "${rawNode.name}". Review the step headers in Studio.`,
+            });
+            continue;
+          }
           if (!isReadOnly && hName.toLowerCase() === 'idempotency-key') {
             const candidateKey = translateExpressionValue(entry.value, nodeId);
             if (isRecord(candidateKey) && typeof candidateKey.$expr === 'string' && !valueHoldsRawSecret(candidateKey)) {
@@ -3161,7 +3173,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           const hVal = translateExpressionValue(entry.value, nodeId);
           if (isSecretField(hName, hVal)) {
             strippedCredentials += 1;
-            strippedHeaderNames.push(hName);
             warnings.push({
               nodeName: rawNode.name,
               nodeId,
@@ -3366,13 +3377,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         fallbackNodes += 1;
         converted = { id: nodeId, type: 'noop', title: rawNode.name };
       } else {
-        if (authPlan.kind === 'none' && strippedHeaderNames.length === 1 && !isCleartextHttpUrl(url)) {
-          const inlineCredentials = inlineHttpCredentials(params);
-          const [only] = inlineCredentials;
-          if (inlineCredentials.length === 1 && only !== undefined && only.type !== 'httpQueryAuth' && only.name === strippedHeaderNames[0]) {
-            inlineHeaderBindings.set(nodeId, strippedHeaderNames[0]!);
-          }
-        }
         if (!isReadOnly && !promotedIdempotencyKey && !skipPayloadDigest) {
           warnings.push({
             nodeName: rawNode.name,
@@ -4596,17 +4600,6 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         ? `cred_${credentialMappings.length}`
         : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
       const isLive = active && target !== undefined && rawNode.disabled !== true;
-      const inlineHeader = source.inline && isLive && !holdsSecret && targetId === sourceNodeId ? inlineHeaderBindings.get(sourceNodeId) : undefined;
-      const canInlineBind = inlineHeader !== undefined && source.name === inlineHeader && target?.type === 'http_request' && !FORBIDDEN_KEYS.has(inlineHeader);
-      const suggestedRef = boundRef ?? `connect:${canInlineBind ? connectProfileSlug : suggestion.profile}/${suggestion.key}_${suffix}`;
-      let inlineBound = false;
-      if (canInlineBind) {
-        const step = (Array.isArray(definition.nodes) ? definition.nodes : []).find((node): node is RecordValue => isRecord(node) && node.id === targetId);
-        if (step !== undefined && isValidSecretRef(suggestedRef)) {
-          step.headers = { ...(isRecord(step.headers) ? step.headers : {}), [inlineHeader]: { $secretRef: suggestedRef } };
-          inlineBound = true;
-        }
-      }
       credentialMappings.push({
         id,
         n8nNodeId: scrub(rawNode.id),
@@ -4614,11 +4607,11 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         n8nNodeType: rawNode.type.slice(0, 160),
         credentialType,
         credentialName: scrub(source.name) || credentialType,
-        suggestedConnectProfile: boundRef !== undefined || inlineBound ? connectProfileSlug : suggestion.profile,
-        suggestedCredentialRef: suggestedRef,
+        suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
+        suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
         targetFlowNodeId: target === undefined ? '' : targetId,
         required: isLive,
-        resolved: boundRef !== undefined || inlineBound,
+        resolved: boundRef !== undefined,
       });
     }
   }

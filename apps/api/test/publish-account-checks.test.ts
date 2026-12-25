@@ -406,4 +406,36 @@ test('Postgres 18 API: app steps and subflows block before tool lookup, unknown 
   };
   const reusedCodeRes = await createAndPublish(app, headers, reusedCodeId);
   assert.equal(reusedCodeRes.status, 200, await reusedCodeRes.clone().text());
+
+  const oneOfTwoOpen = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'one-of-two-open',
+    title: 'One of Two Open',
+    tenant: { connectProfileSlug: 'newly-saved' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'chosen_step', title: 'Chosen', type: 'http_request', method: 'GET', url: 'https://api.example.com/a', headers: { Authorization: { $secretRef: 'connect:newly-saved/api_key' } } },
+      { id: 'open_step', title: 'Open', type: 'http_request', method: 'GET', url: 'https://api.example.com/b', headers: { 'X-Api-Key': { $secretRef: 'connect:newly-saved/http_header_open' } } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'chosen_step' },
+      { from: 'chosen_step', port: 'out', to: 'open_step' },
+    ],
+    ui: {
+      credentialMappings: {
+        'open:step2': {
+          nodeId: 'open_step',
+          nodeType: 'http_request',
+          connectProfile: 'newly-saved',
+          credentialRef: 'connect:newly-saved/http_header_open',
+          open: true,
+          resolved: true,
+        },
+      },
+    },
+  };
+  const oneOpenRes = await createAndPublish(app, headers, oneOfTwoOpen);
+  assert.equal(oneOpenRes.status, 422, await oneOpenRes.clone().text());
+  const oneOpenBody = (await oneOpenRes.json()) as { steps?: string[] };
+  assert.deepEqual(oneOpenBody.steps, ['open_step']);
 });

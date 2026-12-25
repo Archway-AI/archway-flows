@@ -389,4 +389,21 @@ test('an unbrought typed-in key warns without blocking and clears once the step 
   assert.deepEqual(signedIn, []);
   const asCode = auditFlowAccountRequirements({ trigger, nodes: [{ id: 'send', type: 'code', title: 'Send' }], ui }, connected);
   assert.deepEqual(asCode, []);
+
+  const withLoginAndSecondTypedKey = {
+    trigger,
+    nodes: [{ id: 'send', type: 'http_request', title: 'Send', headers: { Authorization: { $secretRef: 'connect:api-service/token' } } }],
+    ui: {
+      credentialMappings: {
+        'unbrought:m2': {
+          nodeId: 'send',
+          nodeType: 'http_request',
+          inlineUnbrought: true,
+          baselineRefs: ['connect:api-service/token'],
+        },
+      },
+    },
+  };
+  const both = auditFlowAccountRequirements(withLoginAndSecondTypedKey, connected);
+  assert.deepEqual(both.map(f => [f.reason, f.severity]), [['import_unbrought', 'warning']]);
 });

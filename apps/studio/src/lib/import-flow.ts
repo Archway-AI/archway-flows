@@ -19,7 +19,7 @@ import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
 import { isSlugConflictError } from './overview';
 import { hasForbiddenKeys } from './trigger-tester';
-import type { StudioDataSource, StudioFlow } from './types';
+import type { StudioDataSource, StudioFlow, StudioNode } from './types';
 import type { ConnectedAccount } from './wave5c-api';
 
 ensureBrowserBuffer();
@@ -920,12 +920,69 @@ export function applyImportAccounts(
     const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
     return chosenRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
   });
+  const chosenWebProfiles = new Set<string>();
+  for (const mapping of applied) {
+    if (!mapping.resolved) continue;
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    if (draft.connectProfile) chosenWebProfiles.add(draft.connectProfile);
+  }
+  const singleChosenProfile = chosenWebProfiles.size === 1 ? [...chosenWebProfiles][0] : undefined;
+  const effectiveDrafts: Record<string, CredentialMappingDraft> = { ...drafts };
+  const effectiveApplied = [...applied];
+  if (singleChosenProfile !== undefined) {
+    const appliedIds = new Set(effectiveApplied.map(m => m.id));
+    for (const row of state.rows) {
+      if (row.chosen !== '') continue;
+      for (const mappingId of row.need.mappingIds) {
+        const mapping = mappings.find(m => m.id === mappingId);
+        if (!mapping || !mapping.resolved || appliedIds.has(mapping.id)) continue;
+        const slash = mapping.suggestedCredentialRef.indexOf('/');
+        const keyPart = slash >= 0 ? mapping.suggestedCredentialRef.slice(slash + 1) : '';
+        if (!keyPart) continue;
+        effectiveDrafts[mapping.id] = {
+          id: mapping.id,
+          connectProfile: singleChosenProfile,
+          credentialRef: `connect:${singleChosenProfile}/${keyPart}`,
+        };
+        effectiveApplied.push(mapping);
+        appliedIds.add(mapping.id);
+      }
+    }
+  }
   let result: StudioFlow = definition;
-  if (applied.length > 0) {
-    const mapped = applyCredentialMappingDrafts(definition, applied, drafts);
+  if (effectiveApplied.length > 0) {
+    const mapped = applyCredentialMappingDrafts(definition, effectiveApplied, effectiveDrafts);
     if (!mapped.ok) return mapped;
     result = mapped.definition;
   }
+
+  const collectStepRefs = (targetId: string): string[] => {
+    const refs = new Set<string>();
+    const walkRefs = (val: unknown, depth: number): void => {
+      if (depth > 24 || !val || typeof val !== 'object') return;
+      if (!Array.isArray(val) && typeof (val as Record<string, unknown>).$secretRef === 'string') {
+        refs.add((val as Record<string, unknown>).$secretRef as string);
+      }
+      for (const child of Object.values(val)) walkRefs(child, depth + 1);
+    };
+    const findNode = (list: unknown[], depth: number): void => {
+      if (depth > 8) return;
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.id === targetId) {
+          const { body: _b, definition: _d, ...own } = rec;
+          walkRefs(own, 0);
+          return;
+        }
+        const body = rec.body;
+        const inner = Array.isArray(body) ? body : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes) ? (body as Record<string, unknown>).nodes as unknown[] : [];
+        findNode(inner, depth + 1);
+      }
+    };
+    if (Array.isArray(result.nodes)) findNode(result.nodes, 0);
+    return [...refs];
+  };
 
   const ui = result.ui ?? ({} as Record<string, unknown>);
   const existing = (ui as Record<string, unknown>).credentialMappings;
@@ -936,7 +993,7 @@ export function applyImportAccounts(
     for (const mappingId of row.need.mappingIds) {
       const mapping = mappings.find(m => m.id === mappingId);
       if (!mapping || mapping.targetFlowNodeId === '') continue;
-      const draft = Object.hasOwn(drafts, mappingId) ? drafts[mappingId]! : seedCredentialDraft(mapping);
+      const draft = Object.hasOwn(effectiveDrafts, mappingId) ? effectiveDrafts[mappingId]! : seedCredentialDraft(mapping);
       if (row.chosen !== '') {
         for (const [key, val] of Object.entries(nextMappings)) {
           if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === mapping.targetFlowNodeId) {
@@ -965,7 +1022,13 @@ export function applyImportAccounts(
     for (const mappingId of need.mappingIds) {
       const mapping = mappings.find(m => m.id === mappingId);
       if (!mapping) continue;
-      nextMappings[`unbrought:${mappingId}`] = { nodeId: mapping.targetFlowNodeId, nodeType: 'http_request', inlineUnbrought: true };
+      const baselineRefs = collectStepRefs(mapping.targetFlowNodeId);
+      nextMappings[`unbrought:${mappingId}`] = {
+        nodeId: mapping.targetFlowNodeId,
+        nodeType: 'http_request',
+        inlineUnbrought: true,
+        ...(baselineRefs.length > 0 ? { baselineRefs } : {}),
+      };
     }
   }
 
@@ -993,6 +1056,41 @@ export function pruneStaleCredentialMappings<T extends { readonly nodes?: unknow
     kept[key] = note;
   }
   return changed ? { ...flow, ui: { ...(ui as Record<string, unknown>), credentialMappings: kept } } : flow;
+}
+
+export function clearInlineUnbroughtForNode(
+  flow: StudioFlow,
+  nodeId: string,
+  updatedNode?: StudioNode,
+): StudioFlow {
+  const replaceList = (list: readonly StudioNode[], depth: number): StudioNode[] => {
+    if (depth > 8) return [...list];
+    return list.map(item => {
+      if (updatedNode && item.id === nodeId) return updatedNode;
+      if (item.type === 'for_each' && item.body && typeof item.body === 'object' && !Array.isArray(item.body) && Array.isArray((item.body as Record<string, unknown>).nodes)) {
+        const bodyRec = item.body as Record<string, unknown>;
+        return { ...item, body: { ...bodyRec, nodes: replaceList(bodyRec.nodes as StudioNode[], depth + 1) } } as StudioNode;
+      }
+      return item;
+    });
+  };
+  const nextNodes = updatedNode ? replaceList(flow.nodes, 0) : flow.nodes;
+  const ui = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>) : null;
+  const cm = ui && ui.credentialMappings && typeof ui.credentialMappings === 'object' && !Array.isArray(ui.credentialMappings)
+    ? (ui.credentialMappings as Record<string, unknown>)
+    : null;
+  if (!cm) return updatedNode ? { ...flow, nodes: nextNodes } : flow;
+  const nextCm: Record<string, unknown> = {};
+  let removed = false;
+  for (const [k, v] of Object.entries(cm)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && (v as Record<string, unknown>).nodeId === nodeId && (v as Record<string, unknown>).inlineUnbrought === true) {
+      removed = true;
+      continue;
+    }
+    nextCm[k] = v;
+  }
+  if (!removed) return updatedNode ? { ...flow, nodes: nextNodes } : flow;
+  return { ...flow, nodes: nextNodes, ui: { ...ui, credentialMappings: nextCm } } as StudioFlow;
 }
 
 export function findStepsNeedingAccount(

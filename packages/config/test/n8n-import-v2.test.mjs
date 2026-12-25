@@ -3768,29 +3768,34 @@ test('ordinary percent-encoded URLs and percent signs are preserved', () => {
 const headerParams = (...entries) => ({ sendHeaders: true, headerParameters: { parameters: entries.map(([name, value]) => ({ name, value })) } });
 const typedKey = ['sk', 'live', 'ABCDEFGHIJKLMNOP1234567890'].join('_');
 
-test('a key typed into one header binds to the step and is chosen through the account window', async () => {
-  const result = importN8nWorkflow(httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`])), { connectProfileSlug: 'acme' });
-  const [mapping] = result.credentialMappings;
-  assert.equal(result.credentialMappings.length, 1);
-  assert.equal(mapping.resolved, true);
-  assert.equal(mapping.required, true);
-  const step = result.definition.nodes.find(n => n.id === 'call');
-  assert.deepEqual(step.headers.Authorization, { $secretRef: mapping.suggestedCredentialRef });
-  assert.equal(scanRawSecrets(result.definition).length, 0);
-  assert.equal(JSON.stringify(result).includes(typedKey), false);
-  await assertParity(result);
-  const applied = applyN8nCredentialMappings(result.definition, [
-    { id: mapping.id, suggestedCredentialRef: mapping.suggestedCredentialRef, targetFlowNodeId: 'call', resolved: true, connectProfile: 'orders', credentialKey: 'orders_key' },
-  ]);
-  assert.deepEqual(applied.nodes.find(n => n.id === 'call').headers.Authorization, { $secretRef: 'connect:orders/orders_key' });
+test('a typed-in Authorization header is left out on both fixed and computed addresses', async () => {
+  const fixed = importN8nWorkflow(httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`])), { connectProfileSlug: 'acme' });
+  const dynamicWf = httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`]));
+  dynamicWf.nodes[1].parameters.url = '={{ $json.body.url }}';
+  const computed = importN8nWorkflow(dynamicWf, { connectProfileSlug: 'acme' });
+  for (const result of [fixed, computed]) {
+    const [mapping] = result.credentialMappings;
+    assert.equal(result.credentialMappings.length, 1);
+    assert.equal(mapping.resolved, false);
+    assert.equal(mapping.required, true);
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.equal(JSON.stringify(step.headers ?? {}).includes('$secretRef'), false);
+    assert.equal(scanRawSecrets(result.definition).length, 0);
+    assert.equal(JSON.stringify(result).includes(typedKey), false);
+    await assertParity(result);
+  }
 });
 
-test('a key typed into a single custom key header also binds', () => {
-  const result = importN8nWorkflow(httpWorkflow(headerParams(['X-API-Key', typedKey], ['Accept', 'application/json'])), { connectProfileSlug: 'acme' });
+test('a header whose name has spaces is skipped with a warning and keeps no plain secret', () => {
+  const result = importN8nWorkflow(
+    httpWorkflow(headerParams(['X Api Key', typedKey], ['Accept', 'application/json'])),
+    { connectProfileSlug: 'acme' },
+  );
   const step = result.definition.nodes.find(n => n.id === 'call');
-  assert.equal(result.credentialMappings[0].resolved, true);
-  assert.deepEqual(step.headers['X-API-Key'], { $secretRef: result.credentialMappings[0].suggestedCredentialRef });
-  assert.equal(step.headers.Accept, 'application/json');
+  assert.equal(step.headers?.['X Api Key'], undefined);
+  assert.equal(step.headers?.Accept, 'application/json');
+  assert.equal(JSON.stringify(result).includes(typedKey), false);
+  assert.equal(result.report.warnings.some(w => w.code === 'N8N_HTTP_INVALID_HEADER_NAME'), true);
 });
 
 test('typed-in keys that cannot go to one header stay unresolved and are never attached to the step', () => {

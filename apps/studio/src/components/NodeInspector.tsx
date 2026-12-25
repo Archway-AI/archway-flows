@@ -1,5 +1,6 @@
 'use client';
 
+import { clearInlineUnbroughtForNode } from '../lib/import-flow';
 import { handlePanelEscape } from '../lib/menu-keys';
 import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
@@ -1588,14 +1589,20 @@ export function NodeInspector({
                 value={authConfig.kind}
                 onChange={event => {
                   const nextKind = event.target.value as HttpAuthKind;
-                  onChange(
-                    applyHttpAuthConfig(
-                      node,
-                      { ...authConfig, kind: nextKind },
-                      connectProfileSlug,
-                      authConfig.headerName,
-                    ),
+                  const nextNode = applyHttpAuthConfig(
+                    node,
+                    { ...authConfig, kind: nextKind },
+                    connectProfileSlug,
+                    authConfig.headerName,
                   );
+                  if (nextKind === 'none') {
+                    const cleared = clearInlineUnbroughtForNode(flow, node.id, nextNode);
+                    if (cleared.ui !== flow.ui) {
+                      commitFlow(cleared);
+                      return;
+                    }
+                  }
+                  onChange(nextNode);
                 }}
               >
                 <option value="none">None</option>
@@ -1603,6 +1610,17 @@ export function NodeInspector({
                 <option value="env">Local dev secret binding (env:$NAME)</option>
               </select>
             </label>
+            {!disabled &&
+              authConfig.kind === 'none' &&
+              findings.some(f => f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.') && (
+                <button
+                  type="button"
+                  className="studio-button"
+                  onClick={() => commitFlow(clearInlineUnbroughtForNode(flow, node.id))}
+                >
+                  Keep without sign-in
+                </button>
+              )}
 
             {authConfig.profileMismatch && (
               <p className="studio-help" role="alert">
