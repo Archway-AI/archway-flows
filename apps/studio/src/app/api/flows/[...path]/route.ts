@@ -16,7 +16,10 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   const [, resource, id, sub, tail] = segments;
   if (resource === 'flows') {
     if (segments.length === 2) return method === 'GET' || method === 'POST';
+    if (segments.length === 3 && id === 'overlaps') return method === 'GET';
     if (segments.length === 3 && id) return method === 'GET';
+    if (segments.length === 4 && id && sub === 'analytics') return method === 'GET';
+    if (segments.length === 4 && id && sub === 'audit') return method === 'POST';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
     if (segments.length === 4 && id && (sub === 'observed-schemas' || sub === 'recent-events')) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step' || sub === 'shadow-replay')) return method === 'POST';

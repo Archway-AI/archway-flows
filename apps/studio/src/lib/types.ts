@@ -10,6 +10,7 @@ import type {
   PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
 
+import type { AnalyticsResult, AuditResult, OverlapsOutcome } from './insights-api';
 export interface StudioNode extends Record<string, unknown> { id: string; type: string }
 export interface StudioEdge extends Record<string, unknown> { from: string; port: string; to: string }
 export interface StudioStickyNote extends Record<string, unknown> { id: string; text: string; x?: number; y?: number }
@@ -104,7 +105,7 @@ export interface StudioRun {
   errorSummary?: string;
   steps?: StudioRunStep[];
   dryRun?: boolean;
-  executedExternalWrites?: 0;
+  executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }
 export interface StudioFlowSummary {
@@ -228,5 +229,8 @@ export interface StudioDataSource {
   listExtensions(): Promise<ExtensionManifest[]>;
   listConnectTools?(profileSlug: string, options?: { refresh?: boolean }): Promise<StudioConnectToolsDiscovery>;
   getObservedSchemas?(slug: string): Promise<StudioObservedSchemas>;
+  fetchFlowAnalytics?(slug: string, windowDays?: number): Promise<AnalyticsResult>;
+  runServerAudit?(slug: string, definition?: StudioFlow): Promise<AuditResult>;
+  fetchFlowOverlaps?(): Promise<OverlapsOutcome>;
 }
 export type { CopilotDraftRequest, CopilotFlowDiff, DryRunSimulationResult, SingleStepSimulationResult, InferredOutputField, FlowValidationFinding, ExtensionManifest, ObservedSchemaEntry };

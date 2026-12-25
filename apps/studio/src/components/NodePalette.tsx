@@ -42,7 +42,7 @@ interface NodePaletteProps {
   onAdd: (item: PaletteItem) => void;
   onClose: () => void;
   focusToken?: number;
-  contextLabel?: string;
+  insertAfterLabel?: string;
   excludeTriggers?: boolean;
 }
 
@@ -123,7 +123,12 @@ function PickerRowButton({
   );
 }
 
-export function NodePalette({ items, onAdd, onClose, focusToken = 0, contextLabel, excludeTriggers = false }: NodePaletteProps) {
+export function resolvePickerHeading(input: { searching: boolean; groupTitle?: string; categoryTitle?: string; insertAfterLabel?: string }): string {
+  if (input.searching) return 'Search results';
+  return input.groupTitle ?? input.categoryTitle ?? input.insertAfterLabel ?? 'What happens next?';
+}
+
+export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfterLabel, excludeTriggers = false }: NodePaletteProps) {
   const [query, setQuery] = useState('');
   const [categoryId, setCategoryId] = useState<PaletteTaxonomyId | null>(null);
   const [groupId, setGroupId] = useState<string | null>(null);
@@ -262,7 +267,12 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, contextLabe
     rowRefs.current[index] = element;
   }
 
-  const heading = searching ? 'Search results' : group ? group.title : category ? category.title : 'What happens next?';
+  const heading = resolvePickerHeading({
+    searching,
+    ...(group ? { groupTitle: group.title } : {}),
+    ...(category ? { categoryTitle: category.title } : {}),
+    ...(insertAfterLabel ? { insertAfterLabel } : {}),
+  });
   const listLabel = searching
     ? 'Matching nodes'
     : !category
@@ -284,7 +294,6 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, contextLabe
           <X size={15} aria-hidden="true" />
         </button>
       </div>
-      {contextLabel && <p className="studio-picker-context mono">{contextLabel}</p>}
       <div className="studio-picker-search">
         <div className="studio-search-box">
           <Search size={15} aria-hidden="true" />

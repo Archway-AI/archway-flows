@@ -18,6 +18,8 @@ import {
   getOutputPortsForNode,
   isValidPortConnection,
   reactFlowToFlow,
+  STEP_FOOTPRINT_HEIGHT,
+  STEP_FOOTPRINT_WIDTH,
 } from '../graph';
 import {
   canRedo,
@@ -173,7 +175,10 @@ describe('Deterministic DAG auto-layout', () => {
           const a = first[ids[i]!]!;
           const b = first[ids[j]!]!;
           const overlaps =
-            a.x < b.x + 256 && a.x + 256 > b.x && a.y < b.y + 140 && a.y + 140 > b.y;
+            a.x < b.x + STEP_FOOTPRINT_WIDTH &&
+            a.x + STEP_FOOTPRINT_WIDTH > b.x &&
+            a.y < b.y + STEP_FOOTPRINT_HEIGHT &&
+            a.y + STEP_FOOTPRINT_HEIGHT > b.y;
           expect(overlaps).toBe(false);
         }
       }

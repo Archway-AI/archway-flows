@@ -131,6 +131,8 @@ import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
 import { registerWave4AgentOpsRoutes } from './wave4-agent-ops.js';
 import { createVendorWebhookLifecycle, registerWave4VendorWebhookRoutes, type VendorCredentialResolver, type VendorWebhookLifecycleOutcome, type VendorWebhookStatusView, type WebhookSecretDeleter, type WebhookSecretStore } from './wave4-vendor-webhooks.js';
 import { createFlowRunStarter } from './wave4-run-start.js';
+import { resolveClientKey, type TrustedProxyHeader } from './client-address.js';
+import { LinkLimitExceededError, acquireLinkLock, effectiveLinkLimits, enforceLinkLimits, readLinkLimits, releaseLinkUsage, validateLinkLimitsUpdate, writeLinkLimits, type LinkUsageTarget } from './link-limits.js';
 import {
   DEFAULT_ORG_QUOTA,
   QuotaExceededError,
@@ -157,6 +159,19 @@ import {
   type OrgQuota,
 } from './governance.js';
 export { TenantRateLimiter, type TenantRateLimiterOptions, type RateLimitDecision } from './rate-limit.js';
+export {
+  DIRECT_CLIENT_KEY,
+  FORWARDED_CLIENT_HEADER,
+  FORWARDED_CLIENT_SIGNATURE_HEADER,
+  TRUSTED_PROXY_HEADERS,
+  normalizeClientAddress,
+  parseTrustedProxyHeader,
+  parseTrustedProxyHops,
+  resolveClientKey,
+  signForwardedClient,
+  type TrustedProxyHeader,
+} from './client-address.js';
+export { DEFAULT_LINK_LIMITS, effectiveLinkLimits, type LinkLimits } from './link-limits.js';
 export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 
 import {
@@ -406,6 +421,10 @@ export interface ApiDependencies {
   readonly strictHttpActivation?: boolean;
   readonly strictHttpCutoverIso?: string;
   readonly publicBaseUrl?: string;
+  readonly forwardedClientSecrets?: readonly string[];
+  readonly trustedProxyHeader?: TrustedProxyHeader;
+  readonly trustedProxyHops?: number;
+  readonly syncReplyWaitMs?: number;
   readonly vendorCredentialResolver?: VendorCredentialResolver;
   readonly storeWebhookSecret?: WebhookSecretStore;
   readonly deleteWebhookSecret?: WebhookSecretDeleter;
@@ -521,7 +540,12 @@ const isValidHoldEventName = (name: unknown): name is string =>
   typeof name === 'string' && HOLD_EVENT_NAME_RE.test(name) && !name.includes('..');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ACTIVE_HUMAN_INPUT_TOKENS_PER_ORG = 200;
-const MAX_SYNC_INGRESS_IN_FLIGHT_PER_ORG = 8;
+const MAX_SYNC_INGRESS_IN_FLIGHT_PER_ORG = 64;
+const MAX_SYNC_INGRESS_IN_FLIGHT_PER_LINK = 32;
+const MAX_SYNC_INGRESS_IN_FLIGHT_PER_CALLER = 2;
+const DEFAULT_SYNC_REPLY_WAIT_MS = 3_000;
+const SYNC_REPLY_POLL_MS = 200;
+const INGRESS_FINGERPRINT_SCOPE = 'ingress_request_fingerprint';
 
 function mergeSchedulePlans(a: ScheduleSyncPlan, b: ScheduleSyncPlan): ScheduleSyncPlan {
   const syncById = new Map<string, SyncScheduleRequest>();
@@ -549,6 +573,68 @@ function hasRespondToWebhookNode(definition: ObjectValue): boolean {
     return false;
   };
   return scan(definition.nodes);
+}
+
+function collectRespondNodeIds(definition: ObjectValue): string[] {
+  const ids: string[] = [];
+  const scan = (nodes: unknown): void => {
+    if (!Array.isArray(nodes)) return;
+    for (const raw of nodes) {
+      if (!object(raw)) continue;
+      if (raw.type === 'respond_to_webhook' && typeof raw.id === 'string') ids.push(raw.id);
+      if (raw.type === 'for_each') {
+        if (Array.isArray(raw.body)) scan(raw.body);
+        else if (object(raw.body)) scan(raw.body.nodes);
+      }
+    }
+  };
+  scan(definition.nodes);
+  return ids;
+}
+
+const MAX_PAID_SCAN_DEPTH = 8;
+
+function hasPaidAnswerNode(definition: ObjectValue, subflows: Readonly<Record<string, ObjectValue>> = {}): boolean {
+  const visitedPins = new Set<string>();
+  const scan = (nodes: unknown, depth: number): boolean => {
+    if (!Array.isArray(nodes) || depth > MAX_PAID_SCAN_DEPTH) return false;
+    for (const raw of nodes) {
+      if (!object(raw)) continue;
+      if (raw.type === 'agent' || raw.type === 'agent_loop') return true;
+      if (raw.type === 'for_each') {
+        if (Array.isArray(raw.body) && scan(raw.body, depth)) return true;
+        if (object(raw.body) && scan(raw.body.nodes, depth)) return true;
+      } else if (raw.type === 'subflow') {
+        if (object(raw.definition)) {
+          if (scan(raw.definition.nodes, depth + 1)) return true;
+          continue;
+        }
+        const ref = resolveExternalSubflowPin(raw);
+        if (!ref || visitedPins.has(ref.pin)) continue;
+        visitedPins.add(ref.pin);
+        const snapshot = Object.hasOwn(subflows, ref.pin) ? subflows[ref.pin] : undefined;
+        if (snapshot && object(snapshot) && scan(snapshot.nodes, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+  return scan(definition.nodes, 0);
+}
+
+function requestFingerprintsMatch(stored: unknown, incoming: string): boolean {
+  if (typeof stored !== 'string' || stored.length !== incoming.length) return false;
+  return timingSafeEqual(Buffer.from(stored, 'utf8'), Buffer.from(incoming, 'utf8'));
+}
+
+function storedSyncReply(outputJson: unknown): SyncWebhookResult | null {
+  if (!object(outputJson) || typeof outputJson.status !== 'number' || !Number.isInteger(outputJson.status)) return null;
+  const headers: Record<string, string> = {};
+  if (object(outputJson.headers)) {
+    for (const [name, value] of Object.entries(outputJson.headers)) {
+      if (typeof value === 'string') headers[name] = value;
+    }
+  }
+  return { status: outputJson.status, headers, body: outputJson.body };
 }
 
 function parsePollCursorRow(raw: unknown): { cursor: string | null; revision: number } {
@@ -705,7 +791,9 @@ function validateFormSubmission(
           if (typeof val !== 'number' || !Number.isSafeInteger(val)) return { ok: false, error: `Invalid integer field: ${rawField.name}` };
           break;
         case 'boolean':
+        case 'checkbox':
           if (typeof val !== 'boolean') return { ok: false, error: `Invalid boolean field: ${rawField.name}` };
+          if (rawField.required === true && val !== true) return { ok: false, error: `Required field must be accepted: ${rawField.name}` };
           break;
         case 'select':
           if (typeof val !== 'string' || !Array.isArray(rawField.options) || !rawField.options.includes(val)) {
@@ -1167,6 +1255,26 @@ async function markRunConfirmedStartedUnrecorded(client: PoolClient, runRecordId
     [runRecordId, attemptRunId],
   );
 }
+async function markRunStartFailedRow(
+  client: PoolClient,
+  runRecordId: string,
+  attemptRunId: string,
+  summary: string,
+  fallbackNowSec: number,
+): Promise<number | null> {
+  const updated = await client.query<{ started_sec?: number | string | null }>(
+    "UPDATE fl_runs SET status='start_failed',finished_at=now(),lease_expires_at=NULL,error_summary=$3 WHERE id=$1 AND status='pending' AND run_id=$2 AND error_summary IS DISTINCT FROM 'uncertain_in_flight' RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec",
+    [runRecordId, attemptRunId, summary],
+  );
+  const row = updated.rows[0];
+  if (!row) return null;
+  const raw = row.started_sec;
+  return typeof raw === 'number' && Number.isFinite(raw)
+    ? raw
+    : typeof raw === 'string' && /^-?\d+$/.test(raw)
+      ? Number(raw)
+      : fallbackNowSec;
+}
 async function markRunStartFailedAndRefundRow(
   client: PoolClient,
   orgId: string,
@@ -1175,19 +1283,8 @@ async function markRunStartFailedAndRefundRow(
   summary: string,
   fallbackNowSec: number,
 ): Promise<boolean> {
-  const updated = await client.query<{ started_sec?: number | string | null }>(
-    "UPDATE fl_runs SET status='start_failed',finished_at=now(),lease_expires_at=NULL,error_summary=$3 WHERE id=$1 AND status='pending' AND run_id=$2 AND error_summary IS DISTINCT FROM 'uncertain_in_flight' RETURNING FLOOR(EXTRACT(EPOCH FROM started_at))::bigint AS started_sec",
-    [runRecordId, attemptRunId, summary],
-  );
-  const row = updated.rows[0];
-  if (!row) return false;
-  const raw = row.started_sec;
-  const startedSec =
-    typeof raw === 'number' && Number.isFinite(raw)
-      ? raw
-      : typeof raw === 'string' && /^-?\d+$/.test(raw)
-        ? Number(raw)
-        : fallbackNowSec;
+  const startedSec = await markRunStartFailedRow(client, runRecordId, attemptRunId, summary, fallbackNowSec);
+  if (startedSec === null) return false;
   await refundRunQuota(client, orgId, startedSec);
   return true;
 }
@@ -1769,6 +1866,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const defaultPreAuthLimiter = new TenantRateLimiter({ capacity: 120, refillPerSec: 2 });
   const defaultControlPlaneLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 1 });
   const activeSyncIngressByOrg = new Map<string, number>();
+  const activeSyncIngressByLink = new Map<string, number>();
+  const activeSyncIngressByCaller = new Map<string, number>();
+  const adjustSyncCount = (counts: Map<string, number>, key: string, delta: number): void => {
+    const next = (counts.get(key) ?? 0) + delta;
+    if (next <= 0) counts.delete(key);
+    else counts.set(key, next);
+  };
   const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes' | 'read', key: string): Response | null => {
     const limiter =
       routeClass === 'preauth'
@@ -1984,15 +2088,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     set.add(orgId);
   };
+  const enqueueRunCallbacks = async (txClient: PoolClient, txOrgId: string, reapedIds: readonly string[], atSec: number): Promise<void> => {
+    const enq = await safeEnqueueAgentCallbacksInTx(txClient, txOrgId, [...reapedIds], atSec);
+    if (enq > 0) queueDrainOnCommit(txClient, txOrgId);
+  };
   const consumeQuota = (client: PoolClient, orgId: string, nowSec: number, excludeRunId?: string, chargeRun = true) =>
     consumeRunQuota(client, orgId, nowSec, {
       ...(excludeRunId ? { excludeRunId } : {}),
       defaultQuota: defaultFreshQuota,
       chargeRun,
-      onReapedRuns: async (txClient, txOrgId, reapedIds, atSec) => {
-        const enq = await safeEnqueueAgentCallbacksInTx(txClient, txOrgId, reapedIds, atSec);
-        if (enq > 0) queueDrainOnCommit(txClient, txOrgId);
-      },
+      onReapedRuns: enqueueRunCallbacks,
     });
   const withCallbackCommitTx = async <T>(orgId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> => {
     let txClient: PoolClient | null = null;
@@ -2987,9 +3092,17 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
     }),
   );
+  const forwardedClientSecrets = (deps.forwardedClientSecrets ?? []).filter(secret => secret.length > 0);
   const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
-    const rawIp = (c.req.header('cf-connecting-ip') ?? c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0])?.trim();
-    return rawIp && rawIp.length <= 64 ? rawIp : 'global';
+    const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
+    return resolveClientKey({
+      header: name => c.req.header(name),
+      peer,
+      trustedHeader: deps.trustedProxyHeader,
+      trustedHops: deps.trustedProxyHops,
+      forwardedSecrets: forwardedClientSecrets,
+      nowSec: deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+    });
   };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));
   app.use('/v1/*', async (c, next) => {
@@ -8646,6 +8759,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!updated.ok) return c.json({ ok: false, error: updated.error }, updated.status);
     return c.json({ ok: true, org_id: orgId, ...updated.quota, is_default: false, updated_by: 'platform-operator', updated_at: updated.updated_at });
   });
+  app.put('/internal/orgs/:orgId/link-limits', async (c) => {
+    const raw = Buffer.from(await c.req.arrayBuffer());
+    const orgId = c.req.param('orgId');
+    const orgHeader = c.req.header('x-archway-org-id');
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    let body: unknown;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
+    const updated = await withOrgTx(deps.pool, orgId, async client => {
+      await acquireQuotaLock(client, orgId);
+      const existing = await readLinkLimits(client, orgId);
+      const quota = (await readOrgQuota(client, defaultFreshQuota)).quota;
+      const checked = validateLinkLimitsUpdate(body, existing, quota);
+      if (!checked.ok) return checked;
+      await writeLinkLimits(client, orgId, checked.stored);
+      await recordAuditEvent(client, { orgId, actorId: 'platform-operator', actorRole: 'operator', action: 'link_limits.operator_updated', resourceType: 'org_link_limits', resourceId: orgId, summary: 'Operator updated public link limits', metadata: { ...checked.limits } });
+      return { ...checked, effective: effectiveLinkLimits(checked.limits, quota) };
+    });
+    if (!updated.ok) return c.json({ ok: false, error: updated.error }, 400);
+    return c.json({ ok: true, org_id: orgId, ...updated.limits, effective: updated.effective });
+  });
   app.get('/v1/usage', async (c) => {
     const identity = c.get('identity');
     const daysText = c.req.query('days');
@@ -9634,7 +9767,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (!checked.ok) return noReferrerJson({ ok: false, error: 'unauthorized' }, 401);
       verifiedSignature = { timestamp: checked.timestamp, matchedSignatureHex: checked.matchedSignatureHex };
     }
-    const limited = rateLimit(kind, lookup.org_id);
+    const limited = rateLimit(kind, lookup.subscription_id);
     if (limited) return limited;
     let body: unknown;
     try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }
@@ -9651,6 +9784,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let extraMeta: ObjectValue;
     let derivedPersonKey: string | undefined;
     let explicitIdempKey: string | undefined = idempHeader;
+    let fingerprintSource: ObjectValue;
+    const fingerprintActor = authMode === 'authenticated' ? actorMeta?.actorId ?? null : null;
 
     if (kind === 'form') {
       const allowedTopKeys = new Set(['fields', 'submissionId', 'metadata']);
@@ -9678,6 +9813,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
       derivedPersonKey = actorMeta?.actorId;
       extraMeta = { submission_id: submissionId };
+      fingerprintSource = { kind, fields: rawFields, actorId: fingerprintActor };
     } else {
       const allowedTopKeys = new Set(['message', 'messageId', 'sessionId', 'metadata']);
       for (const k of Object.keys(body)) {
@@ -9713,6 +9849,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         derivedPersonKey = actorMeta.actorId;
       }
       extraMeta = { message_id: messageId, session_id: sessionId };
+      fingerprintSource = {
+        kind,
+        message: body.message,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId.trim() : null,
+        metadata: metadata ?? null,
+        actorId: fingerprintActor,
+      };
     }
 
     if (object(trigger.filter)) {
@@ -9747,6 +9890,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           : null;
 
     const sigDigest = replayGuardSpec?.digest ?? null;
+    let requestFingerprint: string | null = null;
+    if (replayGuardSpec && !replayGuardSpec.isSignature && !replayGuardSpec.isTemporaryContentDedupe) {
+      try {
+        requestFingerprint = sha256Hex(canonicalizeJson(fingerprintSource));
+      } catch {
+        return noReferrerJson({ ok: false, error: `Invalid ${kind} payload` }, 400);
+      }
+    }
+    const fingerprintMatches = async (client: PoolClient, workflowId: string): Promise<boolean> => {
+      if (requestFingerprint === null) return true;
+      const storedFingerprint = await client.query<{ fingerprint: string | null }>(
+        "SELECT metadata_json->>'fingerprint' AS fingerprint FROM fl_dedupe_keys WHERE scope=$1 AND dedupe_key=$2",
+        [INGRESS_FINGERPRINT_SCOPE, workflowId],
+      );
+      return requestFingerprintsMatch(storedFingerprint.rows[0]?.fingerprint, requestFingerprint);
+    };
     const replayNonce = sigDigest ? randomUUID() : null;
     const initialId = randomUUID();
     const attemptRunId = `pending:${initialId}`;
@@ -9758,26 +9917,77 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
 
     let syncSlotAcquired = false;
+    const syncLinkKey = lookup.subscription_id;
+    const syncCallerKey = `${lookup.subscription_id}\u0000${preAuthClientKey(c)}`;
     if (effectiveSync) {
-      const currentSync = activeSyncIngressByOrg.get(lookup.org_id) ?? 0;
-      if (currentSync >= MAX_SYNC_INGRESS_IN_FLIGHT_PER_ORG) {
+      if (
+        (activeSyncIngressByCaller.get(syncCallerKey) ?? 0) >= MAX_SYNC_INGRESS_IN_FLIGHT_PER_CALLER ||
+        (activeSyncIngressByLink.get(syncLinkKey) ?? 0) >= MAX_SYNC_INGRESS_IN_FLIGHT_PER_LINK ||
+        (activeSyncIngressByOrg.get(lookup.org_id) ?? 0) >= MAX_SYNC_INGRESS_IN_FLIGHT_PER_ORG
+      ) {
         return noReferrerJson({ ok: false, error: 'sync_ingress_busy' }, 429, { 'Retry-After': '2' });
       }
-      activeSyncIngressByOrg.set(lookup.org_id, currentSync + 1);
+      adjustSyncCount(activeSyncIngressByCaller, syncCallerKey, 1);
+      adjustSyncCount(activeSyncIngressByLink, syncLinkKey, 1);
+      adjustSyncCount(activeSyncIngressByOrg, lookup.org_id, 1);
       syncSlotAcquired = true;
     }
+    const linkUsage: LinkUsageTarget = {
+      orgId: lookup.org_id,
+      flowId: flow.id,
+      kind,
+      nowSec: now,
+      paidAnswer: kind === 'chat' && hasPaidAnswerNode(flow.definition_json, flow.subflows),
+      defaultQuota: defaultFreshQuota,
+    };
+    const linkLimitOptions = { onReapedRuns: enqueueRunCallbacks };
 
+    class IdempotencyConflict extends Error {}
     class FormDeliveryInProgress extends Error {}
     class FormDuplicateClaim extends Error {}
     class FormUnauthorizedClaim extends Error {}
     try {
+      if (effectiveSync && explicitIdempKey && !verifiedSignature) {
+        const waitMs = deps.syncReplyWaitMs ?? DEFAULT_SYNC_REPLY_WAIT_MS;
+        const deadline = Date.now() + waitMs;
+        for (;;) {
+          const stored = await withOrgTx(deps.pool, lookup.org_id, async client => {
+            const runRow = await client.query<{ id: string; status: string; definition_json: ObjectValue }>(
+              `SELECT r.id,r.status,v.definition_json FROM fl_runs r
+               JOIN fl_flow_versions v ON v.org_id=r.org_id AND v.flow_id=r.flow_id AND v.id=r.flow_version_id
+               WHERE r.org_id=$1 AND r.workflow_id=$2`,
+              [lookup.org_id, defaultWorkflowId],
+            );
+            const found = runRow.rows[0];
+            if (found && !(await fingerprintMatches(client, defaultWorkflowId))) return { kind: 'conflict' as const };
+            if (!found || found.status === 'start_failed') return { kind: 'none' as const };
+            const respondIds = collectRespondNodeIds(found.definition_json);
+            if (respondIds.length > 0) {
+              const step = await client.query<{ output_json: unknown }>(
+                `SELECT output_json FROM fl_run_steps
+                 WHERE org_id=$1 AND run_record_id=$2 AND node_id = ANY($3::text[]) AND status='succeeded' AND output_json IS NOT NULL
+                 ORDER BY COALESCE((output_json->>'responded')='true', false) DESC, finished_at ASC NULLS LAST LIMIT 1`,
+                [lookup.org_id, found.id, respondIds],
+              );
+              const reply = storedSyncReply(step.rows[0]?.output_json);
+              if (reply) return { kind: 'reply' as const, reply };
+            }
+            return { kind: ['pending', 'queued', 'running', 'waiting', 'waiting_approval'].includes(found.status) ? 'open' as const : 'none' as const };
+          });
+          if (stored.kind === 'conflict') return noReferrerJson({ ok: false, error: 'idempotency_conflict' }, 409);
+          if (stored.kind === 'reply') return buildSyncHttpResponse(stored.reply);
+          if (stored.kind === 'none' || Date.now() >= deadline) break;
+          await new Promise(resolve => setTimeout(resolve, SYNC_REPLY_POLL_MS));
+        }
+      }
       let claimed:
         | { kind: 'duplicate' }
         | { kind: 'in_progress' }
         | { kind: 'reentry_blocked' }
-        | { kind: 'claimed'; id: string; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
+        | { kind: 'claimed'; id: string; paidAnswer: boolean; attemptRunId: string; workflowId: string; eventId: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; versionCreatedAt?: unknown; strictMarker: boolean; event: ObjectValue; personKey: string | undefined; cancel: boolean };
       try {
         claimed = await withCallbackCommitTx(lookup.org_id, async client => {
+          await acquireLinkLock(client, linkUsage);
           let resolvedEventId = defaultEventId;
           let resolvedWorkflowId = defaultWorkflowId;
           if (sigDigest && replayNonce) {
@@ -9821,6 +10031,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               [lookup.org_id, sigDigest, JSON.stringify(guardMeta), now],
             );
             if (replayGuard.rowCount === 0) {
+              if (!(await fingerprintMatches(client, resolvedWorkflowId))) throw new IdempotencyConflict();
               const existingGuard = await client.query<{ metadata_json: { state?: string } | null }>(
                 "SELECT metadata_json FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1",
                 [sigDigest],
@@ -9829,6 +10040,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             }
           }
           const priorRun = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [resolvedWorkflowId]);
+          if (priorRun.rows[0] && !(await fingerprintMatches(client, resolvedWorkflowId))) throw new IdempotencyConflict();
           if (!priorRun.rows[0] || priorRun.rows[0].status === 'start_failed') {
             const reentry = await claimReentry(client, {
               orgId: lookup.org_id, flowId: flow.id, definition: flow.definition_json, event: eventPayload,
@@ -9854,10 +10066,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             [initialId, lookup.org_id, resolvedWorkflowId, attemptRunId, resolvedEventId, JSON.stringify(eventPayload), flow.id, lookup.subscription_id, tokenHash, flow.version_id, derivedPersonKey ?? null, cancelOnWithdrawal(flow.definition_json), now],
           );
           if (inserted.rows[0]) {
+            await enforceLinkLimits(client, { ...linkUsage, excludeRunId: inserted.rows[0].id }, linkLimitOptions);
             await consumeQuota(client, lookup.org_id, now, inserted.rows[0].id, true);
+            if (requestFingerprint !== null) {
+              await client.query(
+                `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json) VALUES ($1,$2,$3,$4::jsonb)
+                 ON CONFLICT (org_id,scope,dedupe_key) DO UPDATE SET metadata_json=EXCLUDED.metadata_json,created_at=now(),expires_at=NULL`,
+                [lookup.org_id, INGRESS_FINGERPRINT_SCOPE, resolvedWorkflowId, JSON.stringify({ fingerprint: requestFingerprint })],
+              );
+            }
             return {
               kind: 'claimed' as const,
               id: inserted.rows[0].id,
+              paidAnswer: linkUsage.paidAnswer,
               attemptRunId,
               workflowId: resolvedWorkflowId,
               eventId: resolvedEventId,
@@ -9900,14 +10121,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   strictMarker = await hasStrictHttpV1Marker(client, row.flow_version_id);
                 }
               }
+              const reclaimPaid = kind === 'chat' && hasPaidAnswerNode(definition, subflows);
               if (row.prev_status === 'timed_out') {
+                await enforceLinkLimits(client, { ...linkUsage, paidAnswer: reclaimPaid, excludeRunId: row.id, chargeUsage: false }, linkLimitOptions);
                 await consumeQuota(client, lookup.org_id, now, row.id, false);
               } else if (row.prev_status !== 'pending') {
+                await enforceLinkLimits(client, { ...linkUsage, paidAnswer: reclaimPaid, excludeRunId: row.id }, linkLimitOptions);
                 await consumeQuota(client, lookup.org_id, now, row.id, true);
               }
               return {
                 kind: 'claimed' as const,
                 id: row.id,
+                paidAnswer: reclaimPaid,
                 attemptRunId,
                 workflowId: resolvedWorkflowId,
                 eventId: resolvedEventId,
@@ -9939,11 +10164,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           throw new FormUnauthorizedClaim();
         });
       } catch (error) {
+        if (error instanceof IdempotencyConflict) return noReferrerJson({ ok: false, error: 'idempotency_conflict' }, 409);
         if (error instanceof FormDeliveryInProgress) return noReferrerJson({ ok: false, error: 'delivery_in_progress' }, 503, { 'Retry-After': '1' });
         if (error instanceof FormDuplicateClaim) {
           return noReferrerJson({ ok: false, error: replayGuardSpec?.isSignature ? 'duplicate_webhook_signature' : 'duplicate_submission' }, 409);
         }
         if (error instanceof FormUnauthorizedClaim) return noReferrerJson({ ok: false, error: 'unauthorized' }, 401);
+        if (error instanceof LinkLimitExceededError) return noReferrerJson({ ok: false, error: 'link_limit_exceeded' }, 429, { 'Retry-After': String(error.retryAfterSec) });
         if (error instanceof QuotaExceededError) return quotaExceededResponse(error, { redactDetails: true });
         throw error;
       }
@@ -9972,8 +10199,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         );
       };
       const markStartFailed = async () => withCallbackCommitTx(lookup.org_id, async client => {
-        const transitioned = await markRunStartFailedAndRefund(client, lookup.org_id, claimedId, claimedAttempt, 'Workflow start failed', now);
-        if (transitioned) {
+        await acquireLinkLock(client, linkUsage);
+        const startedSec = await markRunStartFailedRow(client, claimedId, claimedAttempt, 'Workflow start failed', now);
+        if (startedSec !== null) {
+          await releaseLinkUsage(client, { ...linkUsage, paidAnswer: claimed.paidAnswer }, startedSec);
+          await refundRunQuota(client, lookup.org_id, startedSec);
+          await enqueueRunCallbacks(client, lookup.org_id, [claimedId], now);
           await releaseReentry(client, flow.id, workflowId);
           if (sigDigest && replayNonce) {
             await client.query("DELETE FROM fl_dedupe_keys WHERE scope='webhook_signature' AND dedupe_key=$1 AND metadata_json->>'nonce'=$2", [sigDigest, replayNonce]);
@@ -10088,9 +10319,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return noReferrerJson({ ok: true, workflow_id: workflowId, run_id: run.runId, ...responseMeta }, 202);
     } finally {
       if (syncSlotAcquired) {
-        const nextSync = (activeSyncIngressByOrg.get(lookup.org_id) ?? 1) - 1;
-        if (nextSync <= 0) activeSyncIngressByOrg.delete(lookup.org_id);
-        else activeSyncIngressByOrg.set(lookup.org_id, nextSync);
+        adjustSyncCount(activeSyncIngressByCaller, syncCallerKey, -1);
+        adjustSyncCount(activeSyncIngressByLink, syncLinkKey, -1);
+        adjustSyncCount(activeSyncIngressByOrg, lookup.org_id, -1);
       }
     }
   };
