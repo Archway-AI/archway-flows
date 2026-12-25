@@ -44,31 +44,33 @@ export function SettingsPanel({
           )}
         </section>
 
-        <section className="studio-settings-card" aria-label="Connected services">
-          <h2>Connected services</h2>
-          <div className="studio-sign-in-actions">
-            {connectConsoleUrl && (
-              <a
-                className="studio-button whitespace-nowrap"
-                href={connectConsoleUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Connected accounts
-              </a>
-            )}
-            {actionLedgerUrl && (
-              <a
-                className="studio-button"
-                href={actionLedgerUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Open Action Ledger
-              </a>
-            )}
-          </div>
-        </section>
+        {(connectConsoleUrl || actionLedgerUrl) && (
+          <section className="studio-settings-card" aria-label="Connected services">
+            <h2>Connected services</h2>
+            <div className="studio-sign-in-actions">
+              {connectConsoleUrl && (
+                <a
+                  className="studio-button whitespace-nowrap"
+                  href={connectConsoleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Connected accounts
+                </a>
+              )}
+              {actionLedgerUrl && (
+                <a
+                  className="studio-button"
+                  href={actionLedgerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open Action Ledger
+                </a>
+              )}
+            </div>
+          </section>
+        )}
 
         {apiEnabled && <ConnectBindingCards />}
 
