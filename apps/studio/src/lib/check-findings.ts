@@ -95,6 +95,8 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
     if (/cycle/i.test(message)) return 'Remove a line so the flow never goes back to an earlier step.';
     return 'Connect this step to the flow, or remove it.';
   }
+  if (rule === 'ACCOUNT_REQUIRED') return 'Connect the account or choose another one.';
+  if (rule === 'ACCOUNT_STATUS_WARNING') return 'Check the account in Connected accounts, or publish if it is set on the server.';
   return suggestionForRule(rule);
 }
 

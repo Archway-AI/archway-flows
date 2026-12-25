@@ -1270,6 +1270,12 @@ describe('review 41 should-fix 6: advice that fits the error', () => {
     expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.edges', 'Graph contains a cycle')).toBe('Remove a line so the flow never goes back to an earlier step.');
   });
 
+  it('gives ACCOUNT_REQUIRED and ACCOUNT_STATUS_WARNING their own advice', () => {
+    const advice = (rule: string, path: string, message: string) => adviceForFinding({ rule, path, message });
+    expect(advice('ACCOUNT_REQUIRED', '$.nodes.0', 'Step needs a connected account')).toBe('Connect the account or choose another one.');
+    expect(advice('ACCOUNT_STATUS_WARNING', '$.nodes.0', 'Account status is unknown')).toBe('Check the account in Connected accounts, or publish if it is set on the server.');
+  });
+
   it('names a step inside a loop and keeps a working Show step on its loop', () => {
     const flow = demoFlow({
       nodes: [
