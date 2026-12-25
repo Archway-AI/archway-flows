@@ -1229,6 +1229,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   clockSec += 2;
   const restartDeadline = Date.now() + 10_000;
   while (!restartedDeliveries.some(d => d.payload.run_record_id === restartRunId) && Date.now() < restartDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   assert.ok(
@@ -1422,6 +1423,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   clockSec += 2;
   const decryptDeadline = Date.now() + 10_000;
   while (!decryptErrors.includes('decrypt') && Date.now() < decryptDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   assert.ok(decryptErrors.includes('decrypt'), 'missing rotation key must surface decrypt error');
@@ -1453,6 +1455,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   clockSec += 35;
   const rotDeadline = Date.now() + 10_000;
   while (!rotatedDeliveries.some(d => d.payload.run_record_id === rotRunId) && Date.now() < rotDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   const deliveredRot = rotatedDeliveries.find(d => d.payload.run_record_id === rotRunId);
