@@ -764,9 +764,157 @@ function verifyHumanInputToken(
   return { orgId: parsed.o, tokenId: parsed.j, expSec: parsed.e };
 }
 
+function canonicalDecimal(raw: string): { neg: boolean; digits: string; exp: number } | null {
+  const trimmed = raw.trim();
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const neg = match[1] === '-';
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? match[4] ?? '';
+  const combined = intPart + fracPart;
+  let start = 0;
+  while (start < combined.length && combined.charCodeAt(start) === 48) start += 1;
+  if (start === combined.length) return { neg: false, digits: '0', exp: 0 };
+  let end = combined.length;
+  while (end > start && combined.charCodeAt(end - 1) === 48) end -= 1;
+  const rawExp = match[5] !== undefined ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(rawExp)) return null;
+  const stripped = combined.slice(start, end);
+  const trailingZeros = combined.length - end;
+  return { neg, digits: stripped, exp: rawExp - fracPart.length + trailingZeros };
+}
+
+function isFormNumberTooLong(rawText: string, parsed: number): boolean {
+  if (!Number.isFinite(parsed)) return true;
+  const typed = canonicalDecimal(rawText);
+  if (!typed) return true;
+  const kept = canonicalDecimal(String(parsed));
+  if (!kept) return true;
+  return typed.neg !== kept.neg || typed.digits !== kept.digits || typed.exp !== kept.exp;
+}
+
+function extractFormFieldNumberTokens(rawJson: string): Map<string, string> {
+  const tokens = new Map<string, string>();
+  const len = rawJson.length;
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const ch = rawJson.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) pos += 1;
+      else break;
+    }
+  };
+
+  const readString = (): string | null => {
+    if (pos >= len || rawJson.charCodeAt(pos) !== 34) return null;
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const ch = rawJson.charCodeAt(pos);
+      if (ch === 92) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 34) {
+        pos += 1;
+        return JSON.parse(rawJson.slice(start, pos)) as string;
+      }
+      pos += 1;
+    }
+    return null;
+  };
+
+  const skipValue = () => {
+    skipWs();
+    if (pos >= len) return;
+    const ch = rawJson.charCodeAt(pos);
+    if (ch === 34) {
+      readString();
+      return;
+    }
+    if (ch === 123 || ch === 91) {
+      let depth = 1;
+      pos += 1;
+      while (pos < len && depth > 0) {
+        const cur = rawJson.charCodeAt(pos);
+        if (cur === 34) {
+          readString();
+        } else if (cur === 123 || cur === 91) {
+          depth += 1;
+          pos += 1;
+        } else if (cur === 125 || cur === 93) {
+          depth -= 1;
+          pos += 1;
+        } else {
+          pos += 1;
+        }
+      }
+      return;
+    }
+    while (pos < len) {
+      const cur = rawJson.charCodeAt(pos);
+      if (cur === 44 || cur === 125 || cur === 93 || cur === 32 || cur === 9 || cur === 10 || cur === 13) break;
+      pos += 1;
+    }
+  };
+
+  skipWs();
+  if (pos >= len || rawJson.charCodeAt(pos) !== 123) return tokens;
+  pos += 1;
+  while (pos < len) {
+    skipWs();
+    if (pos >= len || rawJson.charCodeAt(pos) === 125) break;
+    const topKey = readString();
+    if (topKey === null) break;
+    skipWs();
+    if (rawJson.charCodeAt(pos) !== 58) break;
+    pos += 1;
+    skipWs();
+    if (topKey === 'fields') {
+      tokens.clear();
+      if (pos < len && rawJson.charCodeAt(pos) === 123) {
+        pos += 1;
+        while (pos < len) {
+          skipWs();
+          if (pos >= len || rawJson.charCodeAt(pos) === 125) {
+            if (pos < len) pos += 1;
+            break;
+          }
+          const fieldKey = readString();
+          if (fieldKey === null) break;
+          skipWs();
+          if (rawJson.charCodeAt(pos) !== 58) break;
+          pos += 1;
+          skipWs();
+          const valStart = pos;
+          const first = pos < len ? rawJson.charCodeAt(pos) : -1;
+          if (first === 45 || (first >= 48 && first <= 57)) {
+            skipValue();
+            tokens.set(fieldKey, rawJson.slice(valStart, pos));
+          } else {
+            tokens.delete(fieldKey);
+            skipValue();
+          }
+          skipWs();
+          if (pos < len && rawJson.charCodeAt(pos) === 44) pos += 1;
+        }
+      } else {
+        skipValue();
+      }
+    } else {
+      skipValue();
+    }
+    skipWs();
+    if (pos < len && rawJson.charCodeAt(pos) === 44) pos += 1;
+  }
+  return tokens;
+}
+
 function validateFormSubmission(
   trigger: ObjectValue,
   fields: ObjectValue,
+  rawNumberTokens?: ReadonlyMap<string, string>,
 ): { ok: true } | { ok: false; error: string } {
   if (Array.isArray(trigger.fields)) {
     const allowedNames = new Set<string>();
@@ -786,12 +934,24 @@ function validateFormSubmission(
         case 'email':
           if (typeof val !== 'string' || val.length > 254 || !EMAIL_RE.test(val)) return { ok: false, error: `Invalid email field: ${rawField.name}` };
           break;
-        case 'number':
+        case 'number': {
           if (typeof val !== 'number' || !Number.isFinite(val)) return { ok: false, error: `Invalid number field: ${rawField.name}` };
+          const rawToken = rawNumberTokens?.get(rawField.name);
+          if (isFormNumberTooLong(rawToken ?? String(val), val)) {
+            return { ok: false, error: `Invalid number field: ${rawField.name}` };
+          }
+          if (val === 0) fields[rawField.name] = 0;
           break;
-        case 'integer':
+        }
+        case 'integer': {
           if (typeof val !== 'number' || !Number.isSafeInteger(val)) return { ok: false, error: `Invalid integer field: ${rawField.name}` };
+          const rawToken = rawNumberTokens?.get(rawField.name);
+          if (isFormNumberTooLong(rawToken ?? String(val), val)) {
+            return { ok: false, error: `Invalid integer field: ${rawField.name}` };
+          }
+          if (val === 0) fields[rawField.name] = 0;
           break;
+        }
         case 'boolean':
         case 'checkbox':
           if (typeof val !== 'boolean') return { ok: false, error: `Invalid boolean field: ${rawField.name}` };
@@ -9798,8 +9958,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const limited = rateLimit(kind, lookup.subscription_id);
     if (limited) return limited;
+    const rawText = raw.length ? raw.toString('utf8') : '';
     let body: unknown;
-    try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }
+    try { body = rawText ? JSON.parse(rawText) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }
     if (!object(body)) return noReferrerJson({ ok: false, error: `Invalid ${kind} payload` }, 400);
     if (scanRawSecrets(body).length > 0) return noReferrerJson({ ok: false, error: 'raw_secrets_forbidden' }, 422);
 
@@ -9827,7 +9988,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         return noReferrerJson({ ok: false, error: 'Invalid submissionId' }, 400);
       }
       const rawFields = body.fields;
-      const checked = validateFormSubmission(trigger, rawFields);
+      const rawNumberTokens = rawText ? extractFormFieldNumberTokens(rawText) : undefined;
+      const checked = validateFormSubmission(trigger, rawFields, rawNumberTokens);
       if (!checked.ok) return noReferrerJson({ ok: false, error: checked.error }, 400);
       if (typeof body.submissionId === 'string') explicitIdempKey ??= body.submissionId;
       const submissionId = typeof body.submissionId === 'string' ? body.submissionId : `sub_${randomUUID()}`;

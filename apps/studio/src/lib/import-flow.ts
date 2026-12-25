@@ -956,33 +956,7 @@ export function applyImportAccounts(
     result = mapped.definition;
   }
 
-  const collectStepRefs = (targetId: string): string[] => {
-    const refs = new Set<string>();
-    const walkRefs = (val: unknown, depth: number): void => {
-      if (depth > 24 || !val || typeof val !== 'object') return;
-      if (!Array.isArray(val) && typeof (val as Record<string, unknown>).$secretRef === 'string') {
-        refs.add((val as Record<string, unknown>).$secretRef as string);
-      }
-      for (const child of Object.values(val)) walkRefs(child, depth + 1);
-    };
-    const findNode = (list: unknown[], depth: number): void => {
-      if (depth > 8) return;
-      for (const item of list) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const rec = item as Record<string, unknown>;
-        if (rec.id === targetId) {
-          const { body: _b, definition: _d, ...own } = rec;
-          walkRefs(own, 0);
-          return;
-        }
-        const body = rec.body;
-        const inner = Array.isArray(body) ? body : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes) ? (body as Record<string, unknown>).nodes as unknown[] : [];
-        findNode(inner, depth + 1);
-      }
-    };
-    if (Array.isArray(result.nodes)) findNode(result.nodes, 0);
-    return [...refs];
-  };
+  const collectStepRefs = (targetId: string): string[] => collectStepSecretRefs(result, targetId);
 
   const ui = result.ui ?? ({} as Record<string, unknown>);
   const existing = (ui as Record<string, unknown>).credentialMappings;
@@ -1034,6 +1008,72 @@ export function applyImportAccounts(
 
   result = { ...result, ui: { ...ui, credentialMappings: nextMappings } } as StudioFlow;
   return { ok: true, definition: result, stepsNeedingAccount: state.stepsNeedingAccount };
+}
+
+function collectStepSecretRefs(definition: Pick<StudioFlow, 'nodes'>, targetId: string): string[] {
+  const refs = new Set<string>();
+  const walkRefs = (val: unknown, depth: number): void => {
+    if (depth > 24 || !val || typeof val !== 'object') return;
+    if (!Array.isArray(val) && typeof (val as Record<string, unknown>).$secretRef === 'string') {
+      refs.add((val as Record<string, unknown>).$secretRef as string);
+    }
+    for (const child of Object.values(val)) walkRefs(child, depth + 1);
+  };
+  const findNode = (list: unknown[], depth: number): void => {
+    if (depth > 8) return;
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.id === targetId) {
+        const { body: _b, definition: _d, ...own } = rec;
+        walkRefs(own, 0);
+        return;
+      }
+      const body = rec.body;
+      const inner = Array.isArray(body)
+        ? body
+        : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes)
+          ? ((body as Record<string, unknown>).nodes as unknown[])
+          : [];
+      findNode(inner, depth + 1);
+    }
+  };
+  if (Array.isArray(definition.nodes)) findNode(definition.nodes, 0);
+  return [...refs];
+}
+
+export function attachInlineUnbroughtNotes(
+  definition: StudioFlow,
+  mappings: readonly N8nCredentialMapping[],
+): StudioFlow {
+  const triggerId = typeof definition.trigger?.id === 'string' ? definition.trigger.id : undefined;
+  const nodeTypes = importNodeTypes(definition);
+  const unbroughtNeeds = groupImportAccountNeeds(mappings, triggerId, nodeTypes).filter(need => need.kind === 'unbrought');
+  if (unbroughtNeeds.length === 0) return definition;
+  const ui = definition.ui && typeof definition.ui === 'object' && !Array.isArray(definition.ui)
+    ? (definition.ui as Record<string, unknown>)
+    : {};
+  const existing = ui.credentialMappings && typeof ui.credentialMappings === 'object' && !Array.isArray(ui.credentialMappings)
+    ? (ui.credentialMappings as Record<string, unknown>)
+    : {};
+  const nextMappings: Record<string, unknown> = { ...existing };
+  let added = false;
+  for (const need of unbroughtNeeds) {
+    for (const mappingId of need.mappingIds) {
+      const mapping = mappings.find(m => m.id === mappingId);
+      if (!mapping) continue;
+      const baselineRefs = collectStepSecretRefs(definition, mapping.targetFlowNodeId);
+      nextMappings[`unbrought:${mappingId}`] = {
+        nodeId: mapping.targetFlowNodeId,
+        nodeType: 'http_request',
+        inlineUnbrought: true,
+        ...(baselineRefs.length > 0 ? { baselineRefs } : {}),
+      };
+      added = true;
+    }
+  }
+  if (!added) return definition;
+  return { ...definition, ui: { ...ui, credentialMappings: nextMappings } } as StudioFlow;
 }
 
 export function pruneStaleCredentialMappings<T extends { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown }>(flow: T): T {

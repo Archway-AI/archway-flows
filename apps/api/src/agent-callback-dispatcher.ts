@@ -1511,6 +1511,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
       if (opts.shutdownSignal?.aborted) return;
       const claimed = await withOrgTx(opts.pool, orgId, async client => {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended('agent-cb-claim:' || $1, 0))", [orgId]);
+        if (opts.shutdownSignal?.aborted) return { kind: 'empty' as const, nextDelayMs: null };
         let txNowSec: number;
         if (opts.nowSec) {
           txNowSec = opts.nowSec();
@@ -1665,6 +1666,7 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
           );
           return { kind: 'continue' as const };
         }
+        if (opts.shutdownSignal?.aborted) return { kind: 'empty' as const, nextDelayMs: null };
         const leaseOwner = randomUUID();
         let claimNowSec: number;
         if (opts.nowSec) {

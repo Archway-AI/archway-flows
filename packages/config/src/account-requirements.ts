@@ -47,9 +47,16 @@ export function auditFlowAccountRequirements(
     const isImportOpen = open.some(
       note => note.nodeId === raw.id && (refs.has(String(note.credentialRef)) || (raw.type === 'noop' && (!note.nodeType || note.nodeType === 'noop'))),
     );
-    const hasUnbrought = unbrought.some(
-      note => note.nodeId === raw.id && (!note.nodeType || note.nodeType === raw.type) && ![...refs].some(ref => !(Array.isArray(note.baselineRefs) && note.baselineRefs.includes(ref))),
+    const nodeUnbrought = unbrought.filter(
+      note => note.nodeId === raw.id && (!note.nodeType || note.nodeType === raw.type),
     );
+    const baselineCount = nodeUnbrought.reduce((max, note) => {
+      const count = Array.isArray(note.baselineRefs)
+        ? new Set(note.baselineRefs.filter((ref): ref is string => typeof ref === 'string')).size
+        : 0;
+      return Math.max(max, count);
+    }, 0);
+    const hasUnbrought = nodeUnbrought.length > 0 && refs.size < baselineCount + nodeUnbrought.length;
     const reason: AccountFindingReason | null =
       isImportOpen ? 'import_open'
       : !rows ? null

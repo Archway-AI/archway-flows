@@ -29,32 +29,49 @@ export function GoesToList({
     else headingRef.current?.focus();
   }, [signature]);
   if (rows.length === 0) return null;
+  const labelTotals = new Map<string, number>();
+  for (const row of rows) {
+    if (row.targetId === null) continue;
+    const base = `${REMOVE_LINE_LABEL}: ${row.exit} to ${row.targetTitle}`;
+    labelTotals.set(base, (labelTotals.get(base) ?? 0) + 1);
+  }
+  const labelSeen = new Map<string, number>();
   return (
     <section className="studio-inspector-section studio-goes-to" aria-label={GOES_TO_HEADING}>
       <h3 ref={headingRef} tabIndex={-1}>{GOES_TO_HEADING}</h3>
       <ul className="studio-goes-to-list">
-        {rows.map((row, index) => (
-          <li key={row.key} className="studio-goes-to-row">
-            <span className="studio-goes-to-exit">{row.exit}</span>
-            <span className="studio-goes-to-target">{row.targetTitle ?? GOES_TO_OPEN_TEXT}</span>
-            {row.targetId !== null && editable && (
-              <button
-                ref={element => {
-                  buttonsRef.current[index] = element;
-                }}
-                type="button"
-                className="studio-button studio-goes-to-remove"
-                aria-label={`${REMOVE_LINE_LABEL}: ${row.exit} to ${row.targetTitle}`}
-                onClick={() => {
-                  focusIndex.current = index;
-                  onRemove(row);
-                }}
-              >
-                {REMOVE_LINE_LABEL}
-              </button>
-            )}
-          </li>
-        ))}
+        {rows.map((row, index) => {
+          const base = `${REMOVE_LINE_LABEL}: ${row.exit} to ${row.targetTitle}`;
+          let removeLabel = base;
+          if (row.targetId !== null) {
+            const total = labelTotals.get(base) ?? 1;
+            const seen = (labelSeen.get(base) ?? 0) + 1;
+            labelSeen.set(base, seen);
+            if (total > 1) removeLabel = `${base} (${seen} of ${total})`;
+          }
+          return (
+            <li key={row.key} className="studio-goes-to-row">
+              <span className="studio-goes-to-exit">{row.exit}</span>
+              <span className="studio-goes-to-target">{row.targetTitle ?? GOES_TO_OPEN_TEXT}</span>
+              {row.targetId !== null && editable && (
+                <button
+                  ref={element => {
+                    buttonsRef.current[index] = element;
+                  }}
+                  type="button"
+                  className="studio-button studio-goes-to-remove"
+                  aria-label={removeLabel}
+                  onClick={() => {
+                    focusIndex.current = index;
+                    onRemove(row);
+                  }}
+                >
+                  {REMOVE_LINE_LABEL}
+                </button>
+              )}
+            </li>
+          );
+        })}
       </ul>
     </section>
   );

@@ -82,24 +82,27 @@ export function parseForwardedClientSecrets(
     ?.split(',')
     .map(v => v.trim())
     .filter(Boolean) ?? [];
-  const secrets = [...(primary ? [primary] : []), ...previous];
-  for (const secret of secrets) {
-    if (Buffer.byteLength(secret, 'utf8') < 32) {
+  const entries = [
+    ...(primary ? [{ envName: 'ARCHWAY_FLOWS_FORWARDED_IP_SECRET', secret: primary }] : []),
+    ...previous.map(secret => ({ envName: 'ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS', secret })),
+  ];
+  for (const entry of entries) {
+    if (Buffer.byteLength(entry.secret, 'utf8') < 32) {
       throw new Error('ARCHWAY_FLOWS_FORWARDED_IP_SECRET and ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS values must each be at least 32 bytes');
     }
   }
   const internalBufs = internalSecrets
     .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     .map(s => Buffer.from(s.trim(), 'utf8'));
-  for (const secret of secrets) {
-    const secretBuf = Buffer.from(secret, 'utf8');
+  for (const entry of entries) {
+    const secretBuf = Buffer.from(entry.secret, 'utf8');
     for (const intBuf of internalBufs) {
       if (secretBuf.byteLength === intBuf.byteLength && timingSafeEqual(secretBuf, intBuf)) {
-        throw new Error('ARCHWAY_FLOWS_FORWARDED_IP_SECRET must not equal ARCHWAY_FLOWS_INTERNAL_SECRET');
+        throw new Error(`${entry.envName} must not equal ARCHWAY_FLOWS_INTERNAL_SECRET`);
       }
     }
   }
-  return secrets;
+  return entries.map(entry => entry.secret);
 }
 
 export interface ClientAddressInput {

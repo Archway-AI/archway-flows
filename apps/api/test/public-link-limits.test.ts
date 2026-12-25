@@ -902,7 +902,23 @@ test('parseForwardedClientSecrets rejects a secret equal to a previous internal 
   const previous = 'previous-internal-secret-at-32-bytes!';
   assert.throws(
     () => parseForwardedClientSecrets({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: previous }, [undefined, previous]),
-    /must not equal ARCHWAY_FLOWS_INTERNAL_SECRET/,
+    /ARCHWAY_FLOWS_FORWARDED_IP_SECRET must not equal ARCHWAY_FLOWS_INTERNAL_SECRET/,
+  );
+});
+
+test('parseForwardedClientSecrets names ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS when a previous secret collides', () => {
+  const internal = 'previous-collision-internal-secret-32b';
+  const distinct = 'primary-forwarded-secret-distinct-32b!';
+  assert.throws(
+    () =>
+      parseForwardedClientSecrets(
+        {
+          ARCHWAY_FLOWS_FORWARDED_IP_SECRET: distinct,
+          ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS: internal,
+        },
+        [internal],
+      ),
+    /ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS must not equal ARCHWAY_FLOWS_INTERNAL_SECRET/,
   );
 });
 
@@ -1010,6 +1026,92 @@ test('valid signed forwarded requests emit zero warnings', async t => {
       });
     }
     assert.equal(warnings.length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('form ingress rejects lossy numbers and integers while keeping exact decimals and trailing zeros', async t => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const token = await publish(
+      h,
+      formDefinition('form-number-precision', [
+        { name: 'email', label: 'Email', type: 'email', required: true },
+        { name: 'score', label: 'Score', type: 'number', required: false },
+        { name: 'count', label: 'Count', type: 'integer', required: false },
+      ]),
+    );
+    const sendRaw = (rawBody: string) =>
+      h.app.request(`/v1/ingress/forms/${token}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: rawBody,
+      });
+
+    for (const [idx, badLiteral] of ['12345678901234567890', '9007199254740993', '1.0000000000000001', '4e-324', '1e-400', '1e400'].entries()) {
+      const res = await sendRaw(`{"submissionId":"bad_${idx}","fields":{"email":"person@example.com","score":${badLiteral}}}`);
+      assert.equal(res.status, 400, `expected 400 for ${badLiteral}`);
+      const payload = (await res.json()) as { error?: string };
+      assert.equal(payload.error, 'Invalid number field: score');
+    }
+
+    const escapedBody = '{"submissionId":"bad_esc","fields":{"email":"person@example.com","\\u0073core":12345678901234567890}}';
+    assert.ok(escapedBody.includes('\\u0073core'));
+    const escapedBad = await sendRaw(escapedBody);
+    assert.equal(escapedBad.status, 400);
+
+    const longZeroStart = performance.now();
+    const longZeroRes = await sendRaw(
+      `{"submissionId":"bad_long_zeros","fields":{"email":"person@example.com","score":0.1${'0'.repeat(200_000)}1}}`,
+    );
+    const longZeroMs = performance.now() - longZeroStart;
+    assert.equal(longZeroRes.status, 400);
+    assert.equal(((await longZeroRes.json()) as { error?: string }).error, 'Invalid number field: score');
+    assert.ok(longZeroMs < 1_000, `expected < 1000 ms, took ${longZeroMs} ms`);
+
+    const lossyInteger = await sendRaw('{"submissionId":"bad_int","fields":{"email":"person@example.com","count":1.0000000000000001}}');
+    assert.equal(lossyInteger.status, 400);
+    assert.equal(((await lossyInteger.json()) as { error?: string }).error, 'Invalid integer field: count');
+
+    const okInteger = await sendRaw('{"submissionId":"good_int","fields":{"email":"person@example.com","count":1}}');
+    assert.equal(okInteger.status, 202, await okInteger.clone().text());
+    await completeRuns(h);
+
+    const negZeroInteger = await sendRaw('{"submissionId":"good_int_neg0","fields":{"email":"person@example.com","count":-0}}');
+    assert.equal(negZeroInteger.status, 202, await negZeroInteger.clone().text());
+    await completeRuns(h);
+
+    for (const [idx, goodLiteral] of [
+      '0.30000000000000004',
+      '1234567890123456',
+      '9007199254740992',
+      '1.500000000000000000',
+      '1.10',
+      '10000000000000000',
+      '1e21',
+      '5e-324',
+      '0.0000015',
+      '0',
+      '0.00',
+      '-0',
+    ].entries()) {
+      const res = await sendRaw(`{"submissionId":"good_${idx}","fields":{"email":"person@example.com","score":${goodLiteral}}}`);
+      assert.equal(res.status, 202, `expected 202 for ${goodLiteral}: ${await res.clone().text()}`);
+      await completeRuns(h);
+    }
+
+    const nestedMetadataOk = await sendRaw(
+      '{"submissionId":"good_meta","metadata":{"fields":{"score":12345678901234567890}},"fields":{"email":"person@example.com","score":42}}',
+    );
+    assert.equal(nestedMetadataOk.status, 202, await nestedMetadataOk.clone().text());
+    await completeRuns(h);
+
+    const dupKeyLastWinsOk = await sendRaw(
+      '{"submissionId":"good_dup","fields":{"email":"person@example.com","score":12345678901234567890,"score":42}}',
+    );
+    assert.equal(dupKeyLastWinsOk.status, 202, await dupKeyLastWinsOk.clone().text());
   } finally {
     await h.close();
   }

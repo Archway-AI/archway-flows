@@ -3,6 +3,7 @@ import { validateFlowDefinition } from '@archwayai/flows-config';
 import { commitImportedStudioFlow } from '../import-flow';
 import { blankAutomation, readImport } from '../new-automation';
 import { createStandaloneDataSource } from '../standalone-catalog';
+import { validateStudioFlow } from '../validation';
 
 describe('a new empty automation', () => {
   it('is a draft the server accepts, whichever way it starts', () => {
@@ -70,5 +71,37 @@ describe('reading a file', () => {
     expect(readImport(' '.repeat(2_000_000) + '{}', '')).toMatchObject({ kind: 'error', message: 'This file is larger than 1 MB.' });
     expect(readImport(JSON.stringify(shopify), 'NOT GOOD')).toMatchObject({ kind: 'error', message: 'This address name cannot be used.' });
     expect(readImport('   ', '')).toBeNull();
+  });
+
+  it('keeps the Check warning when an n8n export imported from New automation had a typed-in key left out', () => {
+    const withInlineKey = {
+      name: 'Fetch orders',
+      nodes: [
+        { id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+        {
+          id: '2',
+          name: 'Fetch',
+          type: 'n8n-nodes-base.httpRequest',
+          typeVersion: 4,
+          position: [200, 0],
+          parameters: {
+            method: 'GET',
+            url: 'https://api.example.com/v1/orders',
+            sendHeaders: true,
+            headerParameters: { parameters: [{ name: 'X-API-Key', value: 'inline_demo_key_1234567890' }] },
+          },
+        },
+      ],
+      connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+    };
+    const imported = readImport(JSON.stringify(withInlineKey), '');
+    expect(imported).toMatchObject({ kind: 'flow', source: 'n8n', ok: true });
+    if (!imported || imported.kind !== 'flow' || !imported.definition) throw new Error('expected flow import');
+    const summary = validateStudioFlow(imported.definition, undefined, { connectedAccounts: [] });
+    expect(
+      summary.findings.some(
+        f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.',
+      ),
+    ).toBe(true);
   });
 });

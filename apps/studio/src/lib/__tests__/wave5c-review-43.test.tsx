@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { auditFlowAccountRequirements, type N8nCredentialMapping } from '@archwayai/flows-config';
 import { CredentialMappingChecklist, ImportReachList } from '../../components/ImportFlowModal';
+import { NodeInspector } from '../../components/NodeInspector';
 import { runCodePreviewGuarded, tokenizeCode } from '../code-editor-utils';
 import {
   applyHiddenOverrides,
@@ -28,7 +29,7 @@ import {
   seedImportAccountDrafts,
   summarizeImportReach,
 } from '../import-flow';
-import type { StudioFlow } from '../types';
+import type { StudioDataSource, StudioFlow } from '../types';
 import { validateStudioFlow } from '../validation';
 import type { ConnectedAccount } from '../wave5c-api';
 
@@ -1034,5 +1035,90 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     const drafts = chooseImportAccount(seedImportAccountDrafts(maps, signedOut), need, maps, signedOut[0]!);
     const state = resolveImportAccounts(maps, signedOut, drafts);
     expect(render(state, signedOut)).toContain('1 of 1 chosen, 1 needs a new sign-in');
+  });
+
+  it('keeps the typed-in key warning when changing accounts or fixing only one of two keys, and shows a Keep button with a login', () => {
+    const comboDoc = doc(
+      {
+        authentication: 'genericCredentialType',
+        genericAuthType: 'httpBearerAuth',
+        sendHeaders: true,
+        headerParameters: { parameters: [{ name: 'X-API-Key', value: typedKey }] },
+      },
+      { credentials: { httpBearerAuth: { id: '1', name: 'Orders' } } },
+    );
+    const { preview, definition } = importDoc(comboDoc);
+    const maps = preview.kind === 'flow' ? preview.credentialMappings : [];
+    const types = importNodeTypes(definition);
+    const accounts = [account('orders', 'Orders'), account('billing', 'Billing')];
+    const accountNeed = groupImportAccountNeeds(maps, undefined, types).find(n => n.kind === 'account')!;
+    const applied = applyImportAccounts(definition, maps, accounts, chooseImportAccount({}, accountNeed, maps, accounts[0]!));
+    if (!applied.ok) throw new Error(applied.error);
+
+    const switchedAccount = {
+      ...applied.definition,
+      tenant: { connectProfileSlug: 'billing' },
+      nodes: applied.definition.nodes.map(n =>
+        n.id === 'fetch' ? { ...n, headers: { Authorization: { $secretRef: 'connect:billing/real_key' } } } : n,
+      ),
+    } as unknown as StudioFlow;
+    const afterSwitch = validateStudioFlow(switchedAccount, undefined, { connectedAccounts: accounts });
+    expect(afterSwitch.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
+
+    const fetchNode = switchedAccount.nodes.find(n => n.id === 'fetch')!;
+    const inspectorHtml = renderToStaticMarkup(
+      <NodeInspector
+        flow={switchedAccount}
+        node={fetchNode}
+        dataSource={{} as StudioDataSource}
+        manifests={[]}
+        runSteps={[]}
+        commitFlow={() => {}}
+        isTrigger={false}
+        palette={[]}
+        pickers={[]}
+        findings={afterSwitch.findings}
+        disabled={false}
+        onChange={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(inspectorHtml).toContain('Keep without that key');
+
+    const dismissed = clearInlineUnbroughtForNode(switchedAccount, 'fetch');
+    expect(validateStudioFlow(dismissed, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(false);
+
+    const twoKeysDoc = doc({
+      sendHeaders: true,
+      headerParameters: {
+        parameters: [
+          { name: 'Authorization', value: `Bearer ${typedKey}` },
+          { name: 'X-API-Key', value: 'second_raw_secret_value_999' },
+        ],
+      },
+    });
+    const twoRes = importDoc(twoKeysDoc);
+    const twoMaps = twoRes.preview.kind === 'flow' ? twoRes.preview.credentialMappings : [];
+    const twoApplied = applyImportAccounts(twoRes.definition, twoMaps, accounts, {});
+    if (!twoApplied.ok) throw new Error(twoApplied.error);
+
+    const oneSignIn = {
+      ...twoApplied.definition,
+      tenant: { connectProfileSlug: 'orders' },
+      nodes: twoApplied.definition.nodes.map(n =>
+        n.id === 'fetch' ? { ...n, headers: { Authorization: { $secretRef: 'connect:orders/key_one' } } } : n,
+      ),
+    } as unknown as StudioFlow;
+    expect(validateStudioFlow(oneSignIn, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(true);
+
+    const twoSignIns = {
+      ...oneSignIn,
+      nodes: oneSignIn.nodes.map(n =>
+        n.id === 'fetch'
+          ? { ...n, headers: { Authorization: { $secretRef: 'connect:orders/key_one' }, 'X-API-Key': { $secretRef: 'connect:orders/key_two' } } }
+          : n,
+      ),
+    } as unknown as StudioFlow;
+    expect(validateStudioFlow(twoSignIns, undefined, { connectedAccounts: accounts }).findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING')).toBe(false);
   });
 });

@@ -97,7 +97,12 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
     return 'Connect this step to the flow, or remove it.';
   }
   if (rule === 'ACCOUNT_REQUIRED') return 'Connect the account or choose another one.';
-  if (rule === 'ACCOUNT_STATUS_WARNING') return 'Check the account in Connected accounts, or publish if it is set on the server.';
+  if (rule === 'ACCOUNT_STATUS_WARNING') {
+    if (message.includes('key typed into this step')) {
+      return 'Open the step and set the sign-in, or keep it without that key.';
+    }
+    return 'Check the account in Connected accounts, or publish if it is set on the server.';
+  }
   return suggestionForRule(rule);
 }
 
