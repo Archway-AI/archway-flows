@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import {
   FIELD_NAME_PATTERN,
@@ -37,13 +37,13 @@ export async function readBoundedBytes(body: ReadableStream<Uint8Array> | null, 
     for (;;) {
       const next = deadline ? await Promise.race([reader.read(), deadline]) : await reader.read();
       if (next === 'timeout') {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         return { ok: false, reason: 'timeout' };
       }
       if (next.done) break;
       total += next.value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         return { ok: false, reason: 'too_large' };
       }
       chunks.push(next.value);
@@ -159,6 +159,12 @@ export function forwardedIpSecretConfig(env: Env = process.env): ForwardedIpSecr
   const secret = env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET?.trim() ?? '';
   if (!secret) return { kind: 'unset' };
   if (Buffer.byteLength(secret, 'utf8') < MIN_FORWARDED_IP_SECRET_BYTES) return { kind: 'invalid' };
+  const internalSecret = env.ARCHWAY_FLOWS_INTERNAL_SECRET?.trim() ?? '';
+  if (internalSecret) {
+    const secretBuf = Buffer.from(secret, 'utf8');
+    const internalBuf = Buffer.from(internalSecret, 'utf8');
+    if (secretBuf.byteLength === internalBuf.byteLength && timingSafeEqual(secretBuf, internalBuf)) return { kind: 'invalid' };
+  }
   return { kind: 'set', secret };
 }
 

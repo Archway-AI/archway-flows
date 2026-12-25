@@ -1,5 +1,8 @@
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
@@ -17,6 +20,7 @@ import {
   exceedsJsonDepth,
   clientAddress,
   createSlidingWindowLimiter,
+  forwardedIpSecretConfig,
   normalizeIp,
   projectMetadata,
   projectSubmitRequest,
@@ -251,6 +255,57 @@ describe('public proxy body deadline and malformed bodies', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it('answers 408 on a real stalled TCP connection without waiting for the client to close', async () => {
+    const upstream = vi.fn();
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const handler = createPublicHandler({ bodyTimeoutMs: 150, env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' } });
+    const server = createServer((req, res) => {
+      void (async () => {
+        const hdrs: Record<string, string> = {};
+        for (const [key, val] of Object.entries(req.headers)) {
+          if (typeof val === 'string') hdrs[key] = val;
+        }
+        const nextReq = new NextRequest(new URL(req.url!, `http://${req.headers.host}`), {
+          method: req.method,
+          headers: hdrs,
+          body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+          duplex: 'half',
+        } as ConstructorParameters<typeof NextRequest>[1]);
+        const result = await handler(nextReq, { params: Promise.resolve({ kind: 'forms', token: 'tok_stall_tcp' }) });
+        res.writeHead(result.status, Object.fromEntries(result.headers));
+        res.end(await result.text());
+      })();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const socket = createConnection({ host: '127.0.0.1', port });
+    try {
+      await new Promise<void>(resolve => socket.on('connect', resolve));
+      const csrf = 'c'.repeat(32);
+      socket.write(
+        `POST /api/public/forms/tok_stall_tcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 50\r\nX-CSRF-Token: ${csrf}\r\nCookie: archway_public_csrf=${csrf}\r\n\r\n{`,
+      );
+      const started = Date.now();
+      const data = await new Promise<string>(resolve => {
+        let raw = '';
+        socket.on('data', (chunk: Buffer) => {
+          raw += chunk.toString();
+        });
+        const done = () => resolve(raw);
+        socket.on('end', done);
+        socket.on('error', done);
+        setTimeout(done, 3000);
+      });
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(data).toContain('408');
+      expect(data).toContain('request_timeout');
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      socket.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it('uses a 10 second default body deadline', () => {
     expect(BODY_READ_TIMEOUT_MS).toBe(10_000);
   });
@@ -385,6 +440,27 @@ describe('signed visitor address forwarding', () => {
     expect(post.status).toBe(503);
     const get = await handler(publicRequest('tok_fwdsec02', { method: 'GET' }), paramsOf('tok_fwdsec02'));
     expect(get.status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('treats ARCHWAY_FLOWS_FORWARDED_IP_SECRET equal to ARCHWAY_FLOWS_INTERNAL_SECRET as invalid', () => {
+    const secret = 'a'.repeat(32);
+    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: secret })).toEqual({ kind: 'invalid' });
+    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: ` ${secret} `, ARCHWAY_FLOWS_INTERNAL_SECRET: ` ${secret} ` })).toEqual({ kind: 'invalid' });
+    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: 'b'.repeat(32) })).toEqual({ kind: 'set', secret });
+    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: '' })).toEqual({ kind: 'set', secret });
+    expect(forwardedIpSecretConfig({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret })).toEqual({ kind: 'set', secret });
+  });
+
+  it('answers 503 when ARCHWAY_FLOWS_FORWARDED_IP_SECRET equals ARCHWAY_FLOWS_INTERNAL_SECRET without calling the API', async () => {
+    const upstream = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    globalThis.fetch = upstream as unknown as typeof fetch;
+    const secret = 'a'.repeat(32);
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test', ARCHWAY_FLOWS_FORWARDED_IP_SECRET: secret, ARCHWAY_FLOWS_INTERNAL_SECRET: secret } });
+    const post = await handler(publicRequest('tok_samekey01'), paramsOf('tok_samekey01'));
+    expect(post.status).toBe(503);
+    const getResp = await handler(publicRequest('tok_samekey01', { method: 'GET' }), paramsOf('tok_samekey01'));
+    expect(getResp.status).toBe(503);
     expect(upstream).not.toHaveBeenCalled();
   });
 

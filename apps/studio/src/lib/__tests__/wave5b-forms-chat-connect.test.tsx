@@ -103,14 +103,31 @@ describe('Wave 5B hosted form runner', () => {
     expect(clean).toEqual({});
   });
 
+  it('refuses to submit an optional number or integer field containing an invalid value', async () => {
+    const intErrors = validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', age: '2-3', agree: true });
+    expect(intErrors.age).toBe('Enter a whole number');
+    const numErrors = validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: '2-3', agree: true });
+    expect(numErrors.score).toBe('Enter a valid number');
+    const api = { submitPublicForm: vi.fn() };
+    const intOutcome = await submitFormFlow(api, 'tok_abcdefgh', meta.fields, { name: 'Ada', email: 'ada@example.com', age: '2-3', agree: true }, 'sub-int');
+    expect(intOutcome.ok).toBe(false);
+    if (!intOutcome.ok) expect(intOutcome.fieldErrors.age).toBe('Enter a whole number');
+    const numOutcome = await submitFormFlow(api, 'tok_abcdefgh', meta.fields, { name: 'Ada', email: 'ada@example.com', score: '2-3', agree: true }, 'sub-num');
+    expect(numOutcome.ok).toBe(false);
+    if (!numOutcome.ok) expect(numOutcome.fieldErrors.score).toBe('Enter a valid number');
+    expect(api.submitPublicForm).not.toHaveBeenCalled();
+  });
+
   it('renders every supported field type and escapes hostile metadata', () => {
     const html = renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta }} />);
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('<img');
     expect(html).toContain('&lt;script&gt;');
     expect(html).toContain('Pro &lt;b&gt;');
-    for (const type of ['type="email"', 'type="number"', 'type="checkbox"', 'type="text"']) expect(html).toContain(type);
-    expect(html).toContain('step="1"');
+    for (const type of ['type="email"', 'type="checkbox"', 'type="text"']) expect(html).toContain(type);
+    expect(html).not.toContain('type="number"');
+    expect(html).toContain('inputMode="decimal"');
+    expect(html).toContain('inputMode="numeric"');
     expect(html).not.toContain('type="date"');
     expect(html).not.toContain('type="url"');
     expect(html).toContain('<textarea');
@@ -337,6 +354,32 @@ describe('Wave 5B public ingress proxy route', () => {
     expect((await get('chats')).status).toBe(404);
     globalThis.fetch = upstreamJson({ ...API_FORM_META, fields: [{ name: 'when', label: 'When', type: 'date', required: true }] }) as unknown as typeof fetch;
     expect((await get('forms')).status).toBe(404);
+  });
+
+  it('preserves 429 and 503 from the API on metadata GET with Retry-After', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'https://flows.example.test';
+    globalThis.fetch = (async () => new Response('{}', { status: 429, headers: { 'Retry-After': '30' } })) as typeof fetch;
+    const limited = await get('forms');
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ ok: false, error: 'rate_limited' });
+    expect(limited.headers.get('retry-after')).toBe('30');
+
+    globalThis.fetch = (async () => new Response('{}', { status: 503, headers: { 'Retry-After': '5' } })) as typeof fetch;
+    const down = await get('forms');
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ ok: false, error: 'unavailable' });
+    expect(down.headers.get('retry-after')).toBe('5');
+
+    globalThis.fetch = (async () => new Response('{}', { status: 429 })) as typeof fetch;
+    const noRetry = await get('forms');
+    expect(noRetry.status).toBe(429);
+    expect(noRetry.headers.get('retry-after')).toBeNull();
+
+    for (const status of [429, 503]) {
+      const respond = createWave5bClient({ fetch: (async () => new Response('{}', { status })) as typeof fetch });
+      expect(await respond.loadPublicForm('tok_abcdefgh'), String(status)).toEqual({ status: 'retry' });
+      expect(await respond.loadPublicChat('tok_abcdefgh'), String(status)).toEqual({ status: 'retry' });
+    }
   });
 
   it('hides upstream failures', async () => {

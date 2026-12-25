@@ -158,7 +158,16 @@ export function createPublicHandler(options: PublicHandlerOptions = {}): (reques
         return json(projected.body, projected.status, projected.retryAfter ? { 'Retry-After': projected.retryAfter } : undefined);
       }
 
-      if (!upstream.ok) return unavailable(upstream.status >= 500 ? 502 : 404);
+      if (!upstream.ok) {
+        if (upstream.status === 429 || upstream.status === 503) {
+          const retryAfter = upstream.headers.get('retry-after');
+          const extra = retryAfter && /^\d{1,4}$/.test(retryAfter) ? { 'Retry-After': retryAfter } : undefined;
+          return upstream.status === 429
+            ? json({ ok: false, error: 'rate_limited' }, 429, extra)
+            : json({ ok: false, error: 'unavailable' }, 503, extra);
+        }
+        return unavailable(upstream.status >= 500 ? 502 : 404);
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);

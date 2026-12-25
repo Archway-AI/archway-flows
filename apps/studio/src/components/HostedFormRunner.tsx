@@ -76,10 +76,10 @@ function FieldControl({
       <input
         {...common}
         className="w5b-input"
-        type={field.type === 'email' ? 'email' : field.type === 'string' ? 'text' : 'number'}
+        type={field.type === 'email' ? 'email' : 'text'}
+        inputMode={field.type === 'integer' ? 'numeric' : field.type === 'number' ? 'decimal' : undefined}
         placeholder={field.placeholder}
         value={String(value)}
-        step={field.type === 'number' ? 'any' : field.type === 'integer' ? 1 : undefined}
         onChange={event => onChange(event.target.value)}
       />
     );
