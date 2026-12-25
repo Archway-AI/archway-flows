@@ -203,6 +203,18 @@ test('trim trailing dots in one pass', () => {
   assert.ok(performance.now() - start < 1000);
 });
 
+test('read tokens in one pass', () => {
+  assert.ok(scanRawSecrets({ note: 'received eyJabcdef.ghijkl.mnopqr in header' }).length > 0);
+  assert.ok(scanRawSecrets({ note: 'prefix-eyJabcdef.ghijkl.mnopqr' }).length > 0);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcde.ghijkl.mnopqr' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcdef.ghijk.mnopqr' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcdef.ghijkl.mnopq' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'fooeyJabcdef.ghijkl.mnopqr' }), []);
+  const start = performance.now();
+  assert.deepEqual(scanRawSecrets({ note: 'eyJ-'.repeat(25_000) }), []);
+  assert.ok(performance.now() - start < 1000);
+});
+
 test('plan hash and retained schedule references are validated', () => {
   const desired = buildFlowsConfigEnvelope({ flows: [example] });
   const first = planApply({ flows: [] }, desired);
