@@ -1675,7 +1675,10 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                   childResult = undefined;
                 } else {
                   activeMemo.expansions += 1;
-                  childResult = this.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
+                  const subflowValidator = this.options.allowLegacyPatterns
+                    ? this
+                    : new PureTsFlowValidator({ ...this.options, allowLegacyPatterns: true });
+                  childResult = subflowValidator.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
                   activeMemo.cache.set(memoKey, childResult);
                 }
               }
@@ -2135,7 +2138,7 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             `${path}.outputSchema`,
             patternIssue
               ? formatSchemaPatternIssue(patternIssue)
-              : 'Agent outputSchema must be a valid JSON Schema.',
+              : 'Agent outputSchema uses a JSON Schema keyword that Flows does not support.',
           );
         }
       }

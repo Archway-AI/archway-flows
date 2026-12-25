@@ -307,13 +307,21 @@ impl<'a> Checker<'a> {
             return;
         }
         self.memo.expansions += 1;
+        let child_options = if is_external {
+            ValidateOptions {
+                allow_legacy_patterns: true,
+                ..self.options
+            }
+        } else {
+            self.options
+        };
         let child = validate_definition(
             raw,
             CheckContext {
                 connect_profile_slug: self.connect_profile_slug,
                 schemas: self.schemas,
                 external_subflows: self.external_subflows,
-                options: self.options,
+                options: child_options,
                 depth: self.depth + 1,
                 caller_loop: child_caller_loop,
             },

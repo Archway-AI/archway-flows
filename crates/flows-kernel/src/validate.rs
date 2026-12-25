@@ -3165,7 +3165,7 @@ fn node_config(
                     let message = find_schema_pattern_issue(&schema, 0, "", false)
                         .map(|issue| format_schema_pattern_issue(&issue))
                         .unwrap_or_else(|| {
-                            "Agent outputSchema must be a valid JSON Schema.".to_string()
+                            "Agent outputSchema uses a JSON Schema keyword that Flows does not support.".to_string()
                         });
                     report.error(
                         "INVALID_AGENT",

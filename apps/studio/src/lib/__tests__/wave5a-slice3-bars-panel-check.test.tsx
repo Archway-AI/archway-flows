@@ -1415,5 +1415,12 @@ describe('schema pattern advice in check findings', () => {
         }),
       ).toBe('Open the step and simplify the field pattern, or remove it.');
     }
+    expect(
+      adviceForFinding({
+        rule: 'R08_AGENT_BOUNDS',
+        path: '$.nodes.0.outputSchema',
+        message: 'Agent outputSchema uses a JSON Schema keyword that Flows does not support.',
+      }),
+    ).toBe('Open the step and simplify the output schema to supported JSON Schema fields.');
   });
 });

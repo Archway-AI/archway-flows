@@ -326,3 +326,243 @@ test('new agent, mcp_tool, and human-input schemas reject unanchored patterns wi
     await h.close();
   }
 });
+
+test('stored flows with legacy patterns remain usable as subflows, schedule targets, dry-runs, step tests, and re-published or rolled-forward versions', async (t) => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const legacyApp = h.makeApp({
+      validator: new PureTsFlowValidator({ strict: true, allowLegacyPatterns: true }),
+    });
+    const strictApp = h.makeApp();
+    const relaxedHttpApp = h.makeApp({ strictHttpActivation: false });
+
+    const childSlug = `legacy-child-${randomUUID().slice(0, 8)}`;
+    const childV1Def = formFlow(childSlug, '\\d+', 'Legacy child v1');
+    const createChildV1 = await legacyApp.request('/v1/flows', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ slug: childSlug, title: 'Legacy child v1', definition: childV1Def }),
+    });
+    assert.equal(createChildV1.status, 201, await createChildV1.clone().text());
+    const childV1Body = await createChildV1.json() as Row;
+    const childV1Id: string = childV1Body.latest_version_id ?? childV1Body.version?.id;
+    assert.ok(childV1Id);
+
+    const pubChildV1 = await legacyApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: '{}',
+    });
+    assert.equal(pubChildV1.status, 200, await pubChildV1.clone().text());
+
+    const childV2Def = formFlow(childSlug, '\\d+', 'Legacy child v2');
+    const createChildV2 = await legacyApp.request(`/v1/flows/${childSlug}/versions`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ definition: childV2Def }),
+    });
+    assert.equal(createChildV2.status, 201, await createChildV2.clone().text());
+    const childV2Body = await createChildV2.json() as Row;
+    const childV2Id: string = childV2Body.id ?? childV2Body.version?.id;
+    assert.ok(childV2Id);
+
+    const pubChildV2 = await legacyApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ flow_version_id: childV2Id }),
+    });
+    assert.equal(pubChildV2.status, 200, await pubChildV2.clone().text());
+
+    const childDraftDef = formFlow(childSlug, '\\d+', 'Unpublished legacy draft');
+    const createChildDraft = await legacyApp.request(`/v1/flows/${childSlug}/versions`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ definition: childDraftDef }),
+    });
+    assert.equal(createChildDraft.status, 201, await createChildDraft.clone().text());
+    const childDraftBody = await createChildDraft.json() as Row;
+    const childDraftId: string = childDraftBody.id ?? childDraftBody.version?.id;
+    assert.ok(childDraftId);
+
+    const publishUnpublishedDraft = await strictApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ flow_version_id: childDraftId }),
+    });
+    assert.equal(publishUnpublishedDraft.status, 422);
+
+    const republishActive = await strictApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ flow_version_id: childV2Id }),
+    });
+    assert.equal(republishActive.status, 200, await republishActive.clone().text());
+
+    const rollbackToV1 = await strictApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ flow_version_id: childV1Id }),
+    });
+    assert.equal(rollbackToV1.status, 200, await rollbackToV1.clone().text());
+
+    const rollForwardToV2 = await strictApp.request(`/v1/flows/${childSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ flow_version_id: childV2Id }),
+    });
+    assert.equal(rollForwardToV2.status, 200, await rollForwardToV2.clone().text());
+
+    const parentSlug = `parent-caller-${randomUUID().slice(0, 8)}`;
+    const parentDef: Row = {
+      schema: 'archway.flows.definition.v1',
+      slug: parentSlug,
+      title: 'Parent calling legacy subflow',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        { id: 'call_child', type: 'subflow', flowSlug: childSlug, flowVersionId: childV2Id },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'call_child' }],
+    };
+
+    const saveParent = await strictApp.request('/v1/flows', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ slug: parentSlug, title: 'Parent calling legacy subflow', definition: parentDef }),
+    });
+    assert.equal(saveParent.status, 201, await saveParent.clone().text());
+
+    const publishParent = await strictApp.request(`/v1/flows/${parentSlug}/publish`, {
+      method: 'POST',
+      headers: h.headers,
+      body: '{}',
+    });
+    assert.equal(publishParent.status, 200, await publishParent.clone().text());
+
+    const applyParentAndSchedule = await strictApp.request('/v1/config/apply', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({
+        dry_run: true,
+        config: {
+          schema: 'archway.flows.config.v1',
+          schema_version: '1',
+          resources: {
+            flows: [parentDef],
+            schedules: [
+              {
+                slug: `sched-${randomUUID().slice(0, 8)}`,
+                flowSlug: childSlug,
+                cron: '0 3 * * *',
+                timezone: 'UTC',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    assert.equal(applyParentAndSchedule.status, 200, await applyParentAndSchedule.clone().text());
+    const applyJson = await applyParentAndSchedule.json() as Row;
+    assert.equal(applyJson.ok, true);
+
+    const dryRunLive = await strictApp.request(`/v1/flows/${childSlug}/simulate`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ triggerPayload: { fields: { code: '12345' } } }),
+    });
+    assert.equal(dryRunLive.status, 200, await dryRunLive.clone().text());
+    const dryRunJson = await dryRunLive.json() as Row;
+    assert.equal(dryRunJson.ok, true, JSON.stringify(dryRunJson));
+
+    const testStepStored = await strictApp.request(`/v1/flows/${childSlug}/test-step`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({ nodeId: 'done', triggerPayload: { fields: { code: '12345' } } }),
+    });
+    assert.equal(testStepStored.status, 200, await testStepStored.clone().text());
+    const testStepStoredJson = await testStepStored.json() as Row;
+    assert.equal(testStepStoredJson.ok, true, JSON.stringify(testStepStoredJson));
+
+    const testStepUnsaved = await strictApp.request(`/v1/flows/${childSlug}/test-step`, {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({
+        nodeId: 'done',
+        definition: formFlow(childSlug, '\\d+', 'Unsaved legacy edit'),
+        triggerPayload: { fields: { code: '12345' } },
+      }),
+    });
+    const testStepUnsavedJson = await testStepUnsaved.json() as Row;
+    assert.equal(testStepUnsavedJson.ok, false, JSON.stringify(testStepUnsavedJson));
+
+    const relaxedNewSlug = `relaxed-new-${randomUUID().slice(0, 8)}`;
+    const relaxedCreateBad = await relaxedHttpApp.request('/v1/flows', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({
+        slug: relaxedNewSlug,
+        title: 'Relaxed new bad',
+        definition: formFlow(relaxedNewSlug, '\\d+', 'Relaxed new bad'),
+      }),
+    });
+    assert.equal(relaxedCreateBad.status, 422);
+    assert.match(await relaxedCreateBad.text(), /`code` must start with \^/);
+
+    const relaxedApplyUnchanged = await relaxedHttpApp.request('/v1/config/apply', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({
+        dry_run: true,
+        config: {
+          schema: 'archway.flows.config.v1',
+          schema_version: '1',
+          resources: {
+            flows: [childV2Def],
+            schedules: [
+              {
+                slug: `sched-relaxed-${randomUUID().slice(0, 8)}`,
+                flowSlug: childSlug,
+                cron: '0 4 * * *',
+                timezone: 'UTC',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    assert.equal(relaxedApplyUnchanged.status, 200, await relaxedApplyUnchanged.clone().text());
+
+    const unsupportedAgentSlug = `unsupported-agent-${randomUUID().slice(0, 8)}`;
+    const unsupportedAgent = await strictApp.request('/v1/flows', {
+      method: 'POST',
+      headers: h.headers,
+      body: JSON.stringify({
+        slug: unsupportedAgentSlug,
+        title: 'Unsupported agent schema',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: unsupportedAgentSlug,
+          title: 'Unsupported agent schema',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'start', type: 'manual' },
+          nodes: [
+            {
+              id: 'ai',
+              type: 'agent',
+              allowedTools: ['read'],
+              maxSteps: 2,
+              timeoutMs: 1000,
+              outputSchema: { anyOf: [{ type: 'string' }] },
+            },
+          ],
+          edges: [{ from: 'start', port: 'out', to: 'ai' }],
+        },
+      }),
+    });
+    assert.equal(unsupportedAgent.status, 422);
+    assert.match(await unsupportedAgent.text(), /Agent outputSchema uses a JSON Schema keyword that Flows does not support\./);
+  } finally {
+    await h.close();
+  }
+});
