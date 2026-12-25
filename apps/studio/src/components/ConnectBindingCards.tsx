@@ -79,6 +79,16 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     }
   }, [api]);
 
+  const reloadBindings = useCallback(async (): Promise<void> => {
+    try {
+      const fresh = await api.listBindings();
+      setBindings(fresh);
+      setConfirmDelete(current => (current && !fresh.some(b => b.profileSlug === current) ? null : current));
+    } catch {
+      return;
+    }
+  }, [api]);
+
   useEffect(() => {
     if (!initialBindings) void refresh();
   }, [initialBindings, refresh]);
@@ -86,21 +96,32 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const save = async (): Promise<void> => {
     if (!editor || saving) return;
     const session = editorSessionRef.current;
+    const mode = editor.mode;
+    const slug = editor.draft.profileSlug.trim();
     setSaving(true);
     const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
-    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, editor.mode === 'add' ? bindings : undefined);
+    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, mode === 'add' ? bindings : undefined);
     setSaving(false);
     if (outcome.ok) {
       setBindings(current => upsertBinding(current, outcome.binding));
       clearCardError(outcome.binding.profileSlug);
+      if (mode === 'add') setError(null);
       if (editorSessionRef.current === session) {
         setEditor(null);
         setEditorErrors({});
       }
       return;
     }
+    const message = outcome.message ?? Object.values(outcome.errors)[0] ?? 'Could not save the binding.';
     if (editorSessionRef.current === session) {
       setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
+    } else if (mode === 'edit' && slug) {
+      setCardError(slug, message);
+    } else {
+      setError(message);
+    }
+    if (outcome.status === 408) {
+      void reloadBindings();
     }
   };
 
@@ -117,6 +138,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       } else {
         setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
         setCardError(binding.profileSlug, outcome.message ?? 'Could not update the binding.');
+        if (outcome.status === 408) {
+          void reloadBindings();
+        }
       }
     } finally {
       setToggling(current => {
@@ -152,6 +176,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       clearCardError(profileSlug);
     } catch (caught) {
       setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
+      if (caught instanceof Wave5bApiError && caught.status === 408) {
+        void reloadBindings();
+      }
     } finally {
       setDeleting(current => (current === profileSlug ? null : current));
     }

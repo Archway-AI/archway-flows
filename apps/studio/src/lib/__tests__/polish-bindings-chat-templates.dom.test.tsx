@@ -23,13 +23,16 @@ import { TemplateRows } from '../../app/_components/TemplatesPage';
 import { ConnectBindingCards } from '../../components/ConnectBindingCards';
 import { HostedChatRunner } from '../../components/HostedChatRunner';
 import type { ConnectBinding } from '../connect-bindings';
-import { createWave5bClient, Wave5bApiError } from '../wave5b-api';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createWave5bClient, DEFAULT_WAVE5B_TIMEOUT_MS, safeErrorMessage, Wave5bApiError } from '../wave5b-api';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let active: { root: Root; host: HTMLElement } | null = null;
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   routerPush.mockReset();
   mockDataSource.listFlowSummaries.mockReset();
@@ -351,5 +354,178 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       finishCreate!({ slug: 'vip-hold-copy' });
     });
     expect(routerPush).toHaveBeenCalledWith('/flows/vip-hold-copy?mode=edit');
+  });
+
+  it('waits past 20 s for slow answers under the default client timeout and aborts at 45 s', async () => {
+    vi.useFakeTimers();
+    expect(DEFAULT_WAVE5B_TIMEOUT_MS).toBe(45_000);
+    const slowClient = createWave5bClient({
+      fetch: ((_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(new Response(JSON.stringify({ ok: true, reply: 'Delayed answer.' }), { status: 200 }));
+          }, 20_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        })) as typeof fetch,
+    });
+
+    const slowPromise = slowClient.sendChatMessage('tok_slow', 'sess_slow', 'Hello', 'msg_slow');
+    await vi.advanceTimersByTimeAsync(20_000);
+    await expect(slowPromise).resolves.toEqual({ reply: 'Delayed answer.' });
+
+    const hangingClient = createWave5bClient({
+      fetch: ((_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        })) as typeof fetch,
+    });
+    const hangingPromise = hangingClient.listBindings();
+    const caught = hangingPromise.catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(44_999);
+    let settled = false;
+    void hangingPromise.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(caught).resolves.toMatchObject({ status: 408 });
+  });
+
+  it('shows save failure on the card or above the list after the editor closes', async () => {
+    let failEdit: ((err: unknown) => void) | null = null;
+    const putBinding = vi.fn(() => new Promise<ConnectBinding>((_resolve, reject) => { failEdit = reject; }));
+    const client = {
+      putBinding,
+      listBindings: vi.fn(async () => [binding('alpha', 'Alpha')]),
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards
+        client={client}
+        initialBindings={[binding('alpha', 'Alpha')]}
+        initialEditor={{
+          mode: 'edit',
+          draft: {
+            profileSlug: 'alpha',
+            displayName: 'Alpha Updated',
+            url: 'https://alpha.example.com/mcp',
+            authKind: 'console_oauth',
+            credentialRef: '',
+          },
+        }}
+      />,
+    );
+
+    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      buttonByText(host, 'Cancel').click();
+    });
+    expect(host.querySelector('form.w5b-modal')).toBeNull();
+    await act(async () => {
+      failEdit!(new Wave5bApiError('Could not save Alpha.', 500));
+    });
+    const card = host.querySelector('li.w5b-binding')!;
+    expect(card.textContent).toContain('Could not save Alpha.');
+
+    let failAdd: ((err: unknown) => void) | null = null;
+    putBinding.mockImplementationOnce(() => new Promise<ConnectBinding>((_resolve, reject) => { failAdd = reject; }));
+    await act(async () => {
+      buttonByText(host, 'Add binding').click();
+    });
+    const addForm = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const setInput = (id: string, val: string) => {
+      const el = addForm.querySelector<HTMLInputElement>(`#${id}`)!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      setInput('w5b-binding-slug', 'beta-new');
+      setInput('w5b-binding-name', 'Beta New');
+      setInput('w5b-binding-url', 'https://beta.example.com/mcp');
+    });
+    await act(async () => {
+      addForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      buttonByText(host, 'Cancel').click();
+    });
+    await act(async () => {
+      failAdd!(new Wave5bApiError('Could not add Beta.', 500));
+    });
+    const topAlerts = Array.from(host.querySelectorAll('section.w5b-card > p.w5b-error[role="alert"]'));
+    expect(topAlerts.map(el => el.textContent)).toContain('Could not add Beta.');
+  });
+
+  it('reloads bindings after a 408 timeout from save, toggle, or delete', async () => {
+    const timeoutErr = () => new Wave5bApiError(safeErrorMessage(408), 408);
+    const savedOnServer = binding('alpha', 'Alpha Saved');
+    const toggledOnServer = { ...savedOnServer, enabled: false };
+    const listBindings = vi.fn<() => Promise<ConnectBinding[]>>()
+      .mockResolvedValueOnce([savedOnServer])
+      .mockResolvedValueOnce([toggledOnServer])
+      .mockResolvedValueOnce([]);
+    const putBinding = vi.fn<() => Promise<ConnectBinding>>().mockRejectedValue(timeoutErr());
+    const deleteBinding = vi.fn<() => Promise<void>>().mockRejectedValue(timeoutErr());
+    const client = {
+      listBindings,
+      putBinding,
+      deleteBinding,
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards
+        client={client}
+        initialBindings={[binding('alpha', 'Alpha')]}
+        initialEditor={{
+          mode: 'edit',
+          draft: {
+            profileSlug: 'alpha',
+            displayName: 'Alpha Saved',
+            url: 'https://alpha.example.com/mcp',
+            authKind: 'console_oauth',
+            credentialRef: '',
+          },
+        }}
+      />,
+    );
+
+    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(listBindings).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain('Alpha Saved');
+    expect(host.textContent).toContain(safeErrorMessage(408));
+
+    await act(async () => {
+      buttonByText(host, 'Cancel').click();
+    });
+    await act(async () => {
+      buttonByText(host, 'Disable').click();
+    });
+    expect(listBindings).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('li.w5b-binding')?.getAttribute('data-enabled')).toBe('false');
+    expect(host.querySelector('li.w5b-binding')?.textContent).toContain(safeErrorMessage(408));
+
+    await act(async () => {
+      buttonByText(host, 'Delete').click();
+    });
+    await act(async () => {
+      buttonByText(host, 'Confirm delete').click();
+    });
+    expect(listBindings).toHaveBeenCalledTimes(3);
+    expect(host.querySelectorAll('li.w5b-binding')).toHaveLength(0);
+  });
+
+  it('styles aria-disabled buttons the same as disabled buttons in wave5b.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/wave5b.css'), 'utf8');
+    expect(css).toMatch(/\.w5b-button:disabled,\s*\.w5b-button\[aria-disabled='true'\]\s*\{/);
   });
 });
