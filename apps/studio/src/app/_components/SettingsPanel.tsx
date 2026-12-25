@@ -43,39 +43,39 @@ export function SettingsPanel({
           )}
         </section>
 
-        {(connectConsoleUrl || actionLedgerUrl) && (
-          <section className="studio-settings-card" aria-label="Connected services">
-            <h2>Connected services</h2>
-            <div className="studio-sign-in-actions">
-              {connectConsoleUrl && (
-                <a
-                  className="studio-button whitespace-nowrap"
-                  href={connectConsoleUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Connected accounts
-                </a>
-              )}
-              {actionLedgerUrl && (
-                <a
-                  className="studio-button"
-                  href={actionLedgerUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Open Action Ledger
-                </a>
-              )}
-            </div>
-          </section>
-        )}
+        <section className="studio-settings-card" aria-label="Connected services">
+          <h2>Connected services</h2>
+          <p className="studio-muted">Credentials stay in Archway Connect, and approvals stay in Action Ledger.</p>
+          <div className="studio-sign-in-actions">
+            {connectConsoleUrl && (
+              <a
+                className="studio-button whitespace-nowrap"
+                href={connectConsoleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Connected accounts
+              </a>
+            )}
+            {actionLedgerUrl && (
+              <a
+                className="studio-button"
+                href={actionLedgerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open Action Ledger
+              </a>
+            )}
+          </div>
+        </section>
 
         {apiEnabled && <ConnectBindingCards />}
 
         {frame?.consoleConfigured && frame.signedIn && (
           <section className="studio-settings-card" aria-label="Session">
             <h2>Session</h2>
+            <p className="studio-muted">You stay signed in to Archway Console.</p>
             <form method="post" action="/api/auth/sign-out">
               <button type="submit" className="studio-button">
                 Sign out

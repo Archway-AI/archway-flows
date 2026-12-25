@@ -2173,7 +2173,7 @@ export function FlowsStudioWorkspace({
 
   const controls = editingControls({ editable, jsonDirty, canUndo: canUndo(history), canRedo: canRedo(history) });
   const moreItems: MoreMenuItem[] = [
-    { label: 'Automation settings', onSelect: openFlowSettings },
+    { label: "This automation's settings", onSelect: openFlowSettings },
     { label: 'Tidy up', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled, ...(controls.tidyUp.reason ? { reason: controls.tidyUp.reason } : {}) },
     { label: 'Add note', onSelect: handleAddStickyNote, disabled: controls.addNote.disabled, ...(controls.addNote.reason ? { reason: controls.addNote.reason } : {}) },
     ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
@@ -2683,15 +2683,15 @@ export function FlowsStudioWorkspace({
         ) : (
           <aside
             className="studio-inspector studio-panel nokey"
-            aria-label="Automation settings"
+            aria-label="This automation's settings"
             hidden={showPicker}
             tabIndex={-1}
             onKeyDown={event => handlePanelEscape(event, closeFlowSettings)}
           >
             <div className="studio-panel-header">
-              <h2 tabIndex={-1} data-panel-title>Automation settings</h2>
+              <h2 tabIndex={-1} data-panel-title>This automation&apos;s settings</h2>
               <div className="studio-panel-header-end">
-                                <button type="button" className="studio-icon-button" aria-label="Close automation settings" onClick={closeFlowSettings}>
+                                <button type="button" className="studio-icon-button" aria-label="Close this automation's settings" onClick={closeFlowSettings}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>

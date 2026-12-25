@@ -871,14 +871,15 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
     }
   });
 
-  it('fits App notification in Campaigns in the words box inside the horizontal step pitch', () => {
-    const measured = 157;
+  it('fits the longest channel captions in the words box inside the horizontal step pitch', () => {
+    // Instrument Sans 12px in the browser: "Text message in Campaigns" 154px, "App message in Campaigns" 153.3px.
+    const measured = 154;
     expect(STEP_LABEL_WIDTH).toBeGreaterThanOrEqual(measured);
     const width = Number(rule('.studio-step-words').match(/\n  width: (\d+)px;/)?.[1]);
     expect(width).toBe(STEP_LABEL_WIDTH);
     expect(width).toBeGreaterThanOrEqual(measured);
     expect(LAYER_SPACING_X - width).toBeGreaterThan(0);
     const html = renderStep({ id: 'nudge', type: 'connect_tool', tool: 'campaigns_send_push' });
-    expect(html).toContain('<div class="studio-step-subtitle">App notification in Campaigns</div>');
+    expect(html).toContain('<div class="studio-step-subtitle">App message in Campaigns</div>');
   });
 });

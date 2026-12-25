@@ -137,7 +137,7 @@ function startSubtitle(def: Record<string, unknown>, nodeType: string): string {
 const CHANNEL_LABELS: Record<MessageChannel, string> = {
   email: 'Email',
   text: 'Text message',
-  push: 'App notification',
+  push: 'App message',
 };
 
 export function detectMessageChannel(toolName: string): MessageChannel | undefined {

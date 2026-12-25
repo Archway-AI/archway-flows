@@ -206,6 +206,16 @@ describe('title bar slots from one action list', () => {
     expect(html.match(/class="studio-editor-bar nokey"/g)).toHaveLength(1);
   });
 
+  it('draws Edit outlined and Publish filled', () => {
+    const viewing = renderWorkspace(demoFlow());
+    const editing = renderWorkspace(demoFlow(), { mode: 'edit' });
+    const button = (html: string, label: string) => html.match(new RegExp(`<button[^>]*>${label}</button>`))?.[0] ?? '';
+    expect(button(viewing, 'Edit')).not.toContain('studio-primary');
+    expect(button(editing, 'Publish')).toContain('studio-primary');
+    expect(viewing).toContain('data-outline-primary');
+    expect(editing).not.toContain('data-outline-primary');
+  });
+
   it('shows the title and the same actions in the editor bar without the frame', () => {
     const viewing = renderWorkspace(demoFlow());
     expect(viewing).toContain('<h1 class="studio-editor-title">Tag big orders</h1>');
@@ -277,8 +287,8 @@ describe('the 44px editor bar', () => {
   it('keeps Flow settings, Tidy up, Add note, Import and GitOps in More', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const more = workspace.slice(workspace.indexOf('const moreItems: MoreMenuItem[] = ['), workspace.indexOf('];', workspace.indexOf('const moreItems')));
-    const labels = [...more.matchAll(/label: '([^']+)'/g)].map(match => match[1]);
-    expect(labels).toEqual(['Automation settings', 'Tidy up', 'Add note', 'Import', 'GitOps']);
+    const labels = [...more.matchAll(/label: (?:'([^']+)'|"([^"]+)")/g)].map(match => match[1] ?? match[2]);
+    expect(labels).toEqual(["This automation's settings", 'Tidy up', 'Add note', 'Import', 'GitOps']);
   });
 
   it('removes the right rail, the bottom test buttons and the old validity pill', () => {
@@ -354,7 +364,7 @@ describe('the 400px floating panel', () => {
   it('shows one panel at a time: step, start, Check, note or settings', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const chain = workspace.slice(workspace.indexOf('{showInlineCopilot ? ('), workspace.indexOf('</>)}'));
-    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="Automation settings"'].map(token => chain.indexOf(token));
+    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="This automation\'s settings"'].map(token => chain.indexOf(token));
     expect(order.every(index => index > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const openCheck = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
@@ -1255,11 +1265,11 @@ describe('review 41 should-fix 6: advice that fits the error', () => {
     expect(cron.suggestion).toBe('Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.');
     expect(cron.nodeId).toBe('start');
     const profile = report.mustFix.find(finding => finding.suggestion.includes('Connect profile'))!;
-    expect(profile.suggestion).toBe('Pick a Connect profile in Automation settings.');
+    expect(profile.suggestion).toBe("Pick a Connect profile in this automation's settings.");
     expect(profile.action).toBe('flow-settings');
     expect(report.mustFix.every(finding => !finding.suggestion.includes('connect each exit'))).toBe(true);
     const html = renderToStaticMarkup(<CheckPanel report={report} stepName={() => 'Start'} onShowStep={() => {}} onOpenSettings={() => {}} onClose={() => {}} />);
-    expect(html).toContain('Open automation settings');
+    expect(html).toContain('Open this automation&#x27;s settings');
   });
 
   it('gives each graph error its own words', () => {
@@ -1379,9 +1389,9 @@ describe('review 41 small items', () => {
     const gitops = renderWorkspace(demoFlow(), { tab: 'gitops' });
     expect(gitops).not.toContain('aria-selected="true"');
     const start = renderWorkspace(demoFlow(), { mode: 'edit', node: 'start' });
-    expect(start).toContain('Open automation settings');
+    expect(start).toContain('Open this automation&#x27;s settings');
     const step = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
-    expect(step).not.toContain('Open automation settings');
+    expect(step).not.toContain('Open this automation&#x27;s settings');
   });
 });
 

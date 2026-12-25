@@ -81,9 +81,9 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   if (rule === 'ACCOUNT_LIST_UNAVAILABLE') return 'Refresh the page or check your connection to check accounts.';
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
-  if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Automation settings.';
-  if (/^\$\.tenant\b/.test(path)) return 'Open Automation settings and fix the tenant settings.';
-  if (/^\$\.errorFlowSlug\b/.test(path)) return 'Open Automation settings and choose an error automation that exists, or clear it.';
+  if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return "Pick a Connect profile in this automation's settings.";
+  if (/^\$\.tenant\b/.test(path)) return "Open this automation's settings and fix the tenant settings.";
+  if (/^\$\.errorFlowSlug\b/.test(path)) return "Open this automation's settings and choose an error automation that exists, or clear it.";
   if (rule.startsWith('R01_')) {
     if (/Edge endpoint does not exist/i.test(message)) return 'Connect the line to a step that exists, or remove the line.';
     if (/Invalid source port/i.test(message)) return 'Reconnect the line to one of the exits this step has.';

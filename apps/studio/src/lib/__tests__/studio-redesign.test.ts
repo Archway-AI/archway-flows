@@ -1445,7 +1445,7 @@ describe('Codex round 6 regressions', () => {
 
   it('keeps Flow settings mounted but hidden while the picker is open so Escape can restore focus', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Automation settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="This automation's settings"\s+hidden=\{showPicker\}/);
     const openPicker = workspace.slice(workspace.indexOf('const openPicker = useCallback('), workspace.indexOf('const tabRef = useRef(tab);'));
     expect(openPicker).not.toContain('setSettingsOpen(false)');
   });
@@ -1553,7 +1553,7 @@ describe('Codex round 7 regressions', () => {
   it('keeps Backspace and Delete inside the sticky note and Flow settings panels', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Sticky note settings"\s+hidden=\{showPicker\}/);
-    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Automation settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="This automation's settings"\s+hidden=\{showPicker\}/);
     expect(workspace).not.toMatch(/className="studio-inspector studio-panel" aria-label=/);
   });
 

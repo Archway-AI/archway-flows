@@ -82,7 +82,7 @@ function FindingItem({
             className="studio-button studio-check-show"
             onClick={onOpenSettings}
           >
-            Open automation settings
+            Open this automation&apos;s settings
           </button>
         )}
       </div>

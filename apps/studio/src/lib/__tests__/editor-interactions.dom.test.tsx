@@ -320,11 +320,11 @@ describe('review 41 item 8: panel title focus and return', () => {
   it('Flow settings takes focus to its title and Escape returns it to More', async () => {
     const { host } = await mount(loopFlow());
     await openMore(host);
-    await click(menuItem(host, 'Automation settings'));
-    await expectTitleFocus(host, 'Automation settings');
+    await click(menuItem(host, "This automation's settings"));
+    await expectTitleFocus(host, "This automation's settings");
     await press('Escape');
     await settle();
-    expect(panelTitle(host)).not.toBe('Automation settings');
+    expect(panelTitle(host)).not.toBe("This automation's settings");
     expect(document.activeElement).toBe(host.querySelector('.studio-more-button'));
   });
 

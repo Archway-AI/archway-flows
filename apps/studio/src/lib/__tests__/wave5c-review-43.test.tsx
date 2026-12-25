@@ -993,7 +993,7 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     expect(state.stepsNeedingAccount).toEqual([]);
     expect(state.blockingError).toBe('');
     const html = render(state, accounts);
-    expect(html).toContain("AI steps use the automation&#x27;s account. Set it in Automation settings.");
+    expect(html).toContain("AI steps use the automation&#x27;s account. Set it in this automation&#x27;s settings.");
     expect(html).not.toContain('Connected');
     expect(html).not.toContain('<select');
     const applied = applyImportAccounts(definition, maps, accounts, drafts);

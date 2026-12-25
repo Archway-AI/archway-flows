@@ -238,7 +238,7 @@ export function CredentialMappingChecklist({
       )}
       {hasAiNeed && (
         <p className="studio-muted">
-          {"AI steps use the automation's account. Set it in Automation settings."}
+          {"AI steps use the automation's account. Set it in this automation's settings."}
         </p>
       )}
       {hasUnbroughtNeed && (
@@ -809,7 +809,7 @@ export function ImportFlowModal({
           <div>
             <h2 id="studio-import-modal-title">Import an automation or OpenAPI file</h2>
             <p className="studio-muted">
-              Passwords and keys are removed from what you import.
+              Passwords and keys are removed, or the file is refused.
             </p>
           </div>
           <button

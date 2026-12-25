@@ -2059,6 +2059,7 @@ export function NodeInspector({
                 </button>
               </div>
             </div>
+            <p className="studio-help">Passed as input to run(input).</p>
             {codeExprInput ? (
               <ExpressionEditor
                 label="Input payload"
@@ -2275,10 +2276,10 @@ export function NodeInspector({
       />
 
       {isTrigger && onOpenFlowSettings && (
-        <section className="studio-inspector-section" aria-label="Automation settings">
-          <h3>Automation settings</h3>
+        <section className="studio-inspector-section" aria-label="This automation's settings">
+          <h3>This automation&apos;s settings</h3>
           <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
-            Open automation settings
+            Open this automation&apos;s settings
           </button>
         </section>
       )}

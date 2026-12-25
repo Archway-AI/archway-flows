@@ -87,6 +87,7 @@ export function generateUniqueNodeId(base: string, existingIds: Iterable<string>
 
 export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[], connectTools: readonly PinnedConnectToolDescriptor[] = [], onWarning?: (message: string) => void): PaletteItem[] {
   const items: PaletteItem[] = core.map(([category, type, title]) => ({
+    ...(type === 'subflow' ? { searchTerms: category === 'Triggers' ? 'subflow trigger' : 'run subflow' } : {}),
     id: `core:${type}:${category}`,
     title,
     category,
@@ -176,7 +177,7 @@ export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILT
 }
 export function filterNodePalette(items: readonly PaletteItem[], query = '', category?: PaletteCategory | 'All'): PaletteItem[] {
   const search = query.trim().toLocaleLowerCase();
-  return items.filter(item => (!category || category === 'All' || item.category === category) && (!search || `${item.title} ${item.description ?? ''} ${item.type} ${item.toolName ?? ''} ${item.appSlug ?? ''} ${item.category}`.toLocaleLowerCase().includes(search)));
+  return items.filter(item => (!category || category === 'All' || item.category === category) && (!search || `${item.title} ${item.description ?? ''} ${item.type} ${item.toolName ?? ''} ${item.appSlug ?? ''} ${item.category} ${item.searchTerms ?? ''}`.toLocaleLowerCase().includes(search)));
 }
 export function buildTop25ConnectorPaletteItems(): PaletteItem[] {
   return exportTop25ConnectTools().map(tool => ({

@@ -117,6 +117,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
 
   return (
     <div className="studio-page studio-auto">
+      <p className="studio-page-lead">Each copy opens as a draft.</p>
       {!canCreate && <ViewOnlyNote />}
       <div className="studio-auto-filters">
         <ListToolbar>
