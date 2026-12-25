@@ -43,9 +43,13 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [editor, setEditor] = useState(initialEditor ?? null);
   const [editorErrors, setEditorErrors] = useState<Record<string, string>>(initialEditor?.errors ?? {});
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState<string | null>(null);
+  const [testing, setTesting] = useState<ReadonlySet<string>>(() => new Set());
+  const [toggling, setToggling] = useState<ReadonlySet<string>>(() => new Set());
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
-  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, () => setEditor(null));
+  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, () => {
+    if (!saving) setEditor(null);
+  });
 
   const refresh = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -64,7 +68,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   }, [initialBindings, refresh]);
 
   const save = async (): Promise<void> => {
-    if (!editor) return;
+    if (!editor || saving) return;
     setSaving(true);
     const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
     const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, editor.mode === 'add' ? bindings : undefined);
@@ -73,37 +77,62 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       setBindings(current => upsertBinding(current, outcome.binding));
       setEditor(null);
       setEditorErrors({});
+      setError(null);
       return;
     }
     setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
   };
 
   const toggle = async (binding: ConnectBinding): Promise<void> => {
+    if (toggling.has(binding.profileSlug)) return;
     const next = !binding.enabled;
+    setToggling(current => new Set([...current, binding.profileSlug]));
     setBindings(current => setBindingEnabled(current, binding.profileSlug, next));
-    const outcome = await saveBindingFlow(api, draftFromBinding(binding), next);
-    if (outcome.ok) {
-      setBindings(current => upsertBinding(current, outcome.binding));
-    } else {
-      setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
-      setError(outcome.message ?? 'Could not update the binding.');
+    try {
+      const outcome = await saveBindingFlow(api, draftFromBinding(binding), next);
+      if (outcome.ok) {
+        setBindings(current => upsertBinding(current, outcome.binding));
+        setError(null);
+      } else {
+        setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
+        setError(outcome.message ?? 'Could not update the binding.');
+      }
+    } finally {
+      setToggling(current => {
+        const updated = new Set(current);
+        updated.delete(binding.profileSlug);
+        return updated;
+      });
     }
   };
 
   const runTest = async (binding: ConnectBinding): Promise<void> => {
-    setTesting(binding.profileSlug);
-    const result = await testBindingFlow(api, binding.profileSlug);
-    setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
-    setTesting(null);
+    if (testing.has(binding.profileSlug)) return;
+    setTesting(current => new Set([...current, binding.profileSlug]));
+    try {
+      const result = await testBindingFlow(api, binding.profileSlug);
+      setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
+    } finally {
+      setTesting(current => {
+        const updated = new Set(current);
+        updated.delete(binding.profileSlug);
+        return updated;
+      });
+    }
   };
 
   const remove = async (profileSlug: string): Promise<void> => {
+    if (deleting === profileSlug) return;
+    setDeleting(profileSlug);
     try {
       await api.deleteBinding(profileSlug);
       setBindings(current => removeBinding(current, profileSlug));
       setConfirmDelete(null);
+      setError(null);
     } catch (caught) {
       setError(caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
+    } finally {
+      setDeleting(current => (current === profileSlug ? null : current));
     }
   };
 
@@ -165,26 +194,26 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
                 </p>
               )}
               <div className="w5b-actions">
-                <button type="button" className="w5b-button" disabled={testing === binding.profileSlug} onClick={() => void runTest(binding)}>
-                  {testing === binding.profileSlug ? 'Testing' : 'Test connection'}
+                <button type="button" className="w5b-button" disabled={testing.has(binding.profileSlug) || deleting === binding.profileSlug} onClick={() => void runTest(binding)}>
+                  {testing.has(binding.profileSlug) ? 'Testing' : 'Test connection'}
                 </button>
-                <button type="button" className="w5b-button" onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
+                <button type="button" className="w5b-button" disabled={toggling.has(binding.profileSlug) || deleting === binding.profileSlug} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
                   {binding.enabled ? 'Disable' : 'Enable'}
                 </button>
-                <button type="button" className="w5b-button" onClick={() => { setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
+                <button type="button" className="w5b-button" disabled={deleting === binding.profileSlug} onClick={() => { setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
                   Edit
                 </button>
                 {confirmDelete === binding.profileSlug ? (
                   <>
-                    <button type="button" className="w5b-button w5b-button-danger" onClick={() => void remove(binding.profileSlug)}>
-                      Confirm delete
+                    <button type="button" className="w5b-button w5b-button-danger" disabled={deleting === binding.profileSlug} onClick={() => void remove(binding.profileSlug)}>
+                      {deleting === binding.profileSlug ? 'Deleting…' : 'Confirm delete'}
                     </button>
-                    <button type="button" className="w5b-button" onClick={() => setConfirmDelete(null)}>
+                    <button type="button" className="w5b-button" disabled={deleting === binding.profileSlug} onClick={() => setConfirmDelete(null)}>
                       Cancel
                     </button>
                   </>
                 ) : (
-                  <button type="button" className="w5b-button w5b-button-danger" onClick={() => setConfirmDelete(binding.profileSlug)}>
+                  <button type="button" className="w5b-button w5b-button-danger" disabled={deleting === binding.profileSlug} onClick={() => setConfirmDelete(binding.profileSlug)}>
                     Delete
                   </button>
                 )}
@@ -216,13 +245,13 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
             </div>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-name">Display name</label>
-              <input id="w5b-binding-name" className="w5b-input" value={editor.draft.displayName} onChange={event => setDraft({ displayName: event.target.value })} aria-invalid={Boolean(editorErrors.displayName)} />
-              {editorErrors.displayName && <p className="w5b-error" role="alert">{editorErrors.displayName}</p>}
+              <input id="w5b-binding-name" className="w5b-input" value={editor.draft.displayName} onChange={event => setDraft({ displayName: event.target.value })} aria-invalid={Boolean(editorErrors.displayName)} aria-describedby={editorErrors.displayName ? 'w5b-binding-name-error' : undefined} />
+              {editorErrors.displayName && <p id="w5b-binding-name-error" className="w5b-error" role="alert">{editorErrors.displayName}</p>}
             </div>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-url">MCP server URL</label>
-              <input id="w5b-binding-url" className="w5b-input" type="url" placeholder="https://mcp.example.com/mcp" value={editor.draft.url} onChange={event => setDraft({ url: event.target.value })} aria-invalid={Boolean(editorErrors.url)} />
-              {editorErrors.url && <p className="w5b-error" role="alert">{editorErrors.url}</p>}
+              <input id="w5b-binding-url" className="w5b-input" type="url" placeholder="https://mcp.example.com/mcp" value={editor.draft.url} onChange={event => setDraft({ url: event.target.value })} aria-invalid={Boolean(editorErrors.url)} aria-describedby={editorErrors.url ? 'w5b-binding-url-error' : undefined} />
+              {editorErrors.url && <p id="w5b-binding-url-error" className="w5b-error" role="alert">{editorErrors.url}</p>}
             </div>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-auth">Auth kind</label>
@@ -236,15 +265,15 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
             </div>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-ref">Credential reference</label>
-              <input id="w5b-binding-ref" className="w5b-input w5b-mono" placeholder="connect:profile/key" autoComplete="off" spellCheck={false} value={editor.draft.credentialRef} onChange={event => setDraft({ credentialRef: event.target.value })} aria-invalid={Boolean(editorErrors.credentialRef)} />
-              {editorErrors.credentialRef && <p className="w5b-error" role="alert">{editorErrors.credentialRef}</p>}
+              <input id="w5b-binding-ref" className="w5b-input w5b-mono" placeholder="connect:profile/key" autoComplete="off" spellCheck={false} value={editor.draft.credentialRef} onChange={event => setDraft({ credentialRef: event.target.value })} aria-invalid={Boolean(editorErrors.credentialRef)} aria-describedby={editorErrors.credentialRef ? 'w5b-binding-ref-error' : undefined} />
+              {editorErrors.credentialRef && <p id="w5b-binding-ref-error" className="w5b-error" role="alert">{editorErrors.credentialRef}</p>}
             </div>
             {editorErrors.form && <p className="w5b-error" role="alert">{editorErrors.form}</p>}
             <div className="w5b-actions">
               <button type="submit" className="w5b-button w5b-button-primary" disabled={saving}>
                 {saving ? 'Saving' : 'Save binding'}
               </button>
-              <button type="button" className="w5b-button" onClick={() => setEditor(null)}>
+              <button type="button" className="w5b-button" disabled={saving} onClick={() => setEditor(null)}>
                 Cancel
               </button>
             </div>

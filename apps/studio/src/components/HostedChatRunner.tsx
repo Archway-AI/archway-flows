@@ -87,6 +87,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const attempts = useRef(createAttemptTracker());
   const nextId = useRef(initialMessages?.length ?? 0);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
@@ -171,6 +172,10 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
       setDraft(current => current || text);
     } finally {
       setTyping(false);
+      const active = typeof document === 'undefined' ? null : document.activeElement;
+      if (!active || active === document.body || (active instanceof HTMLButtonElement && active.disabled)) {
+        composerRef.current?.focus();
+      }
     }
   };
 
@@ -220,6 +225,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
             Your message
           </label>
           <textarea
+            ref={composerRef}
             id="w5b-chat-input"
             className="w5b-composer-input"
             rows={1}

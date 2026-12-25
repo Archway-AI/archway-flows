@@ -3902,3 +3902,36 @@ test('an inactive login and a disabled step are listed as not required', () => {
   disabled.nodes[1].disabled = true;
   assert.equal(importN8nWorkflow(disabled).credentialMappings.every(m => m.required === false), true);
 });
+
+test('query key checks keep harmless UUIDs, file paths, year slugs, and sibling non-secret key params intact', () => {
+  const secretKey = 'plain_demo_value_987654';
+  const harmlessValues = [
+    '550e8400-e29b-41d4-a716-446655440000',
+    'uploads/2024/invoice-0001.pdf',
+    'summer_collection_2024',
+  ];
+  for (const harmless of harmlessValues) {
+    const paramWf = httpWorkflow({
+      sendQuery: true,
+      queryParameters: { parameters: [{ name: 'key', value: harmless }] },
+    });
+    const urlWf = httpWorkflow({});
+    urlWf.nodes[1].parameters.url = `https://api.partner.test/v1/items?key=${encodeURIComponent(harmless)}`;
+    for (const wf of [paramWf, urlWf]) {
+      const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+      const step = result.definition.nodes.find(n => n.id === 'call');
+      assert.equal(result.credentialMappings.length, 0, harmless);
+      const parsed = new URL(String(step.url));
+      assert.equal(parsed.searchParams.get('key'), harmless, harmless);
+    }
+  }
+
+  const mixedUrlWf = httpWorkflow({});
+  mixedUrlWf.nodes[1].parameters.url = `https://api.partner.test/v1/items?key=size&key=${secretKey}`;
+  const mixed = importN8nWorkflow(mixedUrlWf, { connectProfileSlug: 'acme' });
+  const mixedStep = mixed.definition.nodes.find(n => n.id === 'call');
+  const mixedParsed = new URL(String(mixedStep.url));
+  assert.deepEqual(mixedParsed.searchParams.getAll('key'), ['size']);
+  assert.equal(JSON.stringify(mixed).includes(secretKey), false);
+  assert.equal(mixed.credentialMappings.some(m => m.resolved === false && m.targetFlowNodeId === 'call'), true);
+});

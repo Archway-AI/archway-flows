@@ -83,7 +83,7 @@ export function TemplateRows({
               disabled={copying !== null}
               onClick={() => void copy(template)}
             >
-              Use template
+              {copying === template.slug ? 'Creating…' : 'Use template'}
             </Button>
           )}
         </li>
