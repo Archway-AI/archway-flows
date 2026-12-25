@@ -1140,13 +1140,12 @@ function selectSubflowsForDefinition(
   return out;
 }
 
-async function resolveSubflowSnapshots(
-  client: PoolClient,
+function collectExternalSubflowRefs(
   definition: ObjectValue,
-  depth = 0,
-  resolved: Record<string, ObjectValue> = {},
-): Promise<Record<string, ObjectValue>> {
-  if (depth >= 8) return resolved;
+  out: Array<{ slug: string; versionId: string; pin: string }>,
+  seenPins: Set<string>,
+  resolved: Readonly<Record<string, ObjectValue>>,
+): void {
   const pending: ObjectValue[] = [];
   const collectNodes = (nodes: unknown) => {
     if (!Array.isArray(nodes)) return;
@@ -1165,24 +1164,71 @@ async function resolveSubflowSnapshots(
   for (const node of pending) {
     if (node.type !== 'subflow' || object(node.definition)) continue;
     const ref = resolveExternalSubflowPin(node);
-    if (!ref) continue;
-    if (Object.hasOwn(resolved, ref.pin)) continue;
-    const row = await client.query<{ definition_json: ObjectValue }>(
-      'SELECT v.definition_json FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2',
-      [ref.slug, ref.versionId],
-    );
-    const snapshot = row.rows[0]?.definition_json;
-    if (snapshot && object(snapshot)) {
-      resolved[ref.pin] = snapshot;
-      await resolveSubflowSnapshots(client, snapshot, depth + 1, resolved);
+    if (!ref || Object.hasOwn(resolved, ref.pin) || seenPins.has(ref.pin)) continue;
+    seenPins.add(ref.pin);
+    out.push(ref);
+  }
+}
+
+async function resolveSubflowSnapshotsBatch(
+  client: PoolClient,
+  definitions: readonly ObjectValue[],
+  resolved: Record<string, ObjectValue> = {},
+  startDepth = 0,
+): Promise<Record<string, ObjectValue>> {
+  let frontier: ObjectValue[] = [...definitions];
+  for (let depth = startDepth; depth < 8 && frontier.length > 0; depth++) {
+    const refs: Array<{ slug: string; versionId: string; pin: string }> = [];
+    const seenPins = new Set<string>();
+    for (const def of frontier) {
+      collectExternalSubflowRefs(def, refs, seenPins, resolved);
     }
+    if (refs.length === 0) break;
+    const res = await client.query<{ slug: string; version_id: string; definition_json: ObjectValue }>(
+      `SELECT f.slug, v.id AS version_id, v.definition_json
+       FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)
+       JOIN fl_flows f ON f.slug = u.slug
+       JOIN fl_flow_versions v ON v.org_id = f.org_id AND v.flow_id = f.id AND v.id = u.version_id`,
+      [refs.map(r => r.slug), refs.map(r => r.versionId)],
+    );
+    const nextFrontier: ObjectValue[] = [];
+    for (const row of res.rows) {
+      const snapshot = row.definition_json;
+      if (!snapshot || !object(snapshot)) continue;
+      const pin = `${row.slug}:${row.version_id}`;
+      if (Object.hasOwn(resolved, pin)) continue;
+      resolved[pin] = snapshot;
+      nextFrontier.push(snapshot);
+    }
+    frontier = nextFrontier;
   }
   return resolved;
+}
+
+async function resolveSubflowSnapshots(
+  client: PoolClient,
+  definition: ObjectValue,
+  depth = 0,
+  resolved: Record<string, ObjectValue> = {},
+): Promise<Record<string, ObjectValue>> {
+  return resolveSubflowSnapshotsBatch(client, [definition], resolved, depth);
 }
 async function markVersionStrictHttpV1(client: PoolClient, orgId: string, versionId: string): Promise<void> {
   await client.query(
     'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
     [orgId, STRICT_HTTP_VERSIONS_NAMESPACE, versionId, JSON.stringify({ strict: true })],
+  );
+}
+async function markVersionsStrictHttpV1Batch(client: PoolClient, orgId: string, versionIds: readonly string[]): Promise<void> {
+  const uniqueSorted = [...new Set(versionIds)].sort();
+  if (uniqueSorted.length === 0) return;
+  await client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     SELECT $1,$2,u.key,$3::jsonb,NULL
+     FROM UNNEST($4::text[]) AS u(key)
+     ORDER BY u.key
+     ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
+    [orgId, STRICT_HTTP_VERSIONS_NAMESPACE, JSON.stringify({ strict: true }), uniqueSorted],
   );
 }
 async function hasStrictHttpV1Marker(client: PoolClient, versionId: string): Promise<boolean> {
@@ -1191,6 +1237,15 @@ async function hasStrictHttpV1Marker(client: PoolClient, versionId: string): Pro
     [STRICT_HTTP_VERSIONS_NAMESPACE, versionId],
   );
   return res.rows.length > 0;
+}
+async function loadStrictHttpV1Markers(client: PoolClient, versionIds: readonly string[]): Promise<Set<string>> {
+  const uniqueIds = [...new Set(versionIds)];
+  if (uniqueIds.length === 0) return new Set();
+  const res = await client.query<{ key: string }>(
+    'SELECT key FROM fl_state_kv WHERE namespace=$1 AND key = ANY($2::text[])',
+    [STRICT_HTTP_VERSIONS_NAMESPACE, uniqueIds],
+  );
+  return new Set(res.rows.map(r => r.key));
 }
 async function markVersionActivated(client: PoolClient, orgId: string, versionId: string): Promise<void> {
   await client.query(
@@ -1216,6 +1271,7 @@ async function wasVersionPreviouslyActivated(client: PoolClient, flowId: string,
   return audit.rows.length > 0;
 }
 async function enqueueScheduleOutbox(client: PoolClient, orgId: string, ops: ScheduleSyncPlan): Promise<void> {
+  const entries = new Map<string, string>();
   for (const req of ops.toSync) {
     const key = req.scheduleId;
     const isPoll = req.scheduleId.startsWith(POLL_SCHEDULE_PREFIX);
@@ -1225,22 +1281,27 @@ async function enqueueScheduleOutbox(client: PoolClient, orgId: string, ops: Sch
       (isPoll && actionVer >= 2) ||
       (!isPoll && actionVer >= 3) ||
       definitionRequiresV2Bridge(def, req.subflows);
-    await client.query(
-      'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
-      [orgId, SCHEDULE_OUTBOX_NAMESPACE, key, JSON.stringify({ op: needsV2 ? 'sync_v2' : 'sync', request: req, ownerFlowId: req.flowId, ownerFlowSlug: req.flowSlug })],
+    entries.set(
+      key,
+      JSON.stringify({ op: needsV2 ? 'sync_v2' : 'sync', request: req, ownerFlowId: req.flowId, ownerFlowSlug: req.flowSlug }),
     );
   }
   for (const del of ops.toDelete) {
-    await client.query(
-      'INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at) VALUES ($1,$2,$3,$4,NULL) ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()',
-      [
-        orgId,
-        SCHEDULE_OUTBOX_NAMESPACE,
-        del.scheduleId,
-        JSON.stringify({ op: 'delete', scheduleId: del.scheduleId, ...(del.ownerFlowId ? { ownerFlowId: del.ownerFlowId } : {}) }),
-      ],
+    entries.set(
+      del.scheduleId,
+      JSON.stringify({ op: 'delete', scheduleId: del.scheduleId, ...(del.ownerFlowId ? { ownerFlowId: del.ownerFlowId } : {}) }),
     );
   }
+  if (entries.size === 0) return;
+  const sorted = [...entries.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  await client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     SELECT $1,$2,u.key,u.value_json,NULL
+     FROM UNNEST($3::text[],$4::jsonb[]) AS u(key,value_json)
+     ORDER BY u.key
+     ON CONFLICT (org_id,namespace,key) DO UPDATE SET value_json=EXCLUDED.value_json,expires_at=NULL,updated_at=now()`,
+    [orgId, SCHEDULE_OUTBOX_NAMESPACE, sorted.map(([k]) => k), sorted.map(([, v]) => v)],
+  );
 }
 async function collectOwnedOutboxScheduleIds(
   client: PoolClient,
@@ -1544,43 +1605,76 @@ async function syncSchedules(
   const latest = await client.query<{ snapshot_json: FlowsConfigResources }>('SELECT snapshot_json FROM fl_config_revisions ORDER BY applied_at DESC,id DESC LIMIT 1');
   const previous = new Map((latest.rows[0]?.snapshot_json.schedules ?? []).map(schedule => [schedule.slug, schedule]));
   const rows = await client.query<{ id: string; flow_id: string; flow_version_id: string; schedule_id: string; filter_ast: unknown }>("SELECT id,flow_id,flow_version_id,schedule_id,filter_ast FROM fl_trigger_subscriptions WHERE schedule_id IS NOT NULL AND trigger_kind='schedule' AND enabled=TRUE AND ($1::text IS NULL OR flow_id=$1) ORDER BY id FOR UPDATE", [flowScope ?? null]);
+  const enabledSchedulesBySlug = new Map<string, NonNullable<FlowsConfigResources['schedules']>[number]>();
+  const neededFlowSlugs = new Set<string>();
+  for (const item of schedules) {
+    if (item.enabled === false) continue;
+    if (!enabledSchedulesBySlug.has(item.slug)) enabledSchedulesBySlug.set(item.slug, item);
+    neededFlowSlugs.add(item.flowSlug);
+  }
+  const activeFlowsBySlug = new Map<string, { id: string; slug: string; active_version_id: string; definition_json: ObjectValue }>();
+  if (neededFlowSlugs.size > 0) {
+    const flowsRes = await client.query<{ id: string; slug: string; active_version_id: string; definition_json: ObjectValue }>(
+      "SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug = ANY($1::text[]) AND f.status='active'",
+      [[...neededFlowSlugs]],
+    );
+    for (const flow of flowsRes.rows) {
+      activeFlowsBySlug.set(flow.slug, flow);
+    }
+  }
+  const activeFlowList = [...activeFlowsBySlug.values()];
+  const strictMarkers = !allowDowngrade && activeFlowList.length > 0
+    ? await loadStrictHttpV1Markers(client, activeFlowList.map(f => f.active_version_id))
+    : new Set<string>();
+  const subflowPool = activeFlowList.length > 0
+    ? await resolveSubflowSnapshotsBatch(client, activeFlowList.map(f => f.definition_json))
+    : {};
   const retained = new Set<string>();
-  const activeSlugs = new Set(schedules.filter(item => item.enabled !== false).map(item => item.slug));
+  const activeSlugs = new Set(enabledSchedulesBySlug.keys());
   const toDeleteMap = new Map<string, ScheduleDeleteOp>();
+  const obsoleteSubscriptionIds: string[] = [];
   const toSync: SyncScheduleRequest[] = [];
   for (const row of rows.rows) {
-    const schedule = schedules.find(item => item.slug === row.schedule_id && item.enabled !== false);
-    const flow = schedule ? await client.query<{ id: string; active_version_id: string; definition_json: ObjectValue }>("SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'", [schedule.flowSlug]) : null;
+    const schedule = enabledSchedulesBySlug.get(row.schedule_id);
+    const flow = schedule ? activeFlowsBySlug.get(schedule.flowSlug) : undefined;
     const rowActionVer = object(row.filter_ast) && typeof row.filter_ast.actionVersion === 'number' ? row.filter_ast.actionVersion : 0;
     const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(row.schedule_id) === true;
     let actionVersionCurrent = isSkippedLegacy || rowActionVer === targetActionVersion;
-    if (!actionVersionCurrent && !allowDowngrade && flow?.rows[0]?.active_version_id && rowActionVer >= SCHEDULE_ACTION_VERSION) {
-      const markedStrict = await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id);
-      if (markedStrict) {
+    if (!actionVersionCurrent && !allowDowngrade && flow?.active_version_id && rowActionVer >= SCHEDULE_ACTION_VERSION) {
+      if (strictMarkers.has(flow.active_version_id)) {
         actionVersionCurrent = true;
       } else {
-        const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
-        if (definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows)) {
+        const subflows = selectSubflowsForDefinition(flow.definition_json, subflowPool);
+        if (definitionRequiresV2Bridge(flow.definition_json, subflows)) {
           actionVersionCurrent = true;
         }
       }
     }
-    if (schedule && actionVersionCurrent && flow?.rows[0]?.id === row.flow_id && flow.rows[0].active_version_id === row.flow_version_id && previous.has(schedule.slug) && canonicalizeJson(previous.get(schedule.slug)) === canonicalizeJson(schedule) && !retained.has(schedule.slug)) retained.add(schedule.slug);
+    if (schedule && actionVersionCurrent && flow?.id === row.flow_id && flow.active_version_id === row.flow_version_id && previous.has(schedule.slug) && canonicalizeJson(previous.get(schedule.slug)) === canonicalizeJson(schedule) && !retained.has(schedule.slug)) retained.add(schedule.slug);
     else {
-      await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id=$1', [row.id]);
+      obsoleteSubscriptionIds.push(row.id);
       if (!activeSlugs.has(row.schedule_id)) toDeleteMap.set(row.schedule_id, { scheduleId: row.schedule_id, ownerFlowId: row.flow_id });
     }
   }
+  if (obsoleteSubscriptionIds.length > 0) {
+    await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id = ANY($1::text[])', [obsoleteSubscriptionIds]);
+  }
+  const insertIds: string[] = [];
+  const insertFlowIds: string[] = [];
+  const insertFlowVersionIds: string[] = [];
+  const insertScheduleIds: string[] = [];
+  const insertFilterAsts: string[] = [];
+  const strictVersionsToMark = new Set<string>();
   for (const schedule of schedules) {
     if (schedule.enabled === false || retained.has(schedule.slug)) continue;
-    const flow = await client.query<{ id: string; active_version_id: string; definition_json: ObjectValue }>("SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.slug=$1 AND f.status='active'", [schedule.flowSlug]);
-    if (!flow.rows[0]?.active_version_id) throw new Error('Schedule references an unpublished flow');
-    if (object(flow.rows[0].definition_json.trigger) && flow.rows[0].definition_json.trigger.type === 'poll') {
+    const flow = activeFlowsBySlug.get(schedule.flowSlug);
+    if (!flow?.active_version_id) throw new Error('Schedule references an unpublished flow');
+    if (object(flow.definition_json.trigger) && flow.definition_json.trigger.type === 'poll') {
       throw new Error('Poll flows manage their own poll schedule and cannot attach explicit schedules');
     }
-    const subflows = await resolveSubflowSnapshots(client, flow.rows[0].definition_json);
-    const requiresV2 = definitionRequiresV2Bridge(flow.rows[0].definition_json, subflows, { isScheduleInvocation: true });
-    const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.rows[0].active_version_id));
+    const subflows = selectSubflowsForDefinition(flow.definition_json, subflowPool);
+    const requiresV2 = definitionRequiresV2Bridge(flow.definition_json, subflows, { isScheduleInvocation: true });
+    const alreadyStrict = !allowDowngrade && strictMarkers.has(flow.active_version_id);
     const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(schedule.slug) === true;
     const effectiveRowVersion =
       alreadyStrict
@@ -1590,24 +1684,41 @@ async function syncSchedules(
           : requiresV2
             ? SCHEDULE_ACTION_VERSION
             : targetActionVersion;
-    await client.query("INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'schedule',$5,$6,TRUE)", [randomUUID(), orgId, flow.rows[0].id, flow.rows[0].active_version_id, schedule.slug, JSON.stringify({ actionVersion: effectiveRowVersion })]);
+    insertIds.push(randomUUID());
+    insertFlowIds.push(flow.id);
+    insertFlowVersionIds.push(flow.active_version_id);
+    insertScheduleIds.push(schedule.slug);
+    insertFilterAsts.push(JSON.stringify({ actionVersion: effectiveRowVersion }));
     if (!isSkippedLegacy && (markStrict || requiresV2)) {
-      await markVersionStrictHttpV1(client, orgId, flow.rows[0].active_version_id);
+      strictMarkers.add(flow.active_version_id);
+      strictVersionsToMark.add(flow.active_version_id);
     }
     toSync.push({
       orgId,
       scheduleId: schedule.slug,
-      flowId: flow.rows[0].id,
+      flowId: flow.id,
       flowSlug: schedule.flowSlug,
-      flowVersionId: flow.rows[0].active_version_id,
+      flowVersionId: flow.active_version_id,
       actionVersion: effectiveRowVersion,
       cron: schedule.cron,
       timezone: schedule.timezone,
       ...(schedule.overlapPolicy === undefined ? {} : { overlapPolicy: schedule.overlapPolicy }),
-      definition: flow.rows[0].definition_json,
+      definition: flow.definition_json,
       ...(Object.keys(subflows).length > 0 ? { subflows } : {}),
       enabled: true,
     });
+  }
+  if (insertIds.length > 0) {
+    await client.query(
+      `INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled)
+       SELECT u.id,$1,u.flow_id,u.flow_version_id,'schedule',u.schedule_id,u.filter_ast,TRUE
+       FROM UNNEST($2::text[],$3::text[],$4::text[],$5::text[],$6::jsonb[]) WITH ORDINALITY AS u(id,flow_id,flow_version_id,schedule_id,filter_ast,ord)
+       ORDER BY u.ord`,
+      [orgId, insertIds, insertFlowIds, insertFlowVersionIds, insertScheduleIds, insertFilterAsts],
+    );
+  }
+  if (strictVersionsToMark.size > 0) {
+    await markVersionsStrictHttpV1Batch(client, orgId, [...strictVersionsToMark]);
   }
   return {
     toSync,
@@ -1638,7 +1749,13 @@ async function syncPollSchedules(
     "SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows f JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id WHERE f.status='active' AND ($1::text IS NULL OR f.id=$1) ORDER BY f.slug",
     [flowScope ?? null],
   );
-  const desiredPoll = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; fingerprint: ObjectValue; actionVersion: number; requiresV2: boolean; isSkippedLegacy: boolean; cron?: string; intervalSec?: number; timezone?: string }>();
+  const pollFlows: Array<{
+    flow: { id: string; slug: string; active_version_id: string; definition_json: ObjectValue };
+    scheduleId: string;
+    cron?: string;
+    intervalSec?: number;
+    timezone?: string;
+  }> = [];
   for (const flow of activeFlows.rows) {
     const trig = object(flow.definition_json.trigger) ? flow.definition_json.trigger : null;
     if (!trig || trig.type !== 'poll') continue;
@@ -1647,9 +1764,25 @@ async function syncPollSchedules(
     const intervalSec = typeof trig.intervalSec === 'number' && Number.isSafeInteger(trig.intervalSec) ? trig.intervalSec : undefined;
     if ((cron === undefined) === (intervalSec === undefined)) continue;
     const timezone = typeof trig.timezone === 'string' ? trig.timezone : undefined;
-    const subflows = await resolveSubflowSnapshots(client, flow.definition_json);
+    pollFlows.push({
+      flow,
+      scheduleId,
+      ...(cron !== undefined ? { cron } : {}),
+      ...(intervalSec !== undefined ? { intervalSec } : {}),
+      ...(timezone !== undefined ? { timezone } : {}),
+    });
+  }
+  const subflowPool = pollFlows.length > 0
+    ? await resolveSubflowSnapshotsBatch(client, pollFlows.map(p => p.flow.definition_json))
+    : {};
+  const strictMarkers = !allowDowngrade && pollFlows.length > 0
+    ? await loadStrictHttpV1Markers(client, pollFlows.map(p => p.flow.active_version_id))
+    : new Set<string>();
+  const desiredPoll = new Map<string, { flowId: string; flowSlug: string; versionId: string; definition: ObjectValue; subflows: Record<string, ObjectValue>; fingerprint: ObjectValue; actionVersion: number; requiresV2: boolean; isSkippedLegacy: boolean; cron?: string; intervalSec?: number; timezone?: string }>();
+  for (const { flow, scheduleId, cron, intervalSec, timezone } of pollFlows) {
+    const subflows = selectSubflowsForDefinition(flow.definition_json, subflowPool);
     const requiresV2 = definitionRequiresV2Bridge(flow.definition_json, subflows);
-    const alreadyStrict = !allowDowngrade && (await hasStrictHttpV1Marker(client, flow.active_version_id));
+    const alreadyStrict = !allowDowngrade && strictMarkers.has(flow.active_version_id);
     const isSkippedLegacy = skipLegacyUpgradeScheduleIds?.has(scheduleId) === true;
     const effectiveActionVersion = alreadyStrict
       ? POLL_ACTION_VERSION
@@ -1682,6 +1815,7 @@ async function syncPollSchedules(
   }
   const retained = new Set<string>();
   const toDeleteMap = new Map<string, ScheduleDeleteOp>();
+  const obsoleteSubscriptionIds: string[] = [];
   const toSync: SyncScheduleRequest[] = [];
   for (const row of existingRows.rows) {
     const want = desiredPoll.get(row.schedule_id);
@@ -1703,18 +1837,28 @@ async function syncPollSchedules(
     ) {
       retained.add(row.schedule_id);
     } else {
-      await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id=$1', [row.id]);
+      obsoleteSubscriptionIds.push(row.id);
       if (!want) toDeleteMap.set(row.schedule_id, { scheduleId: row.schedule_id, ownerFlowId: row.flow_id });
     }
   }
+  if (obsoleteSubscriptionIds.length > 0) {
+    await client.query('UPDATE fl_trigger_subscriptions SET enabled=FALSE,updated_at=now() WHERE id = ANY($1::text[])', [obsoleteSubscriptionIds]);
+  }
+  const insertIds: string[] = [];
+  const insertFlowIds: string[] = [];
+  const insertFlowVersionIds: string[] = [];
+  const insertScheduleIds: string[] = [];
+  const insertFilterAsts: string[] = [];
+  const strictVersionsToMark = new Set<string>();
   for (const [scheduleId, want] of desiredPoll.entries()) {
     if (retained.has(scheduleId)) continue;
-    await client.query(
-      "INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled) VALUES ($1,$2,$3,$4,'poll',$5,$6,TRUE)",
-      [randomUUID(), orgId, want.flowId, want.versionId, scheduleId, JSON.stringify(want.fingerprint)],
-    );
+    insertIds.push(randomUUID());
+    insertFlowIds.push(want.flowId);
+    insertFlowVersionIds.push(want.versionId);
+    insertScheduleIds.push(scheduleId);
+    insertFilterAsts.push(JSON.stringify(want.fingerprint));
     if (!want.isSkippedLegacy && ((markStrict && want.actionVersion >= POLL_ACTION_VERSION) || want.requiresV2)) {
-      await markVersionStrictHttpV1(client, orgId, want.versionId);
+      strictVersionsToMark.add(want.versionId);
     }
     toSync.push({
       orgId,
@@ -1730,6 +1874,18 @@ async function syncPollSchedules(
       ...(Object.keys(want.subflows).length > 0 ? { subflows: want.subflows } : {}),
       enabled: true,
     });
+  }
+  if (insertIds.length > 0) {
+    await client.query(
+      `INSERT INTO fl_trigger_subscriptions (id,org_id,flow_id,flow_version_id,trigger_kind,schedule_id,filter_ast,enabled)
+       SELECT u.id,$1,u.flow_id,u.flow_version_id,'poll',u.schedule_id,u.filter_ast,TRUE
+       FROM UNNEST($2::text[],$3::text[],$4::text[],$5::text[],$6::jsonb[]) WITH ORDINALITY AS u(id,flow_id,flow_version_id,schedule_id,filter_ast,ord)
+       ORDER BY u.ord`,
+      [orgId, insertIds, insertFlowIds, insertFlowVersionIds, insertScheduleIds, insertFilterAsts],
+    );
+  }
+  if (strictVersionsToMark.size > 0) {
+    await markVersionsStrictHttpV1Batch(client, orgId, [...strictVersionsToMark]);
   }
   return {
     toSync,
@@ -2808,13 +2964,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   ): Promise<Record<string, ObjectValue>> => {
     const candidates = definitions.filter((def): def is ObjectValue => object(def) && hasExternalSubflowRef(def));
     if (candidates.length === 0) return {};
-    return withOrgTx(deps.pool, orgId, async (client) => {
-      const resolved: Record<string, ObjectValue> = {};
-      for (const def of candidates) {
-        await resolveSubflowSnapshots(client, def, 0, resolved);
-      }
-      return resolved;
-    });
+    return withOrgTx(deps.pool, orgId, (client) => resolveSubflowSnapshotsBatch(client, candidates));
   };
   const validateExternalSubflows = (
     flowValidator: FlowValidatorPort,
@@ -8759,8 +8909,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           return planWithWarnings;
         }
         reconcileFlowSlugs = plan.operations.flatMap(operation => (operation.resource === 'flow' && (operation.action === 'create' || operation.action === 'update') ? [operation.slug] : []));
+        const effectiveFlows: ObjectValue[] = [];
         for (const flow of plan.effective_resources.flows) {
           if (!object(flow)) throw new Error('Invalid effective flow');
+          effectiveFlows.push(flow);
+        }
+        const effectiveSubflowPool = effectiveFlows.length > 0
+          ? await resolveSubflowSnapshotsBatch(client, effectiveFlows)
+          : {};
+        for (const flow of effectiveFlows) {
           const flowSlug = typeof flow.slug === 'string' ? flow.slug : '';
           const isSkippedPoll = flowSlug ? skipLegacyUpgradePollScheduleIds.has(`${POLL_SCHEDULE_PREFIX}${flowSlug}`) : false;
           const isSkippedSchedule = flowSlug
@@ -8768,7 +8925,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 s => object(s) && s.flowSlug === flowSlug && typeof s.slug === 'string' && skipLegacyUpgradeScheduleIds.has(s.slug),
               )
             : false;
-          const flowSubflows = await resolveSubflowSnapshots(client, flow);
+          const flowSubflows = selectSubflowsForDefinition(flow, effectiveSubflowPool);
           const isScheduledTarget = flowSlug
             ? (plan.effective_resources.schedules ?? []).some(s => object(s) && s.enabled !== false && s.flowSlug === flowSlug)
             : false;
@@ -8781,14 +8938,52 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             (strictHttpActivation || flowRequiresV2);
           await publishDefinition(client, identity.orgId, identity.actorId, flow, shouldMarkStrict);
         }
-        for (const flow of plan.effective_resources.flows) {
-          if (!object(flow) || typeof flow.slug !== 'string') throw new Error('Invalid effective flow');
-          const resolved = await resolveErrorFlowId(client, flow.slug, flow);
-          if (!resolved.ok) {
-            errorFlowFailure = { ok: false, conflict: false, code: 'VALIDATION_ERROR', error: resolved.error, findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: `$.resources.flows.${flow.slug}.errorFlowSlug`, message: resolved.error }] };
+        const errorFlowTargetSlugs = new Set<string>();
+        for (const flow of effectiveFlows) {
+          if (typeof flow.slug !== 'string') throw new Error('Invalid effective flow');
+          if (flow.errorFlowSlug === undefined) continue;
+          if (typeof flow.errorFlowSlug !== 'string' || !slugPattern.test(flow.errorFlowSlug) || flow.errorFlowSlug === flow.slug) {
+            break;
+          }
+          errorFlowTargetSlugs.add(flow.errorFlowSlug);
+        }
+        const errorFlowIdByTargetSlug = new Map<string, string>();
+        if (errorFlowTargetSlugs.size > 0) {
+          const targetRes = await client.query<{ slug: string; id: string }>(
+            'SELECT slug, id FROM fl_flows WHERE slug = ANY($1::text[])',
+            [[...errorFlowTargetSlugs]],
+          );
+          for (const row of targetRes.rows) {
+            errorFlowIdByTargetSlug.set(row.slug, row.id);
+          }
+        }
+        const errorFlowUpdates = new Map<string, string | null>();
+        for (const flow of effectiveFlows) {
+          if (typeof flow.slug !== 'string') throw new Error('Invalid effective flow');
+          if (flow.errorFlowSlug === undefined) {
+            errorFlowUpdates.set(flow.slug, null);
+            continue;
+          }
+          if (typeof flow.errorFlowSlug !== 'string' || !slugPattern.test(flow.errorFlowSlug) || flow.errorFlowSlug === flow.slug) {
+            errorFlowFailure = { ok: false, conflict: false, code: 'VALIDATION_ERROR', error: 'invalid_error_flow', findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: `$.resources.flows.${flow.slug}.errorFlowSlug`, message: 'invalid_error_flow' }] };
             throw new Error('ROLLBACK_ERROR_FLOW');
           }
-          await client.query('UPDATE fl_flows SET error_flow_id=$2,updated_at=now() WHERE slug=$1', [flow.slug, resolved.errorFlowId]);
+          const targetId = errorFlowIdByTargetSlug.get(flow.errorFlowSlug);
+          if (!targetId) {
+            errorFlowFailure = { ok: false, conflict: false, code: 'VALIDATION_ERROR', error: 'unknown_error_flow', findings: [{ rule: 'ERROR_FLOW_REF', severity: 'error', path: `$.resources.flows.${flow.slug}.errorFlowSlug`, message: 'unknown_error_flow' }] };
+            throw new Error('ROLLBACK_ERROR_FLOW');
+          }
+          errorFlowUpdates.set(flow.slug, targetId);
+        }
+        if (errorFlowUpdates.size > 0) {
+          const updateEntries = [...errorFlowUpdates.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+          await client.query(
+            `UPDATE fl_flows f
+             SET error_flow_id = u.error_flow_id, updated_at = now()
+             FROM UNNEST($1::text[], $2::text[]) AS u(slug, error_flow_id)
+             WHERE f.slug = u.slug`,
+            [updateEntries.map(([slug]) => slug), updateEntries.map(([, id]) => id)],
+          );
         }
         scheduleOps = await syncSchedules(client, identity.orgId, plan.effective_resources.schedules ?? [], undefined, {
           actionVersion: effectiveScheduleActionVersion,

@@ -1370,12 +1370,16 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   };
   let subflowDiscCalls = 0;
   const repairClient = {
-    async query(sql: string) {
+    async query(sql: string, params?: unknown[]) {
       if (sql.includes('FROM fl_trigger_subscriptions s') && sql.includes("trigger_kind = 'schedule'") && sql.includes('actionVersion')) {
         return { rows: [{ slug: 'parent-with-pinned-child', schedule_id: 'nightly-parent', flow_slug: 'parent-with-pinned-child' }] };
       }
-      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2')) {
-        return { rows: [{ definition_json: childPinnedDef }] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params?.[1]) ? (params[1] as string[]) : [];
+        return {
+          rows: slugs.map((slug, idx) => ({ slug, version_id: versionIds[idx], definition_json: childPinnedDef })),
+        };
       }
       if (sql.includes('FROM fl_flows f') && sql.includes('fl_flow_versions')) {
         return { rows: [{ id: 'f_prune_parent', active_version_id: 'v_prune_parent', slug: 'parent-with-pinned-child', definition_json: parentWithExternalSubflow }] };
@@ -1848,12 +1852,16 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   let pruneRepairSubInserts = 0;
   let pruneRepairOutboxInserts = 0;
   const pruneRepairClient = {
-    async query(sql: string) {
+    async query(sql: string, params?: unknown[]) {
       if (sql.includes('FROM fl_trigger_subscriptions s') && sql.includes('actionVersion')) {
         return { rows: [{ slug: 'parent-with-pinned-child', schedule_id: 'nightly-parent', flow_slug: 'parent-with-pinned-child' }] };
       }
-      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2')) {
-        return { rows: [{ definition_json: childPinnedDef }] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params?.[1]) ? (params[1] as string[]) : [];
+        return {
+          rows: slugs.map((slug, idx) => ({ slug, version_id: versionIds[idx], definition_json: childPinnedDef })),
+        };
       }
       if (sql.includes('FROM fl_flows f') && sql.includes('fl_flow_versions')) {
         return { rows: [{ id: 'f_prune_parent', active_version_id: 'v_prune_parent', slug: 'parent-with-pinned-child', definition_json: parentWithExternalSubflow }] };
@@ -2084,7 +2092,7 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   };
   let conflictStarts = 0;
   const conflictReplayClient = {
-    async query(sql: string) {
+    async query(sql: string, params?: unknown[]) {
       if (sql.includes('FROM fl_runs r JOIN fl_flows f')) {
         return {
           rows: [{
@@ -2105,8 +2113,12 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
           }],
         };
       }
-      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f ON f.org_id=v.org_id AND f.id=v.flow_id WHERE f.slug=$1 AND v.id=$2')) {
-        return { rows: [{ definition_json: externalConflictChildDef }] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params?.[1]) ? (params[1] as string[]) : [];
+        return {
+          rows: slugs.map((slug, idx) => ({ slug, version_id: versionIds[idx], definition_json: externalConflictChildDef })),
+        };
       }
       if (sql.includes('SELECT v.definition_json,f.slug') && sql.includes('FROM fl_flow_versions')) {
         return { rows: [{ definition_json: conflictFlowDef, slug: 'legacy-hdr-conflict' }] };
@@ -2410,8 +2422,8 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
       if (sql.includes('FROM fl_flows f JOIN fl_flow_versions v') && sql.includes("WHERE f.status = 'active'")) {
         return { rows: [] };
       }
-      if (sql.includes('FROM fl_flows f JOIN fl_flow_versions v') && sql.includes('WHERE f.slug=$1')) {
-        return { rows: [{ id: 'f_nightly', active_version_id: 'v_nightly', definition_json: schedFlowDefForPub }] };
+      if (sql.includes('FROM fl_flows f JOIN fl_flow_versions v') && sql.includes('WHERE f.slug = ANY($1::text[])')) {
+        return { rows: [{ id: 'f_nightly', slug: 'nightly-exec-id', active_version_id: 'v_nightly', definition_json: schedFlowDefForPub }] };
       }
       if (sql.includes('FROM fl_flows WHERE slug = $1 FOR UPDATE')) {
         return { rows: [{ id: 'f_nightly', slug: 'nightly-exec-id', title: 'Nightly', description: null, status: 'active', active_version_id: 'v_nightly' }] };
@@ -2420,7 +2432,15 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
         return { rows: [{ id: 'v_nightly', definition_json: schedFlowDefForPub, content_sha256: '0'.repeat(64) }] };
       }
       if (sql.includes('INSERT INTO fl_state_kv') && params?.[1] === '_schedule_outbox') {
-        outboxRows.set(String(params[2]), JSON.parse(String(params[3])) as Record<string, unknown>);
+        if (sql.includes('FROM UNNEST($3::text[],$4::jsonb[])')) {
+          const keys = params[2] as string[];
+          const values = params[3] as string[];
+          for (let i = 0; i < keys.length; i++) {
+            outboxRows.set(String(keys[i]), JSON.parse(String(values[i])) as Record<string, unknown>);
+          }
+        } else {
+          outboxRows.set(String(params[2]), JSON.parse(String(params[3])) as Record<string, unknown>);
+        }
         return { rows: [] };
       }
       if (sql.includes('INSERT INTO fl_state_kv') && params?.[1] === '_schedule_outbox_lease') {
@@ -3078,8 +3098,14 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
   };
   const siblingSubflowClient = {
     async query(sql: string, params?: unknown[]) {
-      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f') && params?.[0] === 'paginated-child' && params?.[1] === 'v_child_1') {
-        return { rows: [{ definition_json: subflowChildV2 }] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params?.[1]) ? (params[1] as string[]) : [];
+        const rows = slugs
+          .map((slug, idx) => ({ slug, version_id: versionIds[idx] }))
+          .filter(r => r.slug === 'paginated-child' && r.version_id === 'v_child_1')
+          .map(r => ({ ...r, definition_json: subflowChildV2 }));
+        return { rows };
       }
       return { rows: [] };
     },
@@ -3126,8 +3152,14 @@ test('discovery fails closed when unavailable, truncated, nested >8 loops, or no
       if (sql.includes('FROM fl_flows WHERE slug=$1 FOR UPDATE')) {
         return { rows: [{ id: 'f_canon', slug: 'canon-parent', title: 'Canon', description: null, status: 'draft', active_version_id: null }] };
       }
-      if (sql.includes('FROM fl_flow_versions v JOIN fl_flows f') && params?.[0] === 'paginated-child' && params?.[1] === 'v_child_1') {
-        return { rows: [{ definition_json: subflowChildV2 }] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params?.[1]) ? (params[1] as string[]) : [];
+        const rows = slugs
+          .map((slug, idx) => ({ slug, version_id: versionIds[idx] }))
+          .filter(r => r.slug === 'paginated-child' && r.version_id === 'v_child_1')
+          .map(r => ({ ...r, definition_json: subflowChildV2 }));
+        return { rows };
       }
       if (sql.includes('INSERT INTO fl_flow_versions')) {
         savedVersionDef = JSON.parse(String(params?.[3] ?? '{}')) as Record<string, unknown>;

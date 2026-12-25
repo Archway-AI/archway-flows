@@ -545,14 +545,24 @@ test('schedule outbox retries after bridge failure even when config diff is empt
         if (row) { row.status = 'active'; row.active_version_id = String(args[3]); }
         return { rows: [] };
       }
-      if (sql.startsWith('SELECT f.id,f.active_version_id,v.definition_json FROM fl_flows')) {
-        const f = flowsTable.get(String(args[0]));
-        return { rows: f && f.active_version_id ? [{ id: f.id, active_version_id: f.active_version_id, definition_json: versionsTable.get(f.active_version_id)!.definition_json }] : [] };
+      if (sql.startsWith('SELECT f.id,f.slug,f.active_version_id,v.definition_json FROM fl_flows') && sql.includes('WHERE f.slug = ANY($1::text[])')) {
+        const slugs = Array.isArray(args[0]) ? (args[0] as string[]) : [];
+        const rows = slugs
+          .map(slug => flowsTable.get(slug))
+          .filter((f): f is { id: string; slug: string; title: string; status: string; active_version_id: string } => Boolean(f && f.status === 'active' && f.active_version_id))
+          .map(f => ({ id: f.id, slug: f.slug, active_version_id: f.active_version_id, definition_json: versionsTable.get(f.active_version_id)!.definition_json }));
+        return { rows };
       }
-      if (sql.startsWith('SELECT v.definition_json FROM fl_flow_versions v JOIN fl_flows f')) {
-        const f = flowsTable.get(String(args[0]));
-        const v = versionsTable.get(String(args[1]));
-        return { rows: f && v && v.flow_id === f.id ? [{ definition_json: v.definition_json }] : [] };
+      if (sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(args[0]) ? (args[0] as string[]) : [];
+        const versionIds = Array.isArray(args[1]) ? (args[1] as string[]) : [];
+        const rows: Array<{ slug: string; version_id: string; definition_json: Record<string, unknown> }> = [];
+        for (let i = 0; i < slugs.length; i++) {
+          const f = flowsTable.get(String(slugs[i]));
+          const v = versionsTable.get(String(versionIds[i]));
+          if (f && v && v.flow_id === f.id) rows.push({ slug: f.slug, version_id: v.id, definition_json: v.definition_json });
+        }
+        return { rows };
       }
       if (sql.startsWith('INSERT INTO fl_state_kv')) {
         if (args[1] === '_schedule_outbox_lease') {
@@ -560,6 +570,18 @@ test('schedule outbox retries after bridge failure even when config diff is empt
           if (kv.has(leaseKey)) return { rows: [], rowCount: 0 };
           kv.set(leaseKey, JSON.parse(String(args[2])));
           return { rows: [{ key: 'lock' }], rowCount: 1 };
+        }
+        if (sql.includes('FROM UNNEST($3::text[],$4::jsonb[])')) {
+          const keys = args[2] as string[];
+          const values = args[3] as string[];
+          for (let i = 0; i < keys.length; i++) kv.set(`${args[1]}:${keys[i]}`, JSON.parse(String(values[i])));
+          return { rows: [], rowCount: keys.length };
+        }
+        if (sql.includes('FROM UNNEST($4::text[])')) {
+          const keys = args[3] as string[];
+          const value = JSON.parse(String(args[2]));
+          for (const key of keys) kv.set(`${args[1]}:${key}`, value);
+          return { rows: [], rowCount: keys.length };
         }
         kv.set(`${args[1]}:${args[2]}`, JSON.parse(String(args[3])));
         return { rows: [], rowCount: 1 };
@@ -571,6 +593,10 @@ test('schedule outbox retries after bridge failure even when config diff is empt
         return { rows: [], rowCount: 0 };
       }
       if (sql.startsWith('SELECT key FROM fl_state_kv')) {
+        if (sql.includes('key = ANY($2::text[])')) {
+          const keys = Array.isArray(args[1]) ? (args[1] as string[]) : [];
+          return { rows: keys.filter(k => kv.has(`${args[0]}:${k}`)).map(key => ({ key })) };
+        }
         const leaseKey = `${args[0]}:lock`;
         const current = kv.get(leaseKey) as { owner?: string } | undefined;
         if (current?.owner === args[1]) return { rows: [{ key: 'lock' }], rowCount: 1 };
