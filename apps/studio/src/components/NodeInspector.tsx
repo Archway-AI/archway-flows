@@ -495,7 +495,7 @@ export function NodeInspector({
               <span>{visibleStepTest?.running ? 'Running step…' : 'Run this step'}</span>
             </button>
             {currentStepResult && (
-              <span className="studio-badge mono">
+              <span className="studio-badge tabular-nums">
                 {currentStepResult.status}, {currentStepResult.durationMs} ms
               </span>
             )}
@@ -1153,7 +1153,7 @@ export function NodeInspector({
             {Array.isArray(node.fields) && (
               <div className="studio-meta-block">
                 <span className="studio-field-label">Form fields</span>
-                <code className="mono">{node.fields.length} configured</code>
+                <span className="tabular-nums">{node.fields.length} configured</span>
               </div>
             )}
             <p className="studio-help">Use a text field for codes and postcodes.</p>

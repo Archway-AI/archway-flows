@@ -1006,14 +1006,14 @@ export function ImportFlowModal({
                 {preview.kind === 'openapi' && preview.ok && (
                   <>
                     <div className="studio-test-meta">
-                      <span className="studio-test-chip mono">{preview.generatedTools} tools</span>
-                      <span className="studio-test-chip mono">{preview.readToolCount} read</span>
-                      <span className="studio-test-chip mono">{preview.writeToolCount} write</span>
+                      <span className="studio-test-chip tabular-nums">{preview.generatedTools} tools</span>
+                      <span className="studio-test-chip tabular-nums">{preview.readToolCount} read</span>
+                      <span className="studio-test-chip tabular-nums">{preview.writeToolCount} write</span>
                       {preview.skippedCount > 0 && (
-                        <span className="studio-test-chip mono">{preview.skippedCount} skipped</span>
+                        <span className="studio-test-chip tabular-nums">{preview.skippedCount} skipped</span>
                       )}
                       {preview.authKind && (
-                        <span className="studio-test-chip mono">auth: {preview.authKind}</span>
+                        <span className="studio-test-chip tabular-nums">auth: {preview.authKind}</span>
                       )}
                     </div>
                     {preview.packDigest && (

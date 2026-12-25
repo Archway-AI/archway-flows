@@ -239,7 +239,7 @@ export function CopilotPanel({
             </span>
             <span className="studio-validation-pill is-ok">
               <Play size={13} aria-hidden="true" />
-              <span className="mono">
+              <span className="tabular-nums">
                 {draft.simulation.steps.length} steps, {draft.simulation.executedExternalWrites} external writes
               </span>
             </span>
