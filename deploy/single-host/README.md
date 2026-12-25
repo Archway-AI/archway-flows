@@ -99,6 +99,21 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studio.service flows-backup.timer
 ```
 
+## Caller Address for Public Forms and Chat
+
+Set the source of the caller address in `/etc/archway-flows/api.env` so that per-address rate limits and per-link reply limits count real callers:
+
+| Host in front of the API | Setting |
+| --- | --- |
+| Cloudflare (proxied) | `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER=cf-connecting-ip`, only when the origin accepts connections from Cloudflare alone |
+| DigitalOcean App Platform | `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER=do-connecting-ip`; `X-Forwarded-For` reflects the ingress server |
+| Nginx or Caddy | `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER=x-real-ip`, with the proxy setting it from `$remote_addr` |
+| Several proxies in a row | `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS=<number of proxies>`; the address is read from the right of `X-Forwarded-For` |
+
+Without either setting the API ignores `cf-connecting-ip`, `x-real-ip` and `x-forwarded-for`, and counts callers by the peer address of the connection.
+
+To forward a verified caller address from a trusted upstream service, set `ARCHWAY_FLOWS_FORWARDED_IP_SECRET` (minimum 32 bytes) in `api.env`. The upstream signs the address into the `x-archway-forwarded-for` and `x-archway-forwarded-signature` headers. During key rotation, add the previous secret to `ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS` (comma-separated).
+
 ## Scaling Workers on One Host
 
 Start additional worker instances with `systemctl enable --now flows-worker@{1..4}` (valid range: `1..=64`). Instance `i` binds its internal HTTP bridge to `127.0.0.1:$((7233 + i))` and shares `/var/lib/archway-flows/blobs` (`2770 flows-worker:flows-blobs`, writable by `flows-api` and `flows-worker`, mounted read-only by `flows-backup`). Point `ARCHWAY_FLOWS_BRIDGE_URL` to `http://127.0.0.1:7234` or a local upstream load balancer across active instances.
