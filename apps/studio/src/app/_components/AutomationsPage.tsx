@@ -138,8 +138,8 @@ function AutomationList({ rows }: { rows: readonly StudioFlowSummary[] }) {
               ? `Nothing${state ? ` in ${state.label}` : ''} matched "${query.trim()}".`
               : state && `Nothing is in ${state.label}.`
           }
-          primaryLabel="Clear filters"
-          onPrimary={() => setParam({ q: '', status: '' })}
+          secondaryLabel="Clear filters"
+          onSecondary={() => setParam({ q: '', status: '' })}
         />
       )}
     </>
@@ -173,7 +173,7 @@ function NoAutomations({
         description="Start from a ready-made template, build one yourself, or import one from n8n."
       >
         <div className="studio-auto-empty-actions">
-          <Link className="studio-button studio-primary" href="/templates">
+          <Link className="studio-button" href="/templates">
             Browse templates
           </Link>
           <Button onClick={() => onStart('empty')}>Start empty</Button>
@@ -245,8 +245,8 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
           icon={<TriangleAlert size={16} />}
           title="Automations could not load"
           description={resource.message}
-          primaryLabel="Try again"
-          onPrimary={retry}
+          secondaryLabel="Try again"
+          onSecondary={retry}
         />
       )}
       {resource.state === 'ready' &&

@@ -2375,7 +2375,7 @@ export function FlowsStudioWorkspace({
                     </button>
                     <button
                       type="button"
-                      className="studio-button studio-primary"
+                      className="studio-button"
                       disabled={!jsonDirty}
                       onClick={handleApplyJson}
                     >

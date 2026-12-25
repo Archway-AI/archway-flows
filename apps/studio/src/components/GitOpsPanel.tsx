@@ -76,7 +76,7 @@ export function GitOpsPanel({ flow, editable, canPublish = editable, mutationBus
       {plan && !plan.ok && <pre className="studio-pre">{JSON.stringify(plan, null, 2)}</pre>}
       {plan?.ok && <><p>Risk: {plan.risk}</p><p className="mono">Plan {plan.plan_hash}</p><p className="mono">{plan.before_content_sha256} → {plan.after_content_sha256}</p><ul>{plan.operations.map(operation => <li key={`${operation.resource}:${operation.slug}`}>{operation.action} {operation.resource} {operation.slug}</li>)}</ul></>}
       {hasDeletes && <p className="studio-error">Destructive deletes must be reviewed and executed via <code>archway-flows apply --prune</code>.</p>}
-      <button type="button" className="studio-button studio-primary whitespace-nowrap" disabled={!editable || mutationBusy || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan</button>
+      <button type="button" className="studio-button whitespace-nowrap" disabled={!editable || mutationBusy || !plan?.ok || hasDeletes} onClick={() => void apply()}>Apply plan</button>
     </section>
   </div>;
 }

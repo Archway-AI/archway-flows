@@ -206,7 +206,7 @@ export function CopilotPanel({
 
         <button
           type="button"
-          className="studio-button studio-primary"
+          className="studio-button"
           disabled={busy || !canAuthor || prompt.trim().length < 3}
           onClick={() => void handleGenerate()}
         >
@@ -276,7 +276,7 @@ export function CopilotPanel({
           <div className="studio-toolbar-group">
             <button
               type="button"
-              className="studio-button studio-primary"
+              className="studio-button"
               disabled={!editable || busy || isStale || hasUnappliedJson}
               onClick={() => {
                 onApply(draft.definition, draft.summary, draftState.sourceFingerprint);

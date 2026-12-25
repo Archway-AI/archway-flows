@@ -1332,7 +1332,7 @@ export function NodeInspector({
                 {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (
                   <button
                     type="button"
-                    className="studio-button studio-primary"
+                    className="studio-button"
                     onClick={() => setConfirmRepinKey(repinKey)}
                   >
                     <span>Re-pin live schema</span>
@@ -1366,7 +1366,7 @@ export function NodeInspector({
                   <div className="studio-toolbar-group">
                     <button
                       type="button"
-                      className="studio-button studio-primary"
+                      className="studio-button"
                       onClick={() => {
                         const nextNode: StudioNode = { ...node, schemaHash: liveMatch.schemaHash };
                         if (nextSideEffects !== null) {

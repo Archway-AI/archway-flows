@@ -41,10 +41,8 @@ export function buildEditorActions(input: EditorActionInput): EditorActionList {
         : {}),
     };
   }
-  return {
-    secondary: [test],
-    ...(input.canEdit ? { primary: { id: 'edit', label: 'Edit', busy: false, onSelect: input.onEdit } } : {}),
-  };
+  const edit: EditorAction = { id: 'edit', label: 'Edit', busy: false, onSelect: input.onEdit };
+  return { secondary: input.canEdit ? [test, edit] : [test] };
 }
 
 function toFrameAction(action: EditorAction): FrameAction {
