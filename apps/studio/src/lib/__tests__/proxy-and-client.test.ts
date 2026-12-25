@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
-import { DELETE, GET, POST } from '../../app/api/flows/[...path]/route';
+import { DELETE, GET, POST, PUT } from '../../app/api/flows/[...path]/route';
 
 describe('FlowsApiClient browser fetch receiver safety', () => {
   const originalFetch = globalThis.fetch;
@@ -189,6 +189,130 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '1';
     expect((await GET(unauth, { params: Promise.resolve({ path: ['v1', 'flows'] }) })).status).toBe(200);
     expect(seenAuth).toEqual(['Bearer caller-oidc-jwt', 'Bearer static-admin-token']);
+  });
+
+  it('allows Wave 5C recent-events, past-run comparison, run bundle, and connected-account routes and rejects wrong methods', async () => {
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
+    const seen: Array<{ url: string; method: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ url: String(input), method: init?.method ?? 'GET' });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const okGetRecent = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/recent-events', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'recent-events'] }) },
+    );
+    expect(okGetRecent.status).toBe(200);
+
+    const okGetBundle = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/runs/run_123/bundle', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'runs', 'run_123', 'bundle'] }) },
+    );
+    expect(okGetBundle.status).toBe(200);
+
+    const okPostShadow = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/shadow-replay', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'shadow-replay'] }) },
+    );
+    expect(okPostShadow.status).toBe(200);
+
+    const badPostRecent = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/recent-events', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'recent-events'] }) },
+    );
+    expect(badPostRecent.status).toBe(403);
+
+    const badGetShadow = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/flows/order-vip/shadow-replay', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'flows', 'order-vip', 'shadow-replay'] }) },
+    );
+    expect(badGetShadow.status).toBe(403);
+
+    const okGetBindings = await GET(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        headers: { host: '127.0.0.1:4102', 'sec-fetch-site': 'same-origin', authorization: 'Bearer caller-token' },
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(okGetBindings.status).toBe(200);
+
+    const okPutBinding = await PUT(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings/crm-main', {
+        method: 'PUT',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings', 'crm-main'] }) },
+    );
+    expect(okPutBinding.status).toBe(200);
+
+    const badPutBindingsNoId = await PUT(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        method: 'PUT',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(badPutBindingsNoId.status).toBe(403);
+
+    const badPostBindings = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(badPostBindings.status).toBe(403);
+
+    expect(seen).toEqual([
+      { url: 'http://127.0.0.1:4101/v1/flows/order-vip/recent-events', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/runs/run_123/bundle', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/flows/order-vip/shadow-replay', method: 'POST' },
+      { url: 'http://127.0.0.1:4101/v1/connect/bindings', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/connect/bindings/crm-main', method: 'PUT' },
+    ]);
   });
 
   it('lets the overlap, analytics and audit routes through and refuses the other methods', async () => {

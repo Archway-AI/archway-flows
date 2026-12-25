@@ -1,7 +1,7 @@
 import { request as httpsRequest } from 'node:https';
 import type { PoolClient } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
-import { isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
+import { auditFlowAccountRequirements, isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
 import { parseAndValidateCallbackUrl, resolveAndAssertPublicAddresses, type CallbackDnsLookup } from './agent-callbacks.js';
 import { canAuthor, recordAuditEvent } from './governance.js';
 import { WorkflowBridgeError } from './starter-http.js';
@@ -114,6 +114,40 @@ async function listBindings(client: PoolClient): Promise<ConnectBindingDescripto
     const stored = parseStoredBinding(row.value_json);
     return stored ? [toDescriptor(row.key, stored)] : [];
   });
+}
+
+export async function findPublishAccountFindings(
+  client: PoolClient,
+  definition: { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown; readonly tenant?: unknown },
+  pubSubflows?: Readonly<Record<string, { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown; readonly tenant?: unknown }>>,
+): Promise<Array<{ rule: string; severity: 'error'; path: string; message: string; stepId: string }>> {
+  const bindings = await listBindings(client);
+  const rows = bindings.map(b => ({ profileSlug: b.profileSlug, enabled: b.enabled, status: b.status, credentialRef: b.credentialRef }));
+  const results: Array<{ rule: string; severity: 'error'; path: string; message: string; stepId: string }> = [];
+  for (const f of auditFlowAccountRequirements(definition, rows).filter(f => f.severity === 'error')) {
+    results.push({
+      rule: 'ACCOUNT_REQUIRED',
+      severity: 'error' as const,
+      path: f.path,
+      message: `Step "${f.title}" needs a connected account.`,
+      stepId: f.nodeId,
+    });
+  }
+  if (pubSubflows) {
+    for (const [pin, sub] of Object.entries(pubSubflows)) {
+      const displaySlug = pin.split(':')[0] ?? pin;
+      for (const f of auditFlowAccountRequirements(sub, rows).filter(f => f.severity === 'error')) {
+        results.push({
+          rule: 'ACCOUNT_REQUIRED',
+          severity: 'error' as const,
+          path: `subflow:${displaySlug}:${f.path}`,
+          message: `Subflow "${displaySlug}" step "${f.title}" needs a connected account.`,
+          stepId: f.nodeId,
+        });
+      }
+    }
+  }
+  return results;
 }
 
 async function writeBinding(client: PoolClient, orgId: string, profileSlug: string, binding: StoredConnectBinding): Promise<void> {

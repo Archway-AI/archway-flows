@@ -124,7 +124,7 @@ import {
 import { TenantRateLimiter } from './rate-limit.js';
 import { REPLAY_SEEDS_NAMESPACE, WAVE4_RESERVED_NAMESPACES, replayWorkflowPrefix, type Wave4Context } from './wave4-context.js';
 import { claimReentry, registerWave4AnalyticsRoutes, releaseReentry } from './wave4-analytics.js';
-import { registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
+import { findPublishAccountFindings, registerWave4ConnectBindingRoutes } from './wave4-connect-bindings.js';
 import { GDPR_RUN_REDACTED_OUTPUT, isGdprRedactedRun, registerWave4ShopifyRoutes } from './wave4-shopify-ingress.js';
 import { EMAIL_INGRESS_MAX_BODY_BYTES, WAVE4_BLOB_UPLOAD_MAX_BYTES, registerWave4BlobAndEmailRoutes } from './wave4-blobs-email.js';
 import { registerWave4RunOpsRoutes } from './wave4-run-ops.js';
@@ -7866,6 +7866,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const pubSubflows = candidate
         ? await loadExternalSubflowsForDefinitions(identity.orgId, [candidate.definition_json])
         : {};
+      if (candidate) {
+        const def = candidate.definition_json;
+        const earlyAccountCheck = await withOrgTx(deps.pool, identity.orgId, async (earlyClient) => {
+          return findPublishAccountFindings(earlyClient, def, pubSubflows);
+        });
+        if (earlyAccountCheck.length > 0) {
+          const stepIds = earlyAccountCheck.map(f => f.stepId);
+          const message = earlyAccountCheck.length === 1
+            ? `${earlyAccountCheck[0]!.message} Connect the account or choose another one.`
+            : `${earlyAccountCheck.length} steps need a connected account before this flow can go live. Connect the accounts or choose other ones.`;
+          return c.json({ ok: false, message, steps: stepIds, findings: earlyAccountCheck }, 422);
+        }
+      }
       const candidateRequiresV2 =
         candidate !== null && definitionRequiresV2Bridge(candidate.definition_json, pubSubflows);
       const isLegacyRollback =
@@ -7935,6 +7948,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
+        const accountFindings = await findPublishAccountFindings(client, version.definition_json, pubSubflows);
+        if (accountFindings.length > 0) {
+          const stepIds = accountFindings.map(f => f.stepId);
+          const message = accountFindings.length === 1
+            ? `${accountFindings[0]!.message} Connect the account or choose another one.`
+            : `${accountFindings.length} steps need a connected account before this flow can go live. Connect the accounts or choose other ones.`;
+          return { findings: { ok: false, message, steps: stepIds, findings: accountFindings } };
+        }
         const pubSubflowCheck = validateExternalSubflows(publishValidator, pubSubflows);
         if (!pubSubflowCheck.ok) return { findings: { ok: false, findings: pubSubflowCheck.findings } };
         const errorFlow = await resolveErrorFlowId(client, flow.rows[0].slug, version.definition_json);

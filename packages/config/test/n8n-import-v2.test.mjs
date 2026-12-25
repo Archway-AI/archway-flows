@@ -3764,3 +3764,141 @@ test('ordinary percent-encoded URLs and percent signs are preserved', () => {
   assert.equal(definition.nodes[0].url, url);
   assert.equal(definition.ui.notes[0].text, content);
 });
+
+const headerParams = (...entries) => ({ sendHeaders: true, headerParameters: { parameters: entries.map(([name, value]) => ({ name, value })) } });
+const typedKey = ['sk', 'live', 'ABCDEFGHIJKLMNOP1234567890'].join('_');
+
+test('a typed-in Authorization header is left out on both fixed and computed addresses', async () => {
+  const fixed = importN8nWorkflow(httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`])), { connectProfileSlug: 'acme' });
+  const dynamicWf = httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`]));
+  dynamicWf.nodes[1].parameters.url = '={{ $json.body.url }}';
+  const computed = importN8nWorkflow(dynamicWf, { connectProfileSlug: 'acme' });
+  for (const result of [fixed, computed]) {
+    const [mapping] = result.credentialMappings;
+    assert.equal(result.credentialMappings.length, 1);
+    assert.equal(mapping.resolved, false);
+    assert.equal(mapping.required, true);
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.equal(JSON.stringify(step.headers ?? {}).includes('$secretRef'), false);
+    assert.equal(scanRawSecrets(result.definition).length, 0);
+    assert.equal(JSON.stringify(result).includes(typedKey), false);
+    await assertParity(result);
+  }
+});
+
+test('a header whose name has spaces is skipped with a warning and keeps no plain secret', () => {
+  const result = importN8nWorkflow(
+    httpWorkflow(headerParams(['X Api Key', typedKey], ['Accept', 'application/json'])),
+    { connectProfileSlug: 'acme' },
+  );
+  const step = result.definition.nodes.find(n => n.id === 'call');
+  assert.equal(step.headers?.['X Api Key'], undefined);
+  assert.equal(step.headers?.Accept, 'application/json');
+  assert.equal(JSON.stringify(result).includes(typedKey), false);
+  assert.equal(result.report.warnings.some(w => w.code === 'N8N_HTTP_INVALID_HEADER_NAME'), true);
+});
+
+test('query, address, and header checks strip space-named keys and secret-like key values while preserving bodies and key=size', () => {
+  const plainKey = 'plain_demo_value_987654';
+  for (const name of ['api key', 'access key', 'private key']) {
+    const paramWf = httpWorkflow({
+      sendQuery: true,
+      queryParameters: { parameters: [{ name, value: plainKey }, { name: 'page', value: '1' }] },
+    });
+    const urlWf = httpWorkflow({});
+    urlWf.nodes[1].parameters.url = `https://api.partner.test/v1/orders?${encodeURIComponent(name)}=${plainKey}&page=1`;
+    const jsonWf = httpWorkflow({
+      sendQuery: true,
+      specifyQuery: 'json',
+      jsonQuery: JSON.stringify({ [name]: plainKey, page: '1' }),
+    });
+    const hdrWf = httpWorkflow(headerParams([name, plainKey], ['Accept', 'application/json']));
+    for (const wf of [paramWf, urlWf, jsonWf, hdrWf]) {
+      const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+      const step = result.definition.nodes.find(n => n.id === 'call');
+      assert.equal(JSON.stringify(step).includes(plainKey), false);
+      assert.equal(JSON.stringify(result).includes(plainKey), false);
+      assert.equal(result.credentialMappings.some(m => m.resolved === false && m.targetFlowNodeId === 'call'), true);
+    }
+  }
+
+  const keyParamWf = httpWorkflow({
+    sendQuery: true,
+    queryParameters: { parameters: [{ name: 'key', value: plainKey }, { name: 'page', value: '1' }] },
+  });
+  const keyUrlWf = httpWorkflow({});
+  keyUrlWf.nodes[1].parameters.url = `https://api.partner.test/v1/orders?key=${plainKey}&page=1`;
+  for (const wf of [keyParamWf, keyUrlWf]) {
+    const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.equal(JSON.stringify(step).includes(plainKey), false);
+    assert.equal(String(step.url).includes('page=1'), true);
+    assert.equal(result.credentialMappings.some(m => m.resolved === false && m.targetFlowNodeId === 'call'), true);
+  }
+
+  const keySizeParamWf = httpWorkflow({
+    sendQuery: true,
+    queryParameters: { parameters: [{ name: 'namespace', value: 'custom' }, { name: 'key', value: 'size' }] },
+  });
+  const keySizeJsonWf = httpWorkflow({
+    sendQuery: true,
+    specifyQuery: 'json',
+    jsonQuery: JSON.stringify({ namespace: 'custom', key: 'size' }),
+  });
+  const keySizeUrlWf = httpWorkflow({});
+  keySizeUrlWf.nodes[1].parameters.url = 'https://api.partner.test/v1/metafields?namespace=custom&key=size';
+  for (const wf of [keySizeParamWf, keySizeJsonWf, keySizeUrlWf]) {
+    const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.equal(String(step.url).includes('key=size'), true);
+    assert.equal(result.credentialMappings.length, 0);
+  }
+
+  const jsonBodyWf = httpWorkflow({
+    method: 'POST',
+    sendBody: true,
+    specifyBody: 'json',
+    jsonBody: JSON.stringify({ Name: 'Laptop 7', 'Access key name': 'main door' }),
+  });
+  const listBodyWf = httpWorkflow({
+    method: 'POST',
+    sendBody: true,
+    bodyParameters: {
+      parameters: [
+        { name: 'Name', value: 'Laptop 7' },
+        { name: 'Access key name', value: 'main door' },
+      ],
+    },
+  });
+  for (const wf of [jsonBodyWf, listBodyWf]) {
+    const result = importN8nWorkflow(wf, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.deepEqual(step.body, { Name: 'Laptop 7', 'Access key name': 'main door' });
+    assert.equal(result.credentialMappings.length, 0);
+  }
+});
+
+test('typed-in keys that cannot go to one header stay unresolved and are never attached to the step', () => {
+  const cases = [
+    httpWorkflow(headerParams(['Authorization', `Bearer ${typedKey}`], ['X-API-Key', typedKey])),
+    httpWorkflow({ sendQuery: true, queryParameters: { parameters: [{ name: 'api_key', value: typedKey }] } }),
+    httpWorkflow(headerParams(['X-API-Key', typedKey]), undefined),
+  ];
+  cases[2].nodes[1].parameters.url = `https://user:${typedKey}@api.example.com/v1/items`;
+  for (const workflow of cases) {
+    const result = importN8nWorkflow(workflow, { connectProfileSlug: 'acme' });
+    const step = result.definition.nodes.find(n => n.id === 'call');
+    assert.ok(result.credentialMappings.length > 0);
+    assert.equal(result.credentialMappings.every(m => m.resolved === false && m.required === true), true);
+    assert.equal(JSON.stringify(step.headers ?? {}).includes('$secretRef'), false);
+    assert.equal(JSON.stringify(result).includes(typedKey), false);
+  }
+});
+
+test('an inactive login and a disabled step are listed as not required', () => {
+  const inactive = importN8nWorkflow(httpWorkflow({}, { httpHeaderAuth: { id: '1', name: 'Old login' } }));
+  assert.deepEqual(inactive.credentialMappings.map(m => [m.required, m.resolved]), [[false, false]]);
+  const disabled = httpWorkflow(bearer, { httpBearerAuth: { id: '9', name: 'Prod token' } });
+  disabled.nodes[1].disabled = true;
+  assert.equal(importN8nWorkflow(disabled).credentialMappings.every(m => m.required === false), true);
+});

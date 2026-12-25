@@ -5,6 +5,7 @@ import {
   type SecretFinding,
 } from '@archwayai/flows-config';
 import type { StudioNode } from './types';
+import { formatLocalDateTime, type LocalTimeOptions } from './local-time';
 
 export type SyntheticTriggerMode = 'webhook' | 'form' | 'poll' | 'manual';
 
@@ -25,6 +26,7 @@ export interface WebhookTriggerDraft {
   readonly bodyText: string;
   readonly headers: readonly WebhookHeaderRow[];
   readonly deliveryId: string;
+  readonly eventType: string;
 }
 
 export interface FormTriggerDraft {
@@ -211,6 +213,7 @@ export function createInitialWebhookDraft(trigger: StudioNode, existingPin?: unk
     bodyText: JSON.stringify(bodyObj, null, 2),
     headers,
     deliveryId,
+    eventType: pinned && typeof pinned.eventType === 'string' ? pinned.eventType : '',
   };
 }
 
@@ -324,6 +327,7 @@ export function buildWebhookTriggerPayload(input: {
   bodyText: string;
   headers: readonly WebhookHeaderRow[];
   deliveryId?: string;
+  eventType?: string;
 }): SyntheticPayloadBuildResult {
   const parsed = parseJsonValue(input.bodyText, 'Webhook body');
   if (!parsed.ok) return parsed;
@@ -347,7 +351,7 @@ export function buildWebhookTriggerPayload(input: {
   const payload: Record<string, unknown> = providerId
     ? {
         provider: providerId,
-        eventType: providerMeta?.sampleEventType ?? 'webhook.event',
+        eventType: (input.eventType ?? '').trim() || providerMeta?.sampleEventType || 'webhook.event',
         ...(deliveryId ? { deliveryId } : {}),
         verified: true,
         receivedAt: new Date().toISOString(),
@@ -448,6 +452,157 @@ export function buildPollTriggerPayload(input: {
   if (cursor) payload.cursor = cursor;
 
   return validateSyntheticTriggerPayload(payload);
+}
+
+export interface RecentEventDraftPatch {
+  readonly mode: SyntheticTriggerMode;
+  readonly webhook?: WebhookTriggerDraft;
+  readonly form?: FormTriggerDraft;
+  readonly poll?: PollTriggerDraft;
+  readonly manual?: ManualTriggerDraft;
+}
+
+export interface RecentEventInput {
+  readonly eventId: string;
+  readonly eventName?: string;
+  readonly topic?: string;
+  readonly shopDomain?: string;
+  readonly shopId?: string;
+  readonly personKey?: string;
+  readonly receivedAt?: string;
+  readonly payload: Record<string, unknown>;
+}
+
+const CONNECTIONS_CONTEXT_KEYS = ['topic', 'shopDomain', 'shopId', 'personKey'] as const;
+
+function connectionsContext(event: RecentEventInput, payload: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of CONNECTIONS_CONTEXT_KEYS) {
+    if (payload[key] !== undefined) continue;
+    const value = event[key];
+    if (typeof value === 'string' && value.trim() !== '') out[key] = value;
+  }
+  return out;
+}
+
+function recentEventEnvelope(event: RecentEventInput): Record<string, unknown> {
+  if (isRecord(event.payload.properties)) {
+    return {
+      ...event.payload,
+      event_id: event.payload.event_id ?? event.eventId,
+      ...(event.payload.eventName === undefined && event.eventName ? { eventName: event.eventName } : {}),
+      ...connectionsContext(event, event.payload),
+    };
+  }
+  return {
+    event_id: event.eventId,
+    ...(event.eventName ? { eventName: event.eventName } : {}),
+    ...connectionsContext(event, {}),
+    properties: event.payload,
+  };
+}
+
+function isWebhookEnvelope(payload: Record<string, unknown>): boolean {
+  if (typeof payload.provider === 'string' && typeof payload.eventType === 'string' && payload.payload !== undefined) return true;
+  return isRecord(payload.headers) && (payload.payload !== undefined || payload.body !== undefined);
+}
+
+function recentEventAsPin(trigger: StudioNode, mode: SyntheticTriggerMode, event: RecentEventInput): Record<string, unknown> {
+  const payload = event.payload;
+  if (mode === 'webhook') {
+    if (isWebhookEnvelope(payload)) return payload;
+    const eventType = event.topic ?? event.eventName;
+    return { payload, ...(eventType ? { eventType } : {}) };
+  }
+  if (mode === 'form') return isRecord(payload.fields) ? payload : { fields: payload };
+  if (mode === 'manual' && trigger.type === 'connections_event') return recentEventEnvelope(event);
+  return payload;
+}
+
+export function applyRecentEventToDrafts(
+  trigger: StudioNode,
+  event: RecentEventInput,
+  currentMode: SyntheticTriggerMode,
+):
+  | { readonly ok: true; readonly patch: RecentEventDraftPatch }
+  | { readonly ok: false; readonly error: string } {
+  const mode = currentMode === 'manual' ? 'manual' : resolveDefaultTriggerMode(trigger);
+  const pin = recentEventAsPin(trigger, mode, event);
+  const checked = validateSyntheticTriggerPayload(pin);
+  if (!checked.ok) return { ok: false, error: `This event was not loaded. ${checked.error}` };
+  if (mode === 'webhook') return { ok: true, patch: { mode, webhook: createInitialWebhookDraft(trigger, pin) } };
+  if (mode === 'form') return { ok: true, patch: { mode, form: createInitialFormDraft(trigger, pin) } };
+  if (mode === 'poll') return { ok: true, patch: { mode, poll: createInitialPollDraft(trigger, pin) } };
+  return { ok: true, patch: { mode, manual: createInitialManualDraft(trigger, pin) } };
+}
+
+const EVENT_NAMES: Readonly<Record<string, string>> = {
+  'orders/create': 'Order created',
+  'orders/paid': 'Order paid',
+  'orders/updated': 'Order updated',
+  'orders/fulfilled': 'Order fulfilled',
+  'orders/partially_fulfilled': 'Order partly fulfilled',
+  'orders/cancelled': 'Order cancelled',
+  'orders/edited': 'Order edited',
+  'refunds/create': 'Refund created',
+  'checkouts/create': 'Checkout started',
+  'checkouts/update': 'Checkout updated',
+  'customers/create': 'Customer created',
+  'customers/update': 'Customer updated',
+  'fulfillments/create': 'Fulfillment created',
+  'inventory_levels/update': 'Stock level changed',
+  'products/create': 'Product created',
+  'products/update': 'Product updated',
+};
+
+function eventTopicKey(name: string): string {
+  return name.trim().toLowerCase().replace(/^shopify[/_.]/, '').replace(/^([a-z]+)_(create|paid|updated?|fulfilled|cancelled|edited)$/, '$1/$2');
+}
+
+export function friendlyEventName(name: string | undefined): string | undefined {
+  const trimmed = name?.trim();
+  if (!trimmed) return undefined;
+  const known = EVENT_NAMES[eventTopicKey(trimmed)];
+  if (known) return known;
+  const words = trimmed.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[/_.\s-]+/).filter(Boolean).join(' ').toLowerCase();
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : undefined;
+}
+
+export function formatRecentEventTimestamp(iso: string, options: LocalTimeOptions = {}): string {
+  return formatLocalDateTime(iso, options);
+}
+
+export function describeRecentEvent(event: { readonly eventName?: string; readonly topic?: string; readonly eventId: string }): string {
+  return friendlyEventName(event.topic) ?? friendlyEventName(event.eventName) ?? 'Event';
+}
+
+export interface RecentEventSummary {
+  readonly eventId: string;
+  readonly name: string;
+  readonly time: string;
+  readonly orderName?: string;
+  readonly label: string;
+}
+
+export function summarizeRecentEvent(
+  event: {
+    readonly eventId: string;
+    readonly eventName?: string;
+    readonly topic?: string;
+    readonly receivedAt?: string;
+    readonly orderName?: string;
+  },
+  options: LocalTimeOptions = {},
+): RecentEventSummary {
+  const name = describeRecentEvent(event);
+  const time = formatLocalDateTime(event.receivedAt, options);
+  return {
+    eventId: event.eventId,
+    name,
+    time,
+    ...(event.orderName ? { orderName: event.orderName } : {}),
+    label: [name, time, event.orderName].filter(Boolean).join(' · '),
+  };
 }
 
 export function buildManualTriggerPayload(input: {

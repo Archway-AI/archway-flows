@@ -1,7 +1,13 @@
 import {
+  applyN8nCredentialMappings,
+  auditFlowAccountRequirements,
   importN8nWorkflow,
   importShopifyFlow,
+  isValidSecretRef,
   scanRawSecrets,
+  type N8nCredentialMapping,
+  type N8nCredentialOverride,
+  type ShopifyFlowImportResult,
 } from '@archwayai/flows-config';
 import {
   generateConnectPackFromOpenApi,
@@ -13,7 +19,8 @@ import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
 import { isSlugConflictError } from './overview';
 import { hasForbiddenKeys } from './trigger-tester';
-import type { StudioDataSource, StudioFlow } from './types';
+import type { StudioDataSource, StudioFlow, StudioNode } from './types';
+import type { ConnectedAccount } from './wave5c-api';
 
 ensureBrowserBuffer();
 
@@ -48,6 +55,73 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly strippedCredentials: number;
   readonly errors: readonly StudioImportIssue[];
   readonly warnings: readonly StudioImportIssue[];
+  readonly liquidTranslations: readonly LiquidTranslationPreviewRow[];
+  readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
+  readonly credentialMappings: readonly N8nCredentialMapping[];
+  readonly graph: ImportGraphPreview | null;
+}
+
+export interface LiquidTranslationPreviewRow {
+  readonly source: string;
+  readonly targetKind: string;
+  readonly target: string;
+  readonly warnings: readonly string[];
+  readonly withheld: boolean;
+}
+
+export interface ImportPlaceholderWarning {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly message: string;
+}
+
+export interface ImportGraphNode {
+  readonly id: string;
+  readonly label: string;
+  readonly type: string;
+  readonly role: 'trigger' | 'step' | 'placeholder';
+  readonly column: number;
+  readonly row: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface ImportGraphEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly port: string;
+  readonly path: string;
+}
+
+export interface ImportGraphPreview {
+  readonly nodes: readonly ImportGraphNode[];
+  readonly edges: readonly ImportGraphEdge[];
+  readonly width: number;
+  readonly height: number;
+  readonly stepCount: number;
+  readonly triggerLabel: string;
+  readonly truncated: boolean;
+}
+
+export const IMPORT_GRAPH_LIMITS = {
+  maxNodes: 60,
+  nodeWidth: 132,
+  nodeHeight: 36,
+  columnGap: 48,
+  rowGap: 16,
+} as const;
+
+export interface CredentialMappingDraft {
+  readonly id: string;
+  readonly connectProfile: string;
+  readonly credentialRef: string;
+}
+
+export interface CredentialMappingRowState {
+  readonly mapping: N8nCredentialMapping;
+  readonly draft: CredentialMappingDraft;
+  readonly error: string;
+  readonly ready: boolean;
 }
 
 export interface StudioOpenApiImportPreview {
@@ -108,6 +182,10 @@ function blockedFlowPreview(
     strippedCredentials: 0,
     errors: [{ code, message }],
     warnings: [],
+    liquidTranslations: [],
+    placeholderWarnings: [],
+    credentialMappings: [],
+    graph: null,
   };
 }
 
@@ -141,12 +219,14 @@ function finalizeFlowImport(
       readonly fallbackNodes: number;
       readonly translatedExpressions: number;
       readonly strippedCredentials: number;
-      readonly warnings: readonly { readonly code: string; readonly message: string }[];
+      readonly warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[];
       readonly validation: {
         readonly ok: boolean;
         readonly findings: readonly { readonly severity: string; readonly rule: string; readonly message: string }[];
       };
     };
+    readonly liquidTranslations?: ShopifyFlowImportResult['liquidTranslations'];
+    readonly credentialMappings?: readonly N8nCredentialMapping[];
   },
 ): StudioFlowImportSuccessOrBlocked {
   const errors: StudioImportIssue[] = [];
@@ -207,7 +287,820 @@ function finalizeFlowImport(
     strippedCredentials: result.report.strippedCredentials,
     errors,
     warnings,
+    liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
+    placeholderWarnings: withoutRawSecrets(
+      collectPlaceholderWarnings(result.definition, result.report.warnings),
+      [],
+    ),
+    credentialMappings: withoutRawSecrets(result.credentialMappings ?? [], []),
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(result.definition), null) : null,
   };
+}
+
+const PLACEHOLDER_DEFAULT_MESSAGE = 'This step could not be brought over and was left empty. Replace it before publishing.';
+const GRAPH_LABEL_CHARS = 18;
+const CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const CONNECT_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function withoutRawSecrets<T>(value: T, fallback: T): T {
+  return scanRawSecrets(value).length === 0 ? value : fallback;
+}
+
+function toLiquidPreviewRow(
+  translation: ShopifyFlowImportResult['liquidTranslations'][number],
+): LiquidTranslationPreviewRow {
+  const row: LiquidTranslationPreviewRow = {
+    source: translation.source,
+    targetKind: translation.targetKind,
+    target: translation.expression ?? translation.jsCode ?? '',
+    warnings: [...translation.warnings],
+    withheld: false,
+  };
+  return withoutRawSecrets(row, {
+    source: '',
+    targetKind: translation.targetKind,
+    target: '',
+    warnings: [],
+    withheld: true,
+  });
+}
+
+function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
+  return node.type === 'noop' && isRecordValue(node.config) && node.config.migrationPlaceholder === true;
+}
+
+function collectPlaceholderWarnings(
+  definition: Record<string, unknown>,
+  warnings: readonly { readonly message: string; readonly nodeId?: string }[],
+): ImportPlaceholderWarning[] {
+  const nodes = Array.isArray(definition.nodes) ? definition.nodes : [];
+  return nodes.flatMap(node => {
+    if (!isRecordValue(node) || typeof node.id !== 'string' || !isMigrationPlaceholder(node)) return [];
+    const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : node.id;
+    const reason = warnings.find(warning => warning.nodeId === node.id);
+    return [{ nodeId: node.id, title, message: reason ? plainImportText(reason.message, PLACEHOLDER_DEFAULT_MESSAGE) : PLACEHOLDER_DEFAULT_MESSAGE }];
+  });
+}
+
+const JARGON_RE = /\bnoops?\b|\bnodes?\b|\bmapped\b|secretRef|\$[A-Za-z_]+|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\bconnect:[a-z]|\bcredentials?\b|\bJSON\b|\bYAML\b|\bAST\b|\bschema\b|\bpayload\b/i;
+
+export function plainImportText(message: string, fallback: string): string {
+  const text = message.trim();
+  return text === '' || JARGON_RE.test(text) ? fallback : text;
+}
+
+const PLAIN_ISSUES: Readonly<Record<string, string>> = {
+  IMPORT_FILE_TOO_LARGE: 'This file is larger than 1 MB, which is too big to bring in.',
+  EMPTY_INPUT: 'Paste or choose a file to see what it brings in.',
+  INVALID_SLUG: 'The short name must start with a letter and use only lowercase letters, numbers and dashes.',
+  INVALID_JSON: 'This file could not be read. Check that you copied all of it.',
+  FORBIDDEN_PROPERTY_KEY: 'This file contains a field that is not allowed, so nothing was brought in.',
+  RAW_SECRET_FORBIDDEN: 'This file contains a password or key. Remove it and try again.',
+  N8N_IMPORT_FAILED: 'This n8n file could not be brought in.',
+  SHOPIFY_IMPORT_FAILED: 'This Shopify Flow file could not be brought in.',
+  OPENAPI_IMPORT_FAILED: 'This API description could not be turned into tools.',
+  IMPORT_VALIDATION_BLOCKED: 'This file has problems that must be fixed before it can become a draft.',
+  INVALID_STUDIO_UI: 'The layout saved in this file could not be used.',
+};
+
+export function describeImportIssue(issue: StudioImportIssue, severity: 'error' | 'warning'): string {
+  const known = PLAIN_ISSUES[issue.code];
+  if (known) return known;
+  return plainImportText(
+    issue.message,
+    severity === 'error' ? 'Something in this file stops it from being brought in.' : 'Part of this file needs a look before you publish.',
+  );
+}
+
+const ARCHWAY_HOST_SUFFIXES = ['archwayai.com'] as const;
+
+export interface ImportReachSummary {
+  readonly hosts: readonly string[];
+  readonly openDestinations: readonly string[];
+  readonly codeSteps: readonly string[];
+}
+
+function stepTitle(node: Record<string, unknown>): string {
+  return typeof node.title === 'string' && node.title.trim() ? node.title.trim() : String(node.id ?? 'Step');
+}
+
+function isArchwayHost(host: string): boolean {
+  return ARCHWAY_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`));
+}
+
+function collectAllNodes(nodes: unknown[]): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  for (const node of nodes) {
+    if (!isRecordValue(node)) continue;
+    result.push(node);
+    if (
+      node.type === 'for_each' &&
+      isRecordValue(node.body) &&
+      Array.isArray(node.body.nodes)
+    ) {
+      result.push(...collectAllNodes(node.body.nodes));
+    }
+  }
+  return result;
+}
+
+export function summarizeImportReach(definition: { readonly nodes?: unknown; readonly trigger?: unknown } | null): ImportReachSummary {
+  const hosts = new Set<string>();
+  const open = new Set<string>();
+  const code = new Set<string>();
+  const rawNodes = definition && Array.isArray(definition.nodes) ? definition.nodes : [];
+  for (const node of collectAllNodes(rawNodes)) {
+    if (node.type === 'http_request') {
+      const host = typeof node.url === 'string' ? hostFromUrl(node.url) : '';
+      if (host === '') open.add(stepTitle(node));
+      else if (!isArchwayHost(host)) hosts.add(host);
+    }
+    const holdsCode = node.type === 'cli' || (node.type === 'code' && typeof node.code === 'string');
+    if (holdsCode) code.add(stepTitle(node));
+  }
+  return { hosts: [...hosts], openDestinations: [...open], codeSteps: [...code] };
+}
+
+function hostFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.hostname.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+function graphLabel(node: Record<string, unknown>, fallback: string): string {
+  const text =
+    typeof node.title === 'string' && node.title.trim()
+      ? node.title.trim()
+      : typeof node.type === 'string' && node.type
+        ? node.type
+        : fallback;
+  const chars = Array.from(text);
+  return chars.length > GRAPH_LABEL_CHARS ? `${chars.slice(0, GRAPH_LABEL_CHARS - 1).join('')}…` : text;
+}
+
+export function buildImportGraphPreview(
+  definition: StudioFlow | Record<string, unknown> | null,
+): ImportGraphPreview | null {
+  if (!definition || !isRecordValue(definition.trigger) || typeof definition.trigger.id !== 'string') return null;
+  const trigger = definition.trigger;
+  const triggerId = definition.trigger.id;
+  const { maxNodes, nodeWidth, nodeHeight, columnGap, rowGap } = IMPORT_GRAPH_LIMITS;
+
+  const steps = new Map<string, Record<string, unknown>>();
+  for (const node of Array.isArray(definition.nodes) ? definition.nodes : []) {
+    if (isRecordValue(node) && typeof node.id === 'string' && node.id !== triggerId && !steps.has(node.id)) {
+      steps.set(node.id, node);
+    }
+  }
+  const known = (id: unknown): id is string => typeof id === 'string' && (id === triggerId || steps.has(id));
+  const edges = (Array.isArray(definition.edges) ? definition.edges : []).flatMap(edge =>
+    isRecordValue(edge) && known(edge.from) && known(edge.to)
+      ? [{ from: edge.from, to: edge.to, port: typeof edge.port === 'string' ? edge.port : 'out' }]
+      : [],
+  );
+  const outgoing = new Map<string, string[]>();
+  for (const edge of edges) {
+    const targets = outgoing.get(edge.from) ?? [];
+    targets.push(edge.to);
+    outgoing.set(edge.from, targets);
+  }
+
+  const preorder = new Map<string, number>([[triggerId, 0]]);
+  const onStack = new Set<string>([triggerId]);
+  const forward = new Map<string, string[]>();
+  const postorder: string[] = [];
+  const stack: { id: string; next: number }[] = [{ id: triggerId, next: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    const targets = outgoing.get(frame.id) ?? [];
+    if (frame.next >= targets.length) {
+      stack.pop();
+      onStack.delete(frame.id);
+      postorder.push(frame.id);
+      continue;
+    }
+    const to = targets[frame.next]!;
+    frame.next += 1;
+    if (onStack.has(to)) continue;
+    const kept = forward.get(frame.id) ?? [];
+    kept.push(to);
+    forward.set(frame.id, kept);
+    if (!preorder.has(to)) {
+      preorder.set(to, preorder.size);
+      onStack.add(to);
+      stack.push({ id: to, next: 0 });
+    }
+  }
+
+  const layer = new Map<string, number>([[triggerId, 0]]);
+  for (const id of postorder.reverse()) {
+    const base = layer.get(id) ?? 0;
+    for (const to of forward.get(id) ?? []) layer.set(to, Math.max(layer.get(to) ?? 0, base + 1));
+  }
+
+  const reachable = [...steps.keys()]
+    .filter(id => preorder.has(id))
+    .sort((a, b) => layer.get(a)! - layer.get(b)! || preorder.get(a)! - preorder.get(b)!);
+  const trailingColumn = reachable.reduce((max, id) => Math.max(max, layer.get(id)!), 0) + 1;
+  const ordered = [...reachable, ...[...steps.keys()].filter(id => !preorder.has(id))];
+  const placedSteps = ordered.slice(0, maxNodes);
+
+  const rowsByColumn = new Map<number, number>();
+  const nodes: ImportGraphNode[] = [];
+  const place = (id: string, raw: Record<string, unknown>, role: ImportGraphNode['role'], column: number) => {
+    const row = rowsByColumn.get(column) ?? 0;
+    rowsByColumn.set(column, row + 1);
+    nodes.push({
+      id,
+      label: graphLabel(raw, id),
+      type: typeof raw.type === 'string' ? raw.type : '',
+      role,
+      column,
+      row,
+      x: column * (nodeWidth + columnGap),
+      y: row * (nodeHeight + rowGap),
+    });
+  };
+  place(triggerId, trigger, 'trigger', 0);
+  for (const id of placedSteps) {
+    const raw = steps.get(id)!;
+    place(id, raw, isMigrationPlaceholder(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
+  }
+
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const graphEdges: ImportGraphEdge[] = edges.flatMap(edge => {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (!from || !to) return [];
+    const x1 = from.x + nodeWidth;
+    const y1 = from.y + nodeHeight / 2;
+    const x2 = to.x;
+    const y2 = to.y + nodeHeight / 2;
+    const bend = Math.max(24, Math.abs(x2 - x1) / 2);
+    return [{ ...edge, path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}` }];
+  });
+
+  const columns = nodes.reduce((max, node) => Math.max(max, node.column), 0) + 1;
+  const rows = Math.max(...rowsByColumn.values());
+  return {
+    nodes,
+    edges: graphEdges,
+    width: columns * nodeWidth + (columns - 1) * columnGap,
+    height: rows * nodeHeight + (rows - 1) * rowGap,
+    stepCount: steps.size,
+    triggerLabel: graphLabel(trigger, triggerId),
+    truncated: ordered.length > placedSteps.length,
+  };
+}
+
+function seedCredentialDraft(mapping: N8nCredentialMapping): CredentialMappingDraft {
+  return {
+    id: mapping.id,
+    connectProfile: mapping.suggestedConnectProfile,
+    credentialRef: mapping.suggestedCredentialRef,
+  };
+}
+
+export function createCredentialMappingDrafts(
+  mappings: readonly N8nCredentialMapping[],
+): Record<string, CredentialMappingDraft> {
+  return Object.fromEntries(mappings.map(mapping => [mapping.id, seedCredentialDraft(mapping)]));
+}
+
+export function syncCredentialRefProfile(
+  draft: CredentialMappingDraft,
+  nextProfile: string,
+): CredentialMappingDraft {
+  const prefix = `connect:${draft.connectProfile}/`;
+  return {
+    ...draft,
+    connectProfile: nextProfile,
+    credentialRef: draft.credentialRef.startsWith(prefix)
+      ? `connect:${nextProfile}/${draft.credentialRef.slice(prefix.length)}`
+      : draft.credentialRef,
+  };
+}
+
+export function validateCredentialMappingDraft(draft: CredentialMappingDraft): string {
+  if (scanRawSecrets(draft).length > 0) return 'Paste a Connect reference, never a raw credential.';
+  const { connectProfile: profile, credentialRef: ref } = draft;
+  if (!CONNECT_PROFILE_RE.test(profile)) {
+    return 'Connect profile must be 2 to 63 lowercase letters, digits, "-" or "_", starting with a letter.';
+  }
+  if (!ref.startsWith('connect:')) return `Use a Connect reference like connect:${profile}/<key>.`;
+  const prefix = `connect:${profile}/`;
+  if (!ref.startsWith(prefix)) return `The reference must start with ${prefix} to match the Connect profile.`;
+  if (!CONNECT_KEY_RE.test(ref.slice(prefix.length)) || !isValidSecretRef(ref)) {
+    return 'The credential key must start with a letter and use only letters, digits, ".", "_" or "-".';
+  }
+  return '';
+}
+
+export function resolveCredentialMappingRows(
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { rows: CredentialMappingRowState[]; ok: boolean; profileConflict: string } {
+  const rows = mappings.map(mapping => {
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    const error = validateCredentialMappingDraft(draft);
+    return { mapping, draft, error, ready: error === '' };
+  });
+  const stepProfiles = new Set(
+    rows
+      .filter(row => row.ready && row.mapping.resolved && row.mapping.targetFlowNodeId !== '')
+      .map(row => row.draft.connectProfile),
+  );
+  const profileConflict =
+    stepProfiles.size > 1
+      ? `A flow uses one Connect profile, but its steps would use ${[...stepProfiles].sort().join(', ')}. Choose the same profile for these credentials.`
+      : '';
+  return { rows, ok: profileConflict === '' && rows.every(row => row.ready), profileConflict };
+}
+
+export function applyCredentialMappingDrafts(
+  definition: StudioFlow,
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { ok: true; definition: StudioFlow } | { ok: false; error: string } {
+  const resolved = resolveCredentialMappingRows(mappings, drafts);
+  if (!resolved.ok) {
+    const invalid = resolved.rows.find(row => !row.ready);
+    return {
+      ok: false,
+      error: invalid ? `${invalid.mapping.n8nNodeName}: ${invalid.error}` : resolved.profileConflict,
+    };
+  }
+  const overrides: N8nCredentialOverride[] = resolved.rows.map(({ mapping, draft }) => ({
+    id: mapping.id,
+    suggestedCredentialRef: mapping.suggestedCredentialRef,
+    targetFlowNodeId: mapping.targetFlowNodeId,
+    resolved: mapping.resolved,
+    connectProfile: draft.connectProfile,
+    credentialKey: draft.credentialRef.slice(draft.credentialRef.indexOf('/') + 1),
+  }));
+  let mapped: Record<string, unknown>;
+  try {
+    mapped = applyN8nCredentialMappings(definition, overrides);
+  } catch (reason) {
+    const message = reason instanceof Error ? reason.message : '';
+    return {
+      ok: false,
+      error: message && scanRawSecrets(message).length === 0 ? message : 'Unable to apply the Connect credential mappings.',
+    };
+  }
+  if (scanRawSecrets(mapped).length > 0 || hasForbiddenKeys(mapped)) {
+    return { ok: false, error: 'The mapped workflow would contain a raw credential, so it was not created.' };
+  }
+  return { ok: true, definition: mapped as unknown as StudioFlow };
+}
+
+export type ImportAccountNeedKind = 'account' | 'unused' | 'ai' | 'unbrought';
+
+export interface ImportAccountNeed {
+  readonly key: string;
+  readonly kind: ImportAccountNeedKind;
+  readonly serviceLabel: string;
+  readonly matchKeys: readonly string[];
+  readonly suggestedProfile: string;
+  readonly mappingIds: readonly string[];
+  readonly steps: readonly ImportAccountStep[];
+  readonly required: boolean;
+}
+
+export interface ImportAccountStep {
+  readonly nodeId: string;
+  readonly title: string;
+}
+
+export interface ImportAccountRow {
+  readonly need: ImportAccountNeed;
+  readonly fits: readonly ConnectedAccount[];
+  readonly others: readonly ConnectedAccount[];
+  readonly chosen: string;
+  readonly connected: boolean;
+  readonly needsSignIn: boolean;
+}
+
+export interface ImportAccountState {
+  readonly rows: readonly ImportAccountRow[];
+  readonly otherNeeds: readonly ImportAccountNeed[];
+  readonly developerRows: readonly CredentialMappingRowState[];
+  readonly stepsNeedingAccount: readonly ImportAccountStep[];
+  readonly blockingError: string;
+  readonly triggerSignInExcluded: boolean;
+}
+
+const GENERIC_CREDENTIAL_RE = /^(http|oauth|oAuth)/;
+const SERVICE_WORD_OVERRIDES: Readonly<Record<string, string>> = { api: 'API', crm: 'CRM', sms: 'SMS', ai: 'AI', openai: 'OpenAI', github: 'GitHub', hubspot: 'HubSpot', mailchimp: 'Mailchimp' };
+
+const squash = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+export function serviceLabelFor(mapping: Pick<N8nCredentialMapping, 'credentialType' | 'credentialName'>): string {
+  if (GENERIC_CREDENTIAL_RE.test(mapping.credentialType)) return mapping.credentialName.trim() || 'Web service';
+  const words = mapping.credentialType
+    .replace(/(?:OAuth2)?Api$/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+    .map(word => SERVICE_WORD_OVERRIDES[word.toLowerCase()] ?? `${word.charAt(0).toUpperCase()}${word.slice(1)}`);
+  return words.join(' ') || mapping.credentialName.trim() || 'Web service';
+}
+
+const AI_STEP_TYPES = new Set(['agent', 'agent_loop', 'llm']);
+
+export type ImportNodeTypes = ReadonlyMap<string, string>;
+
+export function importNodeTypes(definition: { readonly nodes?: unknown; readonly trigger?: unknown } | null | undefined): ImportNodeTypes {
+  const types = new Map<string, string>();
+  const visit = (raw: unknown, depth: number): void => {
+    if (depth > 8 || !raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.id === 'string' && typeof rec.type === 'string') types.set(rec.id, rec.type);
+    const body = rec.body;
+    const list = Array.isArray(body) ? body : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes) ? (body as Record<string, unknown>).nodes as unknown[] : [];
+    for (const child of list) visit(child, depth + 1);
+  };
+  visit(definition?.trigger, 0);
+  if (Array.isArray(definition?.nodes)) for (const node of definition.nodes) visit(node, 0);
+  return types;
+}
+
+function needKindOf(mapping: N8nCredentialMapping, nodeTypes: ImportNodeTypes | undefined): ImportAccountNeedKind {
+  if (!mapping.required) return 'unused';
+  if (mapping.resolved || !nodeTypes) return 'account';
+  const type = nodeTypes.get(mapping.targetFlowNodeId);
+  if (type !== undefined && AI_STEP_TYPES.has(type)) return 'ai';
+  if (type === 'http_request') return 'unbrought';
+  return 'account';
+}
+
+export function groupImportAccountNeeds(
+  mappings: readonly N8nCredentialMapping[],
+  excludeTriggerId?: string,
+  nodeTypes?: ImportNodeTypes,
+): ImportAccountNeed[] {
+  const groups = new Map<string, { kind: ImportAccountNeedKind; items: N8nCredentialMapping[] }>();
+  for (const mapping of mappings) {
+    if (mapping.targetFlowNodeId === '') continue;
+    if (excludeTriggerId && !mapping.resolved && mapping.targetFlowNodeId === excludeTriggerId) continue;
+    const kind = needKindOf(mapping, nodeTypes);
+    const key = `credential:${mapping.credentialType}:${mapping.credentialName}${kind === 'account' ? '' : `:${kind}`}`;
+    const group = groups.get(key) ?? { kind, items: [] };
+    group.items.push(mapping);
+    groups.set(key, group);
+  }
+  return [...groups.entries()].map(([key, { kind, items: group }]) => {
+    const first = group[0]!;
+    const serviceLabel = serviceLabelFor(first);
+    const steps = new Map<string, ImportAccountStep>();
+    for (const mapping of group) {
+      if (!steps.has(mapping.targetFlowNodeId)) steps.set(mapping.targetFlowNodeId, { nodeId: mapping.targetFlowNodeId, title: mapping.n8nNodeName });
+    }
+    return {
+      key,
+      kind,
+      serviceLabel,
+      matchKeys: [...new Set([squash(serviceLabel), squash(first.suggestedConnectProfile)].filter(item => item !== ''))],
+      suggestedProfile: first.suggestedConnectProfile,
+      mappingIds: group.map(mapping => mapping.id),
+      steps: [...steps.values()],
+      required: kind !== 'unused',
+    };
+  });
+}
+
+function isGenericAccountName(name: string): boolean {
+  const s = squash(name);
+  return s === 'default' || s === '';
+}
+
+export function fittingAccounts(need: ImportAccountNeed, accounts: readonly ConnectedAccount[]): ConnectedAccount[] {
+  return accounts.filter(account => {
+    if (!account.enabled || account.credentialRef === undefined) return false;
+    const slugMatch = !isGenericAccountName(account.profileSlug) && need.matchKeys.includes(squash(account.profileSlug));
+    const nameMatch = !isGenericAccountName(account.displayName) && need.matchKeys.includes(squash(account.displayName));
+    return slugMatch || nameMatch;
+  });
+}
+
+function needDrafts(
+  need: ImportAccountNeed,
+  mappings: readonly N8nCredentialMapping[],
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): CredentialMappingDraft[] {
+  return need.mappingIds.flatMap(id => {
+    if (Object.hasOwn(drafts, id)) return [drafts[id]!];
+    const mapping = mappings.find(item => item.id === id);
+    return mapping ? [seedCredentialDraft(mapping)] : [];
+  });
+}
+
+function chosenAccount(drafts: readonly CredentialMappingDraft[], accounts: readonly ConnectedAccount[] | null): ConnectedAccount | null {
+  const first = drafts[0];
+  if (!first || !accounts) return null;
+  if (drafts.some(draft => draft.connectProfile !== first.connectProfile || draft.credentialRef !== first.credentialRef)) return null;
+  return accounts.find(account => account.enabled && account.profileSlug === first.connectProfile && account.credentialRef === first.credentialRef) ?? null;
+}
+
+export function chooseImportAccount(
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+  need: ImportAccountNeed,
+  mappings: readonly N8nCredentialMapping[],
+  account: ConnectedAccount | null,
+): Record<string, CredentialMappingDraft> {
+  const next: Record<string, CredentialMappingDraft> = { ...drafts };
+  for (const id of need.mappingIds) {
+    const mapping = mappings.find(item => item.id === id);
+    if (!mapping) continue;
+    next[id] =
+      account && account.credentialRef !== undefined
+        ? { id, connectProfile: account.profileSlug, credentialRef: account.credentialRef }
+        : seedCredentialDraft(mapping);
+  }
+  return next;
+}
+
+export function seedImportAccountDrafts(
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  current: Readonly<Record<string, CredentialMappingDraft>> = createCredentialMappingDrafts(mappings),
+  excludeTriggerId?: string,
+  nodeTypes?: ImportNodeTypes,
+): Record<string, CredentialMappingDraft> {
+  let drafts: Record<string, CredentialMappingDraft> = { ...current };
+  if (!accounts) return drafts;
+  const needs = groupImportAccountNeeds(mappings, excludeTriggerId, nodeTypes).filter(need => need.kind === 'account');
+  const resolvedWebNeeds = needs.filter(
+    n => n.steps.length > 0 && n.mappingIds.some(id => {
+      const m = mappings.find(item => item.id === id);
+      return m && m.resolved && m.targetFlowNodeId !== '';
+    }),
+  );
+  const skipWebPreselect = resolvedWebNeeds.length > 1;
+  for (const need of needs) {
+    if (chosenAccount(needDrafts(need, mappings, drafts), accounts)) continue;
+    const edited = needDrafts(need, mappings, drafts).some((draft, index) => {
+      const mapping = mappings.find(item => item.id === need.mappingIds[index]);
+      return mapping ? draft.connectProfile !== mapping.suggestedConnectProfile || draft.credentialRef !== mapping.suggestedCredentialRef : false;
+    });
+    if (edited) continue;
+    const isWebNeed = resolvedWebNeeds.includes(need);
+    if (skipWebPreselect && isWebNeed) continue;
+    const fits = fittingAccounts(need, accounts);
+    if (fits.length === 1) drafts = chooseImportAccount(drafts, need, mappings, fits[0]!);
+  }
+  return drafts;
+}
+
+function isEdited(mapping: N8nCredentialMapping, draft: CredentialMappingDraft): boolean {
+  return draft.connectProfile !== mapping.suggestedConnectProfile || draft.credentialRef !== mapping.suggestedCredentialRef;
+}
+
+export function resolveImportAccounts(
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+  triggerId?: string,
+  nodeTypes?: ImportNodeTypes,
+): ImportAccountState {
+  const triggerSignInExcluded = triggerId !== undefined && mappings.some(m => !m.resolved && m.targetFlowNodeId === triggerId);
+  const enabled = (accounts ?? []).filter(account => account.enabled);
+  const allNeeds = groupImportAccountNeeds(mappings, triggerId, nodeTypes);
+  const otherNeeds = allNeeds.filter(need => need.kind !== 'account');
+  const rows = allNeeds.filter(need => need.kind === 'account').map(need => {
+    const fits = fittingAccounts(need, enabled);
+    const account = chosenAccount(needDrafts(need, mappings, drafts), accounts);
+    return {
+      need,
+      fits,
+      others: enabled.filter(item => item.credentialRef !== undefined && !fits.includes(item)),
+      chosen: account ? account.profileSlug : '',
+      connected: account !== null && account.status === 'connected',
+      needsSignIn: account !== null && account.status === 'unauthorized',
+    };
+  });
+  const visibleMappings = mappings.filter(m => !(triggerId && !m.resolved && m.targetFlowNodeId === triggerId) && needKindOf(m, nodeTypes) === 'account');
+  const resolved = resolveCredentialMappingRows(visibleMappings, drafts);
+  const connectedIds = new Set(rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
+  const applied = resolved.rows.filter(row => connectedIds.has(row.mapping.id) || isEdited(row.mapping, row.draft));
+  const invalid = applied.find(row => !row.ready);
+  const profiles = new Set(
+    applied.filter(row => row.ready && row.mapping.resolved && row.mapping.targetFlowNodeId !== '').map(row => row.draft.connectProfile),
+  );
+  const blockingError = invalid
+    ? `${invalid.mapping.n8nNodeName}: ${invalid.error}`
+    : profiles.size > 1
+      ? 'A flow uses one connection for its web requests. Choose the same account for these steps.'
+      : '';
+  const stepsNeedingAccount = rows.filter(row => row.chosen === '' || row.needsSignIn).flatMap(row => row.need.steps);
+  return { rows, otherNeeds, developerRows: resolved.rows, stepsNeedingAccount, blockingError, triggerSignInExcluded };
+}
+
+export function applyImportAccounts(
+  definition: StudioFlow,
+  mappings: readonly N8nCredentialMapping[],
+  accounts: readonly ConnectedAccount[] | null,
+  drafts: Readonly<Record<string, CredentialMappingDraft>>,
+): { ok: true; definition: StudioFlow; stepsNeedingAccount: readonly ImportAccountStep[] } | { ok: false; error: string } {
+  const triggerId = typeof definition.trigger?.id === 'string' ? definition.trigger.id : undefined;
+  const nodeTypes = importNodeTypes(definition);
+  const state = resolveImportAccounts(mappings, accounts, drafts, triggerId, nodeTypes);
+  if (state.blockingError) return { ok: false, error: state.blockingError };
+  const chosenRows = new Set(state.rows.filter(row => row.chosen !== '').flatMap(row => row.need.mappingIds));
+  const applied = mappings.filter(mapping => {
+    if (triggerId && !mapping.resolved && mapping.targetFlowNodeId === triggerId) return false;
+    if (needKindOf(mapping, nodeTypes) !== 'account') return false;
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    return chosenRows.has(mapping.id) || isEdited(mapping, draft) || (!mapping.resolved && mapping.targetFlowNodeId !== '');
+  });
+  const chosenWebProfiles = new Set<string>();
+  for (const mapping of applied) {
+    if (!mapping.resolved) continue;
+    const draft = Object.hasOwn(drafts, mapping.id) ? drafts[mapping.id]! : seedCredentialDraft(mapping);
+    if (draft.connectProfile) chosenWebProfiles.add(draft.connectProfile);
+  }
+  const singleChosenProfile = chosenWebProfiles.size === 1 ? [...chosenWebProfiles][0] : undefined;
+  const effectiveDrafts: Record<string, CredentialMappingDraft> = { ...drafts };
+  const effectiveApplied = [...applied];
+  if (singleChosenProfile !== undefined) {
+    const appliedIds = new Set(effectiveApplied.map(m => m.id));
+    for (const row of state.rows) {
+      if (row.chosen !== '') continue;
+      for (const mappingId of row.need.mappingIds) {
+        const mapping = mappings.find(m => m.id === mappingId);
+        if (!mapping || !mapping.resolved || appliedIds.has(mapping.id)) continue;
+        const slash = mapping.suggestedCredentialRef.indexOf('/');
+        const keyPart = slash >= 0 ? mapping.suggestedCredentialRef.slice(slash + 1) : '';
+        if (!keyPart) continue;
+        effectiveDrafts[mapping.id] = {
+          id: mapping.id,
+          connectProfile: singleChosenProfile,
+          credentialRef: `connect:${singleChosenProfile}/${keyPart}`,
+        };
+        effectiveApplied.push(mapping);
+        appliedIds.add(mapping.id);
+      }
+    }
+  }
+  let result: StudioFlow = definition;
+  if (effectiveApplied.length > 0) {
+    const mapped = applyCredentialMappingDrafts(definition, effectiveApplied, effectiveDrafts);
+    if (!mapped.ok) return mapped;
+    result = mapped.definition;
+  }
+
+  const collectStepRefs = (targetId: string): string[] => {
+    const refs = new Set<string>();
+    const walkRefs = (val: unknown, depth: number): void => {
+      if (depth > 24 || !val || typeof val !== 'object') return;
+      if (!Array.isArray(val) && typeof (val as Record<string, unknown>).$secretRef === 'string') {
+        refs.add((val as Record<string, unknown>).$secretRef as string);
+      }
+      for (const child of Object.values(val)) walkRefs(child, depth + 1);
+    };
+    const findNode = (list: unknown[], depth: number): void => {
+      if (depth > 8) return;
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.id === targetId) {
+          const { body: _b, definition: _d, ...own } = rec;
+          walkRefs(own, 0);
+          return;
+        }
+        const body = rec.body;
+        const inner = Array.isArray(body) ? body : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).nodes) ? (body as Record<string, unknown>).nodes as unknown[] : [];
+        findNode(inner, depth + 1);
+      }
+    };
+    if (Array.isArray(result.nodes)) findNode(result.nodes, 0);
+    return [...refs];
+  };
+
+  const ui = result.ui ?? ({} as Record<string, unknown>);
+  const existing = (ui as Record<string, unknown>).credentialMappings;
+  const existingRec: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing as Record<string, unknown> : {};
+  const nextMappings: Record<string, unknown> = { ...existingRec };
+
+  for (const row of state.rows) {
+    for (const mappingId of row.need.mappingIds) {
+      const mapping = mappings.find(m => m.id === mappingId);
+      if (!mapping || mapping.targetFlowNodeId === '') continue;
+      const draft = Object.hasOwn(effectiveDrafts, mappingId) ? effectiveDrafts[mappingId]! : seedCredentialDraft(mapping);
+      if (row.chosen !== '') {
+        for (const [key, val] of Object.entries(nextMappings)) {
+          if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === mapping.targetFlowNodeId) {
+            const rec = val as Record<string, unknown>;
+            if (rec.open === true) {
+              const { open: _, ...rest } = rec;
+              nextMappings[key] = rest;
+            }
+          }
+        }
+      } else {
+        const entryKey = `open:${mappingId}`;
+        nextMappings[entryKey] = {
+          nodeId: mapping.targetFlowNodeId,
+          connectProfile: draft.connectProfile,
+          credentialRef: draft.credentialRef,
+          ...(nodeTypes.has(mapping.targetFlowNodeId) ? { nodeType: nodeTypes.get(mapping.targetFlowNodeId) } : {}),
+          open: true,
+          resolved: mapping.resolved,
+        };
+      }
+    }
+  }
+  for (const need of state.otherNeeds) {
+    if (need.kind !== 'unbrought') continue;
+    for (const mappingId of need.mappingIds) {
+      const mapping = mappings.find(m => m.id === mappingId);
+      if (!mapping) continue;
+      const baselineRefs = collectStepRefs(mapping.targetFlowNodeId);
+      nextMappings[`unbrought:${mappingId}`] = {
+        nodeId: mapping.targetFlowNodeId,
+        nodeType: 'http_request',
+        inlineUnbrought: true,
+        ...(baselineRefs.length > 0 ? { baselineRefs } : {}),
+      };
+    }
+  }
+
+  result = { ...result, ui: { ...ui, credentialMappings: nextMappings } } as StudioFlow;
+  return { ok: true, definition: result, stepsNeedingAccount: state.stepsNeedingAccount };
+}
+
+export function pruneStaleCredentialMappings<T extends { readonly nodes?: unknown; readonly trigger?: unknown; readonly ui?: unknown }>(flow: T): T {
+  const ui = flow.ui;
+  if (!ui || typeof ui !== 'object' || Array.isArray(ui)) return flow;
+  const notes = (ui as Record<string, unknown>).credentialMappings;
+  if (!notes || typeof notes !== 'object' || Array.isArray(notes)) return flow;
+  const types = importNodeTypes(flow);
+  const kept: Record<string, unknown> = {};
+  let changed = false;
+  for (const [key, note] of Object.entries(notes as Record<string, unknown>)) {
+    if (note && typeof note === 'object' && !Array.isArray(note)) {
+      const rec = note as Record<string, unknown>;
+      const type = typeof rec.nodeId === 'string' ? types.get(rec.nodeId) : undefined;
+      if (typeof rec.nodeId === 'string' && (type === undefined || (typeof rec.nodeType === 'string' && rec.nodeType !== type))) {
+        changed = true;
+        continue;
+      }
+    }
+    kept[key] = note;
+  }
+  return changed ? { ...flow, ui: { ...(ui as Record<string, unknown>), credentialMappings: kept } } : flow;
+}
+
+export function clearInlineUnbroughtForNode(
+  flow: StudioFlow,
+  nodeId: string,
+  updatedNode?: StudioNode,
+): StudioFlow {
+  const replaceList = (list: readonly StudioNode[], depth: number): StudioNode[] => {
+    if (depth > 8) return [...list];
+    return list.map(item => {
+      if (updatedNode && item.id === nodeId) return updatedNode;
+      if (item.type === 'for_each' && item.body && typeof item.body === 'object' && !Array.isArray(item.body) && Array.isArray((item.body as Record<string, unknown>).nodes)) {
+        const bodyRec = item.body as Record<string, unknown>;
+        return { ...item, body: { ...bodyRec, nodes: replaceList(bodyRec.nodes as StudioNode[], depth + 1) } } as StudioNode;
+      }
+      return item;
+    });
+  };
+  const nextNodes = updatedNode ? replaceList(flow.nodes, 0) : flow.nodes;
+  const ui = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>) : null;
+  const cm = ui && ui.credentialMappings && typeof ui.credentialMappings === 'object' && !Array.isArray(ui.credentialMappings)
+    ? (ui.credentialMappings as Record<string, unknown>)
+    : null;
+  if (!cm) return updatedNode ? { ...flow, nodes: nextNodes } : flow;
+  const nextCm: Record<string, unknown> = {};
+  let removed = false;
+  for (const [k, v] of Object.entries(cm)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && (v as Record<string, unknown>).nodeId === nodeId && (v as Record<string, unknown>).inlineUnbrought === true) {
+      removed = true;
+      continue;
+    }
+    nextCm[k] = v;
+  }
+  if (!removed) return updatedNode ? { ...flow, nodes: nextNodes } : flow;
+  return { ...flow, nodes: nextNodes, ui: { ...ui, credentialMappings: nextCm } } as StudioFlow;
+}
+
+export function findStepsNeedingAccount(
+  definition: Pick<StudioFlow, 'nodes'> & { readonly trigger?: unknown; readonly ui?: unknown },
+  accounts: readonly ConnectedAccount[],
+): ImportAccountStep[] {
+  const rows = accounts.map(a => ({ profileSlug: a.profileSlug, enabled: a.enabled, status: a.status, credentialRef: a.credentialRef }));
+  return auditFlowAccountRequirements(definition, rows)
+    .filter(f => f.severity === 'error')
+    .map(f => ({ nodeId: f.nodeId, title: f.title }));
 }
 
 export function previewStudioImport(input: PreviewStudioImportInput): StudioImportPreview {

@@ -10,6 +10,8 @@ import {
 } from '@archwayai/flows-extensions';
 import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
+import { pruneStaleCredentialMappings } from '../lib/import-flow';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
   derivePendingCodeInputErrors,
@@ -717,18 +719,54 @@ export function FlowsStudioWorkspace({
     [manifests],
   );
 
+  const [connectedAccounts, setConnectedAccounts] = useState<readonly ConnectedAccount[] | null>(null);
+  const [connectedAccountsUnavailable, setConnectedAccountsUnavailable] = useState(false);
+  const cancelAccountRefreshRef = useRef<(() => void) | undefined>(undefined);
+  const refreshConnectedAccounts = useCallback(() => {
+    cancelAccountRefreshRef.current?.();
+    let active = true;
+    cancelAccountRefreshRef.current = () => { active = false; };
+    getDefaultWave5cClient()
+      .fetchConnectedAccounts()
+      .then(result => {
+        if (!active) return;
+        setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
+        setConnectedAccountsUnavailable(result.status !== 'ok');
+      })
+      .catch(() => {
+        if (!active) return;
+        setConnectedAccounts(null);
+        setConnectedAccountsUnavailable(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (importModalOpen) return;
+    return refreshConnectedAccounts();
+  }, [importModalOpen, refreshConnectedAccounts]);
+  useEffect(() => {
+    const onFocus = () => refreshConnectedAccounts();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      cancelAccountRefreshRef.current?.();
+    };
+  }, [refreshConnectedAccounts]);
+
   const validationResult = useMemo(() => {
     try {
       return {
         summary: liveConnectAvailable
-          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true })
-          : validateStudioFlow(flow, effectiveConnectTools),
+          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, connectedAccounts, connectedAccountsUnavailable })
+          : validateStudioFlow(flow, effectiveConnectTools, { connectedAccounts, connectedAccountsUnavailable }),
         failed: false,
       };
     } catch {
       return { summary: null, failed: true };
     }
-  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools]);
+  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable]);
   const validation = useMemo(
     () =>
       validationResult.summary ?? {
@@ -885,18 +923,19 @@ export function FlowsStudioWorkspace({
   const commitFlow = useCallback((candidate: StudioFlow, options?: { preserveJsonDraft?: boolean; applyingJson?: boolean }) => {
     if (!commitGate(options)) return;
     const next = pruneOrphanPins(candidate);
-    latestFlowRef.current = next;
+    const committed = pruneStaleCredentialMappings(next);
+    latestFlowRef.current = committed;
     flowRevision.current += 1;
-    setHistory(prev => pushHistory(prev, next));
+    setHistory(prev => pushHistory(prev, committed));
     if (!(options?.preserveJsonDraft && jsonDirtyRef.current)) {
       setJsonDirty(false);
     }
     setErrorMessage('');
-    setCodeDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setCodeInputModes(prev => pruneRecordByNodeIds(prev, next.nodes));
-    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
-    setReentryDrafts(prev => pruneRecordByNodeIds(prev, [next.trigger, ...next.nodes]));
+    setCodeDrafts(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setCodeInputDrafts(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setCodeInputModes(prev => pruneRecordByNodeIds(prev, committed.nodes));
+    setFilterDrafts(prev => pruneRecordByNodeIds(prev, [committed.trigger, ...committed.nodes]));
+    setReentryDrafts(prev => pruneRecordByNodeIds(prev, [committed.trigger, ...committed.nodes]));
   }, []);
 
   const pruneStaleHttpPins = useCallback(
@@ -2573,6 +2612,63 @@ export function FlowsStudioWorkspace({
                 onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
               />
             }
+            connectedAccounts={connectedAccounts}
+            onAssignStepAccount={editable ? (nodeId, account) => {
+              const next = JSON.parse(JSON.stringify(flow)) as StudioFlow;
+              const setRef = (obj: unknown, depth: number): boolean => {
+                if (depth > 32 || !obj || typeof obj !== 'object') return false;
+                if (Array.isArray(obj)) {
+                  let hit = false;
+                  for (const item of obj) if (setRef(item, depth + 1)) hit = true;
+                  return hit;
+                }
+                const rec = obj as Record<string, unknown>;
+                let hit = false;
+                if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef) && account.credentialRef) {
+                  rec.$secretRef = account.credentialRef;
+                  hit = true;
+                }
+                for (const child of Object.values(rec)) if (setRef(child, depth + 1)) hit = true;
+                return hit;
+              };
+              const updateNodes = (list: unknown[], depth: number): boolean => {
+                if (depth > 8) return false;
+                for (const item of list) {
+                  if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+                  const rec = item as Record<string, unknown>;
+                  if (rec.id === nodeId) {
+                    const replaced = setRef(rec, 0);
+                    if (!replaced && rec.type === 'http_request' && account.credentialRef) {
+                      const headers = rec.headers && typeof rec.headers === 'object' && !Array.isArray(rec.headers)
+                        ? { ...(rec.headers as Record<string, unknown>) }
+                        : {};
+                      headers.Authorization = { $secretRef: account.credentialRef };
+                      rec.headers = headers;
+                    }
+                    return true;
+                  }
+                  if (rec.type === 'for_each' && rec.body && typeof rec.body === 'object' && !Array.isArray(rec.body) && Array.isArray((rec.body as Record<string, unknown>).nodes)) {
+                    if (updateNodes((rec.body as Record<string, unknown>).nodes as unknown[], depth + 1)) return true;
+                  }
+                }
+                return false;
+              };
+              const updated = nodeId === next.trigger.id
+                ? (setRef(next.trigger, 0), true)
+                : updateNodes(next.nodes, 0);
+              if (!updated) return;
+              const nextFlow = { ...next, tenant: { ...next.tenant, connectProfileSlug: account.profileSlug } } as StudioFlow;
+              const ui = nextFlow.ui ?? {} as Record<string, unknown>;
+              const cm = (ui as Record<string, unknown>).credentialMappings;
+              const cmRec: Record<string, unknown> = cm && typeof cm === 'object' && !Array.isArray(cm) ? { ...cm as Record<string, unknown> } : {};
+              for (const [key, val] of Object.entries(cmRec)) {
+                if (val && typeof val === 'object' && !Array.isArray(val) && (val as Record<string, unknown>).nodeId === nodeId && (val as Record<string, unknown>).open === true) {
+                  delete cmRec[key];
+                }
+              }
+              nextFlow.ui = { ...ui, credentialMappings: cmRec } as StudioFlow['ui'];
+              commitFlow(nextFlow);
+            } : undefined}
           />
         ) : (
           <aside
@@ -2698,6 +2794,7 @@ export function FlowsStudioWorkspace({
       <ImportFlowModal
         open={importModalOpen}
         dataSource={dataSource}
+        connectConsoleUrl={connectConsoleUrl}
         onClose={() => setImportModalOpen(false)}
         onImportedFlow={saved => {
           const open = () => {

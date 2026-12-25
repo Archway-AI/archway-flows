@@ -1,4 +1,5 @@
 import {
+  auditFlowAccountRequirements,
   parseKernelExpr,
   validateFlowDefinition,
   validateKernelFilter,
@@ -270,10 +271,35 @@ function collectKernelParityFindings(flow: StudioFlow): FlowValidationFinding[] 
   return extra;
 }
 
+export interface StudioAccountStatus {
+  readonly profileSlug: string;
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly credentialRef?: string;
+}
+
+function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccountStatus[] | null): FlowValidationFinding[] {
+  const rows = accounts
+    ? accounts.map(a => ({ profileSlug: a.profileSlug, enabled: a.enabled, status: a.status, credentialRef: a.credentialRef }))
+    : null;
+  return auditFlowAccountRequirements(flow, rows).map(f => ({
+    rule: f.severity === 'error' ? 'ACCOUNT_REQUIRED' : 'ACCOUNT_STATUS_WARNING',
+    severity: f.severity,
+    path: f.path,
+    message: f.severity === 'error'
+      ? 'This step needs a connected account.'
+      : f.reason === 'import_unbrought'
+        ? 'The key typed into this step is not brought in. Set the sign-in in the step.'
+      : f.reason === 'account_unknown'
+        ? 'This step\'s account is not listed in Connected accounts. Publish is still allowed if it is set on the server.'
+        : 'This step\'s account needs a check before it may run cleanly.',
+  }));
+}
+
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
-  options?: { readonly liveOnly?: boolean },
+  options?: { readonly liveOnly?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null; readonly connectedAccountsUnavailable?: boolean },
 ): ValidationSummary {
   const result = validateFlowDefinition(flow, {
     strict: true,
@@ -282,6 +308,28 @@ export function validateStudioFlow(
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];
+  if (options?.connectedAccountsUnavailable) {
+    const unavailFinding: FlowValidationFinding = {
+      rule: 'ACCOUNT_LIST_UNAVAILABLE',
+      severity: 'warning',
+      path: '$.tenant',
+      message: 'Connected accounts could not be loaded, so account checks did not run.',
+    };
+    const key = `${unavailFinding.rule}:${unavailFinding.path}:${unavailFinding.message}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(unavailFinding);
+    }
+  }
+  if (options?.connectedAccounts !== undefined) {
+    for (const finding of collectAccountFindings(flow, options.connectedAccounts ?? null)) {
+      const key = `${finding.rule}:${finding.path}:${finding.message}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(finding);
+      }
+    }
+  }
   for (const finding of collectKernelParityFindings(flow)) {
     const key = `${finding.rule}:${finding.path}:${finding.message}`;
     if (!seen.has(key)) {

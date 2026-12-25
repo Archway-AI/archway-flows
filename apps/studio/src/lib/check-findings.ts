@@ -78,6 +78,7 @@ export function suggestionForRule(rule: string): string {
 
 export function adviceForFinding(finding: { readonly rule: string; readonly path: string; readonly message: string }): string {
   const { rule, path, message } = finding;
+  if (rule === 'ACCOUNT_LIST_UNAVAILABLE') return 'Refresh the page or check your connection to check accounts.';
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
   if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Flow settings.';
@@ -95,6 +96,8 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
     if (/cycle/i.test(message)) return 'Remove a line so the flow never goes back to an earlier step.';
     return 'Connect this step to the flow, or remove it.';
   }
+  if (rule === 'ACCOUNT_REQUIRED') return 'Connect the account or choose another one.';
+  if (rule === 'ACCOUNT_STATUS_WARNING') return 'Check the account in Connected accounts, or publish if it is set on the server.';
   return suggestionForRule(rule);
 }
 

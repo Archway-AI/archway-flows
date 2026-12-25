@@ -1,5 +1,6 @@
 'use client';
 
+import { clearInlineUnbroughtForNode } from '../lib/import-flow';
 import { handlePanelEscape } from '../lib/menu-keys';
 import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
@@ -127,6 +128,8 @@ interface NodeInspectorProps {
   stepTitle?: string;
   onOpenFlowSettings?: (() => void) | undefined;
   numbers?: NumbersState;
+  connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
+  onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
@@ -174,6 +177,8 @@ export function NodeInspector({
   stepTitle,
   onOpenFlowSettings,
   numbers,
+  connectedAccounts,
+  onAssignStepAccount,
 }: NodeInspectorProps) {
   const [localTab, setLocalTab] = useState<InspectorTab>('setup');
   const inspectorTab = tab ?? localTab;
@@ -588,6 +593,61 @@ export function NodeInspector({
           </ul>
         </section>
       )}
+
+      {(() => {
+        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED' || f.rule === 'FORBIDDEN_SECRET_PROFILE');
+        const eligible = connectedAccounts
+          ? connectedAccounts.filter(a => a.enabled && a.status !== 'unauthorized' && a.credentialRef)
+          : [];
+        const currentRef = (() => {
+          const walk = (v: unknown, d: number): string | undefined => {
+            if (d > 16 || !v || typeof v !== 'object') return undefined;
+            if (!Array.isArray(v)) {
+              const rec = v as Record<string, unknown>;
+              if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef)) return rec.$secretRef;
+              for (const child of Object.values(rec)) { const found = walk(child, d + 1); if (found) return found; }
+            }
+            return undefined;
+          };
+          return walk(node, 0);
+        })();
+        const currentSlug = eligible.find(a => a.credentialRef === currentRef)?.profileSlug ?? '';
+        const hasOpenMark = (() => {
+          const cm = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>).credentialMappings : undefined;
+          if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return false;
+          return Object.values(cm as Record<string, unknown>).some(e => e && typeof e === 'object' && !Array.isArray(e) && (e as Record<string, unknown>).nodeId === node.id && (e as Record<string, unknown>).open === true);
+        })();
+        const showMenu = node.type === 'http_request' && (currentRef !== undefined || needsAccount) && eligible.length > 0 && Boolean(onAssignStepAccount);
+        const showReimportNote = !showMenu && needsAccount && hasOpenMark && node.type !== 'for_each';
+        if (!showMenu && !showReimportNote) return null;
+        return (
+          <section className="studio-inspector-section" aria-label="Step account">
+            {showMenu && onAssignStepAccount && (
+              <label className="studio-field">
+                <span className="studio-field-label">Connected account</span>
+                <select
+                  aria-label="Step connected account"
+                  className="studio-input"
+                  disabled={disabled}
+                  value={currentSlug}
+                  onChange={event => {
+                    const account = eligible.find(a => a.profileSlug === event.target.value);
+                    if (account) onAssignStepAccount(node.id, account);
+                  }}
+                >
+                  <option value="">Choose an account</option>
+                  {eligible.map(a => (
+                    <option key={a.profileSlug} value={a.profileSlug}>{a.displayName}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {showReimportNote && (
+              <p className="studio-help">Connect the account, then import the file again.</p>
+            )}
+          </section>
+        );
+      })()}
 
       <section className="studio-inspector-section">
         <label className="studio-field">
@@ -1529,14 +1589,20 @@ export function NodeInspector({
                 value={authConfig.kind}
                 onChange={event => {
                   const nextKind = event.target.value as HttpAuthKind;
-                  onChange(
-                    applyHttpAuthConfig(
-                      node,
-                      { ...authConfig, kind: nextKind },
-                      connectProfileSlug,
-                      authConfig.headerName,
-                    ),
+                  const nextNode = applyHttpAuthConfig(
+                    node,
+                    { ...authConfig, kind: nextKind },
+                    connectProfileSlug,
+                    authConfig.headerName,
                   );
+                  if (nextKind === 'none') {
+                    const cleared = clearInlineUnbroughtForNode(flow, node.id, nextNode);
+                    if (cleared.ui !== flow.ui) {
+                      commitFlow(cleared);
+                      return;
+                    }
+                  }
+                  onChange(nextNode);
                 }}
               >
                 <option value="none">None</option>
@@ -1544,6 +1610,17 @@ export function NodeInspector({
                 <option value="env">Local dev secret binding (env:$NAME)</option>
               </select>
             </label>
+            {!disabled &&
+              authConfig.kind === 'none' &&
+              findings.some(f => f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.') && (
+                <button
+                  type="button"
+                  className="studio-button"
+                  onClick={() => commitFlow(clearInlineUnbroughtForNode(flow, node.id))}
+                >
+                  Keep without sign-in
+                </button>
+              )}
 
             {authConfig.profileMismatch && (
               <p className="studio-help" role="alert">

@@ -21,8 +21,8 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 4 && id && sub === 'analytics') return method === 'GET';
     if (segments.length === 4 && id && sub === 'audit') return method === 'POST';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
-    if (segments.length === 4 && id && sub === 'observed-schemas') return method === 'GET';
-    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step')) return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'observed-schemas' || sub === 'recent-events')) return method === 'GET';
+    if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step' || sub === 'shadow-replay')) return method === 'POST';
     if (segments.length === 5 && id && sub === 'pin-data' && tail) return method === 'PUT' || method === 'DELETE';
     return false;
   }
@@ -35,7 +35,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   if (resource === 'runs') {
     if (segments.length === 2) return method === 'GET';
     if (segments.length === 3 && id) return method === 'GET';
-    if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream')) return method === 'GET';
+    if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream' || sub === 'bundle')) return method === 'GET';
     if (segments.length === 4 && id && sub === 'replay') return method === 'POST';
     return false;
   }

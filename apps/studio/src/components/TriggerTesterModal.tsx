@@ -149,6 +149,7 @@ export function TriggerTesterModal({
         bodyText: webhookDraft.bodyText,
         headers: webhookDraft.headers,
         deliveryId: webhookDraft.deliveryId,
+        eventType: webhookDraft.eventType,
       });
     }
     if (mode === 'form') {
@@ -299,6 +300,17 @@ export function TriggerTesterModal({
           >
             {mode === 'webhook' && (
               <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Event type (optional)</span>
+                  <input
+                    className="studio-input mono"
+                    placeholder="orders/create"
+                    value={webhookDraft.eventType}
+                    onChange={event =>
+                      setWebhookDraft(prev => ({ ...prev, eventType: event.target.value }))
+                    }
+                  />
+                </label>
                 <label className="studio-field">
                   <span className="studio-field-label">Delivery ID (optional)</span>
                   <input

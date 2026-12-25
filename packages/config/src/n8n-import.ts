@@ -922,6 +922,21 @@ function isSecretField(name: string, value: unknown): boolean {
   return isSensitiveKey(name) || contentHoldsRawSecret(name) || valueHoldsRawSecret(value);
 }
 
+function isSecretHeaderField(name: string, value: unknown): boolean {
+  return isSecretField(name, value) || (/\s/.test(name) && isSensitiveKey(name.replace(/\s+/g, '-')));
+}
+
+function looksLikeQueryKeySecret(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
+  if (text.length < 16 || /\s/.test(text) || isN8nExpressionString(text)) return false;
+  return /[A-Za-z]/.test(text) && /\d/.test(text);
+}
+
+function isSecretQueryField(name: string, value: unknown): boolean {
+  return (name.trim().toLowerCase() === 'key' && looksLikeQueryKeySecret(value)) || isSecretHeaderField(name, value);
+}
+
 function safeLabel(text: string): string {
   return holdsRawSecret(text) ? REDACTED : text;
 }
@@ -1036,29 +1051,30 @@ function httpAuthCredentialType(params: RecordValue): string | null {
   return null;
 }
 
+const VALID_HTTP_HEADER_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 function inlineHttpCredentials(params: RecordValue): Array<{ type: string; name: string }> {
   const found: Array<{ type: string; name: string }> = [];
-  const isCredential = (name: string, value: unknown): boolean => isSecretField(name, value);
   const entriesOf = (list: unknown): Array<[string, unknown]> =>
     isRecord(list) && Array.isArray(list.parameters)
       ? list.parameters.flatMap((entry): Array<[string, unknown]> => (isRecord(entry) && typeof entry.name === 'string' ? [[entry.name.trim(), entry.value]] : []))
       : [];
   if (params.sendHeaders === true) {
     for (const [name, value] of [...entriesOf(params.headerParameters), ...Object.entries(parseJsonObject(params.jsonHeaders) ?? {})]) {
-      if (!isCredential(name, value)) continue;
+      if (!isSecretHeaderField(name, value)) continue;
       const scheme = name.toLowerCase() === 'authorization' && typeof value === 'string' ? /^=?\s*(bearer|basic)\s/i.exec(value)?.[1]?.toLowerCase() : undefined;
       found.push({ type: scheme === 'bearer' ? 'httpBearerAuth' : scheme === 'basic' ? 'httpBasicAuth' : 'httpHeaderAuth', name });
     }
   }
   if (params.sendQuery === true) {
     const query = [...entriesOf(params.queryParameters), ...Object.entries(parseJsonObject(params.jsonQuery) ?? {})];
-    for (const [name, value] of query) if (isCredential(name, value)) found.push({ type: 'httpQueryAuth', name });
+    for (const [name, value] of query) if (isSecretQueryField(name, value)) found.push({ type: 'httpQueryAuth', name });
   }
   if (typeof params.url === 'string') {
     try {
       const url = new URL(params.url.replace(/^=/, '').trim());
       if (url.username || url.password) found.push({ type: 'httpBasicAuth', name: 'URL user info' });
-      for (const [name, value] of url.searchParams) if (isCredential(name, value)) found.push({ type: 'httpQueryAuth', name });
+      for (const [name, value] of url.searchParams) if (isSecretQueryField(name, value)) found.push({ type: 'httpQueryAuth', name });
     } catch {
       return found;
     }
@@ -3040,7 +3056,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         }
         const sensitiveQueryKeys: string[] = [];
         for (const [k, v] of parsedUrl.searchParams.entries()) {
-          if (isSecretField(k, v)) {
+          if (isSecretQueryField(k, v)) {
             sensitiveQueryKeys.push(k);
           }
         }
@@ -3141,6 +3157,17 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           if (!isRecord(entry) || typeof entry.name !== 'string') continue;
           const hName = entry.name.trim();
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
+          if (!VALID_HTTP_HEADER_RE.test(hName)) {
+            const rawVal = translateExpressionValue(entry.value, nodeId);
+            if (isSecretHeaderField(hName, rawVal)) strippedCredentials += 1;
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_HTTP_INVALID_HEADER_NAME',
+              message: `Skipped invalid HTTP header "${safeLabel(hName)}" on "${rawNode.name}". Review the step headers in Studio.`,
+            });
+            continue;
+          }
           if (!isReadOnly && hName.toLowerCase() === 'idempotency-key') {
             const candidateKey = translateExpressionValue(entry.value, nodeId);
             if (isRecord(candidateKey) && typeof candidateKey.$expr === 'string' && !valueHoldsRawSecret(candidateKey)) {
@@ -3157,7 +3184,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             continue;
           }
           const hVal = translateExpressionValue(entry.value, nodeId);
-          if (isSecretField(hName, hVal)) {
+          if (isSecretHeaderField(hName, hVal)) {
             strippedCredentials += 1;
             warnings.push({
               nodeName: rawNode.name,
@@ -3211,7 +3238,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
                     hasDynamicOrUnsupportedQuery = true;
                     continue;
                   }
-                  if (isSecretField(qName, rawQVal)) {
+                  if (isSecretQueryField(qName, rawQVal)) {
                     strippedCredentials += 1;
                     warnings.push({
                       nodeName: rawNode.name,
@@ -3245,7 +3272,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
               continue;
             }
             const qVal = entry.value;
-            if (isSecretField(qName, qVal)) {
+            if (isSecretQueryField(qName, qVal)) {
               strippedCredentials += 1;
               warnings.push({
                 nodeName: rawNode.name,
@@ -4585,6 +4612,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       const suffix = holdsSecret
         ? `cred_${credentialMappings.length}`
         : (identity ?? `${credentialSlug(sourceNodeId).slice(0, 24)}_${fnv1a(`${slug}\0${sourceNodeId}\0${source.type}\0${source.name}`, 0x811c9dc5)}`);
+      const isLive = active && target !== undefined && rawNode.disabled !== true;
       credentialMappings.push({
         id,
         n8nNodeId: scrub(rawNode.id),
@@ -4595,7 +4623,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         suggestedConnectProfile: boundRef === undefined ? suggestion.profile : connectProfileSlug,
         suggestedCredentialRef: boundRef ?? `connect:${suggestion.profile}/${suggestion.key}_${suffix}`,
         targetFlowNodeId: target === undefined ? '' : targetId,
-        required: active && target !== undefined && rawNode.disabled !== true,
+        required: isLive,
         resolved: boundRef !== undefined,
       });
     }
