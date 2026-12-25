@@ -1,8 +1,8 @@
 import { Suspense } from 'react';
-import { ConsoleSignInGate } from '../_components/ConsoleSignInGate';
-import { RunsPage } from '../_components/RunsPage';
-import { readStudioRuntimeConfig } from '../../lib/runtime-config';
-import { readServerFrameContext } from '../../lib/server-frame';
+import { ConsoleSignInGate } from '../../_components/ConsoleSignInGate';
+import { RunsPage } from '../../_components/RunsPage';
+import { readStudioRuntimeConfig } from '../../../lib/runtime-config';
+import { readServerFrameContext } from '../../../lib/server-frame';
 
 export const dynamic = 'force-dynamic';
 

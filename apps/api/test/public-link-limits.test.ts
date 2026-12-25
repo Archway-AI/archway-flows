@@ -12,6 +12,7 @@ import {
   createStaticTokenAuthResolver,
   effectiveLinkLimits,
   normalizeClientAddress,
+  parseForwardedClientSecrets,
   resolveClientKey,
   signForwardedClient,
   signInternalRequest,
@@ -880,4 +881,136 @@ test('effectiveLinkLimits computes a tenth of the organization quota', () => {
     max_runs_per_day_per_link: 1,
     max_paid_chat_answers_per_day_per_link: 1,
   });
+});
+
+test('parseForwardedClientSecrets rejects secrets shorter than 32 bytes', () => {
+  assert.throws(
+    () => parseForwardedClientSecrets({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: 'short' }),
+    /at least 32 bytes/,
+  );
+});
+
+test('parseForwardedClientSecrets rejects a secret equal to ARCHWAY_FLOWS_INTERNAL_SECRET', () => {
+  const shared = 'this-is-the-internal-secret-at-32-bytes';
+  assert.throws(
+    () => parseForwardedClientSecrets({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: shared }, [shared]),
+    /must not equal ARCHWAY_FLOWS_INTERNAL_SECRET/,
+  );
+});
+
+test('parseForwardedClientSecrets rejects a secret equal to a previous internal secret', () => {
+  const previous = 'previous-internal-secret-at-32-bytes!';
+  assert.throws(
+    () => parseForwardedClientSecrets({ ARCHWAY_FLOWS_FORWARDED_IP_SECRET: previous }, [undefined, previous]),
+    /must not equal ARCHWAY_FLOWS_INTERNAL_SECRET/,
+  );
+});
+
+test('parseForwardedClientSecrets accepts distinct secrets of 32+ bytes', () => {
+  const result = parseForwardedClientSecrets(
+    {
+      ARCHWAY_FLOWS_FORWARDED_IP_SECRET: 'forwarded-secret-abcdefghij-32bytes',
+      ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS: 'old-forwarded-secret-abcdefghij-32b',
+    },
+    ['completely-different-internal-secret!!'],
+  );
+  assert.deepEqual(result, ['forwarded-secret-abcdefghij-32bytes', 'old-forwarded-secret-abcdefghij-32b']);
+});
+
+test('forwarded address warnings emit at most once per reason per app instance', async t => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const warnings: Record<string, unknown>[] = [];
+    let clock = NOW;
+    const app = h.makeApp({ nowSec: () => clock, logWarn: (entry) => { warnings.push(entry); } });
+    const token = await publish({ ...h, app }, formDefinition('warn-unconfigured'));
+    for (let i = 0; i < 3; i++) {
+      clock = NOW + i * 20;
+      await postForm(app, token, `uncfg_${i}`, {}, {
+        'x-archway-forwarded-for': `10.0.0.${i + 1}`,
+        'x-archway-forwarded-signature': 'v1,1760000000,fakesig',
+      });
+    }
+    assert.equal(warnings.filter(w => w.reason === 'forwarded_ip_secret_unconfigured').length, 1);
+    clock = NOW + 60;
+    await postForm(app, token, 'uncfg_next_min', {}, {
+      'x-archway-forwarded-for': '10.0.0.99',
+      'x-archway-forwarded-signature': 'v1,1760000000,fakesig',
+    });
+    const unconfigured = warnings.filter(w => w.reason === 'forwarded_ip_secret_unconfigured');
+    assert.equal(unconfigured.length, 2);
+    for (const w of unconfigured) {
+      const serialized = JSON.stringify(w);
+      assert.ok(!serialized.includes('10.0.0.'), 'warning must not contain an IP address');
+      assert.ok(!serialized.includes('fakesig'), 'warning must not contain a header value');
+    }
+    assert.equal(warnings.filter(w => w.reason === 'forwarded_ip_signature_invalid').length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('invalid forwarded signature emits exactly one warning', async t => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const secret = 'warn-test-forwarded-secret-0123456789';
+    const warnings: Record<string, unknown>[] = [];
+    let clock = NOW;
+    const app = h.makeApp({
+      nowSec: () => clock,
+      forwardedClientSecrets: [secret],
+      logWarn: (entry) => { warnings.push(entry); },
+    });
+    const token = await publish({ ...h, app }, formDefinition('warn-invalid'));
+    for (let i = 0; i < 3; i++) {
+      clock = NOW + i * 20;
+      await postForm(app, token, `inv_${i}`, {}, {
+        'x-archway-forwarded-for': `10.1.1.${i + 1}`,
+        'x-archway-forwarded-signature': 'v1,1760000000,badsig',
+      });
+    }
+    assert.equal(warnings.filter(w => w.reason === 'forwarded_ip_signature_invalid').length, 1);
+    clock = NOW + 60;
+    await postForm(app, token, 'inv_next_min', {}, {
+      'x-archway-forwarded-for': '10.1.1.99',
+      'x-archway-forwarded-signature': 'v1,1760000000,badsig',
+    });
+    const invalid = warnings.filter(w => w.reason === 'forwarded_ip_signature_invalid');
+    assert.equal(invalid.length, 2);
+    for (const w of invalid) {
+      const serialized = JSON.stringify(w);
+      assert.ok(!serialized.includes('10.1.1.'), 'warning must not contain an IP address');
+      assert.ok(!serialized.includes('badsig'), 'warning must not contain a header value');
+      assert.ok(!serialized.includes(secret), 'warning must not contain the secret');
+    }
+    assert.equal(warnings.filter(w => w.reason === 'forwarded_ip_secret_unconfigured').length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('valid signed forwarded requests emit zero warnings', async t => {
+  const h = await openHarness(t);
+  if (!h) return;
+  try {
+    const secret = 'valid-test-forwarded-secret-012345678';
+    const warnings: Record<string, unknown>[] = [];
+    const app = h.makeApp({
+      forwardedClientSecrets: [secret],
+      logWarn: (entry) => { warnings.push(entry); },
+    });
+    const token = await publish({ ...h, app }, formDefinition('warn-valid'));
+    for (let i = 0; i < 3; i++) {
+      const address = `10.2.2.${i + 1}`;
+      await postForm(app, token, `val_${i}`, {}, {
+        'x-archway-forwarded-for': address,
+        'x-archway-forwarded-signature': signForwardedClient(address, secret, NOW),
+      });
+    }
+    assert.equal(warnings.length, 0);
+  } finally {
+    await h.close();
+  }
 });

@@ -99,6 +99,31 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studio.service flows-backup.timer
 ```
 
+## Hosting Forms and Chat Publicly
+
+Customers can open hosted forms and chats without signing in. Only these Studio paths are safe to serve without auth:
+
+- `/forms/*`
+- `/chat/*`
+- `/api/public/*`
+- `/_next/static/*` (the page scripts and styles; without them a hosted page stays on "Loading")
+
+When you expose them through a reverse proxy:
+
+- Use Console sign-in on any public host. Set the `ARCHWAY_CONSOLE_*` keys in `studio.env` and leave `ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY` unset, so Studio never attaches `ARCHWAY_FLOWS_TOKEN` to a visitor's request. Single-tenant proxying is only for hosts reachable on loopback or a private network.
+- Keep Console sign-in or reverse-proxy auth on `/api/flows/*`, `/settings`, and every editor and run route (`/`, `/flows/*`, `/runs/*`, `/templates/*`, `/app-steps/*`, `/extensions/*`). Route only the four public paths above around that auth.
+- Set `ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS` in `studio.env` to the exact public `host[:port]` (comma-separated for several). Studio refuses every POST from a host that is not loopback and not listed, so hosted forms and chat answer `403` without it.
+- Set `ARCHWAY_FLOWS_FORWARDED_IP_SECRET` in `studio.env` to a dedicated signing key shared between Studio and the API (at least 32 bytes, separate from `ARCHWAY_FLOWS_INTERNAL_SECRET`). Studio signs the resolved client IP with `x-archway-forwarded-for` and `x-archway-forwarded-signature` on requests to the API. Required in production for `/api/public/*` alongside `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` or `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS`; missing or shorter than 32 bytes answers `503`.
+- Tell Studio where the real client IP comes from, so per-visitor rate limits count real callers. In production `/api/public/*` answers `503` until exactly one of these is set in `studio.env` to a valid value. An unknown header name or an out-of-range hop count also gives `503`.
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER`: a single header your edge always overwrites with the connecting address. Allowed values are `cf-connecting-ip`, `do-connecting-ip`, `true-client-ip`, and `x-real-ip`. Studio reads only that header. Common choices:
+    - Cloudflare: `cf-connecting-ip`.
+    - DigitalOcean App Platform: `do-connecting-ip`.
+    - Nginx (`proxy_set_header X-Real-IP $remote_addr;`) or Caddy (`header_up X-Real-IP {remote_host}`): `x-real-ip`.
+    - Any other edge: check its own documentation that it overwrites, not appends to, the header you name.
+  - `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS`: the number of trusted proxies that append to `X-Forwarded-For`, from `1` to `16`. Studio takes the entry that many places from the right and ignores anything the caller put further left. A list shorter than the hop count gives no client address. It also ignores `X-Real-IP`.
+- Studio counts an IPv6 visitor by its `/64` prefix and reads `::ffff:` addresses as IPv4. It forwards only the resolved client IP to the API. Requests with no trusted IP share one `direct` rate-limit bucket.
+- Studio stops reading a request body after 10 seconds and answers `408`.
+
 ## Caller Address for Public Forms and Chat
 
 Set the source of the caller address in `/etc/archway-flows/api.env` so that per-address rate limits and per-link reply limits count real callers:

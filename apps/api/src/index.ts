@@ -165,6 +165,7 @@ export {
   FORWARDED_CLIENT_SIGNATURE_HEADER,
   TRUSTED_PROXY_HEADERS,
   normalizeClientAddress,
+  parseForwardedClientSecrets,
   parseTrustedProxyHeader,
   parseTrustedProxyHops,
   resolveClientKey,
@@ -438,6 +439,7 @@ export interface ApiDependencies {
   readonly callbackSweepIntervalMs?: number;
   readonly callbackAllowedOrgIds?: ReadonlySet<string>;
   readonly shutdownSignal?: AbortSignal;
+  readonly logWarn?: (entry: Record<string, unknown>) => void;
   readonly onCallbackError?: (error: unknown, context: string) => void;
   readonly onReady?: (controls: { readonly drainCallbacks: (timeoutMs?: number) => Promise<boolean> }) => void;
 }
@@ -3093,15 +3095,29 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }),
   );
   const forwardedClientSecrets = (deps.forwardedClientSecrets ?? []).filter(secret => secret.length > 0);
+  const warn = deps.logWarn ?? ((entry: Record<string, unknown>) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
+  let lastWarnedForwardedUnconfiguredSec = Number.NEGATIVE_INFINITY;
+  let lastWarnedForwardedInvalidSec = Number.NEGATIVE_INFINITY;
   const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
     const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
+    const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     return resolveClientKey({
       header: name => c.req.header(name),
       peer,
       trustedHeader: deps.trustedProxyHeader,
       trustedHops: deps.trustedProxyHops,
       forwardedSecrets: forwardedClientSecrets,
-      nowSec: deps.nowSec?.() ?? Math.floor(Date.now() / 1000),
+      nowSec,
+      onForwardedAddressIgnored: (reason) => {
+        if (reason === 'unconfigured' && nowSec - lastWarnedForwardedUnconfiguredSec >= 60) {
+          lastWarnedForwardedUnconfiguredSec = nowSec;
+          warn({ level: 'warn', component: 'client_address', reason: 'forwarded_ip_secret_unconfigured', message: 'Received a signed forwarded client address without ARCHWAY_FLOWS_FORWARDED_IP_SECRET configured; ignoring it.' });
+        }
+        if (reason === 'invalid_signature' && nowSec - lastWarnedForwardedInvalidSec >= 60) {
+          lastWarnedForwardedInvalidSec = nowSec;
+          warn({ level: 'warn', component: 'client_address', reason: 'forwarded_ip_signature_invalid', message: 'Received a signed forwarded client address that failed verification; ignoring it.' });
+        }
+      },
     });
   };
   app.get('/v1/openapi.json', (c) => discoveryJson(buildFlowsOpenApiSpec(discoveryOrigin(c))));

@@ -1,8 +1,6 @@
 import type { Metadata } from 'next';
 import { Geist_Mono, Instrument_Sans } from 'next/font/google';
 import type { ReactNode } from 'react';
-import { FlowsAppFrame } from '../components/FlowsAppFrame';
-import { readServerFrameContext } from '../lib/server-frame';
 import './globals.css';
 
 const sans = Instrument_Sans({
@@ -23,8 +21,7 @@ export const metadata: Metadata = {
   description: 'Design, test, and inspect durable Archway automations.',
 };
 
-export default async function RootLayout({ children }: { children: ReactNode }) {
-  const frameContext = await readServerFrameContext();
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html
       lang="en"
@@ -34,9 +31,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       data-ds-mode="light"
       className={`${sans.variable} ${mono.variable}`}
     >
-      <body>
-        <FlowsAppFrame initialContext={frameContext}>{children}</FlowsAppFrame>
-      </body>
+      <body>{children}</body>
     </html>
   );
 }
