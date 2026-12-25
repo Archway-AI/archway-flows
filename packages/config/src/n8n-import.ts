@@ -922,8 +922,19 @@ function isSecretField(name: string, value: unknown): boolean {
   return isSensitiveKey(name) || contentHoldsRawSecret(name) || valueHoldsRawSecret(value);
 }
 
+function isSecretHeaderField(name: string, value: unknown): boolean {
+  return isSecretField(name, value) || (/\s/.test(name) && isSensitiveKey(name.replace(/\s+/g, '-')));
+}
+
+function looksLikeQueryKeySecret(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
+  if (text.length < 16 || /\s/.test(text) || isN8nExpressionString(text)) return false;
+  return /[A-Za-z]/.test(text) && /\d/.test(text);
+}
+
 function isSecretQueryField(name: string, value: unknown): boolean {
-  return name.trim().toLowerCase() === 'key' || isSecretField(name, value);
+  return (name.trim().toLowerCase() === 'key' && looksLikeQueryKeySecret(value)) || isSecretHeaderField(name, value);
 }
 
 function safeLabel(text: string): string {
@@ -1050,7 +1061,7 @@ function inlineHttpCredentials(params: RecordValue): Array<{ type: string; name:
       : [];
   if (params.sendHeaders === true) {
     for (const [name, value] of [...entriesOf(params.headerParameters), ...Object.entries(parseJsonObject(params.jsonHeaders) ?? {})]) {
-      if (!isSecretField(name, value)) continue;
+      if (!isSecretHeaderField(name, value)) continue;
       const scheme = name.toLowerCase() === 'authorization' && typeof value === 'string' ? /^=?\s*(bearer|basic)\s/i.exec(value)?.[1]?.toLowerCase() : undefined;
       found.push({ type: scheme === 'bearer' ? 'httpBearerAuth' : scheme === 'basic' ? 'httpBasicAuth' : 'httpHeaderAuth', name });
     }
@@ -1621,8 +1632,7 @@ function boundedNumber(raw: unknown, min: number, max: number): number | null {
 }
 
 function isSensitiveKey(key: string): boolean {
-  const normalized = /\s/.test(key) ? key.replace(/\s+/g, '-') : key;
-  return /(secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(normalized);
+  return /(secret|token|password|passwd|passphrase|api[_-]?key|access[_-]?key|authorization|bearer|private[_-]?key|credential|cookie)/i.test(key);
 }
 
 function hasSensitiveKeysDeep(value: unknown, depth = 0): boolean {
@@ -3149,7 +3159,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           if (!hName || FORBIDDEN_KEYS.has(hName)) continue;
           if (!VALID_HTTP_HEADER_RE.test(hName)) {
             const rawVal = translateExpressionValue(entry.value, nodeId);
-            if (isSecretField(hName, rawVal)) strippedCredentials += 1;
+            if (isSecretHeaderField(hName, rawVal)) strippedCredentials += 1;
             warnings.push({
               nodeName: rawNode.name,
               nodeId,
@@ -3174,7 +3184,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             continue;
           }
           const hVal = translateExpressionValue(entry.value, nodeId);
-          if (isSecretField(hName, hVal)) {
+          if (isSecretHeaderField(hName, hVal)) {
             strippedCredentials += 1;
             warnings.push({
               nodeName: rawNode.name,

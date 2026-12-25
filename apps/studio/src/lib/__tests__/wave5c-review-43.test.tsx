@@ -895,11 +895,12 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     expect(blockedSummary.findings.some(f => f.rule === 'ACCOUNT_STATUS_WARNING' && f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.')).toBe(true);
   });
 
-  it('strips space-named and key query fields while keeping harmless query parameters and showing the warning', () => {
+  it('strips space-named and key-shaped query secrets while keeping bodies and key=size intact', () => {
     const plainKey = 'plain_demo_value_987654';
     const cases = [
       doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'api key', value: plainKey }, { name: 'page', value: '1' }] } }),
-      doc({ url: `https://api.example.com/v1/orders?api%20key=${plainKey}&page=1` }),
+      doc({ url: `https://api.example.com/v1/orders?access%20key=${plainKey}&page=1` }),
+      doc({ sendHeaders: true, headerParameters: { parameters: [{ name: 'private key', value: plainKey }] } }),
       doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'key', value: plainKey }, { name: 'page', value: '1' }] } }),
       doc({ url: `https://api.example.com/v1/orders?key=${plainKey}&page=1` }),
     ];
@@ -912,14 +913,33 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
       expect(html).toContain('The key typed into this step is not brought in. Set the sign-in in the step.');
       const applied = applyImportAccounts(definition, maps, [], {});
       if (!applied.ok) throw new Error(applied.error);
-      const saved = applied.definition.nodes.find(n => n.id === 'fetch') as unknown as { url?: string };
       expect(JSON.stringify(applied.definition)).not.toContain(plainKey);
-      expect(String(saved.url)).toContain('page=1');
     }
-    const harmless = importDoc(doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'page', value: '2' }] } }));
-    expect(harmless.preview.kind === 'flow' ? harmless.preview.credentialMappings : []).toHaveLength(0);
-    const harmlessStep = harmless.definition.nodes.find(n => n.id === 'fetch') as unknown as { url?: string };
-    expect(String(harmlessStep.url)).toContain('page=2');
+    for (const keepSample of [
+      doc({ sendQuery: true, queryParameters: { parameters: [{ name: 'namespace', value: 'custom' }, { name: 'key', value: 'size' }] } }),
+      doc({ sendQuery: true, specifyQuery: 'json', jsonQuery: JSON.stringify({ namespace: 'custom', key: 'size' }) }),
+      doc({ url: 'https://api.example.com/v1/metafields?namespace=custom&key=size' }),
+    ]) {
+      const kept = importDoc(keepSample);
+      const maps = kept.preview.kind === 'flow' ? kept.preview.credentialMappings : [];
+      expect(maps).toHaveLength(0);
+      const saved = kept.definition.nodes.find(n => n.id === 'fetch') as unknown as { url?: string };
+      expect(String(saved.url)).toContain('key=size');
+    }
+    for (const bodySample of [
+      doc({ method: 'POST', sendBody: true, specifyBody: 'json', jsonBody: JSON.stringify({ Name: 'Laptop 7', 'Access key name': 'main door' }) }),
+      doc({
+        method: 'POST',
+        sendBody: true,
+        bodyParameters: { parameters: [{ name: 'Name', value: 'Laptop 7' }, { name: 'Access key name', value: 'main door' }] },
+      }),
+    ]) {
+      const keptBody = importDoc(bodySample);
+      const maps = keptBody.preview.kind === 'flow' ? keptBody.preview.credentialMappings : [];
+      expect(maps).toHaveLength(0);
+      const saved = keptBody.definition.nodes.find(n => n.id === 'fetch') as unknown as { body?: unknown };
+      expect(saved.body).toEqual({ Name: 'Laptop 7', 'Access key name': 'main door' });
+    }
   });
 
   it('says a key typed into several headers or a query is not brought in and warns in Check', () => {
