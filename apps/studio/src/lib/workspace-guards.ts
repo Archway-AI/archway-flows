@@ -175,6 +175,40 @@ export function createLeaveLinkHandler(input: {
   };
 }
 
+export interface HashTarget {
+  readonly hasAttribute: (name: string) => boolean;
+}
+
+export function createHashLinkHandler<T extends HashTarget>(input: {
+  readonly find: (id: string) => T | null;
+  readonly location: { readonly pathname: string; readonly search: string };
+  readonly replaceUrl: (url: string) => void;
+  readonly reveal: (target: T) => void;
+}) {
+  return (event: LinkClickEvent): boolean => {
+    if (event.defaultPrevented || event.button !== 0) return false;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
+    const anchor = event.target?.closest('a[href]') ?? null;
+    if (!anchor || anchor.hasAttribute('download')) return false;
+    const frame = anchor.getAttribute('target');
+    if (frame && frame !== '_self') return false;
+    const href = anchor.getAttribute('href');
+    if (!href || href.length < 2 || !href.startsWith('#')) return false;
+    let id = href.slice(1);
+    try {
+      id = decodeURIComponent(id);
+    } catch {
+      return false;
+    }
+    const target = input.find(id);
+    if (!target) return false;
+    event.preventDefault();
+    input.replaceUrl(`${input.location.pathname}${input.location.search}${href}`);
+    input.reveal(target);
+    return true;
+  };
+}
+
 export interface CommitOptions {
   readonly preserveJsonDraft?: boolean;
   readonly applyingJson?: boolean;

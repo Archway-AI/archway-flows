@@ -11,7 +11,7 @@ export function GoesToList({
 }: {
   readonly rows: readonly GoesToRow[];
   readonly editable: boolean;
-  readonly onRemove: (targetId: string) => void;
+  readonly onRemove: (row: GoesToRow) => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const buttonsRef = useRef<(HTMLButtonElement | null)[]>([]);
@@ -45,7 +45,7 @@ export function GoesToList({
                 aria-label={`${REMOVE_LINE_LABEL}: ${row.exit} to ${row.targetTitle}`}
                 onClick={() => {
                   focusIndex.current = index;
-                  onRemove(row.targetId!);
+                  onRemove(row);
                 }}
               >
                 {REMOVE_LINE_LABEL}

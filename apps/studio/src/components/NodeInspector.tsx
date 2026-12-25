@@ -2153,7 +2153,7 @@ export function NodeInspector({
       )}
 
       {goesToRows.length > 0 && (
-        <GoesToList rows={goesToRows} editable={!disabled} onRemove={targetId => commitFlow(removeLineTo(flow, node.id, targetId))} />
+        <GoesToList rows={goesToRows} editable={!disabled} onRemove={row => row.targetId !== null && commitFlow(removeLineTo(flow, node.id, row.targetId, row.port))} />
       )}
 
       {offerRunMode && (

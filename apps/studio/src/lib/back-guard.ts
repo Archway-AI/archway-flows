@@ -1,6 +1,8 @@
 export interface BackGuardHistory {
   readonly state: unknown;
+  readonly length: number;
   pushState(state: unknown, unused: string, url?: string | null): void;
+  replaceState(state: unknown, unused: string, url?: string | null): void;
   go(delta: number): void;
 }
 
@@ -10,6 +12,7 @@ export interface BackGuardInput {
   readonly isUnsaved: () => boolean;
   readonly request: (proceed: () => void) => boolean;
   readonly onLeaving?: () => void;
+  readonly onNoEarlierPage?: () => void;
 }
 
 export interface BackGuard {
@@ -21,7 +24,7 @@ export interface BackGuard {
 
 export function createBackGuard(input: BackGuardInput): BackGuard {
   let armed = false;
-  let ignored = 0;
+  const pending: Array<string | null> = [];
   let hash = '';
   const hashNow = () => {
     const href = input.href();
@@ -34,8 +37,8 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
     hash = hashNow();
     input.history.pushState(input.history.state, '', input.href());
   };
-  const step = (delta: number) => {
-    ignored += 1;
+  const step = (delta: number, restoreHref: string | null = null) => {
+    pending.push(restoreHref);
     input.history.go(delta);
   };
   return {
@@ -44,11 +47,12 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
     disarm: () => {
       if (!armed) return;
       armed = false;
-      step(-1);
+      step(-1, input.href());
     },
     onPopState: () => {
-      if (ignored > 0) {
-        ignored -= 1;
+      if (pending.length > 0) {
+        const restoreHref = pending.shift();
+        if (restoreHref != null) input.history.replaceState(input.history.state, '', restoreHref);
         return;
       }
       if (!armed) return;
@@ -63,10 +67,14 @@ export function createBackGuard(input: BackGuardInput): BackGuard {
       }
       arm();
       input.request(() => {
-        const steps = armed ? -2 : -1;
+        const depth = armed ? 2 : 1;
         armed = false;
         input.onLeaving?.();
-        step(steps);
+        if (input.history.length <= depth && input.onNoEarlierPage) {
+          input.onNoEarlierPage();
+          return;
+        }
+        step(-depth);
       });
     },
   };

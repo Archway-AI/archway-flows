@@ -64,3 +64,30 @@ export function focusButtonByLabel(root: LabeledButtons | null | undefined, labe
   }
   return false;
 }
+
+export interface LiveControlRoot {
+  querySelector: (selector: string) => (FocusTarget & { readonly disabled?: boolean }) | null;
+}
+
+export function focusLiveControl(root: LiveControlRoot | null | undefined, selectors: readonly string[]): boolean {
+  if (!root) return false;
+  for (const selector of selectors) {
+    const match = root.querySelector(selector);
+    if (match && match.isConnected && !match.disabled) {
+      match.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
+}
+
+export function focusStrandedOnHistoryStep(input: {
+  readonly root: LiveControlRoot | null | undefined;
+  readonly active: (FocusTarget & { readonly disabled?: boolean }) | null;
+  readonly body: unknown;
+  readonly selectors: readonly string[];
+}): boolean {
+  const stranded = focusLost(input.active, input.body) || input.active?.disabled === true;
+  if (!stranded) return false;
+  return focusLiveControl(input.root, input.selectors);
+}

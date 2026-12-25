@@ -50,15 +50,20 @@ describe('stack item 1: the Edit to Publish guard', () => {
     expect(PUBLISH_AFTER_EDIT_QUIET_MS).toBe(600);
   });
 
-  it('restarts the 600 ms window at each blocked try', () => {
+  it('does not restart the 600 ms window at a blocked try but does at each marked edit', () => {
     let clock = 0;
     const guard = createEditPublishGuard(() => clock);
     guard.markEdit();
     clock += 450;
     expect(guard.allowsPublish()).toBe(false);
+    clock += 200;
+    expect(guard.allowsPublish()).toBe(true);
+    guard.markEdit();
+    clock += 450;
+    guard.markEdit();
     clock += 450;
     expect(guard.allowsPublish()).toBe(false);
-    clock += 650;
+    clock += 200;
     expect(guard.allowsPublish()).toBe(true);
   });
 });
@@ -183,21 +188,28 @@ describe('stack item 16: Goes to', () => {
 describe('stack item 8: the back guard', () => {
   function fakeHistory() {
     const entries: unknown[] = [null, null];
+    const urls: Array<string | undefined> = [undefined, undefined];
     let index = 1;
     const history: BackGuardHistory = {
       get state() {
         return entries[index];
+      },
+      get length() {
+        return entries.length;
       },
       pushState: vi.fn(() => {
         entries.splice(index + 1);
         entries.push(null);
         index += 1;
       }),
+      replaceState: vi.fn((state: unknown, _unused: string, url?: string | null) => {
+        urls[index] = url ?? urls[index];
+      }),
       go: vi.fn((delta: number) => {
         index += delta;
       }),
     };
-    return { history, position: () => index };
+    return { history, position: () => index, urls };
   }
 
   it('asks once on back with unsaved changes and stays put on Stay', () => {
@@ -311,6 +323,38 @@ describe('stack item 8: the back guard', () => {
       expect(handled).toBe(false);
     }
     expect(guard.request).not.toHaveBeenCalled();
+  });
+
+  it('keeps the chosen view in the URL when disarming after a save (async popstate)', () => {
+    const { history, urls, position } = fakeHistory();
+    let href = '/f';
+    const guard = createBackGuard({ history, href: () => href, isUnsaved: () => true, request: () => true });
+    guard.arm();
+    href = '/f?view=json';
+    guard.disarm();
+    expect(position()).toBe(1);
+    expect(history.replaceState).not.toHaveBeenCalled();
+    guard.onPopState();
+    expect(history.replaceState).toHaveBeenCalledWith(null, '', '/f?view=json');
+    expect(urls[1]).toBe('/f?view=json');
+    guard.onPopState();
+    expect(history.replaceState).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the chosen view when popstate fires synchronously inside go()', () => {
+    const { history, urls } = fakeHistory();
+    let href = '/f';
+    const guard = createBackGuard({ history, href: () => href, isUnsaved: () => true, request: () => true });
+    const go = history.go;
+    history.go = vi.fn((delta: number) => {
+      go(delta);
+      guard.onPopState();
+    });
+    guard.arm();
+    href = '/f?view=json';
+    guard.disarm();
+    expect(urls[1]).toBe('/f?view=json');
+    expect(history.replaceState).toHaveBeenCalledTimes(1);
   });
 
   it('goes straight back when nothing is unsaved', () => {

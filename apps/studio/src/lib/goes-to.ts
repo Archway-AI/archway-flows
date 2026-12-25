@@ -7,6 +7,7 @@ import type { StudioFlow, StudioNode } from './types';
 export interface GoesToRow {
   readonly key: string;
   readonly exit: string;
+  readonly port: string;
   readonly targetId: string | null;
   readonly targetTitle: string | null;
 }
@@ -31,38 +32,29 @@ export function buildGoesToRows(flow: StudioFlow, nodeId: string): GoesToRow[] {
   if (!node) return [];
   const outgoing = flow.edges.filter(edge => edge.from === nodeId);
   const exits = listStepExits(node, outgoing.map(edge => edge.port));
-  const rank = (port: string) => {
-    const index = exits.indexOf(port);
-    return index < 0 ? exits.length : index;
-  };
-  const targets: string[] = [];
-  for (const edge of [...outgoing].sort((a, b) => rank(a.port) - rank(b.port))) {
-    if (!targets.includes(edge.to)) targets.push(edge.to);
-  }
-  const rows: GoesToRow[] = targets.map(target => {
-    const ports = outgoing
-      .filter(edge => edge.to === target)
-      .map(edge => edge.port)
-      .sort((a, b) => rank(a) - rank(b));
-    return {
-      key: `line:${target}`,
-      exit: joinExitLabels(node, ports) || GOES_TO_PLAIN_EXIT,
-      targetId: target,
-      targetTitle: titleOf(flow, target),
-    };
-  });
-  for (const port of listOpenOutputPorts(flow, nodeId, exits)) {
-    rows.push({
-      key: `open:${port}`,
-      exit: joinExitLabels(node, [port]) || GOES_TO_PLAIN_EXIT,
-      targetId: null,
-      targetTitle: null,
-    });
+  const open = listOpenOutputPorts(flow, nodeId, exits);
+  const ports = listStepExits(node, [...new Set([...outgoing.map(edge => edge.port), ...exits, ...open])]);
+  const rows: GoesToRow[] = [];
+  for (const port of ports) {
+    const label = joinExitLabels(node, [port]) || GOES_TO_PLAIN_EXIT;
+    const lines = outgoing.filter(edge => edge.port === port);
+    for (const edge of lines) {
+      rows.push({
+        key: `line:${port}:${edge.to}`,
+        exit: label,
+        port,
+        targetId: edge.to,
+        targetTitle: titleOf(flow, edge.to),
+      });
+    }
+    if (lines.length === 0 && open.includes(port)) {
+      rows.push({ key: `open:${port}`, exit: label, port, targetId: null, targetTitle: null });
+    }
   }
   return rows;
 }
 
-export function removeLineTo(flow: StudioFlow, nodeId: string, targetId: string): StudioFlow {
-  const edges = flow.edges.filter(edge => !(edge.from === nodeId && edge.to === targetId));
+export function removeLineTo(flow: StudioFlow, nodeId: string, targetId: string, port?: string): StudioFlow {
+  const edges = flow.edges.filter(edge => !(edge.from === nodeId && edge.to === targetId && (port === undefined || edge.port === port)));
   return edges.length === flow.edges.length ? flow : { ...flow, edges };
 }

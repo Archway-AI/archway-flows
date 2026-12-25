@@ -4007,6 +4007,14 @@ a {
   font-weight: 600;
 }
 
+.studio-test-step-duration {
+  flex: 0 0 auto;
+  min-width: 4.5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .studio-node-status.is-not-reached {
   color: var(--ds-muted);
 }
@@ -4172,6 +4180,7 @@ a {
 }
 
 .studio-test-step-name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4855,6 +4864,11 @@ a {
   pointer-events: all;
 }
 
+.studio-canvas .react-flow__node.selected,
+.studio-canvas .react-flow__node.dragging {
+  z-index: 1002 !important;
+}
+
 .studio-edge-label.is-danger {
   color: var(--ds-danger);
 }
@@ -5038,6 +5052,25 @@ a {
   .studio-canvas .react-flow__minimap,
   .react-flow__minimap {
     display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .studio-workbench > .studio-inspector,
+  .studio-workbench > .studio-inspector.is-floating {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    width: 100%;
+    max-height: 70vh;
+    max-height: 70dvh;
+    margin: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-top: 1px solid var(--ds-line);
+    box-shadow: var(--ds-shadow-card);
   }
 }
 

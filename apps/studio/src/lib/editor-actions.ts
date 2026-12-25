@@ -59,6 +59,7 @@ export function toFrameActions(list: EditorActionList): FrameActions {
 }
 
 export const PUBLISH_AFTER_EDIT_QUIET_MS = 600;
+export const PUBLISH_WAIT_MESSAGE = 'Wait a moment, then press Publish again.';
 
 export interface EditPublishGuard {
   markEdit: () => void;
@@ -72,9 +73,7 @@ export function createEditPublishGuard(now: () => number = () => Date.now()): Ed
       editedAt = now();
     },
     allowsPublish: () => {
-      if (editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS) return true;
-      editedAt = now();
-      return false;
+      return editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS;
     },
   };
 }

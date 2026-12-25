@@ -1,0 +1,447 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
+import { PUBLISH_WAIT_MESSAGE } from '../editor-actions';
+import type { StudioDataSource, StudioFlow, StudioRun } from '../types';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type Json = Record<string, unknown>;
+
+const manifests = [
+  {
+    triggers: [
+      {
+        eventName: 'order.created',
+        propertiesSchema: { properties: { count: { type: 'number' }, name: { type: 'string' } } },
+      },
+    ],
+  },
+];
+
+let active: { root: Root; host: HTMLElement } | null = null;
+
+beforeEach(() => {
+  vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  if (active) {
+    const current = active;
+    active = null;
+    await act(async () => current.root.unmount());
+    current.host.remove();
+  }
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
+});
+
+const trigger = { id: 'start', type: 'connections_event', eventName: 'order.created' };
+
+function flowOf(nodes: Json[], edges: Json[]): StudioFlow {
+  return { schema: 'flows/v1', slug: 'dom-flow', title: 'Dom flow', trigger, nodes, edges } as unknown as StudioFlow;
+}
+
+const sameTargetFlow = () =>
+  flowOf(
+    [
+      { id: 'route', type: 'branch', title: 'Route', condition: { op: 'in', path: 'trigger.properties.count', values: [1, 2] } },
+      { id: 'tag', type: 'noop', title: 'Tag order' },
+    ],
+    [
+      { from: 'start', port: 'out', to: 'route' },
+      { from: 'route', port: 'true', to: 'tag' },
+      { from: 'route', port: 'false', to: 'tag' },
+    ],
+  );
+
+const loopFlow = () =>
+  flowOf(
+    [
+      { id: 'each', type: 'for_each', title: 'Each order', items: '{{ trigger.properties.items }}', body: { nodes: [] } },
+      { id: 'a', type: 'noop', title: 'Alpha step' },
+      { id: 'b', type: 'noop', title: 'Beta step' },
+    ],
+    [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'item', to: 'a' },
+      { from: 'each', port: 'done', to: 'b' },
+    ],
+  );
+
+const publishableFlow = () =>
+  ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'dom-flow',
+    title: 'Dom flow',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  }) as unknown as StudioFlow;
+
+const timedRun: StudioRun = {
+  id: 'run_timed',
+  flowSlug: 'dom-flow',
+  status: 'succeeded',
+  dryRun: true,
+  steps: [
+    { nodeId: 'each', status: 'succeeded', output: { count: 1 }, durationMs: 8 },
+    { nodeId: 'a', status: 'succeeded', output: { ok: true }, durationMs: 1234 },
+    { nodeId: 'b', status: 'succeeded', output: { ok: true } },
+  ],
+} as unknown as StudioRun;
+
+async function settle(ms = 0) {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, ms));
+  });
+}
+
+async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
+  const saveDraft = vi.fn(async (next: StudioFlow) => next);
+  const publishFlow = vi.fn(async () => undefined);
+  const dataSource = {
+    listFlowSummaries: async () => [{ slug: flow.slug, title: flow.title, status: 'active' }],
+    listFlows: async () => [flow],
+    getFlow: async () => flow,
+    saveDraft,
+    publishFlow,
+    listRuns: async () => [],
+    getRun: async () => {
+      throw new Error('none');
+    },
+    getRunSteps: async () => [],
+    replayRun: async () => ({}),
+    simulateFlow: vi.fn(async () => timedRun),
+    listExtensions: async () => manifests,
+  } as unknown as StudioDataSource;
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  active = { root, host };
+  await act(async () => {
+    root.render(<FlowsStudioWorkspace initialFlow={flow} dataSource={dataSource} initialQuery={query as never} />);
+  });
+  await settle();
+  return { host, saveDraft, publishFlow };
+}
+
+async function click(element: Element | null | undefined) {
+  if (!element) throw new Error('Nothing to click');
+  await act(async () => {
+    (element as HTMLElement).click();
+  });
+}
+
+function button(scope: ParentNode, text: string): HTMLButtonElement {
+  const found = Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).find(item => (item.textContent ?? '').trim() === text);
+  if (!found) throw new Error(`No button ${text}`);
+  return found;
+}
+
+function goesTo(host: ParentNode) {
+  return host.querySelector('[aria-label="Goes to"]');
+}
+
+function goesToRows(host: ParentNode) {
+  return Array.from(goesTo(host)?.querySelectorAll('li') ?? []).map(row => (row.textContent ?? '').replace('Remove line', '').trim());
+}
+
+function statusTexts(host: ParentNode) {
+  return Array.from(host.querySelectorAll('[role="status"]'))
+    .map(item => item.textContent ?? '')
+    .join(' | ');
+}
+
+const leaveOpen = () => document.body.textContent?.includes('You have unsaved changes') ?? false;
+
+function stubHistoryGo() {
+  return vi.spyOn(window.history, 'go').mockImplementation(() => {
+    setTimeout(() => window.dispatchEvent(new PopStateEvent('popstate')), 0);
+  });
+}
+
+async function pressBack() {
+  await act(async () => {
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await settle(20);
+}
+
+async function editSomething(host: ParentNode) {
+  await click(goesTo(host)?.querySelector('button'));
+}
+
+function stubNavigation() {
+  const assign = vi.fn();
+  const replace = vi.fn();
+  const real = window.location;
+  vi.stubGlobal('location', {
+    get href() {
+      return real.href;
+    },
+    get origin() {
+      return real.origin;
+    },
+    get pathname() {
+      return real.pathname;
+    },
+    get search() {
+      return real.search;
+    },
+    get hash() {
+      return real.hash;
+    },
+    assign,
+    replace,
+  });
+  return { assign, replace };
+}
+
+describe('item 1: the chosen view stays in the address after Save draft', () => {
+  it('keeps a view change made while the guard step is in flight', async () => {
+    stubHistoryGo();
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    await editSomething(host);
+    window.history.replaceState(window.history.state, '', '/?view=json');
+    await click(button(host, 'Save draft'));
+    await settle(80);
+    expect(window.location.search).toBe('?view=json');
+  });
+});
+
+describe('item 2: a tab with no earlier page', () => {
+  it('goes to the automations list when Leave without saving finds nothing to go back to', async () => {
+    const go = stubHistoryGo();
+    Object.defineProperty(window.history, 'length', { configurable: true, get: () => 2 });
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    const { replace } = stubNavigation();
+    await editSomething(host);
+    await pressBack();
+    expect(leaveOpen()).toBe(true);
+    await click(button(document.body, 'Leave without saving'));
+    await settle(40);
+    expect(replace).toHaveBeenCalledWith('/');
+    expect(go).not.toHaveBeenCalled();
+    Reflect.deleteProperty(window.history, 'length');
+  });
+
+  it('steps back when an earlier page exists', async () => {
+    const go = stubHistoryGo();
+    Object.defineProperty(window.history, 'length', { configurable: true, get: () => 6 });
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    const { replace } = stubNavigation();
+    await editSomething(host);
+    await pressBack();
+    await click(button(document.body, 'Leave without saving'));
+    await settle(40);
+    expect(replace).not.toHaveBeenCalled();
+    expect(go).toHaveBeenCalledWith(-2);
+    Reflect.deleteProperty(window.history, 'length');
+  });
+});
+
+describe('item 3: selected steps sit above labels', () => {
+  it('draws the label layer before the step layer so equal layers keep steps on top', async () => {
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    const labels = host.querySelector('.react-flow__edgelabel-renderer');
+    const nodes = host.querySelector('.react-flow__nodes');
+    expect(labels).not.toBeNull();
+    expect(nodes).not.toBeNull();
+    expect(Boolean(labels!.compareDocumentPosition(nodes!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(host.querySelector('.react-flow__node[data-id="route"]')?.classList.contains('selected')).toBe(true);
+  });
+});
+
+describe('item 4: Goes to and Undo', () => {
+  it('removes only the exit that was chosen when two exits reach the same step', async () => {
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    expect(goesToRows(host)).toHaveLength(2);
+    expect(goesTo(host)?.querySelectorAll('button')).toHaveLength(2);
+    await click(goesTo(host)?.querySelector('button'));
+    const rows = goesToRows(host);
+    expect(rows).toHaveLength(2);
+    expect(goesTo(host)?.querySelectorAll('button')).toHaveLength(1);
+    expect(rows.filter(text => text.includes('Tag order'))).toHaveLength(1);
+  });
+
+  it('keeps the two loop rows in place after Remove line', async () => {
+    const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
+    const before = goesToRows(host);
+    expect(before).toHaveLength(2);
+    const buttons = Array.from(goesTo(host)?.querySelectorAll('button') ?? []);
+    await click(buttons[0]);
+    const after = goesToRows(host);
+    expect(after).toHaveLength(2);
+    expect(after[1]).toBe(before[1]);
+    expect(after[0]?.startsWith(before[0]!.split(' ')[0]!)).toBe(true);
+    expect(after[0]).not.toContain('Beta step');
+    expect(after[0]).not.toContain('Alpha step');
+  });
+
+  it('moves focus to a live control after the last Undo is pressed', async () => {
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    await editSomething(host);
+    const undo = host.querySelector<HTMLButtonElement>('[aria-label="Undo"]')!;
+    const redo = host.querySelector<HTMLButtonElement>('[aria-label="Redo"]')!;
+    undo.focus();
+    await click(undo);
+    await act(async () => {
+      await new Promise(resolve => window.requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(undo.disabled).toBe(true);
+    expect(redo.disabled).toBe(false);
+    expect(document.activeElement).toBe(redo);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('falls back to the canvas when nothing can be redone', async () => {
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    await editSomething(host);
+    const undo = host.querySelector<HTMLButtonElement>('[aria-label="Undo"]')!;
+    const redo = host.querySelector<HTMLButtonElement>('[aria-label="Redo"]')!;
+    await click(undo);
+    redo.focus();
+    await click(redo);
+    await act(async () => {
+      await new Promise(resolve => window.requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(redo.disabled).toBe(true);
+    expect(undo.disabled).toBe(false);
+    expect(document.activeElement).toBe(undo);
+  });
+});
+
+describe('item 5: step times', () => {
+  it('shows every step with a time column of tabular numerals', async () => {
+    const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
+    await click(button(host, 'Test'));
+    await settle();
+    const panelRoot = Array.from(host.querySelectorAll<HTMLElement>('.studio-inspector')).find(item => !item.hidden)!;
+    await click(button(panelRoot, 'Test results'));
+    const times = Array.from(panelRoot.querySelectorAll('.studio-test-step-duration')).map(item => item.textContent);
+    expect(times).toEqual(['8 ms', '1.2 s', '']);
+  });
+});
+
+describe('item 6: leaving by a link', () => {
+  it('replaces the guard entry so the flow is in history once', async () => {
+    stubHistoryGo();
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    const { assign, replace } = stubNavigation();
+    await editSomething(host);
+    const link = document.createElement('a');
+    link.href = '/runs';
+    link.textContent = 'Runs';
+    host.appendChild(link);
+    await click(link);
+    expect(leaveOpen()).toBe(true);
+    await click(button(document.body, 'Leave without saving'));
+    await settle(20);
+    expect(replace).toHaveBeenCalledWith('http://localhost:3000/runs');
+    expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe('item 8: an ignored Publish press', () => {
+  async function pressPublish(host: ParentNode) {
+    await click(button(host, 'Publish'));
+    await settle(80);
+    const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'),
+    );
+    if (confirm) await click(confirm);
+    await settle(80);
+  }
+
+  it('says to wait, and a second press does not restart the wait', async () => {
+    const { host, publishFlow } = await mount(publishableFlow(), { mode: 'view' });
+    await click(button(host, 'Edit'));
+    await settle(200);
+    await click(button(host, 'Publish'));
+    expect(statusTexts(host)).toContain(PUBLISH_WAIT_MESSAGE);
+    expect(publishFlow).not.toHaveBeenCalled();
+    await settle(250);
+    await click(button(host, 'Publish'));
+    await settle(200);
+    await pressPublish(host);
+    expect(publishFlow).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('item 9: a repeating key blocks Publish without a key-up listener', () => {
+  it('blocks after a repeat even if the key is never released, and allows a later fresh press', async () => {
+    const { host, publishFlow } = await mount(publishableFlow(), { mode: 'edit' });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    });
+    await click(button(host, 'Publish'));
+    await settle(80);
+    expect(publishFlow).not.toHaveBeenCalled();
+    expect(statusTexts(host)).toContain(PUBLISH_WAIT_MESSAGE);
+    await settle(700);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: false, bubbles: true, cancelable: true }));
+    });
+    await click(button(host, 'Publish'));
+    await settle(80);
+    const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'),
+    );
+    if (confirm) await click(confirm);
+    await settle(80);
+    expect(publishFlow).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('item 10: the skip link with unsaved work', () => {
+  function addSkip(host: HTMLElement) {
+    const main = document.createElement('main');
+    main.id = 'main-content';
+    host.appendChild(main);
+    const skip = document.createElement('a');
+    skip.href = '#main-content';
+    skip.textContent = 'Skip to main content';
+    host.appendChild(skip);
+    return skip;
+  }
+
+  it('never asks about leaving when pressed twice with unsaved edits', async () => {
+    const go = stubHistoryGo();
+    const push = vi.spyOn(window.history, 'pushState');
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    await editSomething(host);
+    const skip = addSkip(host);
+    const before = push.mock.calls.length;
+    const replace = vi.spyOn(window.history, 'replaceState');
+    await click(skip);
+    await click(skip);
+    await settle(20);
+    expect(replace.mock.calls.map(call => call[2])).toEqual(['/#main-content', '/#main-content']);
+    expect(leaveOpen()).toBe(false);
+    expect(push.mock.calls.length).toBe(before);
+    expect(window.location.hash).toBe('#main-content');
+    expect(go).not.toHaveBeenCalled();
+  });
+
+  it('leaves in one step after the skip link was used before typing', async () => {
+    const go = stubHistoryGo();
+    Object.defineProperty(window.history, 'length', { configurable: true, get: () => 6 });
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+    const skip = addSkip(host);
+    const replace = vi.spyOn(window.history, 'replaceState');
+    await click(skip);
+    expect(replace.mock.calls.map(call => call[2])).toEqual(['/#main-content']);
+    expect(window.location.hash).toBe('#main-content');
+    await editSomething(host);
+    await pressBack();
+    expect(leaveOpen()).toBe(true);
+    await click(button(document.body, 'Leave without saving'));
+    await settle(40);
+    expect(go.mock.calls.map(call => call[0])).toEqual([-2]);
+    Reflect.deleteProperty(window.history, 'length');
+  });
+});
