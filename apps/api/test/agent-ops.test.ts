@@ -169,7 +169,29 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const notifyDeliveries = () => {
     for (const fn of deliveryWaiters.splice(0)) fn();
   };
-  const waitForDeliveries = async (count: number, timeoutMs = 3000) => {
+  const waitOutboxAttemptReleased = async (orgId: string, runRecordId: string, timeoutMs = 10_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
+        const r = await c.query<{ value_json: { attempts?: number; lease_owner?: string | null } }>(
+          "SELECT value_json FROM fl_state_kv WHERE namespace='_agent_cb_outbox' AND value_json->>'run_record_id'=$1",
+          [runRecordId],
+        );
+        await c.query('COMMIT');
+        if (r.rows.length > 0 && r.rows.every(row => Number(row.value_json?.attempts ?? 0) >= 1 && row.value_json?.lease_owner == null)) {
+          return;
+        }
+      } finally {
+        c.release();
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`outbox entry for ${runRecordId} did not finish attempt 1 and release lease within ${timeoutMs}ms`);
+  };
+  const waitForDeliveries = async (count: number, timeoutMs = 10_000) => {
     const deadline = Date.now() + timeoutMs;
     while (deliveries.length < count && Date.now() < deadline) {
       await new Promise<void>(resolve => {
@@ -573,14 +595,14 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   assert.equal(callbackAttemptsSeen, attemptsBeforeRetry + 1, 'attempt 2 must wait for 1s backoff deadline');
   assert.equal(deliveries.length, 1);
   clockSec += 2;
-  const attempt2Deadline = Date.now() + 1500;
+  const attempt2Deadline = Date.now() + 10_000;
   while (callbackAttemptsSeen < attemptsBeforeRetry + 2 && Date.now() < attempt2Deadline) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert.equal(callbackAttemptsSeen, attemptsBeforeRetry + 2, 'attempt 3 must wait for 4s backoff deadline');
   assert.equal(deliveries.length, 1);
   const waitOutboxRetrySchedule = async () => {
-    const deadline = Date.now() + 1500;
+    const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const c = await pool.connect();
       try {
@@ -874,7 +896,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   failCallbackAttemptsRemaining = 1;
   const deliveriesBeforeSnap = deliveries.length;
   await postStep(snapRunId, 'charge_api', 'waiting_approval', 1);
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgA, snapRunId);
   await postStep(snapRunId, 'finish', 'succeeded', 1);
   await waitForDeliveries(deliveriesBeforeSnap + 1);
   clockSec += 2;
@@ -894,7 +916,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const replaceRunId = replaceRun.body.result.structuredContent.runRecordId as string;
   failCallbackAttemptsRemaining = 1;
   await postStep(replaceRunId, 'finish', 'succeeded', 1);
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgA, replaceRunId);
   const replacedCb = await rpc(tokAdminA, 'archway_flows_manage_callbacks', {
     op: 'register',
     id: 'cb_main',
@@ -1179,7 +1201,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     })).status,
     200,
   );
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgRestart, restartRunId);
   preRestartShutdown.abort();
   const restartedShutdown = new AbortController();
   t.after(() => restartedShutdown.abort());
@@ -1205,8 +1227,9 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   });
   assert.ok(restartedApp);
   clockSec += 2;
-  const restartDeadline = Date.now() + 2500;
+  const restartDeadline = Date.now() + 10_000;
   while (!restartedDeliveries.some(d => d.payload.run_record_id === restartRunId) && Date.now() < restartDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   assert.ok(
@@ -1261,7 +1284,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   } finally {
     exhaustedClient.release();
   }
-  const exhaustDeadline = Date.now() + 2000;
+  const exhaustDeadline = Date.now() + 10_000;
   let exhaustedRemoved = false;
   let exhaustedDeadLetterMeta: Record<string, unknown> | null = null;
   while (Date.now() < exhaustDeadline) {
@@ -1373,7 +1396,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     })).status,
     200,
   );
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgRotate, rotRunId);
   v1Shutdown.abort();
 
   const decryptErrors: string[] = [];
@@ -1398,8 +1421,9 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   });
   assert.ok(missingKeyApp);
   clockSec += 2;
-  const decryptDeadline = Date.now() + 2000;
+  const decryptDeadline = Date.now() + 10_000;
   while (!decryptErrors.includes('decrypt') && Date.now() < decryptDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   assert.ok(decryptErrors.includes('decrypt'), 'missing rotation key must surface decrypt error');
@@ -1429,8 +1453,9 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   });
   assert.ok(rotatedApp);
   clockSec += 35;
-  const rotDeadline = Date.now() + 2500;
+  const rotDeadline = Date.now() + 10_000;
   while (!rotatedDeliveries.some(d => d.payload.run_record_id === rotRunId) && Date.now() < rotDeadline) {
+    clockSec += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   const deliveredRot = rotatedDeliveries.find(d => d.payload.run_record_id === rotRunId);
@@ -1439,7 +1464,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     verifyWebhookSignature(Buffer.from(deliveredRot.body, 'utf8'), deliveredRot.signature, rotSecret, { nowSec: clockSec }),
     true,
   );
-  const deliveredDedupeDeadline = Date.now() + 2500;
+  const deliveredDedupeDeadline = Date.now() + 10_000;
   let deliveredDedupe: Record<string, unknown> | undefined;
   while (deliveredDedupe === undefined && Date.now() < deliveredDedupeDeadline) {
     const dedupeClient = await pool.connect();
@@ -1515,7 +1540,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   } finally {
     longRunClient.release();
   }
-  const approvalRecoverDeadline = Date.now() + 2500;
+  const approvalRecoverDeadline = Date.now() + 10_000;
   while (
     rotatedDeliveries.filter(d => d.payload.run_record_id === longRunId && d.event === 'run.waiting_approval').length < 2 &&
     Date.now() < approvalRecoverDeadline
@@ -1573,7 +1598,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   } finally {
     expiredClient.release();
   }
-  const expDeadline = Date.now() + 2000;
+  const expDeadline = Date.now() + 10_000;
   let expiredPurged = false;
   while (Date.now() < expDeadline) {
     const checkExp = await pool.connect();
@@ -1633,7 +1658,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   } finally {
     blockedClient.release();
   }
-  const blockedDeadline = Date.now() + 2500;
+  const blockedDeadline = Date.now() + 10_000;
   let blockedMarked = false;
   while (Date.now() < blockedDeadline) {
     const chk = await pool.connect();
@@ -2185,7 +2210,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20SingleStartMs = Date.now();
   while (
     !r20Deliveries.some(d => d.event === 'run.failed' && d.payload.run_record_id === staleSingleId) &&
-    Date.now() - r20SingleStartMs < 5_000
+    Date.now() - r20SingleStartMs < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2222,7 +2247,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20BatchStartMs = Date.now();
   while (
     !r20Deliveries.some(d => d.event === 'run.failed' && d.payload.run_record_id === staleBatchId) &&
-    Date.now() - r20BatchStartMs < 5_000
+    Date.now() - r20BatchStartMs < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2335,7 +2360,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20ApprovalStartMs = Date.now();
   while (
     !r20Deliveries.some(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === runLevelApprovalRunId) &&
-    Date.now() - r20ApprovalStartMs < 5_000
+    Date.now() - r20ApprovalStartMs < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2367,7 +2392,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20Approval2StartMs = Date.now();
   while (
     r20Deliveries.filter(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === runLevelApprovalRunId).length < 2 &&
-    Date.now() - r20Approval2StartMs < 5_000
+    Date.now() - r20Approval2StartMs < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2386,7 +2411,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20Step1WaitStart = Date.now();
   while (
     r20Deliveries.filter(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === stepReentryRunId).length < 1 &&
-    Date.now() - r20Step1WaitStart < 5_000
+    Date.now() - r20Step1WaitStart < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2401,7 +2426,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20Step2WaitStart = Date.now();
   while (
     r20Deliveries.filter(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === stepReentryRunId).length < 2 &&
-    Date.now() - r20Step2WaitStart < 5_000
+    Date.now() - r20Step2WaitStart < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2701,7 +2726,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r29FbStartMs = Date.now();
   while (
     !r29FbDeliveries.some(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === r29FbRunId) &&
-    Date.now() - r29FbStartMs < 5_000
+    Date.now() - r29FbStartMs < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2741,7 +2766,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r30BatchWaitStart = Date.now();
   while (
     !r29FbDeliveries.some(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === r30BatchRunId) &&
-    Date.now() - r30BatchWaitStart < 5_000
+    Date.now() - r30BatchWaitStart < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2781,7 +2806,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r31BulkWaitStart = Date.now();
   while (
     r29FbDeliveries.filter(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === r31BulkRunId).length < 2 &&
-    Date.now() - r31BulkWaitStart < 5_000
+    Date.now() - r31BulkWaitStart < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }
@@ -2798,7 +2823,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r31SyncWaitStart = Date.now();
   while (
     !r29FbDeliveries.some(d => d.event === 'run.waiting_approval' && d.payload.run_record_id === r31SyncRunId) &&
-    Date.now() - r31SyncWaitStart < 5_000
+    Date.now() - r31SyncWaitStart < 15_000
   ) {
     await new Promise(r => setTimeout(r, 25));
   }

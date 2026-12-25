@@ -1,0 +1,256 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  BINDING_AUTH_KINDS,
+  BINDING_STATUS_LABELS,
+  applyTestResult,
+  draftFromBinding,
+  emptyBindingDraft,
+  removeBinding,
+  setBindingEnabled,
+  upsertBinding,
+  type BindingDraft,
+  type ConnectBinding,
+} from '../lib/connect-bindings';
+import { createWave5bClient, Wave5bApiError } from '../lib/wave5b-api';
+import { saveBindingFlow, testBindingFlow } from '../lib/wave5b-controllers';
+import '../wave5b.css';
+import { useDialogFocus } from './useDialogFocus';
+
+export interface ConnectBindingCardsProps {
+  client?: ReturnType<typeof createWave5bClient>;
+  initialBindings?: ConnectBinding[];
+  initialEditor?: { mode: 'add' | 'edit'; draft: BindingDraft; errors?: Record<string, string> };
+}
+
+function StatusPill({ binding }: { binding: ConnectBinding }) {
+  const tone = binding.status === 'unknown' ? 'neutral' : binding.status;
+  return <span className={`w5b-pill w5b-pill-${tone}`}>{BINDING_STATUS_LABELS[binding.status]}</span>;
+}
+
+function formatTested(iso: string | undefined): string | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+}
+
+export function ConnectBindingCards({ client, initialBindings, initialEditor }: ConnectBindingCardsProps) {
+  const api = useMemo(() => client ?? createWave5bClient(), [client]);
+  const [bindings, setBindings] = useState<ConnectBinding[]>(initialBindings ?? []);
+  const [loading, setLoading] = useState(!initialBindings);
+  const [error, setError] = useState<string | null>(null);
+  const [editor, setEditor] = useState(initialEditor ?? null);
+  const [editorErrors, setEditorErrors] = useState<Record<string, string>>(initialEditor?.errors ?? {});
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, () => setEditor(null));
+
+  const refresh = useCallback(async (): Promise<void> => {
+    setLoading(true);
+    try {
+      setBindings(await api.listBindings());
+      setError(null);
+    } catch (caught) {
+      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not load bindings.');
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    if (!initialBindings) void refresh();
+  }, [initialBindings, refresh]);
+
+  const save = async (): Promise<void> => {
+    if (!editor) return;
+    setSaving(true);
+    const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
+    const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, editor.mode === 'add' ? bindings : undefined);
+    setSaving(false);
+    if (outcome.ok) {
+      setBindings(current => upsertBinding(current, outcome.binding));
+      setEditor(null);
+      setEditorErrors({});
+      return;
+    }
+    setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
+  };
+
+  const toggle = async (binding: ConnectBinding): Promise<void> => {
+    const next = !binding.enabled;
+    setBindings(current => setBindingEnabled(current, binding.profileSlug, next));
+    const outcome = await saveBindingFlow(api, draftFromBinding(binding), next);
+    if (outcome.ok) {
+      setBindings(current => upsertBinding(current, outcome.binding));
+    } else {
+      setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
+      setError(outcome.message ?? 'Could not update the binding.');
+    }
+  };
+
+  const runTest = async (binding: ConnectBinding): Promise<void> => {
+    setTesting(binding.profileSlug);
+    const result = await testBindingFlow(api, binding.profileSlug);
+    setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
+    setTesting(null);
+  };
+
+  const remove = async (profileSlug: string): Promise<void> => {
+    try {
+      await api.deleteBinding(profileSlug);
+      setBindings(current => removeBinding(current, profileSlug));
+      setConfirmDelete(null);
+    } catch (caught) {
+      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
+    }
+  };
+
+  const setDraft = (patch: Partial<BindingDraft>): void => {
+    setEditor(current => (current ? { ...current, draft: { ...current.draft, ...patch } } : current));
+  };
+
+  return (
+    <section className="w5b-card" aria-label="Connect bindings">
+      <div className="w5b-row-between">
+        <div>
+          <h2 className="w5b-card-title">Connect MCP bindings</h2>
+          <p className="w5b-muted">Changes apply immediately without restarting the service.</p>
+        </div>
+        <button type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
+          Add binding
+        </button>
+      </div>
+
+      {error && (
+        <p className="w5b-error" role="alert">
+          {error}
+        </p>
+      )}
+      {loading && (
+        <p className="w5b-muted" role="status">
+          Loading bindings
+        </p>
+      )}
+      {!loading && bindings.length === 0 && !error && <p className="w5b-muted">No bindings yet. Add one to expose Connect tools to your automations.</p>}
+
+      <ul className="w5b-binding-list">
+        {bindings.map(binding => {
+          const tested = formatTested(binding.lastTestedAt);
+          return (
+            <li key={binding.profileSlug} className="w5b-binding" data-enabled={binding.enabled}>
+              <div className="w5b-row-between">
+                <div>
+                  <h3 className="w5b-binding-name">{binding.displayName}</h3>
+                  <p className="w5b-muted w5b-mono">{binding.profileSlug}</p>
+                </div>
+                <StatusPill binding={binding} />
+              </div>
+              <p className="w5b-mono w5b-break">{binding.url}</p>
+              <p className="w5b-muted">
+                {BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}
+                {binding.credentialRef ? ` · ${binding.credentialRef}` : ''}
+              </p>
+              {binding.status !== 'unknown' && (
+                <p className="w5b-muted">
+                  {binding.toolCount !== undefined ? `${binding.toolCount} tools` : 'Tools unknown'}
+                  {binding.latencyMs !== undefined ? ` · ${binding.latencyMs} ms` : ''}
+                  {tested ? ` · tested ${tested}` : ''}
+                </p>
+              )}
+              {binding.lastError && (
+                <p className="w5b-error" role="status">
+                  {binding.lastError}
+                </p>
+              )}
+              <div className="w5b-actions">
+                <button type="button" className="w5b-button" disabled={testing === binding.profileSlug} onClick={() => void runTest(binding)}>
+                  {testing === binding.profileSlug ? 'Testing' : 'Test connection'}
+                </button>
+                <button type="button" className="w5b-button" onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
+                  {binding.enabled ? 'Disable' : 'Enable'}
+                </button>
+                <button type="button" className="w5b-button" onClick={() => { setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
+                  Edit
+                </button>
+                {confirmDelete === binding.profileSlug ? (
+                  <>
+                    <button type="button" className="w5b-button w5b-button-danger" onClick={() => void remove(binding.profileSlug)}>
+                      Confirm delete
+                    </button>
+                    <button type="button" className="w5b-button" onClick={() => setConfirmDelete(null)}>
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="w5b-button w5b-button-danger" onClick={() => setConfirmDelete(binding.profileSlug)}>
+                    Delete
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      {editor && (
+        <div className="w5b-modal-backdrop">
+          <form
+            ref={editorRef}
+            className="w5b-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editor.mode === 'add' ? 'Add binding' : 'Edit binding'}
+            noValidate
+            onSubmit={event => {
+              event.preventDefault();
+              void save();
+            }}
+          >
+            <h3 className="w5b-card-title">{editor.mode === 'add' ? 'Add binding' : 'Edit binding'}</h3>
+            <div className="w5b-field">
+              <label htmlFor="w5b-binding-slug">Profile slug</label>
+              <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} aria-describedby={editorErrors.profileSlug ? 'w5b-binding-slug-error' : undefined} />
+              {editorErrors.profileSlug && <p id="w5b-binding-slug-error" className="w5b-error" role="alert">{editorErrors.profileSlug}</p>}
+            </div>
+            <div className="w5b-field">
+              <label htmlFor="w5b-binding-name">Display name</label>
+              <input id="w5b-binding-name" className="w5b-input" value={editor.draft.displayName} onChange={event => setDraft({ displayName: event.target.value })} aria-invalid={Boolean(editorErrors.displayName)} />
+              {editorErrors.displayName && <p className="w5b-error" role="alert">{editorErrors.displayName}</p>}
+            </div>
+            <div className="w5b-field">
+              <label htmlFor="w5b-binding-url">MCP server URL</label>
+              <input id="w5b-binding-url" className="w5b-input" type="url" placeholder="https://mcp.example.com/mcp" value={editor.draft.url} onChange={event => setDraft({ url: event.target.value })} aria-invalid={Boolean(editorErrors.url)} />
+              {editorErrors.url && <p className="w5b-error" role="alert">{editorErrors.url}</p>}
+            </div>
+            <div className="w5b-field">
+              <label htmlFor="w5b-binding-auth">Auth kind</label>
+              <select id="w5b-binding-auth" className="w5b-input" value={editor.draft.authKind} onChange={event => setDraft({ authKind: event.target.value as BindingDraft['authKind'] })}>
+                {BINDING_AUTH_KINDS.map(kind => (
+                  <option key={kind.id} value={kind.id}>
+                    {kind.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="w5b-field">
+              <label htmlFor="w5b-binding-ref">Credential reference</label>
+              <input id="w5b-binding-ref" className="w5b-input w5b-mono" placeholder="connect:profile/key" autoComplete="off" spellCheck={false} value={editor.draft.credentialRef} onChange={event => setDraft({ credentialRef: event.target.value })} aria-invalid={Boolean(editorErrors.credentialRef)} />
+              {editorErrors.credentialRef && <p className="w5b-error" role="alert">{editorErrors.credentialRef}</p>}
+            </div>
+            {editorErrors.form && <p className="w5b-error" role="alert">{editorErrors.form}</p>}
+            <div className="w5b-actions">
+              <button type="submit" className="w5b-button w5b-button-primary" disabled={saving}>
+                {saving ? 'Saving' : 'Save binding'}
+              </button>
+              <button type="button" className="w5b-button" onClick={() => setEditor(null)}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </section>
+  );
+}

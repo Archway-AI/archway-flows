@@ -11,18 +11,20 @@ export function GoesToList({
 }: {
   readonly rows: readonly GoesToRow[];
   readonly editable: boolean;
-  readonly onRemove: (targetId: string) => void;
+  readonly onRemove: (row: GoesToRow) => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const buttonsRef = useRef<(HTMLButtonElement | null)[]>([]);
+  const buttonsRef = useRef<Array<HTMLButtonElement | null | undefined>>([]);
   const focusIndex = useRef<number | null>(null);
   const signature = rows.map(row => row.key).join('|');
   useEffect(() => {
     const wanted = focusIndex.current;
     if (wanted === null) return;
     focusIndex.current = null;
-    const removable = buttonsRef.current.filter((button): button is HTMLButtonElement => button !== null && button.isConnected);
-    const next = buttonsRef.current[wanted] ?? removable[removable.length - 1];
+    const removable = buttonsRef.current.filter((button): button is HTMLButtonElement => Boolean(button?.isConnected));
+    const next =
+      buttonsRef.current.slice(wanted).find((button): button is HTMLButtonElement => Boolean(button?.isConnected)) ??
+      removable[removable.length - 1];
     if (next) next.focus();
     else headingRef.current?.focus();
   }, [signature]);
@@ -45,7 +47,7 @@ export function GoesToList({
                 aria-label={`${REMOVE_LINE_LABEL}: ${row.exit} to ${row.targetTitle}`}
                 onClick={() => {
                   focusIndex.current = index;
-                  onRemove(row.targetId!);
+                  onRemove(row);
                 }}
               >
                 {REMOVE_LINE_LABEL}

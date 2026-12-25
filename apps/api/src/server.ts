@@ -3,7 +3,7 @@ import { createPool, assertEncKvWebhookSecretRefSupported, assertNonPrivilegedRu
 import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
 import { resolveCopilotProviderFromEnv } from './copilot-wiring.js';
 import { createVendorWebhookRuntime } from './vendor-webhook-runtime.js';
-import { parseTrustedProxyHeader, parseTrustedProxyHops } from './client-address.js';
+import { parseForwardedClientSecrets, parseTrustedProxyHeader, parseTrustedProxyHops } from './client-address.js';
 import {
   createApp,
   createConsoleJwtAuthResolver,
@@ -36,18 +36,7 @@ const previousInternalAuthSecrets = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET_PR
   ?.split(',')
   .map(v => v.trim())
   .filter(Boolean);
-const forwardedClientSecrets = [
-  ...(process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET?.trim() ? [process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET.trim()] : []),
-  ...(process.env.ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS
-    ?.split(',')
-    .map(v => v.trim())
-    .filter(Boolean) ?? []),
-];
-for (const secret of forwardedClientSecrets) {
-  if (Buffer.byteLength(secret, 'utf8') < 32) {
-    throw new Error('ARCHWAY_FLOWS_FORWARDED_IP_SECRET and ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS values must each be at least 32 bytes');
-  }
-}
+const forwardedClientSecrets = parseForwardedClientSecrets(process.env, [internalSecret, ...(previousInternalAuthSecrets ?? [])]);
 const callbackEncryptionKeyring = parseCallbackEncryptionKeyringEnv(
   process.env.ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS,
   process.env.ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID,

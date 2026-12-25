@@ -264,9 +264,7 @@ export function TestResultsPanel({
                     <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
                   )}
                   {step.usedPinData && <span className="studio-test-step-note">Pinned data</span>}
-                  {stepDurationLabel(step.durationMs) && (
-                    <span className="studio-test-step-note mono">{stepDurationLabel(step.durationMs)}</span>
-                  )}
+                  <span className="studio-test-step-note studio-test-step-duration mono">{stepDurationLabel(step.durationMs) ?? ''}</span>
                   <span className={`studio-node-status is-${step.status}`}>{stepStateWord(step.status)}</span>
                 </button>
                 {selected && (

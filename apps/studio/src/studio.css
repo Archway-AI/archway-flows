@@ -198,6 +198,15 @@ a {
   font-size: 0.75rem;
 }
 
+.w5b-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .studio-sr-only {
   position: absolute;
   width: 1px;
@@ -4007,6 +4016,14 @@ a {
   font-weight: 600;
 }
 
+.studio-test-step-duration {
+  flex: 0 0 auto;
+  min-width: 4.5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .studio-node-status.is-not-reached {
   color: var(--ds-muted);
 }
@@ -4172,6 +4189,7 @@ a {
 }
 
 .studio-test-step-name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4855,6 +4873,11 @@ a {
   pointer-events: all;
 }
 
+.studio-canvas .react-flow__node.selected,
+.studio-canvas .react-flow__node.dragging {
+  z-index: 1002 !important;
+}
+
 .studio-edge-label.is-danger {
   color: var(--ds-danger);
 }
@@ -5101,4 +5124,18 @@ a {
     line-height: 1.1;
     white-space: normal;
   }
+}
+
+:root,
+[data-ds-mode='dark'] [data-ds-mode='light'] {
+  --studio-customer-action: #1c1917;
+  --studio-customer-action-hover: #292524;
+  --studio-on-customer-action: #ffffff;
+}
+
+[data-ds-mode='dark'],
+[data-ds-mode='light'] [data-ds-mode='dark'] {
+  --studio-customer-action: #fafaf9;
+  --studio-customer-action-hover: #e7e5e4;
+  --studio-on-customer-action: #09090b;
 }

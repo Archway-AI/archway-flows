@@ -261,7 +261,7 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
     );
     expect(okGetBindings.status).toBe(200);
 
-    const badPutBinding = await PUT(
+    const okPutBinding = await PUT(
       new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings/crm-main', {
         method: 'PUT',
         headers: {
@@ -274,13 +274,44 @@ describe('Studio /api/flows proxy CSRF, host pinning, and caller auth isolation'
       }),
       { params: Promise.resolve({ path: ['v1', 'connect', 'bindings', 'crm-main'] }) },
     );
-    expect(badPutBinding.status).toBe(403);
+    expect(okPutBinding.status).toBe(200);
+
+    const badPutBindingsNoId = await PUT(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        method: 'PUT',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(badPutBindingsNoId.status).toBe(403);
+
+    const badPostBindings = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/flows/v1/connect/bindings', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:4102',
+          'sec-fetch-site': 'same-origin',
+          authorization: 'Bearer caller-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'connect', 'bindings'] }) },
+    );
+    expect(badPostBindings.status).toBe(403);
 
     expect(seen).toEqual([
       { url: 'http://127.0.0.1:4101/v1/flows/order-vip/recent-events', method: 'GET' },
       { url: 'http://127.0.0.1:4101/v1/runs/run_123/bundle', method: 'GET' },
       { url: 'http://127.0.0.1:4101/v1/flows/order-vip/shadow-replay', method: 'POST' },
       { url: 'http://127.0.0.1:4101/v1/connect/bindings', method: 'GET' },
+      { url: 'http://127.0.0.1:4101/v1/connect/bindings/crm-main', method: 'PUT' },
     ]);
   });
 

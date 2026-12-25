@@ -553,4 +553,5 @@ describe('checkSameOriginRequest', () => {
     expect(wsSource).toMatch(/<CopilotPanel[\s\S]*?inFrame/);
     expect(cpSource).toContain('{!inFrame && (');
   });
+
 });
