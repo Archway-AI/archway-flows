@@ -17,6 +17,7 @@ jobs:
   publish:
     name: Build and push flows-${{ matrix.target }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
