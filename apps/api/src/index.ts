@@ -764,9 +764,137 @@ function verifyHumanInputToken(
   return { orgId: parsed.o, tokenId: parsed.j, expSec: parsed.e };
 }
 
+function isFormNumberTooLong(rawText: string, parsed: number): boolean {
+  if (!Number.isFinite(parsed)) return true;
+  const mantissa = rawText.trim().replace(/^[+-]/, '').split(/[eE]/)[0] ?? '';
+  const digits = mantissa.replace('.', '');
+  const isZero = /^0+$/.test(digits);
+  if (!isZero && parsed === 0) return true;
+  return digits.replace(/^0+|0+$/g, '').length > 15;
+}
+
+function extractFormFieldNumberTokens(rawJson: string): Map<string, string> {
+  const tokens = new Map<string, string>();
+  const len = rawJson.length;
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const ch = rawJson.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) pos += 1;
+      else break;
+    }
+  };
+
+  const readString = (): string | null => {
+    if (pos >= len || rawJson.charCodeAt(pos) !== 34) return null;
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const ch = rawJson.charCodeAt(pos);
+      if (ch === 92) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 34) {
+        pos += 1;
+        return JSON.parse(rawJson.slice(start, pos)) as string;
+      }
+      pos += 1;
+    }
+    return null;
+  };
+
+  const skipValue = () => {
+    skipWs();
+    if (pos >= len) return;
+    const ch = rawJson.charCodeAt(pos);
+    if (ch === 34) {
+      readString();
+      return;
+    }
+    if (ch === 123 || ch === 91) {
+      let depth = 1;
+      pos += 1;
+      while (pos < len && depth > 0) {
+        const cur = rawJson.charCodeAt(pos);
+        if (cur === 34) {
+          readString();
+        } else if (cur === 123 || cur === 91) {
+          depth += 1;
+          pos += 1;
+        } else if (cur === 125 || cur === 93) {
+          depth -= 1;
+          pos += 1;
+        } else {
+          pos += 1;
+        }
+      }
+      return;
+    }
+    while (pos < len) {
+      const cur = rawJson.charCodeAt(pos);
+      if (cur === 44 || cur === 125 || cur === 93 || cur === 32 || cur === 9 || cur === 10 || cur === 13) break;
+      pos += 1;
+    }
+  };
+
+  skipWs();
+  if (pos >= len || rawJson.charCodeAt(pos) !== 123) return tokens;
+  pos += 1;
+  while (pos < len) {
+    skipWs();
+    if (pos >= len || rawJson.charCodeAt(pos) === 125) break;
+    const topKey = readString();
+    if (topKey === null) break;
+    skipWs();
+    if (rawJson.charCodeAt(pos) !== 58) break;
+    pos += 1;
+    skipWs();
+    if (topKey === 'fields') {
+      tokens.clear();
+      if (pos < len && rawJson.charCodeAt(pos) === 123) {
+        pos += 1;
+        while (pos < len) {
+          skipWs();
+          if (pos >= len || rawJson.charCodeAt(pos) === 125) {
+            if (pos < len) pos += 1;
+            break;
+          }
+          const fieldKey = readString();
+          if (fieldKey === null) break;
+          skipWs();
+          if (rawJson.charCodeAt(pos) !== 58) break;
+          pos += 1;
+          skipWs();
+          const valStart = pos;
+          const first = pos < len ? rawJson.charCodeAt(pos) : -1;
+          if (first === 45 || (first >= 48 && first <= 57)) {
+            skipValue();
+            tokens.set(fieldKey, rawJson.slice(valStart, pos));
+          } else {
+            tokens.delete(fieldKey);
+            skipValue();
+          }
+          skipWs();
+          if (pos < len && rawJson.charCodeAt(pos) === 44) pos += 1;
+        }
+      } else {
+        skipValue();
+      }
+    } else {
+      skipValue();
+    }
+    skipWs();
+    if (pos < len && rawJson.charCodeAt(pos) === 44) pos += 1;
+  }
+  return tokens;
+}
+
 function validateFormSubmission(
   trigger: ObjectValue,
   fields: ObjectValue,
+  rawNumberTokens?: ReadonlyMap<string, string>,
 ): { ok: true } | { ok: false; error: string } {
   if (Array.isArray(trigger.fields)) {
     const allowedNames = new Set<string>();
@@ -786,9 +914,14 @@ function validateFormSubmission(
         case 'email':
           if (typeof val !== 'string' || val.length > 254 || !EMAIL_RE.test(val)) return { ok: false, error: `Invalid email field: ${rawField.name}` };
           break;
-        case 'number':
+        case 'number': {
           if (typeof val !== 'number' || !Number.isFinite(val)) return { ok: false, error: `Invalid number field: ${rawField.name}` };
+          const rawToken = rawNumberTokens?.get(rawField.name);
+          if (isFormNumberTooLong(rawToken ?? String(val), val)) {
+            return { ok: false, error: `Invalid number field: ${rawField.name}` };
+          }
           break;
+        }
         case 'integer':
           if (typeof val !== 'number' || !Number.isSafeInteger(val)) return { ok: false, error: `Invalid integer field: ${rawField.name}` };
           break;
@@ -9798,8 +9931,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const limited = rateLimit(kind, lookup.subscription_id);
     if (limited) return limited;
+    const rawText = raw.length ? raw.toString('utf8') : '';
     let body: unknown;
-    try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }
+    try { body = rawText ? JSON.parse(rawText) : {}; } catch { return noReferrerJson({ ok: false, error: 'Invalid JSON' }, 400); }
     if (!object(body)) return noReferrerJson({ ok: false, error: `Invalid ${kind} payload` }, 400);
     if (scanRawSecrets(body).length > 0) return noReferrerJson({ ok: false, error: 'raw_secrets_forbidden' }, 422);
 
@@ -9827,7 +9961,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         return noReferrerJson({ ok: false, error: 'Invalid submissionId' }, 400);
       }
       const rawFields = body.fields;
-      const checked = validateFormSubmission(trigger, rawFields);
+      const rawNumberTokens = rawText ? extractFormFieldNumberTokens(rawText) : undefined;
+      const checked = validateFormSubmission(trigger, rawFields, rawNumberTokens);
       if (!checked.ok) return noReferrerJson({ ok: false, error: checked.error }, 400);
       if (typeof body.submissionId === 'string') explicitIdempKey ??= body.submissionId;
       const submissionId = typeof body.submissionId === 'string' ? body.submissionId : `sub_${randomUUID()}`;

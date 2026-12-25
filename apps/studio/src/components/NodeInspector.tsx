@@ -1156,6 +1156,7 @@ export function NodeInspector({
                 <code className="mono">{node.fields.length} configured</code>
               </div>
             )}
+            <p className="studio-help">Use a text field for codes and postcodes.</p>
           </>
         )}
 
@@ -1611,14 +1612,13 @@ export function NodeInspector({
               </select>
             </label>
             {!disabled &&
-              authConfig.kind === 'none' &&
               findings.some(f => f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.') && (
                 <button
                   type="button"
                   className="studio-button"
                   onClick={() => commitFlow(clearInlineUnbroughtForNode(flow, node.id))}
                 >
-                  Keep without sign-in
+                  {authConfig.kind === 'none' ? 'Keep without sign-in' : 'Keep without that key'}
                 </button>
               )}
 

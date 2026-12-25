@@ -1555,7 +1555,7 @@ export function FlowsStudioWorkspace({
 
   const handleDryRun = useCallback(async (
     options?: { triggerPayload?: Record<string, unknown> },
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
+  ): Promise<{ readonly ok: true; readonly openedResults: boolean } | { readonly ok: false; readonly error: string }> => {
     if (hasPendingInspectorErrors) {
       const error = 'Fix unresolved JSON input errors before running a dry run.';
       setErrorMessage(error);
@@ -1645,19 +1645,28 @@ export function FlowsStudioWorkspace({
       setSelectedRunId(run.id);
       setDryRun(run);
       setDryRunDefinitionSig(simulatedDefinitionSignature);
-      setTab('editor');
-      onQueryChange?.({ tab: 'editor', run: run.id });
-      setPanelTab('results');
-      setCheckOpen(false);
-      setCopilotOpen(false);
-      setSettingsOpen(false);
-      setPickerOpen(false);
-      setPendingSource(null);
-      if (!selectedNodeIdRef.current || selectedNodeIdRef.current.startsWith('__note__:')) {
-        updateSelectedNode(latestFlowRef.current.trigger.id);
+      const active = document.activeElement;
+      const typing =
+        active instanceof HTMLElement &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable);
+      if (!typing) {
+        setTab('editor');
+        onQueryChange?.({ tab: 'editor', run: run.id });
+        setPanelTab('results');
+        setCheckOpen(false);
+        setCopilotOpen(false);
+        setSettingsOpen(false);
+        setPickerOpen(false);
+        setPendingSource(null);
+        if (!selectedNodeIdRef.current || selectedNodeIdRef.current.startsWith('__note__:')) {
+          updateSelectedNode(latestFlowRef.current.trigger.id);
+        }
       }
       setStatusMessage(`Test finished: ${run.status.replaceAll('_', ' ')}.`);
-      return { ok: true };
+      return { ok: true, openedResults: !typing };
     } catch (reason) {
       const error = reason instanceof Error ? reason.message : 'Unable to run simulation';
       if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
@@ -1994,20 +2003,21 @@ export function FlowsStudioWorkspace({
       window.clearTimeout(publishWaitTimerRef.current);
     };
   }, [editPublishGuard]);
-  const prevPhonePanelRef = useRef<{ panel: typeof rightPanel; tab: InspectorTab; step: string }>({
-    panel: rightPanel,
-    tab: panelTab,
-    step: selectedNodeId,
-  });
+  const prevPhonePanelRef = useRef<{ panel: typeof rightPanel; tab: InspectorTab; step: string } | null>(null);
   useEffect(() => {
     const prev = prevPhonePanelRef.current;
     prevPhonePanelRef.current = { panel: rightPanel, tab: panelTab, step: selectedNodeId };
     if (!isNarrowViewport(window)) return;
     const behavior = preferredScrollBehavior(window);
-    if (rightPanel !== 'none' && (prev.panel !== rightPanel || (rightPanel === 'step' && (prev.tab !== panelTab || prev.step !== selectedNodeId)))) {
+    if (
+      rightPanel !== 'none' &&
+      (prev === null ||
+        prev.panel !== rightPanel ||
+        (rightPanel === 'step' && (prev.tab !== panelTab || prev.step !== selectedNodeId)))
+    ) {
       const panel = rootRef.current?.querySelector<HTMLElement>('.studio-inspector:not([hidden])');
       panel?.scrollIntoView?.({ block: 'start', behavior });
-    } else if (prev.panel !== 'none' && rightPanel === 'none') {
+    } else if (prev !== null && prev.panel !== 'none' && rightPanel === 'none') {
       const target = canvasFocusTarget(prev.step) ?? rootRef.current?.querySelector<HTMLElement>('.studio-canvas');
       target?.scrollIntoView?.({ block: 'start', behavior });
     }
@@ -2121,7 +2131,7 @@ export function FlowsStudioWorkspace({
   const isBusy = () => busyActionRef.current !== null;
   dryRunHandlerRef.current = guardBusy(isBusy, () => {
     void handleDryRun(testData.kind === 'recent' ? { triggerPayload: testData.payload } : undefined).then(result => {
-      if (result.ok) requestPanelFocus();
+      if (result.ok && result.openedResults) requestPanelFocus();
       window.requestAnimationFrame(() => {
         if (focusLost(document.activeElement, document.body)) focusButtonByLabel(document, ['Test', 'Testing…']);
       });

@@ -100,7 +100,11 @@ async function settle(ms = 0) {
   });
 }
 
-async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }, options: { saveDraft?: (next: StudioFlow) => Promise<StudioFlow> } = {}) {
+async function mount(
+  flow: StudioFlow,
+  query: Json = { mode: 'edit' },
+  options: { saveDraft?: (next: StudioFlow) => Promise<StudioFlow>; simulateFlow?: () => Promise<StudioRun> } = {},
+) {
   const saveDraft = vi.fn(options.saveDraft ?? (async (next: StudioFlow) => next));
   const publishFlow = vi.fn(async () => undefined);
   const dataSource = {
@@ -115,7 +119,7 @@ async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }, options: 
     },
     getRunSteps: async () => [],
     replayRun: async () => ({}),
-    simulateFlow: vi.fn(async () => timedRun),
+    simulateFlow: vi.fn(options.simulateFlow ?? (async () => timedRun)),
     listExtensions: async () => manifests,
   } as unknown as StudioDataSource;
   const host = document.createElement('div');
@@ -680,5 +684,90 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     expect(replace).toHaveBeenCalledWith('/');
     expect(go).not.toHaveBeenCalledWith(-2);
     Reflect.deleteProperty(window.history, 'length');
+  });
+
+  it('gives distinct remove button names to duplicate leftover lines pointing to steps with the same name', async () => {
+    const flow = flowOf(
+      [
+        {
+          id: 'route',
+          type: 'switch',
+          title: 'Route by total',
+          cases: [{ name: 'vip', predicate: { op: 'equals', path: 'trigger.tier', value: 'vip' } }],
+          default: true,
+        },
+        { id: 'team_a', type: 'noop', title: 'Tell the team' },
+        { id: 'team_b', type: 'noop', title: 'Tell the team' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'route' },
+        { from: 'route', port: 'old_a', to: 'team_a' },
+        { from: 'route', port: 'old_b', to: 'team_b' },
+      ],
+    );
+    const { host } = await mount(flow, { mode: 'edit', node: 'route' });
+    const removeButtons = Array.from(host.querySelectorAll<HTMLButtonElement>('.studio-goes-to-remove'));
+    const labels = removeButtons.map(btn => btn.getAttribute('aria-label'));
+    expect(labels).toEqual([
+      'Remove line: Exit no longer used to Tell the team (1 of 2)',
+      'Remove line: Exit no longer used to Tell the team (2 of 2)',
+    ]);
+  });
+
+  it('does not jump to Test results when a slow dry run finishes while typing in an input', async () => {
+    let finishRun: ((run: StudioRun) => void) | null = null;
+    const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' }, {
+      simulateFlow: () =>
+        new Promise<StudioRun>(resolve => {
+          finishRun = resolve;
+        }),
+    });
+    await click(button(host, 'Test'));
+    await settle(20);
+    const titleInput = host.querySelector<HTMLInputElement>('.studio-inspector input');
+    expect(titleInput).not.toBeNull();
+    titleInput!.focus();
+    expect(document.activeElement).toBe(titleInput);
+
+    finishRun!({
+      id: 'sim_slow_typing',
+      flowSlug: 'dom-flow',
+      status: 'succeeded',
+      dryRun: true,
+      startedAt: '2026-12-25T10:00:00.000Z',
+      finishedAt: '2026-12-25T10:00:01.000Z',
+      steps: [],
+    } as StudioRun);
+    await settle(60);
+
+    expect(document.activeElement).toBe(titleInput);
+    const setupTab = host.querySelector<HTMLButtonElement>('.studio-inspector [role="tab"][aria-selected="true"]');
+    expect(setupTab?.textContent?.trim()).toBe('Setup');
+  });
+
+  it('scrolls the opened step panel into view on initial mount at 390 px when a step is in the address', async () => {
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, writable: true, value: scrollSpy });
+    const origWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+      window.matchMedia = vi.fn((query: string) => ({
+        matches: query.includes('768px'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origWidth });
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

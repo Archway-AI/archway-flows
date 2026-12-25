@@ -156,7 +156,7 @@ function isNumberTooLong(value: string, parsed: number): boolean {
   const digits = mantissa.replace('.', '');
   const isZero = /^0+$/.test(digits);
   if (!isZero && parsed === 0) return true;
-  return digits.replace(/^0+/, '').length > 15;
+  return digits.replace(/^0+|0+$/g, '').length > 15;
 }
 
 export function validateFormValues(fields: readonly PublicFormField[], values: FormValues): Record<string, string> {

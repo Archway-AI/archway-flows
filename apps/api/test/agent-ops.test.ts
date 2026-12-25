@@ -2978,4 +2978,126 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
 
   noCbShutdown.abort();
   rotatedShutdown.abort();
+
+  const midStopOrg = `org_ops_midstop_${randomUUID().slice(0, 8)}`;
+  const midStopTok = `tok_ops_midstop_${randomUUID()}`;
+  const midStopSeedShutdown = new AbortController();
+  midStopSeedShutdown.abort();
+  const midStopSeedApp = createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    nowSec: () => clockSec,
+    ingressResolver: async () => null,
+    callbackRetryBaseMs: 1_000,
+    callbackSweepIntervalMs: 0,
+    callbackAllowedOrgIds: new Set([midStopOrg]),
+    shutdownSignal: midStopSeedShutdown.signal,
+    callbackDnsLookup: async () => dnsRecords,
+    authResolver: createStaticTokenAuthResolver({
+      [midStopTok]: { orgId: midStopOrg, actorId: 'ms-admin', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    workflowStarter: {
+      async startWorkflow(req) { return { workflowId: req.workflowId, runId: `trun_ms_${randomUUID()}` }; },
+    },
+  });
+  const midStopRpc = async (name: string, args: Record<string, unknown>) =>
+    (await (await midStopSeedApp.request('/v1/mcp/agent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${midStopTok}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })).json()) as any;
+  const msCb = await midStopRpc('archway_flows_manage_callbacks', {
+    op: 'register',
+    id: 'cb_midstop',
+    url: 'https://hooks.example.com/midstop-hook',
+    events: ['run.completed'],
+    confirm: true,
+  });
+  assert.equal(msCb.result.isError, false);
+  const msFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'midstop-flow',
+    title: 'Midstop Flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'trig', type: 'manual' },
+    nodes: [{ id: 'n1', type: 'noop' }],
+    edges: [{ from: 'trig', port: 'out', to: 'n1' }],
+  };
+  const msSaved = await midStopRpc('archway_flows_save_draft', { definition: msFlow, createOnly: true });
+  assert.equal(msSaved.result.isError, false);
+  const msPub = await midStopRpc('archway_flows_publish', {
+    slug: msFlow.slug,
+    flowVersionId: msSaved.result.structuredContent.flowVersionId,
+    confirm: true,
+  });
+  assert.equal(msPub.result.isError, false);
+  const msTriggered = await midStopRpc('archway_flows_trigger_run', { slug: msFlow.slug, mode: 'async' });
+  assert.equal(msTriggered.result.isError, false);
+  const msRunId = msTriggered.result.structuredContent.runRecordId as string;
+  const msStepPath = `/internal/runs/${msRunId}/steps`;
+  const msStepBody = JSON.stringify({
+    org_id: midStopOrg,
+    run_id: msRunId,
+    temporal_run_id: `trun_ms_${msRunId}`,
+    node_id: 'n1',
+    attempt: 1,
+    status: 'succeeded',
+    run_status: 'succeeded',
+  });
+  const msSig = signInternalRequest('POST', msStepPath, Buffer.from(msStepBody), internalSecret, clockSec);
+  const msCompleteRes = await midStopSeedApp.request(msStepPath, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-archway-org-id': midStopOrg, 'x-archway-internal-signature': msSig },
+    body: msStepBody,
+  });
+  assert.equal(msCompleteRes.status, 200);
+
+  const midStopController = new AbortController();
+  t.after(() => midStopController.abort());
+  let midStopNowCalls = 0;
+  let midStopSent = 0;
+  createApp({
+    pool,
+    internalAuthSecret: internalSecret,
+    nowSec: () => {
+      midStopNowCalls += 1;
+      midStopController.abort();
+      return clockSec;
+    },
+    ingressResolver: async () => null,
+    callbackRetryBaseMs: 1_000,
+    callbackSweepIntervalMs: 15,
+    callbackAllowedOrgIds: new Set([midStopOrg]),
+    shutdownSignal: midStopController.signal,
+    callbackDnsLookup: async () => dnsRecords,
+    callbackSender: async () => {
+      midStopSent += 1;
+    },
+    authResolver: createStaticTokenAuthResolver({}),
+    workflowStarter: {
+      async startWorkflow(req) { return { workflowId: req.workflowId, runId: `trun_ms2_${randomUUID()}` }; },
+    },
+  });
+  const midStopDeadline = Date.now() + 5_000;
+  while (midStopNowCalls === 0 && Date.now() < midStopDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(midStopNowCalls >= 1, 'dispatcher must enter claim transaction before mid-claim abort');
+  assert.equal(midStopSent, 0, 'aborted shutdownSignal inside claim must not send any callback');
+  const msClient = await pool.connect();
+  try {
+    await msClient.query('BEGIN');
+    await msClient.query("SELECT set_config('app.org_id', $1, true)", [midStopOrg]);
+    const outboxRes = await msClient.query<{ value_json: { attempts?: number; lease_until?: number } }>(
+      "SELECT value_json FROM fl_state_kv WHERE org_id=$1 AND namespace='_agent_cb_outbox'",
+      [midStopOrg],
+    );
+    await msClient.query('COMMIT');
+    assert.equal(outboxRes.rows.length, 1);
+    assert.equal(outboxRes.rows[0]?.value_json?.attempts ?? 0, 0);
+    assert.equal(outboxRes.rows[0]?.value_json?.lease_until ?? 0, 0);
+  } finally {
+    msClient.release();
+  }
 });

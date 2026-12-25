@@ -1,7 +1,7 @@
 import { isN8nWorkflowDocument, scanRawSecrets, validateFlowDefinition } from '@archwayai/flows-config';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
-import { MAX_IMPORT_FILE_BYTES, previewStudioImport, utf8ByteLength, type StudioFlowImportSuccessOrBlocked } from './import-flow';
+import { attachInlineUnbroughtNotes, MAX_IMPORT_FILE_BYTES, previewStudioImport, utf8ByteLength, type StudioFlowImportSuccessOrBlocked } from './import-flow';
 import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioFlow } from './types';
 
@@ -45,7 +45,11 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 function readExport(tab: 'n8n' | 'shopify', rawText: string, slug: string): ImportPreview {
   const preview = previewStudioImport({ tab, rawText, ...(slug ? { slug } : {}) });
   if (preview.kind === 'flow') {
-    if (preview.sourceName) return preview;
+    if (preview.sourceName) {
+      return preview.definition
+        ? { ...preview, definition: attachInlineUnbroughtNotes(preview.definition, preview.credentialMappings) }
+        : preview;
+    }
     const [first] = preview.errors;
     if (first?.code === 'INVALID_SLUG') return { kind: 'error', message: 'This address name cannot be used.', detail: first.message };
     return { kind: 'error', message: NOT_AN_EXPORT, detail: first?.message };
