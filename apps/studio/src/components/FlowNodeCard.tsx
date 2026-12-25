@@ -247,7 +247,7 @@ export function classifyFlowStep(
         return {
           shape: 'message',
           appSlug: 'campaigns',
-          subtitle: channel ? `${CHANNEL_LABELS[channel]} · Campaigns` : 'Campaigns',
+          subtitle: channel ? `${CHANNEL_LABELS[channel]} in Campaigns` : 'Campaigns',
           ...(channel ? { channel } : {}),
         };
       }
@@ -695,13 +695,13 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const pill = state ? (
     <span
       className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
-      title={detail.length ? `${state.label} · ${detail.join(' · ')}` : state.label}
+      title={detail.length ? `${state.label}, ${detail.join(', ')}` : state.label}
     >
       <StatePillIcon state={state} />
       <span>{state.label}</span>
     </span>
   ) : null;
-  const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
+  const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(', ');
 
   return (
     <div

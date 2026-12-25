@@ -305,13 +305,13 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
               <p className="w5b-mono w5b-break">{binding.url}</p>
               <p className="w5b-muted">
                 {BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}
-                {binding.credentialRef ? ` · ${binding.credentialRef}` : ''}
+                {binding.credentialRef ? `, ${binding.credentialRef}` : ''}
               </p>
               {binding.status !== 'unknown' && (
                 <p className="w5b-muted">
                   {binding.toolCount !== undefined ? `${binding.toolCount} tools` : 'Tools unknown'}
-                  {binding.latencyMs !== undefined ? ` · ${binding.latencyMs} ms` : ''}
-                  {tested ? ` · tested ${tested}` : ''}
+                  {binding.latencyMs !== undefined ? `, ${binding.latencyMs} ms` : ''}
+                  {tested ? `, tested ${tested}` : ''}
                 </p>
               )}
               {binding.lastError && (

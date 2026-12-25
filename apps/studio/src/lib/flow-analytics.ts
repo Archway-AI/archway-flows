@@ -138,7 +138,7 @@ export function buildStepMetrics(input: {
 }
 
 export function metricsText(metrics: StepMetrics): string {
-  return metrics.parts.map(part => part.text).join(' · ');
+  return metrics.parts.map(part => part.text).join(', ');
 }
 
 export function endWordWithCount(word: string, metrics: StepMetrics | null): string {

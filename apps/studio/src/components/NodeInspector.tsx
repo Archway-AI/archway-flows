@@ -496,7 +496,7 @@ export function NodeInspector({
             </button>
             {currentStepResult && (
               <span className="studio-badge mono">
-                {currentStepResult.status} · {currentStepResult.durationMs}ms
+                {currentStepResult.status}, {currentStepResult.durationMs} ms
               </span>
             )}
           </div>

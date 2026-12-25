@@ -34,7 +34,7 @@ export function MetricsLine({ metrics }: { readonly metrics: StepMetrics }) {
     <span className="studio-step-metrics" data-testid="step-metrics">
       {metrics.parts.map((part, index) => (
         <span key={part.text}>
-          {index > 0 && <span className="studio-step-metric-sep" aria-hidden="true"> · </span>}
+          {index > 0 && ', '}
           <span className={`studio-step-metric is-${part.tone}`}>{part.text}</span>
         </span>
       ))}

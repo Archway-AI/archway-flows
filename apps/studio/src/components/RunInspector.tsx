@@ -845,7 +845,7 @@ export function RunInspector({
                 <code className="mono">{runDiff.baseRun.id}</code>
                 <span className="studio-muted mono">
                   {runDiff.baseRun.status.replaceAll('_', ' ')}
-                  {runDiff.baseRun.durationMs !== undefined ? ` · ${runDiff.baseRun.durationMs} ms` : ''}
+                  {runDiff.baseRun.durationMs !== undefined ? `, ${runDiff.baseRun.durationMs} ms` : ''}
                 </span>
               </div>
               <div className="studio-run-diff-col">
@@ -853,7 +853,7 @@ export function RunInspector({
                 <code className="mono">{runDiff.compareRun.id}</code>
                 <span className="studio-muted mono">
                   {runDiff.compareRun.status.replaceAll('_', ' ')}
-                  {runDiff.compareRun.durationMs !== undefined ? ` · ${runDiff.compareRun.durationMs} ms` : ''}
+                  {runDiff.compareRun.durationMs !== undefined ? `, ${runDiff.compareRun.durationMs} ms` : ''}
                 </span>
               </div>
             </div>

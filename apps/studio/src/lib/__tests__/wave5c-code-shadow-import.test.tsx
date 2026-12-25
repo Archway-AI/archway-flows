@@ -1468,8 +1468,8 @@ describe('Wave 5C trigger tester recent events', () => {
     if (scrubbed.status !== 'ok') throw new Error('Expected ok');
     expect(scrubbed.events.map(event => event.orderName)).toEqual(['#1042', '#1043', undefined]);
     const summary = summarizeRecentEvent(scrubbed.events[0]!, NEW_YORK);
-    expect(summary).toEqual({ eventId: 'evt_20', name: 'Order created', time: 'Dec 24, 2026, 10:04 AM', orderName: '#1042', label: 'Order created · Dec 24, 2026, 10:04 AM · #1042' });
-    expect(summarizeRecentEvent(scrubbed.events[2]!, NEW_YORK).label).toBe('Product created · Dec 24, 2026, 12:00 PM');
+    expect(summary).toEqual({ eventId: 'evt_20', name: 'Order created', time: 'Dec 24, 2026, 10:04 AM', orderName: '#1042', label: 'Order created #1042, Dec 24, 2026, 10:04 AM' });
+    expect(summarizeRecentEvent(scrubbed.events[2]!, NEW_YORK).label).toBe('Product created, Dec 24, 2026, 12:00 PM');
   });
 
   it('formats event names and local times without raw UTC strings', () => {

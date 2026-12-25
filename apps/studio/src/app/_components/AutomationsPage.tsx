@@ -77,7 +77,7 @@ function AutomationRow({ row }: { row: StudioFlowSummary }) {
           <>
             {(row.lastRun.dryRun || row.lastRun.startedAt) && (
               <span>
-                {[row.lastRun.dryRun && 'Test run', row.lastRun.startedAt && whenText(row.lastRun.startedAt)].filter(Boolean).join(' · ')}
+                {[row.lastRun.dryRun && 'Test run', row.lastRun.startedAt && whenText(row.lastRun.startedAt)].filter(Boolean).join(', ')}
               </span>
             )}
             <StatusMark tone={result.tone}>{result.word}</StatusMark>

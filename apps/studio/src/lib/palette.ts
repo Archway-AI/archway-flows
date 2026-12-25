@@ -349,7 +349,7 @@ function groupAppItems(items: readonly PaletteItem[]): PaletteGroup[] {
       return {
         id: `app:${slug}`,
         title: paletteAppLabel(slug),
-        description: `${actions} action${actions === 1 ? '' : 's'}${queries ? ` · ${queries} quer${queries === 1 ? 'y' : 'ies'}` : ''}`,
+        description: `${actions} action${actions === 1 ? '' : 's'}${queries ? `, ${queries} quer${queries === 1 ? 'y' : 'ies'}` : ''}`,
         appSlug: slug,
         items: entries,
       };

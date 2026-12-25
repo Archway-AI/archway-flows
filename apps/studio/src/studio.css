@@ -4555,11 +4555,6 @@ a {
   font-weight: 600;
 }
 
-.studio-step-metric-sep {
-  color: var(--ds-muted);
-  font-weight: 400;
-}
-
 .studio-step-end-count {
   position: absolute;
   top: 0;
