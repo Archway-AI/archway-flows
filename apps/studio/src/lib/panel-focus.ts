@@ -96,10 +96,10 @@ export function isNarrowViewport(win: {
   readonly innerWidth?: number;
   readonly matchMedia?: (query: string) => { readonly matches: boolean };
 }): boolean {
-  if (typeof win.matchMedia === 'function' && win.matchMedia('(max-width: 767px)').matches) {
+  if (typeof win.matchMedia === 'function' && win.matchMedia('(max-width: 768px)').matches) {
     return true;
   }
-  return typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth <= 767;
+  return typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth <= 768;
 }
 
 export function preferredScrollBehavior(win: {

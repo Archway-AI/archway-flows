@@ -1947,7 +1947,7 @@ export function FlowsStudioWorkspace({
   const publishWaitTimerRef = useRef(0);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat) editPublishGuard.markRepeat();
+      if (event.repeat && event.key === 'Enter') editPublishGuard.markRepeat();
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => {

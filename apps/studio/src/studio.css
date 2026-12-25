@@ -5055,13 +5055,6 @@ a {
   }
 }
 
-@media (max-width: 767px) {
-  .studio-workbench > .studio-inspector,
-  .studio-workbench > .studio-inspector.is-floating {
-    scroll-margin-top: 64px;
-  }
-}
-
 .studio-goes-to {
   display: grid;
   gap: 0.375rem;

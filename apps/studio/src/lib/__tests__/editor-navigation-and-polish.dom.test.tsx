@@ -507,6 +507,37 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     expect(focused?.getAttribute('aria-label')).toContain('Second');
   });
 
+  it('does not crash and moves focus past an open exit gap when removing a line', async () => {
+    const gappedBranch = flowOf(
+      [
+        {
+          id: 'sw',
+          type: 'switch',
+          title: 'Route',
+          cases: [
+            { port: 'gold', label: 'gold' },
+            { port: 'platinum', label: 'platinum' },
+            { port: 'silver', label: 'silver' },
+          ],
+        },
+        { id: 'n1', type: 'noop', title: 'Gold step' },
+        { id: 'n3', type: 'noop', title: 'Silver step' },
+      ],
+      [
+        { from: 'start', port: 'out', to: 'sw' },
+        { from: 'sw', port: 'gold', to: 'n1' },
+        { from: 'sw', port: 'silver', to: 'n3' },
+      ],
+    );
+    const { host } = await mount(gappedBranch, { mode: 'edit', node: 'sw' });
+    const buttonsBefore = Array.from(goesTo(host)!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttonsBefore).toHaveLength(2);
+    await click(buttonsBefore[0]);
+    await settle(20);
+    const focused = document.activeElement as HTMLElement | null;
+    expect(focused?.getAttribute('aria-label')).toContain('Silver step');
+  });
+
   it('keeps Published message when Enter is held on Publish and clears Wait a moment once ready', async () => {
     const { host, publishFlow } = await mount(publishableFlow(), { mode: 'view' });
     await click(button(host, 'Edit'));
@@ -534,6 +565,20 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     expect(publishFlow).toHaveBeenCalledTimes(1);
     expect(statusTexts(host)).toContain('Published active flow version.');
     expect(statusTexts(host)).not.toContain(PUBLISH_WAIT_MESSAGE);
+
+    await settle(650);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', repeat: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true }));
+    });
+    await click(button(host, 'Publish'));
+    await settle(80);
+    const confirmSecond = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      item => /^Publish$/.test((item.textContent ?? '').trim()) && item.closest('[role="dialog"], [role="alertdialog"]'),
+    );
+    if (confirmSecond) await click(confirmSecond);
+    await settle(80);
+    expect(publishFlow).toHaveBeenCalledTimes(2);
   });
 
   it('scrolls the panel into view at 390 px, returns to the canvas on close, respects reduced motion, and does not scroll at 1440 px', async () => {
@@ -545,7 +590,7 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     try {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
       window.matchMedia = vi.fn((query: string) => ({
-        matches: query.includes('767px') || query.includes('reduced-motion'),
+        matches: query.includes('768px') || query.includes('reduced-motion'),
         media: query,
         onchange: null,
         addListener: vi.fn(),
@@ -567,7 +612,7 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
       expect(scrollSpy).toHaveBeenCalledWith({ block: 'start', behavior: 'auto' });
 
       window.matchMedia = vi.fn((query: string) => ({
-        matches: query.includes('767px'),
+        matches: query.includes('768px'),
         media: query,
         onchange: null,
         addListener: vi.fn(),

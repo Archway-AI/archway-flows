@@ -14,16 +14,16 @@ export function GoesToList({
   readonly onRemove: (row: GoesToRow) => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const buttonsRef = useRef<(HTMLButtonElement | null)[]>([]);
+  const buttonsRef = useRef<Array<HTMLButtonElement | null | undefined>>([]);
   const focusIndex = useRef<number | null>(null);
   const signature = rows.map(row => row.key).join('|');
   useEffect(() => {
     const wanted = focusIndex.current;
     if (wanted === null) return;
     focusIndex.current = null;
-    const removable = buttonsRef.current.filter((button): button is HTMLButtonElement => button !== null && button.isConnected);
+    const removable = buttonsRef.current.filter((button): button is HTMLButtonElement => Boolean(button?.isConnected));
     const next =
-      buttonsRef.current.slice(wanted).find((button): button is HTMLButtonElement => button !== null && button.isConnected) ??
+      buttonsRef.current.slice(wanted).find((button): button is HTMLButtonElement => Boolean(button?.isConnected)) ??
       removable[removable.length - 1];
     if (next) next.focus();
     else headingRef.current?.focus();

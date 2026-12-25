@@ -225,10 +225,12 @@ describe('item 5: step times line up', () => {
 });
 
 describe('item 7: narrow viewport detection and scroll behavior', () => {
-  it('detects narrow screens at 390 px and ignores desktop 1440 px, respecting reduced motion', () => {
+  it('detects narrow screens up to 768 px and ignores desktop 769 px and 1440 px, respecting reduced motion', () => {
     expect(isNarrowViewport({ innerWidth: 390 })).toBe(true);
+    expect(isNarrowViewport({ innerWidth: 768 })).toBe(true);
+    expect(isNarrowViewport({ innerWidth: 769 })).toBe(false);
     expect(isNarrowViewport({ innerWidth: 1440 })).toBe(false);
-    expect(isNarrowViewport({ innerWidth: 1440, matchMedia: q => ({ matches: q.includes('767px') }) })).toBe(true);
+    expect(isNarrowViewport({ innerWidth: 1440, matchMedia: q => ({ matches: q.includes('768px') }) })).toBe(true);
     expect(preferredScrollBehavior({ matchMedia: () => ({ matches: false }) })).toBe('smooth');
     expect(preferredScrollBehavior({ matchMedia: q => ({ matches: q.includes('reduced-motion') }) })).toBe('auto');
   });
