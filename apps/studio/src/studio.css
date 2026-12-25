@@ -4016,6 +4016,14 @@ a {
   font-weight: 600;
 }
 
+.studio-test-step-duration {
+  flex: 0 0 auto;
+  min-width: 4.5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .studio-node-status.is-not-reached {
   color: var(--ds-muted);
 }
@@ -4181,6 +4189,7 @@ a {
 }
 
 .studio-test-step-name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4862,6 +4871,11 @@ a {
   line-height: 1;
   white-space: nowrap;
   pointer-events: all;
+}
+
+.studio-canvas .react-flow__node.selected,
+.studio-canvas .react-flow__node.dragging {
+  z-index: 1002 !important;
 }
 
 .studio-edge-label.is-danger {

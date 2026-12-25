@@ -64,3 +64,49 @@ export function focusButtonByLabel(root: LabeledButtons | null | undefined, labe
   }
   return false;
 }
+
+export interface LiveControlRoot {
+  querySelector: (selector: string) => (FocusTarget & { readonly disabled?: boolean }) | null;
+}
+
+export function focusLiveControl(root: LiveControlRoot | null | undefined, selectors: readonly string[]): boolean {
+  if (!root) return false;
+  for (const selector of selectors) {
+    const match = root.querySelector(selector);
+    if (match && match.isConnected && !match.disabled) {
+      match.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
+}
+
+export function focusStrandedOnHistoryStep(input: {
+  readonly root: LiveControlRoot | null | undefined;
+  readonly active: (FocusTarget & { readonly disabled?: boolean }) | null;
+  readonly body: unknown;
+  readonly selectors: readonly string[];
+}): boolean {
+  const stranded = focusLost(input.active, input.body) || input.active?.disabled === true;
+  if (!stranded) return false;
+  return focusLiveControl(input.root, input.selectors);
+}
+
+export function isNarrowViewport(win: {
+  readonly innerWidth?: number;
+  readonly matchMedia?: (query: string) => { readonly matches: boolean };
+}): boolean {
+  if (typeof win.matchMedia === 'function' && win.matchMedia('(max-width: 768px)').matches) {
+    return true;
+  }
+  return typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth <= 768;
+}
+
+export function preferredScrollBehavior(win: {
+  readonly matchMedia?: (query: string) => { readonly matches: boolean };
+}): ScrollBehavior {
+  if (typeof win.matchMedia === 'function' && win.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return 'auto';
+  }
+  return 'smooth';
+}

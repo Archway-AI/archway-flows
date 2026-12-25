@@ -110,11 +110,20 @@ import {
   type NumbersState,
 } from '../lib/flow-analytics';
 import type { AnalyticsResult, OverlapsResult } from '../lib/insights-api';
-import { createPanelFocus, focusButtonByLabel, focusLost, focusPanelTitle } from '../lib/panel-focus';
+import {
+  createPanelFocus,
+  focusButtonByLabel,
+  focusLost,
+  focusPanelTitle,
+  focusStrandedOnHistoryStep,
+  isNarrowViewport,
+  preferredScrollBehavior,
+} from '../lib/panel-focus';
 import { resolveRightPanel } from '../lib/right-panel';
 import {
   createCommitGate,
   createLeaveGuard,
+  createHashLinkHandler,
   createLeaveLinkHandler,
   editingControls,
   hasUnsavedWork,
@@ -126,6 +135,7 @@ import { focusFirstMenuItem, handleMenuKeyDown, handlePanelEscape } from '../lib
 import {
   buildEditorActions,
   createEditPublishGuard,
+  PUBLISH_WAIT_MESSAGE,
   EDITOR_VIEWS,
   editorViewLabel,
   guardBusy,
@@ -982,6 +992,17 @@ export function FlowsStudioWorkspace({
     setReentryDrafts({});
   }, [history]);
 
+  const settleHistoryFocus = useCallback((selectors: readonly string[]) => {
+    window.requestAnimationFrame(() => {
+      focusStrandedOnHistoryStep({
+        root: rootRef.current,
+        active: document.activeElement as HTMLElement | null,
+        body: document.body,
+        selectors,
+      });
+    });
+  }, []);
+
   const handleRedo = useCallback(() => {
     if (jsonDirtyRef.current) {
       setErrorMessage(JSON_BLOCK_MESSAGE);
@@ -1835,9 +1856,9 @@ export function FlowsStudioWorkspace({
       }),
     [],
   );
+  const editPublishGuard = useMemo(() => createEditPublishGuard(), []);
   const backGuardRef = useRef<BackGuard | null>(null);
   const leavingRef = useRef(false);
-  const keyHeldRef = useRef(false);
   const leavingTimerRef = useRef(0);
   const markLeaving = useCallback(() => {
     leavingRef.current = true;
@@ -1854,7 +1875,8 @@ export function FlowsStudioWorkspace({
       location: window.location,
       navigate: href => {
         markLeaving();
-        window.location.assign(href);
+        if (backGuardRef.current?.isArmed()) window.location.replace(href);
+        else window.location.assign(href);
       },
     });
     const onClick = (event: MouseEvent) => {
@@ -1881,6 +1903,7 @@ export function FlowsStudioWorkspace({
       isUnsaved: () => unsavedRef.current,
       request: proceed => leaveGuard.request(proceed),
       onLeaving: markLeaving,
+      onNoEarlierPage: () => window.location.replace('/'),
     });
     backGuardRef.current = backGuard;
     backGuard.arm();
@@ -1895,23 +1918,61 @@ export function FlowsStudioWorkspace({
     };
   }, [unsaved, leaveGuard, markLeaving]);
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      keyHeldRef.current = event.repeat;
+    const handleHash = createHashLinkHandler({
+      find: id => document.getElementById(id),
+      location: window.location,
+      replaceUrl: url => window.history.replaceState(window.history.state, '', url),
+      reveal: target => {
+        if (!target.matches('a[href], button, input, select, textarea, [tabindex]')) target.setAttribute('tabindex', '-1');
+        target.scrollIntoView?.();
+        target.focus({ preventScroll: true });
+      },
+    });
+    const onClick = (event: MouseEvent) => {
+      handleHash({
+        target: event.target instanceof Element ? event.target : null,
+        button: event.button,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        defaultPrevented: event.defaultPrevented,
+        preventDefault: () => event.preventDefault(),
+        stopImmediatePropagation: () => event.stopImmediatePropagation(),
+      });
     };
-    const onRelease = () => {
-      keyHeldRef.current = false;
+    document.addEventListener('click', onClick, true);
+    return () => document.removeEventListener('click', onClick, true);
+  }, []);
+  const publishWaitTimerRef = useRef(0);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat && event.key === 'Enter') editPublishGuard.markRepeat();
     };
     window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('keyup', onRelease, true);
-    window.addEventListener('pointerdown', onRelease, true);
-    window.addEventListener('blur', onRelease);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('keyup', onRelease, true);
-      window.removeEventListener('pointerdown', onRelease, true);
-      window.removeEventListener('blur', onRelease);
+      window.clearTimeout(publishWaitTimerRef.current);
     };
-  }, []);
+  }, [editPublishGuard]);
+  const prevPhonePanelRef = useRef<{ panel: typeof rightPanel; tab: InspectorTab; step: string }>({
+    panel: rightPanel,
+    tab: panelTab,
+    step: selectedNodeId,
+  });
+  useEffect(() => {
+    const prev = prevPhonePanelRef.current;
+    prevPhonePanelRef.current = { panel: rightPanel, tab: panelTab, step: selectedNodeId };
+    if (!isNarrowViewport(window)) return;
+    const behavior = preferredScrollBehavior(window);
+    if (rightPanel !== 'none' && (prev.panel !== rightPanel || (rightPanel === 'step' && (prev.tab !== panelTab || prev.step !== selectedNodeId)))) {
+      const panel = rootRef.current?.querySelector<HTMLElement>('.studio-inspector:not([hidden])');
+      panel?.scrollIntoView?.({ block: 'start', behavior });
+    } else if (prev.panel !== 'none' && rightPanel === 'none') {
+      const target = canvasFocusTarget(prev.step) ?? rootRef.current?.querySelector<HTMLElement>('.studio-canvas');
+      target?.scrollIntoView?.({ block: 'start', behavior });
+    }
+  }, [rightPanel, panelTab, selectedNodeId]);
   useEffect(() => {
     const onPop = () => backGuardRef.current?.onPopState();
     window.addEventListener('popstate', onPop);
@@ -1949,7 +2010,6 @@ export function FlowsStudioWorkspace({
     handleDryRunStepSelect(nodeId, index);
   }
 
-  const editPublishGuard = useMemo(() => createEditPublishGuard(), []);
   const editorActions = useMemo(
     () =>
       buildEditorActions({
@@ -2037,11 +2097,17 @@ export function FlowsStudioWorkspace({
     void handleSaveDraft().finally(restore);
   });
   publishHandlerRef.current = guardBusy(isBusy, () => {
-    if (keyHeldRef.current) {
-      editPublishGuard.markEdit();
+    const blockReason = editPublishGuard.publishBlockReason();
+    if (blockReason === 'repeat') return;
+    if (blockReason === 'edit') {
+      setStatusMessage(PUBLISH_WAIT_MESSAGE);
+      window.clearTimeout(publishWaitTimerRef.current);
+      publishWaitTimerRef.current = window.setTimeout(() => {
+        setStatusMessage(prev => (prev === PUBLISH_WAIT_MESSAGE ? '' : prev));
+      }, Math.max(1, editPublishGuard.remainingWaitMs()));
       return;
     }
-    if (!editPublishGuard.allowsPublish()) return;
+    window.clearTimeout(publishWaitTimerRef.current);
     if (publishBlocked(checkReport)) {
       openCheck({ focusFirst: true });
       return;
@@ -2143,7 +2209,10 @@ export function FlowsStudioWorkspace({
                 aria-label="Undo"
                 disabled={controls.undo.disabled}
                 title={controls.undo.reason}
-                onClick={handleUndo}
+                onClick={() => {
+                  handleUndo();
+                  settleHistoryFocus(['[aria-label="Redo"]', '.studio-canvas']);
+                }}
               >
                 <Undo2 size={15} aria-hidden="true" />
               </button>
@@ -2153,7 +2222,10 @@ export function FlowsStudioWorkspace({
                 aria-label="Redo"
                 disabled={controls.redo.disabled}
                 title={controls.redo.reason}
-                onClick={handleRedo}
+                onClick={() => {
+                  handleRedo();
+                  settleHistoryFocus(['[aria-label="Undo"]', '.studio-canvas']);
+                }}
               >
                 <Redo2 size={15} aria-hidden="true" />
               </button>

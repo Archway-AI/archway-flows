@@ -59,23 +59,38 @@ export function toFrameActions(list: EditorActionList): FrameActions {
 }
 
 export const PUBLISH_AFTER_EDIT_QUIET_MS = 600;
+export const PUBLISH_WAIT_MESSAGE = 'Wait a moment, then press Publish again.';
+
+export type PublishBlockReason = 'edit' | 'repeat' | null;
 
 export interface EditPublishGuard {
   markEdit: () => void;
+  markRepeat: () => void;
   allowsPublish: () => boolean;
+  publishBlockReason: () => PublishBlockReason;
+  remainingWaitMs: () => number;
 }
 
 export function createEditPublishGuard(now: () => number = () => Date.now()): EditPublishGuard {
   let editedAt: number | null = null;
+  let repeatedAt: number | null = null;
+  const remaining = (at: number | null): number =>
+    at === null ? 0 : Math.max(0, PUBLISH_AFTER_EDIT_QUIET_MS - (now() - at));
+  const publishBlockReason = (): PublishBlockReason => {
+    if (remaining(repeatedAt) > 0) return 'repeat';
+    if (remaining(editedAt) > 0) return 'edit';
+    return null;
+  };
   return {
     markEdit: () => {
       editedAt = now();
     },
-    allowsPublish: () => {
-      if (editedAt === null || now() - editedAt >= PUBLISH_AFTER_EDIT_QUIET_MS) return true;
-      editedAt = now();
-      return false;
+    markRepeat: () => {
+      repeatedAt = now();
     },
+    allowsPublish: () => publishBlockReason() === null,
+    publishBlockReason,
+    remainingWaitMs: () => Math.max(remaining(editedAt), remaining(repeatedAt)),
   };
 }
 
