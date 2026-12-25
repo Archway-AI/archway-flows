@@ -908,7 +908,7 @@ export function ImportFlowModal({
               <input
                 className="studio-input mono"
                 aria-label="Optional slug override"
-                placeholder={tab === 'openapi' ? 'Optional pack slug' : 'Optional automation slug'}
+                placeholder={tab === 'openapi' ? 'Optional pack slug' : 'Optional slug'}
                 value={slugOverride}
                 onChange={event => setSlugOverride(event.target.value)}
               />
