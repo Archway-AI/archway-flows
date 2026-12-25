@@ -972,7 +972,7 @@ describe('Wave 5C past runs comparison offered in Test results', () => {
     expect(failure.code).toBe('invalid_definition');
     expect(failure.findings).toEqual(findings);
     const html = view({ state: { phase: 'failed', message: failure.message, findings: failure.findings } });
-    expect(html).toContain('The draft is not a valid flow yet.');
+    expect(html).toContain('The draft is not a valid automation yet.');
     expect(html).toContain('Unknown trigger type');
     expect(html).toContain('Try again');
     expectPlainWords(html);
@@ -1270,7 +1270,7 @@ describe('Wave 5C import upgrades', () => {
     expect(preview.liquidTranslations.length).toBeGreaterThan(0);
     const html = renderToStaticMarkup(<LiquidTranslationTable rows={preview.liquidTranslations} />);
     expect(html).toContain('In Shopify Flow');
-    expect(html).toContain('In this flow');
+    expect(html).toContain('In this automation');
     expect(html).toContain('{{ order.name }}');
     expectPlainWords(html);
   });

@@ -257,8 +257,8 @@ export function pinFeedbackKey(input: {
 
 export function pinRefusalMessage(source: PinSource): string {
   return source === 'dryRun'
-    ? 'Workflow changed since the last test. Test again before pinning this output.'
-    : 'This run used a different version of the workflow. Open a run from the current saved version to pin its output.';
+    ? 'Automation changed since the last test. Test again before pinning this output.'
+    : 'This run used a different version of the automation. Open a run from the current saved version to pin its output.';
 }
 
 function stableSerializePins(pins: Readonly<Record<string, unknown>> | undefined): string {
@@ -443,7 +443,7 @@ export async function mutateServerThenReload<T>(input: {
 }
 
 export const STEP_TEST_UNSAVED_VIEW_MESSAGE = 'Save or discard your changes in Edit mode before testing this step.';
-export const STEP_TEST_UNSYNCED_PINS_MESSAGE = 'Save your workflow first so cleared fixtures are removed on the server.';
+export const STEP_TEST_UNSYNCED_PINS_MESSAGE = 'Save your automation first so cleared fixtures are removed on the server.';
 
 export type StepTestPlan =
   | { kind: 'run'; pinData: Record<string, unknown> | undefined }

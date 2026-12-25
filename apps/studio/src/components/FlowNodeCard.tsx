@@ -270,7 +270,7 @@ export function classifyFlowStep(
   }
 
   if (nodeType === 'subflow') {
-    return { shape: 'action', appSlug: 'flows', subtitle: 'Subflow' };
+    return { shape: 'action', appSlug: 'flows', subtitle: 'Another automation' };
   }
 
   const fallbackLabel =
@@ -387,7 +387,7 @@ const BUILT_IN_TITLES: Record<string, string> = {
   respond_to_webhook: 'Reply to webhook',
   stop_and_error: 'Exit',
   noop: 'Done',
-  subflow: 'Run another flow',
+  subflow: 'Run another automation',
   for_each: 'For each item',
   parallel: 'Run side by side',
 };

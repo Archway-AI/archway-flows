@@ -7,8 +7,8 @@ ensureBrowserBuffer();
 const TOP25_TOOL_BY_NAME = new Map(exportTop25ConnectTools().map(tool => [tool.name, tool]));
 
 const core: [PaletteCategory, string, string][] = [
-  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Subflow trigger'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
-  ['Control flow', 'branch', 'Branch'], ['Control flow', 'switch', 'Switch'], ['Control flow', 'wait', 'Wait'], ['Control flow', 'hold_until', 'Hold until'], ['Control flow', 'for_each', 'For each'], ['Control flow', 'parallel', 'Parallel'], ['Control flow', 'merge', 'Merge'], ['Control flow', 'subflow', 'Run subflow'], ['Control flow', 'stop_and_error', 'Stop with error'], ['Control flow', 'noop', 'No operation'],
+  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Run by another automation'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
+  ['Control flow', 'branch', 'Branch'], ['Control flow', 'switch', 'Switch'], ['Control flow', 'wait', 'Wait'], ['Control flow', 'hold_until', 'Hold until'], ['Control flow', 'for_each', 'For each'], ['Control flow', 'parallel', 'Parallel'], ['Control flow', 'merge', 'Merge'], ['Control flow', 'subflow', 'Run another automation'], ['Control flow', 'stop_and_error', 'Stop with error'], ['Control flow', 'noop', 'No operation'],
   ['Data shaping', 'transform', 'Transform'], ['Data shaping', 'split_out', 'Split out'], ['Data shaping', 'aggregate', 'Aggregate'], ['Data shaping', 'sort', 'Sort'], ['Data shaping', 'limit', 'Limit'], ['Data shaping', 'dedupe', 'Deduplicate'], ['Data shaping', 'compare_datasets', 'Compare datasets'],
   ['Governance', 'approval', 'Approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
 ];
@@ -232,7 +232,7 @@ const TAXONOMY_ORDER: readonly (readonly [PaletteTaxonomyId, string, string])[] 
   ['ai', 'AI', 'Build autonomous agents, summarize or classify data'],
   ['apps', 'Action in an app', 'Run tools in Archway apps, Shopify, Stripe, Slack, CRM, and more'],
   ['data', 'Data transformation', 'Transform, split out, aggregate, sort, limit, dedupe, compare'],
-  ['flow', 'Flow', 'Branch, switch, merge, wait, hold until, loop, parallel, subflow'],
+  ['flow', 'Flow', 'Branch, switch, merge, wait, hold until, loop, parallel, another automation'],
   ['core', 'Core', 'Run JavaScript/WASM code, HTTP requests, webhook reply, CLI, no-op'],
   ['human', 'Human review', 'Require Action Ledger approval before governed mutations'],
   ['triggers', 'Triggers', 'Manual, webhooks, schedules, polling, forms, chat, events, MCP'],
@@ -363,7 +363,7 @@ function groupTriggerItems(items: readonly PaletteItem[]): PaletteGroup[] {
   const appEvents = items.filter(item => !item.id.startsWith('core:') && !item.id.startsWith('webhook-provider:'));
   const groups: PaletteGroup[] = [];
   if (coreTriggers.length) {
-    groups.push({ id: 'triggers:core', title: 'Core triggers', description: 'Manual, webhook, schedule, polling, form, chat, subflow, MCP', items: coreTriggers });
+    groups.push({ id: 'triggers:core', title: 'Core triggers', description: 'Manual, webhook, schedule, polling, form, chat, another automation, MCP', items: coreTriggers });
   }
   if (providers.length) {
     groups.push({ id: 'triggers:webhook-providers', title: 'Webhook providers', description: `${providers.length} verified provider webhooks`, items: providers });

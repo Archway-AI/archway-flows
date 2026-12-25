@@ -227,7 +227,7 @@ export function TriggerTesterModal({
     setPinning(true);
     try {
       await onPinFixture(buildResult.payload);
-      setPinNotice(`Pinned synthetic payload on trigger "${flow.trigger.id}". Save the workflow to persist.`);
+      setPinNotice(`Pinned synthetic payload on trigger "${flow.trigger.id}". Save the automation to keep it.`);
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'Unable to pin trigger fixture');
     } finally {
@@ -253,7 +253,7 @@ export function TriggerTesterModal({
           <div>
             <h2 id="studio-trigger-tester-title">Test with custom input</h2>
             <p className="studio-muted">
-              Synthetic payload for <code className="mono">{flow.trigger.id}</code> ({flow.trigger.type.replaceAll('_', ' ')}). Runs with zero external writes.
+              Test data for <code className="mono">{flow.trigger.id}</code> ({flow.trigger.type.replaceAll('_', ' ')}). Nothing outside is changed.
             </p>
           </div>
           <button

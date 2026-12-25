@@ -253,7 +253,7 @@ describe('the 44px editor bar', () => {
   it('names status words, version and run links for the left side', () => {
     expect(statusWord('active')).toBe('On');
     expect(statusWord('draft')).toBe('Draft');
-    expect(statusWord('paused')).toBe('Off');
+    expect(statusWord('paused')).toBe('Paused');
     expect(runListHref('demo-orders')).toBe('/runs?flow=demo-orders');
     expect(runListHref('demo-orders', 'failed')).toBe('/runs?flow=demo-orders&status=failed');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
@@ -278,7 +278,7 @@ describe('the 44px editor bar', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const more = workspace.slice(workspace.indexOf('const moreItems: MoreMenuItem[] = ['), workspace.indexOf('];', workspace.indexOf('const moreItems')));
     const labels = [...more.matchAll(/label: '([^']+)'/g)].map(match => match[1]);
-    expect(labels).toEqual(['Flow settings', 'Tidy up', 'Add note', 'Import', 'GitOps']);
+    expect(labels).toEqual(['Automation settings', 'Tidy up', 'Add note', 'Import', 'GitOps']);
   });
 
   it('removes the right rail, the bottom test buttons and the old validity pill', () => {
@@ -354,7 +354,7 @@ describe('the 400px floating panel', () => {
   it('shows one panel at a time: step, start, Check, note or settings', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const chain = workspace.slice(workspace.indexOf('{showInlineCopilot ? ('), workspace.indexOf('</>)}'));
-    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="Flow settings"'].map(token => chain.indexOf(token));
+    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="Automation settings"'].map(token => chain.indexOf(token));
     expect(order.every(index => index > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const openCheck = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
@@ -466,7 +466,7 @@ describe('Test results replace the drawer', () => {
 
   it('says when nothing ran yet or the flow changed, and offers recent and own data', () => {
     expect(renderToStaticMarkup(<TestResultsPanel {...props} run={null} selectedNodeId="" />)).toContain('No test results yet');
-    expect(renderToStaticMarkup(<TestResultsPanel {...props} stale selectedNodeId="" />)).toContain('Workflow changed since last test');
+    expect(renderToStaticMarkup(<TestResultsPanel {...props} stale selectedNodeId="" />)).toContain('Automation changed since last test');
     const recent = rememberRecentEvent([], { order: 1 }, new Date(2026, 11, 24, 9, 5));
     expect(rememberRecentEvent(recent, { order: 1 }, new Date(2026, 11, 24, 9, 6))).toHaveLength(1);
     expect(testDataLabel(recent[0]!)).toMatch(/^Test data: your data from /);
@@ -1255,19 +1255,19 @@ describe('review 41 should-fix 6: advice that fits the error', () => {
     expect(cron.suggestion).toBe('Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.');
     expect(cron.nodeId).toBe('start');
     const profile = report.mustFix.find(finding => finding.suggestion.includes('Connect profile'))!;
-    expect(profile.suggestion).toBe('Pick a Connect profile in Flow settings.');
+    expect(profile.suggestion).toBe('Pick a Connect profile in Automation settings.');
     expect(profile.action).toBe('flow-settings');
     expect(report.mustFix.every(finding => !finding.suggestion.includes('connect each exit'))).toBe(true);
     const html = renderToStaticMarkup(<CheckPanel report={report} stepName={() => 'Start'} onShowStep={() => {}} onOpenSettings={() => {}} onClose={() => {}} />);
-    expect(html).toContain('Open flow settings');
+    expect(html).toContain('Open automation settings');
   });
 
   it('gives each graph error its own words', () => {
     const advice = (rule: string, path: string, message: string) => adviceForFinding({ rule, path, message });
     expect(advice('R01_GRAPH_IDS_AND_PORTS', '$.edges.0', 'Edge endpoint does not exist')).toBe('Connect the line to a step that exists, or remove the line.');
     expect(advice('R01_GRAPH_IDS_AND_PORTS', '$.edges.0.port', 'Invalid source port')).toBe('Reconnect the line to one of the exits this step has.');
-    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.nodes', 'Node orphan is unreachable')).toBe('Connect this step to the flow, or remove it.');
-    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.edges', 'Graph contains a cycle')).toBe('Remove a line so the flow never goes back to an earlier step.');
+    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.nodes', 'Node orphan is unreachable')).toBe('Connect this step to the automation, or remove it.');
+    expect(advice('R02_ACYCLIC_AND_REACHABLE', '$.edges', 'Graph contains a cycle')).toBe('Remove a line so the automation never goes back to an earlier step.');
   });
 
   it('gives ACCOUNT_REQUIRED, ACCOUNT_STATUS_WARNING, and ACCOUNT_LIST_UNAVAILABLE their own advice', () => {
@@ -1379,9 +1379,9 @@ describe('review 41 small items', () => {
     const gitops = renderWorkspace(demoFlow(), { tab: 'gitops' });
     expect(gitops).not.toContain('aria-selected="true"');
     const start = renderWorkspace(demoFlow(), { mode: 'edit', node: 'start' });
-    expect(start).toContain('Open flow settings');
+    expect(start).toContain('Open automation settings');
     const step = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
-    expect(step).not.toContain('Open flow settings');
+    expect(step).not.toContain('Open automation settings');
   });
 });
 

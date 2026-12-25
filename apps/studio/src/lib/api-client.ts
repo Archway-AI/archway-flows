@@ -494,7 +494,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       return object(record.pin_data) ? structuredClone(record.pin_data) : {};
     },
     async createNewFlow(draft) {
-      if (scanRawSecrets(draft).length) throw new Error('Raw secrets are forbidden in flow definitions');
+      if (scanRawSecrets(draft).length) throw new Error('Raw secrets are forbidden in automation definitions');
       const flow = stampNewFlowDirection(draft);
       await createFlowWithFirstVersion(flow);
       return structuredClone(flow);
@@ -509,7 +509,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       const published = await client.publishFlow(slug, targetVersionId);
       loadedVersionPinsBySlug.delete(slug);
       if (targetVersionId && typeof published.flow_version_id === 'string' && published.flow_version_id !== targetVersionId) {
-        throw new Error('Published flow version mismatch');
+        throw new Error('Published automation version mismatch');
       }
       const publishedVersionId =
         typeof published.flow_version_id === 'string' ? published.flow_version_id : targetVersionId;

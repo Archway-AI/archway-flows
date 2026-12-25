@@ -123,7 +123,7 @@ export function CopilotPanel({
       });
       if (seq !== requestSeq.current) return;
       if (result.definition.slug !== flow.slug) {
-        setError('Copilot draft slug does not match the open flow.');
+        setError('Copilot draft slug does not match the open automation.');
         return;
       }
       let verifiedEngine: PreviewEngine = 'ts';
@@ -138,7 +138,7 @@ export function CopilotPanel({
       setDraftState({ response: result, sourceFingerprint, verifiedEngine });
     } catch (reason) {
       if (seq !== requestSeq.current) return;
-      setError(reason instanceof Error ? reason.message : 'Unable to generate flow draft');
+      setError(reason instanceof Error ? reason.message : 'Unable to generate automation draft');
     } finally {
       if (seq === requestSeq.current) setBusy(false);
     }
@@ -148,11 +148,11 @@ export function CopilotPanel({
   const isStale = Boolean(draftState && draftState.sourceFingerprint !== flowFingerprint);
 
   return (
-    <aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? '' : undefined}>
+    <aside className="studio-inspector studio-panel nokey" aria-label="Automation copilot" data-in-frame={inFrame ? '' : undefined}>
       {!inFrame && (
         <div className="studio-panel-header">
           <div>
-            <h2>Flow copilot</h2>
+            <h2>Automation copilot</h2>
           </div>
           <button
             type="button"
@@ -235,7 +235,7 @@ export function CopilotPanel({
           <div className="studio-copilot-badges">
             <span className="studio-validation-pill is-ok">
               <CheckCircle2 size={13} aria-hidden="true" />
-              <span className="mono">Valid IR</span>
+              <span className="mono">Passed validation</span>
             </span>
             <span className="studio-validation-pill is-ok">
               <Play size={13} aria-hidden="true" />
@@ -256,7 +256,7 @@ export function CopilotPanel({
               {draft.diff.errorFlowChanged ? ', error handler updated' : ''}
               {draft.diff.tenantChanged ? ', tenant settings updated' : ''}
               {draft.diff.pinDataChanged ? ', fixtures updated' : ''}
-              {draft.diff.slugChanged ? ', flow slug changed' : ''}
+              {draft.diff.slugChanged ? ', automation slug changed' : ''}
             </p>
             {draft.diff.addedNodes.length > 0 && (
               <p className="studio-help mono">Added: {draft.diff.addedNodes.join(', ')}</p>
@@ -304,7 +304,7 @@ export function CopilotPanel({
           )}
           {isStale && (
             <p className="studio-help" role="status">
-              The flow changed after this draft was created. Generate a fresh draft to apply.
+              The automation changed after this draft was created. Generate a fresh draft to apply.
             </p>
           )}
         </section>

@@ -1350,7 +1350,7 @@ export function FlowsStudioWorkspace({
     const existingNotes = flow.ui?.notes ?? [];
     const nextNote: StudioStickyNote = {
       id: `note_${existingNotes.length + 1}`,
-      text: 'Workflow note',
+      text: 'Automation note',
       x: 40 + existingNotes.length * 32,
       y: 260 + existingNotes.length * 24,
     };
@@ -1454,7 +1454,7 @@ export function FlowsStudioWorkspace({
       setRunRefreshToken(value => value + 1);
       setStatusMessage(
         revision === flowRevision.current
-          ? 'Published active flow version.'
+          ? 'Published active automation version.'
           : 'Published earlier draft; newer local edits remain unpublished.',
       );
       if (revision === flowRevision.current) {
@@ -1466,7 +1466,7 @@ export function FlowsStudioWorkspace({
       }
     } catch (reason) {
       if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
-        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish flow');
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to publish automation');
       }
     } finally {
       releaseMutationLock(lockToken);
@@ -1490,8 +1490,8 @@ export function FlowsStudioWorkspace({
       setErrorMessage('');
       setStatusMessage(
         payload === null
-          ? `Cleared fixture for ${nodeId}. Save the workflow to keep this change.`
-          : `Pinned output for ${nodeId}. Save the workflow to keep this fixture.`,
+          ? `Cleared fixture for ${nodeId}. Save the automation to keep this change.`
+          : `Pinned output for ${nodeId}. Save the automation to keep this fixture.`,
       );
     },
     [editable],
@@ -1527,11 +1527,11 @@ export function FlowsStudioWorkspace({
       return;
     }
     if (expectedFingerprint !== contentSha256) {
-      setErrorMessage('The flow changed since this Copilot draft was generated. Generate a fresh draft before applying.');
+      setErrorMessage('The automation changed since this Copilot draft was generated. Generate a fresh draft before applying.');
       return;
     }
     if (nextFlow.slug !== latestFlowRef.current.slug) {
-      setErrorMessage('Refused Copilot draft whose flow slug does not match the open flow.');
+      setErrorMessage('Refused Copilot draft whose automation slug does not match the open automation.');
       return;
     }
     if (scanRawSecrets(nextFlow).length > 0) {
@@ -1573,7 +1573,7 @@ export function FlowsStudioWorkspace({
     }
     const lockToken = acquireMutationLock('simulate');
     if (!lockToken) {
-      return { ok: false, error: 'Another workflow action is currently in progress. Wait for it to finish and try again.' };
+      return { ok: false, error: 'Another automation action is currently in progress. Wait for it to finish and try again.' };
     }
     const initiatingSlug = latestFlowRef.current.slug;
     setErrorMessage('');
@@ -1593,19 +1593,19 @@ export function FlowsStudioWorkspace({
         (pinsNeedSync && typeof dataSource.setPinData !== 'function');
       const plan = planDryRun(definitionOutOfSyncWithServer, editable, pinsNeedSync);
       if (plan === 'blocked-unsaved-view') {
-        const error = 'Workflow has unsaved changes. Switch to Edit to save them, or discard them, before testing.';
+        const error = 'Automation has unsaved changes. Switch to Edit to save them, or discard them, before testing.';
         setErrorMessage(error);
         return { ok: false, error };
       }
       await ensureServerPinsKnown(initiatingSlug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
-        return { ok: false, error: 'Workflow changed before simulation started.' };
+        return { ok: false, error: 'Automation changed before simulation started.' };
       }
       if (plan === 'save-then-simulate') {
         const savedForDryRun = await dataSource.saveDraft(flowForDryRun);
         persistedDefinitionSigRef.current = computeDefinitionSignature(savedForDryRun);
         if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
-          return { ok: false, error: 'Workflow changed before simulation started.' };
+          return { ok: false, error: 'Automation changed before simulation started.' };
         }
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         adoptSavedPins(cleanSavedForDryRun);
@@ -1624,7 +1624,7 @@ export function FlowsStudioWorkspace({
         }
       }
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
-        return { ok: false, error: 'Workflow changed before simulation started.' };
+        return { ok: false, error: 'Automation changed before simulation started.' };
       }
       const simulatedDefinitionSignature = computeDefinitionSignature(latestFlowRef.current);
       const run = await dataSource.simulateFlow(
@@ -1632,10 +1632,10 @@ export function FlowsStudioWorkspace({
         options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : undefined,
       );
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
-        return { ok: false, error: 'Workflow changed during simulation.' };
+        return { ok: false, error: 'Automation changed during simulation.' };
       }
       if (revision !== flowRevision.current) {
-        const error = 'Flow changed during the dry run. Run it again to see the current trace.';
+        const error = 'Automation changed during the dry run. Run it again to see the current trace.';
         setStatusMessage(error);
         return { ok: false, error };
       }
@@ -1722,18 +1722,18 @@ export function FlowsStudioWorkspace({
             typeof (edge as Record<string, unknown>).to !== 'string',
         )
       ) {
-        throw new Error('Flow JSON must include slug, title, trigger (with id and type), nodes array, and valid edges.');
+        throw new Error('Automation JSON must include slug, title, trigger (with id and type), nodes array, and valid edges.');
       }
       if (parsed.slug !== latestFlowRef.current.slug) {
-        throw new Error('Flow JSON slug must match the open flow.');
+        throw new Error('Automation JSON slug must match the open automation.');
       }
       if (parsed.tenant !== undefined) {
         if (!parsed.tenant || typeof parsed.tenant !== 'object' || Array.isArray(parsed.tenant)) {
-          throw new Error('Flow JSON tenant must be an object.');
+          throw new Error('Automation JSON tenant must be an object.');
         }
         const rawSlug = (parsed.tenant as Record<string, unknown>).connectProfileSlug;
         if (rawSlug !== undefined && typeof rawSlug !== 'string') {
-          throw new Error('Flow JSON tenant.connectProfileSlug must be a string.');
+          throw new Error('Automation JSON tenant.connectProfileSlug must be a string.');
         }
       }
       const nextFlow = pruneStaleHttpPins(parsed as unknown as StudioFlow).flow;
@@ -2173,7 +2173,7 @@ export function FlowsStudioWorkspace({
 
   const controls = editingControls({ editable, jsonDirty, canUndo: canUndo(history), canRedo: canRedo(history) });
   const moreItems: MoreMenuItem[] = [
-    { label: 'Flow settings', onSelect: openFlowSettings },
+    { label: 'Automation settings', onSelect: openFlowSettings },
     { label: 'Tidy up', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled, ...(controls.tidyUp.reason ? { reason: controls.tidyUp.reason } : {}) },
     { label: 'Add note', onSelect: handleAddStickyNote, disabled: controls.addNote.disabled, ...(controls.addNote.reason ? { reason: controls.addNote.reason } : {}) },
     ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
@@ -2683,15 +2683,15 @@ export function FlowsStudioWorkspace({
         ) : (
           <aside
             className="studio-inspector studio-panel nokey"
-            aria-label="Flow settings"
+            aria-label="Automation settings"
             hidden={showPicker}
             tabIndex={-1}
             onKeyDown={event => handlePanelEscape(event, closeFlowSettings)}
           >
             <div className="studio-panel-header">
-              <h2 tabIndex={-1} data-panel-title>Flow settings</h2>
+              <h2 tabIndex={-1} data-panel-title>Automation settings</h2>
               <div className="studio-panel-header-end">
-                                <button type="button" className="studio-icon-button" aria-label="Close flow settings" onClick={closeFlowSettings}>
+                                <button type="button" className="studio-icon-button" aria-label="Close automation settings" onClick={closeFlowSettings}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>
@@ -2723,7 +2723,7 @@ export function FlowsStudioWorkspace({
                 />
               </label>
               <label className="studio-field">
-                <span className="studio-field-label">Connect profile slug</span>
+                <span className="studio-field-label">Connect profile</span>
                 <input
                   className="studio-input mono"
                   disabled={!contentEditable}
@@ -2760,11 +2760,11 @@ export function FlowsStudioWorkspace({
                 <span>Cancel active runs on consent withdrawal</span>
               </label>
               <label className="studio-field">
-                <span className="studio-field-label">Error handler flow slug</span>
+                <span className="studio-field-label">Automation to run on errors</span>
                 <input
                   className="studio-input mono"
                   disabled={!contentEditable}
-                  placeholder="Optional error flow slug"
+                  placeholder="Optional automation slug"
                   value={flow.errorFlowSlug ?? ''}
                   onChange={event => {
                     const next: StudioFlow = { ...flow };

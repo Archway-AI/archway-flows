@@ -14,7 +14,7 @@ export default async function Page({ params }: { params: Promise<{ slug: string 
   }
   const runtime = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page">Loading flow</div>}>
+    <Suspense fallback={<div className="studio-page">Loading automation</div>}>
       <StandaloneWorkspace
         slug={slug}
         apiEnabled={runtime.apiEnabled}

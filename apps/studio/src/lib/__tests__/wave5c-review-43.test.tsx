@@ -103,7 +103,7 @@ describe('Review 43 imports: accounts', () => {
     const twoState = resolveImportAccounts(two, healthy, seedImportAccountDrafts(two, healthy));
     const ok = checklist(twoState, healthy);
     expect(ok).toContain('0 of 2 chosen');
-    expect(ok).toContain('A flow can use one account for its web requests.');
+    expect(ok).toContain('An automation can use one account for its web requests.');
   });
 
   it('matches an account only on its whole name, never on a part of a name or an address', () => {
@@ -993,7 +993,7 @@ describe('Import accounts for unused logins, typed-in keys and AI steps', () => 
     expect(state.stepsNeedingAccount).toEqual([]);
     expect(state.blockingError).toBe('');
     const html = render(state, accounts);
-    expect(html).toContain("AI steps use the flow&#x27;s account. Set it in Flow settings.");
+    expect(html).toContain("AI steps use the automation&#x27;s account. Set it in Automation settings.");
     expect(html).not.toContain('Connected');
     expect(html).not.toContain('<select');
     const applied = applyImportAccounts(definition, maps, accounts, drafts);

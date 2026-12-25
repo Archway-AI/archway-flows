@@ -32,8 +32,8 @@ export function SettingsPanel({
                 <dd>{frame.orgRole}</dd>
               </>
             )}
-            <dt>Control plane API</dt>
-            <dd>{apiEnabled ? 'Configured' : 'In-memory standalone catalog'}</dd>
+            <dt>Server</dt>
+            <dd>{apiEnabled ? 'Configured' : 'None, using local sample data'}</dd>
           </dl>
           {consoleObj?.links.orgSettings && (
             <p>

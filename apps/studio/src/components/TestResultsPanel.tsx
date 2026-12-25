@@ -236,8 +236,8 @@ export function TestResultsPanel({
       )}
       {run && stale && (
         <div className="studio-test-empty">
-          <h3>Workflow changed since last test</h3>
-          <p className="studio-muted">Those results came from an earlier version of this workflow. Press Test to see what each step does now.</p>
+          <h3>Automation changed since last test</h3>
+          <p className="studio-muted">Those results came from an earlier version of this automation. Press Test to see what each step does now.</p>
         </div>
       )}
       {run && !stale && steps.length === 0 && run.errorSummary && (

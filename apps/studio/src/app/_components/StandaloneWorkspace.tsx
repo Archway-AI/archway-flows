@@ -36,7 +36,7 @@ export function StandaloneWorkspace({
       },
       reason => {
         if (live) {
-          setError(reason instanceof Error ? reason.message : 'Unable to load flow');
+          setError(reason instanceof Error ? reason.message : 'Unable to load automation');
         }
       },
     );
@@ -79,7 +79,7 @@ export function StandaloneWorkspace({
 
   if (!flow) {
     return (
-      <div className="studio-page" aria-busy="true" aria-label="Loading flow">
+      <div className="studio-page" aria-busy="true" aria-label="Loading automation">
         <div className="studio-skeleton" />
         <div className="studio-skeleton" />
       </div>

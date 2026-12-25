@@ -246,14 +246,14 @@ export function RunInspector({
           try {
             const fetched = await dataSource.getRun(runId);
             if (!fetched || typeof fetched.flowSlug !== 'string' || !fetched.flowSlug.trim()) {
-              ownershipFailure = 'Unable to verify run ownership for this flow.';
+              ownershipFailure = 'Unable to verify run ownership for this automation.';
             } else if (fetched.flowSlug !== flowSlug) {
-              ownershipFailure = 'Run belongs to another flow.';
+              ownershipFailure = 'Run belongs to another automation.';
             } else {
               fetchedMissingRun = fetched;
             }
           } catch {
-            ownershipFailure = 'Unable to verify run ownership for this flow.';
+            ownershipFailure = 'Unable to verify run ownership for this automation.';
           }
         }
         if (!live) return;
@@ -691,7 +691,7 @@ export function RunInspector({
         <div className="studio-inspector-section">
           <div className="studio-inline-empty">
             <p className="studio-muted">
-              No runs recorded for this flow yet. Run a dry-run simulation to inspect step inputs and outputs.
+              No runs recorded for this automation yet. Run a dry-run simulation to inspect step inputs and outputs.
             </p>
             {onRunDrySimulation && (
               <button
@@ -1096,7 +1096,7 @@ export function RunInspector({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <span>Open in Action Ledger Cockpit</span>
+                <span>Open in Action Ledger</span>
                 <ExternalLink size={13} aria-hidden="true" />
               </a>
               {step.receiptId && (
@@ -1228,7 +1228,7 @@ export function RunInspector({
             <div className="studio-modal-header">
               <div className="studio-alert-head">
                 <AlertTriangle size={16} aria-hidden="true" />
-                <h2 id="studio-replay-override-title">Non-idempotent replay override required</h2>
+                <h2 id="studio-replay-override-title">This replay may repeat real actions</h2>
               </div>
               <button
                 type="button"

@@ -58,7 +58,7 @@ export interface CheckInput {
 }
 
 const RULE_SUGGESTIONS: readonly (readonly [string, string])[] = [
-  ['R02_', 'Connect this step to the flow, or remove it.'],
+  ['R02_', 'Connect this step to the automation, or remove it.'],
   ['R03_', 'Open the step and pick the value again from the data list.'],
   ['R04_', 'Open the step and choose a field for every condition.'],
   ['R05_', 'Add an idempotency key so the action never runs twice.'],
@@ -81,9 +81,9 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   if (rule === 'ACCOUNT_LIST_UNAVAILABLE') return 'Refresh the page or check your connection to check accounts.';
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
-  if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Flow settings.';
-  if (/^\$\.tenant\b/.test(path)) return 'Open Flow settings and fix the tenant settings.';
-  if (/^\$\.errorFlowSlug\b/.test(path)) return 'Open Flow settings and choose an error flow that exists, or clear it.';
+  if (/^\$\.tenant\.connectProfileSlug\b/.test(path)) return 'Pick a Connect profile in Automation settings.';
+  if (/^\$\.tenant\b/.test(path)) return 'Open Automation settings and fix the tenant settings.';
+  if (/^\$\.errorFlowSlug\b/.test(path)) return 'Open Automation settings and choose an error automation that exists, or clear it.';
   if (rule.startsWith('R01_')) {
     if (/Edge endpoint does not exist/i.test(message)) return 'Connect the line to a step that exists, or remove the line.';
     if (/Invalid source port/i.test(message)) return 'Reconnect the line to one of the exits this step has.';
@@ -93,8 +93,8 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
     return FALLBACK_SUGGESTION;
   }
   if (rule.startsWith('R02_')) {
-    if (/cycle/i.test(message)) return 'Remove a line so the flow never goes back to an earlier step.';
-    return 'Connect this step to the flow, or remove it.';
+    if (/cycle/i.test(message)) return 'Remove a line so the automation never goes back to an earlier step.';
+    return 'Connect this step to the automation, or remove it.';
   }
   if (rule === 'ACCOUNT_REQUIRED') return 'Connect the account or choose another one.';
   if (rule === 'ACCOUNT_STATUS_WARNING') {
@@ -250,7 +250,7 @@ function fromPendingInspectorErrors(flow: StudioFlow, errors: Readonly<Record<st
     nodeId: selectableStepId(flow, nodeId),
     ...(selectableStepId(flow, nodeId) !== nodeId ? { innerNodeId: nodeId } : {}),
     message,
-    suggestion: 'Open the step and fix this input, or put back the last good value. Until then the flow cannot be saved or published.',
+    suggestion: 'Open the step and fix this input, or put back the last good value. Until then the automation cannot be saved or published.',
   }));
 }
 

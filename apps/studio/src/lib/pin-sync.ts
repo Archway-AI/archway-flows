@@ -177,7 +177,7 @@ export function commitLocalPin(input: {
   const { flow, nodeId, payload } = input;
   if (RESERVED_PIN_NODE_IDS.has(nodeId)) throw new Error('Reserved node ID');
   if (nodeId !== flow.trigger.id && !flow.nodes.some(node => node.id === nodeId)) {
-    throw new Error(`Node ${nodeId} is not part of this flow.`);
+    throw new Error(`Node ${nodeId} is not part of this automation.`);
   }
   if (payload !== null && scanRawSecrets(payload).length > 0) {
     throw new Error('Raw secrets are forbidden in fixture data.');

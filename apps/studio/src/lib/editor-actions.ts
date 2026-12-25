@@ -111,10 +111,10 @@ export function editorViewLabel(view: EditorView): string {
   return view === 'gitops' ? 'GitOps' : EDITOR_VIEWS.find(entry => entry.id === view)?.label ?? 'Canvas';
 }
 
-export function statusWord(status: string): 'On' | 'Off' | 'Draft' {
+export function statusWord(status: string): 'On' | 'Paused' | 'Draft' {
   if (status === 'active') return 'On';
   if (status === 'draft') return 'Draft';
-  return 'Off';
+  return 'Paused';
 }
 
 export function runListHref(slug: string, status?: string): string {
