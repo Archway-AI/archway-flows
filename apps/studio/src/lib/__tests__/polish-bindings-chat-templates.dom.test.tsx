@@ -661,4 +661,91 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     expect(host.textContent).not.toContain('Alpha');
     expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
   });
+
+  it('moves keyboard focus through delete confirmation, cancel, next card, and Add binding', async () => {
+    const deleteBinding = vi.fn(async () => {});
+    const client = {
+      deleteBinding,
+      listBindings: vi.fn(async () => []),
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards
+        client={client}
+        initialBindings={[binding('alpha', 'Alpha'), binding('beta', 'Beta')]}
+      />,
+    );
+
+    const cardBySlug = (slug: string) =>
+      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.textContent?.includes(slug))!;
+    const btnIn = (card: Element, label: string) =>
+      Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
+
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Delete').click();
+    });
+    expect(document.activeElement).toBe(btnIn(cardBySlug('alpha'), 'Confirm delete'));
+
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Cancel').click();
+    });
+    expect(document.activeElement).toBe(btnIn(cardBySlug('alpha'), 'Delete'));
+
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('alpha'), 'Confirm delete').click();
+    });
+    expect(document.activeElement).toBe(btnIn(cardBySlug('beta'), 'Delete'));
+
+    await act(async () => {
+      btnIn(cardBySlug('beta'), 'Delete').click();
+    });
+    await act(async () => {
+      btnIn(cardBySlug('beta'), 'Confirm delete').click();
+    });
+    expect(document.activeElement).toBe(buttonByText(host, 'Add binding'));
+  });
+
+  it('clears a stale card error after a successful test and keeps a card busy until 408 reload finishes', async () => {
+    let finishReload: ((list: ConnectBinding[]) => void) | undefined;
+    const listBindings = vi.fn(() => new Promise<ConnectBinding[]>(resolve => { finishReload = resolve; }));
+    const deleteBinding = vi.fn(async () => {
+      throw new Wave5bApiError('Delete timed out.', 408);
+    });
+    const testBinding = vi.fn(async () => ({ ok: true, status: 'connected' as const, toolCount: 4, latencyMs: 18 }));
+    const client = {
+      deleteBinding,
+      testBinding,
+      listBindings,
+    } as unknown as ReturnType<typeof createWave5bClient>;
+
+    const host = renderDom(
+      <ConnectBindingCards client={client} initialBindings={[binding('alpha', 'Alpha')]} />,
+    );
+    const card = () => host.querySelector('li.w5b-binding')!;
+    const btnIn = (label: string) =>
+      Array.from(card().querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
+
+    await act(async () => {
+      btnIn('Delete').click();
+    });
+    await act(async () => {
+      btnIn('Confirm delete').click();
+    });
+    expect(host.textContent).toContain('Delete timed out.');
+    expect(btnIn('Test connection').disabled).toBe(true);
+    expect(btnIn('Edit').disabled).toBe(true);
+
+    await act(async () => {
+      finishReload!([binding('alpha', 'Alpha')]);
+    });
+    expect(btnIn('Test connection').disabled).toBe(false);
+
+    await act(async () => {
+      btnIn('Test connection').click();
+    });
+    expect(host.textContent).not.toContain('Delete timed out.');
+  });
 });
