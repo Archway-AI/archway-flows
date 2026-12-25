@@ -123,8 +123,8 @@ function renderWorkspace(flow: StudioFlow, query: { mode?: string; node?: string
 describe('title bar slots from one action list', () => {
   it('maps viewing to Test and Edit and editing to Test, Save draft and Publish', () => {
     const viewing = toFrameActions(buildEditorActions(actionInput()));
-    expect(viewing.primary).toBeUndefined();
-    expect(viewing.secondary?.map(action => action.label)).toEqual(['Test', 'Edit']);
+    expect(viewing.secondary?.map(action => action.label)).toEqual(['Test']);
+    expect(viewing.primary?.label).toBe('Edit');
 
     const editing = toFrameActions(buildEditorActions(actionInput({ editing: true })));
     expect(editing.secondary?.map(action => action.label)).toEqual(['Test', 'Save draft']);

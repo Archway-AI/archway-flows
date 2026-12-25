@@ -5112,3 +5112,14 @@ a {
   --studio-customer-action-hover: #e7e5e4;
   --studio-on-customer-action: #09090b;
 }
+
+/* The frame fills its primary action. While viewing, that action is Edit, which is drawn outlined. */
+.aui-frame:has(.studio-workspace[data-outline-primary]) .aui-frame__actions > .aui-frame-button--primary {
+  border-color: var(--ds-line-strong);
+  background: var(--ds-card);
+  color: var(--ds-foreground);
+}
+
+.aui-frame:has(.studio-workspace[data-outline-primary]) .aui-frame__actions > .aui-frame-button--primary:hover {
+  background: var(--ds-hover);
+}

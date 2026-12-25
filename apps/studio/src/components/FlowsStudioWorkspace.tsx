@@ -367,7 +367,7 @@ export function EditorActionButtons({ actions }: { actions: EditorActionList }) 
   return (
     <div className="studio-editor-actions" role="group" aria-label="Flow actions">
       {actions.secondary.map(action => render(action, false))}
-      {actions.primary && render(actions.primary, true)}
+      {actions.primary && render(actions.primary, actions.primary.id !== 'edit')}
     </div>
   );
 }
@@ -1350,7 +1350,7 @@ export function FlowsStudioWorkspace({
     const existingNotes = flow.ui?.notes ?? [];
     const nextNote: StudioStickyNote = {
       id: `note_${existingNotes.length + 1}`,
-      text: 'Automation note',
+      text: 'Workflow note',
       x: 40 + existingNotes.length * 32,
       y: 260 + existingNotes.length * 24,
     };
@@ -2186,6 +2186,7 @@ export function FlowsStudioWorkspace({
       className="studio-workspace"
       data-ds-theme={frame ? undefined : 'archway'}
       data-ds-mode={frame ? undefined : hostColorMode}
+      data-outline-primary={editorActions.primary?.id === 'edit' ? '' : undefined}
       aria-label={`Automation editor for ${flow.title}`}>
       <header className="studio-editor-bar nokey">
         <div className="studio-editor-bar-start" aria-label="Automation status">

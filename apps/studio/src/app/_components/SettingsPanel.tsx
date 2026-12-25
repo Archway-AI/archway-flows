@@ -14,7 +14,6 @@ export function SettingsPanel({
 }) {
   const frame = useFlowsFrame();
   const consoleObj = frame && typeof frame.consoleState === 'object' ? frame.consoleState : null;
-  const appName = frame?.appName ?? 'Automations';
 
   return (
     <div className="studio-page">

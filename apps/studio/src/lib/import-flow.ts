@@ -1198,7 +1198,7 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
       return blockedFlowPreview(
         'n8n',
         'N8N_IMPORT_FAILED',
-        reason instanceof Error ? reason.message : 'Unable to parse n8n automation.',
+        reason instanceof Error ? reason.message : 'Unable to parse n8n workflow.',
       );
     }
   }

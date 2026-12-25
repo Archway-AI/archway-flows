@@ -696,7 +696,7 @@ export function RunInspector({
             {onRunDrySimulation && (
               <button
                 type="button"
-                className="studio-button studio-primary"
+                className="studio-button"
                 disabled={simulationDisabled}
                 onClick={onRunDrySimulation}
               >
