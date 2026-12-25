@@ -113,7 +113,7 @@ test('agent callback URL and IP validators reject private, loopback, link-local,
     () => sendSignedCallbackHttps(rebindDelivery, () => new Promise(() => {}), { totalTimeoutMs: 40 }),
     /callback_timeout/,
   );
-  assert.ok(Date.now() - tTimeoutStart < 5_000, 'total callback timeout must abort hung DNS lookups');
+  assert.ok(Date.now() - tTimeoutStart < 1_000, 'total callback timeout must abort hung DNS lookups');
 });
 
 test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, mint-token, emit-event, replay, resume, and ops-status', async (t) => {
@@ -168,6 +168,28 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const deliveryWaiters: Array<() => void> = [];
   const notifyDeliveries = () => {
     for (const fn of deliveryWaiters.splice(0)) fn();
+  };
+  const waitOutboxAttemptReleased = async (orgId: string, runRecordId: string, timeoutMs = 10_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        await c.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
+        const r = await c.query<{ value_json: { attempts?: number; lease_owner?: string | null } }>(
+          "SELECT value_json FROM fl_state_kv WHERE namespace='_agent_cb_outbox' AND value_json->>'run_record_id'=$1",
+          [runRecordId],
+        );
+        await c.query('COMMIT');
+        if (r.rows.length > 0 && r.rows.every(row => Number(row.value_json?.attempts ?? 0) >= 1 && row.value_json?.lease_owner == null)) {
+          return;
+        }
+      } finally {
+        c.release();
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`outbox entry for ${runRecordId} did not finish attempt 1 and release lease within ${timeoutMs}ms`);
   };
   const waitForDeliveries = async (count: number, timeoutMs = 10_000) => {
     const deadline = Date.now() + timeoutMs;
@@ -874,7 +896,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   failCallbackAttemptsRemaining = 1;
   const deliveriesBeforeSnap = deliveries.length;
   await postStep(snapRunId, 'charge_api', 'waiting_approval', 1);
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgA, snapRunId);
   await postStep(snapRunId, 'finish', 'succeeded', 1);
   await waitForDeliveries(deliveriesBeforeSnap + 1);
   clockSec += 2;
@@ -894,7 +916,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const replaceRunId = replaceRun.body.result.structuredContent.runRecordId as string;
   failCallbackAttemptsRemaining = 1;
   await postStep(replaceRunId, 'finish', 'succeeded', 1);
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgA, replaceRunId);
   const replacedCb = await rpc(tokAdminA, 'archway_flows_manage_callbacks', {
     op: 'register',
     id: 'cb_main',
@@ -1179,7 +1201,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     })).status,
     200,
   );
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgRestart, restartRunId);
   preRestartShutdown.abort();
   const restartedShutdown = new AbortController();
   t.after(() => restartedShutdown.abort());
@@ -1373,7 +1395,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     })).status,
     200,
   );
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await waitOutboxAttemptReleased(orgRotate, rotRunId);
   v1Shutdown.abort();
 
   const decryptErrors: string[] = [];
