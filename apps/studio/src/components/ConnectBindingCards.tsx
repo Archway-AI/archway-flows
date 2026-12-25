@@ -24,6 +24,11 @@ export interface ConnectBindingCardsProps {
   initialEditor?: { mode: 'add' | 'edit'; draft: BindingDraft; errors?: Record<string, string> };
 }
 
+type PendingFocusTarget =
+  | { readonly kind: 'confirm'; readonly slug: string }
+  | { readonly kind: 'delete'; readonly slug: string }
+  | { readonly kind: 'add' };
+
 function StatusPill({ binding }: { binding: ConnectBinding }) {
   const tone = binding.status === 'unknown' ? 'neutral' : binding.status;
   return <span className={`w5b-pill w5b-pill-${tone}`}>{BINDING_STATUS_LABELS[binding.status]}</span>;
@@ -51,6 +56,10 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const editorSessionRef = useRef(0);
   const busySlugsRef = useRef<Set<string>>(new Set());
+  const addButtonRef = useRef<HTMLButtonElement | null>(null);
+  const confirmDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingFocusRef = useRef<PendingFocusTarget | null>(null);
   const isCardBusy = (slug: string): boolean =>
     testing.has(slug) || toggling.has(slug) || deleting.has(slug) || savingSlug === slug;
   const closeEditor = useCallback(() => {
@@ -58,6 +67,35 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     setEditor(null);
   }, []);
   const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, closeEditor);
+
+  useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    if (target.kind === 'confirm') {
+      if (confirmDelete === target.slug && confirmDeleteButtonRef.current?.isConnected) {
+        pendingFocusRef.current = null;
+        confirmDeleteButtonRef.current.focus();
+      }
+      return;
+    }
+    if (target.kind === 'delete') {
+      const button = deleteButtonRefs.current.get(target.slug);
+      if (button?.isConnected) {
+        pendingFocusRef.current = null;
+        button.focus();
+        return;
+      }
+      if (!bindings.some(b => b.profileSlug === target.slug) && addButtonRef.current?.isConnected) {
+        pendingFocusRef.current = null;
+        addButtonRef.current.focus();
+      }
+      return;
+    }
+    if (addButtonRef.current?.isConnected) {
+      pendingFocusRef.current = null;
+      addButtonRef.current.focus();
+    }
+  }, [bindings, confirmDelete]);
 
   const setCardError = (slug: string, message: string): void => {
     setCardErrors(current => ({ ...current, [slug]: message }));
@@ -110,37 +148,36 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       setConfirmDelete(current => (current === lockSlug ? null : current));
     }
     setSaving(true);
-    let outcome: Awaited<ReturnType<typeof saveBindingFlow>>;
     try {
       const existing = bindings.find(b => b.profileSlug === editor.draft.profileSlug);
-      outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, mode === 'add' ? bindings : undefined);
+      const outcome = await saveBindingFlow(api, editor.draft, existing?.enabled ?? true, mode === 'add' ? bindings : undefined);
+      if (outcome.ok) {
+        setBindings(current => upsertBinding(current, outcome.binding));
+        clearCardError(outcome.binding.profileSlug);
+        if (mode === 'add') setError(null);
+        if (editorSessionRef.current === session) {
+          setEditor(null);
+          setEditorErrors({});
+        }
+        return;
+      }
+      const message = outcome.message ?? Object.values(outcome.errors)[0] ?? 'Could not save the binding.';
+      if (editorSessionRef.current === session) {
+        setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
+      } else if (mode === 'edit' && slug) {
+        setCardError(slug, message);
+      } else {
+        setError(message);
+      }
+      if (outcome.status === 408) {
+        await reloadBindings();
+      }
     } finally {
       setSaving(false);
       if (lockSlug) {
         busySlugsRef.current.delete(lockSlug);
         setSavingSlug(current => (current === lockSlug ? null : current));
       }
-    }
-    if (outcome.ok) {
-      setBindings(current => upsertBinding(current, outcome.binding));
-      clearCardError(outcome.binding.profileSlug);
-      if (mode === 'add') setError(null);
-      if (editorSessionRef.current === session) {
-        setEditor(null);
-        setEditorErrors({});
-      }
-      return;
-    }
-    const message = outcome.message ?? Object.values(outcome.errors)[0] ?? 'Could not save the binding.';
-    if (editorSessionRef.current === session) {
-      setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
-    } else if (mode === 'edit' && slug) {
-      setCardError(slug, message);
-    } else {
-      setError(message);
-    }
-    if (outcome.status === 408) {
-      void reloadBindings();
     }
   };
 
@@ -160,7 +197,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
         setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
         setCardError(binding.profileSlug, outcome.message ?? 'Could not update the binding.');
         if (outcome.status === 408) {
-          void reloadBindings();
+          await reloadBindings();
         }
       }
     } finally {
@@ -181,6 +218,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     try {
       const result = await testBindingFlow(api, binding.profileSlug);
       setBindings(current => current.map(b => (b.profileSlug === binding.profileSlug ? applyTestResult(b, result, new Date().toISOString()) : b)));
+      if (result.status === 'connected') {
+        clearCardError(binding.profileSlug);
+      }
     } finally {
       busySlugsRef.current.delete(binding.profileSlug);
       setTesting(current => {
@@ -197,13 +237,19 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     setDeleting(current => new Set([...current, profileSlug]));
     try {
       await api.deleteBinding(profileSlug);
-      setBindings(current => removeBinding(current, profileSlug));
+      setBindings(current => {
+        const idx = current.findIndex(b => b.profileSlug === profileSlug);
+        const remaining = removeBinding(current, profileSlug);
+        const fallback = idx >= 0 ? (remaining[idx] ?? remaining[idx - 1]) : remaining[0];
+        pendingFocusRef.current = fallback ? { kind: 'delete', slug: fallback.profileSlug } : { kind: 'add' };
+        return remaining;
+      });
       setConfirmDelete(current => (current === profileSlug ? null : current));
       clearCardError(profileSlug);
     } catch (caught) {
       setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
       if (caught instanceof Wave5bApiError && caught.status === 408) {
-        void reloadBindings();
+        await reloadBindings();
       }
     } finally {
       busySlugsRef.current.delete(profileSlug);
@@ -226,7 +272,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
           <h2 className="w5b-card-title">Connect MCP bindings</h2>
           <p className="w5b-muted">Changes apply immediately without restarting the service.</p>
         </div>
-        <button type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
+        <button ref={addButtonRef} type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
           Add binding
         </button>
       </div>
@@ -290,15 +336,36 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
                 </button>
                 {confirmDelete === binding.profileSlug ? (
                   <>
-                    <button type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => void remove(binding.profileSlug)}>
+                    <button ref={confirmDeleteButtonRef} type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => void remove(binding.profileSlug)}>
                       {deleting.has(binding.profileSlug) ? 'Deleting…' : 'Confirm delete'}
                     </button>
-                    <button type="button" className="w5b-button" disabled={busy} onClick={() => setConfirmDelete(current => (current === binding.profileSlug ? null : current))}>
+                    <button
+                      type="button"
+                      className="w5b-button"
+                      disabled={busy}
+                      onClick={() => {
+                        pendingFocusRef.current = { kind: 'delete', slug: binding.profileSlug };
+                        setConfirmDelete(current => (current === binding.profileSlug ? null : current));
+                      }}
+                    >
                       Cancel
                     </button>
                   </>
                 ) : (
-                  <button type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => { if (busy || busySlugsRef.current.has(binding.profileSlug)) return; setConfirmDelete(binding.profileSlug); }}>
+                  <button
+                    ref={el => {
+                      if (el) deleteButtonRefs.current.set(binding.profileSlug, el);
+                      else deleteButtonRefs.current.delete(binding.profileSlug);
+                    }}
+                    type="button"
+                    className="w5b-button w5b-button-danger"
+                    disabled={busy}
+                    onClick={() => {
+                      if (busy || busySlugsRef.current.has(binding.profileSlug)) return;
+                      pendingFocusRef.current = { kind: 'confirm', slug: binding.profileSlug };
+                      setConfirmDelete(binding.profileSlug);
+                    }}
+                  >
                     Delete
                   </button>
                 )}
