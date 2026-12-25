@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lookupSubscriptionByTokenHash, withOrgTx, RunsRepository } from '../dist/index.js';
 
@@ -21,8 +23,11 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
     const version = await admin.query("SELECT current_setting('server_version_num')::integer AS version");
     assert.ok(version.rows[0].version >= 180000, 'Postgres 18 or newer is required');
     const roleExists = await admin.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
-    if (!roleExists.rowCount || process.env.FLOWS_TEST_BOOTSTRAP === '1') await applyControlPlaneSchema(admin, { appPassword: password });
-    else {
+    if (!roleExists.rowCount || process.env.FLOWS_TEST_BOOTSTRAP === '1') {
+      await applyControlPlaneSchema(admin, { appPassword: password });
+      // Re-applying all migrations through 0010 + setup-app-role must be cleanly idempotent.
+      await applyControlPlaneSchema(admin, { appPassword: password });
+    } else {
       const schema = await admin.query("SELECT to_regclass('public.fl_flows') AS table_name");
       if (!schema.rows[0].table_name) throw new Error('flows_app already exists but this database has not been initialized; use an isolated cluster or explicitly set FLOWS_TEST_BOOTSTRAP=1 to reset its password and initialize it');
     }
@@ -76,11 +81,38 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       try {
         await upgradeClient.query('BEGIN');
         await upgradeClient.query('GRANT UPDATE (content_sha256) ON fl_flow_versions TO PUBLIC, flows_app');
+        await upgradeClient.query(`DO $$ BEGIN EXECUTE pg_catalog.format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, flows_app', pg_catalog.current_database()); END $$`);
+        await upgradeClient.query('ALTER FUNCTION public.fl_lookup_subscription_by_token_hash(text) SET search_path = public, pg_temp');
+        await upgradeClient.query('ALTER FUNCTION public.fl_reject_immutable_change() SET search_path = pg_catalog');
+        await upgradeClient.query('ALTER FUNCTION public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer) SET search_path = pg_catalog');
+        await upgradeClient.query('ALTER FUNCTION public.fl_record_step_usage(text, double precision, integer) SET search_path = pg_catalog');
+        const harden0010 = await readFile(new URL('../../../sql/0010_harden_definer_search_path_and_temp.sql', import.meta.url), 'utf8');
+        // Applying 0010 twice standalone on an upgraded database must be idempotent and preserve flows_app EXECUTE.
+        await upgradeClient.query(harden0010);
+        await upgradeClient.query(harden0010);
+        assert.equal((await upgradeClient.query("SELECT has_database_privilege('public', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
+        assert.equal((await upgradeClient.query("SELECT has_database_privilege('flows_app', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
+        assert.equal((await upgradeClient.query("SELECT has_function_privilege('public', 'public.fl_lookup_subscription_by_token_hash(text)', 'EXECUTE') AS allowed")).rows[0].allowed, false);
+        assert.equal((await upgradeClient.query("SELECT has_function_privilege('flows_app', 'public.fl_lookup_subscription_by_token_hash(text)', 'EXECUTE') AS allowed")).rows[0].allowed, true);
+        const upgradedProcs = await upgradeClient.query<{ sig: string; proconfig: string[] | null }>(
+          `SELECT p.oid::regprocedure::text AS sig, p.proconfig
+           FROM pg_catalog.pg_proc p
+           JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+           WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname LIKE 'fl\\_%' ESCAPE '\\')
+           ORDER BY sig`,
+        );
+        assert.ok(upgradedProcs.rows.length >= 4);
+        for (const row of upgradedProcs.rows) {
+          assert.ok(row.proconfig?.includes('search_path=pg_catalog, pg_temp'), `expected pg_catalog, pg_temp on ${row.sig}, got ${JSON.stringify(row.proconfig)}`);
+        }
+        await upgradeClient.query(`DO $$ BEGIN EXECUTE pg_catalog.format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC, flows_app', pg_catalog.current_database()); END $$`);
         await upgradeClient.query("SELECT set_config('flows.app_role','flows_app',true), set_config('flows.app_password',$1,true)", [password]);
         const setup = await readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8');
         await upgradeClient.query(setup);
         const privilege = await upgradeClient.query("SELECT has_column_privilege('flows_app','public.fl_flow_versions','content_sha256','UPDATE') AS allowed");
         assert.equal(privilege.rows[0].allowed, false);
+        assert.equal((await upgradeClient.query("SELECT has_database_privilege('public', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
+        assert.equal((await upgradeClient.query("SELECT has_database_privilege('flows_app', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
       } finally {
         await upgradeClient.query('ROLLBACK');
         upgradeClient.release();
@@ -191,12 +223,33 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       }
       const truncateTrigger = await admin.query("SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.fl_flow_versions'::regclass AND tgname = 'fl_flow_versions_no_truncate' AND tgenabled <> 'D'");
       assert.equal(truncateTrigger.rowCount, 1);
+      const lookupFnSig = 'public.fl_lookup_subscription_by_token_hash(text)';
       const quotaFnSig = 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)';
       const stepFnSig = 'public.fl_record_step_usage(text, double precision, integer)';
-      for (const fnSig of [quotaFnSig, stepFnSig]) {
+      for (const fnSig of [lookupFnSig, quotaFnSig, stepFnSig]) {
         assert.equal((await admin.query("SELECT has_function_privilege('public', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, false, fnSig);
         assert.equal((await admin.query("SELECT has_function_privilege('flows_app', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, true, fnSig);
       }
+      const hardenedProcs = await admin.query<{ sig: string; prosecdef: boolean; proconfig: string[] | null }>(
+        `SELECT p.oid::regprocedure::text AS sig, p.prosecdef, p.proconfig
+         FROM pg_catalog.pg_proc p
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname LIKE 'fl\\_%' ESCAPE '\\')
+         ORDER BY sig`,
+      );
+      assert.ok(hardenedProcs.rows.length >= 4, 'expected all 4 fl_* control-plane functions');
+      for (const row of hardenedProcs.rows) {
+        assert.ok(
+          row.proconfig?.includes('search_path=pg_catalog, pg_temp'),
+          `function ${row.sig} must pin search_path=pg_catalog, pg_temp (got ${JSON.stringify(row.proconfig)})`,
+        );
+      }
+      assert.equal((await admin.query("SELECT has_database_privilege('public', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
+      assert.equal((await admin.query("SELECT has_database_privilege('flows_app', current_database(), 'TEMP') AS allowed")).rows[0].allowed, false);
+      await assert.rejects(
+        pool.query('CREATE TEMP TABLE _flows_temp_privilege_denied (id int)'),
+        /permission denied/,
+      );
       await assert.rejects(
         pool.query('SELECT * FROM public.fl_consume_run_quota(NULL,1797768000,300,NULL,true,10,100,1000,5)'),
         /tenant context mismatch/,
@@ -301,6 +354,8 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const phase4Index = statements.findIndex(sql => sql.includes('CREATE TABLE IF NOT EXISTS public.fl_audit_log'));
   const quotaRpcIndex = statements.findIndex(sql => sql.includes('CREATE OR REPLACE FUNCTION public.fl_record_step_usage'));
   const quotaReapIndex = statements.findIndex(sql => sql.includes('app.last_reaped_run_ids'));
+  const encKvIndex = statements.findIndex(sql => sql.includes('enc_kv:whs_') && !sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
+  const hardenIndex = statements.findIndex(sql => sql.includes('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC') && sql.includes('ALTER FUNCTION public.fl_reject_immutable_change()'));
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
   const commitIndex = statements.indexOf('COMMIT');
   const concurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_due_idx'));
@@ -311,7 +366,7 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const outboxRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_run_idx'));
   const runListConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
   const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
-  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && setupIndex > quotaReapIndex && commitIndex > setupIndex);
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && encKvIndex > quotaReapIndex && hardenIndex > encKvIndex && setupIndex > hardenIndex && commitIndex > setupIndex);
   assert.ok(
     concurrentIndex > commitIndex &&
     replayConcurrentIndex > commitIndex &&
@@ -368,4 +423,164 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const runListPool = { async connect() { return runListClient; } } as unknown as Pool;
   await applyControlPlaneSchema(runListPool, { appPassword: 'test-password' });
   assert.equal(droppedRunList, true);
+});
+
+test('SQL static guardrail: every function latest definition pins search_path = pg_catalog, pg_temp and setup-app-role revokes TEMPORARY', async () => {
+  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+  const sqlDir = path.join(repoRoot, 'sql');
+  const sqlFiles = (await readdir(sqlDir)).filter(f => f.endsWith('.sql')).sort();
+  const migrationFiles = sqlFiles.filter(f => /^\d{4}_/.test(f));
+  assert.ok(migrationFiles.includes('0010_harden_definer_search_path_and_temp.sql'));
+
+  const stripCommentsAndBodies = (sql: string): string[] => {
+    const out: string[] = [];
+    let current = '';
+    for (let i = 0; i < sql.length; ) {
+      if (sql[i] === '-' && sql[i + 1] === '-') {
+        while (i < sql.length && sql[i] !== '\n') i++;
+        current += ' ';
+        continue;
+      }
+      if (sql[i] === '/' && sql[i + 1] === '*') {
+        i += 2;
+        while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+        i += 2;
+        current += ' ';
+        continue;
+      }
+      if (sql[i] === "'") {
+        i++;
+        while (i < sql.length) {
+          if (sql[i] === "'" && sql[i + 1] === "'") { i += 2; continue; }
+          if (sql[i] === "'") { i++; break; }
+          i++;
+        }
+        current += "''";
+        continue;
+      }
+      if (sql[i] === '$') {
+        const tag = sql.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+        if (tag) {
+          const end = sql.indexOf(tag[0], i + tag[0].length);
+          i = end === -1 ? sql.length : end + tag[0].length;
+          current += '$$';
+          continue;
+        }
+      }
+      if (sql[i] === ';') {
+        const trimmed = current.trim();
+        if (trimmed) out.push(trimmed);
+        current = '';
+        i++;
+        continue;
+      }
+      current += sql[i++];
+    }
+    if (current.trim()) out.push(current.trim());
+    return out;
+  };
+
+  const normalizeKey = (rawName: string, rawArgs: string): string => {
+    const name = rawName.replace(/"/g, '').trim().toLowerCase();
+    const qualified = name.includes('.') ? name : `public.${name}`;
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return `${qualified}()`;
+    const types = trimmed.split(',').map(part => {
+      const cleaned = part
+        .replace(/^\s*(?:in|out|inout|variadic)\s+/i, '')
+        .replace(/(?:\s+default\b|\s*=)[\s\S]*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const match = cleaned.match(
+        /(?:double precision|character varying|bit varying|(?:timestamp|time) with(?:out)? time zone|[a-z_][a-z0-9_.]*(?:\s*\([^)]*\))?)(?:\s*\[\s*\])*$/i,
+      );
+      return (match ? match[0] : cleaned).replace(/\s+/g, ' ').trim();
+    });
+    return `${qualified}(${types.join(', ')})`;
+  };
+
+  const parseSearchPath = (stmt: string): string[] | null => {
+    const match = stmt.match(
+      /\bSET\s+search_path\s*(?:=|TO)\s*([\s\S]*?)(?=\b(?:AS|LANGUAGE|SECURITY|VOLATILE|STABLE|IMMUTABLE|STRICT|CALLED|RETURNS|COST|ROWS|PARALLEL|SET|RESET|LEAKPROOF|NOT|EXTERNAL|WINDOW|SUPPORT|BEGIN)\b|$)/i,
+    );
+    if (!match || match[1] === undefined) return null;
+    return match[1]
+      .split(',')
+      .map(s => s.replace(/["']/g, '').trim().toLowerCase())
+      .filter(Boolean);
+  };
+
+  const funcs = new Map<string, { file: string; securityDefiner: boolean; searchPath: string[] | null; revokedFromPublic: boolean }>();
+  const dbIndexSource = await readFile(path.join(repoRoot, 'packages/db/src/index.ts'), 'utf8');
+  const composeSource = await readFile(path.join(repoRoot, 'compose.quickstart.yml'), 'utf8');
+  const deployReadme = await readFile(path.join(repoRoot, 'deploy/single-host/README.md'), 'utf8');
+
+  for (const file of migrationFiles) {
+    const content = await readFile(path.join(sqlDir, file), 'utf8');
+    // Every migration file must be wired into bootstrap and deployment manifests.
+    assert.ok(dbIndexSource.includes(`sql/${file}`), `packages/db/src/index.ts must apply sql/${file}`);
+    assert.ok(composeSource.includes(`/sql/${file}`), `compose.quickstart.yml must apply /sql/${file}`);
+    assert.ok(deployReadme.includes(`sql/${file}`), `deploy/single-host/README.md must list sql/${file}`);
+
+    for (const stmt of stripCommentsAndBodies(content)) {
+      const createMatch = stmt.match(/^CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)([\s\S]*)$/i);
+      if (createMatch) {
+        const [, replaceClause, rawName = '', rawArgs = '', rest = ''] = createMatch;
+        const key = normalizeKey(rawName, rawArgs);
+        const prev = replaceClause ? funcs.get(key) : undefined;
+        funcs.set(key, {
+          file,
+          securityDefiner: /\bSECURITY\s+DEFINER\b/i.test(rest),
+          searchPath: parseSearchPath(rest),
+          revokedFromPublic: prev?.revokedFromPublic ?? false,
+        });
+        continue;
+      }
+      const alterMatch = stmt.match(/^ALTER\s+FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)([\s\S]*)$/i);
+      if (alterMatch) {
+        const [, rawName = '', rawArgs = '', rest = ''] = alterMatch;
+        const key = normalizeKey(rawName, rawArgs);
+        const entry = funcs.get(key) ?? { file, securityDefiner: false, searchPath: null, revokedFromPublic: false };
+        if (/\bSECURITY\s+DEFINER\b/i.test(rest)) entry.securityDefiner = true;
+        if (/\bSECURITY\s+INVOKER\b/i.test(rest)) entry.securityDefiner = false;
+        if (/\bRESET\s+(?:search_path|ALL)\b/i.test(rest)) entry.searchPath = null;
+        const sp = parseSearchPath(rest);
+        if (sp !== null) entry.searchPath = sp;
+        entry.file = file;
+        funcs.set(key, entry);
+        continue;
+      }
+      const revokeMatch = stmt.match(/^REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+([a-z0-9_."]+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s+FROM\s+[\s\S]*\bPUBLIC\b/i);
+      if (revokeMatch) {
+        const [, rawName = '', rawArgs = ''] = revokeMatch;
+        const entry = funcs.get(normalizeKey(rawName, rawArgs));
+        if (entry) entry.revokedFromPublic = true;
+      }
+    }
+  }
+
+  assert.equal(funcs.size, 4, `expected 4 control-plane functions across sql/*.sql, found ${[...funcs.keys()].join(', ')}`);
+  for (const [sig, meta] of funcs) {
+    assert.deepEqual(
+      meta.searchPath,
+      ['pg_catalog', 'pg_temp'],
+      `function ${sig} (latest in sql/${meta.file}) must pin search_path = pg_catalog, pg_temp`,
+    );
+    if (meta.securityDefiner) {
+      assert.equal(meta.revokedFromPublic, true, `SECURITY DEFINER function ${sig} must revoke EXECUTE from PUBLIC`);
+    }
+  }
+  const definer = funcs.get('public.fl_lookup_subscription_by_token_hash(text)');
+  assert.ok(definer?.securityDefiner, 'fl_lookup_subscription_by_token_hash(text) must be tracked as SECURITY DEFINER');
+
+  const setupRoleSql = await readFile(path.join(sqlDir, 'setup-app-role.sql'), 'utf8');
+  assert.match(
+    setupRoleSql,
+    /EXECUTE\s+format\(\s*'REVOKE\s+TEMPORARY\s+ON\s+DATABASE\s+%I\s+FROM\s+PUBLIC,\s*%I'\s*,\s*current_database\(\)\s*,\s*app_role\s*\)/i,
+    'sql/setup-app-role.sql must revoke TEMPORARY ON DATABASE from PUBLIC and app_role',
+  );
+  const mig0010Sql = await readFile(path.join(sqlDir, '0010_harden_definer_search_path_and_temp.sql'), 'utf8');
+  assert.match(mig0010Sql, /REVOKE\s+TEMPORARY\s+ON\s+DATABASE\s+%I\s+FROM\s+PUBLIC/i);
+  assert.match(mig0010Sql, /REVOKE\s+TEMPORARY\s+ON\s+DATABASE\s+%I\s+FROM\s+%I/i);
 });

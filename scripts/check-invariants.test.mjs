@@ -44,6 +44,49 @@ test('SQL check fails when a table lacks FORCE ROW LEVEL SECURITY or adds raw cr
     assert.ok(errors.some(e => e.includes('public.fl_leaky') && e.includes('FORCE ROW LEVEL SECURITY')));
     assert.ok(errors.some(e => e.includes('api_key')));
     assert.ok(errors.some(e => e.includes('NOSUPERUSER NOBYPASSRLS')));
+    assert.ok(errors.some(e => e.includes('TEMPORARY ON DATABASE')));
+  });
+});
+
+test('SQL check enforces pg_catalog, pg_temp search_path on functions, PUBLIC revoke on definers, and TEMPORARY revoke on setup-app-role', () => {
+  const safeTable = `
+CREATE TABLE public.fl_items (id text PRIMARY KEY, org_id text NOT NULL);
+ALTER TABLE public.fl_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fl_items FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.fl_items USING (org_id = NULLIF(btrim(current_setting('app.org_id', true)), ''));
+`;
+  const safeRole = `
+DO $$ BEGIN
+  -- rolsuper rolbypassrls
+  EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS', 'flows_app');
+  EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, %I', current_database(), 'flows_app');
+END $$;
+`;
+  withTempDir(dir => {
+    writeFileSync(
+      path.join(dir, '0001_init.sql'),
+      `${safeTable}
+CREATE OR REPLACE FUNCTION public.fl_bad_definer(p_id text) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$ SELECT p_id $$;
+CREATE OR REPLACE FUNCTION public.fl_bad_invoker(p_id text) RETURNS text
+LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$ SELECT p_id $$;
+`,
+    );
+    writeFileSync(path.join(dir, 'setup-app-role.sql'), safeRole);
+    const badErrors = checkSqlMultiTenancyAndCredentials(dir);
+    assert.ok(badErrors.some(e => e.includes('public.fl_bad_definer(text)') && e.includes('pg_catalog, pg_temp')));
+    assert.ok(badErrors.some(e => e.includes('public.fl_bad_definer(text)') && e.includes('REVOKE ALL/EXECUTE FROM PUBLIC')));
+    assert.ok(badErrors.some(e => e.includes('public.fl_bad_invoker(text)') && e.includes('pg_catalog, pg_temp')));
+
+    writeFileSync(
+      path.join(dir, '0002_harden.sql'),
+      `CREATE OR REPLACE FUNCTION public.fl_bad_definer(p_id text) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT p_id $$;
+REVOKE ALL ON FUNCTION public.fl_bad_definer(text) FROM PUBLIC;
+ALTER FUNCTION public.fl_bad_invoker(text) SET search_path = pg_catalog, pg_temp;
+`,
+    );
+    assert.deepEqual(checkSqlMultiTenancyAndCredentials(dir), []);
   });
 });
 
