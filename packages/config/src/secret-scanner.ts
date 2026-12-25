@@ -14,14 +14,16 @@ const secrets = [
   /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/, /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
   /(?:https?|postgres(?:ql)?):\/\/[^/\s:@?#]+:[^/\s@?#]+@/i,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
 ];
 const hasAuthorizationSecret = (value: string): boolean => {
   if (/\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+\S/i.test(value)) return true;
   for (const match of value.matchAll(/\b(?:Bearer|Basic)\s+([A-Za-z0-9_+/.=~-]+)/gi)) {
-    const token = (match[1] ?? '').replace(/\.+$/, '');
+    const word = match[1] ?? '';
+    let end = word.length;
+    while (end > 0 && word[end - 1] === '.') end--;
+    const token = word.slice(0, end);
     if (token.length < 8) continue;
     const plainWord = /^[A-Z]+$/.test(token) || /^[A-Za-z][a-z]+$/.test(token);
     if (token.length >= 24 || !plainWord) return true;
@@ -44,7 +46,14 @@ const isSensitiveKey = (key: string): boolean => {
   );
 };
 const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
-const hasSecret = (value: string): boolean => hasAuthorizationSecret(value) || secrets.some(pattern => pattern.test(value));
+const hasJsonWebToken = (value: string): boolean => {
+  for (const [run] of value.matchAll(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?=\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b)/g)) {
+    if (/\beyJ[A-Za-z0-9_-]{6,}$/.test(run)) return true;
+  }
+  return false;
+};
+const hasSecret = (value: string): boolean =>
+  hasAuthorizationSecret(value) || hasJsonWebToken(value) || secrets.some(pattern => pattern.test(value));
 export const isValidSecretRef = (value: unknown): value is string =>
   typeof value === 'string' &&
   SECRET_REF_RE.test(value) &&

@@ -187,6 +187,34 @@ test('secret scanning distinguishes identifiers, references and literal fragment
   assert.ok(findings.every(f => !f.path.includes(secretKey) && f.path.includes('[REDACTED_KEY]')));
 });
 
+test('trim trailing dots in one pass', () => {
+  assert.deepEqual(scanRawSecrets({ note: 'Bearer abc...' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'Basic authentication.' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'Bearer Authentication...' }), []);
+  assert.deepEqual(scanRawSecrets({ note: `Bearer ${'a'.repeat(23)}.` }), []);
+  assert.deepEqual(scanRawSecrets({ note: `Bearer ${'A'.repeat(23)}...` }), []);
+  assert.deepEqual(scanRawSecrets({ note: `Basic ${'.'.repeat(16)}` }), []);
+  assert.ok(scanRawSecrets({ note: `Bearer ${'a'.repeat(24)}.` }).length > 0);
+  assert.ok(scanRawSecrets({ note: `Bearer ${'A'.repeat(24)}...` }).length > 0);
+  assert.ok(scanRawSecrets({ note: 'Bearer tok12345...' }).length > 0);
+  const start = performance.now();
+  assert.ok(scanRawSecrets({ note: `Bearer ${'.'.repeat(100_000)}x` }).length > 0);
+  assert.ok(scanRawSecrets({ note: `Basic ${'.'.repeat(100_000)}x` }).length > 0);
+  assert.ok(performance.now() - start < 1000);
+});
+
+test('read tokens in one pass', () => {
+  assert.ok(scanRawSecrets({ note: 'received eyJabcdef.ghijkl.mnopqr in header' }).length > 0);
+  assert.ok(scanRawSecrets({ note: 'prefix-eyJabcdef.ghijkl.mnopqr' }).length > 0);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcde.ghijkl.mnopqr' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcdef.ghijk.mnopqr' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'eyJabcdef.ghijkl.mnopq' }), []);
+  assert.deepEqual(scanRawSecrets({ note: 'fooeyJabcdef.ghijkl.mnopqr' }), []);
+  const start = performance.now();
+  assert.deepEqual(scanRawSecrets({ note: 'eyJ-'.repeat(25_000) }), []);
+  assert.ok(performance.now() - start < 1000);
+});
+
 test('plan hash and retained schedule references are validated', () => {
   const desired = buildFlowsConfigEnvelope({ flows: [example] });
   const first = planApply({ flows: [] }, desired);
