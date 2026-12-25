@@ -128,6 +128,15 @@ describe('Wave 5B hosted form runner', () => {
     for (const ok of ['0.30000000000000004', '1234567890123456', '9007199254740992', '123456789012345', '1.500000000000000000', '1.10', '123.0000000000000000', '10000000000000000', '1e21', '5e-324', '0.0000000000000000', '0', '-0', '0.00', '1e3', '0.0000015']) {
       expect(validateFormValues(meta.fields, { name: 'Ada', email: 'ada@example.com', score: ok, agree: true }), ok).toEqual({});
     }
+    const longZeroStart = performance.now();
+    const longZeroErrors = validateFormValues(meta.fields, {
+      name: 'Ada',
+      email: 'ada@example.com',
+      score: `0.1${'0'.repeat(200_000)}1`,
+      agree: true,
+    });
+    expect(longZeroErrors.score).toBe(NUMBER_TOO_LONG_MESSAGE);
+    expect(performance.now() - longZeroStart).toBeLessThan(1_000);
   });
 
   it('shows a tip in form trigger settings to use a text field for codes and postcodes', () => {

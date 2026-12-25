@@ -158,12 +158,15 @@ function canonicalDecimal(raw: string): { neg: boolean; digits: string; exp: num
   const intPart = match[2] ?? '';
   const fracPart = match[3] ?? match[4] ?? '';
   const combined = intPart + fracPart;
-  const trimmedLeading = combined.replace(/^0+/, '');
-  if (trimmedLeading === '') return { neg: false, digits: '0', exp: 0 };
+  let start = 0;
+  while (start < combined.length && combined.charCodeAt(start) === 48) start += 1;
+  if (start === combined.length) return { neg: false, digits: '0', exp: 0 };
+  let end = combined.length;
+  while (end > start && combined.charCodeAt(end - 1) === 48) end -= 1;
   const rawExp = match[5] !== undefined ? Number(match[5]) : 0;
   if (!Number.isSafeInteger(rawExp)) return null;
-  const stripped = trimmedLeading.replace(/0+$/, '');
-  const trailingZeros = trimmedLeading.length - stripped.length;
+  const stripped = combined.slice(start, end);
+  const trailingZeros = combined.length - end;
   return { neg, digits: stripped, exp: rawExp - fracPart.length + trailingZeros };
 }
 

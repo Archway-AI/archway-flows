@@ -1062,6 +1062,15 @@ test('form ingress rejects lossy numbers and integers while keeping exact decima
     const escapedBad = await sendRaw(escapedBody);
     assert.equal(escapedBad.status, 400);
 
+    const longZeroStart = performance.now();
+    const longZeroRes = await sendRaw(
+      `{"submissionId":"bad_long_zeros","fields":{"email":"person@example.com","score":0.1${'0'.repeat(200_000)}1}}`,
+    );
+    const longZeroMs = performance.now() - longZeroStart;
+    assert.equal(longZeroRes.status, 400);
+    assert.equal(((await longZeroRes.json()) as { error?: string }).error, 'Invalid number field: score');
+    assert.ok(longZeroMs < 1_000, `expected < 1000 ms, took ${longZeroMs} ms`);
+
     const lossyInteger = await sendRaw('{"submissionId":"bad_int","fields":{"email":"person@example.com","count":1.0000000000000001}}');
     assert.equal(lossyInteger.status, 400);
     assert.equal(((await lossyInteger.json()) as { error?: string }).error, 'Invalid integer field: count');
