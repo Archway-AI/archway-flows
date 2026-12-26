@@ -5,7 +5,8 @@ All notable changes to Archway Flows are documented in this file.
 ## [Unreleased]
 
 ### Validation
-- New and edited flows saved through the API or Flows Studio require field `pattern` schemas to start with `^` and stay within bounded variable-repeat limits. Stored live flows keep running, accepting form and human-input replies, running dry-runs and step tests, rolling back and forward across previously published versions, staying callable as pinned subflows, and passing unchanged `config/apply` or schedule updates.
+- New and edited flows saved through the API or Flows Studio require field `pattern` schemas to start with `^` and stay within bounded variable-repeat limits. Stored live flows keep running, accepting form and human-input replies, running dry-runs, testing single steps outside edit mode, rolling back and forward across previously published versions, staying callable as pinned subflows, and passing unchanged `config/apply` or schedule updates.
+- In edit mode, Flows Studio checks the flow on screen like a new one when you test a single step. If an older flow has a `pattern` that does not follow the rule, update the pattern before you test the step.
 - `archway-flows validate` applies the anchored `pattern` rule to local flow files and reports the field name with a `^` suggestion when an existing file needs updating.
 
 ### Container publishing and self-hosting
