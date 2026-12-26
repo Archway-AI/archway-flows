@@ -49,8 +49,8 @@ const routes: Record<string, string[]> = {
     'order_paid', 'wait', 'commerce_get_order', 'branch', 'helpdesk_add_internal_note',
   ],
   'subscriptions-dunning-recovery': [
-    'billing_attempt_failed', 'wait', 'subscriptions_get_contract', 'branch', 'subscriptions_get_dunning_state',
-    'code', 'branch', 'approval', 'subscriptions_get_contract', 'subscriptions_get_dunning_state',
+    'billing_attempt_failed', 'wait', 'subscriptions_get_contract', 'branch', 'subscriptions_check_recovery_attempt',
+    'code', 'branch', 'approval', 'subscriptions_get_contract', 'subscriptions_check_recovery_attempt',
     'code', 'branch', 'subscriptions_retry_billing',
   ],
   'subscriptions-churn-save': [
@@ -369,7 +369,16 @@ test('retry eligibility is checked before approval and again before the governed
   const contract = flow.pinData?.refresh_contract;
   const balance = flow.pinData?.refresh_balance;
   assert.ok(isObject(event) && isObject(event.properties) && isObject(contract) && isObject(balance));
-  const input = { event: event.properties, contract, balance, approvedVersion: balance.updated_at };
+  for (const id of ['refresh_balance', 'confirm_balance']) {
+    const lookup = flow.nodes.find(n => n.id === id)!;
+    assert.equal(lookup.type, 'refresh_entity');
+    assert.equal(lookup.tool, 'subscriptions_check_recovery_attempt');
+    assert.deepEqual(lookup.args, {
+      contract_id: { $expr: 'trigger.properties.contract_id' },
+      billing_attempt_id: { $expr: 'trigger.properties.billing_attempt_id' },
+    });
+  }
+  const input = { event: event.properties, contract, balance, approved: balance };
   for (const id of ['check_due', 'check_approved_retry']) {
     const node = flow.nodes.find(n => n.id === id)!;
     assert.deepEqual(runCodeNode(node, input), { valid: true });
@@ -377,7 +386,10 @@ test('retry eligibility is checked before approval and again before the governed
       { dunning_status: 'recovered' }, { dunning_status: 'retrying' }, { next_retry_at: '2026-01-03T00:00:00Z' },
       { contract_id: 'another' }, { amount_due_cents: 0 }, { amount_due_cents: 2400 }, { currency: 'CAD' },
       { last_failure_reason_code: 'stolen_card' }, { failed_attempt_count: 2 },
-      ...(id === 'check_approved_retry' ? [{ updated_at: '2026-01-02T00:00:00Z' }] : []),
+      { attempt_matches: false }, { charge_id: '' }, { cycle_index: -1 }, { contract_version: null },
+      { attempt_seq: 0 }, { charge_version: 0 }, { selling_plan_id: 'other' }, { contract_status: 'paused' },
+      ...(id === 'check_approved_retry' ? [{ updated_at: '2026-01-02T00:00:00Z' },
+        { charge_id: 'replacement' }, { cycle_index: 2 }, { attempt_seq: 2 }, { contract_version: 3 }, { charge_version: 4 }] : []),
     ]) {
       assert.deepEqual(runCodeNode(node, { ...input, balance: { ...balance, ...change } }), { valid: false });
     }
@@ -398,7 +410,7 @@ test('exhaustion on a paused contract routes to review without approval or a cha
   const contract = { ...current, status: 'paused' };
   const check = flow.nodes.find(n => n.id === 'check_due')!;
   for (const recovered of [false, true]) {
-    const state = recovered ? { ...balance, dunning_status: 'recovered' } : balance;
+    const state = recovered ? { ...balance, dunning_status: 'recovered' } : { ...balance, contract_status: 'paused' };
     const decision = runCodeNode(check, { event: event.properties, contract, balance: state });
     assert.deepEqual(decision, recovered ? { valid: false } : { valid: false, pausedReview: true });
     const run = await simulateFlowDryRun(flow, { pinData: {
