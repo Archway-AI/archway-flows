@@ -1,6 +1,7 @@
 import { serve } from '@hono/node-server';
 import { createPool, assertEncKvWebhookSecretRefSupported, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
 import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
+import { parseIngressConfig } from './ingress-config.js';
 import { resolveCopilotProviderFromEnv } from './copilot-wiring.js';
 import { createVendorWebhookRuntime } from './vendor-webhook-runtime.js';
 import { parseForwardedClientSecrets, parseTrustedProxyHeader, parseTrustedProxyHops } from './client-address.js';
@@ -29,8 +30,6 @@ const consoleFirstPartyClientIds = process.env.ARCHWAY_CONSOLE_FIRST_PARTY_CLIEN
   ?.split(',')
   .map(v => v.trim())
   .filter(Boolean);
-const ingressSecret = process.env.ARCHWAY_FLOWS_WEBHOOK_SECRET;
-const ledgerSecret = process.env.ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET;
 const internalSecret = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET;
 const previousInternalAuthSecrets = process.env.ARCHWAY_FLOWS_INTERNAL_SECRET_PREVIOUS
   ?.split(',')
@@ -65,9 +64,9 @@ if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(agentHandoffKeyId)) {
 
 const hasStatic = Boolean(token && orgId);
 const hasConsoleJwt = Boolean(consoleIssuer && consoleJwksUri && consoleResourceUri);
-if (!databaseUrl || !ingressSecret || !internalSecret || (!hasStatic && !hasConsoleJwt)) {
+if (!databaseUrl || !internalSecret || (!hasStatic && !hasConsoleJwt)) {
   throw new Error(
-    'DATABASE_URL, ARCHWAY_FLOWS_WEBHOOK_SECRET, ARCHWAY_FLOWS_INTERNAL_SECRET, and either (ARCHWAY_FLOWS_TOKEN + ARCHWAY_FLOWS_ORG_ID) or (ARCHWAY_CONSOLE_ISSUER + ARCHWAY_CONSOLE_JWKS_URL + ARCHWAY_CONSOLE_RESOURCE_URI) are required',
+    'DATABASE_URL, ARCHWAY_FLOWS_INTERNAL_SECRET, and either (ARCHWAY_FLOWS_TOKEN + ARCHWAY_FLOWS_ORG_ID) or (ARCHWAY_CONSOLE_ISSUER + ARCHWAY_CONSOLE_JWKS_URL + ARCHWAY_CONSOLE_RESOURCE_URI) are required',
   );
 }
 if (
@@ -80,6 +79,7 @@ if (
   );
 }
 
+const ingressConfig = parseIngressConfig(process.env);
 const staticResolver = hasStatic
   ? createStaticTokenAuthResolver({ [token!]: { orgId: orgId!, actorId: 'environment' } })
   : null;
@@ -130,7 +130,6 @@ const pool = createPool(databaseUrl);
 await assertNonPrivilegedRuntimeRole(pool);
 if (callbackEncryptionKeyring) await assertEncKvWebhookSecretRefSupported(pool);
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
-const ingressSlug = process.env.ARCHWAY_FLOWS_INGRESS_ORG_SLUG ?? orgId ?? '';
 const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET || internalSecret;
 const resolveWebhookSecret = (ref: string): string | null => {
   if (!ref.startsWith('env:')) return null;
@@ -163,7 +162,7 @@ const app = createApp({
   ...(blobDir ? { blobDir } : {}),
   quotaCeiling,
   authResolver,
-  ingressResolver: (slug) => (orgId && slug === ingressSlug ? { orgId, webhookSecret: ingressSecret } : null),
+  ...ingressConfig,
   webhookSecretResolver: vendorRuntime.webhookSecretResolver,
   vendorCredentialResolver: vendorRuntime.credentialResolver,
   ...(vendorRuntime.secretStoreConfigured ? { storeWebhookSecret: vendorRuntime.storeWebhookSecret, deleteWebhookSecret: vendorRuntime.deleteWebhookSecret } : {}),
@@ -171,9 +170,6 @@ const app = createApp({
   ...(trustedProxyHeader ? { trustedProxyHeader } : {}),
   ...(trustedProxyHops !== undefined ? { trustedProxyHops } : {}),
   ...(copilotProvider ? { copilotProvider } : {}),
-  ...(ledgerSecret && orgId
-    ? { ledgerWebhookResolver: (slug: string) => (slug === ingressSlug ? { orgId, webhookSecret: ledgerSecret } : null) }
-    : {}),
   internalAuthSecret: internalSecret,
   ...(previousInternalAuthSecrets?.length ? { previousInternalAuthSecrets } : {}),
   ...(forwardedClientSecrets.length > 0 ? { forwardedClientSecrets } : {}),

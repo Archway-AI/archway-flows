@@ -62,6 +62,7 @@ import {
   type RunProvenanceBundle,
 } from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
+import { isTenantOrgId } from './tenant-org-id.js';
 import type { AuthIdentity, AuthResolver } from './auth.js';
 import {
   deriveOrgInternalKey,
@@ -98,7 +99,6 @@ import {
   AGENT_CALLBACK_PENDING_TX_NAMESPACE,
   MAX_CALLBACKS_PER_ORG,
   SYSTEM_CALLBACK_REGISTRY_NAMESPACE,
-  SYSTEM_CALLBACK_REGISTRY_ORG_ID,
   buildCallbackKeyring,
   containsMintedFlowsCredential,
   encryptCallbackSecret,
@@ -447,8 +447,6 @@ export interface ApiDependencies {
 type ObjectValue = Record<string, unknown>;
 type Variables = { identity: AuthIdentity };
 const slugPattern = /^[a-z][a-z0-9-]{1,62}$/;
-const orgPattern = /^[A-Za-z0-9_-]{1,128}$/;
-const isTenantOrgId = (orgId: string): boolean => orgPattern.test(orgId) && orgId !== SYSTEM_CALLBACK_REGISTRY_ORG_ID;
 function object(value: unknown): value is ObjectValue { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function nonempty(value: unknown): value is string { return typeof value === 'string' && value.trim().length > 0; }
 function personKey(event: ObjectValue): string | undefined {

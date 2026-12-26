@@ -100,6 +100,20 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now flows-api.service flows-worker@1.service flows-studio.service flows-backup.timer
 ```
 
+## Route signed ingress for multiple organizations
+
+Set `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON` in `api.env` to a nonempty JSON object keyed by URL slug. With `ARCHWAY_CONSOLE_ISSUER`, `ARCHWAY_CONSOLE_JWKS_URL`, and `ARCHWAY_CONSOLE_RESOURCE_URI` configured, this map can replace the single-tenant ingress settings. See the two-organization example in [flows.env.example](flows.env.example).
+
+| Field | Used for |
+| --- | --- |
+| `orgId` | Required tenant ID. Use 1 to 128 ASCII letters, digits, dashes, or underscores. The API reserves `_sys_agent_callbacks`. |
+| `webhookSecret` | Required signing key for `/v1/ingress/connections/{slug}` and its consent-withdrawal route. |
+| `ledgerWebhookSecret` | Optional signing key for `/v1/ingress/action-ledger/{slug}`. Omit it to disable callbacks for this slug. |
+
+Use 1 to 64 lowercase ASCII letters, digits, dashes, or underscores for each slug. The names `__proto__`, `constructor`, and `prototype` are reserved. Give each tenant and each endpoint type its own random key of at least 32 UTF-8 bytes. Unknown slugs and invalid signatures receive HTTP 401.
+
+During migration, you can keep a single-tenant target alongside the map. Its slug comes from `ARCHWAY_FLOWS_INGRESS_ORG_SLUG` and defaults to `ARCHWAY_FLOWS_ORG_ID` when unset. Duplicate slugs and invalid map entries stop the API at startup. Restart the API after changing the map.
+
 ## Hosting Forms and Chat Publicly
 
 Customers can open hosted forms and chats without signing in. Only these Studio paths are safe to serve without auth:
