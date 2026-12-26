@@ -54,7 +54,8 @@ test('Campaigns, Convert and Helpdesk register their refresh queries and action 
     for (const trigger of manifest.triggers) assert.equal(trigger.id, `${manifest.appSlug}.${trigger.eventName}`);
     for (const tool of [...manifest.queries, ...manifest.actions]) {
       assert.equal(tool.toolOrOperation, tool.id.replace('.', '_'));
-      assert.equal(tools[tool.connectToolName ?? tool.toolOrOperation]?.extensionId, tool.id);
+      const name = 'connectToolName' in tool && typeof tool.connectToolName === 'string' ? tool.connectToolName : tool.toolOrOperation;
+      assert.equal(tools[name]?.extensionId, tool.id);
     }
   }
   assert.deepEqual(manifests.flatMap(m => m.actions.map(a => [a.id, a.sideEffects, a.defaultRisk])), [
