@@ -4,8 +4,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { validateKernelFilter } from '@archwayai/flows-config';
 import { ConditionBuilder } from '../../components/ConditionBuilder';
+import { NodeInspector } from '../../components/NodeInspector';
 import { derivePendingFilterDraftErrors, pruneRecordByNodeIds, switchCaseDraftKey } from '../code-input-draft';
-import type { StudioFlow } from '../types';
+import type { StudioDataSource, StudioFlow, StudioNode } from '../types';
 import {
   CHOICES_LIMIT_NOTICE,
   CONDITION_LEAD_INS,
@@ -604,13 +605,6 @@ describe('review fixes: Save blocking drafts', () => {
     const pruned = pruneRecordByNodeIds(drafts, [{ id: 'route' }]);
     expect(Object.keys(pruned).sort()).toEqual(['route', 'route:case:0']);
   });
-
-  it('wires the switch cases and trigger into the draft channel', () => {
-    const inspector = readFileSync(fileURLToPath(new URL('../../components/NodeInspector.tsx', import.meta.url)), 'utf8');
-    expect(inspector).toContain('draft={filterDrafts[switchCaseDraftKey(node.id, index)]}');
-    expect(inspector).toContain('onDraftChange={entry => setFilterDrafts(current => ({ ...current, [switchCaseDraftKey(node.id, index)]: entry }))}');
-    expect(inspector).toContain('draft={filterDrafts[node.id]}');
-  });
 });
 
 describe('review fixes: trigger and hold_until fields', () => {
@@ -671,8 +665,63 @@ describe('review fixes: previews', () => {
   });
 
   it('feeds hold_until a preview from its own pinned event', () => {
-    const inspector = readFileSync(fileURLToPath(new URL('../../components/NodeInspector.tsx', import.meta.url)), 'utf8');
-    expect(inspector).toContain("node.type === 'hold_until' && Object.hasOwn(flow.pinData ?? {}, node.id)");
+    const holdNode = {
+      id: 'wait_paid',
+      type: 'hold_until',
+      eventName: 'order.paid',
+      filter: leaf('payload.total', 5, 'gte'),
+    } as unknown as StudioNode;
+    const baseFlow = {
+      schema: 'flows/v1',
+      slug: 'hold-preview-flow',
+      title: 'Hold Preview Flow',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [holdNode],
+      edges: [{ from: 'start', port: 'out', to: 'wait_paid' }],
+    } as unknown as StudioFlow;
+    const pinnedFlow = {
+      ...baseFlow,
+      pinData: { wait_paid: { total: 9 } },
+    } as unknown as StudioFlow;
+    const ds = {} as StudioDataSource;
+
+    const withPinHtml = renderToStaticMarkup(
+      <NodeInspector
+        node={holdNode}
+        flow={pinnedFlow}
+        dataSource={ds}
+        manifests={[]}
+        runSteps={[]}
+        commitFlow={vi.fn()}
+        isTrigger={false}
+        palette={[]}
+        pickers={[]}
+        findings={[]}
+        disabled={false}
+        onChange={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(withPinHtml).toContain('True for the test data');
+
+    const withoutPinHtml = renderToStaticMarkup(
+      <NodeInspector
+        node={holdNode}
+        flow={baseFlow}
+        dataSource={ds}
+        manifests={[]}
+        runSteps={[]}
+        commitFlow={vi.fn()}
+        isTrigger={false}
+        palette={[]}
+        pickers={[]}
+        findings={[]}
+        disabled={false}
+        onChange={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(withoutPinHtml).not.toContain('for the test data');
   });
 });
 

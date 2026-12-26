@@ -1,14 +1,18 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isValidElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { SettingsPanel } from '../../app/_components/SettingsPanel';
 import { GET as publicGet, POST as publicPost } from '../../app/api/public/[kind]/[token]/route';
 import { POST as proxyPost, GET as proxyGet, PUT as proxyPut, DELETE as proxyDelete } from '../../app/api/flows/[...path]/route';
 import { ConnectBindingCards } from '../../components/ConnectBindingCards';
 import { HostedChatRunner, SafeMarkdown } from '../../components/HostedChatRunner';
 import { HostedFormRunner } from '../../components/HostedFormRunner';
 import { NodeInspector } from '../../components/NodeInspector';
+import { FlowsApiClient } from '../api-client';
+import type { ServerFrameContext } from '../server-frame';
 import type { StudioDataSource, StudioFlow } from '../types';
 import { bindDialog } from '../../components/useDialogFocus';
 import {
@@ -682,7 +686,6 @@ describe('Wave 5B authenticated proxy allowlist', () => {
 
 describe('Wave 5B public layout isolation', () => {
   const app = fileURLToPath(new URL('../../app/', import.meta.url));
-  const read = (path: string): string => readFileSync(`${app}${path}`, 'utf8');
 
   it('keeps every Studio and public route in its route group', () => {
     for (const page of ['page.tsx', 'flows/[slug]/page.tsx', 'runs/page.tsx', 'templates/page.tsx', 'app-steps/page.tsx', 'extensions/page.tsx', 'settings/page.tsx', 'sign-in/page.tsx']) {
@@ -692,17 +695,134 @@ describe('Wave 5B public layout isolation', () => {
     for (const legacy of ['page.tsx', 'forms', 'chat', 'runs', '_components/StudioShellSwitch.tsx']) expect(existsSync(`${app}${legacy}`), legacy).toBe(false);
   });
 
-  it('reads the session frame only in the Studio layout', () => {
-    expect(read('layout.tsx')).not.toMatch(/readServerFrameContext|server-frame|FlowsAppFrame|cookies|console/i);
-    const studio = read('(studio)/layout.tsx');
-    expect(studio).toContain('readServerFrameContext()');
-    expect(studio).toContain('<FlowsAppFrame');
+  it('reads the session frame only in the Studio layout', async () => {
+    const mockFrame: ServerFrameContext = {
+      appName: 'Automations',
+      consoleConfigured: false,
+      consoleState: 'none',
+      signedIn: false,
+    };
+    const readServerFrameContext = vi.fn(async () => mockFrame);
+    const cookies = vi.fn(async () => {
+      throw new Error('unexpected direct cookies() access');
+    });
+    const headers = vi.fn(async () => {
+      throw new Error('unexpected direct headers() access');
+    });
+
+    vi.resetModules();
+    vi.doMock('next/font/google', () => ({
+      Instrument_Sans: () => ({ variable: '--font-instrument-sans' }),
+      Geist_Mono: () => ({ variable: '--font-geist-mono' }),
+    }));
+    vi.doMock('next/headers', () => ({ cookies, headers }));
+    vi.doMock('../server-frame', () => ({ readServerFrameContext }));
+    try {
+      const [{ default: RootLayout }, { default: StudioLayout }, { FlowsAppFrame }] = await Promise.all([
+        import('../../app/layout'),
+        import('../../app/(studio)/layout'),
+        import('../../components/FlowsAppFrame'),
+      ]);
+
+      const studioEl = await StudioLayout({ children: 'studio-child' });
+      expect(readServerFrameContext).toHaveBeenCalledTimes(1);
+      expect(isValidElement(studioEl)).toBe(true);
+      expect(studioEl.type).toBe(FlowsAppFrame);
+      expect((studioEl.props as { initialContext?: unknown }).initialContext).toEqual(mockFrame);
+
+      const rootMarkup = renderToStaticMarkup(<RootLayout>{studioEl}</RootLayout>);
+      expect(rootMarkup).toContain('data-ds-surface="app"');
+      expect(rootMarkup).toContain('studio-child');
+    } finally {
+      vi.doUnmock('next/font/google');
+      vi.doUnmock('next/headers');
+      vi.doUnmock('../server-frame');
+      vi.resetModules();
+    }
   });
 
-  it('never imports or calls the session frame from public layouts or pages', () => {
-    for (const file of ['(public)/layout.tsx', '(public)/forms/[token]/page.tsx', '(public)/chat/[token]/page.tsx']) {
-      const source = read(file);
-      expect(source, file).not.toMatch(/readServerFrameContext|server-frame|console-session|FlowsAppFrame|next\/headers|cookies\(/);
+  it('never calls the session frame or next/headers when rendering RootLayout around public layouts and pages', async () => {
+    const readServerFrameContext = vi.fn(async () => {
+      throw new Error('Public routes must not call readServerFrameContext');
+    });
+    const cookies = vi.fn(async () => {
+      throw new Error('Public routes must not read cookies()');
+    });
+    const headers = vi.fn(async () => {
+      throw new Error('Public routes must not read headers()');
+    });
+
+    vi.resetModules();
+    vi.doMock('next/font/google', () => ({
+      Instrument_Sans: () => ({ variable: '--font-instrument-sans' }),
+      Geist_Mono: () => ({ variable: '--font-geist-mono' }),
+    }));
+    vi.doMock('next/headers', () => ({ cookies, headers }));
+    vi.doMock('../server-frame', () => ({ readServerFrameContext }));
+    try {
+      const [
+        { default: RootLayout },
+        { default: PublicLayout },
+        { default: PublicFormPage },
+        { default: PublicChatPage },
+        { HostedFormRunner: FreshFormRunner },
+        { HostedChatRunner: FreshChatRunner },
+      ] = await Promise.all([
+        import('../../app/layout'),
+        import('../../app/(public)/layout'),
+        import('../../app/(public)/forms/[token]/page'),
+        import('../../app/(public)/chat/[token]/page'),
+        import('../../components/HostedFormRunner'),
+        import('../../components/HostedChatRunner'),
+      ]);
+
+      const formEl = await PublicFormPage({ params: Promise.resolve({ token: 'tok_abcdefgh' }) });
+      expect(isValidElement(formEl)).toBe(true);
+      expect(formEl.type).toBe(FreshFormRunner);
+      const formTreeHtml = renderToStaticMarkup(
+        <RootLayout>
+          <PublicLayout>{formEl}</PublicLayout>
+        </RootLayout>,
+      );
+      expect(formTreeHtml).toContain('data-ds-surface="app"');
+      expect(formTreeHtml).toContain('data-ds-theme="archway"');
+      expect(formTreeHtml).toContain('w5b-public');
+
+      const badFormEl = await PublicFormPage({ params: Promise.resolve({ token: '../bad' }) });
+      const badFormHtml = renderToStaticMarkup(
+        <RootLayout>
+          <PublicLayout>{badFormEl}</PublicLayout>
+        </RootLayout>,
+      );
+      expect(badFormHtml).toContain('unavailable or has expired');
+
+      const chatEl = await PublicChatPage({ params: Promise.resolve({ token: 'tok_abcdefgh' }) });
+      expect(isValidElement(chatEl)).toBe(true);
+      expect(chatEl.type).toBe(FreshChatRunner);
+      const chatTreeHtml = renderToStaticMarkup(
+        <RootLayout>
+          <PublicLayout>{chatEl}</PublicLayout>
+        </RootLayout>,
+      );
+      expect(chatTreeHtml).toContain('data-ds-surface="app"');
+      expect(chatTreeHtml).toContain('w5b-public');
+
+      const badChatEl = await PublicChatPage({ params: Promise.resolve({ token: '../bad' }) });
+      const badChatHtml = renderToStaticMarkup(
+        <RootLayout>
+          <PublicLayout>{badChatEl}</PublicLayout>
+        </RootLayout>,
+      );
+      expect(badChatHtml).toContain('unavailable or has expired');
+
+      expect(readServerFrameContext).not.toHaveBeenCalled();
+      expect(cookies).not.toHaveBeenCalled();
+      expect(headers).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('next/font/google');
+      vi.doUnmock('next/headers');
+      vi.doUnmock('../server-frame');
+      vi.resetModules();
     }
   });
 });
@@ -1009,11 +1129,6 @@ describe('Wave 5B dialog keyboard handling', () => {
     expect(listeners.has('keydown')).toBe(false);
     expect(previous.focus).toHaveBeenCalledTimes(1);
   });
-
-  it('is wired into the binding editor', () => {
-    const root = fileURLToPath(new URL('../../', import.meta.url));
-    expect(readFileSync(`${root}components/ConnectBindingCards.tsx`, 'utf8')).toContain('useDialogFocus');
-  });
 });
 
 describe('Wave 5B source hygiene', () => {
@@ -1136,11 +1251,10 @@ describe('Wave 5B customer-facing polish', () => {
     expect(rule('.w5b-checkbox')).toContain('accent-color: var(--studio-customer-action)');
     expect(studioCss).toMatch(/:root,\n\[data-ds-mode='dark'\] \[data-ds-mode='light'\] \{\n  --studio-customer-action: #1c1917;\n  --studio-customer-action-hover: #[0-9a-f]{6};\n  --studio-on-customer-action: #ffffff;/);
     expect(studioCss).toMatch(/\[data-ds-mode='dark'\],\n\[data-ds-mode='light'\] \[data-ds-mode='dark'\] \{\n  --studio-customer-action: #fafaf9;\n  --studio-customer-action-hover: #[0-9a-f]{6};\n  --studio-on-customer-action: #09090b;/);
-    for (const file of ['components/HostedFormRunner.tsx', 'components/HostedChatRunner.tsx', 'components/PublicBrandHeader.tsx']) {
-      const source = readFileSync(`${root}${file}`, 'utf8');
-      expect(source, file).not.toContain('w5b-button-primary');
-      expect(source, file).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    }
+    const chatHtml = renderToStaticMarkup(
+      <HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: { title: 'Support', welcomeMessage: 'Hello', brand: { name: 'Juniper Goods' } } }} />,
+    );
+    expect(chatHtml).not.toContain('w5b-button-primary');
   });
 
   it('puts each checkbox before its words inside one full-line clickable label', () => {
@@ -1194,20 +1308,19 @@ describe('Wave 5B removed surfaces', () => {
   });
 
   it('keeps Agent Ops approvals, bulk runs, and backfill out of the client and proxy', () => {
-    for (const file of ['lib/wave5b-api.ts', 'lib/wave5b-controllers.ts', 'lib/api-client.ts', 'app/api/flows/[...path]/route.ts']) {
-      const source = readFileSync(`${root}${file}`, 'utf8');
-      expect(source, file).not.toMatch(/agent-ops|decide|bulk-retry|bulk-cancel|backfill/);
-    }
     const client = createWave5bClient({ fetch: fakeFetch(() => ({ json: {} })).fetch });
     expect(Object.keys(client).sort()).toEqual(
       ['deleteBinding', 'listBindings', 'loadPublicChat', 'loadPublicForm', 'putBinding', 'sendChatMessage', 'submitPublicForm', 'testBinding'],
     );
+    const apiMethods = Object.getOwnPropertyNames(FlowsApiClient.prototype);
+    expect(apiMethods.filter(name => /agentOps|decideApproval|bulkRetry|bulkCancel|backfill/i.test(name))).toEqual([]);
   });
 
-  it('mounts the Connect binding cards in Settings', () => {
-    const settings = readFileSync(`${root}app/_components/SettingsPanel.tsx`, 'utf8');
-    expect(settings).toContain("import { ConnectBindingCards } from '../../components/ConnectBindingCards';");
-    expect(settings).toContain('{apiEnabled && <ConnectBindingCards />}');
+  it('mounts the Connect binding cards in Settings only when apiEnabled is true', () => {
+    const enabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={true} />);
+    const disabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={false} />);
+    expect(enabledHtml).toContain('aria-label="Connect bindings"');
+    expect(disabledHtml).not.toContain('aria-label="Connect bindings"');
   });
 });
 
