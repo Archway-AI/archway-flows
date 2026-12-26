@@ -261,6 +261,45 @@ test('schema rejects unsafe patterns, formats and contradictory declarations', (
   for (const schema of [{type:'string',format:'email'}, {type:'integer',minimum:5,maximum:4}, {type:'string',minLength:4,maxLength:2}, {type:'array',minItems:2,maxItems:1}, {type:'object',properties:{a:{type:'string'}},required:['b'],additionalProperties:false}, {type:'integer',enum:['1']}, {type:'integer',const:'1'}, {type:'integer',minimum:2,enum:[1]}]) assert.equal(validateJsonSchema(schema),false,JSON.stringify(schema));
   for (const [format,bad,good] of [['date-time','2024-02-30T12:00:00Z','2024-02-29T12:00:00Z'],['uuid','not-a-uuid','550e8400-e29b-41d4-a716-446655440000'],['uri','https://','https://example.com/a']] as const) { assert.equal(validateJsonSchema({type:'string',format}),true); assert.equal(matchesJsonSchema(bad,{type:'string',format}),false); assert.equal(matchesJsonSchema(good,{type:'string',format}),true); }
   assert.equal(matchesJsonSchema('a'.repeat(4097),{type:'string',pattern:'^a+$'}),false);
+  for (const [pattern, sample] of [['\\d+','12345'],['[a-z]+$','abc'],['[A-Z]{2}\\d+$','AB12'],['[a-z]{1,4096}$','abc']] as const) {
+    assert.equal(validateJsonSchema({type:'string',pattern}),true,pattern);
+    assert.equal(matchesJsonSchema(sample,{type:'string',pattern}),true,pattern);
+  }
+  for (const pattern of [
+    '\\d+',
+    '[a-z]+$',
+    '[a-z]+b',
+    'a.*b',
+    '^foo|[a-z]+$',
+    '[a-z]{1,4096}$',
+    '^a{1,2000}a{1,2000}$',
+    `^${'a{0,2}'.repeat(14)}!$`,
+    `${'a{0,64}'.repeat(3)}!`,
+    '^.*a{0,64}a{0,64}!$',
+    'a{0,63}!|a{0,63}!',
+  ]) {
+    assert.equal(validateJsonSchema({type:'string',pattern}, 0, { strictPatterns: true }),false,pattern);
+  }
+  for (const [pattern, sample] of [
+    ['^[a-z]+$','abc'],
+    ['^[A-Za-z0-9_.:-]{1,256}$','abc_1'],
+    ['\\d{4}-\\d{2}-\\d{2}','2026-12-25'],
+    ['[a-z]{1,16}','abc'],
+    ['^[a-z]{1,4096}$','abc'],
+    ['^\\+?[1-9]\\d{1,14}$','+14155550123'],
+    ['^[1-9][0-9]{3}\\s?[A-Z]{2}$','1012 AB'],
+    ['^[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}$','SW1A 1AA'],
+    ['^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$','#1a2b3c'],
+  ] as const) {
+    assert.equal(validateJsonSchema({type:'string',pattern}, 0, { strictPatterns: true }),true,pattern);
+    assert.equal(matchesJsonSchema(sample,{type:'string',pattern}),true,pattern);
+  }
+  const bulkItems = Array.from({ length: 250 }, () => `${'a'.repeat(4094)}!a`);
+  const boundedItems = Array.from({ length: 250 }, () => `${'a'.repeat(62)}!a`);
+  const t0 = performance.now();
+  assert.equal(matchesJsonSchema(bulkItems, { type: 'array', items: { type: 'string', pattern: '^[a-z]+!a$' } }), true);
+  assert.equal(matchesJsonSchema(boundedItems, { type: 'array', items: { type: 'string', pattern: '^a{0,31}a{0,31}!a$' } }), true);
+  assert.ok(performance.now() - t0 < 500);
 });
 
 test('review moderation reasons and retry approvals bind the amount', () => {

@@ -654,6 +654,16 @@ fn response_schema_reuses_the_hardened_form_schema_rules() {
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(a+)+$"}}}),
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(a|aa)*b"}}}),
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"(?=x)a"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]+b"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"a.*b"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^foo|[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]{1,4096}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^a{1,2000}a{1,2000}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":format!("^{}!$", "a{0,2}".repeat(14))}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":format!("{}!", "a{0,64}".repeat(3))}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^.*a{0,64}a{0,64}!$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"a{0,63}!|a{0,63}!"}}}),
         json!({"type":"object","properties":{"__proto__":{"type":"string"}}}),
         json!({"type":"object","properties":{"constructor":{"type":"string"}}}),
         json!({"type":"object","properties":{"prototype":{"type":"string"}}}),
@@ -684,6 +694,16 @@ fn response_schema_reuses_the_hardened_form_schema_rules() {
     }
     for ok in [
         json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]{1,8}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]+$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[A-Za-z0-9_.:-]{1,256}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"\\d{4}-\\d{2}-\\d{2}"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"[a-z]{1,16}"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[a-z]{1,4096}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^\\+?[1-9]\\d{1,14}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[1-9][0-9]{3}\\s?[A-Z]{2}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string","pattern":"^[A-Z]{2,3}-\\d+$"}}}),
         json!({"type":"object","properties":{"$ref":{"type":"string"},"$id":{"type":"string"},"$defs":{"type":"string"}}}),
         json!({"type":"object","properties":{"a":{"type":"array","items":{"type":"integer","minimum":0}}},"required":["a"],"additionalProperties":false}),
         json!({"type":"object","properties":{"a":{"enum":["x","y"]}}}),
@@ -906,4 +926,65 @@ fn llm_is_limited_to_agent_nodes_without_ambiguous_overrides() {
     let mut config = llm();
     config["maxTokens"] = json!(1024);
     rejected(&with_node(agent_loop(config)), "INVALID_LLM_CONFIG");
+}
+
+#[test]
+fn legacy_patterns_option_preserves_stored_flows_and_strict_names_field_and_anchor() {
+    let legacy_schema = json!({
+        "type": "object",
+        "properties": { "code": { "type": "string", "pattern": "\\d+" } },
+        "required": ["code"],
+        "additionalProperties": false
+    });
+    let form_flow =
+        with_trigger(json!({ "id": "start", "type": "form", "inputSchema": legacy_schema }));
+    let mcp_flow =
+        with_trigger(json!({ "id": "start", "type": "mcp_tool", "inputSchema": legacy_schema }));
+    let agent_flow = with_node(json!({
+        "id": "a",
+        "type": "agent",
+        "allowedTools": ["t"],
+        "maxSteps": 3,
+        "timeoutMs": 1000,
+        "outputSchema": legacy_schema
+    }));
+    let loop_flow = with_node(json!({
+        "id": "a",
+        "type": "agent_loop",
+        "instructions": "Check order",
+        "allowedTools": ["t"],
+        "maxTurns": 2,
+        "maxToolCalls": 2,
+        "maxTokens": 1000,
+        "maxCostUsd": 1.0,
+        "timeoutMs": 30000,
+        "mutationPolicy": "read_only",
+        "outputSchema": legacy_schema
+    }));
+    let llm_flow = gateway(json!({ "responseSchema": legacy_schema }));
+
+    let legacy_opts = ValidateOptions {
+        allow_legacy_patterns: true,
+        ..ValidateOptions::default()
+    };
+    for candidate in [&form_flow, &mcp_flow, &agent_flow, &loop_flow, &llm_flow] {
+        let strict_report = validate_flow_value(candidate);
+        assert!(!strict_report.valid);
+        let msg = strict_report
+            .errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(msg.contains("`code`"), "{msg}");
+        assert!(msg.contains("must start with ^"), "{msg}");
+        assert!(msg.contains("^\\d+$"), "{msg}");
+
+        let legacy_report = validate_flow_with_schemas_opts(
+            candidate,
+            &std::collections::BTreeMap::new(),
+            legacy_opts,
+        );
+        assert!(legacy_report.valid, "{:?}", legacy_report.errors);
+    }
 }

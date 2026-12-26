@@ -81,8 +81,17 @@ test("blob_put needs an idempotency key, response schemas are hardened and llm s
   assert.deepEqual(codes(flow({ ...manual, includeAttachments: true }, noop)), ["INVALID_EMAIL_TRIGGER"]);
 });
 
-test("the legacy replay option is refused at the wasm boundary", () => {
+test("the legacy replay options are refused at the wasm boundary", () => {
   const invalid = flow(manual, { ...noop, runMode: "sleep" });
   assert.throws(() => kernel.validateFlowWithSchemas(invalid, {}, { allowLegacyWave4: true }), /allowLegacyWave4|INVALID_INPUT/);
   assert.equal(kernel.validateFlowWithSchemas(invalid, {}, {}).valid, false);
+  const legacyForm = flow(
+    { id: "start", type: "form", inputSchema: { type: "object", properties: { code: { type: "string", pattern: "\\d+" } }, additionalProperties: false } },
+    noop,
+  );
+  assert.throws(() => kernel.validateFlowWithSchemas(legacyForm, {}, { allowLegacyPatterns: true }), /allowLegacyPatterns|INVALID_INPUT/);
+  const report = kernel.validateFlow(legacyForm);
+  assert.equal(report.valid, false);
+  assert.match(report.errors[0].message, /`code`/);
+  assert.match(report.errors[0].message, /must start with \^/);
 });

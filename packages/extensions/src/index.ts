@@ -9,7 +9,7 @@ export * from './llm-gateway.js';
 export * from './connectors/top25.js';
 export * from './connectors/openapi-pack.js';
 export * from './observed-schema.js';
-export { validateJsonSchema, matchesJsonSchema, isObject, type JsonSchema } from './json-schema.js';
+export { validateJsonSchema, matchesJsonSchema, isObject, type JsonSchema, type ValidateJsonSchemaOptions } from './json-schema.js';
 export * from './provenance-bundle.js';
 export * from './agent-coordination.js';
 export * from './shopify-recipes.js';

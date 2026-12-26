@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
-import { matchesStaticType, validFormInputSchema } from './form-schema.js';
+import { findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
 import { isValidConnectSecretKey, validateWave4Contracts } from './wave4-contracts.js';
@@ -274,7 +274,7 @@ function warrantBindingConflict(tool: string, warrant: Record<string, unknown>, 
     || (typeof governedSchemaHash === 'string' && governedSchemaHash !== warrant.schemaHash);
 }
 
-export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map()): AgentLoopIssue[] {
+export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map(), options: SchemaPatternOptions = {}): AgentLoopIssue[] {
   const issues: AgentLoopIssue[] = [];
   const reject = (field: string, message: string): void => { issues.push({ field, message }); };
   if (!agentLoopText(node.instructions, AGENT_LOOP_LIMITS.maxInstructionChars)) {
@@ -324,8 +324,14 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
   } else {
     reject('mutationPolicy', 'Expected read_only or warrant_required.');
   }
-  if (node.outputSchema !== undefined && !validFormInputSchema(node.outputSchema, 0)) {
-    reject('outputSchema', 'Expected an object schema in the safe Connect JSON Schema subset.');
+  if (node.outputSchema !== undefined && !validFormInputSchema(node.outputSchema, 0, options)) {
+    const patternIssue = findSchemaPatternIssue(node.outputSchema, options);
+    reject(
+      'outputSchema',
+      patternIssue
+        ? formatSchemaPatternIssue(patternIssue)
+        : 'Expected an object schema in the safe Connect JSON Schema subset.',
+    );
   }
   const stop = node.stopCondition;
   if (typeof stop === 'string') {
@@ -471,6 +477,7 @@ export interface CallerLoopContext {
 export interface PureTsValidatorOptions {
   readonly strict?: boolean;
   readonly legacyHttpCompat?: boolean;
+  readonly allowLegacyPatterns?: boolean;
   readonly toolSchemas?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
   readonly toolSchemasByProfile?: ReadonlyMap<string, ReadonlyMap<string, ToolSchemaPinDescriptor>>;
   readonly incompleteDiscoveryProfiles?: ReadonlySet<string>;
@@ -867,7 +874,8 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       for (const issue of parsed.error.issues) add('R01_GRAPH_IDS_AND_PORTS', '$.' + issue.path.join('.'), issue.message);
       return { ok: false, findings };
     }
-    for (const f of validateWave4Contracts(definition)) add(f.rule, f.path, f.message);
+    const patternOpts: SchemaPatternOptions = { allowLegacyPatterns: this.options.allowLegacyPatterns === true };
+    for (const f of validateWave4Contracts(definition, patternOpts)) add(f.rule, f.path, f.message);
     const original = parsed.data;
     const expandedNodes = [...original.nodes];
     const expandedEdges = [...original.edges];
@@ -1386,8 +1394,40 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       if (trig.fields === undefined && trig.inputSchema === undefined) {
         add('INVALID_FORM_TRIGGER', '$.trigger', 'Form trigger requires fields or inputSchema.');
       }
-      if (trig.inputSchema !== undefined && !validFormInputSchema(trig.inputSchema, 0)) {
-        add('INVALID_FORM_TRIGGER', '$.trigger.inputSchema', 'Form inputSchema must be a valid constrained JSON object schema.');
+      if (trig.inputSchema !== undefined && !validFormInputSchema(trig.inputSchema, 0, patternOpts)) {
+        const patternIssue = findSchemaPatternIssue(trig.inputSchema, patternOpts);
+        add(
+          'INVALID_FORM_TRIGGER',
+          '$.trigger.inputSchema',
+          patternIssue
+            ? formatSchemaPatternIssue(patternIssue)
+            : 'Form inputSchema must be a valid constrained JSON object schema.',
+        );
+      }
+    } else if (flow.trigger.type === 'mcp_tool' && !patternOpts.allowLegacyPatterns) {
+      const trig = flow.trigger as Record<string, unknown>;
+      if (trig.inputSchema !== undefined) {
+        const isObjRoot = Boolean(trig.inputSchema && typeof trig.inputSchema === 'object' && !Array.isArray(trig.inputSchema) && (trig.inputSchema as Record<string, unknown>).type === 'object');
+        if (!isObjRoot || !validJsonSchemaSubset(trig.inputSchema, 0, false, patternOpts)) {
+          const patternIssue = findSchemaPatternIssue(trig.inputSchema, patternOpts);
+          add(
+            'INVALID_MCP_TOOL_TRIGGER',
+            '$.trigger.inputSchema',
+            patternIssue
+              ? formatSchemaPatternIssue(patternIssue)
+              : 'MCP tool inputSchema must be a valid JSON object schema.',
+          );
+        }
+      }
+      if (trig.outputSchema !== undefined && !validJsonSchemaSubset(trig.outputSchema, 0, false, patternOpts)) {
+        const patternIssue = findSchemaPatternIssue(trig.outputSchema, patternOpts);
+        add(
+          'INVALID_MCP_TOOL_TRIGGER',
+          '$.trigger.outputSchema',
+          patternIssue
+            ? formatSchemaPatternIssue(patternIssue)
+            : 'MCP tool outputSchema must be a valid JSON Schema.',
+        );
       }
     } else if (flow.trigger.type === 'chat') {
       const trig = flow.trigger as Record<string, unknown>;
@@ -1635,7 +1675,10 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                   childResult = undefined;
                 } else {
                   activeMemo.expansions += 1;
-                  childResult = this.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
+                  const subflowValidator = this.options.allowLegacyPatterns
+                    ? this
+                    : new PureTsFlowValidator({ ...this.options, allowLegacyPatterns: true });
+                  childResult = subflowValidator.validateFlow(snapshot, depth + 1, childCallerLoop, activeMemo);
                   activeMemo.cache.set(memoKey, childResult);
                 }
               }
@@ -2085,13 +2128,26 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           add('R07_PARALLEL_MERGE', path, 'Every parallel branch must reach the same valid merge');
         }
       }
-      if (n.type === 'agent' && (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema))) add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
+      if (n.type === 'agent') {
+        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema)) {
+          add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
+        } else if (!patternOpts.allowLegacyPatterns && !validJsonSchemaSubset(n.outputSchema, 0, false, patternOpts)) {
+          const patternIssue = findSchemaPatternIssue(n.outputSchema, patternOpts);
+          add(
+            'R08_AGENT_BOUNDS',
+            `${path}.outputSchema`,
+            patternIssue
+              ? formatSchemaPatternIssue(patternIssue)
+              : 'Agent outputSchema uses a JSON Schema keyword that Flows does not support.',
+          );
+        }
+      }
       if (n.type === 'agent_loop') {
         const loopScope = possibleLoopBindings.get(n.id) ?? new Set<string>();
         const inScope = flow.nodes.filter(candidate =>
           candidate.type === 'approval' && setsEqual(possibleLoopBindings.get(candidate.id) ?? new Set<string>(), loopScope));
         const approvals: ApprovalNodes = new Map(inScope.map(candidate => [candidate.id, candidate as Record<string, unknown>]));
-        for (const issue of agentLoopIssues(n, approvals)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
+        for (const issue of agentLoopIssues(n, approvals, patternOpts)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
       }
       if (n.type === 'cli' && (typeof n.runnerQueue !== 'string' || !/^flows-runner-[a-z0-9-]+$/.test(n.runnerQueue) || n.risk !== 'high')) add('R09_CLI_ISOLATION', path, 'CLI requires an isolated runner and high risk');
     }

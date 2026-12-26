@@ -1,4 +1,4 @@
-import { validFormInputSchema } from './form-schema.js';
+import { findSchemaPatternIssue, formatSchemaPatternIssue, validFormInputSchema, type SchemaPatternOptions } from './form-schema.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import type { FlowValidationFinding } from './validator.js';
 
@@ -311,21 +311,29 @@ function depthBounded(value: unknown, depth: number): boolean {
   return Object.values(value).every(child => depthBounded(child, depth + 1));
 }
 
-function responseSchemaValid(schema: unknown): boolean {
+function responseSchemaValid(schema: unknown, options: SchemaPatternOptions = {}): boolean {
   return depthBounded(schema, 0)
     && new TextEncoder().encode(JSON.stringify(schema)).byteLength <= MAX_SCHEMA_BYTES
-    && validFormInputSchema(schema, 0);
+    && validFormInputSchema(schema, 0, options);
 }
 
 function finiteIn(value: unknown, min: number, max: number, minOpen: boolean): boolean {
   return typeof value === 'number' && Number.isFinite(value) && value <= max && (minOpen ? value > min : value >= min);
 }
 
-export function isLlmNodeConfig(value: unknown, connectProfileSlug: string): value is LlmNodeConfig {
-  return llmConfigFields(value, connectProfileSlug).length === 0;
+export function isLlmNodeConfig(
+  value: unknown,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions = {},
+): value is LlmNodeConfig {
+  return llmConfigFields(value, connectProfileSlug, options).length === 0;
 }
 
-function llmConfigFields(value: unknown, connectProfileSlug: string): string[] {
+function llmConfigFields(
+  value: unknown,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions = {},
+): string[] {
   if (!isObj(value)) return [''];
   const bad: string[] = [];
   if (Object.keys(value).some(key => !(LLM_KEYS as readonly string[]).includes(key))) bad.push('');
@@ -338,7 +346,7 @@ function llmConfigFields(value: unknown, connectProfileSlug: string): string[] {
   if (value.maxTokens !== undefined && !intIn(value.maxTokens, 1, LLM_MAX_TOKENS)) bad.push('maxTokens');
   if (value.maxCostUsd !== undefined && !finiteIn(value.maxCostUsd, 0, LLM_MAX_COST_USD, true)) bad.push('maxCostUsd');
   if (value.temperature !== undefined && !finiteIn(value.temperature, 0, 2, false)) bad.push('temperature');
-  if (value.responseSchema !== undefined && !responseSchemaValid(value.responseSchema)) bad.push('responseSchema');
+  if (value.responseSchema !== undefined && !responseSchemaValid(value.responseSchema, options)) bad.push('responseSchema');
   return bad;
 }
 
@@ -447,7 +455,13 @@ function checkFileTransform(node: Obj, path: string, connectProfileSlug: string,
   }
 }
 
-function checkLlm(node: Obj, path: string, connectProfileSlug: string, report: Report): void {
+function checkLlm(
+  node: Obj,
+  path: string,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions,
+  report: Report,
+): void {
   if (!Object.hasOwn(node, 'llm')) return;
   const llm = node.llm;
   if (node.type !== 'agent' && node.type !== 'agent_loop') {
@@ -458,9 +472,13 @@ function checkLlm(node: Obj, path: string, connectProfileSlug: string, report: R
     report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm must be an object.');
     return;
   }
-  for (const field of llmConfigFields(llm, connectProfileSlug)) {
+  for (const field of llmConfigFields(llm, connectProfileSlug, options)) {
+    const patternIssue = field === 'responseSchema'
+      ? findSchemaPatternIssue(llm.responseSchema, options)
+      : null;
     report('INVALID_LLM_CONFIG', field === '' ? `${path}.llm` : `${path}.llm.${field}`,
       field === '' ? 'llm contains an unsupported key.'
+        : patternIssue ? formatSchemaPatternIssue(patternIssue)
         : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.');
   }
   if (node.type === 'agent_loop') {
@@ -472,15 +490,26 @@ function checkLlm(node: Obj, path: string, connectProfileSlug: string, report: R
   }
 }
 
-function checkNode(node: Obj, base: string, connectProfileSlug: string, report: Report): void {
+function checkNode(
+  node: Obj,
+  base: string,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions,
+  report: Report,
+): void {
   if (Object.hasOwn(node, 'runMode') && !isNodeRunMode(node.runMode)) {
     report('INVALID_RUN_MODE', `${base}.runMode`, 'runMode must be live, manual, or draft.');
   }
   if (node.type === 'file_transform') checkFileTransform(node, base, connectProfileSlug, report);
-  checkLlm(node, base, connectProfileSlug, report);
+  checkLlm(node, base, connectProfileSlug, options, report);
 }
 
-function checkNodes(root: unknown, connectProfileSlug: string, report: Report): void {
+function checkNodes(
+  root: unknown,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions,
+  report: Report,
+): void {
   const pending: Array<{ nodes: unknown; path: string }> = [{ nodes: root, path: '$.nodes' }];
   let count = 0;
   for (let group = pending.pop(); group !== undefined; group = pending.pop()) {
@@ -490,7 +519,7 @@ function checkNodes(root: unknown, connectProfileSlug: string, report: Report): 
     group.nodes.forEach((node, index) => {
       if (!isObj(node)) return;
       const base = `${group.path}.${index}`;
-      checkNode(node, base, connectProfileSlug, report);
+      checkNode(node, base, connectProfileSlug, options, report);
       if (node.type === 'for_each' && node.body !== undefined) {
         const body = node.body;
         pending.push(Array.isArray(body)
@@ -501,7 +530,10 @@ function checkNodes(root: unknown, connectProfileSlug: string, report: Report): 
   }
 }
 
-export function validateWave4Contracts(definition: unknown): FlowValidationFinding[] {
+export function validateWave4Contracts(
+  definition: unknown,
+  options: SchemaPatternOptions = {},
+): FlowValidationFinding[] {
   const findings: FlowValidationFinding[] = [];
   const report: Report = (rule, path, message) => { findings.push({ rule, severity: 'error', path, message }); };
   if (!isObj(definition)) return findings;
@@ -510,6 +542,6 @@ export function validateWave4Contracts(definition: unknown): FlowValidationFindi
     checkEmailTrigger(definition.trigger, definition.trigger.type === 'email', report);
   }
   const slug = isObj(definition.tenant) && typeof definition.tenant.connectProfileSlug === 'string' ? definition.tenant.connectProfileSlug : '';
-  checkNodes(definition.nodes, slug, report);
+  checkNodes(definition.nodes, slug, options, report);
   return findings;
 }

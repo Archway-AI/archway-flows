@@ -40,6 +40,12 @@ pub fn dispatch_validate_flow_with_schemas(input: &Value) -> Value {
                     "allowLegacyWave4 is reserved for workflow replay and unavailable here.",
                 );
             }
+            if options.allow_legacy_patterns {
+                return error(
+                    "INVALID_INPUT",
+                    "allowLegacyPatterns is reserved for workflow replay and unavailable here.",
+                );
+            }
             options
         }
     };

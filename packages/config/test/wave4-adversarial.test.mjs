@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isBlobRef, simulateFlowDryRun, validateFlowDefinition, validateWave4Contracts } from '../dist/index.js';
+import { planApply } from '../dist/index.js';
 import {
   agentLoop, blob, fetchNode, fileNode, flow, gateway, kernel, kernelCodes, llm, parseNode, put, trig, withNode, withTrigger,
 } from './wave4-fixtures.mjs';
@@ -183,6 +184,16 @@ test('response schemas reuse the hardened form schema rules in both engines', ()
     { type: 'object', properties: { a: { type: 'string', pattern: '(a+)+$' } } },
     { type: 'object', properties: { a: { type: 'string', pattern: '(a|aa)*b' } } },
     { type: 'object', properties: { a: { type: 'string', pattern: '(?=x)a' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]+b' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: 'a.*b' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^foo|[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]{1,4096}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^a{1,2000}a{1,2000}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: `^${'a{0,2}'.repeat(14)}!$` } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: `${'a{0,64}'.repeat(3)}!` } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^.*a{0,64}a{0,64}!$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: 'a{0,63}!|a{0,63}!' } } },
     JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}}}'),
     { type: 'object', properties: { constructor: { type: 'string' } } },
     { type: 'object', properties: { prototype: { type: 'string' } } },
@@ -208,6 +219,16 @@ test('response schemas reuse the hardened form schema rules in both engines', ()
   }
   const okSchemas = [
     { type: 'object', properties: { a: { type: 'string', pattern: '^[a-z]{1,8}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[a-z]+$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,256}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '\\d{4}-\\d{2}-\\d{2}' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '[a-z]{1,16}' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[a-z]{1,4096}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^\\+?[1-9]\\d{1,14}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[1-9][0-9]{3}\\s?[A-Z]{2}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$' } } },
+    { type: 'object', properties: { a: { type: 'string', pattern: '^[A-Z]{2,3}-\\d+$' } } },
     { type: 'object', properties: { $ref: { type: 'string' }, $id: { type: 'string' }, $defs: { type: 'string' } } },
     { type: 'object', properties: { a: { type: 'array', items: { type: 'integer', minimum: 0 } } }, required: ['a'], additionalProperties: false },
     { type: 'object', properties: { a: { enum: ['x', 'y'] } } },
@@ -539,4 +560,96 @@ test('simulator emits a synthetic $blob output in blob mode', async () => {
   assert.equal(isBlobRef(stepsOf(json).a.output), false);
   const jsonGenerate = await simulateFlowDryRun(parseNode({ operation: 'csv_generate', outputMode: 'json' }));
   assert.equal(isBlobRef(stepsOf(jsonGenerate).a.output), false);
+});
+
+test('pattern messages name the field and anchor, agent and mcp_tool schemas are checked, and unchanged config flows pass', () => {
+  const legacySchema = {
+    type: 'object',
+    properties: { code: { type: 'string', pattern: '\\d+' } },
+    required: ['code'],
+    additionalProperties: false,
+  };
+  const formFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'legacy-form-flow',
+    title: 'Legacy form flow',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: { id: 'start', type: 'form', inputSchema: legacySchema },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  const mcpFlow = {
+    ...formFlow,
+    slug: 'legacy-mcp-flow',
+    trigger: { id: 'start', type: 'mcp_tool', inputSchema: legacySchema },
+  };
+  const agentFlow = withNode({
+    id: 'a',
+    type: 'agent',
+    allowedTools: ['t'],
+    maxSteps: 3,
+    timeoutMs: 1000,
+    outputSchema: legacySchema,
+  });
+  const loopFlow = withNode({ ...agentLoop(llm()), outputSchema: legacySchema });
+  const llmFlow = gateway({ responseSchema: legacySchema });
+
+  for (const candidate of [formFlow, mcpFlow, agentFlow, loopFlow, llmFlow]) {
+    const strictRes = validateFlowDefinition(candidate);
+    assert.equal(strictRes.ok, false);
+    const msg = strictRes.findings.map(f => f.message).join(' ');
+    assert.match(msg, /`code`/);
+    assert.match(msg, /must start with \^/);
+    assert.match(msg, /\^\\d\+\$/);
+
+    const legacyRes = validateFlowDefinition(candidate, { allowLegacyPatterns: true });
+    assert.equal(legacyRes.ok, true, JSON.stringify(legacyRes.findings));
+  }
+
+  const budgetFlow = {
+    ...formFlow,
+    trigger: {
+      id: 'start',
+      type: 'form',
+      inputSchema: {
+        type: 'object',
+        properties: { code: { type: 'string', pattern: `^${'a{0,2}'.repeat(14)}!$` } },
+        additionalProperties: false,
+      },
+    },
+  };
+  const budgetRes = validateFlowDefinition(budgetFlow);
+  assert.equal(budgetRes.ok, false);
+  assert.match(budgetRes.findings.map(f => f.message).join(' '), /`code` has too many variable repeats/);
+
+  const newValidFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'new-valid-flow',
+    title: 'New valid flow',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: {
+      id: 'start',
+      type: 'form',
+      inputSchema: { type: 'object', properties: { code: { type: 'string', pattern: '^\\d+$' } }, additionalProperties: false },
+    },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+  const planOk = planApply(
+    { flows: [formFlow] },
+    { schema: 'archway.flows.config.v1', schema_version: '1', resources: { flows: [formFlow, newValidFlow] } },
+    { dryRun: true },
+  );
+  assert.equal(planOk.ok, true, JSON.stringify(planOk));
+
+  const editedLegacy = { ...formFlow, title: 'Renamed legacy flow' };
+  const planEdited = planApply(
+    { flows: [formFlow] },
+    { schema: 'archway.flows.config.v1', schema_version: '1', resources: { flows: [editedLegacy] } },
+    { dryRun: true },
+  );
+  assert.equal(planEdited.ok, false);
+  if (!planEdited.ok && 'findings' in planEdited) {
+    assert.match(planEdited.findings.map(f => f.message).join(' '), /`code` must start with \^/);
+  }
 });

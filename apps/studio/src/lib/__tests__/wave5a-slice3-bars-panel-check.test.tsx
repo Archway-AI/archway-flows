@@ -1396,3 +1396,31 @@ describe('review 41 item 0: the assistant drawer', () => {
     expect(css).toMatch(/\.studio-inspector\[data-in-frame\] \{[^}]*width: 100%;[^}]*max-width: none;[^}]*border: 0;[^}]*border-radius: 0;[^}]*box-shadow: none;/);
   });
 });
+
+describe('schema pattern advice in check findings', () => {
+  it('gives pattern-specific advice instead of generic AI turns advice on R08 and form findings', () => {
+    for (const rule of ['R08_AGENT_LOOP_BOUNDS', 'R08_AGENT_BOUNDS', 'INVALID_FORM_TRIGGER', 'INVALID_MCP_TOOL_TRIGGER', 'INVALID_LLM_CONFIG']) {
+      expect(
+        adviceForFinding({
+          rule,
+          path: '$.nodes.0.outputSchema',
+          message: 'The pattern for `code` must start with ^, such as ^\\d+$.',
+        }),
+      ).toBe('Open the step and start the field pattern with ^, or remove the pattern.');
+      expect(
+        adviceForFinding({
+          rule,
+          path: '$.nodes.0.outputSchema',
+          message: 'The pattern for `code` has too many variable repeats. Simplify or bound the repetition.',
+        }),
+      ).toBe('Open the step and simplify the field pattern, or remove it.');
+    }
+    expect(
+      adviceForFinding({
+        rule: 'R08_AGENT_BOUNDS',
+        path: '$.nodes.0.outputSchema',
+        message: 'Agent outputSchema uses a JSON Schema keyword that Flows does not support.',
+      }),
+    ).toBe('Open the step and simplify the output schema to supported JSON Schema fields.');
+  });
+});

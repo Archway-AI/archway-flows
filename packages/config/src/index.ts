@@ -6,6 +6,7 @@ export * from './webhook-providers.js';
 export * from './account-requirements.js';
 export * from './n8n-import.js';
 export * from './shopify-flow-import.js';
+export * from './form-schema.js';
 export * from './validator.js';
 export * from './config-as-code.js';
 export * from './wave4-contracts.js';

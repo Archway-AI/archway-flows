@@ -1,4 +1,4 @@
-import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
+import { canonicalizeJson, checkSchemaPattern, scanRawSecrets } from '@archwayai/flows-config';
 
 export type JsonSchema = Record<string, unknown>;
 const kinds = new Set(['null', 'boolean', 'object', 'array', 'number', 'integer', 'string']);
@@ -6,11 +6,19 @@ const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
 const keywords = new Set(['type', 'properties', 'required', 'items', 'additionalProperties', 'description', 'title', 'enum', 'const', 'minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems', 'pattern', 'format', 'default', 'examples', '$schema']);
 export const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-const MAX_UNBOUNDED_QUANTIFIERS = 1;
+export interface ValidateJsonSchemaOptions {
+  readonly strictPatterns?: boolean;
+}
 
-function isBacktrackingSafePattern(pattern: string): boolean {
+function isBacktrackingSafePattern(pattern: string, strictPatterns = false): boolean {
+  if (pattern === '') return !strictPatterns;
+  if (strictPatterns) {
+    return checkSchemaPattern(pattern, { allowLegacyPatterns: false }) === null;
+  }
   if (/\\[1-9]|\(\?(?:[=!]|<[=!])/.test(pattern)) return false;
-  let inClass = false; let escaped = false; let unbounded = 0;
+  let inClass = false;
+  let escaped = false;
+  let unbounded = 0;
   const groups: { complex: boolean }[] = [];
   let lastGroupComplex = false;
   for (let i = 0; i < pattern.length; i++) {
@@ -34,7 +42,7 @@ function isBacktrackingSafePattern(pattern: string): boolean {
     }
     lastGroupComplex = false;
   }
-  return unbounded <= MAX_UNBOUNDED_QUANTIFIERS;
+  return unbounded <= 1;
 }
 
 function matchesFormat(value: string, format: string): boolean {
@@ -54,7 +62,11 @@ function matchesFormat(value: string, format: string): boolean {
   return false;
 }
 
-export function validateJsonSchema(schema: unknown, depth = 0): schema is JsonSchema {
+export function validateJsonSchema(
+  schema: unknown,
+  depth = 0,
+  options: ValidateJsonSchemaOptions = {},
+): schema is JsonSchema {
   if (depth > 32 || !isObject(schema)) return false;
   if (Object.keys(schema).some(k => !keywords.has(k))) return false;
   if (schema.type !== undefined) {
@@ -62,12 +74,12 @@ export function validateJsonSchema(schema: unknown, depth = 0): schema is JsonSc
     if (!types.length || types.some(t => typeof t !== 'string' || !kinds.has(t)) || new Set(types).size !== types.length) return false;
   }
   if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some(k => typeof k !== 'string' || forbidden.has(k)) || new Set(schema.required).size !== schema.required.length)) return false;
-  if (schema.properties !== undefined && (!isObject(schema.properties) || Object.entries(schema.properties).some(([k, v]) => forbidden.has(k) || !validateJsonSchema(v, depth + 1)))) return false;
-  if (schema.items !== undefined && !validateJsonSchema(schema.items, depth + 1)) return false;
-  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean' && !validateJsonSchema(schema.additionalProperties, depth + 1)) return false;
+  if (schema.properties !== undefined && (!isObject(schema.properties) || Object.entries(schema.properties).some(([k, v]) => forbidden.has(k) || !validateJsonSchema(v, depth + 1, options)))) return false;
+  if (schema.items !== undefined && !validateJsonSchema(schema.items, depth + 1, options)) return false;
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean' && !validateJsonSchema(schema.additionalProperties, depth + 1, options)) return false;
   for (const k of ['minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems']) if (schema[k] !== undefined && (!Number.isSafeInteger(schema[k]) || (k !== 'minimum' && k !== 'maximum' && Number(schema[k]) < 0))) return false;
   if (schema.enum !== undefined && (!Array.isArray(schema.enum) || schema.enum.length === 0)) return false;
-  if (schema.pattern !== undefined) { if (typeof schema.pattern !== 'string' || schema.pattern.length > 256 || !isBacktrackingSafePattern(schema.pattern)) return false; try { new RegExp(schema.pattern, 'u'); } catch { return false; } }
+  if (schema.pattern !== undefined) { if (typeof schema.pattern !== 'string' || schema.pattern.length > 256 || !isBacktrackingSafePattern(schema.pattern, options.strictPatterns === true)) return false; try { new RegExp(schema.pattern, 'u'); } catch { return false; } }
   for (const k of ['description', 'title', 'format', '$schema']) if (schema[k] !== undefined && typeof schema[k] !== 'string') return false;
   if (schema.format !== undefined && !['date-time', 'uuid', 'uri'].includes(schema.format as string)) return false;
   for (const [min, max] of [['minimum', 'maximum'], ['minLength', 'maxLength'], ['minItems', 'maxItems']]) if (typeof schema[min!] === 'number' && typeof schema[max!] === 'number' && (schema[min!] as number) > (schema[max!] as number)) return false;
