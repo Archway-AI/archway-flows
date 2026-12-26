@@ -722,15 +722,6 @@ describe('customer retry, focus and expiry handling', () => {
     expect(outcome).toEqual({ ok: false, fieldErrors: {}, message: FORM_EXPIRED_MESSAGE });
   });
 
-  it('moves focus to the first invalid field or to the error message', () => {
-    const root = fileURLToPath(new URL('../../', import.meta.url));
-    const source = readFileSync(`${root}components/HostedFormRunner.tsx`, 'utf8');
-    expect(source).toContain('meta.fields.find(field => outcome.fieldErrors[field.name])');
-    expect(source).toContain('document.getElementById(`w5b-form-${focusTarget.field}`)?.focus()');
-    expect(source).toContain('failureRef.current?.focus()');
-    expect(source).toMatch(/className="w5b-error" role="alert" tabIndex=\{-1\} ref=\{failureRef\}/);
-  });
-
   it('visually hides speaker names with a class defined outside the Studio frame', () => {
     const chatMeta = normalizeChatMeta({ title: 'Support', welcomeMessage: 'Hi', brandName: 'Acme' }) as PublicChatMeta;
     const html = renderToStaticMarkup(

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { canonicalDigest, canonicalizeJson, evaluateFilter, evaluateKernelExpr, importShopifyFlow as importWithoutDescriptors, scanRawSecrets, sha256Hex, simulateFlowDryRun, validateFlowDefinition } from '../dist/index.js';
 import { evaluateFilter as wasmEvaluateFilter, validateFlow } from '../../kernel-wasm/dist/index.js';
 
@@ -4335,18 +4336,72 @@ test('http idempotency keys prefer delivery ids and never collide for repeated e
   assert.ok(deliveryIndex >= 0 && deliveryIndex < expr.indexOf('trigger.receivedAt') && expr.indexOf('trigger.receivedAt') < expr.indexOf('trigger.payload.id'));
 });
 
-test('the config package hashes with portable code and imports no node builtins', () => {
-  const sourceDir = new URL('../src/', import.meta.url);
-  const distDir = new URL('../dist/', import.meta.url);
-  const sources = readdirSync(sourceDir).filter(name => name.endsWith('.ts'));
-  assert.ok(sources.includes('shopify-flow-import.ts'));
-  for (const name of sources) {
-    const text = readFileSync(new URL(name, sourceDir), 'utf8');
-    assert.equal(/from\s+['"]node:|require\(|import\(\s*['"]node:|\bBuffer\b/.test(text), false, name);
-    const built = readFileSync(new URL(name.replace(/\.ts$/, '.js'), distDir), 'utf8');
-    assert.equal(/['"]node:/.test(built), false, name);
-  }
+test('the config package hashes with portable code and imports no node builtins or Buffer', () => {
+  const distDirUrl = new URL('../dist/', import.meta.url);
+  const distModules = readdirSync(distDirUrl)
+    .filter(name => name.endsWith('.js'))
+    .sort();
+  assert.ok(distModules.length > 0, 'expected compiled JS modules in packages/config/dist');
+  assert.ok(distModules.includes('index.js'), 'expected index.js in packages/config/dist');
+
+  const probeScript = [
+    "import { isBuiltin, registerHooks } from 'node:module';",
+    'registerHooks({',
+    '  resolve(specifier, context, next) {',
+    "    if (specifier.startsWith('node:') || isBuiltin(specifier)) {",
+    '      throw new Error(`Disallowed Node builtin import in @archwayai/flows-config: ${specifier}`);',
+    '    }',
+    '    return next(specifier, context);',
+    '  },',
+    '});',
+    'Object.defineProperty(globalThis, "Buffer", { value: undefined, configurable: true, writable: true });',
+    `const distDirUrl = ${JSON.stringify(distDirUrl.href)};`,
+    `const modules = ${JSON.stringify(distModules)};`,
+    'const importedModules = [];',
+    'let mainMod;',
+    'for (const name of modules) {',
+    '  const mod = await import(new URL(name, distDirUrl).href);',
+    '  importedModules.push(name);',
+    "  if (name === 'index.js') mainMod = mod;",
+    '}',
+    'const sample = { b: [1, "two", null], a: { nested: "\\u00e9" } };',
+    'const imported = mainMod.importShopifyFlow({',
+    '  name: "Portable",',
+    '  steps: [',
+    '    { id: "t1", type: "trigger", name: "order_created" },',
+    '    { id: "a1", type: "action", name: "shopify::add_order_tag", properties: { tags: "vip" } },',
+    '  ],',
+    '  edges: [{ from: "t1", to: "a1" }],',
+    '});',
+    'process.stdout.write(JSON.stringify({',
+    '  emptyHash: mainMod.sha256Hex(""),',
+    '  abcHash: mainMod.sha256Hex("abc"),',
+    '  utf8Hash: mainMod.sha256Hex("h\\u00e9llo \\ud83d\\ude80"),',
+    '  digest: mainMod.canonicalDigest("flows.test", sample),',
+    '  importedSlug: imported.definition.slug,',
+    '  importedModules,',
+    '}));',
+  ].join('\n');
+
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+    encoding: 'utf8',
+  });
+  const portable = JSON.parse(raw);
   const reference = value => createHash('sha256').update(value).digest('hex');
+  assert.deepEqual(portable.importedModules, distModules);
+  assert.equal(portable.emptyHash, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(portable.abcHash, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.equal(portable.utf8Hash, reference('h\u00e9llo \ud83d\ude80'));
+  assert.equal(
+    portable.digest,
+    createHash('sha256')
+      .update('flows.test', 'utf8')
+      .update('\0')
+      .update(canonicalizeJson({ b: [1, 'two', null], a: { nested: '\u00e9' } }), 'utf8')
+      .digest('hex'),
+  );
+  assert.equal(typeof portable.importedSlug, 'string');
+
   assert.equal(sha256Hex(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   assert.equal(sha256Hex('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   for (const length of [1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 1000, 70_000]) {

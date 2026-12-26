@@ -512,14 +512,78 @@ test('SQL static guardrail: every function latest definition pins search_path = 
   };
 
   const funcs = new Map<string, { file: string; securityDefiner: boolean; searchPath: string[] | null; revokedFromPublic: boolean }>();
-  const dbIndexSource = await readFile(path.join(repoRoot, 'packages/db/src/index.ts'), 'utf8');
   const composeSource = await readFile(path.join(repoRoot, 'compose.quickstart.yml'), 'utf8');
   const deployReadme = await readFile(path.join(repoRoot, 'deploy/single-host/README.md'), 'utf8');
 
+  // Execute real applyControlPlaneSchema against a recording admin pool to prove every
+  // sql/NNNN_*.sql migration and setup-app-role.sql is actually applied at runtime.
+  const txQueries: string[] = [];
+  const concurrentQueries: string[] = [];
+  let inTx = false;
+  let inConcurrentLock = false;
+  let releaseCount = 0;
+  const mockAdminPool = {
+    async connect() {
+      return {
+        async query(sql: string) {
+          const trimmed = sql.trim();
+          if (trimmed === 'BEGIN') {
+            inTx = true;
+            return { rows: [] };
+          }
+          if (trimmed === 'COMMIT') {
+            inTx = false;
+            return { rows: [] };
+          }
+          if (trimmed.includes('pg_advisory_lock(')) {
+            inConcurrentLock = true;
+            return { rows: [] };
+          }
+          if (trimmed.includes('pg_advisory_unlock(')) {
+            inConcurrentLock = false;
+            return { rows: [] };
+          }
+          if (trimmed.includes('FROM pg_catalog.pg_class c') && trimmed.includes('JOIN pg_catalog.pg_index i')) {
+            return { rows: [{ indisvalid: true }] };
+          }
+          if (inTx) txQueries.push(sql);
+          else if (inConcurrentLock) concurrentQueries.push(trimmed);
+          return { rows: [] };
+        },
+        release() {
+          releaseCount += 1;
+        },
+      };
+    },
+  } as unknown as Parameters<typeof applyControlPlaneSchema>[0];
+
+  await applyControlPlaneSchema(mockAdminPool, { appPassword: 'test-bootstrap-password' });
+  assert.equal(releaseCount, 1, 'applyControlPlaneSchema must release its client cleanly');
+  const setupAppRoleSql = await readFile(path.join(sqlDir, 'setup-app-role.sql'), 'utf8');
+  assert.ok(txQueries.includes(setupAppRoleSql), 'applyControlPlaneSchema must execute sql/setup-app-role.sql inside the bootstrap transaction');
+
   for (const file of migrationFiles) {
     const content = await readFile(path.join(sqlDir, file), 'utf8');
-    // Every migration file must be wired into bootstrap and deployment manifests.
-    assert.ok(dbIndexSource.includes(`sql/${file}`), `packages/db/src/index.ts must apply sql/${file}`);
+    // Every migration file must be executed by applyControlPlaneSchema and wired into deployment manifests.
+    if (/CREATE\s+INDEX\s+CONCURRENTLY\b/i.test(content)) {
+      const stmts = content
+        .replace(/^\s*--.*$/gm, '')
+        .split(';')
+        .map(s => s.trim())
+        .filter(s => s.length > 0);
+      assert.ok(stmts.length > 0, `sql/${file} must contain at least one concurrent index statement`);
+      for (const stmt of stmts) {
+        assert.ok(
+          concurrentQueries.includes(stmt),
+          `applyControlPlaneSchema must execute every statement from sql/${file} under the concurrent index advisory lock`,
+        );
+      }
+    } else {
+      assert.ok(
+        txQueries.includes(content),
+        `applyControlPlaneSchema must execute sql/${file} inside the bootstrap transaction`,
+      );
+    }
     assert.ok(composeSource.includes(`/sql/${file}`), `compose.quickstart.yml must apply /sql/${file}`);
     assert.ok(deployReadme.includes(`sql/${file}`), `deploy/single-host/README.md must list sql/${file}`);
 

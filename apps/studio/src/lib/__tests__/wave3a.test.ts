@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createApiDataSource, FlowsApiClient, ReplayConflictError } from '../api-client';
 import {
@@ -164,21 +163,6 @@ describe('Wave 3A Studio: computeRunDiff and canvas divergence', () => {
     expect(diff.entries.map(entry => entry.nodeId)).toEqual(['step_a', 'step_b']);
     expect(diff.summary.totalDurationDeltaMs).toBe(20);
   });
-
-  it('wires run diff state through RunInspector, FlowsStudioWorkspace, FlowCanvas, and FlowNodeCard', () => {
-    const runInspectorSrc = readFileSync(new URL('../../components/RunInspector.tsx', import.meta.url), 'utf8');
-    const workspaceSrc = readFileSync(new URL('../../components/FlowsStudioWorkspace.tsx', import.meta.url), 'utf8');
-    const canvasSrc = readFileSync(new URL('../../components/FlowCanvas.tsx', import.meta.url), 'utf8');
-    const nodeCardSrc = readFileSync(new URL('../../components/FlowNodeCard.tsx', import.meta.url), 'utf8');
-
-    expect(runInspectorSrc).toContain('Compare with run');
-    expect(runInspectorSrc).toContain('computeRunDiff(');
-    expect(runInspectorSrc).toContain('studio-run-diff-panes');
-    expect(workspaceSrc).toContain('diffByNode={tab === \'runs\' ? runDiffByNode : undefined}');
-    expect(canvasSrc).toContain('diffKind: node.data.kind === \'note\' ? undefined : diffByNode?.get(node.id)');
-    expect(nodeCardSrc).toContain('studio-node-diff-badge');
-    expect(nodeCardSrc).toContain('data-diff-kind={diffKind}');
-  });
 });
 
 describe('Wave 3A Studio: 1-click node replay and non-idempotent override confirmation', () => {
@@ -243,13 +227,6 @@ describe('Wave 3A Studio: 1-click node replay and non-idempotent override confir
     expect(extractReplayedRunId({ runId: 'run_2' })).toBe('run_2');
     expect(extractReplayedRunId({ id: 'run_3' })).toBe('run_3');
     expect(extractReplayedRunId(null)).toBeUndefined();
-
-    const runInspectorSrc = readFileSync(new URL('../../components/RunInspector.tsx', import.meta.url), 'utf8');
-    expect(runInspectorSrc).toContain('Replay from here');
-    expect(runInspectorSrc).toContain('role="dialog"');
-    expect(runInspectorSrc).toContain('aria-modal="true"');
-    expect(runInspectorSrc).toContain('Confirm override and replay');
-    expect(runInspectorSrc).toContain("event.key === 'Escape'");
   });
 });
 
@@ -675,28 +652,6 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     });
     expect(unsupportedSwagger.ok).toBe(false);
     expect(unsupportedSwagger.errors[0]?.code).toBe('OPENAPI_IMPORT_FAILED');
-  });
-
-  it('wires ImportFlowModal and TriggerTesterModal into Overview and Studio Workspace with fail-closed gates', () => {
-    const importModalSrc = readFileSync(new URL('../../components/ImportFlowModal.tsx', import.meta.url), 'utf8');
-    const triggerModalSrc = readFileSync(new URL('../../components/TriggerTesterModal.tsx', import.meta.url), 'utf8');
-    const directorySrc = readFileSync(new URL('../../app/_components/AutomationsPage.tsx', import.meta.url), 'utf8');
-    const dialogSrc = readFileSync(new URL('../../app/_components/NewAutomationDialog.tsx', import.meta.url), 'utf8');
-    const workspaceSrc = readFileSync(new URL('../../components/FlowsStudioWorkspace.tsx', import.meta.url), 'utf8');
-
-    expect(importModalSrc).toContain('disabled={!canCreateWorkflow}');
-    expect(importModalSrc).toContain('Ready to import');
-    expect(importModalSrc).toContain('Blocked');
-    expect(importModalSrc).toContain('Copy pack JSON');
-    expect(importModalSrc).toContain('Download pack JSON');
-    expect(dialogSrc).toContain('Import from n8n or a file');
-    expect(dialogSrc).toContain('from an OpenAPI file');
-    expect(directorySrc).toContain('<ImportFlowModal');
-    expect(workspaceSrc).toContain('<ImportFlowModal');
-    expect(workspaceSrc).toContain('onOpenCustomData={() => setTriggerTesterOpen(true)}');
-    expect(workspaceSrc).toContain('<TriggerTesterModal');
-    expect(triggerModalSrc).toContain('Run dry-run with payload');
-    expect(triggerModalSrc).toContain('Pin as trigger fixture');
   });
 
   it('handles 409 slug collision retries cleanly during commitImportedStudioFlow', async () => {

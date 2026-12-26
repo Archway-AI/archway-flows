@@ -1,0 +1,248 @@
+{
+  "schemaVersion": 1,
+  "repository": "Archway-AI/archway-flows",
+  "description": "Grandfathered implementation-source and unresolved-read baseline for Archway-AI/archway-flows. Monotonic ratchet: counts and target sets may only decrease.",
+  "maxTotalFiles": 24,
+  "maxTotalLeads": 118,
+  "maxEstateAuditInlineFiles": 5,
+  "files": {
+    "apps/api/test/agent-discovery.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:path.join(REPO_ROOT, 'agent-pack', rel)"
+      ]
+    },
+    "apps/api/test/parity3.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:join(root, orgHash, `${ref.sha256}.blob`)"
+      ]
+    },
+    "apps/api/test/wave4b.test.ts": {
+      "count": 4,
+      "targets": [
+        "unresolved-read:join(blobDir, sha256Hex(longOrg), `${compactSha}.blob`)",
+        "unresolved-read:join(blobDir, sha256Hex(orgB), `${pdfSha}.blob`)",
+        "unresolved-read:join(orgDirA, `${csvSha}.blob`)",
+        "unresolved-read:join(orgDirA, `${pdfSha}.blob`)"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/studio-core.test.ts": {
+      "count": 6,
+      "targets": [
+        "unresolved-read:resolve(REPO_ROOT, relativePath)",
+        "unresolved-read:resolve(REPO_ROOT, relativePath)#2",
+        "unresolved-read:resolve(REPO_ROOT, relativePath)#3",
+        "unresolved-read:resolve(REPO_ROOT, relativePath)#4",
+        "unresolved-read:resolve(REPO_ROOT, relativePath)#5",
+        "unresolved-read:resolve(REPO_ROOT, relativePath)#6"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/studio-redesign.test.ts": {
+      "count": 19,
+      "targets": [
+        "apps/studio/src/app/_components/AutomationsPage.tsx",
+        "apps/studio/src/components/CheckPanel.tsx",
+        "apps/studio/src/components/CopilotPanel.tsx",
+        "apps/studio/src/components/FlowCanvas.tsx",
+        "apps/studio/src/components/FlowEdge.tsx",
+        "apps/studio/src/components/FlowNodeCard.tsx",
+        "apps/studio/src/components/FlowsStudioWorkspace.tsx",
+        "apps/studio/src/components/GitOpsPanel.tsx",
+        "apps/studio/src/components/ImportFlowModal.tsx",
+        "apps/studio/src/components/NodeInspector.tsx",
+        "apps/studio/src/components/NodePalette.tsx",
+        "apps/studio/src/components/PinDataPanel.tsx",
+        "apps/studio/src/components/RunInspector.tsx",
+        "apps/studio/src/components/TestResultsPanel.tsx",
+        "apps/studio/src/lib/api-client.ts",
+        "apps/studio/src/lib/pin-sync.ts",
+        "apps/studio/src/lib/standalone-catalog.ts",
+        "apps/studio/src/lib/test-path.ts",
+        "apps/studio/src/lib/types.ts"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5a-slice1-icon-steps.test.tsx": {
+      "count": 2,
+      "targets": [
+        "apps/studio/src/components/FlowCanvas.tsx",
+        "apps/studio/src/components/FlowNodeCard.tsx"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5a-slice2-edges-direction.test.tsx": {
+      "count": 6,
+      "targets": [
+        "apps/studio/src/components/FlowCanvas.tsx",
+        "apps/studio/src/components/FlowEdge.tsx",
+        "apps/studio/src/components/FlowNodeCard.tsx",
+        "apps/studio/src/components/FlowsStudioWorkspace.tsx",
+        "apps/studio/src/lib/api-client.ts",
+        "apps/studio/src/lib/edge-layout.ts"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5a-slice3-bars-panel-check.test.tsx": {
+      "count": 15,
+      "targets": [
+        "apps/studio/src/app/_components/StandaloneWorkspace.tsx",
+        "apps/studio/src/components/CheckPanel.tsx",
+        "apps/studio/src/components/CopilotPanel.tsx",
+        "apps/studio/src/components/FlowCanvas.tsx",
+        "apps/studio/src/components/FlowsStudioWorkspace.tsx",
+        "apps/studio/src/components/LeaveDialog.tsx",
+        "apps/studio/src/components/NodeInspector.tsx",
+        "apps/studio/src/components/TestResultsPanel.tsx",
+        "apps/studio/src/lib/check-findings.ts",
+        "apps/studio/src/lib/editor-actions.ts",
+        "apps/studio/src/lib/menu-keys.ts",
+        "apps/studio/src/lib/panel-focus.ts",
+        "apps/studio/src/lib/right-panel.ts",
+        "apps/studio/src/lib/test-results.ts",
+        "apps/studio/src/lib/workspace-guards.ts"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5a-slice4-condition-builder.test.tsx": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:`${dir}${name}`",
+        "unresolved-read:fileURLToPath(new URL(rel, import.meta.url))"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5a-slice5-overlays.test.tsx": {
+      "count": 6,
+      "targets": [
+        "apps/studio/src/components/FlowCanvas.tsx",
+        "apps/studio/src/components/FlowsStudioWorkspace.tsx",
+        "apps/studio/src/components/NodeInspector.tsx",
+        "apps/studio/src/components/ServerAuditSection.tsx",
+        "apps/studio/src/lib/check-report.ts",
+        "apps/studio/src/lib/classify-step.ts"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5b-forms-chat-connect.test.tsx": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:`${root}${file}`"
+      ]
+    },
+    "apps/studio/src/lib/__tests__/wave5c-code-shadow-import.test.tsx": {
+      "count": 16,
+      "targets": [
+        "apps/studio/src/components/CodeNodeEditor.tsx",
+        "apps/studio/src/components/HiddenValueParts.tsx",
+        "apps/studio/src/components/ImportFlowModal.tsx",
+        "apps/studio/src/components/JsonTreeDiff.tsx",
+        "apps/studio/src/components/PastRunsComparisonPanel.tsx",
+        "apps/studio/src/components/ProvenanceDrawer.tsx",
+        "apps/studio/src/components/TriggerTesterModal.tsx",
+        "apps/studio/src/components/use-dialog-focus-trap.ts",
+        "apps/studio/src/lib/code-editor-utils.ts",
+        "apps/studio/src/lib/hidden-test-values.ts",
+        "apps/studio/src/lib/import-flow.ts",
+        "apps/studio/src/lib/json-tree-diff.ts",
+        "apps/studio/src/lib/local-time.ts",
+        "apps/studio/src/lib/trigger-tester.ts",
+        "apps/studio/src/lib/wave5c-api.ts",
+        "unresolved-read:join(root, file)"
+      ]
+    },
+    "packages/cli/test/cli.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:output"
+      ]
+    },
+    "packages/config/test/agent-loop.test.mjs": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:helper-call:initKernel",
+        "unresolved-read:resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', wasmTarget, 'release"
+      ]
+    },
+    "packages/config/test/liquid-translator.test.mjs": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:dynamic-module-load",
+        "unresolved-read:dynamic-module-load#2"
+      ]
+    },
+    "packages/config/test/n8n-import-v2.test.mjs": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:dynamic-module-load"
+      ]
+    },
+    "packages/config/test/shopify-flow-import.test.mjs": {
+      "count": 10,
+      "targets": [
+        "unresolved-read:dynamic-module-load",
+        "unresolved-read:dynamic-module-load#10",
+        "unresolved-read:dynamic-module-load#2",
+        "unresolved-read:dynamic-module-load#3",
+        "unresolved-read:dynamic-module-load#4",
+        "unresolved-read:dynamic-module-load#5",
+        "unresolved-read:dynamic-module-load#6",
+        "unresolved-read:dynamic-module-load#7",
+        "unresolved-read:dynamic-module-load#8",
+        "unresolved-read:dynamic-module-load#9"
+      ]
+    },
+    "packages/config/test/wave4-fixtures.mjs": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:helper-call:initKernel",
+        "unresolved-read:resolve(repoRoot, process.env.CARGO_TARGET_DIR ?? 'target', wasmTarget, 'release"
+      ]
+    },
+    "packages/db/test/rls.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:path.join(sqlDir, file)"
+      ]
+    },
+    "packages/extensions/test/templates.test.ts": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:new URL(file, examples)",
+        "unresolved-read:new URL(file, packaged)"
+      ]
+    },
+    "packages/kernel-wasm/test/kernel-wasm.test.mjs": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:helper-call:loadKernel",
+        "unresolved-read:helper-call:loadKernel#2",
+        "unresolved-read:wasm"
+      ]
+    },
+    "packages/kernel-wasm/test/trap-recovery.test.mjs": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:helper-call:initKernel",
+        "unresolved-read:helper-call:loadKernel"
+      ]
+    },
+    "scripts/check-invariants.test.mjs": {
+      "count": 4,
+      "targets": [
+        "unresolved-read:helper-call:checkSqlMultiTenancyAndCredentials",
+        "unresolved-read:helper-call:checkSqlMultiTenancyAndCredentials#2",
+        "unresolved-read:helper-call:checkSqlMultiTenancyAndCredentials#3",
+        "unresolved-read:helper-call:checkSqlMultiTenancyAndCredentials#4"
+      ]
+    },
+    "scripts/check-source-grep-tests.test.mjs": {
+      "count": 9,
+      "targets": [
+        "scripts/check-source-grep-tests.mjs",
+        "unresolved-read:HOST_TS_PATH",
+        "unresolved-read:bPath",
+        "unresolved-read:bPath#2",
+        "unresolved-read:helper-call:loadBaseline",
+        "unresolved-read:helper-call:loadBaseline#2",
+        "unresolved-read:invFile",
+        "unresolved-read:trustedBasePath",
+        "unresolved-read:trustedBasePath#2"
+      ]
+    }
+  }
+}

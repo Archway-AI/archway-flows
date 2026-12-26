@@ -99,6 +99,51 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
       - run: pnpm -r typecheck
+      - name: Check source-grep test ratchet
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          RATCHET_TMP=""
+          trap '[ -n "$RATCHET_TMP" ] && rm -rf "$RATCHET_TMP"' EXIT
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "FAIL: pull_request event has invalid or missing 40-hex BASE_SHA: '${BASE_SHA}'" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            fi
+            BASE_BASELINE_TREE="$(git ls-tree "${BASE_SHA}" -- scripts/source-grep-ratchet-baseline.json)"
+            BASE_SCANNER_TREE="$(git ls-tree "${BASE_SHA}" -- scripts/check-source-grep-tests.mjs)"
+            if [ -n "$BASE_BASELINE_TREE" ]; then
+              if [ -z "$BASE_SCANNER_TREE" ]; then
+                echo "FAIL: trusted base commit ${BASE_SHA} has scripts/source-grep-ratchet-baseline.json without scripts/check-source-grep-tests.mjs" >&2
+                exit 1
+              fi
+              RATCHET_TMP="$(mktemp -d "${RUNNER_TEMP}/source-grep-ratchet.XXXXXX")"
+              git show "${BASE_SHA}:scripts/source-grep-ratchet-baseline.json" > "$RATCHET_TMP/base-source-grep-baseline.json"
+              git show "${BASE_SHA}:scripts/check-source-grep-tests.mjs" > "$RATCHET_TMP/base-check-source-grep-tests.mjs"
+              node "$RATCHET_TMP/base-check-source-grep-tests.mjs" --root . --baseline scripts/source-grep-ratchet-baseline.json --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+              node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+            else
+              echo "Bootstrap PR: scripts/source-grep-ratchet-baseline.json not yet present on base commit ${BASE_SHA}; asserting exact AST bootstrap bounds."
+              node -e '
+                const fs = require("node:fs");
+                const b = JSON.parse(fs.readFileSync("scripts/source-grep-ratchet-baseline.json", "utf8"));
+                if (b.maxTotalFiles > 24 || b.maxTotalLeads > 118 || b.maxEstateAuditInlineFiles > 5) {
+                  console.error("FAIL: bootstrap baseline exceeds expected AST bounds (files<=24, leads<=118, inline<=5):", b.maxTotalFiles, b.maxTotalLeads, b.maxEstateAuditInlineFiles);
+                  process.exit(1);
+                }
+              '
+              node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json
+            fi
+          else
+            node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json
+          fi
+          node --test scripts/check-source-grep-tests.test.mjs
       - name: Run Postgres 18 FORCE RLS and workspace tests
         env:
           FLOWS_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
