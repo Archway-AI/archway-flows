@@ -204,7 +204,16 @@ async function fixture(currency = 'USD') {
       expect(tenant).toBe(tenantId);
       expect(scope.isolationLevel).toBe('repeatable_read');
       if (!pool) return run();
-      return runWithTenantScope(pool, tenant, () => run(), {
+      return runWithTenantScope(pool, tenant, async (client) => {
+        const { rows } = await client.query(
+          `SELECT current_user AS role, current_setting('transaction_read_only') AS read_only,
+                  current_setting('transaction_isolation') AS isolation, subs.current_tenant_id() AS tenant`,
+        );
+        expect(rows).toEqual([{
+          role: 'sub_app', read_only: 'on', isolation: 'repeatable read', tenant,
+        }]);
+        return run();
+      }, {
         role: 'sub_app', readOnly: true, isolationLevel: scope.isolationLevel,
       });
     },
@@ -278,6 +287,14 @@ function connect(app, tenantId, args, { serverEnabled = true, grantEnabled = tru
   });
   const read = (name = review, input = args) => client.resolveAndCallTool('read', qualified(name), input);
   return { client, grant, calls, read };
+}
+
+function expectDenied(result) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toBeUndefined();
+  expect(result.content).toEqual([
+    { type: 'text', text: 'Unable to complete the read. Check arguments and store access.' },
+  ]);
 }
 
 function checkCatalog(list, expected) {
@@ -391,8 +408,7 @@ it('withholds the balance on an old attempt, wrong contract or failed audit', as
     { contract_id: '01940000-0000-7000-8000-000000004111' },
   ]) {
     const out = (await read(review, { ...args, ...patch })).result;
-    expect(out.isError).toBe(true);
-    expect(out.structuredContent).toBeUndefined();
+    expectDenied(out);
     expect(record).toHaveBeenLastCalledWith(tenantId, expect.objectContaining({ recordCount: 0 }));
   }
   expect(record).toHaveBeenCalledTimes(2);
@@ -402,8 +418,7 @@ it('withholds the balance on an old attempt, wrong contract or failed audit', as
     tenantId,
     expect.objectContaining({ operation: 'mcp.' + review, recordCount: 1 }),
   );
-  expect(out.isError).toBe(true);
-  expect(out.structuredContent).toBeUndefined();
+  expectDenied(out);
 });
 
 if (process.env.REVIEW_PG) {
@@ -411,8 +426,7 @@ if (process.env.REVIEW_PG) {
     const a = await fixture('JPY');
     const b = await fixture('KWD');
     const foreign = (await a.connect().read(review, b.args)).result;
-    expect(foreign.isError).toBe(true);
-    expect(foreign.structuredContent).toBeUndefined();
+    expectDenied(foreign);
     expect((await b.connect().read()).result.structuredContent).toMatchObject({
       currency: 'KWD', charge_id: b.chargeId, amount_due_minor: 3383,
     });
