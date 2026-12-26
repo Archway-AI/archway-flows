@@ -39,6 +39,8 @@ export const PLAIN_STEPS: Readonly<Record<string, PlainStep>> = {
   'subscriptions.review_contract': { name: 'Review a subscription in Connect', text: 'Check the current plan, status, and price through the private store connection.' },
   'subscriptions.review_dunning': { name: 'Review retries in Connect', text: 'Check prior failures and the remaining balance through the private store connection.' },
   'subscriptions.review_attempt': { name: 'Verify a payment in Connect', text: 'Confirm the failed Shopify payment and current charge through the private store connection.' },
+  'subscriptions.review_recovery_balance': { name: 'Review a payment balance', text: 'Check the amount and currency due after Shopify retries run out, without trying another payment.' },
+  'subscriptions.review_recovery_balance_connect': { name: 'Review a payment balance in Connect', text: 'Check the amount and currency due through the private store connection without trying another payment.' },
   'subscriptions.retry_billing': { name: 'Retry payment', text: 'Try charging a subscription again after a failed payment.' },
   'subscriptions.skip_next_charge': { name: 'Skip next charge', text: 'Skip the next charge on a subscription.' },
   'subscriptions.apply_retention_offer': { name: 'Apply retention offer', text: 'Apply an approved offer to keep a subscriber.' },
