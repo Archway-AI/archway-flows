@@ -42,8 +42,12 @@ const recordingPool = (candidateDefinition?: unknown, pinnedSubflowDefinition?: 
       if (sql.includes('INSERT INTO fl_flow_versions')) {
         return { rows: [{ id: params[0], version_num: 1, definition_json: JSON.parse(String(params[3])), content_sha256: params[4] }] };
       }
-      if (pinnedSubflowDefinition && sql.includes('WHERE f.slug=$1 AND v.id=$2')) {
-        return { rows: [{ definition_json: pinnedSubflowDefinition }] };
+      if (pinnedSubflowDefinition && sql.includes('FROM UNNEST($1::text[], $2::text[]) AS u(slug, version_id)')) {
+        const slugs = Array.isArray(params[0]) ? (params[0] as string[]) : [];
+        const versionIds = Array.isArray(params[1]) ? (params[1] as string[]) : [];
+        return {
+          rows: slugs.map((slug, idx) => ({ slug, version_id: versionIds[idx], definition_json: pinnedSubflowDefinition })),
+        };
       }
       if (candidateDefinition && sql.includes('JOIN fl_flow_versions v')) {
         return { rows: [{ flow_id: 'f1', id: 'v1', definition_json: candidateDefinition, version_num: 1, active_version_id: null, active_version_num: null }] };

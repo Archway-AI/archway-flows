@@ -369,21 +369,34 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
        RETURNING key, value_json`,
       [AGENT_CALLBACK_OUTBOX_NAMESPACE],
     );
+    const dedupeKeys: string[] = [];
+    const metadataJsons: string[] = [];
+    const ttls: string[] = [];
     for (const row of expired.rows) {
       const parsed = parseOutboxItem(row.value_json);
       if (!parsed) continue;
+      dedupeKeys.push(parsed.dedupe_key);
+      metadataJsons.push(
+        JSON.stringify({
+          callback_id: parsed.callback_id,
+          run_record_id: parsed.run_record_id,
+          event: parsed.event,
+          failed: true,
+          expired: true,
+          attempts: parsed.attempts,
+          delivery_id: parsed.delivery_id,
+        }),
+      );
+      ttls.push(dedupeTtlInterval(parsed.event));
+    }
+    if (dedupeKeys.length > 0) {
       await client.query(
         `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
-         VALUES ($1,$2,$3,$4,to_timestamp($5::double precision),clock_timestamp() + $6::interval)
+         SELECT $1,$2,u.dedupe_key,u.metadata_json,to_timestamp($3::double precision),clock_timestamp() + u.ttl::interval
+         FROM UNNEST($4::text[],$5::jsonb[],$6::text[]) WITH ORDINALITY AS u(dedupe_key,metadata_json,ttl,ord)
+         ORDER BY u.ord
          ON CONFLICT (org_id,scope,dedupe_key) DO NOTHING`,
-        [
-          orgId,
-          AGENT_CALLBACK_DEDUPE_SCOPE,
-          parsed.dedupe_key,
-          JSON.stringify({ callback_id: parsed.callback_id, run_record_id: parsed.run_record_id, event: parsed.event, failed: true, expired: true, attempts: parsed.attempts, delivery_id: parsed.delivery_id }),
-          atSec,
-          dedupeTtlInterval(parsed.event),
-        ],
+        [orgId, AGENT_CALLBACK_DEDUPE_SCOPE, atSec, dedupeKeys, metadataJsons, ttls],
       );
     }
     lastOutboxPurgeSec.set(orgId, atSec);
