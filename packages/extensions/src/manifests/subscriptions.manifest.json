@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -1924,6 +1924,113 @@
       },
       "sideEffects": "none",
       "connectToolName": "archway-subscriptions-reports__subscriptions_recovery_claims"
+    },
+    {
+      "id": "subscriptions.consolidation_status",
+      "title": "Check a Subscription Consolidation",
+      "description": "Read one authorized operation by its server-issued ID. A reserved or unresolved operation must never be retried. Ask the owner to review it. Contract status does not prove renewal payments or deliveries.",
+      "toolOrOperation": "subscriptions_consolidation_status",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "renewals",
+          "retryAllowed"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "reserved",
+              "review_required",
+              "withdrawn",
+              "unchanged",
+              "contracts_combined"
+            ]
+          },
+          "renewals": {
+            "type": "string",
+            "enum": [
+              "not_assessed"
+            ]
+          },
+          "retryAllowed": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          }
+        }
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.consolidation_status_connect",
+      "title": "Check a Subscription Consolidation in Connect",
+      "description": "Read one authorized operation by its server-issued ID. A reserved or unresolved operation must never be retried. Ask the owner to review it. Contract status does not prove renewal payments or deliveries.",
+      "toolOrOperation": "subscriptions_consolidation_status_connect",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "renewals",
+          "retryAllowed"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "reserved",
+              "review_required",
+              "withdrawn",
+              "unchanged",
+              "contracts_combined"
+            ]
+          },
+          "renewals": {
+            "type": "string",
+            "enum": [
+              "not_assessed"
+            ]
+          },
+          "retryAllowed": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          }
+        }
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions__subscriptions_consolidation_status"
     }
   ],
   "actions": [

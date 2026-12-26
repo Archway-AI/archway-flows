@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
 const [subscriptions, connect, flag, ...extra] = process.argv.slice(2);
-if (!subscriptions || !connect || (flag !== undefined && !['--postgres', '--reports', '--reports-postgres'].includes(flag)) || extra.length) {
-  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server> [--postgres|--reports|--reports-postgres]');
+if (!subscriptions || !connect || (flag !== undefined && !['--postgres', '--reports', '--reports-postgres', '--consolidation'].includes(flag)) || extra.length) {
+  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server> [--postgres|--reports|--reports-postgres|--consolidation]');
   process.exit(2);
 }
 const root = import.meta.dirname;
@@ -45,7 +45,7 @@ try {
       TZ: 'UTC',
       SUBSCRIPTIONS_SOURCE: realpathSync(subscriptions),
       CONNECT_SOURCE: realpathSync(connect),
-      REVIEW_SUITE: flag?.startsWith('--reports') ? 'reports' : 'balance',
+      REVIEW_SUITE: flag === '--consolidation' ? 'consolidation' : flag?.startsWith('--reports') ? 'reports' : 'balance',
       REVIEW_SCRATCH: resolve(scratch, 'cache'),
       ...(stop ? { REVIEW_PG: scratch } : {}),
     },

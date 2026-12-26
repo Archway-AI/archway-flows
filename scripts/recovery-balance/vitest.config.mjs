@@ -10,7 +10,11 @@ export default {
   resolve: { alias: { 'subscriptions-src': SUBSCRIPTIONS_SOURCE, 'connect-src': CONNECT_SOURCE } },
   test: {
     environment: 'node',
-    include: [process.env.REVIEW_SUITE === 'reports' ? 'reports.contract.mjs' : 'balance.contract.mjs'],
+    include: [
+      process.env.REVIEW_SUITE === 'consolidation'
+        ? 'consolidation.contract.mjs'
+        : process.env.REVIEW_SUITE === 'reports' ? 'reports.contract.mjs' : 'balance.contract.mjs',
+    ],
     globals: true,
     passWithNoTests: false,
   },

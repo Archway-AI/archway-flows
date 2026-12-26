@@ -54,3 +54,23 @@ The new query is `subscriptions_recovery_claims` for direct calls and `archway-s
 With `{"threshold_minutes":60}`, the PostgreSQL test inserts a pending Shopify reservation, a refused portal reservation and an explicitly simulated portal outcome. Check that the three reservations include exactly one aged item and one simulation. Confirm that the second tenant sees no evidence and a review hold. A missing binding, revoked grant or failed audit must withhold results. The test checks the direct and qualified discovery hashes before consuming the report. An older Connect policy (#195) refuses the explicit read. The earlier Subscriptions descriptor (#377) lacks the simulation field and fails the hash check.
 
 These are reservation counts. Keep request reconciliation separate. Stop for missing evidence, simulations or any review flag. The query cannot confirm recipient delivery or authorize a retry.
+
+## Check a subscription consolidation
+
+Use Flows' Subscriptions manifest 1.6.0 with the Subscriptions aggregate status reader and the Connect policy for explicit status reads. From the Flows checkout, run the following command against the two local source trees.
+
+```sh
+node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --consolidation
+```
+
+Expect 42 checks. The runner uses the Flows registry, Connect federation provider, authenticated Subscriptions `/mcp` endpoint and grant checks in one process. The test supplies a local clock, identities, authority, audit acknowledgements, journal rows and transport. It performs no provider or database calls. The older Connect reporting policy should fail the status admission check. Database isolation, hosted permissions and merchant approvals require separate evidence.
+
+Studio lists **Check consolidation status** and **Check consolidation status in Connect** as lookups. The manifest grants no access. Keep the five preset reads unchanged. The optional read requires all of these conditions.
+
+- The aggregate server `archway-subscriptions` at `/mcp` and the workflow grant both explicitly allow `subscriptions_consolidation_status`. The Flows and Reports profiles cannot expose this lookup.
+- Subscriptions has a status provider and a synchronous binding that accepts the authenticated owner or administrator. Shadow mode disables this lookup.
+- The authority verifies the exact operation, store, organization, workspace, actor and role. It must acknowledge the audit for this access and confirm the same unexpired grant before and after the journal read.
+
+Through Connect, select `archway-subscriptions__subscriptions_consolidation_status`. Pass only the server-issued operation ID, for example `{"operationId":"01950000-0000-7000-8000-000000000034"}`. Never provide tenant, approval or payment details.
+
+The result may be `reserved`, `review_required`, `withdrawn`, `unchanged` or `contracts_combined`. For an unresolved or unavailable result, stop and ask the owner to review it. Every result keeps `retryAllowed` false and `renewals` at `not_assessed`. No outcome confirms payment or delivery, authorizes a retry or changes a subscription.

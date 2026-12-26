@@ -38,15 +38,16 @@ test('pins both reporting paths to wire discovery and preserves every previous S
   }
   assert.equal(ids.size, 6);
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.5.0');
+  assert.equal(current.version, '1.6.0');
+  const earlier = current.queries.filter(q => !['subscriptions.consolidation_status', 'subscriptions.consolidation_status_connect'].includes(q.id));
   const newIds = new Set(['subscriptions.recovery_claims', 'subscriptions.recovery_claims_connect']);
   const previous = validateExtensionManifest({
-    ...current, version: '1.4.0', queries: current.queries.filter(q => !newIds.has(q.id)),
+    ...current, version: '1.4.0', queries: earlier.filter(q => !newIds.has(q.id)),
   });
   assert.ok(previous.ok);
   assert.equal(previous.manifest_sha256, '62fcd7f1966cf4d540187f851450e4cd07a71849d52623bcdb6fff6d77771231');
   const prior = validateExtensionManifest({
-    ...current, version: '1.3.0', queries: current.queries.filter(q => !ids.has(q.id)),
+    ...current, version: '1.3.0', queries: earlier.filter(q => !ids.has(q.id)),
   });
   assert.ok(prior.ok);
   assert.equal(prior.manifest_sha256, 'b435421f9c6ff2a2ea25b7f92d2f49e7f0525aeea9a2b303327a7e5cd2a33076');
