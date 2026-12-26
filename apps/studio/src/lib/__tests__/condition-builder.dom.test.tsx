@@ -706,7 +706,7 @@ describe('the unknown type row', () => {
 describe('shipped templates', () => {
   const files = readdirSync(TEMPLATE_ROOT).filter(name => name.endsWith('.flow.json')).sort();
 
-  it('opens, switches views and closes all 37 conditions without writing a byte', async () => {
+  it('opens, switches views and closes all 38 conditions without writing a byte', async () => {
     let seen = 0;
     let builderShaped = 0;
     let fallback = 0;
@@ -733,8 +733,8 @@ describe('shipped templates', () => {
         expect(onChange, `${name} ${site.nodeId}`).not.toHaveBeenCalled();
       }
     }
-    expect(seen).toBe(37);
-    expect(builderShaped).toBe(32);
+    expect(seen).toBe(38);
+    expect(builderShaped).toBe(33);
     expect(fallback).toBe(5);
   });
 });

@@ -97,11 +97,11 @@ describe('shipped templates', () => {
     });
   }
 
-  it('fits 32 of the 37 shipped conditions in the builder and sends 5 to the fallback', () => {
+  it('fits 33 of the 38 shipped conditions in the builder and sends 5 to the fallback', () => {
     const sites = loadTemplates(TEMPLATE_DIRS[0]).flatMap(({ flow }) => enumerateConditionSites(flow));
     const kinds = sites.map(site => classifyCondition(site.value).kind);
-    expect(sites).toHaveLength(37);
-    expect(kinds.filter(kind => kind === 'builder')).toHaveLength(32);
+    expect(sites).toHaveLength(38);
+    expect(kinds.filter(kind => kind === 'builder')).toHaveLength(33);
     expect(kinds.filter(kind => kind === 'fallback')).toHaveLength(5);
   });
 

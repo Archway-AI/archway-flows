@@ -389,6 +389,27 @@ test('retry eligibility is checked before approval and again before the governed
   }
 });
 
+test('exhaustion on a paused contract routes to review without approval or a charge', async () => {
+  const flow = getFlowTemplate('subscriptions-dunning-recovery')!.definition;
+  const event = flow.pinData?.on_event;
+  const current = flow.pinData?.refresh_contract;
+  const balance = flow.pinData?.refresh_balance;
+  assert.ok(isObject(event) && isObject(event.properties) && isObject(current) && isObject(balance));
+  const contract = { ...current, status: 'paused' };
+  const check = flow.nodes.find(n => n.id === 'check_due')!;
+  for (const recovered of [false, true]) {
+    const state = recovered ? { ...balance, dunning_status: 'recovered' } : balance;
+    const decision = runCodeNode(check, { event: event.properties, contract, balance: state });
+    assert.deepEqual(decision, recovered ? { valid: false } : { valid: false, pausedReview: true });
+    const run = await simulateFlowDryRun(flow, { pinData: {
+      refresh_contract: contract, refresh_balance: state, check_due: recovered ? { valid: false } : { valid: false, pausedReview: true },
+    } });
+    assert.ok(run.ok, run.error);
+    assert.equal(run.steps.some(s => s.nodeId === 'notify_paused'), !recovered);
+    assert.equal(run.steps.some(s => s.nodeId === 'approve_retry' || s.nodeId === 'retry_billing'), false);
+  }
+});
+
 test('a USD win-back stops on reactivation or another currency', async () => {
   const flow = getFlowTemplate('subscriptions-churn-save')!.definition;
   const contract = flow.pinData?.get_contract;

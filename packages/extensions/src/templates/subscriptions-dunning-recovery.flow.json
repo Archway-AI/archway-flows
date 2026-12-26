@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-dunning-recovery",
   "title": "Review a failed subscription payment",
-  "description": "After 24 hours, request approval only for an exhausted insufficient-funds retry with a matching unpaid balance. Recheck before retrying. Alert billing if approval expires or is declined.",
+  "description": "Check the latest contract and unpaid balance after 24 hours. Route paused subscriptions with exhausted retries to billing review. For an active subscription, require approval and recheck before retrying. Only matching insufficient-funds cases qualify.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -36,9 +36,12 @@
       "id": "contract_active",
       "type": "branch",
       "condition": {
-        "op": "eq",
+        "op": "in",
         "path": "steps.refresh_contract.output.status",
-        "value": "active"
+        "values": [
+          "active",
+          "paused"
+        ]
       }
     },
     {
@@ -58,7 +61,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id && c.status === 'active' &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0;\nreturn { valid };",
+      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0;\nif (valid && c.status === 'paused') return { valid: false, pausedReview: true };\nreturn { valid: valid && c.status === 'active' };",
       "input": {
         "event": {
           "$expr": "trigger.properties"
@@ -216,6 +219,31 @@
       "idempotencyKey": {
         "$expr": "concat('notify_declined:', trigger.event_id)"
       }
+    },
+    {
+      "id": "paused_review",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.check_due.output.pausedReview",
+        "value": true
+      }
+    },
+    {
+      "id": "notify_paused",
+      "type": "connect_tool",
+      "tool": "slack_postMessage",
+      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "sideEffects": "idempotent",
+      "args": {
+        "channel": "#ops-billing",
+        "text": {
+          "$expr": "concat('Review paused contract ', steps.refresh_contract.output.contract_id, '. Payment retries are exhausted. No charge was requested. Check the balance and customer instructions before taking action.')"
+        }
+      },
+      "idempotencyKey": {
+        "$expr": "concat('notify_paused:', trigger.event_id)"
+      }
     }
   ],
   "edges": [
@@ -288,6 +316,16 @@
       "from": "approve_retry",
       "port": "expired",
       "to": "notify_declined"
+    },
+    {
+      "from": "eligible",
+      "port": "false",
+      "to": "paused_review"
+    },
+    {
+      "from": "paused_review",
+      "port": "true",
+      "to": "notify_paused"
     }
   ],
   "pinData": {
@@ -401,6 +439,14 @@
       "still_due": {
         "x": 3520,
         "y": 200
+      },
+      "paused_review": {
+        "x": 2240,
+        "y": 600
+      },
+      "notify_paused": {
+        "x": 2560,
+        "y": 600
       }
     }
   }
