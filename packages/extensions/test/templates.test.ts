@@ -49,8 +49,8 @@ const routes: Record<string, string[]> = {
     'order_paid', 'wait', 'commerce_get_order', 'branch', 'helpdesk_add_internal_note',
   ],
   'subscriptions-dunning-recovery': [
-    'billing_attempt_failed', 'wait', 'subscriptions_get_contract', 'branch', 'subscriptions_check_recovery_attempt',
-    'code', 'branch', 'approval', 'subscriptions_get_contract', 'subscriptions_check_recovery_attempt',
+    'billing_attempt_failed', 'wait', 'archway-subscriptions-flows__subscriptions_get_contract', 'branch', 'archway-subscriptions-flows__subscriptions_check_recovery_attempt',
+    'code', 'branch', 'approval', 'archway-subscriptions-flows__subscriptions_get_contract', 'archway-subscriptions-flows__subscriptions_check_recovery_attempt',
     'code', 'branch', 'subscriptions_retry_billing',
   ],
   'subscriptions-churn-save': [
@@ -372,7 +372,7 @@ test('retry eligibility is checked before approval and again before the governed
   for (const id of ['refresh_balance', 'confirm_balance']) {
     const lookup = flow.nodes.find(n => n.id === id)!;
     assert.equal(lookup.type, 'refresh_entity');
-    assert.equal(lookup.tool, 'subscriptions_check_recovery_attempt');
+    assert.equal(lookup.tool, 'archway-subscriptions-flows__subscriptions_check_recovery_attempt');
     assert.deepEqual(lookup.args, {
       contract_id: { $expr: 'trigger.properties.contract_id' },
       billing_attempt_id: { $expr: 'trigger.properties.billing_attempt_id' },

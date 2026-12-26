@@ -23,8 +23,8 @@
     {
       "id": "refresh_contract",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_contract",
-      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "tool": "archway-subscriptions-flows__subscriptions_get_contract",
+      "schemaHash": "sha256:0eeb8bfbbff142e50a20754eaeadb9c35c24fa53064d2ec6ec838db0ddc71aa8",
       "sideEffects": "none",
       "args": {
         "contract_id": {
@@ -47,8 +47,8 @@
     {
       "id": "refresh_balance",
       "type": "refresh_entity",
-      "tool": "subscriptions_check_recovery_attempt",
-      "schemaHash": "sha256:24743e57c0ad4564a49edf2496260a818dd117554f2ef96f3f8c1c97eb4e697d",
+      "tool": "archway-subscriptions-flows__subscriptions_check_recovery_attempt",
+      "schemaHash": "sha256:a60149f0188b4ec9f7aa50b52ad1decb8f76f9de22ffc3a71c6a4eb489d56aa3",
       "sideEffects": "none",
       "args": {
         "contract_id": {
@@ -153,8 +153,8 @@
     {
       "id": "confirm_contract",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_contract",
-      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "tool": "archway-subscriptions-flows__subscriptions_get_contract",
+      "schemaHash": "sha256:0eeb8bfbbff142e50a20754eaeadb9c35c24fa53064d2ec6ec838db0ddc71aa8",
       "sideEffects": "none",
       "args": {
         "contract_id": {
@@ -165,8 +165,8 @@
     {
       "id": "confirm_balance",
       "type": "refresh_entity",
-      "tool": "subscriptions_check_recovery_attempt",
-      "schemaHash": "sha256:24743e57c0ad4564a49edf2496260a818dd117554f2ef96f3f8c1c97eb4e697d",
+      "tool": "archway-subscriptions-flows__subscriptions_check_recovery_attempt",
+      "schemaHash": "sha256:a60149f0188b4ec9f7aa50b52ad1decb8f76f9de22ffc3a71c6a4eb489d56aa3",
       "sideEffects": "none",
       "args": {
         "contract_id": {
