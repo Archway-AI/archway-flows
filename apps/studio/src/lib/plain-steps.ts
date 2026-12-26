@@ -47,6 +47,8 @@ export const PLAIN_STEPS: Readonly<Record<string, PlainStep>> = {
   'subscriptions.email_health_connect': { name: 'Review subscription emails in Connect', text: 'Check notification issues and overdue gifts through the store connection.' },
   'subscriptions.review_recovery_balance': { name: 'Review a payment balance', text: 'Check the amount and currency due after Shopify retries run out, without trying another payment.' },
   'subscriptions.review_recovery_balance_connect': { name: 'Review a payment balance in Connect', text: 'Check the amount and currency due through the private store connection without trying another payment.' },
+  'subscriptions.consolidation_status': { name: 'Check consolidation status', text: 'See whether subscriptions were combined. Ask the owner to review a pending request and never retry it.' },
+  'subscriptions.consolidation_status_connect': { name: 'Check consolidation status in Connect', text: 'Use the store connection to check a consolidation. This lookup cannot confirm payments or deliveries.' },
   'subscriptions.retry_billing': { name: 'Retry payment', text: 'Try charging a subscription again after a failed payment.' },
   'subscriptions.skip_next_charge': { name: 'Skip next charge', text: 'Skip the next charge on a subscription.' },
   'subscriptions.apply_retention_offer': { name: 'Apply retention offer', text: 'Apply an approved offer to keep a subscriber.' },

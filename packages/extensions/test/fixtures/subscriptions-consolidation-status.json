@@ -1,0 +1,57 @@
+{
+  "name": "subscriptions_consolidation_status",
+  "title": "Check a Subscription Consolidation",
+  "description": "Read one authorized operation by its server-issued ID. A reserved or unresolved operation must never be retried. Ask the owner to review it. Contract status does not prove renewal payments or deliveries.",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "operationId"
+    ],
+    "properties": {
+      "operationId": {
+        "type": "string",
+        "format": "uuid"
+      }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "status",
+      "renewals",
+      "retryAllowed"
+    ],
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": [
+          "reserved",
+          "review_required",
+          "withdrawn",
+          "unchanged",
+          "contracts_combined"
+        ]
+      },
+      "renewals": {
+        "type": "string",
+        "enum": [
+          "not_assessed"
+        ]
+      },
+      "retryAllowed": {
+        "type": "boolean",
+        "enum": [
+          false
+        ]
+      }
+    }
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": true
+  }
+}

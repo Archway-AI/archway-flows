@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
 const [subscriptions, connect, flag, ...extra] = process.argv.slice(2);
-if (!subscriptions || !connect || (flag !== undefined && !['--postgres', '--reports', '--reports-postgres'].includes(flag)) || extra.length) {
-  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server> [--postgres|--reports|--reports-postgres]');
+if (!subscriptions || !connect || (flag !== undefined && !['--postgres', '--reports', '--reports-postgres', '--consolidation', '--consolidation-postgres'].includes(flag)) || extra.length) {
+  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server> [--postgres|--reports|--reports-postgres|--consolidation|--consolidation-postgres]');
   process.exit(2);
 }
 const root = import.meta.dirname;
@@ -30,7 +30,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.once(signal, () => { process.exitCode = 1; });
 }
 try {
-  if (flag === '--postgres' || flag === '--reports-postgres') {
+  if (flag?.endsWith('-postgres')) {
     const { startPostgres } = await import('./postgres.mjs');
     stop = startPostgres(scratch);
   }
@@ -45,7 +45,7 @@ try {
       TZ: 'UTC',
       SUBSCRIPTIONS_SOURCE: realpathSync(subscriptions),
       CONNECT_SOURCE: realpathSync(connect),
-      REVIEW_SUITE: flag?.startsWith('--reports') ? 'reports' : 'balance',
+      REVIEW_SUITE: flag?.startsWith('--consolidation') ? 'consolidation' : flag?.startsWith('--reports') ? 'reports' : 'balance',
       REVIEW_SCRATCH: resolve(scratch, 'cache'),
       ...(stop ? { REVIEW_PG: scratch } : {}),
     },
