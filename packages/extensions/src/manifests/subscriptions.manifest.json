@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -720,6 +720,366 @@
         "additionalProperties": false
       },
       "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.review_contract",
+      "title": "Get Contract for Recovery Review",
+      "description": "Fetch a subscription contract by ID.",
+      "toolOrOperation": "subscriptions_review_contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "selling_plan_id": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_id",
+          "status",
+          "selling_plan_id",
+          "amount_cents",
+          "currency"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-flows__subscriptions_get_contract"
+    },
+    {
+      "id": "subscriptions.check_recovery_attempt",
+      "title": "Check Recovery Attempt",
+      "description": "Verify the failed Shopify attempt against the current exhausted obligation before billing review.",
+      "toolOrOperation": "subscriptions_check_recovery_attempt",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "billing_attempt_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "dunning_status": {
+            "type": "string",
+            "enum": [
+              "exhausted"
+            ]
+          },
+          "failed_attempt_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "last_failure_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_due_cents": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attempt_matches": {
+            "type": "boolean"
+          },
+          "charge_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cycle_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attempt_seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "charge_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "contract_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "selling_plan_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "contract_status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ]
+          }
+        },
+        "required": [
+          "contract_id",
+          "dunning_status",
+          "failed_attempt_count",
+          "last_failure_reason_code",
+          "amount_due_cents",
+          "currency",
+          "updated_at",
+          "attempt_matches",
+          "charge_id",
+          "cycle_index",
+          "attempt_seq",
+          "charge_version",
+          "contract_version",
+          "selling_plan_id",
+          "contract_status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.review_dunning",
+      "title": "Get Dunning State for Recovery Review",
+      "description": "Fetch live dunning progress, failed attempts and the amount still due for a contract.",
+      "toolOrOperation": "subscriptions_review_dunning",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "contract_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "dunning_status": {
+            "type": "string",
+            "enum": [
+              "none",
+              "retrying",
+              "exhausted",
+              "recovered"
+            ]
+          },
+          "failed_attempt_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_failure_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_due_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "next_retry_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contract_id",
+          "dunning_status",
+          "failed_attempt_count",
+          "last_failure_reason_code",
+          "amount_due_cents",
+          "currency",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-flows__subscriptions_get_dunning_state"
+    },
+    {
+      "id": "subscriptions.review_attempt",
+      "title": "Verify Attempt for Recovery Review",
+      "description": "Verify the failed Shopify attempt against the current exhausted obligation before billing review.",
+      "toolOrOperation": "subscriptions_review_attempt",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "billing_attempt_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "contract_id",
+          "billing_attempt_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "dunning_status": {
+            "type": "string",
+            "enum": [
+              "exhausted"
+            ]
+          },
+          "failed_attempt_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "last_failure_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_due_cents": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attempt_matches": {
+            "type": "boolean"
+          },
+          "charge_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cycle_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attempt_seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "charge_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "contract_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "selling_plan_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "contract_status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ]
+          }
+        },
+        "required": [
+          "contract_id",
+          "dunning_status",
+          "failed_attempt_count",
+          "last_failure_reason_code",
+          "amount_due_cents",
+          "currency",
+          "updated_at",
+          "attempt_matches",
+          "charge_id",
+          "cycle_index",
+          "attempt_seq",
+          "charge_version",
+          "contract_version",
+          "selling_plan_id",
+          "contract_status"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-flows__subscriptions_check_recovery_attempt"
     }
   ],
   "actions": [

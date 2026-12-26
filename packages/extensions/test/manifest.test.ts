@@ -54,7 +54,8 @@ test('Campaigns, Convert and Helpdesk register their refresh queries and action 
     for (const trigger of manifest.triggers) assert.equal(trigger.id, `${manifest.appSlug}.${trigger.eventName}`);
     for (const tool of [...manifest.queries, ...manifest.actions]) {
       assert.equal(tool.toolOrOperation, tool.id.replace('.', '_'));
-      assert.equal(tools[tool.toolOrOperation]?.extensionId, tool.id);
+      const name = 'connectToolName' in tool && typeof tool.connectToolName === 'string' ? tool.connectToolName : tool.toolOrOperation;
+      assert.equal(tools[name]?.extensionId, tool.id);
     }
   }
   assert.deepEqual(manifests.flatMap(m => m.actions.map(a => [a.id, a.sideEffects, a.defaultRisk])), [
@@ -129,7 +130,10 @@ test('estate schemas enforce closed objects, ID limits, nonnegative counts and b
           for (const value of [-1, 0.5, 10001]) assert.equal(matchesJsonSchema(value, property), false, key);
         }
         if (key.endsWith('_count')) {
-          assert.ok(matchesJsonSchema(0, property), key);
+          // A verified failed attempt always has at least one failed event.
+          const verified = ['subscriptions.check_recovery_attempt.output', 'subscriptions.review_attempt.output'].includes(owner) && key === 'failed_attempt_count';
+          assert.equal(matchesJsonSchema(0, property), !verified, key);
+          assert.ok(matchesJsonSchema(1, property), key);
           for (const value of [-1, 0.5]) assert.equal(matchesJsonSchema(value, property), false, key);
         }
         if (key.endsWith('_id') && ['campaigns', 'convert', 'helpdesk'].includes(app)) {
@@ -388,7 +392,7 @@ test('every estate trigger refreshes live state through a closed read-only query
   const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
   const referenced = new Set<string>();
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
-    assert.match(manifest.version, /^1\.1\.0$/, manifest.appSlug);
+    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.2.0' : '1.1.0', manifest.appSlug);
     for (const trigger of manifest.triggers) {
       const label = `${manifest.appSlug}: ${trigger.id}`;
       assert.equal(typeof trigger.refreshQueryId, 'string', label);
@@ -475,7 +479,7 @@ test('new lifecycle triggers and refresh queries are registered without disturbi
     assert.equal(trigger?.refreshQueryId, refreshQueryId);
   }
   assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.map(m => [m.appSlug, m.triggers.length, m.queries.length, m.actions.length]), [
-    ['commerce', 7, 6, 2], ['subscriptions', 6, 5, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
+    ['commerce', 7, 6, 2], ['subscriptions', 6, 9, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
     ['convert', 5, 4, 3], ['helpdesk', 5, 3, 6], ['crm', 7, 8, 9],
   ]);
   for (const id of [
@@ -703,7 +707,19 @@ test('every tool published on main keeps its schema digest and only new tools ar
   for (const [name, schemaHash] of mainToolDigests) assert.equal(descriptors[name]?.schemaHash, schemaHash, name);
   const published = new Set(mainToolDigests.map(([name]) => name));
   const added = Object.keys(descriptors).filter(name => !published.has(name));
-  assert.equal(added.length, 20);
+  assert.equal(added.length, 24);
+  assert.equal(descriptors.subscriptions_check_recovery_attempt?.schemaHash,
+    'sha256:24743e57c0ad4564a49edf2496260a818dd117554f2ef96f3f8c1c97eb4e697d');
+  // Connect exposes the private reader under this exact server slug.
+  for (const [name, digest] of [
+    ['archway-subscriptions-flows__subscriptions_get_dunning_state', 'sha256:089841fcf05eddbfe883d4cf5cf6c6439e7e0684c6f93a74f593a80b8de1a715'],
+    ['archway-subscriptions-flows__subscriptions_get_contract', 'sha256:0eeb8bfbbff142e50a20754eaeadb9c35c24fa53064d2ec6ec838db0ddc71aa8'],
+    ['archway-subscriptions-flows__subscriptions_check_recovery_attempt', 'sha256:a60149f0188b4ec9f7aa50b52ad1decb8f76f9de22ffc3a71c6a4eb489d56aa3'],
+  ] as const) {
+    assert.ok(added.includes(name));
+    assert.equal(descriptors[name]?.schemaHash, digest);
+    assert.equal(descriptors[name]?.sideEffects, 'none');
+  }
   assert.ok(added.includes('subscriptions_apply_retention_offer_if_unchanged'));
   assert.ok(added.includes('subscriptions_get_contract_health'));
   assert.ok(added.includes('helpdesk_create_ticket_if_no_open'));

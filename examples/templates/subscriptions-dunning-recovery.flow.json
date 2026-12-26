@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-dunning-recovery",
   "title": "Review a failed subscription payment",
-  "description": "Check the latest contract and unpaid balance after 24 hours. Route paused subscriptions with exhausted retries to billing review. For an active subscription, require approval and recheck before retrying. Only matching insufficient-funds cases qualify.",
+  "description": "After 24 hours, verify the failed Shopify attempt and outstanding balance. Route paused contracts to review. For active contracts, require approval and recheck the same charge, cycle and versions before any retry. Only insufficient-funds declines qualify.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -23,8 +23,8 @@
     {
       "id": "refresh_contract",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_contract",
-      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "tool": "archway-subscriptions-flows__subscriptions_get_contract",
+      "schemaHash": "sha256:0eeb8bfbbff142e50a20754eaeadb9c35c24fa53064d2ec6ec838db0ddc71aa8",
       "sideEffects": "none",
       "args": {
         "contract_id": {
@@ -47,12 +47,15 @@
     {
       "id": "refresh_balance",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_dunning_state",
-      "schemaHash": "sha256:8bcda55f697d111cfaa0603a9f8b27085167cdc0d4456c486a9e1408f1053165",
+      "tool": "archway-subscriptions-flows__subscriptions_check_recovery_attempt",
+      "schemaHash": "sha256:a60149f0188b4ec9f7aa50b52ad1decb8f76f9de22ffc3a71c6a4eb489d56aa3",
       "sideEffects": "none",
       "args": {
         "contract_id": {
           "$expr": "trigger.properties.contract_id"
+        },
+        "billing_attempt_id": {
+          "$expr": "trigger.properties.billing_attempt_id"
         }
       }
     },
@@ -61,7 +64,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0;\nif (valid && c.status === 'paused') return { valid: false, pausedReview: true };\nreturn { valid: valid && c.status === 'active' };",
+      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id &&\n  b.attempt_matches === true && typeof b.charge_id === 'string' && b.charge_id.trim().length > 0 &&\n  typeof b.selling_plan_id === 'string' && b.selling_plan_id.length > 0 && b.selling_plan_id === e.selling_plan_id &&\n  b.selling_plan_id === c.selling_plan_id && b.contract_status === c.status &&\n  Number.isSafeInteger(b.cycle_index) && b.cycle_index >= 0 &&\n  Number.isSafeInteger(b.attempt_seq) && b.attempt_seq > 0 &&\n  Number.isSafeInteger(b.charge_version) && b.charge_version > 0 &&\n  Number.isSafeInteger(b.contract_version) && b.contract_version > 0 &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0;\nif (valid && c.status === 'paused') return { valid: false, pausedReview: true };\nreturn { valid: valid && c.status === 'active' };",
       "input": {
         "event": {
           "$expr": "trigger.properties"
@@ -123,14 +126,35 @@
         },
         "currency": {
           "$expr": "steps.refresh_contract.output.currency"
+        },
+        "charge_id": {
+          "$expr": "steps.refresh_balance.output.charge_id"
+        },
+        "cycle_index": {
+          "$expr": "steps.refresh_balance.output.cycle_index"
+        },
+        "attempt_seq": {
+          "$expr": "steps.refresh_balance.output.attempt_seq"
+        },
+        "charge_version": {
+          "$expr": "steps.refresh_balance.output.charge_version"
+        },
+        "contract_version": {
+          "$expr": "steps.refresh_balance.output.contract_version"
+        },
+        "selling_plan_id": {
+          "$expr": "steps.refresh_balance.output.selling_plan_id"
+        },
+        "updated_at": {
+          "$expr": "steps.refresh_balance.output.updated_at"
         }
       }
     },
     {
       "id": "confirm_contract",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_contract",
-      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "tool": "archway-subscriptions-flows__subscriptions_get_contract",
+      "schemaHash": "sha256:0eeb8bfbbff142e50a20754eaeadb9c35c24fa53064d2ec6ec838db0ddc71aa8",
       "sideEffects": "none",
       "args": {
         "contract_id": {
@@ -141,12 +165,15 @@
     {
       "id": "confirm_balance",
       "type": "refresh_entity",
-      "tool": "subscriptions_get_dunning_state",
-      "schemaHash": "sha256:8bcda55f697d111cfaa0603a9f8b27085167cdc0d4456c486a9e1408f1053165",
+      "tool": "archway-subscriptions-flows__subscriptions_check_recovery_attempt",
+      "schemaHash": "sha256:a60149f0188b4ec9f7aa50b52ad1decb8f76f9de22ffc3a71c6a4eb489d56aa3",
       "sideEffects": "none",
       "args": {
         "contract_id": {
           "$expr": "trigger.properties.contract_id"
+        },
+        "billing_attempt_id": {
+          "$expr": "trigger.properties.billing_attempt_id"
         }
       }
     },
@@ -155,7 +182,7 @@
       "type": "code",
       "language": "javascript",
       "sideEffects": "none",
-      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id && c.status === 'active' &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0 && b.updated_at === input.approvedVersion;\nreturn { valid };",
+      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id && c.status === 'active' &&\n  b.attempt_matches === true && typeof b.charge_id === 'string' && b.charge_id.trim().length > 0 &&\n  typeof b.selling_plan_id === 'string' && b.selling_plan_id.length > 0 && b.selling_plan_id === e.selling_plan_id &&\n  b.selling_plan_id === c.selling_plan_id && b.contract_status === c.status &&\n  Number.isSafeInteger(b.cycle_index) && b.cycle_index >= 0 &&\n  Number.isSafeInteger(b.attempt_seq) && b.attempt_seq > 0 &&\n  Number.isSafeInteger(b.charge_version) && b.charge_version > 0 &&\n  Number.isSafeInteger(b.contract_version) && b.contract_version > 0 &&\n  !!input.approved && b.charge_id === input.approved.charge_id && b.cycle_index === input.approved.cycle_index &&\n  b.attempt_seq === input.approved.attempt_seq && b.charge_version === input.approved.charge_version &&\n  b.contract_version === input.approved.contract_version && input.approved.contract_status === 'active' &&\n  input.approved.attempt_matches === true && b.selling_plan_id === input.approved.selling_plan_id &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0 && b.updated_at === input.approved.updated_at;\nreturn { valid };",
       "input": {
         "event": {
           "$expr": "trigger.properties"
@@ -166,8 +193,8 @@
         "balance": {
           "$expr": "steps.confirm_balance.output"
         },
-        "approvedVersion": {
-          "$expr": "steps.refresh_balance.output.updated_at"
+        "approved": {
+          "$expr": "steps.refresh_balance.output"
         }
       }
     },
@@ -357,7 +384,15 @@
       "last_failure_reason_code": "insufficient_funds",
       "amount_due_cents": 2500,
       "currency": "USD",
-      "updated_at": "2026-01-01T00:00:00Z"
+      "updated_at": "2026-01-01T00:00:00Z",
+      "attempt_matches": true,
+      "charge_id": "charge_123",
+      "cycle_index": 1,
+      "attempt_seq": 1,
+      "charge_version": 3,
+      "contract_version": 2,
+      "selling_plan_id": "plan_123",
+      "contract_status": "active"
     },
     "confirm_contract": {
       "contract_id": "contract_123",
@@ -373,7 +408,15 @@
       "last_failure_reason_code": "insufficient_funds",
       "amount_due_cents": 2500,
       "currency": "USD",
-      "updated_at": "2026-01-01T00:00:00Z"
+      "updated_at": "2026-01-01T00:00:00Z",
+      "attempt_matches": true,
+      "charge_id": "charge_123",
+      "cycle_index": 1,
+      "attempt_seq": 1,
+      "charge_version": 3,
+      "contract_version": 2,
+      "selling_plan_id": "plan_123",
+      "contract_status": "active"
     },
     "check_due": {
       "valid": true
