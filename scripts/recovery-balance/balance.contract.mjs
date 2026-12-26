@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { PgControlPlaneRepo } from 'subscriptions-src/packages/store/src/pg-control-plane-repo.ts';
+import { PgPiiAccessAuditRepo } from 'subscriptions-src/packages/store/src/pg-pii-access-audit.ts';
+import { runWithTenantScope } from 'subscriptions-src/packages/store/src/db.ts';
+import { setupDatabase } from './postgres.mjs';
 import {
   MemoryControlPlaneRepo,
   SubscriptionActionService,
@@ -28,11 +33,14 @@ vi.mock('connect-src/lib/connect/base-gate.ts', () => ({
   },
 }));
 
-const tenantId = '01940000-0000-7000-8000-000000004101';
-const contractId = '01940000-0000-7000-8000-000000004103';
-const chargeId = '01940000-0000-7000-8000-000000004104';
+let pool;
+if (process.env.REVIEW_PG) {
+  beforeAll(async () => {
+    pool = await setupDatabase(process.env.REVIEW_PG, process.env.SUBSCRIPTIONS_SOURCE);
+  }, 60000);
+  afterAll(async () => pool?.end());
+}
 const timestamp = '2026-12-01T12:00:00.000Z';
-const args = { contract_id: contractId, billing_attempt_id: 'attempt-2' };
 const attempt = 'subscriptions_check_recovery_attempt';
 const review = 'subscriptions_review_recovery_balance';
 const legacy = ['subscriptions_get_contract', 'subscriptions_get_dunning_state', attempt];
@@ -43,13 +51,29 @@ const preset = getCanaryPreset(slug);
 const registry = createEstateExtensionRegistry().exportConnectToolDescriptors();
 
 async function fixture(currency = 'USD') {
-  const repo = new MemoryControlPlaneRepo();
+  const tenantId = randomUUID();
+  const customerId = randomUUID();
+  const contractId = randomUUID();
+  const chargeId = randomUUID();
+  const args = { contract_id: contractId, billing_attempt_id: 'attempt-2' };
+  if (pool) {
+    await pool.query(
+      `INSERT INTO subs.tenants(id, host_kind, tenant_key, shop_domain, deployment, currency)
+       VALUES ($1, 'shopify', $2, $3, 'fixture', $4)`,
+      [tenantId, 'shop:shopify:fixture:' + tenantId, tenantId + '.myshopify.com', currency],
+    );
+    await pool.query(
+      "INSERT INTO subs.customers(id, tenant_id, external_customer_id) VALUES ($1, $2, 'fixture')",
+      [customerId, tenantId],
+    );
+  }
+  const repo = pool ? new PgControlPlaneRepo({ pool }) : new MemoryControlPlaneRepo();
   const amount = 3383;
   const common = { tenantId, hostKind: 'shopify', currency, createdAt: timestamp };
   await repo.saveSubscription(tenantId, {
     ...common,
     id: contractId,
-    customerId: 'fixture-customer',
+    customerId,
     sellingPlanId: 'plan',
     activeHostContractId: 'gid://shopify/SubscriptionContract/19',
     contractLineage: [],
@@ -102,7 +126,7 @@ async function fixture(currency = 'USD') {
     totalMinor: amount,
   });
   await repo.saveDunningState(tenantId, {
-    id: 'fixture-dunning',
+    id: randomUUID(),
     tenantId,
     chargeId,
     subscriptionId: contractId,
@@ -129,7 +153,7 @@ async function fixture(currency = 'USD') {
     };
     await repo.appendBillingAttempt(tenantId, {
       ...receipt,
-      id: 'start-' + seq,
+      id: randomUUID(),
       eventKind: 'started',
       hostBillingAttemptId: null,
       declineClass: null,
@@ -137,7 +161,7 @@ async function fixture(currency = 'USD') {
     });
     await repo.appendBillingAttempt(tenantId, {
       ...receipt,
-      id: 'failure-' + seq,
+      id: randomUUID(),
       eventKind: 'failed',
       hostBillingAttemptId: 'attempt-' + seq,
       declineClass: failure.lastDeclineClass,
@@ -146,7 +170,7 @@ async function fixture(currency = 'USD') {
   }
 
   const keys = new MemoryApiKeyResolver();
-  const audit = new InMemoryPiiAccessAuditRepo();
+  const audit = pool ? new PgPiiAccessAuditRepo(pool) : new InMemoryPiiAccessAuditRepo();
   const record = vi.spyOn(audit, 'record');
   const readers = [
     { tenantId, keyId: '01940000-0000-7000-8000-000000004115' },
@@ -179,7 +203,19 @@ async function fixture(currency = 'USD') {
     runInTenantReadScope: async (tenant, run, scope) => {
       expect(tenant).toBe(tenantId);
       expect(scope.isolationLevel).toBe('repeatable_read');
-      return run();
+      if (!pool) return run();
+      return runWithTenantScope(pool, tenant, async (client) => {
+        const { rows } = await client.query(
+          `SELECT current_user AS role, current_setting('transaction_read_only') AS read_only,
+                  current_setting('transaction_isolation') AS isolation, subs.current_tenant_id() AS tenant`,
+        );
+        expect(rows).toEqual([{
+          role: 'sub_app', read_only: 'on', isolation: 'repeatable read', tenant,
+        }]);
+        return run();
+      }, {
+        role: 'sub_app', readOnly: true, isolationLevel: scope.isolationLevel,
+      });
     },
   });
   async function direct(viewer, name, input = args) {
@@ -200,10 +236,13 @@ async function fixture(currency = 'USD') {
     expect(response.status).toBe(200);
     return response.json();
   }
-  return { app, record, direct };
+  return {
+    tenantId, contractId, chargeId, args, record, direct,
+    connect: (options) => connect(app, tenantId, args, options),
+  };
 }
 
-function connect(app, { serverEnabled = true, grantEnabled = true, readerEnabled = true } = {}) {
+function connect(app, tenantId, args, { serverEnabled = true, grantEnabled = true, readerEnabled = true } = {}) {
   const server = {
     ...preset,
     slug,
@@ -250,6 +289,14 @@ function connect(app, { serverEnabled = true, grantEnabled = true, readerEnabled
   return { client, grant, calls, read };
 }
 
+function expectDenied(result) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toBeUndefined();
+  expect(result.content).toEqual([
+    { type: 'text', text: 'Unable to complete the read. Check arguments and store access.' },
+  ]);
+}
+
 function checkCatalog(list, expected) {
   expect(list.map((d) => d.name).sort()).toEqual([...expected].sort());
   for (const descriptor of list) {
@@ -261,14 +308,14 @@ function checkCatalog(list, expected) {
 }
 
 it('preserves default discovery and compares each read with both Flows pins', async () => {
-  const { app, direct, record } = await fixture();
+  const { connect, args, contractId, direct, record } = await fixture();
   expect(preset.allowedReadTools).toEqual(legacy);
   expect(preset.allowedWriteTools).toEqual([]);
   checkCatalog((await direct('default-fixture')).result.tools, legacy);
   checkCatalog((await direct('review-fixture')).result.tools, extended);
   expect((await direct('default-fixture', review)).error.code).toBe(-32602);
   expect(record).not.toHaveBeenCalled();
-  const { client, read } = connect(app);
+  const { client, read } = connect();
   checkCatalog(await client.listTools(), extended.map(qualified));
   for (const name of legacy) {
     const input = name === attempt ? args : { contract_id: contractId };
@@ -284,8 +331,8 @@ it.each([
   ['USD', 2],
   ['KWD', 3],
 ])('keeps %s obligations in native units', async (currency, exponent) => {
-  const { app, direct, record } = await fixture(currency);
-  const { read } = connect(app);
+  const { connect, tenantId, contractId, chargeId, direct, record } = await fixture(currency);
+  const { read } = connect();
   const data = (await direct('review-fixture', review)).result.structuredContent;
   expect(data).toMatchObject({
     contract_id: contractId,
@@ -325,8 +372,8 @@ it.each([
   { serverEnabled: true, grantEnabled: false, readerEnabled: true },
   { serverEnabled: true, grantEnabled: true, readerEnabled: false },
 ])('withholds a partially enabled read %j', async (options) => {
-  const { app, record } = await fixture();
-  const { client, read, calls } = connect(app, options);
+  const { connect, record } = await fixture();
+  const { client, read, calls } = connect(options);
   checkCatalog(await client.listTools(), legacy.map(qualified));
   expect((await read()).result?.structuredContent).toBeUndefined();
   expect(calls).toEqual([]);
@@ -336,8 +383,8 @@ it.each([
 it.each(['narrowed', 'expired', 'server restriction'])(
   'rechecks %s permissions after cached discovery',
   async (change) => {
-    const { app } = await fixture();
-    const { client, grant, calls, read } = connect(app);
+    const { connect } = await fixture();
+    const { client, grant, calls, read } = connect();
     checkCatalog(await client.listTools(), extended.map(qualified));
     if (change === 'expired') grant.grantExpiresAtMs = Date.parse(timestamp);
     else if (change === 'narrowed') {
@@ -354,15 +401,14 @@ it.each(['narrowed', 'expired', 'server restriction'])(
 );
 
 it('withholds the balance on an old attempt, wrong contract or failed audit', async () => {
-  const { app, record } = await fixture('KWD');
-  const { read } = connect(app);
+  const { connect, args, tenantId, record } = await fixture('KWD');
+  const { read } = connect();
   for (const patch of [
     { billing_attempt_id: 'attempt-1' },
     { contract_id: '01940000-0000-7000-8000-000000004111' },
   ]) {
     const out = (await read(review, { ...args, ...patch })).result;
-    expect(out.isError).toBe(true);
-    expect(out.structuredContent).toBeUndefined();
+    expectDenied(out);
     expect(record).toHaveBeenLastCalledWith(tenantId, expect.objectContaining({ recordCount: 0 }));
   }
   expect(record).toHaveBeenCalledTimes(2);
@@ -372,6 +418,26 @@ it('withholds the balance on an old attempt, wrong contract or failed audit', as
     tenantId,
     expect.objectContaining({ operation: 'mcp.' + review, recordCount: 1 }),
   );
-  expect(out.isError).toBe(true);
-  expect(out.structuredContent).toBeUndefined();
+  expectDenied(out);
 });
+
+if (process.env.REVIEW_PG) {
+  it('denies another tenant’s real contract and persists separate audit counts', async () => {
+    const a = await fixture('JPY');
+    const b = await fixture('KWD');
+    const foreign = (await a.connect().read(review, b.args)).result;
+    expectDenied(foreign);
+    expect((await b.connect().read()).result.structuredContent).toMatchObject({
+      currency: 'KWD', charge_id: b.chargeId, amount_due_minor: 3383,
+    });
+    const counts = async (tenant) => runWithTenantScope(pool, tenant, async (client) => {
+      const result = await client.query(
+        'SELECT tenant_id, record_count FROM subs.pii_access_audit_log WHERE operation = $1',
+        ['mcp.' + review],
+      );
+      return result.rows;
+    }, { role: 'sub_app', readOnly: true, isolationLevel: 'repeatable_read' });
+    expect(await counts(a.tenantId)).toEqual([{ tenant_id: a.tenantId, record_count: 0 }]);
+    expect(await counts(b.tenantId)).toEqual([{ tenant_id: b.tenantId, record_count: 1 }]);
+  });
+}

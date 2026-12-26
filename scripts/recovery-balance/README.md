@@ -12,10 +12,22 @@ Run from the Flows checkout containing this directory. Use Node 24.11 or newer, 
 node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server
 ```
 
-The two arguments are local paths. The check exercises the source in those directories, so it can also test newer revisions. The runner uses Subscriptions’ installed Vitest, skips dotenv and clears its temporary cache on exit. No network, store configuration, database, credentials, WASM build or CI secrets are required. This is an explicit cross-repository check outside the ordinary Flows test command.
+The two arguments are local paths. The check exercises the source in those directories, so it can also test newer revisions. The default runner uses Subscriptions’ installed Vitest, skips dotenv and clears its temporary cache on exit. No network, store configuration, database, credentials, WASM build or CI secrets are required. This is an explicit cross-repository check outside the ordinary Flows test command.
 
 Expect 15 tests. They compare the direct and prefixed discovery digests with the Flows registry and pass synthetic requests through the Connect provider into the Subscriptions app’s `/mcp/flows` handler. A balance of 3383 minor units stays an integer with exponent 0 for JPY, 2 for USD and 3 for KWD. The old cents read remains available only for two-decimal currencies. The examples check the three default tools, every combination of server policy, grant and viewer opt-in, expiry at the boundary, narrower permissions after discovery, the wrong contract, a stale attempt and a failed audit.
 
 An invalid invocation or missing checkout exits 2. A failed assertion exits nonzero. For a negative control, substitute the previous Connect policy from [#193](https://github.com/Archway-AI/mcp-server/pull/193) in a separate checkout. The new read should fail the policy assertion.
 
-Identity, grants, time, tenant records, audit storage, DNS and HTTP transport are local fixtures. Unexpected engine, global fetch and write calls fail the check. The result covers the read contract only. Hosted authentication, database isolation, approval execution and payment settlement require separate evidence.
+By default identity, grants, time, tenant records, audit storage, DNS and HTTP transport are local fixtures. Unexpected engine, global fetch and write calls fail the check. The result covers the read contract only. Hosted authentication, database isolation, approval execution and payment settlement require separate evidence.
+
+## Optional PostgreSQL 18 replay
+
+Run with an unprivileged OS account and PostgreSQL 18 `initdb` and `pg_ctl` in PATH. The installation must include pgcrypto and pg_trgm. Use Subscriptions [#240 at 0185dc44a](https://github.com/Archway-AI/archway-subscriptions/commit/0185dc44add1e4f4a114224d88466032ab19d757) and Connect [#194](https://github.com/Archway-AI/mcp-server/pull/194) at the revision above to reproduce the database checks.
+
+```sh
+node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --postgres
+```
+
+The runner starts a fresh cluster on a random loopback port. It accepts no database URL. Before applying the Subscriptions SQL files in lexical order it checks the database version and data directory. The test creates synthetic tenants, customers, contracts and payment history. Reads use the application role in a read-only repeatable-read transaction. Audit writes use the PostgreSQL audit repository. The runner stops the cluster and removes its temporary directory on exit.
+
+Expect 16 cases. The additional case attempts to read a second tenant’s existing contract with the first tenant’s grant. It checks a denied response, a successful read by the owner and separate persisted audit counts under row-level security. Both tenants use the same attempt reference. Run without the flag for the original 15 in-memory cases. The identity, approval and network boundaries remain simulated in both modes.
