@@ -3,9 +3,9 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
-const [subscriptions, connect, ...extra] = process.argv.slice(2);
-if (!subscriptions || !connect || extra.length) {
-  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server>');
+const [subscriptions, connect, flag, ...extra] = process.argv.slice(2);
+if (!subscriptions || !connect || (flag !== undefined && flag !== '--postgres') || extra.length) {
+  console.error('Usage: node scripts/recovery-balance/run.mjs <archway-subscriptions> <mcp-server> [--postgres]');
   process.exit(2);
 }
 const root = import.meta.dirname;
@@ -24,10 +24,20 @@ for (const file of [
 
 // Exercise checked-out source. No package fetch, dotenv, inherited store settings or shared test cache.
 const scratch = mkdtempSync(resolve(tmpdir(), 'flows-review-'));
+let stop;
+// Keep signal handling in the parent until the synchronous child returns and cleanup runs.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.once(signal, () => { process.exitCode = 1; });
+}
 try {
+  if (flag === '--postgres') {
+    const { startPostgres } = await import('./postgres.mjs');
+    stop = startPostgres(scratch);
+  }
   const result = spawnSync(process.execPath, [vitest, 'run', '--config', 'vitest.config.mjs'], {
     cwd: root,
     stdio: 'inherit',
+    timeout: 180000,
     env: {
       PATH: process.env.PATH,
       NODE_ENV: 'test',
@@ -35,11 +45,13 @@ try {
       TZ: 'UTC',
       SUBSCRIPTIONS_SOURCE: realpathSync(subscriptions),
       CONNECT_SOURCE: realpathSync(connect),
-      REVIEW_SCRATCH: scratch,
+      REVIEW_SCRATCH: resolve(scratch, 'cache'),
+      ...(stop ? { REVIEW_PG: scratch } : {}),
     },
   });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 } finally {
+  if (stop) stop();
   rmSync(scratch, { recursive: true, force: true });
 }
