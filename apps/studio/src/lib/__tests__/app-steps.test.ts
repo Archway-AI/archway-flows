@@ -58,7 +58,7 @@ describe('App steps', () => {
   it('counts events, lookups and actions for each app and leaves pickers out', () => {
     expect(apps.map(app => `${app.name}: ${stepSummary(app.steps)}`)).toEqual([
       'Commerce: 7 events, 6 lookups, 2 actions',
-      'Subscriptions: 6 events, 15 lookups, 4 actions',
+      'Subscriptions: 6 events, 17 lookups, 4 actions',
       'Reviews: 5 events, 4 lookups, 2 actions',
       'Campaigns: 5 events, 4 lookups, 5 actions',
       'Convert: 5 events, 4 lookups, 3 actions',
@@ -79,6 +79,10 @@ describe('App steps', () => {
     expect(found('hold fulfil')).toEqual([['Commerce', ['Hold fulfillment']]]);
     expect(found('billing attempt')).toEqual([['Subscriptions', ['Payment failed']]]);
     expect(found('help desk', 'lookup')).toEqual([['Help Desk', ['Get ticket', 'Get customer history', 'Get ticket deadline']]]);
+    expect(found('recovery email reservations', 'lookup')).toEqual([['Subscriptions', [
+      'Review recovery email reservations', 'Review recovery email reservations in Connect',
+    ]]]);
+    expect(found('recovery email reservations', 'action')).toEqual([]);
     expect(found('no such thing')).toEqual([]);
   });
 

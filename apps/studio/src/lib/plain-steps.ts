@@ -41,6 +41,8 @@ export const PLAIN_STEPS: Readonly<Record<string, PlainStep>> = {
   'subscriptions.review_attempt': { name: 'Verify a payment in Connect', text: 'Confirm the failed Shopify payment and current charge through the private store connection.' },
   'subscriptions.monthly_retention': { name: 'Check monthly revenue retention', text: 'See how much recurring revenue existing subscriptions kept in one currency for a completed month.' },
   'subscriptions.monthly_retention_connect': { name: 'Check monthly revenue retention in Connect', text: 'Use the store connection to compare recurring revenue before and after losses and upgrades.' },
+  'subscriptions.recovery_claims': { name: 'Review recovery email reservations', text: 'Find pending, refused or simulated recovery messages without sending another email.' },
+  'subscriptions.recovery_claims_connect': { name: 'Review recovery email reservations in Connect', text: 'Use the store connection to check which payment reminders still need review.' },
   'subscriptions.email_health': { name: 'Review subscription emails', text: 'Find notifications and gift emails that need attention without sending messages.' },
   'subscriptions.email_health_connect': { name: 'Review subscription emails in Connect', text: 'Check notification issues and overdue gifts through the store connection.' },
   'subscriptions.review_recovery_balance': { name: 'Review a payment balance', text: 'Check the amount and currency due after Shopify retries run out, without trying another payment.' },
