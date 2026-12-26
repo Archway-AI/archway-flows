@@ -39,9 +39,11 @@ test('both names pin the recovery balance read and preserve every prior subscrip
   }
   assert.equal(tools[direct + '_connect'], undefined);
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.3.0');
+  assert.equal(current.version, '1.4.0');
+  const reports = new Set(['subscriptions.monthly_retention', 'subscriptions.monthly_retention_connect',
+    'subscriptions.email_health', 'subscriptions.email_health_connect']);
   const prior = validateExtensionManifest({
-    ...current, version: '1.2.0', queries: current.queries.filter(q => !routes.some(([id]) => id === q.id)),
+    ...current, version: '1.2.0', queries: current.queries.filter(q => !reports.has(q.id) && !routes.some(([id]) => id === q.id)),
   });
   assert.ok(prior.ok);
   assert.equal(prior.manifest_sha256, '4566fcb9c2915216fc963adbc9be485b27e322f6f3de2889c37301893eae4e0c');

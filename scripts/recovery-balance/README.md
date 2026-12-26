@@ -31,3 +31,18 @@ node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --p
 The runner starts a fresh cluster on a random loopback port. It accepts no database URL. Before applying the Subscriptions SQL files in lexical order it checks the database version and data directory. The test creates synthetic tenants, customers, contracts and payment history. Reads use the application role in a read-only repeatable-read transaction. Audit writes use the PostgreSQL audit repository. The runner stops the cluster and removes its temporary directory on exit.
 
 Expect 16 cases. The additional case attempts to read a second tenant’s existing contract with the first tenant’s grant. It checks a denied response, a successful read by the owner and separate persisted audit counts under row-level security. Both tenants use the same attempt reference. Run without the flag for the original 15 in-memory cases. The identity, approval and network boundaries remain simulated in both modes.
+
+## Verify the reporting profile separately
+
+Use this branch with [Subscriptions #355](https://github.com/Archway-AI/archway-subscriptions/pull/355) at `4f8340b0b42a5e08d8e1a9f652eedf010ceae2de` and [MCP Server #195](https://github.com/Archway-AI/mcp-server/pull/195) at `28ad950cb942d6c1231d310fcbc4d73ca54b0623`. The earlier balance commands still run the original suite.
+
+```sh
+node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --reports
+node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --reports-postgres
+```
+
+The first command runs eight reporting tests against the real Flows registry, Connect provider and in-process Subscriptions API. The second applies the Subscriptions migrations in a disposable PostgreSQL 18 cluster and adds an audit isolation test with two tenants. It requires the same local binaries and non-root user as the recovery suite. No remote database URL is accepted.
+
+The two readers use a separate `archway-subscriptions-reports` connection. The retained revenue fixture starts at 2,500 KWD minor units and ends at 3,000, so net retention is 12,000 basis points. Guest gift email events remain separate from notifications and queue totals. Server, grant and upstream viewer restrictions must each be sufficient to hide the tool. Failures must withhold results. Replaying with the prior #194 Connect preset should fail because reporting discovery is missing.
+
+These fixtures exercise local routing, exact descriptors, account isolation, evidence and expiry. Hosted authorization, merchant inputs, inbox outcomes and runtime approvals require separate checks.

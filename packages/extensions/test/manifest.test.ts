@@ -127,7 +127,12 @@ test('estate schemas enforce closed objects, ID limits, nonnegative counts and b
         assert.ok(isObject(property));
         if (key.endsWith('_bps')) {
           for (const value of [0, 10000]) assert.ok(matchesJsonSchema(value, property), key);
-          for (const value of [-1, 0.5, 10001]) assert.equal(matchesJsonSchema(value, property), false, key);
+          // Expansion on opening contracts can lift net retention above 100%.
+          const net = key === 'net_retention_bps' && [
+            'subscriptions.monthly_retention.output', 'subscriptions.monthly_retention_connect.output',
+          ].includes(owner);
+          assert.equal(matchesJsonSchema(10001, property), net, key);
+          for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) assert.equal(matchesJsonSchema(value, property), false, key);
         }
         if (key.endsWith('_count')) {
           // A verified failed attempt always has at least one failed event.
@@ -393,7 +398,7 @@ test('every estate trigger refreshes live state through a closed read-only query
   const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
   const referenced = new Set<string>();
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
-    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.3.0' : '1.1.0', manifest.appSlug);
+    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.4.0' : '1.1.0', manifest.appSlug);
     for (const trigger of manifest.triggers) {
       const label = `${manifest.appSlug}: ${trigger.id}`;
       assert.equal(typeof trigger.refreshQueryId, 'string', label);
@@ -480,7 +485,7 @@ test('new lifecycle triggers and refresh queries are registered without disturbi
     assert.equal(trigger?.refreshQueryId, refreshQueryId);
   }
   assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.map(m => [m.appSlug, m.triggers.length, m.queries.length, m.actions.length]), [
-    ['commerce', 7, 6, 2], ['subscriptions', 6, 11, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
+    ['commerce', 7, 6, 2], ['subscriptions', 6, 15, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
     ['convert', 5, 4, 3], ['helpdesk', 5, 3, 6], ['crm', 7, 8, 9],
   ]);
   for (const id of [
@@ -708,7 +713,7 @@ test('every tool published on main keeps its schema digest and only new tools ar
   for (const [name, schemaHash] of mainToolDigests) assert.equal(descriptors[name]?.schemaHash, schemaHash, name);
   const published = new Set(mainToolDigests.map(([name]) => name));
   const added = Object.keys(descriptors).filter(name => !published.has(name));
-  assert.equal(added.length, 26);
+  assert.equal(added.length, 30);
   assert.equal(descriptors.subscriptions_check_recovery_attempt?.schemaHash,
     'sha256:24743e57c0ad4564a49edf2496260a818dd117554f2ef96f3f8c1c97eb4e697d');
   // Connect exposes the private reader under this exact server slug.
