@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-dunning-recovery",
   "title": "Review a failed subscription payment",
-  "description": "Wait 24 hours, check that the subscription is still active, ask for approval to retry the charge, and alert billing in Slack if declined.",
+  "description": "After 24 hours, request approval only for an exhausted insufficient-funds retry with a matching unpaid balance. Recheck before retrying. Alert billing if approval expires or is declined.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -39,6 +39,45 @@
         "op": "eq",
         "path": "steps.refresh_contract.output.status",
         "value": "active"
+      }
+    },
+    {
+      "id": "refresh_balance",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_dunning_state",
+      "schemaHash": "sha256:8bcda55f697d111cfaa0603a9f8b27085167cdc0d4456c486a9e1408f1053165",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "check_due",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id && c.status === 'active' &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0;\nreturn { valid };",
+      "input": {
+        "event": {
+          "$expr": "trigger.properties"
+        },
+        "contract": {
+          "$expr": "steps.refresh_contract.output"
+        },
+        "balance": {
+          "$expr": "steps.refresh_balance.output"
+        }
+      }
+    },
+    {
+      "id": "eligible",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.check_due.output.valid",
+        "value": true
       }
     },
     {
@@ -82,6 +121,60 @@
         "currency": {
           "$expr": "steps.refresh_contract.output.currency"
         }
+      }
+    },
+    {
+      "id": "confirm_contract",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_contract",
+      "schemaHash": "sha256:9f4ee8409ec1982619ff91737de5e6c77041a6401fa8518fbd376451a25c4d4f",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "confirm_balance",
+      "type": "refresh_entity",
+      "tool": "subscriptions_get_dunning_state",
+      "schemaHash": "sha256:8bcda55f697d111cfaa0603a9f8b27085167cdc0d4456c486a9e1408f1053165",
+      "sideEffects": "none",
+      "args": {
+        "contract_id": {
+          "$expr": "trigger.properties.contract_id"
+        }
+      }
+    },
+    {
+      "id": "check_approved_retry",
+      "type": "code",
+      "language": "javascript",
+      "sideEffects": "none",
+      "code": "const { event: e, contract: c, balance: b } = input;\nconst valid = !!e && !!c && !!b && typeof e.contract_id === 'string' && e.contract_id.length > 0 &&\n  typeof e.billing_attempt_id === 'string' && e.billing_attempt_id.trim().length > 0 &&\n  c.contract_id === e.contract_id && b.contract_id === e.contract_id && c.status === 'active' &&\n  b.dunning_status === 'exhausted' && b.next_retry_at === undefined &&\n  e.failure_reason_code === 'insufficient_funds' && b.last_failure_reason_code === e.failure_reason_code &&\n  Number.isSafeInteger(e.attempt_number) && e.attempt_number > 0 && b.failed_attempt_count === e.attempt_number &&\n  Number.isSafeInteger(c.amount_cents) && c.amount_cents > 0 && c.amount_cents === e.amount_cents && b.amount_due_cents === c.amount_cents &&\n  typeof c.currency === 'string' && /^[A-Z]{3}$/.test(c.currency) && b.currency === c.currency && c.currency === e.currency &&\n  typeof b.updated_at === 'string' && b.updated_at.length > 0 && b.updated_at === input.approvedVersion;\nreturn { valid };",
+      "input": {
+        "event": {
+          "$expr": "trigger.properties"
+        },
+        "contract": {
+          "$expr": "steps.confirm_contract.output"
+        },
+        "balance": {
+          "$expr": "steps.confirm_balance.output"
+        },
+        "approvedVersion": {
+          "$expr": "steps.refresh_balance.output.updated_at"
+        }
+      }
+    },
+    {
+      "id": "still_due",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.check_approved_retry.output.valid",
+        "value": true
       }
     },
     {
@@ -144,11 +237,46 @@
     {
       "from": "contract_active",
       "port": "true",
+      "to": "refresh_balance"
+    },
+    {
+      "from": "refresh_balance",
+      "port": "out",
+      "to": "check_due"
+    },
+    {
+      "from": "check_due",
+      "port": "out",
+      "to": "eligible"
+    },
+    {
+      "from": "eligible",
+      "port": "true",
       "to": "approve_retry"
     },
     {
       "from": "approve_retry",
       "port": "approved",
+      "to": "confirm_contract"
+    },
+    {
+      "from": "confirm_contract",
+      "port": "out",
+      "to": "confirm_balance"
+    },
+    {
+      "from": "confirm_balance",
+      "port": "out",
+      "to": "check_approved_retry"
+    },
+    {
+      "from": "check_approved_retry",
+      "port": "out",
+      "to": "still_due"
+    },
+    {
+      "from": "still_due",
+      "port": "true",
       "to": "retry_billing"
     },
     {
@@ -169,7 +297,7 @@
         "contract_id": "contract_123",
         "billing_attempt_id": "attempt_123",
         "attempt_number": 1,
-        "failure_reason_code": "declined",
+        "failure_reason_code": "insufficient_funds",
         "amount_cents": 2500,
         "currency": "USD",
         "status": "active",
@@ -183,6 +311,37 @@
       "selling_plan_id": "plan_123",
       "amount_cents": 2500,
       "currency": "USD"
+    },
+    "refresh_balance": {
+      "contract_id": "contract_123",
+      "dunning_status": "exhausted",
+      "failed_attempt_count": 1,
+      "last_failure_reason_code": "insufficient_funds",
+      "amount_due_cents": 2500,
+      "currency": "USD",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    "confirm_contract": {
+      "contract_id": "contract_123",
+      "status": "active",
+      "selling_plan_id": "plan_123",
+      "amount_cents": 2500,
+      "currency": "USD"
+    },
+    "confirm_balance": {
+      "contract_id": "contract_123",
+      "dunning_status": "exhausted",
+      "failed_attempt_count": 1,
+      "last_failure_reason_code": "insufficient_funds",
+      "amount_due_cents": 2500,
+      "currency": "USD",
+      "updated_at": "2026-01-01T00:00:00Z"
+    },
+    "check_due": {
+      "valid": true
+    },
+    "check_approved_retry": {
+      "valid": true
     }
   },
   "ui": {
@@ -204,16 +363,44 @@
         "y": 200
       },
       "approve_retry": {
-        "x": 1280,
+        "x": 2240,
         "y": 200
       },
       "retry_billing": {
-        "x": 1600,
+        "x": 3840,
         "y": 200
       },
       "notify_declined": {
-        "x": 1600,
+        "x": 2560,
         "y": 400
+      },
+      "refresh_balance": {
+        "x": 1280,
+        "y": 200
+      },
+      "check_due": {
+        "x": 1600,
+        "y": 200
+      },
+      "eligible": {
+        "x": 1920,
+        "y": 200
+      },
+      "confirm_contract": {
+        "x": 2560,
+        "y": 200
+      },
+      "confirm_balance": {
+        "x": 2880,
+        "y": 200
+      },
+      "check_approved_retry": {
+        "x": 3200,
+        "y": 200
+      },
+      "still_due": {
+        "x": 3520,
+        "y": 200
       }
     }
   }

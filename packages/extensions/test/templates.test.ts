@@ -49,7 +49,9 @@ const routes: Record<string, string[]> = {
     'order_paid', 'wait', 'commerce_get_order', 'branch', 'helpdesk_add_internal_note',
   ],
   'subscriptions-dunning-recovery': [
-    'billing_attempt_failed', 'wait', 'subscriptions_get_contract', 'branch', 'approval', 'subscriptions_retry_billing',
+    'billing_attempt_failed', 'wait', 'subscriptions_get_contract', 'branch', 'subscriptions_get_dunning_state',
+    'code', 'branch', 'approval', 'subscriptions_get_contract', 'subscriptions_get_dunning_state',
+    'code', 'branch', 'subscriptions_retry_billing',
   ],
   'subscriptions-churn-save': [
     'subscription_cancelled', 'subscriptions_get_contract', 'branch', 'approval',
@@ -358,6 +360,43 @@ test('only an allowed warehouse code can reach the lookup header', async () => {
     assert.ok(run.ok, run.error);
     assert.equal(run.steps.some(s => s.type === 'http_request'), false);
     assert.equal(run.webhookResponse?.status, 400);
+  }
+});
+
+test('retry eligibility is checked before approval and again before the governed write', async () => {
+  const flow = getFlowTemplate('subscriptions-dunning-recovery')!.definition;
+  const event = flow.pinData?.on_event;
+  const contract = flow.pinData?.refresh_contract;
+  const balance = flow.pinData?.refresh_balance;
+  assert.ok(isObject(event) && isObject(event.properties) && isObject(contract) && isObject(balance));
+  const input = { event: event.properties, contract, balance, approvedVersion: balance.updated_at };
+  for (const id of ['check_due', 'check_approved_retry']) {
+    const node = flow.nodes.find(n => n.id === id)!;
+    assert.deepEqual(runCodeNode(node, input), { valid: true });
+    for (const change of [
+      { dunning_status: 'recovered' }, { dunning_status: 'retrying' }, { next_retry_at: '2026-01-03T00:00:00Z' },
+      { contract_id: 'another' }, { amount_due_cents: 0 }, { amount_due_cents: 2400 }, { currency: 'CAD' },
+      { last_failure_reason_code: 'stolen_card' }, { failed_attempt_count: 2 },
+      ...(id === 'check_approved_retry' ? [{ updated_at: '2026-01-02T00:00:00Z' }] : []),
+    ]) {
+      assert.deepEqual(runCodeNode(node, { ...input, balance: { ...balance, ...change } }), { valid: false });
+    }
+    assert.deepEqual(runCodeNode(node, { ...input, contract: { ...contract, status: 'cancelled' } }), { valid: false });
+    const run = await simulateFlowDryRun(flow, { pinData: { [id]: { valid: false } } });
+    assert.ok(run.ok, run.error);
+    assert.equal(run.steps.some(s => s.nodeId === 'approve_retry'), id === 'check_approved_retry');
+    assert.equal(run.steps.some(s => s.nodeId === 'retry_billing'), false);
+  }
+});
+
+test('a USD win-back stops on reactivation or another currency', async () => {
+  const flow = getFlowTemplate('subscriptions-churn-save')!.definition;
+  const contract = flow.pinData?.get_contract;
+  assert.ok(isObject(contract));
+  for (const change of [{ status: 'active' }, { status: 'paused' }, { currency: 'JPY' }, { currency: 'EUR' }]) {
+    const run = await simulateFlowDryRun(flow, { pinData: { get_contract: { ...contract, ...change } } });
+    assert.ok(run.ok, run.error);
+    assert.deepEqual(run.steps.map(s => s.type), ['query', 'branch']);
   }
 });
 
