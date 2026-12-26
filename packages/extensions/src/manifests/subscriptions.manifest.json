@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -1685,6 +1685,245 @@
       },
       "sideEffects": "none",
       "connectToolName": "archway-subscriptions-reports__subscriptions_email_health"
+    },
+    {
+      "id": "subscriptions.recovery_claims",
+      "title": "Review payment recovery email reservations",
+      "description": "Count recorded branded, Shopify and portal reservations by outcome and age. Simulated outcomes require review. Counts can overlap across channels. Does not cover earlier request events, prove delivery or authorize a retry. Missing evidence requires review.",
+      "toolOrOperation": "subscriptions_recovery_claims",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "threshold_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 525600
+          }
+        },
+        "required": [
+          "threshold_minutes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "threshold_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 525600
+          },
+          "coverage": {
+            "type": "string",
+            "const": "reservations_only"
+          },
+          "has_evidence": {
+            "type": "boolean"
+          },
+          "review_required": {
+            "type": "boolean"
+          },
+          "claims": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "pending": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "unconfirmed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "refused": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "simulated": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "branded_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "shopify_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "portal_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "aged_for_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "oldest_review_minutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "as_of",
+          "threshold_minutes",
+          "coverage",
+          "has_evidence",
+          "review_required",
+          "claims",
+          "pending",
+          "unconfirmed",
+          "refused",
+          "rejected",
+          "simulated",
+          "branded_to_review",
+          "shopify_to_review",
+          "portal_to_review",
+          "aged_for_review",
+          "oldest_review_minutes"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.recovery_claims_connect",
+      "title": "Review payment recovery email reservations in Connect",
+      "description": "Count recorded branded, Shopify and portal reservations by outcome and age. Simulated outcomes require review. Counts can overlap across channels. Does not cover earlier request events, prove delivery or authorize a retry. Missing evidence requires review.",
+      "toolOrOperation": "subscriptions_recovery_claims_connect",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "threshold_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 525600
+          }
+        },
+        "required": [
+          "threshold_minutes"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "threshold_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 525600
+          },
+          "coverage": {
+            "type": "string",
+            "const": "reservations_only"
+          },
+          "has_evidence": {
+            "type": "boolean"
+          },
+          "review_required": {
+            "type": "boolean"
+          },
+          "claims": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "pending": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "unconfirmed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "refused": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "simulated": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "branded_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "shopify_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "portal_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "aged_for_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "oldest_review_minutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "as_of",
+          "threshold_minutes",
+          "coverage",
+          "has_evidence",
+          "review_required",
+          "claims",
+          "pending",
+          "unconfirmed",
+          "refused",
+          "rejected",
+          "simulated",
+          "branded_to_review",
+          "shopify_to_review",
+          "portal_to_review",
+          "aged_for_review",
+          "oldest_review_minutes"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-reports__subscriptions_recovery_claims"
     }
   ],
   "actions": [

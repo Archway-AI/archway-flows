@@ -9,6 +9,8 @@ const descriptors = registry.exportConnectToolDescriptors();
 const prefix = 'archway-subscriptions-reports__';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/subscriptions-reports.json', import.meta.url), 'utf8'));
 const pins = new Map([
+  ['subscriptions_recovery_claims', 'sha256:e1c4bb8b6818c0c848f2f4d47a164a84d97a7f6b77116a4a1d9c9d43707812c1'],
+  [prefix + 'subscriptions_recovery_claims', 'sha256:6594911f0f01d1a1d2f557d6e16ad313ccddb4a7e99281885fbbf15ce7fb1e9f'],
   ['subscriptions_monthly_retention', 'sha256:c803075a3d3024f57835faaaaff4db880889b46a063e964077adf5fbd8741996'],
   ['subscriptions_email_health', 'sha256:f03e539ab0f95711e0618db5b8023027fdcb0aa117375498a7845a8854e28c94'],
   [prefix + 'subscriptions_monthly_retention', 'sha256:4178f7bccdd7adc61681d33678fe52310cba9006af65be79b849d83c22f79b74'],
@@ -34,8 +36,15 @@ test('pins both reporting paths to wire discovery and preserves every previous S
       });
     }
   }
-  assert.equal(ids.size, 4);
+  assert.equal(ids.size, 6);
   const current = registry.getManifest('subscriptions')!;
+  assert.equal(current.version, '1.5.0');
+  const newIds = new Set(['subscriptions.recovery_claims', 'subscriptions.recovery_claims_connect']);
+  const previous = validateExtensionManifest({
+    ...current, version: '1.4.0', queries: current.queries.filter(q => !newIds.has(q.id)),
+  });
+  assert.ok(previous.ok);
+  assert.equal(previous.manifest_sha256, '62fcd7f1966cf4d540187f851450e4cd07a71849d52623bcdb6fff6d77771231');
   const prior = validateExtensionManifest({
     ...current, version: '1.3.0', queries: current.queries.filter(q => !ids.has(q.id)),
   });
@@ -69,6 +78,29 @@ test('keeps tenant identity and raw email details out of reporting inputs and re
     assert.ok(matchesJsonSchema(data, monthly.outputSchema));
     for (const change of [{ gross_retention_bps: 10001 }, { ending_mrr_minor: 1.1 }, { net_retention_bps: Number.MAX_SAFE_INTEGER + 1 }]) {
       assert.equal(matchesJsonSchema({ ...data, ...change }, monthly.outputSchema), false);
+    }
+  }
+});
+
+test('keeps reservation coverage explicit, counts bounded and input tenant-free', () => {
+  for (const ns of ['', prefix]) {
+    const { inputSchema, outputSchema } = descriptors[ns + 'subscriptions_recovery_claims']!;
+    const args = { threshold_minutes: 60 };
+    assert.ok(matchesJsonSchema(args, inputSchema));
+    for (const invalid of [{}, { ...args, tenantId: 'other' }, { ...args, resend: true },
+      ...[0, 1.5, '60', 525601].map(threshold_minutes => ({ threshold_minutes }))]) {
+      assert.equal(matchesJsonSchema(invalid, inputSchema), false);
+    }
+    const report = {
+      ...args, as_of: '2026-11-16T08:00:00Z', coverage: 'reservations_only',
+      has_evidence: true, review_required: true, claims: 2, pending: 1, unconfirmed: 0,
+      refused: 1, rejected: 0, simulated: 0, branded_to_review: 1, shopify_to_review: 1, portal_to_review: 0,
+      aged_for_review: 1, oldest_review_minutes: 60,
+    };
+    assert.ok(matchesJsonSchema(report, outputSchema));
+    for (const change of [{ simulated: -1 }, { claims: 100001 }, { pending: -1 }, { rejected: 0.5 }, { ticket: 'x' },
+      { coverage: 'delivered' }, { review_required: null }, { has_evidence: 'true' }]) {
+      assert.equal(matchesJsonSchema({ ...report, ...change }, outputSchema), false);
     }
   }
 });

@@ -46,12 +46,13 @@ const retention = 'subscriptions_monthly_retention';
 const email = 'subscriptions_email_health';
 const slug = 'archway-subscriptions-reports';
 const names = [retention, email];
+const claims = 'subscriptions_recovery_claims';
 const registry = createEstateExtensionRegistry().exportConnectToolDescriptors();
 const qualified = (name) => slug + '__' + name;
 const month = '2026-11';
 const args = { month, currency: 'KWD' };
 
-async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names } = {}) {
+async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names, claimReader = false } = {}) {
   const tenantId = randomUUID();
   const keyId = randomUUID();
   const contractId = randomUUID();
@@ -72,8 +73,8 @@ async function fixture({ opening = 2500, rejected = 1, serverTools = names, gran
     ] });
   if (pool) {
     await pool.query(
-      `INSERT INTO subs.tenants(id, host_kind, tenant_key, shop_domain, deployment, currency)
-       VALUES ($1,'shopify',$2,$3,'fixture','KWD')`,
+      `INSERT INTO subs.tenants(id, host_kind, tenant_key, shop_domain, deployment, currency, install_state)
+       VALUES ($1,'shopify',$2,$3,'fixture','KWD','active')`,
       [tenantId, 'shop:shopify:fixture:' + tenantId, tenantId + '.myshopify.com'],
     );
     const customer = randomUUID();
@@ -116,7 +117,13 @@ async function fixture({ opening = 2500, rejected = 1, serverTools = names, gran
       },
     },
   );
+  let recoveryClaimReader;
+  if (claimReader) {
+    const { createRecoveryClaimReader } = await import('subscriptions-src/packages/store/src/pg-recovery-claim-report.ts');
+    recoveryClaimReader = createRecoveryClaimReader('true', pool, 'sub_app');
+  }
   const app = createSubscriptionsApp({
+    recoveryClaimReader,
     controlPlaneRepo: repo,
     kernel: unavailable,
     twin: unavailable,
@@ -269,6 +276,60 @@ it('withholds results after viewer reassignment, bad input or an audit outage', 
 });
 
 if (process.env.REVIEW_PG) {
+  const optIn = { viewerTools: [claims], serverTools: [claims], grantTools: [claims], claimReader: true };
+  const query = { threshold_minutes: 60 };
+
+  it('reads only the granted tenant reservations through Connect and rechecks the grant before dispatch', async () => {
+    const a = await fixture(optIn);
+    const b = await fixture(optIn);
+    checkCatalog((await (await a.direct()).json()).result.tools, [claims]);
+    checkCatalog(await a.client.listTools(), [qualified(claims)]);
+    const ticket = randomUUID();
+    for (const [path, code, status, age] of [
+      ['shopify-update-v1', 202, 'unknown', 90],
+      ['portal-update-v1', 200, 'refused', 15],
+      ['portal-update-v1', 200, 'simulated', 2],
+    ]) {
+      const key = (randomUUID() + randomUUID()).replaceAll('-', '');
+      await pool.query(
+        `INSERT INTO subs.api_idempotency_keys
+          (tenant_id,method,path,idempotency_key,request_body_sha256,response_status,response_body,expires_at,created_at)
+         VALUES ($1,'RECOVERY_EMAIL',$2,$3,$3,$4,$5,'infinity',now()-$6*interval '1 minute')`,
+        [a.tenantId, path, key, code, JSON.stringify({ ticket, status }), age],
+      );
+    }
+    const report = (await a.read(claims, query)).result.structuredContent;
+    expect(matchesJsonSchema(report, registry[qualified(claims)].outputSchema)).toBe(true);
+    expect(report).toEqual({
+      ...query, as_of: expect.any(String), coverage: 'reservations_only', claims: 3, has_evidence: true,
+      review_required: true, pending: 1, refused: 1, rejected: 0, unconfirmed: 0, simulated: 1,
+      branded_to_review: 0, shopify_to_review: 1, portal_to_review: 2,
+      aged_for_review: 1, oldest_review_minutes: 90,
+    });
+    expect(JSON.stringify(report)).not.toContain(ticket);
+    expect((await b.read(claims, query)).result.structuredContent).toMatchObject({
+      claims: 0, has_evidence: false, review_required: true,
+    });
+    expect(a.record).toHaveBeenCalledWith(a.tenantId, expect.objectContaining({
+      operation: 'mcp.' + claims, targetId: null, recordCount: 1,
+    }));
+    a.record.mockRejectedValueOnce(new Error('private'));
+    expectDenied((await a.read(claims, query)).result);
+    const count = a.calls.length;
+    a.grant.allowedTools = [];
+    a.grant.grantRevision++;
+    expect((await a.read(claims, query)).result?.structuredContent).toBeUndefined();
+    expect(a.calls).toHaveLength(count);
+  });
+
+  it.each(['viewerTools', 'grantTools', 'serverTools', 'claimReader'])('withholds reservations without %s', async (layer) => {
+    const { client, read, calls, record } = await fixture({ ...optIn, [layer]: layer === 'claimReader' ? false : names });
+    checkCatalog(await client.listTools(), []);
+    expect((await read(claims, query)).result?.structuredContent).toBeUndefined();
+    expect(calls).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+  });
+
   it('separates tenant totals and audit rows through the real application role', async () => {
     const a = await fixture();
     const b = await fixture({ opening: 9012, rejected: 0 });
