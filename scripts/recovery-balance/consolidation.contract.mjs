@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { setupDatabase } from './postgres.mjs';
+import { runWithTenantScope } from 'subscriptions-src/packages/store/src/db.ts';
+import { consolidationPair, holdCycles } from 'subscriptions-src/tests/fixtures/consolidation.ts';
+import { createPgConsolidationStatusProvider } from 'subscriptions-src/apps/api/src/mcp/consolidation-status.ts';
 import { createSubscriptionsApp } from 'subscriptions-src/apps/api/src/app.ts';
 import { MemoryApiKeyResolver } from 'subscriptions-src/apps/api/src/middleware/auth.ts';
 import { MemoryControlPlaneRepo, SubscriptionActionService } from 'subscriptions-src/packages/domain/src/actions/index.ts';
@@ -33,12 +37,14 @@ const defaults = [
 ];
 const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
 
-function fixture({ provider = true, reader = true, role = 'admin', serverTools = [tool], grantTools = [tool] } = {}) {
-  const operationId = randomUUID();
+function fixture({
+  provider = true, reader = true, role = 'admin', serverTools = [tool], grantTools = [tool],
+  operationId = randomUUID(), journal,
+} = {}) {
   const tenantId = randomUUID();
   const principal = {
     tenantId, actorKind: 'agent', actorId: 'api_key:' + randomUUID(), role,
-    baseOrgId: 'org-local', baseWorkspaceId: 'ws-local', canProposeWrites: false,
+    baseOrgId: 'org-local', baseWorkspaceId: randomUUID(), canProposeWrites: false,
   };
   const request = {
     tenantId, operationId, purpose: 'inspect_consolidation', role, actorKind: principal.actorKind,
@@ -49,13 +55,14 @@ function fixture({ provider = true, reader = true, role = 'admin', serverTools =
     issuedMs: Date.parse('2026-12-01T12:00:00Z'), expiresMs: Date.parse('2026-12-01T12:05:00Z'), revoked: false,
   };
   const state = { now: access.issuedMs, bound: true, outcome: 'held', dispatch: true, connected: true };
-  // Stand in for the installation’s authority, audit storage and one local journal row.
+  // Authority and audit are local fixtures. The PostgreSQL cases replace the journal.
   // The actual status reader validates scope, expiry, audit and grant continuity.
   const authority = {
     grant: vi.fn(async (scope) => isDeepStrictEqual(scope, request) ? { ...access } : null),
     audit: vi.fn(async ({ auditId }) => ({ auditId, committed: true })),
     status: vi.fn(async (grant) => isDeepStrictEqual(grant, access) ? state.outcome : null),
   };
+  const statusProvider = journal ? createPgConsolidationStatusProvider(journal, authority) : authority;
   const keys = new MemoryApiKeyResolver();
   keys.register('fixture', principal);
   const repo = new MemoryControlPlaneRepo();
@@ -67,7 +74,7 @@ function fixture({ provider = true, reader = true, role = 'admin', serverTools =
     actionService: new SubscriptionActionService({ repo, kernel: unavailable }),
     apiKeyResolver: keys,
     now: () => new Date(state.now),
-    consolidationStatus: provider ? authority : undefined,
+    consolidationStatus: provider ? statusProvider : undefined,
     consolidationStatusReader: typeof reader === 'function' ? reader :
       reader ? (p) => state.bound && isDeepStrictEqual(p, principal) : undefined,
   });
@@ -302,3 +309,78 @@ it('does not reuse a successful result or its audit after the operation grant is
   expect(authority.status).toHaveBeenCalledOnce();
   expect(authority.audit).toHaveBeenCalledOnce();
 });
+
+if (process.env.REVIEW_PG) {
+  let pool;
+  beforeAll(async () => {
+    pool = await setupDatabase(process.env.REVIEW_PG, process.env.SUBSCRIPTIONS_SOURCE);
+    await pool.query('SELECT subs.ensure_monthly_partitions(current_date, 1)');
+  }, 60000);
+  afterAll(async () => pool?.end());
+
+  async function reserve(operationId = randomUUID()) {
+    const f = fixture({ operationId, journal: pool });
+    const { tenantId, baseOrgId, baseWorkspaceId } = f.principal;
+    f.access.sourcePin = 'd'.repeat(64); // The execution pin in holdCycles.
+    await pool.query(
+      `INSERT INTO subs.tenants(id,host_kind,tenant_key,shop_domain,deployment,currency,install_state,base_org_id,base_workspace_id)
+       VALUES ($1,'shopify',$2,$3,'shopify','USD','active',$4,$5)`,
+      [tenantId, 'fixture-' + tenantId, tenantId + '.myshopify.com', baseOrgId, baseWorkspaceId],
+    );
+    const tx = (fn) => runWithTenantScope(pool, tenantId, fn, { role: 'sub_app' });
+    const pair = await tx(client => consolidationPair(client, tenantId));
+    await tx(client => holdCycles(client, tenantId, pair, operationId));
+    const advance = (state) => tx(client => client.query(
+      `UPDATE subs.contract_consolidations SET state=$2,
+         resolution_digest=CASE WHEN $2='no_change' THEN repeat('f',64) END
+       WHERE operation_id=$1`,
+      [operationId, state],
+    ));
+    return { ...f, advance, tx };
+  }
+
+  const outcome = (status) => ({ status, renewals: 'not_assessed', retryAllowed: false });
+
+  it('observes a committed hold and withdrawal without releasing either renewal on read', async () => {
+    const { read, direct, operationId, advance, tx, authority } = await reserve();
+    const holds = () => tx(async client => (await client.query(
+      "SELECT consolidation_pending FROM subs.cycle_dispatch_queue WHERE state='ready'",
+    )).rows.map(row => row.consolidation_pending));
+    expect(await holds()).toEqual([true, true]);
+    expect((await read()).result.structuredContent).toEqual(outcome('reserved'));
+    expect(await holds()).toEqual([true, true]);
+    await advance('withdrawn');
+    expect((await read()).result.structuredContent).toEqual(outcome('withdrawn'));
+    expect((await direct({ name: tool, arguments: { operationId } })).result.structuredContent).toEqual(outcome('withdrawn'));
+    expect(await holds()).toEqual([false, false]);
+    expect(authority.audit).toHaveBeenCalledTimes(3);
+    expect(new Set(authority.audit.mock.calls.map(([event]) => event.auditId)).size).toBe(3);
+  });
+
+  it('distinguishes pending dispatch from a subsequent no-change resolution', async () => {
+    const { read, advance } = await reserve();
+    await advance('dispatching');
+    expect((await read()).result.structuredContent).toEqual(outcome('review_required'));
+    await advance('no_change');
+    expect((await read()).result.structuredContent).toEqual(outcome('unchanged'));
+  });
+
+  it('isolates two stores with the same operation ID and source pin', async () => {
+    const first = await reserve();
+    const second = await reserve(first.operationId);
+    await second.advance('withdrawn');
+    expect((await first.read()).result.structuredContent).toEqual(outcome('reserved'));
+    expect((await second.read()).result.structuredContent).toEqual(outcome('withdrawn'));
+  });
+
+  it('requires a matching execution pin and a current installation on every read', async () => {
+    const { read, access, principal } = await reserve();
+    const pin = access.sourcePin;
+    access.sourcePin = 'e'.repeat(64);
+    expectDenied((await read()).result);
+    access.sourcePin = pin;
+    expect((await read()).result.structuredContent).toEqual(outcome('reserved'));
+    await pool.query("UPDATE subs.tenants SET install_state='uninstalled' WHERE id=$1", [principal.tenantId]);
+    expectDenied((await read()).result);
+  });
+}

@@ -65,6 +65,14 @@ node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --c
 
 Expect 42 checks. The runner uses the Flows registry, Connect federation provider, authenticated Subscriptions `/mcp` endpoint and grant checks in one process. The test supplies a local clock, identities, authority, audit acknowledgements, journal rows and transport. It performs no provider or database calls. The older Connect reporting policy should fail the status admission check. Database isolation, hosted permissions and merchant approvals require separate evidence.
 
+To include the PostgreSQL journal, use the PostgreSQL 18 prerequisites above with [Subscriptions #428](https://github.com/Archway-AI/archway-subscriptions/pull/428) and [Connect #199](https://github.com/Archway-AI/mcp-server/pull/199).
+
+```sh
+node scripts/recovery-balance/run.mjs ../archway-subscriptions ../mcp-server --consolidation-postgres
+```
+
+Expect the same 42 checks plus four database cases. These cases commit synthetic two-contract holds and read them through the Subscriptions PostgreSQL provider as `sub_app`. They check that reading leaves both holds intact, withdrawal releases them, unresolved dispatch requires review and a recorded no-change resolution becomes visible. Two stores can share an operation ID without sharing the result. A mismatched execution pin or an uninstalled store blocks access. The grant service, audit acknowledgements and network remain local fixtures. This replay never dispatches a Shopify change.
+
 Studio lists **Check consolidation status** and **Check consolidation status in Connect** as lookups. The manifest grants no access. Keep the five preset reads unchanged. The optional read requires all of these conditions.
 
 - The aggregate server `archway-subscriptions` at `/mcp` and the workflow grant both explicitly allow `subscriptions_consolidation_status`. The Flows and Reports profiles cannot expose this lookup.
