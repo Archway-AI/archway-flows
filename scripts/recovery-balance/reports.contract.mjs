@@ -1,0 +1,284 @@
+import { randomUUID } from 'node:crypto';
+import { PgControlPlaneRepo } from 'subscriptions-src/packages/store/src/pg-control-plane-repo.ts';
+import { PgPiiAccessAuditRepo } from 'subscriptions-src/packages/store/src/pg-pii-access-audit.ts';
+import { runWithTenantScope } from 'subscriptions-src/packages/store/src/db.ts';
+import { setupDatabase } from './postgres.mjs';
+import {
+  MemoryControlPlaneRepo,
+  SubscriptionActionService,
+} from 'subscriptions-src/packages/domain/src/actions/index.ts';
+import { InMemoryPiiAccessAuditRepo } from 'subscriptions-src/packages/store/src/pg-pii-access-audit.ts';
+import { createSubscriptionsApp } from 'subscriptions-src/apps/api/src/app.ts';
+import { MemoryApiKeyResolver } from 'subscriptions-src/apps/api/src/middleware/auth.ts';
+import { parseReportReaders } from 'subscriptions-src/apps/api/src/mcp/reports.ts';
+import { PgBiReportsReadRepo, InMemoryBiReportsReadRepo } from 'subscriptions-src/packages/store/src/pg-bi-reports.ts';
+import { createFederatedToolProvider } from 'connect-src/lib/connect/federation/provider.ts';
+import { getCanaryPreset } from 'connect-src/lib/connect/federation/presets.ts';
+import { matchesSubscriptionsPolicy } from 'connect-src/lib/connect/federation/subscriptions-policy.ts';
+import { createEstateExtensionRegistry } from '../../packages/extensions/src/manifests/index.ts';
+import { computeToolDigest } from '../../packages/extensions/src/mcp-bridge.ts';
+import { matchesJsonSchema } from '../../packages/extensions/src/json-schema.ts';
+
+const unexpected = vi.hoisted(() => {
+  const stop = vi.fn((operation) => {
+    throw Error('Unexpected ' + operation);
+  });
+  vi.stubGlobal('fetch', () => stop('network request'));
+  return stop;
+});
+afterEach(() => expect(unexpected).not.toHaveBeenCalled());
+vi.mock('connect-src/lib/connect/base-gate.ts', () => ({
+  APPROVAL_ARG: 'connectApprovalRequestId',
+  callThroughBase() {
+    unexpected('write');
+  },
+}));
+
+let pool;
+if (process.env.REVIEW_PG) {
+  beforeAll(async () => {
+    pool = await setupDatabase(process.env.REVIEW_PG, process.env.SUBSCRIPTIONS_SOURCE);
+  }, 60000);
+  afterAll(async () => pool?.end());
+}
+const timestamp = '2026-12-01T12:00:00.000Z';
+const retention = 'subscriptions_monthly_retention';
+const email = 'subscriptions_email_health';
+const slug = 'archway-subscriptions-reports';
+const names = [retention, email];
+const registry = createEstateExtensionRegistry().exportConnectToolDescriptors();
+const qualified = (name) => slug + '__' + name;
+const month = '2026-11';
+const args = { month, currency: 'KWD' };
+
+async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names } = {}) {
+  const tenantId = randomUUID();
+  const keyId = randomUUID();
+  const contractId = randomUUID();
+  const ending = opening + 500;
+  const keys = new MemoryApiKeyResolver();
+  const principal = {
+    tenantId, actorKind: 'agent', actorId: 'api_key:' + keyId, role: 'viewer', canProposeWrites: false,
+  };
+  keys.register('fixture', principal);
+  const readers = parseReportReaders(JSON.stringify([{ tenantId, keyId, tools: viewerTools }]));
+  const audit = pool ? new PgPiiAccessAuditRepo(pool) : new InMemoryPiiAccessAuditRepo();
+  const record = vi.spyOn(audit, 'record');
+  const repo = pool ? new PgControlPlaneRepo({ pool }) : new MemoryControlPlaneRepo();
+  const reports = pool ? new PgBiReportsReadRepo({ pool, runtimeRole: 'sub_app' }) :
+    new InMemoryBiReportsReadRepo().setFixture(tenantId, { mrrSnapshots: [
+      { month: '2026-10', subscriptionId: contractId, mrrMinor: opening },
+      { month, subscriptionId: contractId, mrrMinor: ending },
+    ] });
+  if (pool) {
+    await pool.query(
+      `INSERT INTO subs.tenants(id, host_kind, tenant_key, shop_domain, deployment, currency)
+       VALUES ($1,'shopify',$2,$3,'fixture','KWD')`,
+      [tenantId, 'shop:shopify:fixture:' + tenantId, tenantId + '.myshopify.com'],
+    );
+    const customer = randomUUID();
+    await pool.query("INSERT INTO subs.customers(id,tenant_id,external_customer_id) VALUES ($1,$2,'fixture')", [customer, tenantId]);
+    await pool.query(
+      `INSERT INTO subs.subscriptions
+       (id,tenant_id,customer_id,host_kind,status,currency,billing_interval,billing_interval_count,delivery_interval,delivery_interval_count,created_at)
+       VALUES ($1,$2,$3,'shopify','active','KWD','month',1,'month',1,'2026-10-01T00:00:00Z')`,
+      [contractId, tenantId, customer],
+    );
+    for (const [cycle, at, amount] of [[1, '2026-10-01', opening], [2, '2026-11-01', ending]]) {
+      await pool.query(
+        `INSERT INTO subs.charges
+         (tenant_id,subscription_id,cycle_index,host_kind,state,scheduled_at,currency,subtotal_minor,discount_minor,total_minor,idempotency_key)
+         VALUES ($1,$2,$3,'shopify','paid',$4,'KWD',$5,0,$5,$6)`,
+        [tenantId, contractId, cycle, at, amount, contractId + '-' + cycle],
+      );
+    }
+    for (let n = 0; n < rejected; n++) {
+      await pool.query(
+        `INSERT INTO subs.subscription_events
+         (id,tenant_id,event_type,actor_kind,actor_id,payload,created_at)
+         VALUES (gen_random_uuid(),$1,'gift.email_delivery','system','gift-email',$2::jsonb,'2026-11-15T00:00:00Z')`,
+        [tenantId, JSON.stringify({ giftId: randomUUID(), result: 'rejected' })],
+      );
+    }
+  } else {
+    reports.emailHealth = async () => ({
+      tenantId,
+      operations: { version: 1, start: '2026-11-01T12:00:00.000Z', endExclusive: timestamp, rows: [] },
+      guestEvents: { sent: 0, suppressed: 0, rejected, uncertain: 0, unclassified: 0 },
+      giftQueue: { due: 0, overdueDay: 0, held: 0, uncertain: 0 },
+    });
+  }
+  const unavailable = new Proxy(
+    {},
+    {
+      get() {
+        unexpected('engine use');
+      },
+    },
+  );
+  const app = createSubscriptionsApp({
+    controlPlaneRepo: repo,
+    kernel: unavailable,
+    twin: unavailable,
+    actionService: new SubscriptionActionService({ repo, kernel: unavailable }),
+    apiKeyResolver: keys,
+    now: () => new Date(timestamp),
+    biAnalytics: { reports },
+    reportReadBinding: { audit, apiKeyResolver: keys, readers },
+    runInTenantReadScope: async (tenant, run, scope) => {
+      expect(tenant).toBe(tenantId);
+      expect(scope.isolationLevel).toBe('repeatable_read');
+      if (!pool) return run();
+      return runWithTenantScope(pool, tenant, async (client) => {
+        const { rows } = await client.query(
+          `SELECT current_user AS role, current_setting('transaction_read_only') AS read_only,
+                  current_setting('transaction_isolation') AS isolation, subs.current_tenant_id() AS tenant`,
+        );
+        expect(rows).toEqual([{
+          role: 'sub_app', read_only: 'on', isolation: 'repeatable read', tenant,
+        }]);
+        return run();
+      }, {
+        role: 'sub_app', readOnly: true, isolationLevel: scope.isolationLevel,
+      });
+    },
+  });
+  const server = {
+    ...getCanaryPreset(slug),
+    revision: 1,
+    endpointUrl: 'https://fixture.example.org/mcp/reports',
+    allowedReadTools: serverTools,
+  };
+  expect(getCanaryPreset(slug)?.allowedReadTools).toEqual(names);
+  expect(getCanaryPreset(slug)?.allowedWriteTools).toEqual([]);
+  expect(matchesSubscriptionsPolicy(server)).toBe(true);
+  const grant = {
+    tenantId,
+    botInstanceId: 'local',
+    grantId: 'synthetic',
+    grantRevision: 1,
+    grantExpiresAtMs: Date.parse(timestamp) + 300000,
+    connectionId: 'fixture',
+    connectionRevision: 1,
+    server,
+    allowedTools: grantTools,
+    writeAllowedTools: [],
+  };
+  const calls = [];
+  const client = createFederatedToolProvider({
+    tenantId,
+    botInstanceId: 'local',
+    client: 'local',
+    now: () => Date.parse(timestamp),
+    activeGrants: async () => [grant],
+    canDispatch: async () => true,
+    openAuth: async () => ({
+      kind: 'bearer',
+      accessToken: 'fixture',
+    }),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (url, init) => {
+      expect(String(url)).toBe(server.endpointUrl);
+      const body = JSON.parse(init.body);
+      if (body.method === 'tools/call') calls.push(body.params.name);
+      return app.request('/mcp/reports', init);
+    },
+  });
+  const read = (name, input = {}) => client.resolveAndCallTool('read', qualified(name), input);
+  function direct(path = '/mcp/reports') {
+    return app.request(path, {
+      method: 'POST',
+      headers: { authorization: 'Bearer fixture', 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+  }
+  return { client, read, tenantId, calls, grant, record, direct, keys, principal };
+}
+
+function expectDenied(result) {
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toBeUndefined();
+  expect(result.content).toEqual([
+    { type: 'text', text: 'Unable to complete the read. Check arguments and store access.' },
+  ]);
+}
+
+function checkCatalog(list, expected) {
+  expect(list.map((d) => d.name).sort()).toEqual([...expected].sort());
+  for (const descriptor of list) {
+    const pinned = registry[descriptor.name];
+    expect(pinned.schemaHash).toBe(computeToolDigest(descriptor));
+    expect(pinned.sideEffects).toBe('none');
+    expect(pinned.kind).toBe('query');
+  }
+}
+
+it('pins both profiles and checks exact minor units, basis points and gift evidence', async () => {
+  const { direct, client, read, record, tenantId } = await fixture();
+  checkCatalog((await (await direct()).json()).result.tools, names);
+  expect((await direct('/mcp/flows')).status).toBe(404);
+  checkCatalog(await client.listTools(), names.map(qualified));
+  const monthly = (await read(retention, args)).result;
+  expect(monthly.structuredContent).toEqual({
+    ...args, as_of: timestamp, currency_minor_exponent: 3, opening_mrr_minor: 2500,
+    gross_retained_mrr_minor: 2500, net_retained_mrr_minor: 3000, ending_mrr_minor: 3000,
+    has_opening: true, gross_retention_bps: 10000, net_retention_bps: 12000,
+  });
+  const health = (await read(email)).result;
+  expect(health.structuredContent).toEqual({
+    window_start: '2026-11-01T12:00:00.000Z', as_of: timestamp, review_required: true,
+    notifications_to_review: 0, guest_events_to_review: 1, gift_queue_to_review: 0,
+    gifts_overdue_day: 0, gifts_held: 0, gifts_uncertain: 0,
+  });
+  for (const [name, result] of [[retention, monthly], [email, health]]) {
+    expect(matchesJsonSchema(result.structuredContent, registry[qualified(name)].outputSchema)).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(tenantId);
+    expect(record).toHaveBeenCalledWith(tenantId, expect.objectContaining({ operation: 'mcp.' + name, recordCount: 1, targetId: null }));
+  }
+});
+
+it.each(['serverTools', 'grantTools', 'viewerTools'])('discovery and calls respect %s independently', async (field) => {
+  const { client, read, record } = await fixture({ [field]: [email] });
+  checkCatalog(await client.listTools(), [qualified(email)]);
+  expect((await read(retention, args)).result?.structuredContent).toBeUndefined();
+  expect(record).not.toHaveBeenCalled();
+  expect((await read(email)).result.structuredContent.review_required).toBe(true);
+});
+
+it.each(['expired', 'narrowed', 'policy'])('revalidates %s access after discovery', async (change) => {
+  const { client, read, grant, calls } = await fixture();
+  checkCatalog(await client.listTools(), names.map(qualified));
+  if (change === 'expired') grant.grantExpiresAtMs = Date.parse(timestamp);
+  if (change === 'narrowed') { grant.allowedTools = [email]; grant.grantRevision++; }
+  if (change === 'policy') { grant.server.allowedReadTools = [email]; grant.server.revision++; }
+  expect((await read(retention, args)).result?.structuredContent).toBeUndefined();
+  expect(calls).toEqual([]);
+});
+
+it('withholds results after viewer reassignment, bad input or an audit outage', async () => {
+  const { read, keys, principal, record, direct } = await fixture();
+  expectDenied((await read(retention, { ...args, month: '2026-12' })).result);
+  expect((await read(email, { tenantId: randomUUID() })).result?.structuredContent).toBeUndefined();
+  expect(record).not.toHaveBeenCalled();
+  record.mockRejectedValueOnce(new Error('private'));
+  expectDenied((await read(email)).result);
+  keys.register('fixture', { ...principal, tenantId: randomUUID() });
+  expect((await direct()).status).toBe(401);
+  expect((await read(email)).result?.structuredContent).toBeUndefined();
+  expect(record).toHaveBeenCalledTimes(1);
+});
+
+if (process.env.REVIEW_PG) {
+  it('separates tenant totals and audit rows through the real application role', async () => {
+    const a = await fixture();
+    const b = await fixture({ opening: 9012, rejected: 0 });
+    for (const [reader, opening, rejected] of [[a, 2500, 1], [b, 9012, 0]]) {
+      expect((await reader.read(retention, args)).result.structuredContent.opening_mrr_minor).toBe(opening);
+      expect((await reader.read(email)).result.structuredContent.guest_events_to_review).toBe(rejected);
+      const rows = await runWithTenantScope(pool, reader.tenantId, async (client) =>
+        (await client.query('SELECT tenant_id, operation FROM subs.pii_access_audit_log ORDER BY operation')).rows,
+        { role: 'sub_app', readOnly: true, isolationLevel: 'repeatable_read' });
+      expect(rows).toEqual([email, retention].map(name => ({ tenant_id: reader.tenantId, operation: 'mcp.' + name })));
+    }
+  });
+}

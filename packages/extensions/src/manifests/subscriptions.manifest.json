@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -1341,6 +1341,350 @@
       },
       "sideEffects": "none",
       "connectToolName": "archway-subscriptions-flows__subscriptions_review_recovery_balance"
+    },
+    {
+      "id": "subscriptions.monthly_retention",
+      "title": "Review monthly subscription retention",
+      "description": "Read one completed UTC month of contract MRR in one currency. Gross excludes expansion. Net includes expansion and can exceed 10,000 bps. Both exclude new and reactivated contracts. Rates are absent without opening MRR.",
+      "toolOrOperation": "subscriptions_monthly_retention",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 7,
+            "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          }
+        },
+        "required": [
+          "month",
+          "currency"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "month": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 7,
+            "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "currency_minor_exponent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "opening_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gross_retained_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "net_retained_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "ending_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "has_opening": {
+            "type": "boolean"
+          },
+          "gross_retention_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "net_retention_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "as_of",
+          "month",
+          "currency",
+          "currency_minor_exponent",
+          "opening_mrr_minor",
+          "gross_retained_mrr_minor",
+          "net_retained_mrr_minor",
+          "ending_mrr_minor",
+          "has_opening"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.monthly_retention_connect",
+      "title": "Review monthly subscription retention in Connect",
+      "description": "Read one completed UTC month of contract MRR in one currency. Gross excludes expansion. Net includes expansion and can exceed 10,000 bps. Both exclude new and reactivated contracts. Rates are absent without opening MRR.",
+      "toolOrOperation": "subscriptions_monthly_retention_connect",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 7,
+            "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          }
+        },
+        "required": [
+          "month",
+          "currency"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "month": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 7,
+            "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "currency_minor_exponent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "opening_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gross_retained_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "net_retained_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "ending_mrr_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "has_opening": {
+            "type": "boolean"
+          },
+          "gross_retention_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "net_retention_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "as_of",
+          "month",
+          "currency",
+          "currency_minor_exponent",
+          "opening_mrr_minor",
+          "gross_retained_mrr_minor",
+          "net_retained_mrr_minor",
+          "ending_mrr_minor",
+          "has_opening"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-reports__subscriptions_monthly_retention"
+    },
+    {
+      "id": "subscriptions.email_health",
+      "title": "Review subscription email health",
+      "description": "Review recorded notifications and guest events over the last 30 days and the current gift queue. Counts can overlap. Do not sum them or infer inbox delivery.",
+      "toolOrOperation": "subscriptions_email_health",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "window_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "review_required": {
+            "type": "boolean"
+          },
+          "notifications_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "guest_events_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gift_queue_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_overdue_day": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_held": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_uncertain": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "window_start",
+          "as_of",
+          "review_required",
+          "notifications_to_review",
+          "guest_events_to_review",
+          "gift_queue_to_review",
+          "gifts_overdue_day",
+          "gifts_held",
+          "gifts_uncertain"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.email_health_connect",
+      "title": "Review subscription email health in Connect",
+      "description": "Review recorded notifications and guest events over the last 30 days and the current gift queue. Counts can overlap. Do not sum them or infer inbox delivery.",
+      "toolOrOperation": "subscriptions_email_health_connect",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "window_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "review_required": {
+            "type": "boolean"
+          },
+          "notifications_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "guest_events_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gift_queue_to_review": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_overdue_day": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_held": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "gifts_uncertain": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "window_start",
+          "as_of",
+          "review_required",
+          "notifications_to_review",
+          "guest_events_to_review",
+          "gift_queue_to_review",
+          "gifts_overdue_day",
+          "gifts_held",
+          "gifts_uncertain"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-reports__subscriptions_email_health"
     }
   ],
   "actions": [

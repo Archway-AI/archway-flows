@@ -1,0 +1,181 @@
+[
+  {
+    "name": "subscriptions_monthly_retention",
+    "title": "Review monthly subscription retention",
+    "description": "Read one completed UTC month of contract MRR in one currency. Gross excludes expansion. Net includes expansion and can exceed 10,000 bps. Both exclude new and reactivated contracts. Rates are absent without opening MRR.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "month": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": [
+        "month",
+        "currency"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "as_of": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "month": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "currency_minor_exponent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "opening_mrr_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gross_retained_mrr_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "net_retained_mrr_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ending_mrr_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "has_opening": {
+          "type": "boolean"
+        },
+        "gross_retention_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "net_retention_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "as_of",
+        "month",
+        "currency",
+        "currency_minor_exponent",
+        "opening_mrr_minor",
+        "gross_retained_mrr_minor",
+        "net_retained_mrr_minor",
+        "ending_mrr_minor",
+        "has_opening"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "subscriptions_email_health",
+    "title": "Review subscription email health",
+    "description": "Review recorded notifications and guest events over the last 30 days and the current gift queue. Counts can overlap. Do not sum them or infer inbox delivery.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "window_start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "as_of": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "review_required": {
+          "type": "boolean"
+        },
+        "notifications_to_review": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "guest_events_to_review": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gift_queue_to_review": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gifts_overdue_day": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gifts_held": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gifts_uncertain": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "window_start",
+        "as_of",
+        "review_required",
+        "notifications_to_review",
+        "guest_events_to_review",
+        "gift_queue_to_review",
+        "gifts_overdue_day",
+        "gifts_held",
+        "gifts_uncertain"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  }
+]
