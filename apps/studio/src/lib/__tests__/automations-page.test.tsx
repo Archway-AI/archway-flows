@@ -30,7 +30,7 @@ describe('one automation in the list', () => {
 
   it('says that a last run was only a test', () => {
     const text = cells({ lastRun: { id: 'dry-run-1', status: 'succeeded', startedAt: '2020-03-02T10:00:00.000Z', dryRun: true } })[3];
-    expect(text).toMatch(/^Test run · 2 Mar 2020.* (Succeeded|Done)$/);
+    expect(text).toMatch(/^Test run, 2 Mar 2020.* (Succeeded|Done)$/);
   });
 
   it('shows what starts it, its state and how the last run ended', () => {

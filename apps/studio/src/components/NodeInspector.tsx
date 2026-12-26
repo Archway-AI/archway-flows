@@ -426,7 +426,7 @@ export function NodeInspector({
         <div className="studio-panel-header studio-inspector-header">
           <div className="studio-inspector-title">
             <h2 tabIndex={-1} data-panel-title>{stepTitle || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
-            <p className="studio-muted">{isTrigger ? 'What starts this flow' : node.type.replaceAll('_', ' ')}</p>
+            <p className="studio-muted">{isTrigger ? 'What starts this automation' : node.type.replaceAll('_', ' ')}</p>
           </div>
           <div className="studio-panel-header-end studio-inspector-header-end">
             {pathState === 'on-path' && <span className="studio-path-badge is-on-path">On path</span>}
@@ -495,14 +495,14 @@ export function NodeInspector({
               <span>{visibleStepTest?.running ? 'Running step…' : 'Run this step'}</span>
             </button>
             {currentStepResult && (
-              <span className="studio-badge mono">
-                {currentStepResult.status} · {currentStepResult.durationMs}ms
+              <span className="studio-badge tabular-nums">
+                {currentStepResult.status}, {currentStepResult.durationMs} ms
               </span>
             )}
           </div>
           {stepTestView === 'stale' && (
             <p className="studio-muted" role="status">
-              Workflow changed since last step test. Run this step again to see current output.
+              Automation changed since last step test. Run this step again to see current output.
             </p>
           )}
           {stepTestView === 'current' && visibleStepTest?.error && (
@@ -1153,7 +1153,7 @@ export function NodeInspector({
             {Array.isArray(node.fields) && (
               <div className="studio-meta-block">
                 <span className="studio-field-label">Form fields</span>
-                <code className="mono">{node.fields.length} configured</code>
+                <span className="tabular-nums">{node.fields.length} configured</span>
               </div>
             )}
             <p className="studio-help">Use a text field for codes and postcodes.</p>
@@ -1332,7 +1332,7 @@ export function NodeInspector({
                 {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (
                   <button
                     type="button"
-                    className="studio-button studio-primary"
+                    className="studio-button"
                     onClick={() => setConfirmRepinKey(repinKey)}
                   >
                     <span>Re-pin live schema</span>
@@ -1366,7 +1366,7 @@ export function NodeInspector({
                   <div className="studio-toolbar-group">
                     <button
                       type="button"
-                      className="studio-button studio-primary"
+                      className="studio-button"
                       onClick={() => {
                         const nextNode: StudioNode = { ...node, schemaHash: liveMatch.schemaHash };
                         if (nextSideEffects !== null) {
@@ -1624,7 +1624,7 @@ export function NodeInspector({
 
             {authConfig.profileMismatch && (
               <p className="studio-help" role="alert">
-                Connect secret profile &quot;{authConfig.configuredProfile}&quot; does not match flow profile &quot;{connectProfileSlug}&quot;.
+                Connect secret profile &quot;{authConfig.configuredProfile}&quot; does not match automation profile &quot;{connectProfileSlug}&quot;.
               </p>
             )}
 
@@ -2059,7 +2059,7 @@ export function NodeInspector({
                 </button>
               </div>
             </div>
-            <p className="studio-help">Expression or JSON passed as input to run(input).</p>
+            <p className="studio-help">Passed as input to run(input).</p>
             {codeExprInput ? (
               <ExpressionEditor
                 label="Input payload"
@@ -2276,11 +2276,10 @@ export function NodeInspector({
       />
 
       {isTrigger && onOpenFlowSettings && (
-        <section className="studio-inspector-section" aria-label="Flow settings">
-          <h3>Flow settings</h3>
-          <p className="studio-muted">Title, description, Connect profile, consent and error flow.</p>
+        <section className="studio-inspector-section" aria-label="This automation's settings">
+          <h3>This automation&apos;s settings</h3>
           <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
-            Open flow settings
+            Open this automation&apos;s settings
           </button>
         </section>
       )}

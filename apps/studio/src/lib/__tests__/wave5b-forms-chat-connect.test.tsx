@@ -921,7 +921,7 @@ describe('Wave 5B Connect binding cards', () => {
     expect(html).toContain('>Disable<');
     expect(html).toContain('>Enable<');
     expect(html).toContain('Delete');
-    expect(html).toContain('Add binding');
+    expect(html).toContain('Add connection');
   });
 
   it('renders the editor with inline validation errors', () => {

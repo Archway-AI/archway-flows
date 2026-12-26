@@ -115,7 +115,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       setBindings(await api.listBindings());
       setError(null);
     } catch (caught) {
-      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not load bindings.');
+      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not load connections.');
     } finally {
       setLoading(false);
     }
@@ -161,7 +161,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
         }
         return;
       }
-      const message = outcome.message ?? Object.values(outcome.errors)[0] ?? 'Could not save the binding.';
+      const message = outcome.message ?? Object.values(outcome.errors)[0] ?? 'Could not save the connection.';
       if (editorSessionRef.current === session) {
         setEditorErrors(outcome.message ? { form: outcome.message } : outcome.errors);
       } else if (mode === 'edit' && slug) {
@@ -195,7 +195,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
         clearCardError(binding.profileSlug);
       } else {
         setBindings(current => setBindingEnabled(current, binding.profileSlug, binding.enabled));
-        setCardError(binding.profileSlug, outcome.message ?? 'Could not update the binding.');
+        setCardError(binding.profileSlug, outcome.message ?? 'Could not update the connection.');
         if (outcome.status === 408) {
           await reloadBindings();
         }
@@ -247,7 +247,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       setConfirmDelete(current => (current === profileSlug ? null : current));
       clearCardError(profileSlug);
     } catch (caught) {
-      setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the binding.');
+      setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the connection.');
       if (caught instanceof Wave5bApiError && caught.status === 408) {
         await reloadBindings();
       }
@@ -266,14 +266,14 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   };
 
   return (
-    <section className="w5b-card" aria-label="Connect bindings">
+    <section className="w5b-card" aria-label="Tool connections">
       <div className="w5b-row-between">
         <div>
-          <h2 className="w5b-card-title">Connect MCP bindings</h2>
-          <p className="w5b-muted">Changes apply immediately without restarting the service.</p>
+          <h2 className="w5b-card-title">Tool connections</h2>
+          <p className="w5b-muted">Changes apply immediately.</p>
         </div>
         <button ref={addButtonRef} type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
-          Add binding
+          Add connection
         </button>
       </div>
 
@@ -284,10 +284,10 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       )}
       {loading && (
         <p className="w5b-muted" role="status">
-          Loading bindings
+          Loading connections
         </p>
       )}
-      {!loading && bindings.length === 0 && !error && <p className="w5b-muted">No bindings yet. Add one to expose Connect tools to your automations.</p>}
+      {!loading && bindings.length === 0 && !error && <p className="w5b-muted">No connections yet. Add one to expose Connect tools to your automations.</p>}
 
       <ul className="w5b-binding-list">
         {bindings.map(binding => {
@@ -305,13 +305,13 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
               <p className="w5b-mono w5b-break">{binding.url}</p>
               <p className="w5b-muted">
                 {BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}
-                {binding.credentialRef ? ` · ${binding.credentialRef}` : ''}
+                {binding.credentialRef ? `, ${binding.credentialRef}` : ''}
               </p>
               {binding.status !== 'unknown' && (
                 <p className="w5b-muted">
                   {binding.toolCount !== undefined ? `${binding.toolCount} tools` : 'Tools unknown'}
-                  {binding.latencyMs !== undefined ? ` · ${binding.latencyMs} ms` : ''}
-                  {tested ? ` · tested ${tested}` : ''}
+                  {binding.latencyMs !== undefined ? `, ${binding.latencyMs} ms` : ''}
+                  {tested ? `, tested ${tested}` : ''}
                 </p>
               )}
               {binding.lastError && (
@@ -382,14 +382,14 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
             className="w5b-modal"
             role="dialog"
             aria-modal="true"
-            aria-label={editor.mode === 'add' ? 'Add binding' : 'Edit binding'}
+            aria-label={editor.mode === 'add' ? 'Add connection' : 'Edit connection'}
             noValidate
             onSubmit={event => {
               event.preventDefault();
               void save();
             }}
           >
-            <h3 className="w5b-card-title">{editor.mode === 'add' ? 'Add binding' : 'Edit binding'}</h3>
+            <h3 className="w5b-card-title">{editor.mode === 'add' ? 'Add connection' : 'Edit connection'}</h3>
             <div className="w5b-field">
               <label htmlFor="w5b-binding-slug">Profile slug</label>
               <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} aria-describedby={editorErrors.profileSlug ? 'w5b-binding-slug-error' : undefined} />
@@ -423,7 +423,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
             {editorErrors.form && <p className="w5b-error" role="alert">{editorErrors.form}</p>}
             <div className="w5b-actions">
               <button type="submit" className="w5b-button w5b-button-primary" disabled={saving}>
-                {saving ? 'Saving' : 'Save binding'}
+                {saving ? 'Saving' : 'Save connection'}
               </button>
               <button type="button" className="w5b-button" onClick={closeEditor}>
                 Cancel

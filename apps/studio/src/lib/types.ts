@@ -32,6 +32,8 @@ export type PaletteCategory = 'Triggers' | 'Control flow' | 'Data shaping' | 'Go
 export interface PaletteItem {
   id: string;
   title: string;
+  /** Extra words the step search matches. Never shown. */
+  searchTerms?: string;
   category: PaletteCategory;
   type: string;
   description?: string;

@@ -246,14 +246,14 @@ export function RunInspector({
           try {
             const fetched = await dataSource.getRun(runId);
             if (!fetched || typeof fetched.flowSlug !== 'string' || !fetched.flowSlug.trim()) {
-              ownershipFailure = 'Unable to verify run ownership for this flow.';
+              ownershipFailure = 'Unable to verify run ownership for this automation.';
             } else if (fetched.flowSlug !== flowSlug) {
-              ownershipFailure = 'Run belongs to another flow.';
+              ownershipFailure = 'Run belongs to another automation.';
             } else {
               fetchedMissingRun = fetched;
             }
           } catch {
-            ownershipFailure = 'Unable to verify run ownership for this flow.';
+            ownershipFailure = 'Unable to verify run ownership for this automation.';
           }
         }
         if (!live) return;
@@ -691,12 +691,12 @@ export function RunInspector({
         <div className="studio-inspector-section">
           <div className="studio-inline-empty">
             <p className="studio-muted">
-              No runs recorded for this flow yet. Run a dry-run simulation to inspect step inputs and outputs.
+              No runs recorded for this automation yet. Run a dry-run simulation to inspect step inputs and outputs.
             </p>
             {onRunDrySimulation && (
               <button
                 type="button"
-                className="studio-button studio-primary"
+                className="studio-button"
                 disabled={simulationDisabled}
                 onClick={onRunDrySimulation}
               >
@@ -727,7 +727,7 @@ export function RunInspector({
               Reconnecting
             </span>
           )}
-          <span className="studio-count mono">{runs.length}</span>
+          <span className="studio-count tabular-nums">{runs.length}</span>
         </div>
       </div>
 
@@ -778,7 +778,7 @@ export function RunInspector({
             </div>
             <div>
               <dt>Duration</dt>
-              <dd className="mono">
+              <dd className="tabular-nums">
                 {activeRun.durationMs !== undefined ? `${activeRun.durationMs} ms` : 'Pending'}
               </dd>
             </div>
@@ -843,53 +843,53 @@ export function RunInspector({
               <div className="studio-run-diff-col">
                 <span className="studio-field-label">Base run</span>
                 <code className="mono">{runDiff.baseRun.id}</code>
-                <span className="studio-muted mono">
+                <span className="studio-muted tabular-nums">
                   {runDiff.baseRun.status.replaceAll('_', ' ')}
-                  {runDiff.baseRun.durationMs !== undefined ? ` · ${runDiff.baseRun.durationMs} ms` : ''}
+                  {runDiff.baseRun.durationMs !== undefined ? `, ${runDiff.baseRun.durationMs} ms` : ''}
                 </span>
               </div>
               <div className="studio-run-diff-col">
                 <span className="studio-field-label">Compare run</span>
                 <code className="mono">{runDiff.compareRun.id}</code>
-                <span className="studio-muted mono">
+                <span className="studio-muted tabular-nums">
                   {runDiff.compareRun.status.replaceAll('_', ' ')}
-                  {runDiff.compareRun.durationMs !== undefined ? ` · ${runDiff.compareRun.durationMs} ms` : ''}
+                  {runDiff.compareRun.durationMs !== undefined ? `, ${runDiff.compareRun.durationMs} ms` : ''}
                 </span>
               </div>
             </div>
 
             <div className="studio-test-meta">
-              <span className="studio-test-chip mono">
+              <span className="studio-test-chip tabular-nums">
                 {runDiff.summary.changedCount} diverged
               </span>
               {runDiff.summary.statusChangedCount > 0 && (
-                <span className="studio-test-chip mono">
+                <span className="studio-test-chip tabular-nums">
                   {runDiff.summary.statusChangedCount} status
                 </span>
               )}
               {runDiff.summary.outputChangedCount > 0 && (
-                <span className="studio-test-chip mono">
+                <span className="studio-test-chip tabular-nums">
                   {runDiff.summary.outputChangedCount} output
                 </span>
               )}
               {runDiff.summary.errorChangedCount > 0 && (
-                <span className="studio-test-chip mono">
+                <span className="studio-test-chip tabular-nums">
                   {runDiff.summary.errorChangedCount} error
                 </span>
               )}
               {runDiff.summary.onlyInBaseCount > 0 && (
-                <span className="studio-test-chip mono">
+                <span className="studio-test-chip tabular-nums">
                   {runDiff.summary.onlyInBaseCount} base only
                 </span>
               )}
               {runDiff.summary.onlyInCompareCount > 0 && (
-                <span className="studio-test-chip mono">
+                <span className="studio-test-chip tabular-nums">
                   {runDiff.summary.onlyInCompareCount} compare only
                 </span>
               )}
               {totalDeltaLabel && (
                 <span
-                  className={`studio-duration-delta mono${
+                  className={`studio-duration-delta tabular-nums${
                     (runDiff.summary.totalDurationDeltaMs ?? 0) > 0
                       ? ' is-slower'
                       : (runDiff.summary.totalDurationDeltaMs ?? 0) < 0
@@ -927,7 +927,7 @@ export function RunInspector({
                       </span>
                       {deltaLabel && (
                         <span
-                          className={`studio-duration-delta mono${
+                          className={`studio-duration-delta tabular-nums${
                             (entry.durationDeltaMs ?? 0) > 0
                               ? ' is-slower'
                               : (entry.durationDeltaMs ?? 0) < 0
@@ -956,7 +956,7 @@ export function RunInspector({
                     </div>
                   </div>
 
-                  <div className="studio-run-diff-cols studio-run-diff-statuses mono">
+                  <div className="studio-run-diff-cols studio-run-diff-statuses tabular-nums">
                     <span>
                       Base: {entry.baseStep ? entry.baseStep.status.replaceAll('_', ' ') : '—'}
                       {entry.baseStep?.durationMs !== undefined ? ` (${entry.baseStep.durationMs} ms)` : ''}
@@ -1030,7 +1030,7 @@ export function RunInspector({
                           {entry.attempt && entry.attempt > 1 ? ` #${entry.attempt}` : ''}
                         </strong>
                       </span>
-                      <span className="studio-step-meta mono">
+                      <span className="studio-step-meta tabular-nums">
                         {entry.status.replaceAll('_', ' ')}
                         {entry.durationMs != null ? ` ${entry.durationMs} ms` : ''}
                       </span>
@@ -1096,7 +1096,7 @@ export function RunInspector({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <span>Open in Action Ledger Cockpit</span>
+                <span>Open in Action Ledger</span>
                 <ExternalLink size={13} aria-hidden="true" />
               </a>
               {step.receiptId && (
@@ -1228,7 +1228,7 @@ export function RunInspector({
             <div className="studio-modal-header">
               <div className="studio-alert-head">
                 <AlertTriangle size={16} aria-hidden="true" />
-                <h2 id="studio-replay-override-title">Non-idempotent replay override required</h2>
+                <h2 id="studio-replay-override-title">This replay may repeat real actions</h2>
               </div>
               <button
                 type="button"

@@ -238,7 +238,7 @@ export function CredentialMappingChecklist({
       )}
       {hasAiNeed && (
         <p className="studio-muted">
-          {"AI steps use the flow's account. Set it in Flow settings."}
+          {"AI steps use the automation's account. Set it in this automation's settings."}
         </p>
       )}
       {hasUnbroughtNeed && (
@@ -253,7 +253,7 @@ export function CredentialMappingChecklist({
       )}
       {rows.length > 1 && (
         <p className="studio-muted">
-          A flow can use one account for its web requests.
+          An automation can use one account for its web requests.
         </p>
       )}
       {waiting.length > 0 && (
@@ -333,7 +333,7 @@ export function LiquidTranslationTable({ rows }: { rows: readonly LiquidTranslat
           <thead>
             <tr>
               <th scope="col">In Shopify Flow</th>
-              <th scope="col">In this flow</th>
+              <th scope="col">In this automation</th>
             </tr>
           </thead>
           <tbody>
@@ -741,10 +741,10 @@ export function ImportFlowModal({
     } catch (reason) {
       setCommitError(
         isSlugConflictError(reason) && explicitSlug
-          ? `Flow slug "${explicitSlug}" already exists.`
+          ? `Automation slug "${explicitSlug}" already exists.`
           : reason instanceof Error
             ? reason.message
-            : 'Unable to import workflow.',
+            : 'Unable to import automation.',
       );
     } finally {
       setBusy(false);
@@ -807,9 +807,9 @@ export function ImportFlowModal({
       >
         <div className="studio-modal-header">
           <div>
-            <h2 id="studio-import-modal-title">Import workflow or Connect pack</h2>
+            <h2 id="studio-import-modal-title">Import an automation or OpenAPI file</h2>
             <p className="studio-muted">
-              Import n8n v1/v2 workflows, Shopify Flow exports, or OpenAPI 3.x Connect packs. Raw credentials are stripped and invalid documents stay blocked.
+              Passwords and keys are removed, or the file is refused.
             </p>
           </div>
           <button
@@ -908,7 +908,7 @@ export function ImportFlowModal({
               <input
                 className="studio-input mono"
                 aria-label="Optional slug override"
-                placeholder={tab === 'openapi' ? 'Optional pack slug' : 'Optional workflow slug'}
+                placeholder={tab === 'openapi' ? 'Optional pack slug' : 'Optional slug'}
                 value={slugOverride}
                 onChange={event => setSlugOverride(event.target.value)}
               />
@@ -1006,14 +1006,14 @@ export function ImportFlowModal({
                 {preview.kind === 'openapi' && preview.ok && (
                   <>
                     <div className="studio-test-meta">
-                      <span className="studio-test-chip mono">{preview.generatedTools} tools</span>
-                      <span className="studio-test-chip mono">{preview.readToolCount} read</span>
-                      <span className="studio-test-chip mono">{preview.writeToolCount} write</span>
+                      <span className="studio-test-chip tabular-nums">{preview.generatedTools} tools</span>
+                      <span className="studio-test-chip tabular-nums">{preview.readToolCount} read</span>
+                      <span className="studio-test-chip tabular-nums">{preview.writeToolCount} write</span>
                       {preview.skippedCount > 0 && (
-                        <span className="studio-test-chip mono">{preview.skippedCount} skipped</span>
+                        <span className="studio-test-chip tabular-nums">{preview.skippedCount} skipped</span>
                       )}
                       {preview.authKind && (
-                        <span className="studio-test-chip mono">auth: {preview.authKind}</span>
+                        <span className="studio-test-chip tabular-nums">auth: {preview.authKind}</span>
                       )}
                     </div>
                     {preview.packDigest && (

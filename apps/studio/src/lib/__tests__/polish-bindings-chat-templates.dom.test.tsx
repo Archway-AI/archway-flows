@@ -437,7 +437,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     let failAdd: ((err: unknown) => void) | null = null;
     putBinding.mockImplementationOnce(() => new Promise<ConnectBinding>((_resolve, reject) => { failAdd = reject; }));
     await act(async () => {
-      buttonByText(host, 'Add binding').click();
+      buttonByText(host, 'Add connection').click();
     });
     const addForm = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
     const setInput = (id: string, val: string) => {
@@ -705,7 +705,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     await act(async () => {
       btnIn(cardBySlug('beta'), 'Confirm delete').click();
     });
-    expect(document.activeElement).toBe(buttonByText(host, 'Add binding'));
+    expect(document.activeElement).toBe(buttonByText(host, 'Add connection'));
   });
 
   it('clears a stale card error after a successful test and keeps a card busy until 408 reload finishes', async () => {

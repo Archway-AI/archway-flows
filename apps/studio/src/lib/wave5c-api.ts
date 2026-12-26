@@ -38,7 +38,7 @@ export class Wave5cApiError extends Error {
 }
 
 const ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = {
-  invalid_definition: 'The draft is not a valid flow yet. Fix the problems below and compare again.',
+  invalid_definition: 'The draft is not a valid automation yet. Fix the problems below and compare again.',
   raw_secrets_forbidden: 'The draft holds a password or key. Move it to Archway Connect or Archway Console, then try again.',
   invalid_version_id: 'The version to compare against is not valid.',
   definition_and_version_conflict: 'Send either a draft or a version, not both.',

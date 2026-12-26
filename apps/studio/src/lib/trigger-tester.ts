@@ -601,7 +601,7 @@ export function summarizeRecentEvent(
     name,
     time,
     ...(event.orderName ? { orderName: event.orderName } : {}),
-    label: [name, time, event.orderName].filter(Boolean).join(' · '),
+    label: `${event.orderName ? `${name} ${event.orderName}` : name}, ${time}`,
   };
 }
 
