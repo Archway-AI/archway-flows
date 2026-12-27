@@ -15,9 +15,9 @@ export function hasUnsavedWork(input: {
 export type LeaveChoice = 'save' | 'leave' | 'stay';
 
 export const LEAVE_CHOICES: readonly { readonly id: LeaveChoice; readonly label: string }[] = [
-  { id: 'save', label: 'Save draft and leave' },
-  { id: 'leave', label: 'Leave without saving' },
   { id: 'stay', label: 'Stay' },
+  { id: 'leave', label: 'Leave without saving' },
+  { id: 'save', label: 'Save draft and leave' },
 ];
 
 export interface LeaveGuardState {

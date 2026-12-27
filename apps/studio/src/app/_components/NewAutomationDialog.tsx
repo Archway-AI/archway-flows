@@ -1,23 +1,32 @@
 'use client';
 
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, SelectField } from '@archwayai/ui/ui';
+import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, RadioGroup, SelectField, SidePanel, Disclosure } from '@archwayai/ui/ui';
 import { FileUp, LayoutTemplate, Plus } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
 import { problemText, startsWhen } from '../../lib/automations';
 import { commitImportedStudioFlow, MAX_IMPORT_FILE_BYTES } from '../../lib/import-flow';
-import { blankAutomation, readImport, TOO_LARGE, type ImportPreview } from '../../lib/new-automation';
+import { blankAutomation, readImport, NOT_AN_EXPORT, TOO_LARGE, type ImportPreview } from '../../lib/new-automation';
 import { isSlugConflictError } from '../../lib/overview';
 import type { StudioDataSource } from '../../lib/types';
+
+export interface ImportSource {
+  tab: 'n8n' | 'shopify' | 'openapi';
+  fileName?: string;
+  text: string;
+  address: string;
+}
+
+import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 
 export type NewStep = 'choose' | 'empty' | 'import';
 
 const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   choose: ['New automation', 'Choose how to start.'],
   empty: ['Start empty', 'Give it a name and choose what starts it.'],
-  import: ['Import from n8n or a file', 'Saved passwords are left out.'],
+  import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out. Files can be up to 1 MiB.'],
 };
 
 const TRIGGER_CHOICES = [
@@ -32,31 +41,43 @@ const TRIGGER_CHOICES = [
   })),
 ];
 
-function ForDevelopers({ children }: { children: ReactNode }) {
+function ForDevelopers({ children, open }: { children: ReactNode; open?: boolean }) {
   return (
-    <details className="studio-auto-developers">
-      <summary>For developers</summary>
-      {children}
-    </details>
+    <Disclosure open={open || undefined} summary="For developers">{children}</Disclosure>
   );
 }
 
-function AddressField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+function AddressField({ value, onChange, conflict }: { value: string; conflict?: string; onChange: (value: string) => void }) {
   return (
     <label className="studio-auto-field">
-      <span>Address name (slug)</span>
-      <Input className="mono" placeholder="Made from the name" value={value} onChange={event => onChange(event.target.value)} />
+      <span>Address name</span>
+      <Input aria-invalid={!!conflict} placeholder={conflict || 'Made from the name'} value={value} onChange={event => onChange(event.target.value)} />
     </label>
   );
 }
 
-function StartEmpty({ dataSource, onBack }: { dataSource: StudioDataSource; onBack: () => void }) {
+export type BackgroundCreation = { pending: true } | { pending: false; message: string };
+type CreationProps = { background?: BackgroundCreation; onBackground?: (state: BackgroundCreation) => void };
+
+function StartEmpty({ dataSource, onBack, onBackground }: CreationProps & { dataSource: StudioDataSource; onBack: () => void }) {
   const router = useRouter();
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
+  const [conflict, setConflict] = useState('');
   const [choice, setChoice] = useState('manual');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
+
+  const left = useRef(false);
+  useEffect(() => {
+    left.current = false;
+    return () => { left.current = true; };
+  }, []);
+  function back() {
+    left.current = true;
+    if (busy) onBackground?.({ pending: true });
+    onBack();
+  }
 
   async function create() {
     if (busy) return;
@@ -65,58 +86,82 @@ function StartEmpty({ dataSource, onBack }: { dataSource: StudioDataSource; onBa
     setProblem('');
     try {
       const saved = dataSource.createNewFlow ? await dataSource.createNewFlow(draft) : await dataSource.saveDraft(draft);
+      if (left.current) {
+        onBackground?.({ pending: false, message: `Created ${draft.title}.` });
+        return;
+      }
       router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`);
     } catch (reason) {
+      if (left.current) {
+        onBackground?.({ pending: false, message: isSlugConflictError(reason)
+          ? 'This address is already in use.' : problemText(reason, 'The automation could not be created.') });
+        return;
+      }
+      if (isSlugConflictError(reason)) {
+        setConflict(draft.slug);
+      }
       setProblem(
         !isSlugConflictError(reason)
           ? problemText(reason, 'The automation could not be created.')
-          : address.trim()
-            ? `The address name "${draft.slug}" is already used.`
-            : 'An automation with this name already exists. Choose another name.',
+          : 'This address is already in use.',
       );
       setBusy(false);
     }
   }
 
   return (
-    <form
-      className="studio-auto-form"
-      onSubmit={event => {
-        event.preventDefault();
-        void create();
-      }}
-    >
-      <label className="studio-auto-field">
-        <span>Name</span>
-        <Input autoFocus placeholder="Untitled automation" value={name} onChange={event => setName(event.target.value)} />
-      </label>
-      <div className="studio-auto-field">
-        <span aria-hidden="true">Starts when</span>
-        <SelectField aria-label="Starts when" options={TRIGGER_CHOICES} value={choice} onValueChange={setChoice} />
-        {choice === 'schedule' && <small>Every day at 9:00 UTC to begin with. You can change it next.</small>}
-      </div>
-      <ForDevelopers>
-        <AddressField value={address} onChange={setAddress} />
-      </ForDevelopers>
-      {problem && (
-        <p className="studio-auto-problem" role="alert">
-          {problem}
-        </p>
-      )}
-      <div className="studio-auto-form-actions">
-        <Button onClick={onBack}>Back</Button>
-        <Button type="submit" variant="primary" disabled={busy}>
+    <SidePanel title="Start empty" onClose={back} footer={
+      <div className="flex w-full justify-between gap-2">
+        <Button onClick={back}>Back</Button>
+        <Button form="create-automation" type="submit" variant={busy ? "secondary" : "primary"} disabled={busy}>
           {busy ? 'Creating…' : 'Create and open'}
         </Button>
       </div>
-    </form>
+    }>
+    <div className="studio-frame-body">
+      <form id="create-automation"
+        className="studio-auto-form"
+        onSubmit={event => {
+          event.preventDefault();
+          void create();
+        }}
+      >
+        <p>Give it a name and choose what starts it.</p>
+        <label className="studio-auto-field">
+          <span>Name</span>
+          <Input autoFocus placeholder="Untitled automation" value={name} onChange={event => setName(event.target.value)} />
+        </label>
+        <div className="studio-auto-field">
+          {conflict ? <>
+            <RadioGroup name="start" legend="Starts when" options={TRIGGER_CHOICES.filter(item => !item.value.includes(':') || item.value === 'webhook:shopify')}
+              value={choice} onValueChange={setChoice} />
+            <SelectField aria-label="Other services" placeholder="Other services" options={TRIGGER_CHOICES.filter(item => item.value.includes(':') && item.value !== 'webhook:shopify')}
+              value={choice.startsWith('webhook:') && choice !== 'webhook:shopify' ? choice : ''} onValueChange={setChoice} />
+          </> : <>
+            <span aria-hidden="true">Starts when</span>
+            <SelectField aria-label="Starts when" options={TRIGGER_CHOICES} value={choice} onValueChange={setChoice} />
+          </>}
+          <small>You can also start by hand, on a schedule, from a chat or from another service.</small>
+          {choice === 'schedule' && <small>Every day at 9:00 UTC to begin with. You can change it next.</small>}
+        </div>
+        <Disclosure summary="For developers" openOnError>
+          <AddressField value={address} conflict={conflict} onChange={value => { setAddress(value); setConflict(''); setProblem(''); }} />
+        </Disclosure>
+        {problem && (
+          <p className="studio-auto-problem" role="alert">
+            {problem}
+          </p>
+        )}
+      </form>
+    </div>
+    </SidePanel>
   );
 }
 
 const counted = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
 /** What the file holds, in words, with what a developer needs under one heading. */
-export function ImportSummary({ preview, children }: { preview: ImportPreview | null; children?: ReactNode }) {
+export function ImportSummary({ preview, children, fileError }: { fileError?: string; preview: ImportPreview | null; children?: ReactNode }) {
   const report = preview?.kind === 'flow' ? preview : null;
   const notes = report ? [...report.errors, ...report.warnings] : [];
   const detail = preview?.kind === 'error' ? preview.detail : undefined;
@@ -125,6 +170,7 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
       {preview?.kind === 'error' && (
         <p className="studio-auto-problem" role="alert">
           {preview.message}
+          {detail && <span className="block break-words">{detail}</span>}
         </p>
       )}
       {preview?.kind === 'native' && (
@@ -151,14 +197,19 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
           )}
         </div>
       )}
-      {(children || detail || notes.length > 0) && (
-        <ForDevelopers>
-          {detail && <p className="mono">{detail}</p>}
+      {notes.length > 0 && (
+        <ul className="studio-auto-problem">
+          {notes.map((note, index) => <li key={index}>{note.message}</li>)}
+        </ul>
+      )}
+      {(children || notes.length > 0) && (
+        <ForDevelopers open={Boolean(fileError) || preview?.kind === 'error'}>
+
           {notes.length > 0 && (
             <ul>
               {notes.slice(0, 16).map((note, index) => (
                 <li key={`${note.code}-${index}`}>
-                  <code className="mono">{note.code}</code>: {note.message}
+                  <code className="mono">{note.code}</code>
                 </li>
               ))}
             </ul>
@@ -170,17 +221,34 @@ export function ImportSummary({ preview, children }: { preview: ImportPreview | 
   );
 }
 
-function ImportFile({ dataSource, onBack, onOpenApi }: { dataSource: StudioDataSource; onBack: () => void; onOpenApi: () => void }) {
+const importExample = `{
+  "name": "Restock ping",
+  "nodes": [
+    { "type": "n8n-nodes-base.shopifyTrigger", … },
+    { "type": "n8n-nodes-base.slack", … }
+  ]
+}`;
+
+function ImportFile({ dataSource, onBack, onReview }: { dataSource: StudioDataSource; onBack: () => void; onReview: (input: ImportSource) => void }) {
   const router = useRouter();
+  const pasted = useRef('');
   const [text, setText] = useState('');
   const [address, setAddress] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
-  const preview = useMemo(() => readImport(text, address), [text, address]);
+  const [selectedFile, setSelectedFile] = useState('');
+  const fileSeq = useRef(0);
+  const [fileError, setFileError] = useState('');
+  const [reading, setReading] = useState(false);
+  const preview = useMemo(() => reading || fileError ? null : readImport(text, address), [text, address, reading, fileError]);
   const definition = preview && preview.kind !== 'error' ? preview.definition : null;
 
   async function save() {
-    if (busy || !definition) return;
+    if (busy || !definition || reading || fileError) return;
+    if (preview?.kind === 'flow') {
+      if (preview.ok) onReview({ tab: preview.source, text, address, fileName: selectedFile });
+      return;
+    }
     setBusy(true);
     setProblem('');
     try {
@@ -197,47 +265,77 @@ function ImportFile({ dataSource, onBack, onOpenApi }: { dataSource: StudioDataS
   }
 
   return (
-    <div className="studio-auto-form">
+    <div className="studio-auto-form" data-import-error={!!fileError || preview?.kind === 'error'}>
       <label className="studio-auto-field">
-        <span>Upload a file</span>
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="studio-button">Choose file</span>
+          {selectedFile ? <span className="break-all">{selectedFile}</span> :
+            !fileError && preview?.kind !== 'error' && <span className="font-normal text-ds-dim">or paste its contents below</span>}
+        </span>
         <input
-          autoFocus
+          className="studio-sr-only"
+          aria-label="Choose file"
           type="file"
           accept="application/json,.json"
           onChange={event => {
             const file = event.target.files?.[0];
             event.target.value = '';
             if (!file) return;
-            setProblem(file.size > MAX_IMPORT_FILE_BYTES ? TOO_LARGE : '');
+            setSelectedFile(file.name);
+            setText(pasted.current);
+            const seq = ++fileSeq.current;
+            setProblem('');
+            setFileError(file.size > MAX_IMPORT_FILE_BYTES ? TOO_LARGE : '');
+            setReading(file.size <= MAX_IMPORT_FILE_BYTES);
             if (file.size > MAX_IMPORT_FILE_BYTES) return;
-            void file.text().then(setText, () => setProblem('The file could not be read.'));
+            void file.text().then(value => {
+              if (seq !== fileSeq.current) return;
+              const result = readImport(value, address);
+              if (result?.kind === 'error' && result.message === NOT_AN_EXPORT) {
+                setFileError([result.message, result.detail].filter(Boolean).join(' '));
+              } else {
+                setText(value);
+              }
+            }, () => {
+              if (seq === fileSeq.current) setFileError('Choose a readable file no larger than 1 MiB.');
+            }).finally(() => { if (seq === fileSeq.current) setReading(false); });
           }}
         />
       </label>
       <label className="studio-auto-field">
-        <span>Or paste its contents</span>
-        <textarea className="studio-input mono" rows={6} value={text} onChange={event => setText(event.target.value)} />
+        <span className={fileError || preview?.kind === 'error' ? '' : 'studio-sr-only'}>Or paste its contents</span>
+        <textarea aria-invalid={preview?.kind === 'error'} placeholder={fileError || preview?.kind === 'error' ? 'Paste JSON' : importExample} className="studio-input" rows={fileError || preview?.kind === 'error' ? 3 : 8} value={text} onChange={event => {
+          fileSeq.current++;
+          setReading(false);
+          setFileError('');
+          setProblem('');
+          setSelectedFile('');
+          pasted.current = event.target.value;
+          setText(event.target.value);
+        }} />
       </label>
-      <ImportSummary preview={preview}>
+      {fileError && <p role="alert" className="studio-auto-problem">{fileError}</p>}
+      <ImportSummary key={fileError || preview?.kind} preview={preview} fileError={fileError}>
         <AddressField value={address} onChange={setAddress} />
-        <Button onClick={onOpenApi}>Make app steps from an OpenAPI file</Button>
+        {!fileError && preview?.kind !== 'error' && <button type="button" className="studio-inline-link" onClick={() => onReview({ tab: 'openapi', text: '', address: '' })}>Make app steps from an OpenAPI file</button>}
       </ImportSummary>
+      {!fileError && !preview && <p className="text-[0.8125rem] text-ds-dim">You can also use a Shopify Flow export or an API file.</p>}
       {problem && (
         <p className="studio-auto-problem" role="alert">
           {problem}
         </p>
       )}
-      <div className="studio-auto-form-actions">
-        <Button onClick={onBack}>Back</Button>
-        <Button variant="primary" disabled={busy || !definition} onClick={() => void save()}>
-          {busy ? 'Importing…' : 'Import and open'}
+      <DialogFooter>
+        <Button disabled={busy} onClick={onBack}>Back</Button>
+        <Button variant="primary" disabled={busy || reading || !!fileError || !definition || (preview?.kind === 'flow' && !preview.ok)} onClick={() => void save()}>
+          {busy ? 'Importing…' : preview?.kind === 'native' || fileError || preview?.kind === 'error' ? 'Import and open' : 'Check the file'}
         </Button>
-      </div>
+      </DialogFooter>
     </div>
   );
 }
 
-function Choice({ icon, title }: { icon: ReactNode; title: string }) {
+function Choice({ icon, title, detail }: { icon: ReactNode; title: string; detail: string }) {
   return (
     <>
       <span className="studio-auto-choice-icon" aria-hidden="true">
@@ -245,6 +343,7 @@ function Choice({ icon, title }: { icon: ReactNode; title: string }) {
       </span>
       <span>
         <strong>{title}</strong>
+        <span className="text-ds-muted text-[13px] leading-[18px]">{detail}</span>
       </span>
     </>
   );
@@ -253,16 +352,17 @@ function Choice({ icon, title }: { icon: ReactNode; title: string }) {
 export function NewAutomationDialog({
   step,
   onStep,
-  onOpenApi,
-  dataSource,
-}: {
+  onReview,
+  dataSource, background, onBackground,
+}: CreationProps & {
   step: NewStep;
   onStep: (step: NewStep | null) => void;
-  onOpenApi: () => void;
+  onReview: (input: ImportSource) => void;
   dataSource: StudioDataSource;
 }) {
   const [title, line] = HEADINGS[step];
-  const openApiNext = useRef(false);
+  const openingPanel = useRef(false);
+  const review = useRef<ImportSource | null>(null);
   // The dialog has no trigger of its own, so it remembers where focus was.
   const [opener] = useState(() => document.activeElement as HTMLElement | null);
   // "Back" puts focus on the choice that was left.
@@ -272,42 +372,49 @@ export function NewAutomationDialog({
     onStep('choose');
   };
   // The import window opens after this one has closed, so each puts focus back where it was.
-  const toOpenApi = () => {
-    openApiNext.current = true;
+  const toReview = (input: ImportSource) => {
+    review.current = input;
     onStep(null);
   };
+  if (step === 'empty') return <StartEmpty onBackground={onBackground} dataSource={dataSource} onBack={back} />;
   return (
     <Dialog open onOpenChange={open => !open && onStep(null)}>
       <DialogContent
         onCloseAutoFocus={event => {
           event.preventDefault();
-          opener?.focus();
-          if (openApiNext.current) onOpenApi();
+          if (openingPanel.current) {
+            openingPanel.current = false;
+            document.querySelector<HTMLInputElement>('#create-automation input')?.focus();
+          } else opener?.focus();
+          if (review.current) onReview(review.current);
         }}
-        className="max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] overflow-y-auto max-sm:p-4 max-sm:[&>button]:top-2 max-sm:[&>button]:right-2 max-sm:[&>button]:flex max-sm:[&>button]:size-11 max-sm:[&>button]:items-center max-sm:[&>button]:justify-center">
+        className={`${step === 'import' ? 'max-w-[35rem]' : ''} max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] overflow-y-auto max-sm:[--aui-dialog-pad:1rem] max-sm:[&>button]:top-2 max-sm:[&>button]:right-2 max-sm:[&>button]:flex max-sm:[&>button]:size-11 max-sm:[&>button]:items-center max-sm:[&>button]:justify-center`}>
         {/* The dialog renders outside the page, so it needs the page's style scope again. */}
         <div className="studio-frame-body">
           <div className="studio-auto-dialog">
-            <DialogHeader>
+            <DialogHeader className={step === 'import' ? 'gap-2 pb-0' : undefined}>
               <DialogTitle>{title}</DialogTitle>
               <DialogDescription>{line}</DialogDescription>
             </DialogHeader>
-            {step === 'empty' && <StartEmpty dataSource={dataSource} onBack={back} />}
-            {step === 'import' && <ImportFile dataSource={dataSource} onBack={back} onOpenApi={toOpenApi} />}
+            {step === 'import' && <ImportFile dataSource={dataSource} onBack={back} onReview={toReview} />}
             {step === 'choose' && (
               <div className="studio-auto-choices">
-                <button type="button" autoFocus={left === 'empty'} onClick={() => onStep('empty')}>
-                  <Choice icon={<Plus size={16} />} title="Start empty" />
+                {background && <p role="status">{background.pending ? 'Creating…' : background.message}</p>}
+                <button type="button" disabled={background?.pending} autoFocus={left === 'empty'} onClick={() => { openingPanel.current = true; onStep('empty'); }}>
+                  <Choice icon={<Plus size={16} />} title="Start empty" detail="Open a blank automation and add your own steps." />
                 </button>
                 <Link href="/templates">
                   <Choice
                     icon={<LayoutTemplate size={16} />}
                     title="Start from a template"
+                    detail={`Copy one of ${listAllStudioTemplates().length} ready-made automations.`}
                   />
                 </Link>
-                <button type="button" autoFocus={left === 'import'} onClick={() => onStep('import')}>
-                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" />
+                {background && <p role="status">{background.pending ? 'Creating…' : background.message}</p>}
+                <button type="button" disabled={background?.pending} autoFocus={left === 'import'} onClick={() => onStep('import')}>
+                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" detail="Paste or upload n8n, Shopify Flow or Archway JSON." />
                 </button>
+                <DialogFooter><Button onClick={() => onStep(null)}>Cancel</Button></DialogFooter>
               </div>
             )}
           </div>

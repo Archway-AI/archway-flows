@@ -1,6 +1,7 @@
 'use client';
+import { Disclosure } from '@archwayai/ui/ui';
 import { scanRawSecrets } from '@archwayai/flows-config';
-import { Download, Paperclip } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { applyLocalPin } from '../lib/pin-sync';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../lib/types';
@@ -57,6 +58,7 @@ export function PinDataPanel({
 }) {
   const [text, setText] = useState(() => JSON.stringify(flow.pinData?.[node.id] ?? {}, null, 2));
   const [error, setError] = useState('');
+  const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const latestFlowRef = useRef(flow);
   latestFlowRef.current = flow;
@@ -117,6 +119,7 @@ export function PinDataPanel({
       ) {
         dirtyRef.current = false;
         if (clear) setText('{}');
+        setEditing(false);
         setError('');
       }
     } catch (reason) {
@@ -172,7 +175,7 @@ export function PinDataPanel({
         saveSeqRef.current === currentSaveSeq &&
         latestFlowRef.current.slug === startSlug
       ) {
-        setError(reason instanceof Error ? reason.message : 'Unable to upload file blob');
+        setError('The file could not be attached. The saved values are still in place.' + (reason instanceof Error ? ' ' + reason.message : ''));
       }
     } finally {
       if (mountedRef.current && saveSeqRef.current === currentSaveSeq) {
@@ -181,18 +184,20 @@ export function PinDataPanel({
     }
   }
 
+  const fileRef = useRef<HTMLInputElement>(null);
   const pinnedBlob = extractBlobRefInfo(flow.pinData?.[node.id]);
   const blobUrl = pinnedBlob && dataSource.blobDownloadUrl ? dataSource.blobDownloadUrl(pinnedBlob.sha256) : null;
 
   return (
-    <section className="studio-inspector-section">
-      <h3>Pin data</h3>
-      <p className="studio-help">Use JSON or a content-addressed file blob as a fixture during simulation.</p>
+    <section className="studio-inspector-section saved-data">
+      <h3>Saved test data</h3>
+      <p className="studio-help">Tests use these values until you remove them. Live runs never do.</p>
       {pinnedBlob && (
         <div className="studio-blob-pill">
           <span className="mono">
-            $blobRef {pinnedBlob.sha256.slice(0, 12)}… ({formatByteSize(pinnedBlob.bytes)})
+            Attachment ({formatByteSize(pinnedBlob.bytes)})
           </span>
+          <Disclosure summary="File checksum"><code>{pinnedBlob.sha256}</code></Disclosure>
           {blobUrl && (
             <a className="studio-button" href={blobUrl} download={`${pinnedBlob.sha256}.blob`}>
               <Download size={13} aria-hidden="true" />
@@ -201,6 +206,18 @@ export function PinDataPanel({
           )}
         </div>
       )}
+      <div hidden={editing} className={editing ? undefined : "studio-toolbar-group"}>
+        <button type="button" className="studio-button" aria-expanded={editing} disabled={saving}
+          onClick={() => setEditing(true)}>Edit values</button>
+        {dataSource.uploadBlob && <button type="button" className="studio-button" disabled={disabled || saving}
+          onClick={() => { setEditing(true); fileRef.current?.click(); }}>Attach a file</button>}
+        <button type="button" className="studio-remove-pin"
+          disabled={disabled || saving || !Object.hasOwn(flow.pinData ?? {}, node.id)}
+          onClick={() => void save(true)}>Remove</button>
+      </div>
+      <div hidden={!editing} className="pin-editor">
+      <Disclosure summary="For developers" open>
+      <h4>Edit values</h4>
       <textarea
         aria-label="Pinned JSON"
         className="studio-input mono"
@@ -213,20 +230,12 @@ export function PinDataPanel({
           setText(event.target.value);
         }}
       />
-      {error && (
-        <p className="studio-error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="studio-toolbar-group">
-        <button type="button" className="studio-button" disabled={disabled || saving} onClick={() => void save(false)}>
-          Save fixture
-        </button>
+      </Disclosure>
         {dataSource.uploadBlob && (
           <label className={`studio-button${disabled || saving ? ' is-disabled' : ''}`}>
-            <Paperclip size={13} aria-hidden="true" />
-            <span>Attach file</span>
+            <span>Attach a file</span>
             <input
+              ref={fileRef}
               type="file"
               aria-label="Attach file blob"
               hidden
@@ -234,19 +243,37 @@ export function PinDataPanel({
               onChange={event => {
                 const file = event.target.files?.[0];
                 event.target.value = '';
-                if (file) void attachBlobFile(file);
+                if (file) { setEditing(true); void attachBlobFile(file); }
               }}
             />
           </label>
         )}
+      {dataSource.uploadBlob && <p className="studio-help">Files must be between 1 byte and 5 MiB.</p>}
+      {error && (
+        <p className="text-ds-danger" role="alert">
+          {error}
+        </p>
+      )}
         <button
           type="button"
-          className="studio-button"
+          className="studio-remove-pin"
           disabled={disabled || saving || !Object.hasOwn(flow.pinData ?? {}, node.id)}
           onClick={() => void save(true)}
         >
-          Clear
+          Remove saved data
         </button>
+      <div className="studio-inspector-footer">
+        <button type="button" className="studio-button" disabled={saving} onClick={() => {
+          editSeqRef.current += 1;
+          dirtyRef.current = false;
+          setText(serialized);
+          setEditing(false);
+          setError('');
+        }}>Cancel</button>
+        <button type="button" className="studio-button studio-test-primary" disabled={disabled || saving} onClick={() => void save(false)}>
+          Save test data
+        </button>
+      </div>
       </div>
     </section>
   );

@@ -2,12 +2,13 @@
 
 import {
   ArrowLeft,
+  Package,
   Blocks,
   Bot,
   ChevronRight,
   Code2,
   GitBranch,
-  Plus,
+  Clock,
   Search,
   Shuffle,
   UserCheck,
@@ -15,7 +16,9 @@ import {
   Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { ServiceIcon } from './list-parts';
+import { stepName } from '../lib/run-words';
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   buildPaletteTaxonomy,
   isImeComposingKeyEvent,
@@ -38,20 +41,24 @@ const CATEGORY_ICONS: Record<PaletteTaxonomyId, LucideIcon> = {
 };
 
 interface NodePaletteProps {
+  liveTools?: ReadonlySet<string>;
   items: readonly PaletteItem[];
   onAdd: (item: PaletteItem) => void;
   onClose: () => void;
   focusToken?: number;
   insertAfterLabel?: string;
   excludeTriggers?: boolean;
+  replaceStart?: boolean;
 }
 
 interface PickerRow {
+  section?: string;
   key: string;
   title: string;
   description: string;
   icon?: LucideIcon;
   mark?: string;
+  slug?: string;
   count?: number;
   badge?: string;
   item?: PaletteItem;
@@ -72,6 +79,7 @@ function PickerRowButton({
   onFocusRow: (index: number) => void;
 }) {
   const item = row.item;
+  const Icon = row.icon ?? (item?.type === 'wait' ? Clock : item?.type === 'approval' ? UserCheck : item?.type === 'branch' ? GitBranch : undefined);
   if (item) {
     return (
       <li>
@@ -87,19 +95,19 @@ function PickerRowButton({
           }}
           onClick={row.onActivate}
         >
+          {Icon && <span className="studio-picker-row-icon"><Icon size={16} /></span>}
           <span className="studio-picker-leaf-copy">
             <strong>{row.title}</strong>
             <span className="studio-picker-leaf-desc">{row.description}</span>
           </span>
           <span className="studio-picker-leaf-end">
             {row.badge && <span className="studio-picker-badge">{row.badge}</span>}
-            <Plus size={14} aria-hidden="true" />
+            <ChevronRight size={14} aria-hidden="true" />
           </span>
         </button>
       </li>
     );
   }
-  const Icon = row.icon;
   return (
     <li>
       <button
@@ -109,14 +117,14 @@ function PickerRowButton({
         onFocus={() => onFocusRow(index)}
         onClick={row.onActivate}
       >
-        <span className="studio-picker-row-icon" aria-hidden="true">
-          {Icon ? <Icon size={16} /> : row.mark}
-        </span>
+        {(row.slug || Icon || row.mark) && <span className="studio-picker-row-icon" aria-hidden="true">
+          {row.slug ? <ServiceIcon slug={row.slug} /> : Icon ? <Icon size={16} /> : row.mark}
+        </span>}
         <span className="studio-picker-row-copy">
           <strong>{row.title}</strong>
           <span>{row.description}</span>
         </span>
-        <span className="studio-picker-row-count tabular-nums">{row.count}</span>
+
         <ChevronRight size={16} aria-hidden="true" />
       </button>
     </li>
@@ -128,9 +136,9 @@ export function resolvePickerHeading(input: { searching: boolean; groupTitle?: s
   return input.groupTitle ?? input.categoryTitle ?? input.insertAfterLabel ?? 'What happens next?';
 }
 
-export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfterLabel, excludeTriggers = false }: NodePaletteProps) {
+export function NodePalette({ items, liveTools, onAdd, onClose, focusToken = 0, insertAfterLabel, replaceStart, excludeTriggers = false }: NodePaletteProps) {
   const [query, setQuery] = useState('');
-  const [categoryId, setCategoryId] = useState<PaletteTaxonomyId | null>(null);
+  const [categoryId, setCategoryId] = useState<PaletteTaxonomyId | null>(replaceStart ? 'triggers' : null);
   const [groupId, setGroupId] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(-1);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -142,39 +150,94 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfter
   const taxonomy = useMemo(() => buildPaletteTaxonomy(items, { excludeTriggers }), [items, excludeTriggers]);
   const results = useMemo(() => searchPaletteItems(items, query), [items, query]);
   const category = taxonomy.find(entry => entry.id === categoryId);
-  const group = category?.groups.find(entry => entry.id === groupId);
+  const groups = useMemo(() => {
+    if (!category) return [];
+    if (!replaceStart) return category.groups;
+    const events = category.groups.filter(entry => entry.id.startsWith('triggers:app:'));
+    if (!events.length) return category.groups;
+    return [
+      ...category.groups.filter(entry => !events.includes(entry)),
+      { id: 'app-events', title: 'App events', description: '', items: events.flatMap(entry => entry.items) },
+    ];
+  }, [category, replaceStart]);
+  const group = groups.find(entry => entry.id === groupId);
   const searching = query.trim().length > 0;
   const depth = group ? 2 : category ? 1 : 0;
 
+  const apps = taxonomy.find(entry => entry.id === 'apps');
+  const shortcuts = ['branch', 'wait', 'approval'].flatMap(type => items.filter(item => item.type === type && item.id.startsWith('core:')));
+  const home: PickerRow[] = [];
+  for (const entry of apps?.groups ?? []) {
+    if (entry.items.every(item => item.category === 'Connect tools') &&
+        !entry.items.some(item => item.toolName && liveTools?.has(item.toolName))) continue;
+    const description: Record<string, string> = {
+      inventory: 'Stock levels and availability', commerce: 'Orders, products and customers', helpdesk: 'Tickets and replies',
+      campaigns: 'Message flows', subscriptions: 'Plans, skips and payments',
+    };
+    home.push({
+      section: 'Apps', key: entry.id, title: entry.title.replace(/^Archway /, ''),
+      description: (description[entry.appSlug ?? ''] ?? entry.items[0]?.description ?? entry.items[0]?.title ?? entry.title) + connection(entry.items),
+      slug: entry.appSlug === 'inventory' ? undefined : entry.appSlug,
+      icon: entry.appSlug === 'inventory' ? Package : undefined,
+      onActivate: () => {
+        navigatedRef.current = true;
+        setCategoryId('apps');
+        setGroupId(entry.id);
+      },
+    });
+  }
+  for (const item of shortcuts) {
+    home.push({ section: 'Flow', key: item.id, item, title: item.type === 'branch' ? 'Check' : item.type === 'approval' ? 'Ask for approval' : 'Wait',
+      description: item.type === 'branch' ? 'Go one way or another' : item.type === 'wait' ? 'For a time or an event' : 'A person decides first',
+      onActivate: () => onAdd(item) });
+  }
+  for (const entry of taxonomy) {
+    if (!entry.items.some(item => !shortcuts.includes(item))) continue;
+    home.push({
+      section: 'More steps', key: entry.id,
+      title: entry.id === 'apps' ? 'All apps and outside tools' : entry.id === 'flow' ? 'Other paths' : entry.title,
+      description: entry.description, icon: CATEGORY_ICONS[entry.id], count: entry.count,
+      onActivate: () => {
+        navigatedRef.current = true;
+        setCategoryId(entry.id);
+        setGroupId(null);
+      },
+    });
+  }
+  function connection(items: readonly PaletteItem[]) {
+    if (!items.every(item => item.category === 'Connect tools')) return '';
+    if (!liveTools) return ' · Connection unknown';
+    return items.some(item => item.toolName && liveTools.has(item.toolName)) ? '' : ' · Not connected';
+  }
+
+  const triggerLabels: Record<string, string> = {
+    manual: 'Manual', schedule: 'Schedule', webhook: 'Webhook', poll: 'Polling', form: 'Form',
+    chat: 'Chat', connections_event: 'Connections event', subflow: 'Start from another automation', mcp_tool: 'Outside tool trigger',
+  };
   const rows: PickerRow[] = searching
     ? results.map(({ item, badge }) => ({
         key: item.id,
-        title: item.title,
-        description: item.description ?? item.category,
+        title: item.title === item.toolName ? stepName(item.title) : item.title,
+        description: (item.description ?? item.category) + connection([item]),
         ...(badge ? { badge } : {}),
         item,
         onActivate: () => onAdd(item),
       }))
     : !category
-      ? taxonomy.map(entry => ({
-          key: entry.id,
-          title: entry.title,
-          description: entry.description,
-          icon: CATEGORY_ICONS[entry.id],
-          count: entry.count,
-          onActivate: () => {
-            navigatedRef.current = true;
-            setCategoryId(entry.id);
-            setGroupId(null);
-          },
-        }))
-      : category.groups.length && !group
-        ? category.groups.map(entry => ({
+      ? home
+      : groups.length && !group
+        ? groups.flatMap<PickerRow>(entry => replaceStart && entry.id === 'triggers:core'
+          ? entry.items.map(item => ({
+              key: item.id, title: triggerLabels[item.type] ?? item.title, item,
+              description: '',
+              onActivate: () => onAdd(item),
+            }))
+          : ({
             key: entry.id,
             title: entry.title,
-            description: entry.description,
-            mark: entry.title.replace(/^Archway /, '').slice(0, 2),
-            count: entry.items.length,
+            description: replaceStart ? '' : entry.description + connection(entry.items),
+            mark: replaceStart ? '' : entry.title.replace(/^Archway /, '').slice(0, 2),
+            ...(replaceStart ? {} : { count: entry.items.length }),
             onActivate: () => {
               navigatedRef.current = true;
               setGroupId(entry.id);
@@ -182,11 +245,16 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfter
           }))
         : (group?.items ?? category.items).map(item => ({
             key: item.id,
-            title: item.title,
-            description: item.description ?? item.category,
+            title: item.title === item.toolName ? stepName(item.title) : item.title,
+            description: (item.description ?? item.category) + connection([item]),
             item,
             onActivate: () => onAdd(item),
           }));
+  if (replaceStart && !searching && !group) {
+    const rank = (row: PickerRow) => row.item ? Object.keys(triggerLabels).indexOf(row.item.type) * 2
+      : row.key === 'triggers:webhook-providers' ? 5 : 1;
+    rows.sort((a, b) => rank(a) - rank(b));
+  }
   const rowCount = rows.length;
 
   useEffect(() => {
@@ -223,6 +291,7 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfter
   function goBack() {
     navigatedRef.current = true;
     if (groupId) setGroupId(null);
+    else if (replaceStart) onClose();
     else setCategoryId(null);
   }
 
@@ -277,34 +346,37 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfter
     ? 'Matching nodes'
     : !category
       ? 'Node categories'
-      : category.groups.length && !group
+      : groups.length && !group
         ? `${category.title} groups`
         : `${group?.title ?? category.title} nodes`;
 
   return (
-    <aside ref={asideRef} className="studio-picker nokey" aria-label="What happens next?" onKeyDown={handleKeyDown}>
+    <aside ref={asideRef} className="studio-picker nokey" data-replacing={replaceStart || undefined} aria-label="What happens next?" onKeyDown={handleKeyDown}>
       <div className="studio-picker-head">
-        {!searching && category ? (
+        {!searching && category && !replaceStart ? (
           <button ref={backRef} type="button" className="studio-icon-button studio-picker-back" aria-label="Back" onClick={goBack}>
             <ArrowLeft size={15} aria-hidden="true" />
           </button>
         ) : null}
-        <h2>{heading}</h2>
-        <button type="button" className="studio-icon-button" aria-label="Close node picker" onClick={onClose}>
+        <div className="min-w-0 flex-1">
+          <h2>{replaceStart && !group ? 'Replace start' : depth === 0 && !searching ? 'What happens next?' : heading}</h2>
+          {insertAfterLabel && <p className="studio-muted">{insertAfterLabel}</p>}
+        </div>
+        {!replaceStart && <button type="button" className="studio-icon-button" aria-label="Close node picker" onClick={onClose}>
           <X size={15} aria-hidden="true" />
-        </button>
+        </button>}
       </div>
       <div className="studio-picker-search">
         <div className="studio-search-box">
           <Search size={15} aria-hidden="true" />
           <input
             ref={searchRef}
-            aria-label="Search nodes"
+            aria-label={replaceStart ? 'Search for a trigger' : 'Search steps'}
             className="studio-search-input"
             value={query}
             onChange={event => setQuery(event.target.value)}
             onFocus={() => setActiveIndex(-1)}
-            placeholder="Search nodes..."
+            placeholder={replaceStart ? 'Search for a trigger' : 'Search steps'}
           />
         </div>
       </div>
@@ -326,18 +398,21 @@ export function NodePalette({ items, onAdd, onClose, focusToken = 0, insertAfter
         ) : (
           <ul className="studio-picker-list" aria-label={listLabel}>
             {rows.map((row, index) => (
+              <Fragment key={row.key}>
+              {row.section && rows[index - 1]?.section !== row.section && <li className="picker-group-title"><h3 className="pt-3 pb-1">{row.section}</h3></li>}
               <PickerRowButton
-                key={row.key}
                 row={row}
                 index={index}
                 active={index === activeIndex}
                 register={registerRow}
                 onFocusRow={setActiveIndex}
               />
+              </Fragment>
             ))}
           </ul>
         )}
       </div>
+      {replaceStart && <div className="studio-inspector-footer"><button type="button" className="studio-button" ref={backRef} onClick={goBack}>Back</button></div>}
     </aside>
   );
 }

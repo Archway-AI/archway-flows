@@ -81,7 +81,7 @@ describe('HostedFormRunner focus management in DOM', () => {
 });
 
 describe('ConnectBindingCards dialog focus and Escape handling in DOM', () => {
-  it('wires useDialogFocus into the binding editor so Escape closes the modal and restores focus', async () => {
+  it('uses the shared panel in the binding editor so Escape closes the modal and restores focus', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -106,7 +106,7 @@ describe('ConnectBindingCards dialog focus and Escape handling in DOM', () => {
       );
     });
 
-    const dialogForm = host.querySelector('form[role="dialog"]');
+    const dialogForm = document.querySelector('[role="dialog"]');
     expect(dialogForm).not.toBeNull();
     expect(dialogForm?.contains(document.activeElement)).toBe(true);
 
@@ -114,8 +114,12 @@ describe('ConnectBindingCards dialog focus and Escape handling in DOM', () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
 
-    expect(host.querySelector('form[role="dialog"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });
+});
+
+it('starts a new outside tool with sign-in managed in Connected accounts', () => {
+  expect(emptyBindingDraft().authKind).toBe('connect_managed');
 });

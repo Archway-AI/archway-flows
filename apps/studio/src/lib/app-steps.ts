@@ -1,4 +1,4 @@
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, type ExtensionManifest } from '@archwayai/flows-extensions';
+import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, type ConnectToolDescriptor, type ExtensionManifest } from '@archwayai/flows-extensions';
 import type { FrameConsole } from '@archwayai/ui/frame';
 import { appName } from './app-names';
 import { PLAIN_STEPS } from './plain-steps';
@@ -20,6 +20,7 @@ export interface AppStep {
   /** The event name or the operation, as a flow definition writes it. */
   readonly operation: string;
   /** Lookups and actions are pinned by hash. Events are not. */
+  readonly tool?: ConnectToolDescriptor | undefined;
   readonly schemaHash?: string;
   readonly searchable: string;
 }
@@ -50,6 +51,7 @@ export function listAppSteps(manifests: readonly ExtensionManifest[]): AppSteps[
         name,
         text,
         operation,
+        tool: kind === 'event' ? undefined : tools[operation],
         schemaHash: kind === 'event' ? undefined : tools[operation]?.schemaHash,
         searchable: [name, text, item.title, item.id, operation].join('\n').toLowerCase(),
       };

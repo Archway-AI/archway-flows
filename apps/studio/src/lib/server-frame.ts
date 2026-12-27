@@ -14,7 +14,9 @@ export interface ServerFrameContext {
   readonly appName: string;
   readonly signedIn: boolean;
   readonly authUnavailable?: boolean;
+  readonly accountEmail?: string;
   readonly accountName?: string;
+  readonly organizationName?: string;
   readonly orgRole?: string;
   readonly storeId?: string;
   readonly consoleUrl?: string;
@@ -37,6 +39,7 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
   if (!config) {
     return {
       consoleConfigured: false,
+      organizationName: process.env.ARCHWAY_FLOWS_ORGANIZATION_NAME?.trim() || undefined,
       consoleState: 'none',
       appName: 'Automations',
       signedIn: false,
@@ -78,6 +81,7 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
     consoleState: frame ?? 'unavailable',
     appName,
     signedIn: true,
+    accountEmail: session.auth.email,
     accountName: session.auth.name ?? 'Your account',
     orgRole: session.auth.orgRole,
     storeId: session.auth.storeId,

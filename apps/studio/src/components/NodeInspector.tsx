@@ -1,10 +1,23 @@
 'use client';
 
+import { AppIcon } from '@archwayai/ui/frame';
+import { friendlyStepText } from '../lib/friendly-text';
+import { Badge, Disclosure, Button } from '@archwayai/ui/ui';
+
+import { validateExpressionPreview } from '../lib/upstream-schema';
+import { durationText, stepState } from '../lib/run-words';
+import { displayField, displayValue, usesInput } from '../lib/display-values';
+import { StepIcon, classifyFlowStep, describeFlowStep, isStepDisabled } from './FlowNodeCard';
+import { ControlStepFields } from './ControlStepFields';
+import { EditorSelect } from './EditorSelect';
+
 import { clearInlineUnbroughtForNode } from '../lib/import-flow';
 import { handlePanelEscape } from '../lib/menu-keys';
-import { AlertCircle, AlertTriangle, ExternalLink, Pin, Play, RefreshCw, Trash2, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Workflow, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import {
+  isValidFiveFieldCron,
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   WEBHOOK_PROVIDERS,
   buildWebhookProviderSampleEnvelope,
@@ -58,11 +71,13 @@ import {
   useBrowserWasmKernel,
 } from '../lib/wasm-preview';
 import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, type ConditionPlace, type FilterDraftEntry } from '../lib/condition-builder';
-import { handleTablistKeyDown } from '../lib/tabs';
+import { Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
+import { ScheduleFields } from './ScheduleFields';
+import { ResultView } from './TestResultsPanel';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
 import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
-import { applyRunMode, shouldShowRunMode } from '../lib/run-mode';
+import { readRunMode, applyRunMode, canSkipStep, MARKED_OFF_WARNING, ROUTING_ADVICE, shouldShowRunMode } from '../lib/run-mode';
 import { ReentryPolicyField } from './ReentryPolicyField';
 import { GoesToList } from './GoesToList';
 import { buildGoesToRows, removeLineTo } from '../lib/goes-to';
@@ -73,7 +88,7 @@ import { TriggerAnomalyChart } from './TriggerAnomalyChart';
 import { PinDataPanel } from './PinDataPanel';
 import { ConditionBuilder } from './ConditionBuilder';
 import { ExpressionEditor } from './ExpressionEditor';
-import { SchemaForm, type JsonSchema } from './SchemaForm';
+import { ExpressionTarget, RepairTarget, SourceTarget, SchemaForm, type JsonSchema } from './SchemaForm';
 
 interface LoadOptionChoice {
   label: string;
@@ -124,19 +139,27 @@ interface NodeInspectorProps {
   hidden?: boolean;
   tab?: InspectorTab;
   onTabChange?: (tab: InspectorTab) => void;
+  stepPayload?: Record<string, unknown> | undefined;
+  startPicker?: ReactNode;
+  stepDataMenu?: ReactNode;
   testResults?: ReactNode;
   stepTitle?: string;
+  onReplaceStart?: (() => void) | undefined;
+  onSimulate?: (() => void) | undefined;
+  onOpenJson?: () => void;
   onOpenFlowSettings?: (() => void) | undefined;
   numbers?: NumbersState;
+  onToggleNumbers?: () => void;
+  starts?: { windowDays: number; totalRuns: number };
   connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
   onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
 
-export type InspectorTab = 'setup' | 'results';
+export type InspectorTab = 'setup' | 'input' | 'results' | 'test';
 
-const INSPECTOR_TABS: readonly InspectorTab[] = ['setup', 'results'];
+
 
 export function NodeInspector({
   hidden = false,
@@ -173,13 +196,23 @@ export function NodeInspector({
   testRunErrorSummary,
   tab,
   onTabChange,
+  stepPayload,
+  stepDataMenu,
   testResults,
   stepTitle,
+  startPicker,
+  onReplaceStart,
+  onSimulate,
+  onOpenJson,
   onOpenFlowSettings,
-  numbers,
+  numbers, onToggleNumbers, starts,
   connectedAccounts,
   onAssignStepAccount,
 }: NodeInspectorProps) {
+  const [httpTarget, setHttpTarget] = useState<HTMLDivElement | null>(null);
+  const [lineTarget, setLineTarget] = useState<HTMLDivElement | null>(null);
+  const [repairTarget, setRepairTarget] = useState<HTMLDivElement | null>(null);
+  const [expressionTarget, setExpressionTarget] = useState<HTMLDivElement | null>(null);
   const [localTab, setLocalTab] = useState<InspectorTab>('setup');
   const inspectorTab = tab ?? localTab;
   const setInspectorTab = onTabChange ?? setLocalTab;
@@ -201,7 +234,8 @@ export function NodeInspector({
     [testRunActive, testRunStale, testStep, isTrigger, testSteps, testRunStatus, testRunErrorSummary],
   );
   const pathState = testResultsView.pathState;
-  const offerRunMode = !isTrigger && shouldShowRunMode(node);
+  const skippable = !isTrigger && canSkipStep(flow, node);
+  const offerRunMode = !isTrigger && shouldShowRunMode(node) && (skippable || node.type !== 'merge');
   const goesToRows = useMemo(() => buildGoesToRows(flow, node.id), [flow, node.id]);
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
@@ -232,7 +266,7 @@ export function NodeInspector({
     };
   }, []);
   const currentStepKey = `${flow.slug}:${node.id}`;
-  const currentStepSignature = useMemo(() => computeStepTestSignature(flow, node.id), [flow, node.id]);
+  const currentStepSignature = useMemo(() => JSON.stringify([computeStepTestSignature(flow, node.id), stepPayload]), [flow, node.id, stepPayload]);
   const latestStepSignatureRef = useRef(currentStepSignature);
   latestStepSignatureRef.current = currentStepSignature;
   useEffect(() => {
@@ -253,7 +287,7 @@ export function NodeInspector({
     const startSlug = flow.slug;
     const startNodeId = node.id;
     const key = `${startSlug}:${startNodeId}`;
-    const signature = computeStepTestSignature(flow, startNodeId);
+    const signature = currentStepSignature;
     const isCurrentRequest = () =>
       inspectorMountedRef.current &&
       stepTestSeqRef.current === reqSeq &&
@@ -265,6 +299,7 @@ export function NodeInspector({
         editMode: !disabled,
         flow,
         nodeId: startNodeId,
+        ...(stepPayload ? { triggerPayload: stepPayload } : {}),
         testStep: dataSource.testStep,
         onStart: () => setStepTestState({ key, signature, running: true, result: null, error: '' }),
       });
@@ -297,6 +332,7 @@ export function NodeInspector({
   const filterDrafts = controlledFilterDrafts ?? localFilterDrafts;
   const setFilterDrafts = onFilterDraftsChange ?? setLocalFilterDrafts;
 
+  const [observationTarget, setObservationTarget] = useState<HTMLDivElement | null>(null);
   const isCodeNode = node.type === 'code' && !isTrigger;
   const codeExprInput = isCodeNode && isCodeInputExpr(node.input);
   const codeInputView = isCodeNode && !codeExprInput
@@ -333,6 +369,13 @@ export function NodeInspector({
     () => computeUpstreamPaths(flow, node.id, manifests, runSteps, connectTools, observedSchemas),
     [flow, node.id, manifests, runSteps, connectTools, observedSchemas],
   );
+  const samples = expressionPaths.filter(path => path.group !== 'functions' && path.fieldLabel
+    && path.sampleSource !== 'schema' && path.sampleValue !== undefined && typeof path.sampleValue !== 'object');
+  const earlierValues = samples.filter((sample, index) => samples.findIndex(other => other.path === sample.path) === index);
+  const [showAllFor, setShowAllFor] = useState('');
+  const showAll = showAllFor === node.id;
+  const usedValues = earlierValues.filter(path => usesInput(node, path.path));
+  const accounts = connectedAccounts?.filter(account => account.enabled && account.status !== 'unauthorized') ?? [];
   const allowedIds = useMemo(() => upstreamIds(flow, node.id), [flow, node.id]);
   const { kernel: wasmKernel } = useBrowserWasmKernel();
   const previewBundle = useMemo(
@@ -372,12 +415,10 @@ export function NodeInspector({
     const nextNode: StudioNode = { ...node };
     if (next === undefined) delete nextNode[key];
     else nextNode[key] = next;
-    if (node.type === 'hold_until' && Object.hasOwn(nextNode, 'condition')) {
-      delete nextNode.condition;
-    }
     onChange(nextNode);
   };
-  const schema = match?.inputSchema as JsonSchema | undefined;
+  const liveTool = liveConnectTools.find(tool => tool.name === node.tool);
+  const schema = (match?.inputSchema ?? liveTool?.inputSchema) as JsonSchema | undefined;
   const relevantPickers = useMemo(() => {
     if (match?.pickers && match.pickers.length > 0) return match.pickers;
     if (typeof node.tool === 'string') {
@@ -420,13 +461,329 @@ export function NodeInspector({
     }
   }
 
+  const [filterEditor, setFilterEditor] = useState<string>();
+  const [sourceTarget, setSourceTarget] = useState<HTMLDivElement | null>(null);
+  const isEvent = isTrigger && node.type === 'connections_event';
+  const eventName = typeof node.eventName === 'string' ? node.eventName : '';
+  const apps = manifests.filter(item => item.triggers.length);
+  const app = isEvent ? apps.find(item => item.triggers.some(entry => entry.eventName === eventName)) : undefined;
+  const zone = typeof node.timezone === 'string' ? node.timezone : 'UTC';
+  const invalidSchedule = isTrigger && node.type === 'schedule' &&
+    (typeof node.cron !== 'string' || !isValidFiveFieldCron(node.cron));
+  const missingUrlSource = node.type === 'http_request' && node.url && typeof node.url === 'object' &&
+    '$expr' in node.url && typeof node.url.$expr === 'string' &&
+    validateExpressionPreview(node.url.$expr, allowedIds).error?.startsWith('Unknown upstream step:');
+  const changedTool = Boolean(liveTool?.schemaHash && typeof node.schemaHash === 'string' && liveTool.schemaHash !== node.schemaHash);
+  const brokenFields = Object.entries(node.args && typeof node.args === 'object' ? node.args : {})
+    .filter(([key, value]) => Object.hasOwn(schema?.properties ?? {}, key) &&
+      value && typeof value === 'object' && '$expr' in value && typeof value.$expr === 'string' &&
+      validateExpressionPreview(value.$expr, allowedIds).error?.startsWith('Unknown upstream step:'))
+    .map(([key]) => key);
+  const brokenArgument = brokenFields.length > 0;
+  const visibleFindings = findings.filter(finding => {
+    if (invalidSchedule && finding.path === '$.trigger.cron' && finding.rule === 'R01_GRAPH_IDS_AND_PORTS') return false;
+    if (changedTool && finding.message === 'Tool name or schema hash does not match the Connect descriptor.') return false;
+    if (finding.message === 'Expression references an unavailable value' && brokenFields.some(key => finding.path.endsWith(`.args.${key}`))) return false;
+    if (missingUrlSource && finding.path.endsWith('.url') && finding.message === 'Expression references an unavailable value') return false;
+    return true;
+  });
+  const frequency = isTrigger && offersReentryPolicy(node.type) && (
+    <ReentryPolicyField
+      node={node}
+      disabled={disabled}
+      draft={reentryDrafts[node.id]}
+      onDraftChange={entry =>
+        setReentryDrafts(current => {
+          if (entry === undefined) {
+            const { [node.id]: _dropped, ...rest } = current;
+            return rest;
+          }
+          return { ...current, [node.id]: entry };
+        })
+      }
+      onChange={onChange}
+    />
+  );
+  const defaultControlMode = ['subflow', 'for_each'].includes(node.type) && readRunMode(node) === 'live';
+  const runModeField = offerRunMode && (
+        <section className="studio-inspector-section" aria-label="When this step runs">
+          <RunModeField node={node} disabled={disabled} onChange={mode => onChange(applyRunMode(node, mode))} />
+        </section>
+      );
+  const failureOptions = !isTrigger && (
+        <section className="studio-inspector-section" aria-label="If it fails">
+          <label className="studio-field">
+            <span className="studio-field-label">If it fails</span>
+            <span className={['hold_until', 'wait', 'approval', 'for_each', 'merge', 'subflow'].includes(node.type) ? 'studio-help' : 'studio-sr-only'}>What happens next</span>
+            <EditorSelect
+              value={String(onError.strategy ?? 'fail')}
+              disabled={disabled}
+              onValueChange={selected =>
+                onChange({
+                  ...node,
+                  onError: { ...onError, strategy: selected },
+                })
+              }
+              options={[
+                { value: "fail", label: "Stop the run" },
+                { value: "continue", label: "Go on with the next step" },
+                { value: "route", label: "Take the If it fails path" },
+              ]}
+            />
+          </label>
+        </section>
+      );
+  const compactStep = ['branch', 'subflow', 'wait', 'hold_until', 'approval', 'merge', 'for_each'].includes(node.type);
+  const exits = goesToRows.length > 0 && (
+        <GoesToList actionsTarget={compactStep ? lineTarget : undefined} rows={(node.type === 'for_each'
+          ? [...goesToRows].sort((a, b) => Number(b.exit === 'Each item') - Number(a.exit === 'Each item'))
+          : goesToRows).map(row => ({ ...row, exit:
+          node.type === 'switch' && row.port === 'default' ? 'Otherwise' :
+          node.type === 'switch' ? row.exit.charAt(0).toUpperCase() + row.exit.slice(1) :
+          row.exit === 'Next step' ? 'Then' :
+          node.type === 'for_each' && row.exit === 'When all are done' ? 'Done' :
+          node.type === 'hold_until' && row.exit === 'It happened' ? 'Matched' :
+          node.type === 'hold_until' && row.exit === 'Time ran out' ? 'Timed out' : row.exit
+        }))} inline={node.type === 'http_request'} editable={!disabled} onRemove={row => row.targetId !== null && commitFlow(removeLineTo(flow, node.id, row.targetId, row.port))} />
+      );
+  const dynamicMethod = isDynamicHttpMethod(node.method);
+  const hasExplicitLiteralMethod = typeof node.method === 'string' && node.method.trim().length > 0;
+  const currentMethod = hasExplicitLiteralMethod
+    ? (node.method as string).toUpperCase()
+    : dynamicMethod
+      ? '__dynamic__'
+      : '';
+  const readOnlyMethod = hasExplicitLiteralMethod && isReadOnlyHttpMethod(currentMethod);
+  const requiresHttpKey = node.type === 'http_request' && !readOnlyMethod &&
+    !(node.sideEffects === 'idempotent' && (currentMethod === 'PUT' || currentMethod === 'DELETE'));
+  const requiresKey = requiresHttpKey || node.sideEffects === 'non_idempotent';
+  const keyExpression = node.idempotencyKey && typeof node.idempotencyKey === 'object' && '$expr' in node.idempotencyKey
+    ? node.idempotencyKey.$expr : undefined;
+  const keyIssue = typeof keyExpression === 'string' ? validateExpressionPreview(keyExpression, allowedIds).error
+    : node.sideEffects === 'non_idempotent' && !node.idempotencyKey ? 'Enter an idempotency key.' : undefined;
+
+  const stepJson = !isTrigger && !isCodeNode && <>
+    <div className="studio-step-type flex justify-between"><span>Step type</span><span>{node.type}</span></div>
+    <div className="studio-field">
+      <pre className="studio-pre mono" aria-label="Step JSON">{JSON.stringify(
+        compactStep ? Object.fromEntries(Object.entries(node).filter(([key]) => !['type', 'title', 'id'].includes(key))) : node,
+        null, 2)}</pre>
+      {onOpenJson && <Button onClick={onOpenJson}>Open automation JSON</Button>}
+    </div>
+  </>;
+  const showStepJson = !brokenArgument && node.type !== 'http_request';
+  const stepTools = <>
+    {!isTrigger && <div className="empty:hidden" ref={setRepairTarget} />}
+    {showStepJson && stepJson}
+  </>;
+  const keyField = !isTrigger && node.type !== 'http_request' && <div>
+    <SchemaForm
+      key={`${node.id}-idempotency`}
+      expressionPaths={expressionPaths}
+      allowedIds={allowedIds}
+      previewContext={previewBundle.context}
+      wasmKernel={wasmKernel}
+      label="Idempotency key"
+      schema={{ type: 'string', description: 'Required when side effects are non-idempotent.' }}
+      value={node.idempotencyKey ?? ''}
+      disabled={disabled}
+      required={node.sideEffects === 'non_idempotent'}
+      onChange={value => {
+        const next = { ...node };
+        if (value === '') {
+          delete next.idempotencyKey;
+        } else {
+          next.idempotencyKey = value;
+        }
+        onChange(next);
+      }}
+    />
+    {typeof keyExpression === 'string' && keyIssue && <p className="studio-help" role="alert">{keyIssue}</p>}
+  </div>;
+  const extraSettings = (!isTrigger || exits || node.type === 'webhook' || (node.type === 'manual' && frequency)) && <Disclosure className="studio-step-more" summary="More" openOnError open={requiresKey || keyIssue ? true : undefined}>
+        {isTrigger ? <>
+          {exits}
+          {node.type === 'manual' && frequency}
+          {node.type === 'webhook' && <div ref={setObservationTarget} />}
+        </> : <>
+        <div ref={setLineTarget} className="empty:hidden" />
+        {!showStepJson && stepJson}
+        {(typeof node.tool === 'string' || isCodeNode) && exits}
+        {typeof node.tool === 'string' && <div ref={setObservationTarget} />}
+        {isCodeNode && onOpenJson && <Button onClick={onOpenJson}>Open automation JSON</Button>}
+      {relevantPickers.length > 0 && !isTrigger && (
+        <div className="grid gap-3">
+          {relevantPickers.map(picker => {
+            const choices = loadedChoices[picker.id] ?? [];
+            const currentLoadOptions =
+              node.loadOptions && typeof node.loadOptions === 'object' && !Array.isArray(node.loadOptions)
+                ? (node.loadOptions as Record<string, unknown>)
+                : {};
+            const selectedValue =
+              typeof currentLoadOptions[picker.id] === 'string'
+                ? String(currentLoadOptions[picker.id])
+                : '';
+
+            return (
+              <div key={picker.id} className="studio-field">
+                <div className="studio-field-heading">
+                  <span className="studio-field-label">{picker.title}</span>
+                  <button
+                    type="button"
+                    className="studio-button"
+                    disabled={disabled || loadingPickerId === picker.id}
+                    onClick={() => void handleLoadPicker(picker)}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>{loadingPickerId === picker.id ? 'Loading' : 'Load options'}</span>
+                  </button>
+                </div>
+                {loadedChoices[picker.id] && !choices.length && <p className="studio-muted">No choices returned.</p>}
+                <EditorSelect
+                  aria-label={picker.title}
+                  disabled={disabled}
+                  value={selectedValue}
+                  onValueChange={selected =>
+                    onChange({
+                      ...node,
+                      loadOptions: { ...currentLoadOptions, [picker.id]: selected },
+                    })
+                  }
+                  options={[
+                    { value: "", label: choices.length ? 'Select option' : `Query ${picker.queryId}` },
+                    ...(selectedValue && !choices.some(choice => choice.value === selectedValue) ? [{ value: selectedValue, label: selectedValue }] : []),
+                    ...choices.map(choice => (
+                    { value: choice.value, label: choice.label }
+                  )),
+                  ]}
+                />
+              </div>
+            );
+          })}
+          {pickerError && <p role="alert" className="studio-error">{pickerError}</p>}
+        </div>
+      )}
+
+        {defaultControlMode && runModeField}
+        {node.type === 'http_request' && <div ref={setHttpTarget} />}
+        <div className="grid gap-3" ref={setExpressionTarget} />
+
+
+        <dl className="studio-developer-list">
+          {connectProfileSlug && <><dt>Account</dt><dd>{connectProfileSlug}</dd></>}
+          <dt>Step ID</dt>
+          <dd className="mono">{node.id}</dd>
+          {typeof node.tool === 'string' && (
+            <>
+              <dt>Tool name</dt>
+              <dd className="mono">{node.tool}</dd>
+            </>
+          )}
+          {typeof node.schemaHash === 'string' && (
+            <>
+              <dt>Schema hash</dt>
+              <dd className="mono">{node.schemaHash}</dd>
+            </>
+          )}
+        </dl>
+        {!isTrigger && (
+          <>
+          <label className="studio-field">
+            <span className="studio-field-label">Side effects</span>
+            <EditorSelect
+              value={String(node.sideEffects ?? 'none')}
+              disabled={disabled}
+              onValueChange={selected => {
+                const nextEffects = selected;
+                const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                if (node.type === 'http_request' && nextEffects !== 'none') {
+                  delete nextNode.paginate;
+                  delete nextNode.pagination;
+                }
+                onChange(nextNode);
+              }}
+              options={[
+                { value: "none", label: "None (read-only)" },
+                { value: "idempotent", label: "Idempotent write" },
+                { value: "non_idempotent", label: "Non-idempotent write" },
+              ]}
+            />
+          </label>
+
+          {node.sideEffects !== 'non_idempotent' && keyField}
+
+          <div className="studio-meta-block">
+            <span className="studio-field-label">Connect profile</span>
+            <code className="mono">{connectProfileSlug ?? 'Not configured'}</code>
+            {keysUrl && (
+              <a
+                className="studio-inline-link"
+                href={keysUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Manage credentials in Console</span>
+                <ExternalLink size={13} aria-hidden="true" />
+              </a>
+            )}
+          </div>
+          </>
+        )}
+        </>}
+  </Disclosure>;
+  const condition = filterFieldKey && conditionPlace && (
+    <ConditionBuilder
+      key={node.id}
+      developerTools={node.type === 'branch' ? stepTools : undefined}
+      beforeControls={node.type === 'branch' ? <>{failureOptions}{exits}</> : undefined}
+      place={conditionPlace}
+      label={isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}
+      value={node[filterFieldKey]}
+      disabled={disabled}
+      fields={conditionFields}
+      draft={filterDrafts[node.id]}
+      onDraftChange={entry => setFilterDrafts(current => ({ ...current, [node.id]: entry }))}
+      previewContext={conditionPreviewContext}
+      wasmKernel={wasmKernel}
+      expressionPaths={expressionPaths}
+      allowedIds={allowedIds}
+      onChange={next => {
+        if (node.type === 'hold_until') setFilterEditor(node.id);
+        commitCondition(filterFieldKey, next);
+      }}
+    />
+  );
+
+  const simpleHead = isTrigger || ['merge', 'for_each', 'branch', 'switch', 'wait', 'hold_until', 'code', 'http_request'].includes(node.type);
+  const webhookStart = isTrigger && node.type === 'webhook' && !node.title;
+  const stepNameField = <label className="studio-field">
+          <span className="studio-field-label">Step name</span>
+          <input
+            className="studio-input"
+            disabled={disabled}
+            placeholder={stepTitle || describeFlowStep(isTrigger ? 'trigger' : 'node', node).title}
+            value={typeof node.title === 'string' ? node.title : webhookStart ? 'Start from a webhook' : ''}
+            onChange={event => updateField('title', event.target.value)}
+          />
+        </label>;
   return (
-    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined} tabIndex={-1}>
-      <div className="studio-inspector-head">
+    <aside className="studio-inspector studio-panel is-floating nokey" aria-label="Node inspector" hidden={hidden} data-broken-argument={brokenArgument} onKeyDown={onClose ? event => handlePanelEscape(event, onClose) : undefined} tabIndex={-1}>
+      {inspectorTab === 'test' && <>
+        <div className="studio-panel-header">
+          <h2 data-panel-title tabIndex={-1}>Test results</h2>
+          {onClose && <button className="studio-icon-button studio-inspector-close" aria-label="Close inspector" onClick={onClose}><X size={15} /><span className="studio-inspector-back">Back</span></button>}
+        </div>
+        <div className="studio-inspector-body">{testResults}</div>
+      </>}
+      <div className="studio-inspector-head" hidden={inspectorTab === 'test'}>
         <div className="studio-panel-header studio-inspector-header">
+          <span className="studio-small-icon">{app?.appSlug ? <AppIcon slug={app.appSlug} size="sm" /> : simpleHead ? <Workflow size={16} /> : <StepIcon visual={classifyFlowStep(isTrigger ? 'trigger' : 'node', node, false)} nodeType={node.type} />}</span>
           <div className="studio-inspector-title">
-            <h2 tabIndex={-1} data-panel-title>{stepTitle || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
-            <p className="studio-muted">{isTrigger ? 'What starts this automation' : node.type.replaceAll('_', ' ')}</p>
+            <h2 tabIndex={-1} data-panel-title>{webhookStart ? 'Start from a webhook' : (isTrigger && stepTitle === 'Start' ? describeFlowStep('trigger', node).title : stepTitle) || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
+            {isTrigger && node.type === 'chat' && typeof node.title === 'string' && node.title.trim() && node.title !== 'Chat' && <p className="studio-muted">Chat</p>}
+            {isTrigger && node.type === 'form' && <p className="studio-muted">Form</p>}
+            {app && <p className="studio-muted">{app.title}</p>}
+            {!simpleHead && <p className="studio-muted">{describeFlowStep('node', node).subtitle}</p>}
           </div>
           <div className="studio-panel-header-end studio-inspector-header-end">
             {pathState === 'on-path' && <span className="studio-path-badge is-on-path">On path</span>}
@@ -435,44 +792,65 @@ export function NodeInspector({
             {pathState === 'not-reached' && <span className="studio-path-badge is-not-reached">Not reached</span>}
             {onClose && (
               <button type="button" className="studio-icon-button studio-inspector-close" aria-label="Close inspector" onClick={onClose}>
-                <X size={15} aria-hidden="true" />
+                <X size={15} aria-hidden="true" /><span className="studio-inspector-back">Back</span>
               </button>
             )}
           </div>
         </div>
-        <div className="studio-inspector-tabs">
-          <div
-            className="studio-segmented"
-            role="tablist"
-            aria-label="Step panel view"
-            onKeyDown={event => handleTablistKeyDown(event, INSPECTOR_TABS, inspectorTab, setInspectorTab)}
-          >
-            <button
-              type="button"
-              role="tab"
-              id="studio-inspector-tab-setup"
-              aria-controls="studio-inspector-panel-setup"
-              className="studio-segment-btn"
-              aria-selected={inspectorTab === 'setup'}
-              tabIndex={inspectorTab === 'setup' ? 0 : -1}
-              onClick={() => setInspectorTab('setup')}
-            >
-              Setup
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="studio-inspector-tab-results"
-              aria-controls="studio-inspector-panel-results"
-              className="studio-segment-btn"
-              aria-selected={inspectorTab === 'results'}
-              tabIndex={inspectorTab === 'results' ? 0 : -1}
-              onClick={() => setInspectorTab('results')}
-            >
-              Test results
-            </button>
-          </div>
-        </div>
+        <Tabs className="studio-inspector-tabs" value={inspectorTab} onValueChange={value => setInspectorTab(value as InspectorTab)}>
+          <TabsList variant="page" aria-label="Step panel view">
+            <TabsTrigger value="setup" id="studio-inspector-tab-setup" aria-controls="studio-inspector-panel-setup">Settings</TabsTrigger>
+            <TabsTrigger value="input" id="studio-inspector-tab-input" aria-controls="studio-inspector-panel-input">Input</TabsTrigger>
+            <TabsTrigger value="results" id="studio-inspector-tab-results" aria-controls="studio-inspector-panel-results">Output</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </div>
+
+      <div className="studio-inspector-body" role="tabpanel" id="studio-inspector-panel-input"
+        aria-labelledby="studio-inspector-tab-input" hidden={inspectorTab !== 'input'}>
+        <section className="studio-inspector-section">
+          {!isTrigger && Object.entries(Object.groupBy(showAll ? earlierValues : usedValues, path => path.sourceId ?? '')).map(([source, paths]) => {
+            const from = flow.nodes.find(item => item.id === source) ?? flow.trigger;
+            return <div key={source}>
+              <h3 className="input-source">From {describeFlowStep(from === flow.trigger ? 'trigger' : 'node', from, false).title}</h3>
+              {paths?.map(path => (
+                <div className="flex justify-between gap-2 text-sm" key={path.path}>
+                  <span>{displayField(path.fieldLabel!.replace(/^properties[. ]/i, ''), path.sampleValue)}</span>
+                  <span className="break-all">{displayValue(path.fieldLabel!, path.sampleValue,
+                    earlierValues.find(item => item.path === path.path.replace(/[^.]+$/, 'currency'))?.sampleValue)}</span>
+                </div>
+              ))}
+            </div>;
+          })}
+          {!isTrigger && usedValues.length < earlierValues.length && (
+            <Button className="studio-show-all" onClick={() => setShowAllFor(showAll ? '' : node.id)}>{showAll ? 'Show used fields' : 'Show all'}</Button>
+          )}
+        </section>
+      <PinDataPanel
+        key={node.id}
+        flow={flow}
+        node={node}
+        disabled={disabled}
+        dataSource={dataSource}
+        onChange={commitFlow}
+        onCommitPin={onCommitPin}
+      />
+
+          <Disclosure summary="For developers">
+          {Object.hasOwn(flow.pinData ?? {}, node.id) && <pre className="studio-pre">{JSON.stringify(flow.pinData?.[node.id], null, 2)}</pre>}
+          {!isTrigger && showAll && <pre className="studio-pre">{JSON.stringify(Object.fromEntries(earlierValues.map(path => [path.path, path.sampleValue])), null, 2)}</pre>}
+          {(testRunStale || testStep?.input !== undefined) && <h3>Test input</h3>}
+          {testRunStale ? <p>The automation changed. Test again to see current input.</p>
+            : testStep?.input !== undefined ? <ResultView value={testStep.input} raw={false} />
+            : null}
+          </Disclosure>
+      {!isTrigger && dataSource.testStep && <div className="studio-inspector-footer">
+        <Button disabled={visibleStepTest?.running} onClick={() => {
+        setInspectorTab('results');
+        void handleRunSingleStep();
+      }}>Test this step</Button>
+        <span className="studio-muted">{stepPayload ? 'Custom data' : String(flow.trigger.eventName).startsWith('order') ? 'Example order' : 'Sample event'}</span>
+      </div>}
       </div>
 
       <div
@@ -484,31 +862,38 @@ export function NodeInspector({
       >
       {inspectorTab === 'results' && !isTrigger && dataSource.testStep && (
         <section className="studio-inspector-section" aria-label="Single step test">
+          <h3>Test this step</h3>
+          {stepDataMenu}
+          {currentStepResult?.executedExternalWrites === 0 && <p className="studio-muted">Nothing outside Archway was changed.</p>}
+          {stepTestView === 'stale' && <p className="text-ds-danger" role="status">This test used an earlier draft.</p>}
           <div className="studio-toolbar-group">
             <button
               type="button"
-              className="studio-button"
+              className="studio-button studio-test-primary w-full"
               disabled={visibleStepTest?.running}
               onClick={() => void handleRunSingleStep()}
             >
-              <Play size={13} aria-hidden="true" />
-              <span>{visibleStepTest?.running ? 'Running step…' : 'Run this step'}</span>
+              <span>{visibleStepTest?.running ? 'Testing…' : stepTestView === 'stale' ? 'Test again' : 'Test this step'}</span>
             </button>
             {currentStepResult && (
-              <span className="studio-badge tabular-nums">
-                {currentStepResult.status}, {currentStepResult.durationMs} ms
+              <span className="studio-badge mono">
+                {stepState(currentStepResult.status)}{currentStepResult.durationMs !== undefined && ` · ${durationText(currentStepResult.durationMs)}`}
               </span>
             )}
           </div>
-          {stepTestView === 'stale' && (
-            <p className="studio-muted" role="status">
-              Automation changed since last step test. Run this step again to see current output.
-            </p>
-          )}
+
           {stepTestView === 'current' && visibleStepTest?.error && (
             <p className="studio-error" role="alert">
               {visibleStepTest.error}
             </p>
+          )}
+          {stepTestView === 'stale' && visibleStepTest?.result && (
+            <div className="studio-step-result">
+              {visibleStepTest.result.skippedWrite && <p className="studio-would-run">Would run</p>}
+              {visibleStepTest.result.error && <p role="alert">{visibleStepTest.result.error}</p>}
+              <ResultView value={visibleStepTest.result?.output} skippedWrite={Boolean(visibleStepTest.result.skippedWrite)} />
+              {!disabled && <Button disabled title="Test the current draft before saving its output">Save output as test data</Button>}
+            </div>
           )}
           {currentStepResult && (
             <div className="studio-step-result">
@@ -518,13 +903,11 @@ export function NodeInspector({
                 </p>
               )}
               {currentStepResult.skippedWrite && (
-                <p className="studio-muted">Dry-run mode: external write skipped (0 side effects).</p>
+                <p className="studio-would-run">Would run</p>
               )}
               {currentStepResult.output !== undefined && (
                 <>
-                  <pre className="studio-pre mono">
-                    {JSON.stringify(currentStepResult.output, null, 2)}
-                  </pre>
+                  <ResultView value={currentStepResult.output} />
                   {!disabled && currentStepResult.output !== null && (
                     <button
                       type="button"
@@ -549,8 +932,7 @@ export function NodeInspector({
                         }
                       }}
                     >
-                      <Pin size={13} aria-hidden="true" />
-                      <span>Pin output</span>
+                      <span>Save output as test data</span>
                     </button>
                   )}
                 </>
@@ -560,665 +942,46 @@ export function NodeInspector({
         </section>
       )}
 
-      {inspectorTab === 'results' && testResults}
+      {inspectorTab === 'results' && (isTrigger || !dataSource.testStep || testRunActive || testRunStale) && testResults}
+      {(testRunActive || testRunStale) && <Button disabled={!onSimulate || invalidSchedule} onClick={onSimulate}>Test again</Button>}
       </div>
 
+      {startPicker}
+      <RepairTarget.Provider value={repairTarget}>
+      <ExpressionTarget.Provider value={expressionTarget}>
       <div
         className="studio-inspector-body"
         role="tabpanel"
-        id="studio-inspector-panel-setup"
+        id="studio-inspector-panel-setup" data-kind={node.type} data-changed-tool={changedTool}
         aria-labelledby="studio-inspector-tab-setup"
-        hidden={inspectorTab !== 'setup'}
+        hidden={inspectorTab !== 'setup' || Boolean(startPicker)}
       >
 
-      {findings.length > 0 && (
-        <section className="studio-inspector-section" aria-label="Validation findings">
-          <h3>Validation</h3>
-          <ul className="studio-findings-list">
-            {findings.map((finding, idx) => (
-              <li
-                key={`${finding.rule}-${idx}`}
-                className={finding.severity === 'error' ? 'studio-finding-error' : 'studio-finding-warn'}
-              >
-                {finding.severity === 'error' ? (
-                  <AlertCircle size={14} aria-hidden="true" />
-                ) : (
-                  <AlertTriangle size={14} aria-hidden="true" />
-                )}
-                <div>
-                  <p>{finding.message}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <section className="studio-inspector-section studio-step-general">
+        {stepNameField}
+        {extraSettings}
 
-      {(() => {
-        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED' || f.rule === 'FORBIDDEN_SECRET_PROFILE');
-        const eligible = connectedAccounts
-          ? connectedAccounts.filter(a => a.enabled && a.status !== 'unauthorized' && a.credentialRef)
-          : [];
-        const currentRef = (() => {
-          const walk = (v: unknown, d: number): string | undefined => {
-            if (d > 16 || !v || typeof v !== 'object') return undefined;
-            if (!Array.isArray(v)) {
-              const rec = v as Record<string, unknown>;
-              if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef)) return rec.$secretRef;
-              for (const child of Object.values(rec)) { const found = walk(child, d + 1); if (found) return found; }
-            }
-            return undefined;
-          };
-          return walk(node, 0);
-        })();
-        const currentSlug = eligible.find(a => a.credentialRef === currentRef)?.profileSlug ?? '';
-        const hasOpenMark = (() => {
-          const cm = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>).credentialMappings : undefined;
-          if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return false;
-          return Object.values(cm as Record<string, unknown>).some(e => e && typeof e === 'object' && !Array.isArray(e) && (e as Record<string, unknown>).nodeId === node.id && (e as Record<string, unknown>).open === true);
-        })();
-        const showMenu = node.type === 'http_request' && (currentRef !== undefined || needsAccount) && eligible.length > 0 && Boolean(onAssignStepAccount);
-        const showReimportNote = !showMenu && needsAccount && hasOpenMark && node.type !== 'for_each';
-        if (!showMenu && !showReimportNote) return null;
-        return (
-          <section className="studio-inspector-section" aria-label="Step account">
-            {showMenu && onAssignStepAccount && (
-              <label className="studio-field">
-                <span className="studio-field-label">Connected account</span>
-                <select
-                  aria-label="Step connected account"
-                  className="studio-input"
-                  disabled={disabled}
-                  value={currentSlug}
-                  onChange={event => {
-                    const account = eligible.find(a => a.profileSlug === event.target.value);
-                    if (account) onAssignStepAccount(node.id, account);
-                  }}
-                >
-                  <option value="">Choose an account</option>
-                  {eligible.map(a => (
-                    <option key={a.profileSlug} value={a.profileSlug}>{a.displayName}</option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {showReimportNote && (
-              <p className="studio-help">Connect the account, then import the file again.</p>
-            )}
-          </section>
-        );
-      })()}
-
-      <section className="studio-inspector-section">
-        <label className="studio-field">
-          <span className="studio-field-label">Title</span>
-          <input
-            className="studio-input"
-            disabled={disabled}
-            placeholder={node.id}
-            value={typeof node.title === 'string' ? node.title : ''}
-            onChange={event => updateField('title', event.target.value)}
-          />
-        </label>
-
-        {!isTrigger && (
-          <label className="studio-checkbox-row">
-            <input
-              type="checkbox"
-              checked={node.disabled !== true && node.enabled !== false}
-              disabled={disabled}
-              onChange={event => {
-                const enabled = event.target.checked;
-                const next = { ...node };
-                if (enabled) {
-                  delete next.disabled;
-                  if (next.enabled === false) next.enabled = true;
-                } else {
-                  next.disabled = true;
-                }
+        {!isTrigger && isStepDisabled(node) && (
+          <div className="studio-marked-off" role="alert">
+            <p>{MARKED_OFF_WARNING}</p>
+            {skippable ? (
+              <Button disabled={disabled} onClick={() => {
+                const next = applyRunMode(node, 'draft');
+                delete next.disabled;
+                delete next.enabled;
                 onChange(next);
-              }}
-            />
-            <span>Node enabled during execution</span>
-          </label>
-        )}
-
-        {isTrigger && typeof node.eventName === 'string' && (
-          <label className="studio-field">
-            <span className="studio-field-label">Event name</span>
-            <input
-              className="studio-input mono"
-              disabled={disabled}
-              value={node.eventName}
-              onChange={event => updateField('eventName', event.target.value)}
-            />
-          </label>
-        )}
-
-        {isTrigger && node.type === 'schedule' && (
-          <>
-            <label className="studio-field">
-              <span className="studio-field-label">Cron expression</span>
-              <input
-                className="studio-input mono"
-                disabled={disabled}
-                value={typeof node.cron === 'string' ? node.cron : ''}
-                onChange={event => updateField('cron', event.target.value)}
-              />
-            </label>
-            <label className="studio-field">
-              <span className="studio-field-label">Timezone</span>
-              <input
-                className="studio-input"
-                disabled={disabled}
-                value={typeof node.timezone === 'string' ? node.timezone : 'UTC'}
-                onChange={event => updateField('timezone', event.target.value)}
-              />
-            </label>
-          </>
-        )}
-
-        {isTrigger && node.type === 'poll' && (() => {
-          const pollSource = node.source && typeof node.source === 'object' && !Array.isArray(node.source)
-            ? (node.source as Record<string, unknown>)
-            : { kind: 'http_request', method: 'GET', url: 'https://api.example.com/events' };
-          const sourceKind = pollSource.kind === 'connect_tool' ? 'connect_tool' : 'http_request';
-          const cadenceMode = typeof node.cron === 'string' ? 'cron' : 'interval';
-          return (
-            <>
-              <label className="studio-field">
-                <span className="studio-field-label">Polling cadence</span>
-                <select
-                  aria-label="Polling cadence"
-                  className="studio-input"
-                  disabled={disabled}
-                  value={cadenceMode}
-                  onChange={event => {
-                    const next = { ...node };
-                    if (event.target.value === 'cron') {
-                      delete next.intervalSec;
-                      next.cron = typeof node.cron === 'string' && node.cron ? node.cron : '*/5 * * * *';
-                    } else {
-                      delete next.cron;
-                      next.intervalSec = typeof node.intervalSec === 'number' ? node.intervalSec : 300;
-                    }
-                    onChange(next);
-                  }}
-                >
-                  <option value="interval">Interval (seconds)</option>
-                  <option value="cron">Cron schedule</option>
-                </select>
-              </label>
-
-              {cadenceMode === 'cron' ? (
-                <label className="studio-field">
-                  <span className="studio-field-label">Cron expression</span>
-                  <input
-                    className="studio-input mono"
-                    disabled={disabled}
-                    value={typeof node.cron === 'string' ? node.cron : ''}
-                    onChange={event => updateField('cron', event.target.value)}
-                  />
-                </label>
-              ) : (
-                <label className="studio-field">
-                  <span className="studio-field-label">Interval seconds (30 - 86400)</span>
-                  <input
-                    type="number"
-                    min={30}
-                    max={86400}
-                    className="studio-input mono"
-                    disabled={disabled}
-                    value={typeof node.intervalSec === 'number' ? node.intervalSec : 300}
-                    onChange={event => {
-                      const n = Number(event.target.value);
-                      if (Number.isSafeInteger(n)) updateField('intervalSec', n);
-                    }}
-                  />
-                </label>
-              )}
-
-              <label className="studio-field">
-                <span className="studio-field-label">Poll source</span>
-                <select
-                  aria-label="Poll source"
-                  className="studio-input"
-                  disabled={disabled}
-                  value={sourceKind}
-                  onChange={event => {
-                    const nextKind = event.target.value;
-                    if (nextKind === 'connect_tool') {
-                      const pollTools = connectTools.filter(isPollableConnectTool);
-                      const first =
-                        pollTools.find(t => {
-                          const inferred = inferPollToolConfig(t);
-                          return Boolean(inferred.itemsPath && inferred.cursorParam && inferred.cursorPath);
-                        }) ?? pollTools[0];
-                      if (first) {
-                        onChange(buildConnectPollTriggerNode(node, first));
-                      } else {
-                        const nextNode: StudioNode = {
-                          ...node,
-                          source: { kind: 'connect_tool', tool: '', schemaHash: '', sideEffects: 'none' },
-                        };
-                        delete nextNode.cursorPath;
-                        onChange(nextNode);
-                      }
-                    } else {
-                      const nextNode: StudioNode = {
-                        ...node,
-                        source: {
-                          kind: 'http_request',
-                          method: 'GET',
-                          url: 'https://api.example.com/events',
-                          cursorQueryParam: 'after',
-                        },
-                        itemsPath: 'items',
-                        dedupeKeyPath: 'id',
-                        cursorPath: 'next_cursor',
-                      };
-                      onChange(nextNode);
-                    }
-                  }}
-                >
-                  <option value="http_request">HTTP GET endpoint</option>
-                  <option value="connect_tool">Connect read-only tool</option>
-                </select>
-              </label>
-
-              {sourceKind === 'http_request' ? (
-                <>
-                  <label className="studio-field">
-                    <span className="studio-field-label">GET URL</span>
-                    <input
-                      className="studio-input mono"
-                      disabled={disabled}
-                      value={typeof pollSource.url === 'string' ? pollSource.url : ''}
-                      onChange={event => updateField('source', { ...pollSource, kind: 'http_request', method: 'GET', url: event.target.value })}
-                    />
-                  </label>
-                  <label className="studio-field">
-                    <span className="studio-field-label">Cursor query param</span>
-                    <input
-                      className="studio-input mono"
-                      disabled={disabled}
-                      placeholder="after"
-                      value={typeof pollSource.cursorQueryParam === 'string' ? pollSource.cursorQueryParam : ''}
-                      onChange={event => {
-                        const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'http_request', method: 'GET' };
-                        const trimmed = event.target.value.trim();
-                        if (trimmed) nextSrc.cursorQueryParam = trimmed;
-                        else delete nextSrc.cursorQueryParam;
-                        updateField('source', nextSrc);
-                      }}
-                    />
-                  </label>
-                </>
-              ) : (() => {
-                const pollTools = connectTools.filter(isPollableConnectTool);
-                const selectedToolName = typeof pollSource.tool === 'string' ? pollSource.tool : '';
-                const selectedTool = pollTools.find(t => t.name === selectedToolName);
-                const hasUnlistedSelected = Boolean(selectedToolName && !selectedTool);
-                const activeCursorParam = typeof pollSource.cursorParam === 'string' && pollSource.cursorParam.trim()
-                  ? pollSource.cursorParam.trim()
-                  : undefined;
-                const pollArgsSchema = buildPollArgsSchema(selectedTool, activeCursorParam);
-                const currentPollArgs =
-                  pollSource.args && typeof pollSource.args === 'object' && !Array.isArray(pollSource.args)
-                    ? (pollSource.args as Record<string, unknown>)
-                    : {};
-                return (
-                  <>
-                    <label className="studio-field">
-                      <span className="studio-field-label">Connect polling tool</span>
-                      <select
-                        aria-label="Connect polling tool"
-                        className="studio-input mono"
-                        disabled={disabled}
-                        value={selectedToolName}
-                        onChange={event => {
-                          const chosen = pollTools.find(t => t.name === event.target.value);
-                          if (!chosen) return;
-                          onChange(buildConnectPollTriggerNode(node, chosen));
-                        }}
-                      >
-                        <option value="">Select a pinned polling tool</option>
-                        {hasUnlistedSelected && (
-                          <option value={selectedToolName} disabled>
-                            {selectedToolName} (not a list/polling tool)
-                          </option>
-                        )}
-                        {pollTools.map(tool => (
-                          <option key={tool.name} value={tool.name}>
-                            {tool.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="studio-field">
-                      <span className="studio-field-label">Cursor input param</span>
-                      <input
-                        className="studio-input mono"
-                        disabled={disabled}
-                        placeholder="starting_after"
-                        value={typeof pollSource.cursorParam === 'string' ? pollSource.cursorParam : ''}
-                        onChange={event => {
-                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
-                          const trimmed = event.target.value.trim();
-                          if (trimmed) nextSrc.cursorParam = trimmed;
-                          else delete nextSrc.cursorParam;
-                          updateField('source', nextSrc);
-                        }}
-                      />
-                    </label>
-                    {pollArgsSchema && (
-                      <SchemaForm
-                        key={`poll-args:${selectedToolName}:${activeCursorParam ?? ''}`}
-                        label="Poll arguments"
-                        allowExpressions={false}
-                        schema={pollArgsSchema}
-                        value={currentPollArgs}
-                        disabled={disabled}
-                        onChange={nextValue => {
-                          const cleaned = sanitizePollArgs(nextValue, activeCursorParam);
-                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
-                          if (Object.keys(cleaned).length > 0) nextSrc.args = cleaned;
-                          else delete nextSrc.args;
-                          updateField('source', nextSrc);
-                        }}
-                      />
-                    )}
-                    {typeof pollSource.schemaHash === 'string' && pollSource.schemaHash && (
-                      <div className="studio-meta-block">
-                        <span className="studio-field-label">Pinned poll schemaHash</span>
-                        <code className="studio-hash mono">{pollSource.schemaHash}</code>
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-
-              <label className="studio-field">
-                <span className="studio-field-label">Items path</span>
-                <input
-                  className="studio-input mono"
-                  disabled={disabled}
-                  placeholder="items or $"
-                  value={typeof node.itemsPath === 'string' ? node.itemsPath : ''}
-                  onChange={event => updateField('itemsPath', event.target.value)}
-                />
-              </label>
-              <label className="studio-field">
-                <span className="studio-field-label">Dedupe key path</span>
-                <input
-                  className="studio-input mono"
-                  disabled={disabled}
-                  placeholder="id"
-                  value={typeof node.dedupeKeyPath === 'string' ? node.dedupeKeyPath : ''}
-                  onChange={event => updateField('dedupeKeyPath', event.target.value)}
-                />
-              </label>
-              <label className="studio-field">
-                <span className="studio-field-label">Cursor path</span>
-                <input
-                  className="studio-input mono"
-                  disabled={disabled}
-                  placeholder="next_cursor"
-                  value={typeof node.cursorPath === 'string' ? node.cursorPath : ''}
-                  onChange={event => {
-                    const trimmed = event.target.value.trim();
-                    if (trimmed) {
-                      updateField('cursorPath', trimmed);
-                    } else {
-                      const nextNode: StudioNode = { ...node };
-                      delete nextNode.cursorPath;
-                      onChange(nextNode);
-                    }
-                  }}
-                />
-              </label>
-            </>
-          );
-        })()}
-
-        {isTrigger && node.type === 'webhook' && (() => {
-          const activeProviderId = typeof node.provider === 'string' ? node.provider : 'archway';
-          const providerMeta = getWebhookProvider(activeProviderId) ?? WEBHOOK_PROVIDERS[0]!;
-          const activeEventTypes = Array.isArray(node.eventTypes)
-            ? node.eventTypes.filter((v): v is string => typeof v === 'string')
-            : [];
-          const eventTypesKey = `${node.id}:${JSON.stringify(activeEventTypes)}`;
-          const eventTypesInputValue =
-            webhookEventDraft && webhookEventDraft.key === eventTypesKey
-              ? webhookEventDraft.value
-              : activeEventTypes.join(', ');
-          const commitEventTypesDraft = (raw: string) => {
-            const parsed = raw
-              .split(',')
-              .map(item => item.trim())
-              .filter(Boolean);
-            setWebhookEventDraft(null);
-            updateField('eventTypes', parsed.length > 0 ? [...new Set(parsed)] : undefined);
-          };
-          const toggleEventType = (eventType: string) => {
-            const exists = activeEventTypes.includes(eventType);
-            const next = exists
-              ? activeEventTypes.filter(item => item !== eventType)
-              : [...activeEventTypes, eventType];
-            setWebhookEventDraft(null);
-            updateField('eventTypes', next.length > 0 ? next : undefined);
-          };
-          const loadProviderSamplePin = () => {
-            const sampleEnvelope =
-              typeof node.provider === 'string'
-                ? buildWebhookProviderSampleEnvelope(providerMeta)
-                : structuredClone(providerMeta.samplePayload);
-            if (onCommitPin) {
-              const key = currentStepKey;
-              setSamplePinError(null);
-              void reportPinPersistence(
-                () => onCommitPin(node.id, sampleEnvelope),
-                message => setSamplePinError({ key, message }),
-                'Unable to load the sample fixture.',
-              );
-            } else {
-              commitFlow({
-                ...flow,
-                pinData: { ...(flow.pinData ?? {}), [node.id]: sampleEnvelope },
-              });
-            }
-          };
-          return (
-            <>
-              <label className="studio-field">
-                <span className="studio-field-label">Webhook provider</span>
-                <select
-                  aria-label="Webhook provider"
-                  className="studio-input"
-                  disabled={disabled}
-                  value={typeof node.provider === 'string' ? node.provider : ''}
-                  onChange={event => {
-                    const value = event.target.value;
-                    const next: StudioNode = { ...node };
-                    if (value) {
-                      next.provider = value;
-                    } else {
-                      delete next.provider;
-                    }
-                    delete next.eventTypes;
-                    setWebhookEventDraft(null);
-                    onChange(next);
-                  }}
-                >
-                  <option value="">Default (Archway Signed Webhook)</option>
-                  {WEBHOOK_PROVIDERS.map(provider => (
-                    <option key={provider.id} value={provider.id}>
-                      {provider.name} ({provider.category})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="studio-meta-block">
-                <span className="studio-field-label">Signature verification</span>
-                <p className="studio-muted">{providerMeta.setupSummary}</p>
-                <div className="studio-chip-row">
-                  <code className="mono">{providerMeta.signatureHeader}</code>
-                  {providerMeta.requiresSecretRef && (
-                    <span className="studio-badge studio-badge-warn">Secret ref required</span>
-                  )}
-                  {providerMeta.supportsChallenge && (
-                    <span className="studio-badge">Auto challenge</span>
-                  )}
-                </div>
-              </div>
-              <div className="studio-field">
-                <span className="studio-field-label">Allowed event types (optional)</span>
-                <div className="studio-chip-row">
-                  {providerMeta.commonEventTypes.map(eventType => {
-                    const selected = activeEventTypes.includes(eventType);
-                    return (
-                      <button
-                        key={eventType}
-                        type="button"
-                        disabled={disabled}
-                        className={selected ? 'studio-button studio-button-primary' : 'studio-button'}
-                        onClick={() => toggleEventType(eventType)}
-                      >
-                        {eventType}
-                      </button>
-                    );
-                  })}
-                </div>
-                <input
-                  aria-label="Allowed webhook event types"
-                  className="studio-input mono"
-                  disabled={disabled}
-                  placeholder="Leave empty to accept all verified events"
-                  value={eventTypesInputValue}
-                  onChange={event => {
-                    setWebhookEventDraft({ key: eventTypesKey, value: event.target.value });
-                  }}
-                  onBlur={event => {
-                    commitEventTypesDraft(event.target.value);
-                  }}
-                  onKeyDown={event => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      commitEventTypesDraft(event.currentTarget.value);
-                    }
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                className="studio-button"
-                disabled={disabled}
-                onClick={loadProviderSamplePin}
-              >
-                Load {providerMeta.name} sample pinData
-              </button>
-              {samplePinError?.key === currentStepKey && (
-                <p className="studio-error" role="alert">
-                  {samplePinError.message}
-                </p>
-              )}
-            </>
-          );
-        })()}
-
-        {isTrigger && node.type === 'form' && (
-          <>
-            <label className="studio-field">
-              <span className="studio-field-label">Access mode</span>
-              <select
-                aria-label="Form access mode"
-                className="studio-input"
-                disabled={disabled}
-                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
-                onChange={event => updateField('authMode', event.target.value)}
-              >
-                <option value="public_signed">Public signed token</option>
-                <option value="authenticated">Authenticated org member</option>
-              </select>
-            </label>
-            <label className="studio-field">
-              <span className="studio-field-label">Submit button label</span>
-              <input
-                className="studio-input"
-                disabled={disabled}
-                value={typeof node.submitLabel === 'string' ? node.submitLabel : 'Submit'}
-                onChange={event => updateField('submitLabel', event.target.value)}
-              />
-            </label>
-            {Array.isArray(node.fields) && (
-              <div className="studio-meta-block">
-                <span className="studio-field-label">Form fields</span>
-                <span className="tabular-nums">{node.fields.length} configured</span>
-              </div>
-            )}
-            <p className="studio-help">Use a text field for codes and postcodes.</p>
-          </>
-        )}
-
-        {isTrigger && node.type === 'chat' && (
-          <>
-            <label className="studio-field">
-              <span className="studio-field-label">Access mode</span>
-              <select
-                aria-label="Chat access mode"
-                className="studio-input"
-                disabled={disabled}
-                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
-                onChange={event => updateField('authMode', event.target.value)}
-              >
-                <option value="public_signed">Public signed token</option>
-                <option value="authenticated">Authenticated org member</option>
-              </select>
-            </label>
-            <label className="studio-field">
-              <span className="studio-field-label">Welcome message</span>
-              <input
-                className="studio-input"
-                disabled={disabled}
-                value={typeof node.welcomeMessage === 'string' ? node.welcomeMessage : ''}
-                onChange={event => updateField('welcomeMessage', event.target.value)}
-              />
-            </label>
-            <label className="studio-field">
-              <span className="studio-field-label">Session key path</span>
-              <input
-                className="studio-input mono"
-                disabled={disabled}
-                placeholder="metadata.session_id"
-                value={typeof node.sessionKeyPath === 'string' ? node.sessionKeyPath : ''}
-                onChange={event => updateField('sessionKeyPath', event.target.value)}
-              />
-            </label>
-            <label className="studio-field">
-              <span className="studio-field-label">Max message bytes</span>
-              <input
-                type="number"
-                min={64}
-                max={65536}
-                className="studio-input mono"
-                disabled={disabled}
-                value={typeof node.maxMessageBytes === 'number' ? node.maxMessageBytes : DEFAULT_CHAT_MAX_MESSAGE_BYTES}
-                onChange={event => {
-                  const n = Number(event.target.value);
-                  if (Number.isSafeInteger(n)) updateField('maxMessageBytes', n);
-                }}
-              />
-            </label>
-          </>
+              }}>Skip this step</Button>
+            ) : <p>{ROUTING_ADVICE}</p>}
+          </div>
         )}
 
         {typeof node.tool === 'string' && (() => {
-          const liveMatch = liveConnectTools.find(item => item.name === node.tool);
+          const liveMatch = liveTool;
           const isLive = Boolean(liveMatch) || (liveConnectToolNames?.has(node.tool) ?? false);
-          const hashDrifted =
-            Boolean(liveMatch?.schemaHash) &&
-            typeof node.schemaHash === 'string' &&
-            liveMatch!.schemaHash !== node.schemaHash;
+          const hashDrifted = changedTool;
+          const inventory = node.tool.startsWith('inventory.');
+          const readLabel = inventory ? 'Read-only inventory' : 'Read only';
+          const writeLabel = inventory ? 'Inventory may write' : 'May write';
           const liveHasAnnotations =
             liveMatch?.annotations !== undefined && liveMatch?.annotations !== null;
           const liveIsReadOnly =
@@ -1302,71 +1065,82 @@ export function NodeInspector({
             (!hasPinnedHash && observedSchemas && Object.hasOwn(observedSchemas.byToolName, node.tool)
               ? observedSchemas.byToolName[node.tool]
               : undefined);
+          const refresh = onRefreshConnectTools && (
+            <button type="button" className="studio-button w-full" onClick={onRefreshConnectTools}>
+              Refresh tools
+            </button>
+          );
+          if (!hashDrifted && isLive && observationTarget) return createPortal(<>
+            <p>Live tool</p>
+            {observedEntry && <p className="studio-muted">Observed output schema from {observedEntry.sampleCount} sample{observedEntry.sampleCount === 1 ? '' : 's'}</p>}
+            {refresh}
+          </>, observationTarget);
           return (
-            <div className="studio-meta-block">
-              <div className="studio-field-heading">
-                <span className="studio-field-label">Pinned tool</span>
-                <span className="studio-code-tag mono">{isLive ? 'Live Connect' : 'Catalog'}</span>
-              </div>
-              <code className="mono">{node.tool}</code>
-              {typeof node.schemaHash === 'string' && (
-                <code className="studio-hash mono">{node.schemaHash}</code>
-              )}
-              {observedEntry && (
+            <div className="studio-inspector-section studio-meta-block">
+              {observedEntry && observationTarget && createPortal(
                 <span className="studio-muted">
                   Observed output schema from {observedEntry.sampleCount} sample
-                  {observedEntry.sampleCount === 1 ? '' : 's'} ({observedEntry.sources.join(', ')})
+                  {observedEntry.sampleCount === 1 ? '' : 's'}
                 </span>
-              )}
+              , observationTarget)}
+
+              {hashDrifted && <>
+                <div className="studio-field"><span className="studio-field-label">Outside tool</span>
+                  <EditorSelect aria-label="Outside tool" disabled value={node.tool}
+                    options={[{ value: node.tool, label: liveMatch?.title || displayField(node.tool) }]} />
+                </div>
+                {refresh}
+                <p className="text-ds-danger">This tool has changed.</p>
+              </>}
+              {!hashDrifted && isLive && <p>Live tool</p>}
               <div className="studio-toolbar-group">
-                {onRefreshConnectTools && (
-                  <button
-                    type="button"
-                    className="studio-button"
-                    onClick={onRefreshConnectTools}
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />
-                    <span>Refresh Connect tools</span>
-                  </button>
-                )}
+                {!hashDrifted && refresh}
                 {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (
-                  <button
+                  <Button
                     type="button"
-                    className="studio-button"
                     onClick={() => setConfirmRepinKey(repinKey)}
                   >
-                    <span>Re-pin live schema</span>
-                  </button>
+                    <span>Review the change</span>
+                  </Button>
                 )}
               </div>
               {confirmingRepin && liveMatch?.schemaHash && (
                 <div className="studio-meta-block" role="alert">
-                  <span className="studio-field-label">Confirm schema hash update</span>
-                  <span className="studio-muted">
-                    Current: <code className="mono">{String(node.schemaHash).slice(0, 19)}...</code>
-                    {' -> '}
-                    Live: <code className="mono">{liveMatch.schemaHash.slice(0, 19)}...</code>
-                  </span>
+                  <span className="studio-field-label">Review the change</span>
+                  <dl className="studio-review-values grid grid-cols-2 gap-2">
+                    <dt>Current</dt><dd>{node.sideEffects === 'none' ? readLabel : node.sideEffects ? writeLabel : 'Not known'}</dd>
+                    <dt>Live</dt><dd>{liveIsReadOnly ? readLabel : writeLabel}</dd>
+                  </dl>
+                  {observationTarget && createPortal(
+                    <p className="break-all">Live schema hash <code>{liveMatch.schemaHash}</code></p>, observationTarget)}
                   {nextSideEffects !== null && (
                     <span className="studio-help">
-                      Live tool annotations require stricter side effects. Confirming will change sideEffects from {String(node.sideEffects)} to {nextSideEffects}
-                      {nextSideEffects === 'non_idempotent' ? ' (a dynamic $expr idempotencyKey is required before saving or publishing)' : ''}.
+                      {nextSideEffects === 'non_idempotent'
+                        ? `If the tool can update ${inventory ? 'inventory' : 'data'}, check who approves it and ${node.sideEffects === 'none' ? 'replace this reading step' : 'review the change'} before publishing. A retry could repeat the change. Set a unique key for each request before saving or publishing.`
+                        : 'After this update the tool can change data. Repeating a request has the same effect as making it once.'}
                     </span>
                   )}
                   {readOnlyNodeBroken && (
                     <span className="studio-help">
-                      Live tool annotations no longer permit read-only execution. Replace this {node.type} node with a connect_tool node before saving.
+                      Live tool annotations no longer permit read-only execution. Replace this step with an app action before saving.
                     </span>
                   )}
                   {hasStaleApprovalBinding && (
                     <span className="studio-help">
-                      An approval node binds the previous schemaHash. Review and update governedSchemaHash before publishing.
+                      An approval still uses the previous tool definition. Update the approval before publishing.
                     </span>
                   )}
                   <div className="studio-toolbar-group">
                     <button
                       type="button"
                       className="studio-button"
+                      onClick={() => setConfirmRepinKey(null)}
+                    >
+                      <span>Cancel</span>
+                    </button>
+                    <Button
+                      type="button"
+                      variant="primary"
                       onClick={() => {
                         const nextNode: StudioNode = { ...node, schemaHash: liveMatch.schemaHash };
                         if (nextSideEffects !== null) {
@@ -1376,56 +1150,693 @@ export function NodeInspector({
                         setConfirmRepinKey(null);
                       }}
                     >
-                      <span>Confirm re-pin</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-button"
-                      onClick={() => setConfirmRepinKey(null)}
-                    >
-                      <span>Cancel</span>
-                    </button>
+                      <span>Accept change</span>
+                    </Button>
                   </div>
                 </div>
               )}
             </div>
           );
         })()}
+        {!isTrigger && typeof node.tool === 'string' && <div className="studio-field">
+          <span className="studio-field-label">Account</span>
+          <EditorSelect aria-label="Account for this automation" disabled={disabled || !accounts.length}
+            value={connectProfileSlug ?? ''}
+            options={[
+              ...accounts.some(account => account.profileSlug === connectProfileSlug) ? [] : [{
+                value: connectProfileSlug ?? '', label: connectProfileSlug ? 'Current account unavailable' : 'No account selected',
+              }],
+              ...accounts.map(account => ({ value: account.profileSlug, label: account.displayName })),
+            ]}
+            onValueChange={slug => {
+              if (accounts.some(account => account.profileSlug === slug)) {
+                commitFlow({ ...flow, tenant: { ...flow.tenant, connectProfileSlug: slug } });
+              }
+            }} />
+          <p className="studio-muted">Changing this account affects all steps that use the automation’s account.</p>
+          {onOpenFlowSettings && <button className="studio-inline-link" type="button" onClick={onOpenFlowSettings}>Change in flow settings</button>}
+        </div>}
+      </section>
+      {visibleFindings.length > 0 && (
+        <section className="studio-inspector-section" aria-label="Validation findings">
+
+          <ul className="studio-findings-list">
+            {visibleFindings.map((finding, idx) => (
+              <li
+                key={`${finding.rule}-${idx}`}
+                className={finding.severity === 'error' ? 'studio-finding-error' : 'studio-finding-warn'}
+              >
+                {finding.severity === 'error' ? (
+                  <AlertCircle size={14} aria-hidden="true" />
+                ) : (
+                  <AlertTriangle size={14} aria-hidden="true" />
+                )}
+                <div>
+                  <p>{friendlyStepText(flow, finding.message)}</p>
+                  {friendlyStepText(flow, finding.message) !== finding.message && (
+                    <Disclosure summary="Issue details">{finding.message}</Disclosure>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {(() => {
+        const needsAccount = findings.some(f => f.rule === 'ACCOUNT_REQUIRED' || f.rule === 'FORBIDDEN_SECRET_PROFILE');
+        const eligible = connectedAccounts
+          ? connectedAccounts.filter(a => a.enabled && a.status !== 'unauthorized' && a.credentialRef)
+          : [];
+        const currentRef = (() => {
+          const walk = (v: unknown, d: number): string | undefined => {
+            if (d > 16 || !v || typeof v !== 'object') return undefined;
+            if (!Array.isArray(v)) {
+              const rec = v as Record<string, unknown>;
+              if (typeof rec.$secretRef === 'string' && /^connect:/.test(rec.$secretRef)) return rec.$secretRef;
+              for (const child of Object.values(rec)) { const found = walk(child, d + 1); if (found) return found; }
+            }
+            return undefined;
+          };
+          return walk(node, 0);
+        })();
+        const currentSlug = eligible.find(a => a.credentialRef === currentRef)?.profileSlug ?? '';
+        const hasOpenMark = (() => {
+          const cm = flow.ui && typeof flow.ui === 'object' && !Array.isArray(flow.ui) ? (flow.ui as Record<string, unknown>).credentialMappings : undefined;
+          if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return false;
+          return Object.values(cm as Record<string, unknown>).some(e => e && typeof e === 'object' && !Array.isArray(e) && (e as Record<string, unknown>).nodeId === node.id && (e as Record<string, unknown>).open === true);
+        })();
+        const showMenu = node.type === 'http_request' && (currentRef !== undefined || needsAccount) && eligible.length > 0 && Boolean(onAssignStepAccount);
+        const showReimportNote = !showMenu && needsAccount && hasOpenMark && node.type !== 'for_each';
+        if (!showMenu && !showReimportNote) return null;
+        return (
+          <section className="studio-inspector-section" aria-label="Step account">
+            {showMenu && onAssignStepAccount && (
+              <label className="studio-field">
+                <span className="studio-field-label">Connected account</span>
+                <span className="studio-muted">This also changes the account for all steps using the automation’s account.</span>
+                <EditorSelect
+                  aria-label="Step connected account"
+                  disabled={disabled}
+                  value={currentSlug}
+                  onValueChange={selected => {
+                    const account = eligible.find(a => a.profileSlug === selected);
+                    if (account) onAssignStepAccount(node.id, account);
+                  }}
+                  options={[
+                    { value: "", label: "Choose an account" },
+                    ...eligible.map(a => (
+                    { value: a.profileSlug, label: a.displayName }
+                  )),
+                  ]}
+                />
+              </label>
+            )}
+            {showReimportNote && (
+              <p className="studio-help">Connect the account, then import the file again.</p>
+            )}
+          </section>
+        );
+      })()}
+
+      <section className="studio-inspector-section">
+        {isEvent && <>
+          <label className="studio-field">
+            <span className="studio-field-label">App</span>
+            <EditorSelect aria-label="App" disabled={disabled || !apps.length} value={app?.appSlug ?? ''}
+              options={[
+                ...(!app ? [{ value: '', label: 'Not listed' }] : []),
+                ...apps.map(item => ({ value: item.appSlug, label: item.title })),
+              ]}
+              onValueChange={slug => {
+                const first = apps.find(item => item.appSlug === slug)?.triggers[0];
+                if (first) updateField('eventName', first.eventName);
+              }} />
+          </label>
+          <label className="studio-field">
+            <span className="studio-field-label">Event</span>
+            <EditorSelect aria-label="Event" disabled={disabled || !app} value={eventName}
+              options={app ? app.triggers.map(item => ({
+                value: item.eventName, label: item.eventName === 'order_created' ? 'Order placed' : displayField(item.eventName),
+              })) : [{ value: eventName, label: eventName ? displayField(eventName) : 'Choose an app' }]}
+              onValueChange={value => updateField('eventName', value)} />
+          </label>
+          {!app && <p className="studio-help">This event is not listed. Edit its name under For developers.</p>}
+        </>}
+        {isTrigger && node.type === 'manual' && <p className="studio-muted">Starts when someone runs it.</p>}
+        {isTrigger && node.type === 'schedule' && (
+          <>
+            <ScheduleFields key={node.id} invalid={invalidSchedule} cron={typeof node.cron === 'string' ? node.cron : ''} disabled={Boolean(disabled)}
+              onChange={cron => updateField('cron', cron)} />
+            <label className="studio-field">
+              <span className="studio-field-label">Time zone</span>
+              <EditorSelect aria-label="Time zone" disabled={disabled} value={zone}
+                options={Array.from(new Set(['UTC', zone, ...(Intl.supportedValuesOf?.('timeZone') ?? [])]),
+                  value => ({ value, label: value === 'UTC' ? 'Coordinated Universal Time' : value }))}
+                onValueChange={value => updateField('timezone', value)} />
+            </label>
+
+          </>
+        )}
+
+        {isTrigger && node.type === 'poll' && (() => {
+          const pollSource = node.source && typeof node.source === 'object' && !Array.isArray(node.source)
+            ? (node.source as Record<string, unknown>)
+            : { kind: 'http_request', method: 'GET', url: 'https://api.example.com/events' };
+          const sourceKind = pollSource.kind === 'connect_tool' ? 'connect_tool' : 'http_request';
+          const cadenceMode = typeof node.cron === 'string' ? 'cron' : 'interval';
+          return (
+            <>
+              <label className="studio-field">
+                <span className="studio-field-label">Check for updates</span>
+                <EditorSelect
+                  aria-label="Polling cadence"
+                  disabled={disabled}
+                  value={cadenceMode}
+                  onValueChange={selected => {
+                    const next = { ...node };
+                    if (selected === 'cron') {
+                      delete next.intervalSec;
+                      next.cron = typeof node.cron === 'string' && node.cron ? node.cron : '*/5 * * * *';
+                    } else {
+                      delete next.cron;
+                      next.intervalSec = typeof node.intervalSec === 'number' ? node.intervalSec : 300;
+                    }
+                    onChange(next);
+                  }}
+                  options={[
+                    { value: "interval", label: "At regular intervals" },
+                    { value: "cron", label: "Cron schedule" },
+                  ]}
+                />
+              </label>
+
+              {cadenceMode === 'cron' ? (
+                <label className="studio-field">
+                  <span className="studio-field-label">Cron expression</span>
+                  <input
+                    className="studio-input"
+                    disabled={disabled}
+                    value={typeof node.cron === 'string' ? node.cron : ''}
+                    onChange={event => updateField('cron', event.target.value)}
+                  />
+                </label>
+              ) : (
+                <label className="studio-field">
+                  <span className="studio-field-label">Interval in seconds</span>
+                  <input
+                    type="number"
+                    min={30}
+                    max={86400}
+                    className="studio-input"
+                    disabled={disabled}
+                    value={typeof node.intervalSec === 'number' ? node.intervalSec : 300}
+                    onChange={event => {
+                      const n = Number(event.target.value);
+                      if (Number.isSafeInteger(n)) updateField('intervalSec', n);
+                    }}
+                  />
+                  <span className="studio-help">30 to 86,400 seconds</span>
+                </label>
+              )}
+
+              <label className="studio-field">
+                <span className="studio-field-label">Read updates from</span>
+                <EditorSelect
+                  aria-label="Poll source"
+                  disabled={disabled}
+                  value={sourceKind}
+                  onValueChange={selected => {
+                    const nextKind = selected;
+                    if (nextKind === 'connect_tool') {
+                      const pollTools = connectTools.filter(isPollableConnectTool);
+                      const first =
+                        pollTools.find(t => {
+                          const inferred = inferPollToolConfig(t);
+                          return Boolean(inferred.itemsPath && inferred.cursorParam && inferred.cursorPath);
+                        }) ?? pollTools[0];
+                      if (first) {
+                        onChange(buildConnectPollTriggerNode(node, first));
+                      } else {
+                        const nextNode: StudioNode = {
+                          ...node,
+                          source: { kind: 'connect_tool', tool: '', schemaHash: '', sideEffects: 'none' },
+                        };
+                        delete nextNode.cursorPath;
+                        onChange(nextNode);
+                      }
+                    } else {
+                      const nextNode: StudioNode = {
+                        ...node,
+                        source: {
+                          kind: 'http_request',
+                          method: 'GET',
+                          url: 'https://api.example.com/events',
+                          cursorQueryParam: 'after',
+                        },
+                        itemsPath: 'items',
+                        dedupeKeyPath: 'id',
+                        cursorPath: 'next_cursor',
+                      };
+                      onChange(nextNode);
+                    }
+                  }}
+                  options={[
+                    { value: "http_request", label: "Web address" },
+                    { value: "connect_tool", label: "Connect read-only tool" },
+                  ]}
+                />
+              </label>
+
+              <p className="studio-help">You can also choose a tool that reads data.</p>
+              {sourceKind === 'http_request' ? (
+                <>
+                  <label className="studio-field">
+                    <span className="studio-field-label">Address</span>
+                    <input
+                      className="studio-input"
+                      disabled={disabled}
+                      value={typeof pollSource.url === 'string' ? pollSource.url : ''}
+                      onChange={event => updateField('source', { ...pollSource, kind: 'http_request', method: 'GET', url: event.target.value })}
+                    />
+                  </label>
+                  <p className="text-[13px] text-ds-dim">Use a read-only address.</p>
+                </>
+              ) : (() => {
+                const pollTools = connectTools.filter(isPollableConnectTool);
+                const selectedToolName = typeof pollSource.tool === 'string' ? pollSource.tool : '';
+                const selectedTool = pollTools.find(t => t.name === selectedToolName);
+                const hasUnlistedSelected = Boolean(selectedToolName && !selectedTool);
+                const activeCursorParam = typeof pollSource.cursorParam === 'string' && pollSource.cursorParam.trim()
+                  ? pollSource.cursorParam.trim()
+                  : undefined;
+                const pollArgsSchema = buildPollArgsSchema(selectedTool, activeCursorParam);
+                const currentPollArgs =
+                  pollSource.args && typeof pollSource.args === 'object' && !Array.isArray(pollSource.args)
+                    ? (pollSource.args as Record<string, unknown>)
+                    : {};
+                return (
+                  <>
+                    <label className="studio-field">
+                      <span className="studio-field-label">Connect polling tool</span>
+                      <EditorSelect
+                        aria-label="Connect polling tool"
+                        disabled={disabled}
+                        value={selectedToolName}
+                        onValueChange={selected => {
+                          const chosen = pollTools.find(t => t.name === selected);
+                          if (!chosen) return;
+                          onChange(buildConnectPollTriggerNode(node, chosen));
+                        }}
+                        options={[
+                          { value: "", label: "Select a pinned polling tool" },
+                          ...(hasUnlistedSelected ? [{ value: selectedToolName, label: [selectedToolName, " (not a list/polling tool)"].join(''), disabled: true }] : []),
+                          ...pollTools.map(tool => (
+                          { value: tool.name, label: tool.name }
+                        )),
+                        ]}
+                      />
+                    </label>
+                    <Disclosure summary="Cursor parameters">
+                      <label className="studio-field">
+                        <span className="studio-field-label">Cursor input param</span>
+                        <input
+                          className="studio-input"
+                          disabled={disabled}
+                          placeholder="starting_after"
+                          value={typeof pollSource.cursorParam === 'string' ? pollSource.cursorParam : ''}
+                          onChange={event => {
+                            const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
+                            const trimmed = event.target.value.trim();
+                            if (trimmed) nextSrc.cursorParam = trimmed;
+                            else delete nextSrc.cursorParam;
+                            updateField('source', nextSrc);
+                          }}
+                        />
+                      </label>
+                    </Disclosure>
+                    {pollArgsSchema && (
+                      <SchemaForm
+                        key={`poll-args:${selectedToolName}:${activeCursorParam ?? ''}`}
+                        label="Poll arguments"
+                        allowExpressions={false}
+                        schema={pollArgsSchema}
+                        value={currentPollArgs}
+                        disabled={disabled}
+                        onChange={nextValue => {
+                          const cleaned = sanitizePollArgs(nextValue, activeCursorParam);
+                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'connect_tool', sideEffects: 'none' };
+                          if (Object.keys(cleaned).length > 0) nextSrc.args = cleaned;
+                          else delete nextSrc.args;
+                          updateField('source', nextSrc);
+                        }}
+                      />
+                    )}
+                    {typeof pollSource.schemaHash === 'string' && pollSource.schemaHash && (
+                      <Disclosure summary="Schema hash">
+                        <span className="studio-field-label">Pinned poll schemaHash</span>
+                        <code className="studio-hash mono">{pollSource.schemaHash}</code>
+                      </Disclosure>
+                    )}
+                  </>
+                );
+              })()}
+
+              <Disclosure summary="For developers" open>
+              {sourceKind === 'http_request' && <label className="studio-field">Method
+                <input className="studio-input" value="GET" readOnly />
+              </label>}
+              <label className="studio-field">
+                <span className="studio-field-label">Items path</span>
+                <input
+                  className="studio-input"
+                  disabled={disabled}
+                  placeholder="items or $"
+                  value={typeof node.itemsPath === 'string' ? node.itemsPath : ''}
+                  onChange={event => updateField('itemsPath', event.target.value)}
+                />
+              </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Cursor path</span>
+                  <input
+                    className="studio-input"
+                    disabled={disabled}
+                    placeholder="next_cursor"
+                    value={typeof node.cursorPath === 'string' ? node.cursorPath : ''}
+                    onChange={event => {
+                      const trimmed = event.target.value.trim();
+                      if (trimmed) {
+                        updateField('cursorPath', trimmed);
+                      } else {
+                        const nextNode: StudioNode = { ...node };
+                        delete nextNode.cursorPath;
+                        onChange(nextNode);
+                      }
+                    }}
+                  />
+                </label>
+              {sourceKind === 'http_request' && <>
+
+
+                    <label className="studio-field">
+                      <span className="studio-field-label">Cursor query parameter</span>
+                      <input
+                        className="studio-input"
+                        disabled={disabled}
+                        placeholder="after"
+                        value={typeof pollSource.cursorQueryParam === 'string' ? pollSource.cursorQueryParam : ''}
+                        onChange={event => {
+                          const nextSrc: Record<string, unknown> = { ...pollSource, kind: 'http_request', method: 'GET' };
+                          const trimmed = event.target.value.trim();
+                          if (trimmed) nextSrc.cursorQueryParam = trimmed;
+                          else delete nextSrc.cursorQueryParam;
+                          updateField('source', nextSrc);
+                        }}
+                      />
+                    </label>
+                                </>}
+              <label className="studio-field">
+                <span className="studio-field-label">Dedupe key path</span>
+                <input
+                  className="studio-input"
+                  disabled={disabled}
+                  placeholder="id"
+                  value={typeof node.dedupeKeyPath === 'string' ? node.dedupeKeyPath : ''}
+                  onChange={event => updateField('dedupeKeyPath', event.target.value)}
+                />
+              </label>
+
+              {stepTools}
+              </Disclosure>
+            </>
+          );
+        })()}
+
+        {isTrigger && node.type === 'webhook' && (() => {
+          const activeProviderId = typeof node.provider === 'string' ? node.provider : 'archway';
+          const providerMeta = getWebhookProvider(activeProviderId) ?? WEBHOOK_PROVIDERS[0]!;
+          const activeEventTypes = Array.isArray(node.eventTypes)
+            ? node.eventTypes.filter((v): v is string => typeof v === 'string')
+            : [];
+          const eventTypesKey = `${node.id}:${JSON.stringify(activeEventTypes)}`;
+          const eventTypesInputValue =
+            webhookEventDraft && webhookEventDraft.key === eventTypesKey
+              ? webhookEventDraft.value
+              : activeEventTypes.join(', ');
+          const commitEventTypesDraft = (raw: string) => {
+            const parsed = raw
+              .split(',')
+              .map(item => item.trim())
+              .filter(Boolean);
+            setWebhookEventDraft(null);
+            updateField('eventTypes', parsed.length > 0 ? [...new Set(parsed)] : undefined);
+          };
+          const toggleEventType = (eventType: string) => {
+            const exists = activeEventTypes.includes(eventType);
+            const next = exists
+              ? activeEventTypes.filter(item => item !== eventType)
+              : [...activeEventTypes, eventType];
+            setWebhookEventDraft(null);
+            updateField('eventTypes', next.length > 0 ? next : undefined);
+          };
+          const loadProviderSamplePin = () => {
+            const sampleEnvelope =
+              typeof node.provider === 'string'
+                ? buildWebhookProviderSampleEnvelope(providerMeta)
+                : structuredClone(providerMeta.samplePayload);
+            if (onCommitPin) {
+              const key = currentStepKey;
+              setSamplePinError(null);
+              void reportPinPersistence(
+                () => onCommitPin(node.id, sampleEnvelope),
+                message => setSamplePinError({ key, message }),
+                'Unable to load the sample fixture.',
+              );
+            } else {
+              commitFlow({
+                ...flow,
+                pinData: { ...(flow.pinData ?? {}), [node.id]: sampleEnvelope },
+              });
+            }
+          };
+          return (
+            <>
+              <label className="studio-field">
+                <span className="studio-field-label">Provider</span>
+                <EditorSelect
+                  aria-label="Webhook provider"
+                  disabled={disabled}
+                  value={typeof node.provider === 'string' ? node.provider : ''}
+                  onValueChange={selected => {
+                    const value = selected;
+                    const next: StudioNode = { ...node };
+                    if (value) {
+                      next.provider = value;
+                    } else {
+                      delete next.provider;
+                    }
+                    delete next.eventTypes;
+                    setWebhookEventDraft(null);
+                    onChange(next);
+                  }}
+                  options={[
+                    { value: "", label: "Default (Archway Signed Webhook)" },
+                    ...WEBHOOK_PROVIDERS.map(provider => (
+                    { value: provider.id, label: provider.name }
+                  )),
+                  ]}
+                />
+              </label>
+              <div className="studio-field">
+                <span className="studio-field-label">Accept events for</span>
+                <p className="studio-input">
+                  {activeEventTypes.length ? activeEventTypes.map(value => value === 'inventory_levels/update' ? 'Inventory updates' : displayField(value)).join(', ') : 'All verified events are accepted.'}
+                </p>
+                <button
+                  type="button"
+                  className="studio-button"
+                  disabled={disabled}
+                  onClick={loadProviderSamplePin}
+                >
+                  Load {providerMeta.id === 'shopify' ? 'a Shopify example' : `${providerMeta.name} sample data`}
+                </button>
+                {providerMeta.requiresSecretRef && <>
+                  <Badge tone="warn">A signing secret is required</Badge>
+                  <p className="studio-muted">{providerMeta.setupSummary}</p>
+                </>}
+                <Disclosure summary="For developers" open>
+                  <div className="studio-meta-block">
+                    <span className="studio-signature">{providerMeta.requiresSecretRef ? 'Signature required' : 'Signature verification'}</span>
+                    {!providerMeta.requiresSecretRef && <p className="studio-muted">{providerMeta.setupSummary}</p>}
+                    <div className="studio-chip-row">
+                      <Disclosure summary="Signature header"><code className="mono">{providerMeta.signatureHeader}</code></Disclosure>
+                      {providerMeta.supportsChallenge && (
+                        <span className="studio-badge">Auto challenge</span>
+                      )}
+                    </div>
+                  </div>
+                  <label className="studio-field">Allowed event types
+                  <input
+                    aria-label="Allowed webhook event types"
+                    className="studio-input"
+                    disabled={disabled}
+                    placeholder="Leave empty to accept all verified events"
+                    value={eventTypesInputValue}
+                    onChange={event => {
+                      setWebhookEventDraft({ key: eventTypesKey, value: event.target.value });
+                    }}
+                    onBlur={event => {
+                      commitEventTypesDraft(event.target.value);
+                    }}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        commitEventTypesDraft(event.currentTarget.value);
+                      }
+                    }}
+                  />
+                  </label>
+                  <p className="studio-help">Leave empty to accept all verified events.</p>
+                  <p className="studio-help">Set up the signing credential outside the automation.</p>
+
+                  {observationTarget && createPortal(<>
+                  <p>Choose event types</p>
+                  <div className="studio-chip-row">
+                    {providerMeta.commonEventTypes.map(eventType => {
+                      const selected = activeEventTypes.includes(eventType);
+                      return (
+                        <button
+                          key={eventType}
+                          type="button"
+                          disabled={disabled}
+                          className={selected ? 'studio-button studio-button-primary' : 'studio-button'}
+                          onClick={() => toggleEventType(eventType)}
+                        >
+                          {displayField(eventType)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  </>, observationTarget)}
+
+                  {stepTools}
+                </Disclosure>
+              </div>
+              {samplePinError?.key === currentStepKey && (
+                <p className="studio-error" role="alert">
+                  {samplePinError.message}
+                </p>
+              )}
+            </>
+          );
+        })()}
+
+        {isTrigger && node.type === 'form' && (
+          <>
+            <label className="studio-field">
+              <span className="studio-field-label">Who can use this form</span>
+              <EditorSelect
+                aria-label="Form access mode"
+                disabled={disabled}
+                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
+                onValueChange={selected => updateField('authMode', selected)}
+                options={[
+                  { value: "public_signed", label: "Anyone with the link" },
+                  { value: "authenticated", label: "Signed-in organization members" },
+                ]}
+              />
+              {node.authMode !== 'authenticated' && <span className="studio-help">You can also require staff sign-in.</span>}
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Submit button label</span>
+              <input
+                className="studio-input"
+                disabled={disabled}
+                value={typeof node.submitLabel === 'string' ? node.submitLabel : 'Submit'}
+                onChange={event => updateField('submitLabel', event.target.value)}
+              />
+            </label>
+            {Array.isArray(node.fields) && (
+              <div className="studio-form-list">
+                <span>Form fields · {node.fields.length} configured</span>
+                <div className="studio-form-fields">{node.fields.map((field, index) => field && typeof field === 'object' && (
+                  <div key={index} className="grid grid-cols-2 gap-1 py-2">
+                    <span>{String(field.label ?? field.name ?? index + 1)}</span>
+                    <span className="text-right">{field.type === 'string' ? 'Text' : field.type === 'textarea' ? 'Text area' : displayField(String(field.type ?? ''))}{field.required ? ', required' : ''}</span>
+                  </div>
+                ))}</div>
+              </div>
+            )}
+            <p className="studio-help">Use a text field for codes and postcodes.</p>
+          </>
+        )}
+
+        {isTrigger && node.type === 'chat' && (
+          <>
+            <label className="studio-field">
+              <span className="studio-field-label">Who can use this chat</span>
+              <EditorSelect
+                aria-label="Chat access mode"
+                disabled={disabled}
+                value={node.authMode === 'authenticated' ? 'authenticated' : 'public_signed'}
+                onValueChange={selected => updateField('authMode', selected)}
+                options={[
+                  { value: "public_signed", label: "Anyone with a signed link" },
+                  { value: "authenticated", label: "Signed-in organization members" },
+                ]}
+              />
+            </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Welcome message</span>
+              <input
+                className="studio-input"
+                disabled={disabled}
+                value={typeof node.welcomeMessage === 'string' ? node.welcomeMessage : ''}
+                onChange={event => updateField('welcomeMessage', event.target.value)}
+              />
+            </label>
+            <p className="studio-help">Browser chat is available when the link allows direct messages.</p>
+            <Disclosure summary="For developers" open>
+              <label className="studio-field">
+                <span className="studio-field-label">Session key path</span>
+                <input
+                  className="studio-input"
+                  disabled={disabled}
+                  placeholder="metadata.session_id"
+                  value={typeof node.sessionKeyPath === 'string' ? node.sessionKeyPath : ''}
+                  onChange={event => updateField('sessionKeyPath', event.target.value)}
+                />
+              </label>
+            <label className="studio-field">
+              <span className="studio-field-label">Max message bytes</span>
+              <input
+                type="number"
+                min={64}
+                max={65536}
+                className="studio-input"
+                disabled={disabled}
+                value={typeof node.maxMessageBytes === 'number' ? node.maxMessageBytes : DEFAULT_CHAT_MAX_MESSAGE_BYTES}
+                onChange={event => {
+                  const n = Number(event.target.value);
+                  if (Number.isSafeInteger(n)) updateField('maxMessageBytes', n);
+                }}
+              />
+              <span className="studio-help">64 to 65,536 bytes. The hosted chat limits the composer to 4,000 characters.</span>
+            </label>
+            {frequency}
+            </Disclosure>
+          </>
+        )}
 
         {isTrigger && numbers?.status === 'ready' && isDropAnomaly(numbers.analytics.anomaly) && (
           <TriggerAnomalyChart anomaly={numbers.analytics.anomaly} series={numbers.analytics.dailySeries} />
         )}
 
-        {isTrigger && offersReentryPolicy(node.type) && (
-          <ReentryPolicyField
-            node={node}
-            disabled={disabled}
-            draft={reentryDrafts[node.id]}
-            onDraftChange={entry =>
-              setReentryDrafts(current => {
-                if (entry === undefined) {
-                  const { [node.id]: _dropped, ...rest } = current;
-                  return rest;
-                }
-                return { ...current, [node.id]: entry };
-              })
-            }
-            onChange={onChange}
-          />
-        )}
       </section>
 
       {!isTrigger && node.type === 'http_request' && (() => {
         const authConfig = extractHttpAuthConfig(node, connectProfileSlug);
         const paginationConfig = extractHttpPaginationConfig(node);
-        const dynamicMethod = isDynamicHttpMethod(node.method);
-        const hasExplicitLiteralMethod = typeof node.method === 'string' && node.method.trim().length > 0;
-        const currentMethod = hasExplicitLiteralMethod
-          ? (node.method as string).toUpperCase()
-          : dynamicMethod
-            ? '__dynamic__'
-            : '';
-        const readOnlyMethod = hasExplicitLiteralMethod && isReadOnlyHttpMethod(currentMethod);
         const paginationEligible =
           readOnlyMethod && (node.sideEffects === undefined || node.sideEffects === 'none');
         const loopDepth = computeLoopDepth(flow, node.id);
@@ -1436,16 +1847,15 @@ export function NodeInspector({
         const defaultHttpIdempotencyKey = defaultHttpIdempotencyKeyForNode(flow, node.id);
         return (
           <section className="studio-inspector-section" aria-label="HTTP request configuration">
-            <h3>HTTP request</h3>
+            <div className="studio-http-address">
             <label className="studio-field">
               <span className="studio-field-label">Method</span>
-              <select
+              <EditorSelect
                 aria-label="HTTP method"
-                className="studio-input"
                 disabled={disabled}
                 value={currentMethod}
-                onChange={event => {
-                  const nextMethod = event.target.value;
+                onValueChange={selected => {
+                  const nextMethod = selected;
                   if (nextMethod === '__dynamic__') return;
                   const nextNode: StudioNode = { ...node, method: nextMethod };
                   if (!isReadOnlyHttpMethod(nextMethod)) {
@@ -1487,21 +1897,14 @@ export function NodeInspector({
                   }
                   onChange(nextNode);
                 }}
-              >
-                {!hasExplicitLiteralMethod && !dynamicMethod && (
-                  <option value="">Select HTTP method</option>
-                )}
-                {dynamicMethod && (
-                  <option value="__dynamic__">
-                    Dynamic ($expr: {(node.method as { $expr: string }).$expr})
-                  </option>
-                )}
-                {HTTP_METHODS.map(verb => (
-                  <option key={verb} value={verb}>
-                    {verb}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  ...(!hasExplicitLiteralMethod && !dynamicMethod ? [{ value: "", label: "Select HTTP method" }] : []),
+                  ...(dynamicMethod ? [{ value: "__dynamic__", label: ["Dynamic ($expr: ", (node.method as { $expr: string }).$expr, ")"].join('') }] : []),
+                  ...HTTP_METHODS.map(verb => (
+                  { value: verb, label: verb }
+                )),
+                ]}
+              />
             </label>
             {dynamicMethod && (
               <p className="studio-muted">
@@ -1514,82 +1917,33 @@ export function NodeInspector({
               </p>
             )}
 
-            {(!readOnlyMethod || node.sideEffects !== 'none' || node.idempotencyKey !== undefined) && (
-              <>
-                <label className="studio-field">
-                  <span className="studio-field-label">Side effects</span>
-                  <select
-                    aria-label="HTTP side effects"
-                    className="studio-input"
-                    disabled={disabled}
-                    value={typeof node.sideEffects === 'string' ? node.sideEffects : readOnlyMethod ? 'none' : 'non_idempotent'}
-                    onChange={event => {
-                      const nextEffects = event.target.value;
-                      const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
-                      if (nextEffects !== 'none') {
-                        delete nextNode.paginate;
-                        delete nextNode.pagination;
-                      }
-                      if (
-                        nextEffects === 'non_idempotent' &&
-                        nextNode.idempotencyKey === undefined &&
-                        defaultHttpIdempotencyKey !== undefined
-                      ) {
-                        nextNode.idempotencyKey = defaultHttpIdempotencyKey;
-                      }
-                      onChange(nextNode);
-                    }}
-                  >
-                    {readOnlyMethod && <option value="none">none (read-only)</option>}
-                    <option value="idempotent">idempotent</option>
-                    <option value="non_idempotent">non_idempotent</option>
-                  </select>
-                </label>
-                {(!readOnlyMethod && !(node.sideEffects === 'idempotent' && (currentMethod === 'PUT' || currentMethod === 'DELETE'))) ||
-                node.sideEffects === 'non_idempotent' ? (
-                  <SchemaForm
-                    key={`${node.id}-http-idempotency-key`}
-                    expressionPaths={expressionPaths}
-                    allowedIds={allowedIds}
-                    previewContext={previewBundle.context}
-                    wasmKernel={wasmKernel}
-                    label="Idempotency key ($expr)"
-                    schema={{
-                      type: 'string',
-                      description: 'Dynamic $expr (trigger, steps, or loop) required for non-idempotent HTTP writes.',
-                    }}
-                    value={node.idempotencyKey ?? ''}
-                    disabled={disabled}
-                    required
-                    onChange={value => updateField('idempotencyKey', value)}
-                  />
-                ) : null}
-              </>
-            )}
-
+            <ExpressionTarget.Provider value={httpTarget}>
             <SchemaForm
+              mapInEditor
               key={`${node.id}-http-url`}
               expressionPaths={expressionPaths}
               allowedIds={allowedIds}
               previewContext={previewBundle.context}
               wasmKernel={wasmKernel}
               label="URL"
-              schema={{ type: 'string', description: 'HTTPS endpoint URL or $expr.' }}
+              schema={{ type: 'string' }}
               value={node.url ?? ''}
               disabled={disabled}
               required
               onChange={value => updateField('url', value)}
             />
+            </ExpressionTarget.Provider>
+            </div>
+            {typeof node.url === 'string' && !node.url.startsWith('https://') && <p className="studio-help">Use an HTTPS address.</p>}
 
             <label className="studio-field">
               <span className="studio-field-label">Authentication</span>
-              <select
+              <EditorSelect
                 aria-label="HTTP authentication"
-                className="studio-input"
                 disabled={disabled}
                 value={authConfig.kind}
-                onChange={event => {
-                  const nextKind = event.target.value as HttpAuthKind;
+                onValueChange={selected => {
+                  const nextKind = selected as HttpAuthKind;
                   const nextNode = applyHttpAuthConfig(
                     node,
                     { ...authConfig, kind: nextKind },
@@ -1605,11 +1959,12 @@ export function NodeInspector({
                   }
                   onChange(nextNode);
                 }}
-              >
-                <option value="none">None</option>
-                <option value="connect">Connect credential ($secretRef)</option>
-                <option value="env">Local dev secret binding (env:$NAME)</option>
-              </select>
+                options={[
+                  { value: "none", label: "None" },
+                  { value: "connect", label: "Connect credential ($secretRef)" },
+                  { value: "env", label: "Local dev secret binding (env:$NAME)" },
+                ]}
+              />
             </label>
             {!disabled &&
               findings.some(f => f.message === 'The key typed into this step is not brought in. Set the sign-in in the step.') && (
@@ -1634,7 +1989,7 @@ export function NodeInspector({
                   <span className="studio-field-label">Auth header</span>
                   <input
                     aria-label="HTTP auth header name"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     value={authConfig.headerName}
                     onChange={event =>
@@ -1651,28 +2006,26 @@ export function NodeInspector({
                 </label>
                 <label className="studio-field">
                   <span className="studio-field-label">Auth scheme prefix</span>
-                  <select
+                  <EditorSelect
                     aria-label="HTTP auth prefix"
-                    className="studio-input mono"
                     disabled={disabled}
                     value={authConfig.prefix}
-                    onChange={event =>
+                    onValueChange={selected =>
                       onChange(
                         applyHttpAuthConfig(
                           node,
-                          { ...authConfig, prefix: event.target.value },
+                          { ...authConfig, prefix: selected },
                           connectProfileSlug,
                           authConfig.headerName,
                         ),
                       )
                     }
-                  >
-                    {HTTP_AUTH_PREFIXES.map(pref => (
-                      <option key={pref || 'raw'} value={pref}>
-                        {pref ? pref.trim() : 'Raw header value (no prefix)'}
-                      </option>
-                    ))}
-                  </select>
+                    options={[
+                      ...HTTP_AUTH_PREFIXES.map(pref => (
+                      { value: pref, label: pref ? pref.trim() : 'Raw header value (no prefix)' }
+                    )),
+                    ]}
+                  />
                 </label>
                 <label className="studio-field">
                   <span className="studio-field-label">
@@ -1680,7 +2033,7 @@ export function NodeInspector({
                   </span>
                   <input
                     aria-label="HTTP auth credential key"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder={authConfig.kind === 'connect' ? 'stripe.api_key' : 'PARTNER_API_KEY'}
                     value={authConfig.key}
@@ -1700,26 +2053,26 @@ export function NodeInspector({
             )}
 
             <label className="studio-field">
-              <span className="studio-field-label">Pagination</span>
-              <select
+              <span className="studio-field-label">Read more pages</span>
+              <EditorSelect
                 aria-label="HTTP pagination mode"
-                className="studio-input"
                 disabled={disabled || !paginationEligible}
                 value={paginationEligible ? paginationConfig.mode : 'none'}
-                onChange={event =>
+                onValueChange={selected =>
                   onChange(
                     applyHttpPaginationConfig(node, {
                       ...paginationConfig,
-                      mode: event.target.value as HttpPaginationModeValue,
+                      mode: selected as HttpPaginationModeValue,
                     }),
                   )
                 }
-              >
-                <option value="none">None (single request)</option>
-                <option value="link_header">Link header (RFC 8288)</option>
-                {currentMethod !== 'HEAD' && <option value="json_cursor">JSON cursor</option>}
-                {currentMethod !== 'HEAD' && <option value="offset">Offset / limit</option>}
-              </select>
+                options={[
+                  { value: "none", label: "None (single request)" },
+                  { value: "link_header", label: "Link header (RFC 8288)" },
+                  ...(currentMethod !== 'HEAD' ? [{ value: "json_cursor", label: "Follow the next page" }] : []),
+                  ...(currentMethod !== 'HEAD' ? [{ value: "offset", label: "Offset / limit" }] : []),
+                ]}
+              />
             </label>
 
             {!paginationEligible && (
@@ -1730,13 +2083,13 @@ export function NodeInspector({
 
             {paginationEligible && paginationConfig.mode !== 'none' && (
               <label className="studio-field">
-                <span className="studio-field-label">Max pages (1-10)</span>
+                <span className="studio-field-label">Maximum pages <span className="studio-help">(1–10)</span></span>
                 <input
                   type="number"
                   min={1}
                   max={10}
                   aria-label="HTTP max pages"
-                  className="studio-input mono"
+                  className="studio-input"
                   disabled={disabled}
                   value={paginationConfig.maxPages ?? ''}
                   placeholder="10"
@@ -1754,54 +2107,13 @@ export function NodeInspector({
               </label>
             )}
 
-            {readOnlyMethod && paginationConfig.mode === 'json_cursor' && (
-              <>
-                <label className="studio-field">
-                  <span className="studio-field-label">Cursor JSON path</span>
-                  <input
-                    aria-label="Cursor JSON path"
-                    className="studio-input mono"
-                    disabled={disabled}
-                    placeholder="meta.next_cursor"
-                    value={paginationConfig.cursorPath ?? ''}
-                    onChange={event =>
-                      onChange(
-                        applyHttpPaginationConfig(node, {
-                          ...paginationConfig,
-                          cursorPath: event.target.value,
-                        }),
-                      )
-                    }
-                  />
-                </label>
-                <label className="studio-field">
-                  <span className="studio-field-label">Cursor query parameter</span>
-                  <input
-                    aria-label="Cursor query parameter"
-                    className="studio-input mono"
-                    disabled={disabled}
-                    placeholder="cursor"
-                    value={paginationConfig.queryParam ?? ''}
-                    onChange={event =>
-                      onChange(
-                        applyHttpPaginationConfig(node, {
-                          ...paginationConfig,
-                          queryParam: event.target.value,
-                        }),
-                      )
-                    }
-                  />
-                </label>
-              </>
-            )}
-
             {readOnlyMethod && paginationConfig.mode === 'offset' && (
               <>
                 <label className="studio-field">
                   <span className="studio-field-label">Offset query parameter</span>
                   <input
                     aria-label="Offset query parameter"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder="offset"
                     value={paginationConfig.offsetParam ?? ''}
@@ -1819,7 +2131,7 @@ export function NodeInspector({
                   <span className="studio-field-label">Limit query parameter</span>
                   <input
                     aria-label="Limit query parameter"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder="limit"
                     value={paginationConfig.limitParam ?? ''}
@@ -1840,7 +2152,7 @@ export function NodeInspector({
                     min={1}
                     max={10000}
                     aria-label="Offset page limit"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     value={paginationConfig.limit ?? 50}
                     onChange={event => {
@@ -1857,7 +2169,7 @@ export function NodeInspector({
                     type="number"
                     min={0}
                     aria-label="Offset start offset"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder="0"
                     value={paginationConfig.startOffset ?? ''}
@@ -1874,7 +2186,7 @@ export function NodeInspector({
                   <span className="studio-field-label">Items JSON path</span>
                   <input
                     aria-label="Offset items path"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder="items or $"
                     value={paginationConfig.itemsPath ?? ''}
@@ -1892,7 +2204,7 @@ export function NodeInspector({
                   <span className="studio-field-label">Has-more boolean path (optional)</span>
                   <input
                     aria-label="Offset has-more path"
-                    className="studio-input mono"
+                    className="studio-input"
                     disabled={disabled}
                     placeholder="has_more"
                     value={paginationConfig.hasMorePath ?? ''}
@@ -1909,6 +2221,105 @@ export function NodeInspector({
               </>
             )}
 
+            {failureOptions}
+            <Disclosure openOnError summary="For developers" open={!readOnlyMethod || requiresKey ? true : undefined}>
+
+            {readOnlyMethod && paginationConfig.mode === 'json_cursor' && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Where to find the next page token</span>
+                  <input
+                    aria-label="Cursor JSON path"
+                    className="studio-input"
+                    disabled={disabled}
+                    placeholder="meta.next_cursor"
+                    value={paginationConfig.cursorPath ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          cursorPath: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Next page query parameter</span>
+                  <input
+                    aria-label="Cursor query parameter"
+                    className="studio-input"
+                    disabled={disabled}
+                    placeholder="cursor"
+                    value={paginationConfig.queryParam ?? ''}
+                    onChange={event =>
+                      onChange(
+                        applyHttpPaginationConfig(node, {
+                          ...paginationConfig,
+                          queryParam: event.target.value,
+                        }),
+                      )
+                    }
+                  />
+                </label>
+              </>
+            )}
+
+            {(!readOnlyMethod || node.sideEffects !== 'none' || node.idempotencyKey !== undefined) && (
+              <>
+                <label className="studio-field">
+                  <span className="studio-field-label">Side effects</span>
+                  <EditorSelect
+                    aria-label="HTTP side effects"
+                    disabled={disabled}
+                    value={typeof node.sideEffects === 'string' ? node.sideEffects : readOnlyMethod ? 'none' : 'non_idempotent'}
+                    onValueChange={selected => {
+                      const nextEffects = selected;
+                      const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                      if (nextEffects !== 'none') {
+                        delete nextNode.paginate;
+                        delete nextNode.pagination;
+                      }
+                      if (
+                        nextEffects === 'non_idempotent' &&
+                        nextNode.idempotencyKey === undefined &&
+                        defaultHttpIdempotencyKey !== undefined
+                      ) {
+                        nextNode.idempotencyKey = defaultHttpIdempotencyKey;
+                      }
+                      onChange(nextNode);
+                    }}
+                    options={[
+                      ...(readOnlyMethod ? [{ value: "none", label: "Read only" }] : []),
+                      { value: "idempotent", label: "idempotent" },
+                      { value: "non_idempotent", label: "non_idempotent" },
+                    ]}
+                  />
+                  <span className="studio-help">For write requests, check what a retry can repeat.</span>
+                </label>
+                {requiresKey ? (
+                  <SchemaForm
+                    key={`${node.id}-http-idempotency-key`}
+                    expressionPaths={expressionPaths}
+                    allowedIds={allowedIds}
+                    previewContext={previewBundle.context}
+                    wasmKernel={wasmKernel}
+                    label="Idempotency key ($expr)"
+                    schema={{
+                      type: 'string',
+                      description: 'Dynamic $expr (trigger, steps, or loop) required for non-idempotent HTTP writes.',
+                    }}
+                    value={node.idempotencyKey ?? ''}
+                    disabled={disabled}
+                    required
+                    onChange={value => updateField('idempotencyKey', value)}
+                  />
+                ) : null}
+              </>
+            )}
+
+            {stepTools}
+            </Disclosure>
             {observedHttp && (
               <p className="studio-muted">
                 Observed response schema from {observedHttp.sampleCount} sample
@@ -1919,18 +2330,155 @@ export function NodeInspector({
         );
       })()}
 
+      {activeCodeInputError && <p role="alert">{activeCodeInputError} Check the input under For developers.</p>}
+      {!isTrigger && <ControlStepFields detailsTarget={expressionTarget} key={node.id} node={node} flow={flow} paths={expressionPaths}
+        disabled={disabled} manifests={manifests} dataSource={dataSource} parallelJoin={!skippable && node.type === 'merge'}
+        update={updateField} onChange={onChange} />}
+      {schema && !isTrigger && !(schema.type === 'object' && !Object.keys(schema.properties ?? {}).length && !schema.required?.length && !schema.description && node.type === 'connect_tool') && (
+        <section className="studio-inspector-section">
+          <SourceTarget.Provider value={sourceTarget}>
+          <SchemaForm
+            key={`${node.id}:${typeof node.tool === 'string' ? node.tool : ''}:${typeof node.schemaHash === 'string' ? node.schemaHash : ''}`}
+            label="Arguments" hideLabel mapInEditor
+            expressionPaths={expressionPaths}
+            allowedIds={allowedIds}
+            previewContext={previewBundle.context}
+            wasmKernel={wasmKernel}
+            schema={schema}
+            value={node.args ?? {}}
+            disabled={disabled}
+            onChange={value => onChange({ ...node, args: value })}
+          />
+          </SourceTarget.Provider>
+        </section>
+      )}
+
+      {condition && (isTrigger
+        ? <Disclosure summary={eventName.startsWith('order_') ? 'Limit which orders can start it' : 'Trigger filter'}
+            open={node.filter != null || undefined}>{condition}</Disclosure>
+        : node.type === 'hold_until' && node.filter == null && filterEditor !== node.id
+          ? <div className="studio-field">
+              <span className="studio-field-label">Condition</span>
+              <EditorSelect aria-label="Condition" disabled={disabled} value="current"
+                onValueChange={choice => { if (choice === 'add') setFilterEditor(node.id); }}
+                options={[
+                  { value: 'current', label: typeof node.correlationKey === 'object' && node.correlationKey !== null &&
+                    '$expr' in node.correlationKey && node.correlationKey.$expr === 'trigger.properties.order_id'
+                    ? 'Matches the starting order' : node.correlationKey ? 'Matches the selected value' : 'Every event counts' },
+                  { value: 'add', label: 'Add an event filter' },
+                ]} />
+            </div>
+        : <section className="studio-inspector-section" aria-label="Condition filter preview">
+            <h3>Condition</h3>{condition}
+          </section>)}
+      {isEvent && frequency}
+      {isEvent && onToggleNumbers && <>
+        <div className="studio-metrics-row py-4 text-sm">
+          <span>Starts in the last {starts?.windowDays ?? 30} days</span>
+          <span>{starts?.totalRuns?.toLocaleString() ?? 'Not known'}</span>
+        </div>
+        <Button className="w-full" aria-pressed={numbers?.status !== 'off'} onClick={onToggleNumbers}>Numbers</Button>
+      </>}
+
+      {node.type === 'switch' && Array.isArray(node.cases) && (
+        <section className="studio-inspector-section" aria-label="Switch cases">
+          <h3>Cases</h3>
+          {node.cases.map((entry, index) => {
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+            const record = entry as Record<string, unknown>;
+            const caseKey = record.condition === undefined && record.when !== undefined ? 'when' : 'condition';
+            const caseName = String(record.port ?? record.name ?? `Path ${index + 1}`);
+            const current = record[caseKey];
+            const simple = current && typeof current === 'object' ? current as Record<string, unknown> : null;
+            const caption = simple?.op === 'eq' && typeof simple.path === 'string' && typeof simple.value === 'string'
+              && !simple.caseInsensitive && Object.keys(simple).every(key => ['op', 'path', 'value'].includes(key))
+              ? displayField(simple.path.split('.').at(-1) ?? '') + ' is ' + simple.value : undefined;
+            const name = caseName.charAt(0).toUpperCase() + caseName.slice(1);
+            return (
+              <div className="studio-condition-case" key={`${node.id}:${index}`}>
+                <h4>{name} path</h4>
+                <Disclosure openOnError summary={caption ?? 'Edit condition'} open={!caption || filterDrafts[switchCaseDraftKey(node.id, index)] ? true : undefined}>
+                <ConditionBuilder
+                  place="switch"
+                  label={`Path ${caseName}`}
+                  value={record[caseKey]}
+                  disabled={disabled}
+                  fields={conditionFields}
+                  draft={filterDrafts[switchCaseDraftKey(node.id, index)]}
+                  onDraftChange={entry => setFilterDrafts(current => ({ ...current, [switchCaseDraftKey(node.id, index)]: entry }))}
+                  previewContext={conditionPreviewContext}
+                  wasmKernel={wasmKernel}
+                  expressionPaths={expressionPaths}
+                  allowedIds={allowedIds}
+                  onChange={next => {
+                    const cases = (node.cases as unknown[]).map((item, at) => (at === index ? { ...record, [caseKey]: next } : item));
+                    onChange({ ...node, cases });
+                  }}
+                />
+                </Disclosure>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {node.type !== 'http_request' && node.type !== 'branch' && failureOptions}
+
+      {!defaultControlMode && runModeField}
+      {node.sideEffects === 'non_idempotent' && keyField}
+      <div className="studio-earlier-fields empty:hidden" ref={setSourceTarget} />
+
+      <StepMetricsPanel numbers={numbers} nodeId={node.id} isTrigger={isTrigger} />
+
+      {!schema && node.args != null && <div className="studio-inspector-section"><p className="studio-muted">These fields can only be edited in the automation’s For developers view.</p></div>}
+      {!isTrigger && !isCodeNode && node.type !== 'branch' && typeof node.tool !== 'string' && exits}
+      {(!isTrigger || node.type === 'schedule' || typeof node.eventName === 'string' || (!isEvent && node.type !== 'manual' && frequency)) &&
+        !['branch', 'poll', 'webhook', 'http_request', 'chat'].includes(node.type) && <Disclosure className="studio-inspector-section studio-developer-details" open={keyIssue || invalidSchedule || isCodeNode || activeCodeInputError || ['wait', 'hold_until', 'subflow', 'merge', 'for_each', 'approval'].includes(node.type) ? true : undefined} openOnError summary="For developers">
+        {!isEvent && frequency}
+        {isTrigger && typeof node.eventName === 'string' && (
+          <label className="studio-field">
+            <span className="studio-field-label">Event name</span>
+            <input
+              className="studio-input"
+              disabled={disabled}
+              value={node.eventName}
+              onChange={event => updateField('eventName', event.target.value)}
+            />
+          </label>
+        )}
+
+        {!isTrigger && node.type === 'approval' && (node.ledgerAction === undefined ||
+          (typeof node.ledgerAction === 'string' && !/[\r\n]/.test(node.ledgerAction))) && (
+          <label className="studio-field">Action Ledger code
+            <input className="studio-input" disabled={disabled} value={node.ledgerAction ?? ''}
+              onChange={event => updateField('ledgerAction', event.target.value)} />
+          </label>
+        )}
+        {isTrigger && node.type === 'schedule' && (
+            <label className="studio-field">
+              <span className="studio-field-label">Schedule code</span>
+              <input
+                className="studio-input"
+                aria-invalid={invalidSchedule}
+                disabled={disabled}
+                value={typeof node.cron === 'string' ? node.cron : ''}
+                onChange={event => updateField('cron', event.target.value)}
+              />
+              {invalidSchedule && <span role="alert" className="studio-field-error">Enter a valid schedule.</span>}
+              <span className="studio-help">For Monday at 9:00, enter 0 9 * * 1.</span>
+            </label>
+        )}
       {isCodeNode && (() => {
         const isWasmMode = typeof node.wasmBase64 === 'string' || node.transformSpec !== undefined;
         const literalValue = codeInputView?.raw ?? 'null';
         const syncedFrom = codeInputView?.formatted ?? 'null';
         return (
         <section className="studio-inspector-section">
-          <h3>Code sandbox</h3>
+
           <label className="studio-field">
             <span className="studio-field-label">Language</span>
-            <select
+            <EditorSelect
               aria-label="Code language"
-              className="studio-input"
               disabled={disabled}
               value={
                 isWasmMode
@@ -1939,8 +2487,8 @@ export function NodeInspector({
                     ? 'typescript'
                     : 'javascript'
               }
-              onChange={event => {
-                const mode = event.target.value;
+              onValueChange={selected => {
+                const mode = selected;
                 const prevDraft = codeDrafts[node.id] ?? {};
                 const saved = {
                   ...prevDraft,
@@ -1976,13 +2524,15 @@ export function NodeInspector({
                 }
                 onChange(next);
               }}
-            >
-              <option value="javascript">JavaScript (QuickJS sandbox)</option>
-              <option value="typescript">TypeScript (stripped + QuickJS sandbox)</option>
-              <option value="wasm">WebAssembly / TransformSpec</option>
-            </select>
+              options={[
+                { value: "javascript", label: "JavaScript" },
+                { value: "typescript", label: "TypeScript" },
+                { value: "wasm", label: "WebAssembly / TransformSpec" },
+              ]}
+            />
           </label>
 
+          <p className="studio-help">JavaScript, TypeScript or WebAssembly / TransformSpec.</p>
           {!isWasmMode && (
             <label className="studio-field">
               <span className="studio-field-label">Source code</span>
@@ -2006,8 +2556,8 @@ export function NodeInspector({
           )}
 
           <div className="studio-field">
-            <div className="studio-field-heading">
-              <span className="studio-field-label">Input payload</span>
+            <div className="studio-code-mode">
+              <span className="studio-field-label">Input to the code</span>
               <div className="studio-segmented" role="group" aria-label="Input payload value mode">
                 <button
                   type="button"
@@ -2035,7 +2585,7 @@ export function NodeInspector({
                 </button>
                 <button
                   type="button"
-                  className="studio-segment-btn mono"
+                  className="studio-segment-btn"
                   disabled={disabled}
                   aria-pressed={codeExprInput}
                   onClick={() => {
@@ -2055,11 +2605,12 @@ export function NodeInspector({
                     }
                   }}
                 >
-                  $expr
+                  Expression
                 </button>
               </div>
             </div>
-            <p className="studio-help">Passed as input to run(input).</p>
+
+
             {codeExprInput ? (
               <ExpressionEditor
                 label="Input payload"
@@ -2100,291 +2651,33 @@ export function NodeInspector({
         );
       })()}
 
-      {schema && !isTrigger && (
-        <section className="studio-inspector-section">
-          <h3>Parameters</h3>
-          <SchemaForm
-            key={`${node.id}:${typeof node.tool === 'string' ? node.tool : ''}:${typeof node.schemaHash === 'string' ? node.schemaHash : ''}`}
-            label="Arguments"
-            expressionPaths={expressionPaths}
-            allowedIds={allowedIds}
-            previewContext={previewBundle.context}
-            wasmKernel={wasmKernel}
-            schema={schema}
-            value={node.args ?? {}}
-            disabled={disabled}
-            onChange={value => onChange({ ...node, args: value })}
-          />
-        </section>
-      )}
 
-      {relevantPickers.length > 0 && !isTrigger && (
-        <section className="studio-inspector-section">
-          <h3>Dynamic options</h3>
-          {relevantPickers.map(picker => {
-            const choices = loadedChoices[picker.id] ?? [];
-            const currentLoadOptions =
-              node.loadOptions && typeof node.loadOptions === 'object' && !Array.isArray(node.loadOptions)
-                ? (node.loadOptions as Record<string, unknown>)
-                : {};
-            const selectedValue =
-              typeof currentLoadOptions[picker.id] === 'string'
-                ? String(currentLoadOptions[picker.id])
-                : '';
+        {stepTools}
+      </Disclosure>}
 
-            return (
-              <div key={picker.id} className="studio-field">
-                <div className="studio-field-heading">
-                  <span className="studio-field-label">{picker.title}</span>
-                  <button
-                    type="button"
-                    className="studio-button"
-                    disabled={disabled || loadingPickerId === picker.id}
-                    onClick={() => void handleLoadPicker(picker)}
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />
-                    <span>{loadingPickerId === picker.id ? 'Loading' : 'Load options'}</span>
-                  </button>
-                </div>
-                <select
-                  aria-label={picker.title}
-                  className="studio-input"
-                  disabled={disabled}
-                  value={selectedValue}
-                  onChange={event =>
-                    onChange({
-                      ...node,
-                      loadOptions: { ...currentLoadOptions, [picker.id]: event.target.value },
-                    })
-                  }
-                >
-                  <option value="">
-                    {choices.length ? 'Select option' : `Query ${picker.queryId}`}
-                  </option>
-                  {choices.map(choice => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            );
-          })}
-          {pickerError && <p className="studio-help">{pickerError}</p>}
-        </section>
-      )}
-
-      {filterFieldKey && conditionPlace && (
-        <section className="studio-inspector-section" aria-label="Condition filter preview">
-          <h3>{isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}</h3>
-          <ConditionBuilder
-            key={node.id}
-            place={conditionPlace}
-            label={isTrigger ? 'Trigger filter' : node.type === 'hold_until' ? 'Resume event filter' : 'Condition'}
-            value={node[filterFieldKey]}
-            disabled={disabled}
-            fields={conditionFields}
-            draft={filterDrafts[node.id]}
-            onDraftChange={entry => setFilterDrafts(current => ({ ...current, [node.id]: entry }))}
-            previewContext={conditionPreviewContext}
-            wasmKernel={wasmKernel}
-            expressionPaths={expressionPaths}
-            allowedIds={allowedIds}
-            onChange={next => commitCondition(filterFieldKey, next)}
-          />
-        </section>
-      )}
-
-      {node.type === 'switch' && Array.isArray(node.cases) && (
-        <section className="studio-inspector-section" aria-label="Switch cases">
-          <h3>Paths</h3>
-          {node.cases.map((entry, index) => {
-            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
-            const record = entry as Record<string, unknown>;
-            const caseKey = record.condition === undefined && record.when !== undefined ? 'when' : 'condition';
-            const caseName = String(record.port ?? record.name ?? `Path ${index + 1}`);
-            return (
-              <div className="studio-condition-case" key={`${node.id}:${index}`}>
-                <h4>{caseName}</h4>
-                <ConditionBuilder
-                  place="switch"
-                  label={`Path ${caseName}`}
-                  value={record[caseKey]}
-                  disabled={disabled}
-                  fields={conditionFields}
-                  draft={filterDrafts[switchCaseDraftKey(node.id, index)]}
-                  onDraftChange={entry => setFilterDrafts(current => ({ ...current, [switchCaseDraftKey(node.id, index)]: entry }))}
-                  previewContext={conditionPreviewContext}
-                  wasmKernel={wasmKernel}
-                  expressionPaths={expressionPaths}
-                  allowedIds={allowedIds}
-                  onChange={next => {
-                    const cases = (node.cases as unknown[]).map((item, at) => (at === index ? { ...record, [caseKey]: next } : item));
-                    onChange({ ...node, cases });
-                  }}
-                />
-              </div>
-            );
-          })}
-        </section>
-      )}
-
-      {goesToRows.length > 0 && (
-        <GoesToList rows={goesToRows} editable={!disabled} onRemove={row => row.targetId !== null && commitFlow(removeLineTo(flow, node.id, row.targetId, row.port))} />
-      )}
-
-      {offerRunMode && (
-        <section className="studio-inspector-section" aria-label="When this step runs">
-          <RunModeField node={node} disabled={disabled} onChange={mode => onChange(applyRunMode(node, mode))} />
-        </section>
-      )}
-
-      {!isTrigger && (
-        <section className="studio-inspector-section" aria-label="If it fails">
-          <h3>If it fails</h3>
-          <label className="studio-field">
-            <span className="studio-field-label">What happens next</span>
-            <select
-              className="studio-input"
-              value={String(onError.strategy ?? 'fail')}
-              disabled={disabled}
-              onChange={event =>
-                onChange({
-                  ...node,
-                  onError: { ...onError, strategy: event.target.value },
-                })
-              }
-            >
-              <option value="fail">Stop the run</option>
-              <option value="continue">Go on with the next step</option>
-              <option value="route">Take the If it fails path</option>
-            </select>
-          </label>
-        </section>
-      )}
-
-      <StepMetricsPanel numbers={numbers} nodeId={node.id} isTrigger={isTrigger} />
-
-      <PinDataPanel
-        key={node.id}
-        flow={flow}
-        node={node}
-        disabled={disabled}
-        dataSource={dataSource}
-        onChange={commitFlow}
-        onCommitPin={onCommitPin}
-      />
-
-      {isTrigger && onOpenFlowSettings && (
-        <section className="studio-inspector-section" aria-label="This automation's settings">
-          <h3>This automation&apos;s settings</h3>
-          <button type="button" className="studio-button" onClick={onOpenFlowSettings}>
-            Open this automation&apos;s settings
-          </button>
-        </section>
-      )}
-
-      <details className="studio-inspector-section studio-developer-details">
-        <summary>For developers</summary>
-        <dl className="studio-developer-list">
-          <dt>Step ID</dt>
-          <dd className="mono">{node.id}</dd>
-          {typeof node.tool === 'string' && (
-            <>
-              <dt>Tool name</dt>
-              <dd className="mono">{node.tool}</dd>
-            </>
-          )}
-          {typeof node.schemaHash === 'string' && (
-            <>
-              <dt>Schema hash</dt>
-              <dd className="mono">{node.schemaHash}</dd>
-            </>
-          )}
-        </dl>
-        {!isTrigger && (
-          <>
-          <label className="studio-field">
-            <span className="studio-field-label">Side effects</span>
-            <select
-              className="studio-input"
-              value={String(node.sideEffects ?? 'none')}
-              disabled={disabled}
-              onChange={event => {
-                const nextEffects = event.target.value;
-                const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
-                if (node.type === 'http_request' && nextEffects !== 'none') {
-                  delete nextNode.paginate;
-                  delete nextNode.pagination;
-                }
-                onChange(nextNode);
-              }}
-            >
-              <option value="none">None (read-only)</option>
-              <option value="idempotent">Idempotent write</option>
-              <option value="non_idempotent">Non-idempotent write</option>
-            </select>
-          </label>
-
-          <SchemaForm
-            key={`${node.id}-idempotency`}
-            expressionPaths={expressionPaths}
-            allowedIds={allowedIds}
-            previewContext={previewBundle.context}
-            wasmKernel={wasmKernel}
-            label="Idempotency key"
-            schema={{ type: 'string', description: 'Required when side effects are non-idempotent.' }}
-            value={node.idempotencyKey ?? ''}
-            disabled={disabled}
-            required={node.sideEffects === 'non_idempotent'}
-            onChange={value => {
-              const next = { ...node };
-              if (value === '') {
-                delete next.idempotencyKey;
-              } else {
-                next.idempotencyKey = value;
-              }
-              onChange(next);
-            }}
-          />
-
-          <div className="studio-meta-block">
-            <span className="studio-field-label">Connect profile</span>
-            <code className="mono">{connectProfileSlug ?? 'Not configured'}</code>
-            {keysUrl && (
-              <a
-                className="studio-inline-link"
-                href={keysUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <span>Manage credentials in Console</span>
-                <ExternalLink size={13} aria-hidden="true" />
-              </a>
-            )}
-          </div>
-          </>
-        )}
-        <div className="studio-field">
-          <span className="studio-field-label">Step JSON</span>
-          <pre className="studio-pre mono">{JSON.stringify(node, null, 2)}</pre>
-        </div>
-      </details>
-
-      {!isTrigger && onDelete && (
+      {isTrigger && onOpenFlowSettings && <Button onClick={onOpenFlowSettings}>Flow settings</Button>}
+      {isTrigger && onReplaceStart && (
         <div className="studio-inspector-footer">
-          <button
-            type="button"
-            className="studio-button studio-danger-btn"
-            disabled={disabled}
-            onClick={onDelete}
-          >
-            <Trash2 size={14} aria-hidden="true" />
-            <span>Delete node</span>
-          </button>
+          <Button disabled={disabled} onClick={onReplaceStart}>Replace start</Button>
+          <Button variant="primary" disabled={!onSimulate || invalidSchedule} onClick={onSimulate}>Test the start</Button>
+        </div>
+      )}
+      {!isTrigger && (onDelete || dataSource.testStep) && (
+        <div className="studio-inspector-footer">
+          {dataSource.testStep && <Button disabled={visibleStepTest?.running} onClick={() => {
+            setInspectorTab('results');
+            void handleRunSingleStep();
+          }}>Test this step</Button>}
+          {onDelete && (
+            <button type="button" className="studio-plain-choice" disabled={disabled} onClick={onDelete}>
+              <span>Remove</span>
+            </button>
+          )}
         </div>
       )}
       </div>
+      </ExpressionTarget.Provider>
+      </RepairTarget.Provider>
     </aside>
   );
 }

@@ -54,6 +54,9 @@ describe('What a person reads when the API fails', () => {
   });
 
   it('puts the codes a person meets into words and keeps every other message', async () => {
+    expect((await failure(json(500, { error: 'internal' }))).message).toBe(
+      'The server is not answering. Try again in a moment.',
+    );
     expect((await failure(json(502, { ok: false, error: 'upstream_unavailable' }))).message).toBe(
       'The server is not answering. Try again in a moment.',
     );

@@ -36,7 +36,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 2) return method === 'GET';
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream' || sub === 'bundle')) return method === 'GET';
-    if (segments.length === 4 && id && sub === 'replay') return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'replay' || sub === 'cancel')) return method === 'POST';
     return false;
   }
   if (resource === 'copilot' && segments.length === 3 && id === 'draft') return method === 'POST';
@@ -127,7 +127,8 @@ async function proxyRequest(
     return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
   }
 
-  const encodedPath = path.map(seg => encodeURIComponent(seg)).join('/');
+  const cancel = request.method === 'POST' && path[1] === 'runs' && path[3] === 'cancel';
+  const encodedPath = cancel ? 'v1/runs/bulk-cancel' : path.map(seg => encodeURIComponent(seg)).join('/');
   const basePath = upstreamOrigin.pathname.replace(/\/+$/, '');
   const target = new URL(`${upstreamOrigin.origin}${basePath}/${encodedPath}`);
   request.nextUrl.searchParams.forEach((value, key) => {
@@ -152,10 +153,11 @@ async function proxyRequest(
     Authorization: effectiveAuth,
   });
   const contentType = request.headers.get('content-type');
-  if (contentType) headers.set('Content-Type', contentType);
+  if (cancel) headers.set('Content-Type', 'application/json');
+  else if (contentType) headers.set('Content-Type', contentType);
 
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-  const body = hasBody ? await request.arrayBuffer() : undefined;
+  const body = cancel ? JSON.stringify({ runIds: [path[2]] }) : hasBody ? await request.arrayBuffer() : undefined;
   try {
     const upstream = await fetch(target, {
       method: request.method,

@@ -19,7 +19,7 @@ import {
   type Connection,
   type Viewport,
 } from '@xyflow/react';
-import { ArrowDown, ArrowRight, Minus, Plus } from 'lucide-react';
+import { Minus, Plus } from 'lucide-react';
 import {
   buildCanvasFocusOrder,
   flowRevisionKey,
@@ -35,7 +35,7 @@ import {
 import {
   computeFitBounds,
   computeFlowGeometry,
-  resolveFlowDirection,
+  canvasDirection,
   SNAP_GRID,
   writePreferredFlowDirection,
   type FlowDirection,
@@ -77,6 +77,7 @@ export interface SpliceTarget {
 }
 
 interface FlowCanvasProps {
+  panelOpen?: boolean | 'picker';
   flow: StudioFlow;
   editable: boolean;
   selectedNodeId?: string;
@@ -89,7 +90,10 @@ interface FlowCanvasProps {
   onUndo?: () => void;
   palette?: readonly PaletteItem[];
   overlay?: ReactNode;
+  compact?: ReactNode;
+  onShowDiagram?: () => void;
   highlightPath?: boolean;
+  pendingChannelId?: string | undefined;
   diffByNode?: ReadonlyMap<string, RunStepDiffKind>;
   runStatus?: string | undefined;
   runErrorSummary?: string | undefined;
@@ -132,9 +136,10 @@ export function resolveFitPadding(size: { width: number; height: number }, withT
   return { top: withToast ? Math.max(y, TOAST_CLEARANCE) : y, right: x, bottom: y, left: x };
 }
 
-export function resolveFitViewport(bounds: FlowRect | null, size: { width: number; height: number }, withToast: boolean): Viewport | null {
+export function resolveFitViewport(bounds: FlowRect | null, size: { width: number; height: number }, withToast: boolean, start?: FlowPoint): Viewport | null {
   if (!bounds || size.width <= 0 || size.height <= 0) return null;
-  return getViewportForBounds(bounds, size.width, size.height, CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS.maxZoom, resolveFitPadding(size, withToast));
+  const fit = getViewportForBounds(bounds, size.width, size.height, CANVAS_MIN_ZOOM, FIT_VIEW_OPTIONS.maxZoom, resolveFitPadding(size, withToast));
+  return fit;
 }
 
 export function noteRects(nodes: readonly Pick<StudioGraphNode, 'position' | 'measured' | 'data'>[]): FlowRect[] {
@@ -441,6 +446,22 @@ function CanvasControls({
   return (
     <div className="studio-canvas-controls nokey" role="toolbar" aria-label="Canvas controls">
       <div className="studio-canvas-controls-group">
+        <button
+          type="button"
+          className="studio-canvas-control"
+          aria-label={FIT_LABEL}
+          onClick={onFit}
+        >
+          Fit
+        </button>
+        <details className="canvas-zoom-menu" onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector('summary')?.focus();
+          }
+        }}>
+          <summary className="studio-canvas-control studio-canvas-zoom" title="Zoom and canvas options">{Math.round(zoom * 100)}%</summary>
+      <div className="canvas-options">
         <button type="button" className="studio-canvas-control" aria-label="Zoom out" onClick={() => void zoomOut({ duration: motionDuration(150) })}>
           <Minus size={14} aria-hidden="true" />
         </button>
@@ -455,28 +476,6 @@ function CanvasControls({
         <button type="button" className="studio-canvas-control" aria-label="Zoom in" onClick={() => void zoomIn({ duration: motionDuration(150) })}>
           <Plus size={14} aria-hidden="true" />
         </button>
-        <button
-          type="button"
-          className="studio-canvas-control"
-          aria-label={FIT_LABEL}
-          onClick={onFit}
-        >
-          Fit
-        </button>
-        {onSwitchDirection &&
-          DIRECTION_CHOICES.map(choice => (
-            <button
-              key={choice.direction}
-              type="button"
-              className={`studio-canvas-control studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
-              aria-label={choice.label}
-              title={choice.label}
-              aria-pressed={choice.direction === direction}
-              onClick={() => onSwitchDirection(choice.direction)}
-            >
-              {choice.direction === 'right' ? <ArrowRight size={14} aria-hidden="true" /> : <ArrowDown size={14} aria-hidden="true" />}
-            </button>
-          ))}
         {onToggleNumbers && (
           <button
             type="button"
@@ -488,13 +487,29 @@ function CanvasControls({
             Numbers
           </button>
         )}
-      </div>
       {onAddStep && (
-        <button type="button" className="studio-canvas-control studio-canvas-add" onClick={onAddStep}>
+        <button type="button" aria-label="Add step" aria-keyshortcuts="Meta+Shift+K Control+Shift+K" className="studio-canvas-control studio-canvas-add" onClick={onAddStep}>
           <Plus size={14} aria-hidden="true" />
-          <span>Add step</span>
+          <span>Add step</span><kbd aria-hidden="true">⇧⌘K</kbd>
         </button>
       )}
+      </div>
+        </details>
+        {onSwitchDirection &&
+          DIRECTION_CHOICES.map(choice => choice.direction !== direction && (
+            <button
+              key={choice.direction}
+              type="button"
+              className={`studio-canvas-control studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
+              aria-label={choice.label}
+              title={choice.label}
+              aria-pressed={choice.direction === direction}
+              onClick={() => onSwitchDirection(choice.direction)}
+            >
+              {choice.label}
+            </button>
+          ))}
+      </div>
     </div>
   );
 }
@@ -565,7 +580,7 @@ export function useHostColorMode(enabled: boolean, hostRef: RefObject<HTMLElemen
 }
 
 function CanvasInner({
-  flow,
+  flow: savedFlow,
   editable,
   selectedNodeId,
   validation,
@@ -576,7 +591,10 @@ function CanvasInner({
   onAddNext,
   onUndo,
   overlay,
+  compact,
+  onShowDiagram,
   highlightPath = true,
+  pendingChannelId,
   diffByNode,
   runStatus,
   runErrorSummary,
@@ -585,11 +603,15 @@ function CanvasInner({
   colorMode,
   interactiveDelete = true,
   onAddStep,
+  panelOpen,
   numbers,
   onToggleNumbers,
   onOpenStart,
 }: FlowCanvasProps) {
   const frame = useFlowsFrame();
+  const [viewDirection, setViewDirection] = useState<FlowDirection>();
+  const flow = useMemo(() => !editable && viewDirection && viewDirection !== canvasDirection(savedFlow)
+    ? switchFlowDirection(savedFlow, viewDirection) : savedFlow, [editable, viewDirection, savedFlow]);
   const deleteEnabled = editable && interactiveDelete;
   const [canvasFocused, setCanvasFocused] = useState(false);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -635,10 +657,10 @@ function CanvasInner({
   const onUndoRef = useRef(onUndo);
   onUndoRef.current = onUndo;
   const canAddNext = editable && Boolean(onAddNext);
-  const direction = resolveFlowDirection(flow);
+  const direction = canvasDirection(flow);
   const [toast, setToast] = useState<DirectionToast | null>(null);
   const pendingRefitRef = useRef(false);
-  const initialFitDoneRef = useRef(false);
+  const fittedPanel = useRef<string | undefined>(undefined);
   const flowRef = useRef(flow);
   flowRef.current = flow;
   const editableRef = useRef(editable);
@@ -697,7 +719,7 @@ function CanvasInner({
           node.data.kind === 'note'
             ? undefined
             : buildStepAriaLabel(
-                describeFlowStep(node.data.kind, node.data.definition, isTerminal),
+                describeFlowStep(node.data.kind, node.data.definition, isTerminal, node.id === pendingChannelId),
                 stepState,
                 buildStepDetail({
                   durationMs: step?.durationMs,
@@ -715,6 +737,7 @@ function CanvasInner({
             ...node.data,
             direction,
             isTerminal,
+            pendingChannel: node.id === pendingChannelId,
             errorCount,
             warningCount,
             pinned: isPinned,
@@ -744,7 +767,7 @@ function CanvasInner({
         };
       });
     });
-  }, [converted, flow, validation, pathView, diffByNode, selectedNodeId, direction, numbers, elapsedLabels, handleOpenStart, setNodes, setEdges]);
+  }, [converted, flow, validation, pathView, pendingChannelId, diffByNode, selectedNodeId, direction, numbers, elapsedLabels, handleOpenStart, setNodes, setEdges]);
 
   const renderedDirection = (nodes.find(node => node.data.kind !== 'note')?.data as { direction?: string } | undefined)?.direction;
   const stepIdsKey = nodes.filter(node => node.data.kind !== 'note').map(node => node.id).join('\n');
@@ -767,30 +790,44 @@ function CanvasInner({
 
   const geometryRef = useRef(geometry);
   geometryRef.current = geometry;
-  const fitFlow = useCallback(
-    (options: { animate: boolean; withToast: boolean }) => {
+  const fitViewport = useCallback(
+    (options: { animate: boolean; withToast: boolean; opening?: boolean }) => {
       const positions: Record<string, FlowPoint> = Object.create(null);
       for (const node of nodesRef.current) if (node.data.kind !== 'note') positions[node.id] = node.position;
-      const viewport = resolveFitViewport(computeFitBounds(geometryRef.current, positions, noteRects(nodesRef.current)), { width: paneWidth, height: paneHeight }, options.withToast);
+      const viewport = resolveFitViewport(computeFitBounds(geometryRef.current, positions, noteRects(nodesRef.current)), { width: paneWidth, height: paneHeight }, options.withToast, options.opening ? positions[flow.trigger.id] : undefined);
       if (viewport) void setViewport(viewport, { duration: options.animate && !prefersReducedMotion() ? 220 : 0 });
     },
-    [paneWidth, paneHeight, setViewport],
+    [paneWidth, paneHeight, setViewport, flow.trigger.id],
   );
 
   useEffect(() => {
-    if (initialFitDoneRef.current || paneWidth <= 0 || paneHeight <= 0) return;
-    initialFitDoneRef.current = true;
-    fitFlow({ animate: false, withToast: false });
-  }, [paneWidth, paneHeight, fitFlow]);
+    const key = [flow.slug, panelOpen, paneWidth, paneHeight].join(':');
+    if (!paneWidth || !paneHeight || fittedPanel.current === key || renderedDirection !== direction) return;
+    const frame = window.requestAnimationFrame(() => {
+      fittedPanel.current = key;
+      fitViewport({ animate: false, withToast: false, opening: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [flow.slug, panelOpen, paneWidth, paneHeight, renderedDirection, direction, fitViewport]);
+
+  useEffect(() => {
+    const previous = new Map(nodesRef.current.map(node => [node.id, node.position]));
+    let moved = 0;
+    for (const node of converted.nodes) {
+      const before = previous.get(node.id);
+      if (before && (before.x !== node.position.x || before.y !== node.position.y)) moved++;
+    }
+    if (moved > 1) pendingRefitRef.current = true;
+  }, [converted]);
 
   useEffect(() => {
     if (!pendingRefitRef.current || renderedDirection !== direction) return;
     const frame = window.requestAnimationFrame(() => {
       pendingRefitRef.current = false;
-      fitFlow({ animate: true, withToast: true });
+      fitViewport({ animate: true, withToast: true });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [geometry, renderedDirection, direction, fitFlow]);
+  }, [geometry, renderedDirection, direction, fitViewport]);
 
   const titles = useMemo(() => {
     const outgoing = new Set(flow.edges.map(edge => edge.from));
@@ -850,16 +887,27 @@ function CanvasInner({
     });
   }, [edges, lineByEdge, canAddNext, titles, insertOnLine, direction, deleteEnabled, removeLine]);
 
+  const fitFlow = (options: Parameters<typeof fitViewport>[0]) => {
+    if (compact) onShowDiagram?.();
+    fitViewport(options);
+  };
+
   const switchDirection = useCallback(
     (next: FlowDirection) => {
-      if (!editable || next === direction) return;
+      if (compact) onShowDiagram?.();
+      if (next === direction) return;
+      if (!editable) {
+        setViewDirection(next);
+        pendingRefitRef.current = true;
+        return;
+      }
       writePreferredFlowDirection(next);
       const switched = switchFlowDirection(flow, next);
       onChange(switched);
       setToast({ message: describeDirectionSwitch(next), seq: Date.now(), revision: flowRevisionKey(switched) });
       pendingRefitRef.current = true;
     },
-    [editable, direction, flow, onChange],
+    [editable, direction, flow, onChange, compact, onShowDiagram],
   );
 
   const focusEntry = useCallback((entry: FocusEntry): HTMLElement | null => {
@@ -977,7 +1025,7 @@ function CanvasInner({
     const width = target.measured.width ?? STEP_ICON_SIZE;
     const height = target.measured.height ?? STEP_ICON_SIZE;
     const { x, y } = target.internals.positionAbsolute;
-    const zoom = getViewport().zoom;
+    const zoom = Math.max(0.8, getViewport().zoom);
     const centerX = computeVisibleCenterX({
       nodeX: x,
       nodeWidth: width,
@@ -1032,7 +1080,7 @@ function CanvasInner({
     <div
       ref={canvasRef}
       tabIndex={-1}
-      className="studio-canvas"
+      className={compact ? 'studio-canvas studio-compact-canvas' : 'studio-canvas'}
       data-direction={direction}
       onKeyDown={handleCanvasKeyDown}
       onFocus={handleCanvasFocus}
@@ -1051,6 +1099,7 @@ function CanvasInner({
         if (editable && itemId) onDropItem(itemId, screenToFlowPosition({ x: event.clientX, y: event.clientY }));
       }}
     >
+      {compact}
       <ReactFlow
         nodes={nodes}
         edges={displayEdges}
@@ -1059,6 +1108,7 @@ function CanvasInner({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         nodesDraggable={editable}
+        selectNodesOnDrag={false}
         nodesConnectable={editable}
         edgesFocusable={false}
         elementsSelectable
@@ -1126,12 +1176,12 @@ function CanvasInner({
         )}
         {showMinimap && (
           <MiniMap
-            nodeColor={() => 'var(--studio-node-border)'}
-            maskColor="var(--studio-canvas-bg)"
+            nodeColor={() => 'var(--ds-line)'}
+            maskColor="var(--ds-subtle)"
           />
         )}
       </ReactFlow>
-      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== 'off' && numbers.status !== 'none' : undefined} numbersHint={numbers?.status === 'none' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />
+      <CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={switchDirection} numbersOn={numbers ? numbers.status !== 'off' && numbers.status !== 'none' : undefined} numbersHint={numbers?.status === 'none' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />
       {overlay}
     </div>
   );

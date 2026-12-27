@@ -1,5 +1,7 @@
 'use client';
 
+import { TriangleAlert } from 'lucide-react';
+import { SlowRetry } from '../../components/SlowRetry';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
@@ -43,25 +45,31 @@ export function useResource<T>(load: () => Promise<T>) {
 export function ResourceView<T>({
   value,
   retry,
+  failure,
   children,
 }: {
   value: Resource<T>;
   retry: () => void;
+  failure?: string;
   children: (data: T) => ReactNode;
 }) {
   if (value.state === 'loading') {
     return (
-      <div aria-busy="true" aria-label="Loading">
-        <div className="studio-skeleton" />
-        <div className="studio-skeleton" />
-        <div className="studio-skeleton" />
-      </div>
+      <>
+        <SlowRetry retry={retry} />
+        <div aria-busy="true" aria-label="Loading" className="studio-loading-rows">
+          <div /><div />
+          <div /><div />
+          <div /><div />
+        </div>
+      </>
     );
   }
   if (value.state === 'error') {
     return (
-      <div className="studio-error" role="alert">
-        <p>{value.message}</p>
+      <div className="runs-notice" role="alert">
+        <TriangleAlert size={16} className="text-ds-danger" aria-hidden />
+        <span className="mr-auto">{failure} {value.message}</span>
         <button type="button" className="studio-button" onClick={retry}>
           Try again
         </button>

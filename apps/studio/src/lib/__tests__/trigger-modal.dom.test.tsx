@@ -65,3 +65,15 @@ describe('stack item 18: the Your own data modal keeps typed text after Escape',
     expect(area()?.value).toBe('{"order":{"id":"A-1"}}');
   });
 });
+
+it('visibly labels required test inputs', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  mounted = { root, host };
+  const trigger = { id: 'start', type: 'form', fields: [{ name: 'order', label: 'Order', type: 'string', required: true }] };
+  await act(() => root.render(<TriggerTesterModal open flow={{ ...flow, trigger }} editable busy={false}
+    onClose={() => undefined} onRunSimulation={() => undefined} />));
+  const required = [...host.querySelectorAll('span')].find(el => el.textContent === 'Required');
+  expect(required).toBeDefined();
+  expect(required?.closest('.studio-sr-only')).toBeNull();
+});

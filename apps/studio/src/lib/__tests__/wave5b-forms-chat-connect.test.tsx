@@ -1,3 +1,4 @@
+import { EditorSelect } from '../../components/EditorSelect';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isValidElement } from 'react';
@@ -185,7 +186,8 @@ describe('Wave 5B hosted form runner', () => {
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('<img');
     expect(html).toContain('&lt;script&gt;');
-    expect(html).toContain('Pro &lt;b&gt;');
+    const options = meta.fields.find(field => field.name === 'plan')!.options;
+    expect(renderToStaticMarkup(<EditorSelect options={options} value="Pro <b>" />)).toContain('Pro &lt;b&gt;');
     for (const type of ['type="email"', 'type="checkbox"', 'type="text"']) expect(html).toContain(type);
     expect(html).not.toContain('type="number"');
     expect(html).toContain('inputMode="decimal"');
@@ -193,14 +195,14 @@ describe('Wave 5B hosted form runner', () => {
     expect(html).not.toContain('type="date"');
     expect(html).not.toContain('type="url"');
     expect(html).toContain('<textarea');
-    expect(html).toContain('<select');
+    expect(html).toContain('role="combobox"');
     expect(html).toContain('Send it');
     expect(html).toContain('aria-hidden="true"');
   });
 
   it('shows the generic unavailable screen without internals and the confirmation screen', () => {
     const missing = renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'unavailable' }} />);
-    expect(missing).toContain('This form is unavailable or has expired.');
+    expect(missing).toContain('This form is not available');
     expect(missing).not.toMatch(/tenant|slug|flow/i);
     const done = renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta }} initialSubmitted />);
     expect(done).toContain('Response received');
@@ -276,7 +278,7 @@ describe('Wave 5B hosted form runner', () => {
     }, 'sub-3');
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
-      expect(outcome.message).toBe('Something went wrong. Please try again.');
+      expect(outcome.message).toBe('We could not send your response. Try again.');
       expect(JSON.stringify(outcome)).not.toContain('acme');
     }
   });
@@ -674,6 +676,20 @@ describe('Wave 5B authenticated proxy allowlist', () => {
     expect(await status('POST', ['v1', 'flows', 'my-flow', 'invoke'])).toBe(403);
   });
 
+  it('constructs a single cancellation from the path even with extra IDs in the body', async () => {
+    const path = ['v1', 'runs', 'one', 'cancel'];
+    expect(await status('GET', path)).toBe(403);
+    const upstream = vi.fn(async () => new Response('{}'));
+    globalThis.fetch = upstream;
+    const request = new NextRequest('http://127.0.0.1:4102/api/flows/' + path.join('/'), {
+      method: 'POST', body: JSON.stringify({ runIds: ['other'] }),
+      headers: { host: '127.0.0.1:4102', origin: 'http://127.0.0.1:4102', 'content-type': 'application/json' },
+    });
+    await proxyPost(request, { params: Promise.resolve({ path }) });
+    expect(upstream).toHaveBeenCalledWith(new URL('http://127.0.0.1:4101/v1/runs/bulk-cancel'),
+      expect.objectContaining({ body: JSON.stringify({ runIds: ['one'] }) }));
+  });
+
   it('no longer proxies Agent Ops, bulk run, or backfill routes', async () => {
     expect(await status('GET', ['v1', 'agent-ops', 'summary'])).toBe(403);
     expect(await status('POST', ['v1', 'agent-ops', 'approvals', 'run_1', 'decide'])).toBe(403);
@@ -794,7 +810,7 @@ describe('Wave 5B public layout isolation', () => {
           <PublicLayout>{badFormEl}</PublicLayout>
         </RootLayout>,
       );
-      expect(badFormHtml).toContain('unavailable or has expired');
+      expect(badFormHtml).toContain('not available');
 
       const chatEl = await PublicChatPage({ params: Promise.resolve({ token: 'tok_abcdefgh' }) });
       expect(isValidElement(chatEl)).toBe(true);
@@ -813,7 +829,7 @@ describe('Wave 5B public layout isolation', () => {
           <PublicLayout>{badChatEl}</PublicLayout>
         </RootLayout>,
       );
-      expect(badChatHtml).toContain('unavailable or has expired');
+      expect(badChatHtml).toContain('not available');
 
       expect(readServerFrameContext).not.toHaveBeenCalled();
       expect(cookies).not.toHaveBeenCalled();
@@ -893,7 +909,7 @@ describe('Wave 5B hosted chat runner', () => {
 
   it('shows the unavailable state without internals', () => {
     const html = renderToStaticMarkup(<HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'unavailable' }} />);
-    expect(html).toContain('This chat is unavailable or has expired.');
+    expect(html).toContain('This chat is not available. The link may have expired.');
   });
 
   it('submits on Enter and keeps Shift+Enter and IME composition for editing', () => {
@@ -990,7 +1006,7 @@ const DRAFT: BindingDraft = {
 
 const API_BINDINGS = [
   { profileSlug: 'crm-main', displayName: 'CRM', url: 'https://mcp.example.com/crm', authKind: 'console_oauth', enabled: true, status: 'unknown' },
-  { profileSlug: 'store-primary', displayName: 'Primary store', url: 'https://mcp.example.com/mcp', authKind: 'header_ref', credentialRef: 'connect:store-primary/api', enabled: false, status: 'degraded', lastTestedAt: '2026-12-24T11:59:00.000Z', lastError: 'http_503', toolCount: 3 },
+  { profileSlug: 'store-primary', displayName: 'Primary store', url: 'https://mcp.example.com/mcp', authKind: 'header_ref', credentialRef: 'connect:store-primary/api', enabled: false, status: 'degraded', lastTestedAt: '2026-12-24T11:59:00.000Z', lastError: 'http_503', toolCount: 3, latencyMs: 125 },
 ];
 
 describe('Wave 5B Connect binding cards', () => {
@@ -1030,32 +1046,21 @@ describe('Wave 5B Connect binding cards', () => {
     const unreachable: ConnectBinding = { ...BINDING, profileSlug: 'erp', displayName: 'ERP', status: 'unreachable' };
     const untested: ConnectBinding = { profileSlug: 'new', displayName: 'New', url: 'https://mcp.example.com/new', authKind: 'console_oauth', enabled: true, status: 'unknown' };
     const html = renderToStaticMarkup(<ConnectBindingCards initialBindings={[BINDING, degraded, unauthorized, unreachable, untested]} />);
-    for (const label of ['Connected', 'Degraded', 'Unauthorized', 'Unreachable', 'Not tested']) expect(html).toContain(label);
+    expect(html).toContain('role="table"');
+    expect(html).toContain('Last test');
+    for (const label of ['Connected', 'Limited access', 'Unauthorized', 'Server unreachable', 'Not tested']) expect(html).toContain(label);
     expect(html.match(/Not tested/g)).toHaveLength(1);
     expect(html).toContain('12 tools');
     expect(html).toContain('87 ms');
-    expect(html).toContain('tested 2026-12-24 11:59 UTC');
-    expect(html).toContain('http_503');
+    expect(html).toContain(new Date(BINDING.lastTestedAt!).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }));
+    expect(html).toContain('The connection test failed.');
+    expect(html).not.toContain('http_503');
     expect(html).toContain('Warehouse &lt;i&gt;x&lt;/i&gt;');
     expect(html).toContain('Test connection');
     expect(html).toContain('>Disable<');
     expect(html).toContain('>Enable<');
     expect(html).toContain('Delete');
-    expect(html).toContain('Add connection');
-  });
-
-  it('renders the editor with inline validation errors', () => {
-    const html = renderToStaticMarkup(
-      <ConnectBindingCards
-        initialBindings={[]}
-        initialEditor={{ mode: 'add', draft: { ...DRAFT, url: 'http://x.test' }, errors: validateBindingDraft({ ...DRAFT, url: 'http://x.test' }) }}
-      />,
-    );
-    expect(html).toContain('role="dialog"');
-    expect(html).toContain('URL must use HTTPS');
-    expect(html).toContain('placeholder="connect:profile/key"');
-    expect(html).toContain('Console OAuth');
-    expect(html).toContain('Header reference');
+    expect(html).toContain('Add outside tool');
   });
 
   it('saves via PUT without the profile slug in the body and only after validation passes', async () => {
@@ -1088,6 +1093,7 @@ describe('Wave 5B Connect binding cards', () => {
     const client = createWave5bClient({ fetch: api.fetch });
     const bindings = await client.listBindings();
     expect(bindings).toHaveLength(2);
+    expect(bindings[1]?.latencyMs).toBe(125);
     expect(bindings[0]).toEqual({ profileSlug: 'crm-main', displayName: 'CRM', url: 'https://mcp.example.com/crm', authKind: 'console_oauth', enabled: true, status: 'unknown' });
     expect(bindings[1]).toMatchObject({ status: 'degraded', lastTestedAt: '2026-12-24T11:59:00.000Z', lastError: 'http_503', toolCount: 3, enabled: false, credentialRef: 'connect:store-primary/api' });
     const result = await testBindingFlow(client, 'store-primary');
@@ -1177,7 +1183,7 @@ describe('Wave 5B source hygiene', () => {
 
   it('keeps Wave 5B styles on design tokens only', () => {
     const css = readFileSync(`${root}wave5b.css`, 'utf8');
-    const allowed = new Set(['card', 'subtle', 'line', 'line-strong', 'foreground', 'muted', 'brand', 'on-brand', 'accent', 'danger', 'danger-soft', 'warning', 'warning-soft', 'radius-md', 'radius-sm', 'shadow-float']);
+    const allowed = new Set(['card', 'subtle', 'line', 'line-strong', 'foreground', 'muted', 'dim', 'brand', 'on-brand', 'accent', 'danger', 'danger-soft', 'warning', 'warning-soft', 'radius-md', 'radius-sm', 'shadow-float']);
     for (const match of css.matchAll(/var\(--ds-([a-z-]+)\)/g)) expect(allowed.has(match[1]!), match[1]).toBe(true);
     expect(/rgba?\(|hsla?\(/.test(css)).toBe(false);
   });
@@ -1226,14 +1232,15 @@ describe('Wave 5B customer-facing polish', () => {
     expect(done).toContain('Juniper Goods');
   });
 
-  it('never renders a javascript, data, or http logo and falls back to a quiet monogram', () => {
+  it('never renders a javascript, data, or http logo and keeps the store name alone', () => {
     for (const logoUrl of ['javascript:alert(1)', 'data:image/png;base64,AAAA', 'http://cdn.example.test/logo.png']) {
       const html = renderToStaticMarkup(
         <HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: { ...formMeta, brand: { name: 'Juniper Goods', logoUrl } } }} />,
       );
       expect(html, logoUrl).not.toContain('<img');
       expect(html, logoUrl).not.toContain(logoUrl);
-      expect(html, logoUrl).toContain('<span class="w5b-brand-mark" aria-hidden="true">J</span>');
+      expect(html, logoUrl).toContain('<span class="w5b-brand-name">Juniper Goods</span>');
+      expect(html).not.toContain('w5b-brand-mark');
     }
     const plain = renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: { ...formMeta, brand: undefined } }} />);
     expect(plain).not.toContain('w5b-brand');
@@ -1282,7 +1289,8 @@ describe('Wave 5B customer-facing polish', () => {
     const composer = rule('.w5b-composer');
     expect(composer).toContain('flex-direction: row');
     expect(composer).toContain('align-items: flex-end');
-    expect(rule('.w5b-composer-send')).toContain('height: 2.25rem');
+    expect(rule('.w5b-composer-send')).toContain('height: 2rem');
+    expect(composer).toContain('border-top: 1px solid var(--ds-line)');
     expect(rule('.w5b-composer-input')).toContain('min-height: 2.25rem');
     expect(css).not.toContain('.w5b-chat-form {');
   });
@@ -1317,10 +1325,12 @@ describe('Wave 5B removed surfaces', () => {
   });
 
   it('mounts the Connect binding cards in Settings only when apiEnabled is true', () => {
-    const enabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={true} />);
-    const disabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={false} />);
+    const enabledHtml = renderToStaticMarkup(<SettingsPanel services apiEnabled={true} />);
+    const disabledHtml = renderToStaticMarkup(<SettingsPanel services apiEnabled={false} />);
     expect(enabledHtml).toContain('aria-label="Tool connections"');
     expect(disabledHtml).not.toContain('aria-label="Tool connections"');
   });
 });
 
+
+vi.mock('next/navigation', () => ({ useRouter: () => ({}), usePathname: () => '/' }));

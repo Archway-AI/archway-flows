@@ -1,3 +1,4 @@
+import { LonePage } from '@archwayai/ui/ui';
 import type { ServerFrameContext } from '../../lib/server-frame';
 
 export function ConsoleSignInGate({
@@ -9,28 +10,28 @@ export function ConsoleSignInGate({
 }) {
   const safeReturnTo = returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/';
   return (
-    <section className="studio-sign-in-card" aria-label="Sign in required">
-      <h2>
+    <LonePage><section className="grid gap-4" aria-label="Sign in required">
+      <h1 className="text-center text-xl font-semibold">
         {frame.authUnavailable ? 'Console temporarily unavailable' : `Sign in to ${frame.appName}`}
-      </h2>
-      <p className="studio-muted">
+      </h1>
+      <p className="text-ds-muted">
         {frame.authUnavailable
           ? 'Archway Console could not verify your session right now. Try reloading in a moment.'
           : 'Connect your Archway Console session to view and edit automations for your organization.'}
       </p>
-      <div className="studio-sign-in-actions">
+      <div className="grid gap-3">
         <a
-          className="studio-button studio-primary whitespace-nowrap"
+          className="rounded-ds-sm border border-ds-line px-4 py-2 text-center font-medium"
           href={`/api/auth/sign-in?returnTo=${encodeURIComponent(safeReturnTo)}`}
         >
-          Sign in with Console
+          Continue with Archway
         </a>
         {frame.consoleUrl && (
-          <a className="studio-button whitespace-nowrap" href={frame.consoleUrl}>
+          <a className="text-center underline" href={frame.consoleUrl}>
             Open Console
           </a>
         )}
       </div>
-    </section>
+    </section></LonePage>
   );
 }

@@ -1,5 +1,6 @@
 'use client';
 
+import { Checkbox } from '@archwayai/ui/ui';
 import { ChevronRight, Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
@@ -217,10 +218,9 @@ export function JsonTreeDiff({
           )}
         </ul>
         <label className="w5c-diff-filter">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={onlyDifferences}
-            onChange={event => setOnlyDifferences(event.target.checked)}
+            onCheckedChange={checked => setOnlyDifferences(checked === true)}
           />
           <span>Show only differences</span>
         </label>

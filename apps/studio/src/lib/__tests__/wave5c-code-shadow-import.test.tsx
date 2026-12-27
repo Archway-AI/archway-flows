@@ -1060,6 +1060,7 @@ describe('Wave 5C provenance drawer', () => {
     expect(html).toContain(receiptHash);
     expect(html).toContain('No receipt hash');
     expect(html).not.toContain('Action Ledger receipt');
+    expect(html).toContain('command under For developers');
     expect(html).toContain('Copy CLI verify command');
     expect(html).toContain('Download bundle JSON');
     expect(html).toMatch(/Verified/);
@@ -1138,8 +1139,8 @@ describe('Wave 5C import upgrades', () => {
     const html = checklist(state, accounts);
     expect(html).toContain('Orders API');
     expect(html).toContain('Used by Fetch');
-    expect(html).toContain('<select');
-    expect(html).toMatch(/<option value="orders-api" selected="">Orders API<\/option>/);
+    expect(html).toContain('role="combobox"');
+    expect(html).toMatch(/role="combobox"[^>]*>.*Orders API.*<\/button>/);
     expect(html).toContain('1 of 1 chosen');
     const applied = applyImportAccounts(preview.definition!, preview.credentialMappings, accounts, drafts);
     if (!applied.ok) throw new Error(applied.error);
@@ -1176,7 +1177,7 @@ describe('Wave 5C import upgrades', () => {
     expect(developers).toBeGreaterThan(0);
     expect(html.indexOf('connect:')).toBeGreaterThan(developers);
     expect(html.slice(0, developers)).not.toContain('Connect profile');
-    expect(html).toMatch(/<details[^>]*>\s*<summary>For developers<\/summary>/);
+    expect(html).toMatch(/<details[^>]*>\s*<summary><span>For developers<\/span>.*?<\/summary>/);
     expect(html).not.toMatch(/<details[^>]*open/);
     expect(buildConnectionsHref('https://console.example.com/base/')).toBe('https://console.example.com/base/connect/federation');
     expect(buildConnectionsHref(undefined)).toBe('/settings');
@@ -1451,7 +1452,7 @@ describe('Wave 5C trigger tester recent events', () => {
     expect(html).not.toContain('Recent events');
     expect(html).not.toContain('Test input source');
     expect(html).not.toContain('Use this event');
-    expect(html).toContain('Webhook JSON body');
+    expect(html).toContain('Sample event data');
     expect(html).toContain('Event type (optional)');
   });
 

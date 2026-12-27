@@ -104,6 +104,7 @@ async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
 async function click(element: Element | null | undefined) {
   if (!element) throw new Error('Nothing to click');
   await act(async () => {
+    if (element.matches('[role="tab"]')) element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
     (element as HTMLElement).click();
   });
 }
@@ -167,7 +168,7 @@ async function openStep(host: ParentNode, id: string) {
 }
 
 async function typeJson(host: ParentNode, text: string) {
-  await click(viewTab(host, 'JSON'));
+  await click(viewTab(host, 'For developers'));
   await type(host.querySelector('textarea[aria-label="Canonical flow definition JSON"]'), text);
 }
 
@@ -290,7 +291,7 @@ describe('review round 3: Back keeps guarding unsaved work', () => {
   }
 
   async function removeLine(host: ParentNode) {
-    await click(lineOf(host)?.querySelector('button'));
+    await click(host.querySelector('button.studio-goes-to-remove'));
   }
 
   const leaveTitle = () => document.body.textContent?.includes('You have unsaved changes') ?? false;
@@ -369,18 +370,22 @@ describe('stack item 16: Goes to lists each line and removes it in one undo step
     const text = section?.textContent ?? '';
     expect(text).toContain('Tag order');
     expect(text).toContain('Hold order');
-    expect(section?.querySelectorAll('button').length).toBe(2);
+    expect(section?.querySelectorAll('button').length).toBe(0);
+    const more = host.querySelector('.studio-step-more');
+    expect(more?.querySelectorAll('button.studio-goes-to-remove').length).toBe(2);
   });
 
   it('removes a line with the keyboard and undo brings it back in one step', async () => {
     const { host } = await mount(goesToFlow(), { mode: 'edit', node: 'route' });
-    const first = lineOf(host)?.querySelector<HTMLButtonElement>('button');
+    const more = host.querySelector<HTMLDetailsElement>('.studio-step-more')!;
+    await click(more.querySelector('summary'));
+    const first = more.querySelector<HTMLButtonElement>('button.studio-goes-to-remove');
     expect(first?.textContent).toContain('Remove line');
     first?.focus();
     await click(first);
-    expect(lineOf(host)?.querySelectorAll('button').length).toBe(1);
+    expect(more.querySelectorAll('button.studio-goes-to-remove').length).toBe(1);
     await click(host.querySelector('[aria-label="Undo"]'));
-    expect(lineOf(host)?.querySelectorAll('button').length).toBe(2);
+    expect(more.querySelectorAll('button.studio-goes-to-remove').length).toBe(2);
   });
 });
 

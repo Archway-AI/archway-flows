@@ -1,5 +1,6 @@
 'use client';
 
+import { EditorSelect } from './EditorSelect';
 import { RUN_MODE_LABELS, readRunMode, runModeOptionsFor } from '../lib/run-mode';
 import type { StudioNode } from '../lib/types';
 import type { NodeRunMode } from '@archwayai/flows-config';
@@ -19,19 +20,13 @@ export function RunModeField({
   return (
     <fieldset className="studio-field studio-run-mode">
       <legend className="studio-field-label">{RUN_MODE_HEADING}</legend>
-      {runModeOptionsFor(node).map(mode => (
-        <label key={mode} className="studio-radio-row">
-          <input
-            type="radio"
-            name={`run-mode-${node.id}`}
-            value={mode}
-            checked={current === mode}
-            disabled={disabled}
-            onChange={() => onChange(mode)}
-          />
-          <span>{RUN_MODE_LABELS[mode]}</span>
-        </label>
-      ))}
+      {node.type === 'merge' && <p>When joining parallel paths, this step runs even in draft and does not ask first.</p>}
+      <EditorSelect aria-label={RUN_MODE_HEADING} value={current} disabled={disabled}
+        options={runModeOptionsFor(node).map(mode => ({ value: mode, label: RUN_MODE_LABELS[mode] }))}
+        onValueChange={value => {
+          const mode = runModeOptionsFor(node).find(option => option === value);
+          if (mode) onChange(mode);
+        }} />
     </fieldset>
   );
 }

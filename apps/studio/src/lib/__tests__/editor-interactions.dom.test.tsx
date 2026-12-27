@@ -103,6 +103,7 @@ async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
 async function click(element: Element | null | undefined) {
   if (!element) throw new Error('Nothing to click');
   await act(async () => {
+    if (element.matches('[role="tab"]')) element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
     (element as HTMLElement).click();
   });
 }
@@ -166,7 +167,7 @@ async function openStep(host: ParentNode, id: string) {
 }
 
 async function typeJson(host: ParentNode, text: string) {
-  await click(viewTab(host, 'JSON'));
+  await click(viewTab(host, 'For developers'));
   await type(host.querySelector('textarea[aria-label="Canonical flow definition JSON"]'), text);
 }
 
@@ -174,7 +175,7 @@ async function finishConditionUnfinished(host: ParentNode) {
   await type(host.querySelector('[aria-label="Condition 1 choices"]'), '');
 }
 
-describe('review 41 item 1: typed JSON guards Tidy up and Add note', () => {
+describe('review 41 item 1: typed JSON guards Arrange and Add note', () => {
   it('disables both with the JSON reason and keeps the typed JSON', async () => {
     const { host } = await mount(loopFlow());
     const typed = '{ "schema": "flows/v1", "slug": "dom-flow"';
@@ -182,7 +183,7 @@ describe('review 41 item 1: typed JSON guards Tidy up and Add note', () => {
     await click(viewTab(host, 'Canvas'));
     expect(host.textContent).toContain('Apply or discard your JSON first');
     await openMore(host);
-    const tidy = menuItem(host, 'Tidy up');
+    const tidy = menuItem(host, 'Arrange');
     const note = menuItem(host, 'Add note');
     expect(tidy.disabled).toBe(true);
     expect(note.disabled).toBe(true);
@@ -190,7 +191,7 @@ describe('review 41 item 1: typed JSON guards Tidy up and Add note', () => {
     expect(note.textContent).toContain('Apply or discard your JSON first');
     await click(note);
     expect(host.querySelector('[data-panel-title]')?.textContent ?? '').not.toBe('Sticky note');
-    await click(viewTab(host, 'JSON'));
+    await click(viewTab(host, 'For developers'));
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Canonical flow definition JSON"]')?.value).toBe(typed);
     expect(button(host, 'Discard JSON')).toBeTruthy();
   });
@@ -202,35 +203,36 @@ describe('review 41 item 2: loop-body test results', () => {
     await click(button(host, 'Test'));
     await settle();
     expect(simulateFlow).toHaveBeenCalledTimes(1);
-    await click(button(panel(host)!, 'Test results'));
+    await click(button(panel(host)!, 'Output'));
     const entries = Array.from(panel(host)!.querySelectorAll<HTMLButtonElement>('.studio-test-step'));
     const second = entries.find(entry => entry.textContent?.includes('Pass 2 of 2'));
     expect(entries.some(entry => entry.textContent?.includes('Pass 1 of 2'))).toBe(true);
     await click(second);
     await settle();
     expect(panel(host)).not.toBeNull();
-    expect(panelTitle(host)).toBe('Each order');
+    expect(panelTitle(host)).toBe('Test results');
     const selected = panel(host)!.querySelector<HTMLButtonElement>('.studio-test-step[aria-pressed="true"]');
     expect(selected?.textContent).toContain('Pass 2 of 2');
     expect(host.querySelector('.react-flow__node[data-id="each"]')?.classList.contains('selected')).toBe(true);
   });
 });
 
-describe('review 41 item 3: Done keeps unsaved work guarded', () => {
-  it('shows Unsaved changes after Done and guards the run links with three choices', async () => {
+describe('review 41 item 3: View mode keeps unsaved work guarded', () => {
+  it('shows Unsaved changes in view mode and guards the run links with three choices', async () => {
     const { host } = await mount(loopFlow());
     await openMore(host);
     await click(menuItem(host, 'Add note'));
-    await click(button(host, 'Done'));
+    await openMore(host);
+    await click(menuItem(host, 'View automation'));
     await settle();
-    expect(host.querySelector('.studio-unsaved')?.textContent).toBe('Unsaved changes');
+    expect(host.querySelector('.studio-unsaved')?.textContent).toBe('Not saved');
     const before = window.location.href;
     for (const text of ['0 runs', '0 held', '0 failed']) {
       await click(link(host, text));
       const dialog = document.querySelector('[role="alertdialog"]');
       expect(dialog).not.toBeNull();
       expect(dialog?.textContent).toContain('You have unsaved changes');
-      expect(Array.from(dialog!.querySelectorAll('button')).map(item => item.textContent)).toEqual(['Save draft and leave', 'Leave without saving', 'Stay']);
+      expect(Array.from(dialog!.querySelectorAll('button')).map(item => item.textContent)).toEqual(['Stay', 'Leave without saving', 'Save draft and leave']);
       expect(window.location.href).toBe(before);
       await click(button(dialog!, 'Stay'));
       expect(document.querySelector('[role="alertdialog"]')).toBeNull();
@@ -262,9 +264,10 @@ describe('review 41 item 4: an unfinished condition is a Check problem', () => {
   it('keeps Save draft and leave open with the condition error', async () => {
     const { host, saveDraft } = await mount(branchFlow(), { mode: 'edit', node: 'route' });
     await finishConditionUnfinished(host);
-    await click(button(host, 'Done'));
+    await openMore(host);
+    await click(menuItem(host, 'View automation'));
     await settle();
-    expect(host.querySelector('.studio-unsaved')?.textContent).toBe('Unsaved changes');
+    expect(host.querySelector('.studio-unsaved')?.textContent).toBe('Not saved');
     await click(link(host, '0 failed'));
     const dialog = document.querySelector('[role="alertdialog"]');
     expect(dialog).not.toBeNull();
@@ -283,7 +286,7 @@ describe('review 41 item 5: the panel belongs to Canvas', () => {
   it('hides the panel in JSON so Apply JSON is free, and brings it back on Canvas', async () => {
     const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
     expect(panelTitle(host)).toBe('Each order');
-    await click(viewTab(host, 'JSON'));
+    await click(viewTab(host, 'For developers'));
     expect(panel(host)).toBeNull();
     const apply = button(host, 'Apply JSON');
     expect(apply.closest('.studio-inspector')).toBeNull();
@@ -295,7 +298,7 @@ describe('review 41 item 5: the panel belongs to Canvas', () => {
 describe('review 41 item 7: Escape in the Test data menu', () => {
   it('closes only the menu and keeps the panel open', async () => {
     const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
-    await click(button(panel(host)!, 'Test results'));
+    await click(button(panel(host)!, 'Output'));
     const trigger = panel(host)!.querySelector<HTMLButtonElement>('.studio-test-data > button');
     await click(trigger);
     await settle();
@@ -320,11 +323,11 @@ describe('review 41 item 8: panel title focus and return', () => {
   it('Flow settings takes focus to its title and Escape returns it to More', async () => {
     const { host } = await mount(loopFlow());
     await openMore(host);
-    await click(menuItem(host, "This automation's settings"));
-    await expectTitleFocus(host, "This automation's settings");
+    await click(menuItem(host, "Flow settings"));
+    await expectTitleFocus(host, "Flow settings");
     await press('Escape');
     await settle();
-    expect(panelTitle(host)).not.toBe("This automation's settings");
+    expect(panelTitle(host)).not.toBe("Flow settings");
     expect(document.activeElement).toBe(host.querySelector('.studio-more-button'));
   });
 
@@ -333,6 +336,9 @@ describe('review 41 item 8: panel title focus and return', () => {
     await openMore(host);
     await click(menuItem(host, 'Add note'));
     await expectTitleFocus(host, 'Sticky note');
+    const note = host.querySelector('[aria-label="Sticky note settings"]')!;
+    expect(note.querySelector('header, .studio-panel-header')?.textContent).not.toContain('note_1');
+    expect(note.querySelector('details')?.textContent).toContain('note_1');
     await press('Escape');
     await settle();
     expect(panelTitle(host)).not.toBe('Sticky note');

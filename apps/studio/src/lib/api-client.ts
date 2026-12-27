@@ -1,5 +1,6 @@
+import { normalizeProvenanceBundle } from './wave5c-api';
 import { scanRawSecrets } from '@archwayai/flows-config';
-import { stampNewFlowDirection } from './graph';
+import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
 import type {
@@ -70,6 +71,8 @@ export class ReplayConflictError extends FlowsApiError {
 const NO_ANSWER = 'The server is not answering. Try again in a moment.';
 const MESSAGE_BY_CODE = new Map([
   ['upstream_unavailable', NO_ANSWER],
+  ['internal', NO_ANSWER],
+  ['unavailable', NO_ANSWER],
   ['flows_api_not_configured', 'No server is set for this site. An administrator sets ARCHWAY_FLOWS_API_URL.'],
   ['console_auth_unavailable', 'Archway Console is not answering, so your sign-in cannot be checked. Try again in a moment.'],
   ['unauthorized', 'You are not signed in, or your sign-in has ended. Sign in again.'],
@@ -110,7 +113,7 @@ function apiRun(row: ApiRecord): StudioRun {
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
   const flowVersionId = str(row.flow_version_id);
   const isEmbeddedChild = row.is_embedded_child === true;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'pending'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
+  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'unknown'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -186,6 +189,16 @@ export class FlowsApiClient {
   setPinData(slug: string, nodeId: string, payload: unknown | null) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'PUT', payload); }
   deletePinData(slug: string, nodeId: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'DELETE'); }
   listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.toString().length > 0 ? `?${query}` : ''}`); }
+  async loadRunRecord(id: string) {
+    const record = await this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/bundle`);
+    return normalizeProvenanceBundle(record);
+  }
+  async stopRun(id: string) {
+    const reply = await this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/cancel`, 'POST', {});
+    const result = Array.isArray(reply.results) && reply.results.find(item => object(item) && item.runId === id);
+    if (!object(result)) throw new Error('Missing stop result');
+    return { ok: result.ok === true, ...(typeof result.error === 'string' ? { error: result.error } : {}) };
+  }
   getRun(id: string) { return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}`); }
   getRunSteps(id: string) { return this.request<{ steps: ApiRecord[] }>(`/v1/runs/${safeSegment(id, 'runId')}/steps`); }
   replayRun(id: string, fromNodeId: string, overridePolicy = false) { safeSegment(fromNodeId, 'nodeId'); return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/replay`, 'POST', { fromNodeId, overridePolicy }); }
@@ -359,6 +372,7 @@ function unsavedFlowDraft(record: ApiRecord, slug: string): StudioFlow {
   };
 }
 export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
+  const copies = new Map<string, string>();
   const sessionDrafts = new Map<string, StudioFlow>();
   const sessionDraftVersions = new Map<string, string>();
   const loadedVersionBySlug = new Map<string, string>();
@@ -455,13 +469,15 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       sessionDrafts.forEach((v, k) => items.set(k, v));
       return [...items.values()];
     },
+    copiedFrom: slug => copies.get(slug),
     async createFlowFromTemplate(templateSlug, newSlug, title) {
       const template = getStudioTemplate(templateSlug);
       if (!template) throw new Error(`Unknown template "${templateSlug}"`);
-      const cloned = structuredClone(template.definition) as StudioFlow;
+      const cloned = layoutTemplateCopy(structuredClone(template.definition) as StudioFlow);
       cloned.slug = newSlug;
       cloned.title = title;
       await createFlowWithFirstVersion(cloned);
+      copies.set(newSlug, template.title);
       return structuredClone(cloned);
     },
     getLoadedVersionId(slug) {
@@ -560,6 +576,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
     },
     async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const statuses = filters.status?.split(','); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!statuses || statuses.includes(item.status))); return [...local.reverse(), ...live]; },
+    loadRunRecord: id => client.loadRunRecord(id),
+    stopRun: id => client.stopRun(id),
     async getRun(id) { const local = simulations.get(id); if (local) return structuredClone(local); const run = apiRun(await client.getRun(id)); if (!run.flowSlug) run.flowSlug = (await client.listRuns()).runs.map(apiRun).find(item => item.id === run.id)?.flowSlug ?? ''; return run; },
     async getRunSteps(id) { const local = simulations.get(id); return local ? structuredClone(local.steps ?? []) : (await client.getRunSteps(id)).steps.map(apiStep); },
     subscribeRunStream(id, handlers) {

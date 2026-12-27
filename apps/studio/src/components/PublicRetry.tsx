@@ -1,14 +1,25 @@
-import { RETRY_DETAIL, RETRY_MESSAGE } from '../lib/wave5b-forms';
+import { TriangleAlert } from 'lucide-react';
+import { RETRY_MESSAGE } from '../lib/wave5b-forms';
 
-export function PublicRetry({ onRetry }: { onRetry: () => void }) {
+export function UnavailableComposer() {
+  return <div className="w5b-composer w5b-unavailable-composer">
+    <input className="w5b-composer-input" aria-label="Message" placeholder="Type your message" disabled />
+    <button className="w5b-button w5b-button-customer w5b-composer-send" type="button" disabled>Send</button>
+  </div>;
+}
+
+export function PublicRetry({ onRetry, chat }: { chat?: boolean; onRetry: () => void }) {
   return (
-    <main className="w5b-public">
-      <section className="w5b-card w5b-center" role="alert">
-        <h1 className="w5b-title">{RETRY_MESSAGE}</h1>
-        <p className="w5b-muted">{RETRY_DETAIL}</p>
-        <button type="button" className="w5b-button w5b-button-customer" onClick={onRetry}>
+    <main className={chat ? "w5b-public w5b-chat" : "w5b-public"}>
+      <section className={chat ? "w5b-card w5b-chat-shell" : "w5b-card"}>
+        <h1 className="w5b-title">{chat ? 'Chat' : 'Form'}</h1>
+        <div className="flex items-center gap-2 w5b-muted" role="alert">
+          <TriangleAlert size={16} aria-hidden />{RETRY_MESSAGE}
+          <button type="button" className="w5b-button ml-auto" onClick={onRetry}>
           Try again
-        </button>
+          </button>
+        </div>
+        {chat && <UnavailableComposer />}
       </section>
     </main>
   );

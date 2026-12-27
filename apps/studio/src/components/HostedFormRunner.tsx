@@ -1,10 +1,13 @@
 'use client';
 
+import { Check, TriangleAlert } from 'lucide-react';
+import { SlowRetry } from './SlowRetry';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
 import { submitFormFlow } from '../lib/wave5b-controllers';
 import { FORM_SIGNATURE_REQUIRED_MESSAGE, SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
+import { EditorSelect } from './EditorSelect';
 import { PublicBrandHeader } from './PublicBrandHeader';
 import { PublicRetry } from './PublicRetry';
 
@@ -45,14 +48,8 @@ function FieldControl({
     );
   } else if (field.type === 'select') {
     control = (
-      <select {...common} className="w5b-input" value={String(value)} onChange={event => onChange(event.target.value)}>
-        <option value="">Select an option</option>
-        {field.options.map(option => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
+      <EditorSelect {...common} value={String(value)} onValueChange={onChange}
+        options={[{ value: '', label: 'Select an option' }, ...field.options]} />
     );
   } else if (field.type === 'boolean') {
     return (
@@ -61,7 +58,7 @@ function FieldControl({
           <input {...common} type="checkbox" className="w5b-checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />
           <span className="w5b-check-text">
             {field.label}
-            {field.required && <span className="w5b-required" aria-hidden="true"> *</span>}
+            {field.required && <span className="w5b-muted" aria-hidden="true"> (required)</span>}
           </span>
         </label>
         {error && (
@@ -88,7 +85,7 @@ function FieldControl({
     <div className="w5b-field">
       <label htmlFor={id}>
         {field.label}
-        {field.required && <span className="w5b-required" aria-hidden="true"> *</span>}
+        {field.required && <span className="w5b-muted" aria-hidden="true"> (required)</span>}
       </label>
       {control}
       {error && (
@@ -129,33 +126,33 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
 
   useEffect(() => {
     if (initialLoad && loadAttempt === 0) return;
-    let active = true;
-    void api.loadPublicForm(token).then(result => {
-      if (!active) return;
+    const read = new AbortController();
+    void api.loadPublicForm(token, read.signal).then(result => {
+      if (read.signal.aborted) return;
       if (result.status === 'ready') setValues(initialFormValues(result.meta.fields));
       setLoad(result);
     });
-    return () => {
-      active = false;
-    };
+    return () => read.abort();
   }, [api, token, initialLoad, loadAttempt]);
+
+  const retry = () => {
+    setLoad('loading');
+    setLoadAttempt(current => current + 1);
+  };
 
   if (load === 'loading') {
     return (
       <main className="w5b-public" aria-busy="true">
-        <p className="w5b-muted" role="status">
-          Loading form
-        </p>
+        <h1 className="w5b-title">Form</h1>
+        <p className="w5b-muted" role="status">Loading form…</p>
+        <SlowRetry publicPage retry={retry} />
       </main>
     );
   }
   if (load.status === 'retry') {
     return (
       <PublicRetry
-        onRetry={() => {
-          setLoad('loading');
-          setLoadAttempt(current => current + 1);
-        }}
+        onRetry={retry}
       />
     );
   }
@@ -163,7 +160,10 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     return (
       <main className="w5b-public">
         <section className="w5b-card w5b-center" role="alert">
+          <TriangleAlert size={22} aria-hidden="true" />
           <h1 className="w5b-title">{UNAVAILABLE_MESSAGE}</h1>
+          <p className="w5b-muted">The link may have expired. Write to the store if you still need help.</p>
+          <button type="button" className="w5b-button w5b-button-customer" onClick={retry}>Try again</button>
         </section>
       </main>
     );
@@ -173,9 +173,11 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   if (meta.requiresSignature) {
     return (
       <main className="w5b-public">
-        <section className="w5b-card w5b-center">
-          <PublicBrandHeader brand={meta.brand} />
+        <PublicBrandHeader brand={meta.brand} />
+        <section className="w5b-card mt-12">
           <h1 className="w5b-title">{meta.title}</h1>
+          {meta.description && <p className="w5b-muted">{meta.description}</p>}
+          <TriangleAlert size={16} aria-hidden="true" />
           <p role="alert">{FORM_SIGNATURE_REQUIRED_MESSAGE}</p>
         </section>
       </main>
@@ -203,10 +205,11 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
 
   return (
     <main className="w5b-public">
+      <PublicBrandHeader brand={meta.brand} />
       <div role="status" aria-live="polite">
         {submitted && (
           <section className="w5b-card w5b-center">
-            <PublicBrandHeader brand={meta.brand} />
+            <Check size={24} aria-hidden="true" />
             <h1 className="w5b-title" tabIndex={-1} ref={confirmationRef}>
               Response received
             </h1>
@@ -216,7 +219,6 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
       </div>
       {!submitted && (
         <form className="w5b-card" noValidate onSubmit={event => void onSubmit(event)} aria-busy={submitting}>
-          <PublicBrandHeader brand={meta.brand} />
           <h1 className="w5b-title">{meta.title}</h1>
           {meta.description && <p className="w5b-muted">{meta.description}</p>}
           {meta.fields.map(field => (
@@ -242,7 +244,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
             </p>
           )}
           <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting}>
-            {submitting ? 'Submitting' : meta.submitLabel}
+            {submitting ? 'Sending…' : meta.submitLabel}
           </button>
         </form>
         )}

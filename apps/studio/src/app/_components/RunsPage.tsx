@@ -1,16 +1,21 @@
 'use client';
 
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, EmptyState, SelectField } from '@archwayai/ui/ui';
-import { ChevronDown, ChevronUp, CircleCheck, CircleDashed, CircleX, Clock, Code, ExternalLink, RotateCcw, TriangleAlert } from 'lucide-react';
-import Link from 'next/link';
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useFlowsFrame } from '../../components/FlowsAppFrame';
-import { CopyButton, FilterPills, ListToolbar, ServiceIcon, StatusMark } from '../../components/list-parts';
-import { buildActionLedgerUrl, ReplayConflictError } from '../../lib/api-client';
 import { startsWhen } from '../../lib/automations';
+import { recordedOrder } from '../../lib/display-values';
+import { Disclosure, Button, EmptyState } from '@archwayai/ui/ui';
+import { ReplayDialog, useReplayVersion } from '../../components/ReplayDialog';
+import { Clock, Search, Check, TriangleAlert, ExternalLink } from 'lucide-react';
+import Link from 'next/link';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ResultView } from '../../components/TestResultsPanel';
+import { useFlowsFrame } from '../../components/FlowsAppFrame';
+import { ChoiceMenu, CopyButton, FilterBar, FilterPills, StatusMark } from '../../components/list-parts';
+import { buildActionLedgerUrl, ReplayConflictError } from '../../lib/api-client';
+import { StepIcon, classifyFlowStep } from '../../components/FlowNodeCard';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
-import { loadRuns, readRuns, RUN_PAGE, type RunList } from '../../lib/run-list';
-import { durationText, RUN_FILTERS, runAgainProblem, runState, stepName, stepState, stoppedBecause, whenText } from '../../lib/run-words';
+import { replayMayHaveStarted, UNCERTAIN_REPLAY } from '../../lib/run-replay';
+import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
+import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
@@ -18,12 +23,11 @@ import { ResourceView, useResource, useUrlFilters } from './resource';
 ensureBrowserBuffer();
 
 const EVERY_AUTOMATION = '*';
-/** "Run again anyway" appears where "Run again" was, so it stays off for a moment. */
-const ARM_MS = 1000;
-
 interface Again {
   readonly run: StudioRun;
   readonly nodeId: string;
+  snapshot: ReturnType<typeof useReplayVersion>;
+  reason?: string;
   readonly blocked?: readonly string[];
 }
 
@@ -39,11 +43,12 @@ export function RunsPage({
   const mayRunAgain = !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const { search, setParam } = useUrlFilters();
   const flow = search.get('flow') ?? '';
-  const filter = runState({ status: search.get('status') ?? '' }).filter;
   const wanted = search.get('run') ?? '';
+  const [linked] = useResource(useCallback(async () => (wanted ? dataSource.getRun(wanted) : undefined), [dataSource, wanted]));
+  const linkedFailure = linked.state === 'ready' && linked.data && runState(linked.data).filter === 'failed';
+  const filter = runState({ status: search.get('status') ?? (linkedFailure ? 'failed' : '') }).filter;
   const [resource, retry] = useResource(useCallback(() => loadRuns(dataSource, flow, filter), [dataSource, flow, filter]));
   const [automations] = useResource(useCallback(() => dataSource.listFlowSummaries(), [dataSource]));
-  const [linked] = useResource(useCallback(async () => (wanted ? dataSource.getRun(wanted) : undefined), [dataSource, wanted]));
   // The filters stay on screen, and keep the focus, while the next answer is on its way.
   const [last, setLast] = useState<RunList>();
   if (resource.state === 'ready' && resource.data !== last) setLast(resource.data);
@@ -56,203 +61,174 @@ export function RunsPage({
   }
   const [again, setAgain] = useState<Again>();
   const [busy, setBusy] = useState(false);
-  const [armed, setArmed] = useState(false);
+  const sending = useRef(false);
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
   const opener = useRef<HTMLElement>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  const warningId = useId();
-  const blocked = again?.blocked;
-  const held = busy || (Boolean(blocked) && !armed);
-
-  useEffect(() => {
-    if (!blocked) return;
-    cancelRef.current?.focus();
-    const timer = setTimeout(() => setArmed(true), ARM_MS);
-    return () => {
-      clearTimeout(timer);
-      setArmed(false);
-    };
-  }, [blocked]);
-
   function ask(next: Again | undefined) {
     setProblem('');
     setAgain(next);
   }
 
-  async function runAgain({ run, nodeId, blocked }: Again) {
-    if (held) return;
+  async function runAgain({ run, nodeId, blocked, snapshot }: Again) {
+    if (sending.current) return;
+    sending.current = true;
     setBusy(true);
     setProblem('');
     try {
-      await dataSource.replayRun(run.id, nodeId, Boolean(blocked));
+      const reply = await dataSource.replayRun(run.id, nodeId, Boolean(blocked));
       setAgain(undefined);
-      setNotice('A new run started.');
+      const status = reply && typeof reply === 'object' && 'status' in reply && typeof reply.status === 'string'
+        ? runState({ status: reply.status }).word : undefined;
+      setNotice(status ? `Run again · ${status}` : 'Run requested. Check the run list for its status.');
       retry();
     } catch (reason) {
-      if (reason instanceof ReplayConflictError) setAgain({ run, nodeId, blocked: reason.blockedNodes });
-      else setProblem(runAgainProblem(reason instanceof Error ? reason.message : 'The new run could not start.'));
+      if (reason instanceof ReplayConflictError) setAgain({ run, nodeId, snapshot, blocked: reason.blockedNodes, reason: reason.reason });
+      else if (replayMayHaveStarted(reason)) {
+        // Return focus to the warning even when the replay button is far down the list.
+        opener.current = null;
+        setAgain(undefined);
+        setNotice(UNCERTAIN_REPLAY);
+        retry();
+      } else setProblem(runAgainProblem(reason instanceof Error ? reason.message : 'The new run could not start.'));
     } finally {
+      sending.current = false;
       setBusy(false);
     }
   }
 
   const list = resource.state === 'ready' ? resource.data : last;
-  const opened = linked.state === 'ready' ? linked.data : undefined;
-  const { rows: shown, said, count, none } = readRuns(list, flow, filter, opened);
+  const opened = linked.state === 'ready' && linked.data?.id === wanted ? linked.data : undefined;
+  const { rows: loaded, said, count, none } = readRuns(list, flow, filter, opened);
+  const query = search.get('q') ?? '';
+  const shown = loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
+    run.trigger && startsWhen(run.trigger).words,
+    automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
+  ].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
   const openId = chosen ?? opened?.id ?? wanted;
-  const nothingYet = none && !flow && !filter;
+  const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
   const titles = new Map(automations.state === 'ready' ? automations.data.map(item => [item.slug, item.title]) : []);
   for (const run of [...(list?.newest ?? []), ...(shown ?? [])]) {
-    if (run.flowSlug && !titles.has(run.flowSlug)) titles.set(run.flowSlug, run.flowTitle ?? run.flowSlug);
+    if (run.flowSlug && !titles.has(run.flowSlug)) titles.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
   }
-  if (flow && !titles.has(flow)) titles.set(flow, flow);
+  if (flow && !titles.has(flow)) titles.set(flow, readableName(flow));
 
   const counted = (value: string) => {
     const number = count(value);
     return number === undefined ? {} : { count: number };
   };
+  const missingRun = !notice && !!wanted && linked.state !== 'loading' && !opened && !loaded?.some(run => run.id === wanted);
   const now = new Date();
+
+  const featured = shown?.find(run => run.id === openId && runState(run).filter === 'failed');
+  const remaining = shown?.filter(run => run !== featured) ?? [];
+  const renderRun = (run: StudioRun) => (
+    <RunRow
+      key={run.id}
+      run={run}
+      title={run.flowTitle ?? titles.get(run.flowSlug) ?? readableName(run.flowSlug)}
+      now={now}
+      open={openId === run.id}
+      linked={Boolean(wanted) && run.id === (opened?.id ?? wanted)}
+      onToggle={() => {
+          if (openId !== run.id && runState(run).filter === 'failed') setParam({ run: run.id, status: 'failed' });
+          setChosen(openId === run.id ? '' : run.id);
+        }}
+      actionLedgerUrl={actionLedgerUrl}
+    >
+      {showSubject => <RunDetail
+        showSubject={showSubject}
+        run={run}
+        dataSource={dataSource}
+        actionLedgerUrl={actionLedgerUrl}
+        mayRunAgain={mayRunAgain}
+        onRunAgain={(nodeId, from, snapshot) => {
+          opener.current = from;
+          if (notice !== UNCERTAIN_REPLAY) setNotice('');
+          ask({ run, nodeId, snapshot });
+        }}
+      />}
+    </RunRow>
+  );
 
   return (
     <div className="studio-page studio-runs">
-      <p className="studio-page-lead">
-        Shows up to {RUN_PAGE} runs, newest first.
-      </p>
+      <FilterBar choices={{
+        label: "Other results", value: filter, onValueChange: status => setParam({ status, run: '' }),
+        options: [{ value: '', label: 'All results' }, ...RUN_FILTERS.filter(option => option.value === 'cancelled')],
+      }} label="Search runs" placeholder="Search runs" query={query} onSearch={q => setParam({ q, run: '' })}
+        appliedFilters={[...(filter === 'cancelled' ? [{ id: 'cancelled', label: 'Cancelled', onRemove: () => setParam({ status: '', run: '' }) }] : [])]}
+      >
+        <FilterPills
+          label="Result"
+          value={filter}
+          onChange={status => setParam({ status, run: '' })}
+          options={[
+            { value: '', label: 'All', ...counted('') },
+            ...RUN_FILTERS.filter(option => option.value !== 'cancelled')
+              .map(option => ({ ...option, ...counted(option.value) })),
+          ]}
+        />
+        <ChoiceMenu showSelection choices={{
+          label: 'Automation',
+          value: flow || EVERY_AUTOMATION,
+          onValueChange: value => setParam({ flow: value === EVERY_AUTOMATION ? '' : value, run: '' }),
+          options: [
+            { value: EVERY_AUTOMATION, label: 'All automations' },
+            ...[...titles].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
+          ],
+        }} />
+      </FilterBar>
       <p className="runs-notice" role="status" tabIndex={-1} ref={noticeRef}>
-        {notice || (linked.state === 'error' && shown && !shown.some(run => run.id === wanted) ? 'The run in the link could not be opened.' : '')}
+        {(missingRun || notice === UNCERTAIN_REPLAY) && <TriangleAlert aria-hidden size={16} className="text-ds-danger" />}
+        {notice === 'Run requested. Check the run list for its status.' ? <>
+          <Check size={16} aria-hidden /><strong>Run requested</strong> <span className="studio-muted">Check the run list for its status.</span>
+        </> : notice === UNCERTAIN_REPLAY ? <>
+          <strong>This run may have started.</strong> <span className="studio-muted">Check the list before you run it again.</span>
+        </> : notice || (missingRun ? 'The run in the link could not be opened.' : '')}
       </p>
 
-      {!list ? (
-        <ResourceView value={resource} retry={retry}>{() => null}</ResourceView>
-      ) : nothingYet ? (
-        <EmptyState title="No runs yet" description="Runs appear here once an automation is turned on and something starts it, or after you test one in the editor.">
-          <Link className="studio-button studio-primary runs-action" href="/">View automations</Link>
-        </EmptyState>
-      ) : (
-        <>
-          <ListToolbar count={!shown && resource.state === 'error' ? '' : said}>
-            <FilterPills
-              label="Result"
-              value={filter}
-              onChange={status => setParam({ status, run: '' })}
-              options={[
-                { value: '', label: 'All', ...counted('') },
-                ...RUN_FILTERS.filter(option => option.value !== 'cancelled' || filter === 'cancelled' || count('cancelled') !== 0)
-                  .map(option => ({ ...option, ...counted(option.value) })),
-              ]}
-            />
-            <SelectField
-              aria-label="Automation"
-              className="runs-choice"
-              triggerClassName="w-full max-sm:h-11"
-              value={flow || EVERY_AUTOMATION}
-              onValueChange={value => setParam({ flow: value === EVERY_AUTOMATION ? '' : value, run: '' })}
-              options={[
-                { value: EVERY_AUTOMATION, label: 'All automations' },
-                ...[...titles].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
-              ]}
-            />
-          </ListToolbar>
-
-          {resource.state !== 'ready' && (resource.state === 'error' || !shown) && (
-            <ResourceView value={resource} retry={retry}>{() => null}</ResourceView>
-          )}
-          {shown && (shown.length ? (
-            <div className="runs-table">
-              <div className="runs-grid runs-head" aria-hidden="true">
-                <span>What ran</span>
-                <span>When</span>
-                <span>Result</span>
-                <span>Next step</span>
-              </div>
-              <ul>
-                {shown.map(run => (
-                  <RunRow
-                    key={run.id}
-                    run={run}
-                    title={run.flowTitle ?? titles.get(run.flowSlug) ?? run.flowSlug}
-                    now={now}
-                    open={openId === run.id}
-                    linked={Boolean(wanted) && run.id === (opened?.id ?? wanted)}
-                    onToggle={() => setChosen(openId === run.id ? '' : run.id)}
-                    actionLedgerUrl={actionLedgerUrl}
-                  >
-                    <RunDetail
-                      run={run}
-                      dataSource={dataSource}
-                      actionLedgerUrl={actionLedgerUrl}
-                      mayRunAgain={mayRunAgain}
-                      onRunAgain={(nodeId, from) => {
-                        opener.current = from;
-                        setNotice('');
-                        ask({ run, nodeId });
-                      }}
-                    />
-                  </RunRow>
-                ))}
-              </ul>
-            </div>
+      {featured && resource.state !== 'error' && <ul className="runs-featured">{renderRun(featured)}</ul>}
+      {(!featured || remaining.length > 0) && (shown || resource.state !== 'ready') && (
+        <div className="runs-table">
+          <div className="runs-grid runs-head" aria-hidden="true">
+            <span>What ran</span>
+            <span>When</span>
+            <span>Result</span>
+            <span aria-hidden="true" />
+          </div>
+          {resource.state === 'error' ? (
+            <ResourceView failure="Runs could not load." value={resource} retry={retry}>{() => null}</ResourceView>
+          ) : !shown ? (
+            <>
+              <p className="studio-muted px-4 py-2 text-sm" role="status">Loading runs</p>
+              <ResourceView value={resource} retry={retry}>{() => null}</ResourceView>
+            </>
+          ) : nothingYet ? (
+            <EmptyState icon={<Clock />} title="No runs yet" description="Runs appear here once an automation starts.">
+              <Link className="studio-button runs-home" href="/">View automations</Link>
+            </EmptyState>
+          ) : remaining.length ? (
+            <ul>
+              {remaining.map(renderRun)}
+            </ul>
           ) : (
-            <div className="studio-empty">
-              <p>No runs match these filters.</p>
-              <button type="button" className="studio-button runs-action" onClick={() => setParam({ flow: '', status: '', run: '' })}>
+            <EmptyState icon={<Search />} title="No runs match these filters" description="Try another word or clear the filters.">
+              <Button variant="primary" onClick={() => setParam({ flow: '', status: '', run: '', q: '' })}>
                 Clear filters
-              </button>
-            </div>
-          ))}
-        </>
+              </Button>
+            </EmptyState>
+          )}
+          {shown && !nothingYet && <p className="studio-table-foot" role="status">{query ? `${shown.length} matches in ${said}` : said}</p>}
+        </div>
       )}
 
-      <Dialog open={Boolean(again)} onOpenChange={open => { if (!open && !busy) ask(undefined); }}>
-        {again && (
-          <DialogContent
-            onCloseAutoFocus={event => {
-              event.preventDefault();
-              (opener.current?.isConnected ? opener.current : noticeRef.current)?.focus();
-            }}
-            className="w-[calc(100%-2rem)] [&>[aria-label=Close]]:top-2 [&>[aria-label=Close]]:right-2 [&>[aria-label=Close]]:p-3.5"
-          >
-            <DialogHeader>
-              <DialogTitle className="pr-8">Run again from “{stepName(again.nodeId)}”?</DialogTitle>
-              <DialogDescription>
-                {blocked
-                  ? 'Nothing has started yet.'
-                  : 'This starts a new run from this step. If a step could repeat a real action, you are asked once more.'}
-              </DialogDescription>
-            </DialogHeader>
-            {blocked && (
-              <p id={warningId} className="mt-3 text-sm font-medium" role="alert">
-                These steps could repeat a real action: {blocked.map(stepName).join(', ')}. Check what already happened before you go on.
-              </p>
-            )}
-            {problem && <p className="mt-3 text-sm text-ds-danger" role="alert">{problem}</p>}
-            <div className="mt-5 flex flex-wrap justify-end gap-2">
-              {/* aria-disabled, because a disabled button drops the focus it holds. */}
-              <Button
-                ref={cancelRef}
-                className="max-sm:h-11 aria-disabled:opacity-50"
-                aria-disabled={busy}
-                aria-describedby={blocked ? warningId : undefined}
-                onClick={() => { if (!busy) ask(undefined); }}
-              >
-                Cancel
-              </Button>
-              <Button
-                className="max-sm:h-11 aria-disabled:opacity-50"
-                variant={blocked ? 'danger' : 'primary'}
-                aria-disabled={held}
-                onMouseDown={event => { if (held) event.preventDefault(); }}
-                onClick={() => void runAgain(again)}
-              >
-                {blocked ? 'Run again anyway' : 'Run again'}
-              </Button>
-            </div>
-          </DialogContent>
-        )}
-      </Dialog>
+      {again && <ReplayDialog run={again.run} node={again.nodeId} snapshot={again.snapshot}
+        blocked={again.blocked} reason={again.reason} uncertain={notice === UNCERTAIN_REPLAY} problem={problem} busy={busy}
+        returnTo={() => opener.current?.isConnected ? opener.current : noticeRef.current}
+        onCancel={() => ask(undefined)} onConfirm={() => void runAgain(again)} />}
     </div>
   );
 }
@@ -261,12 +237,13 @@ function ledgerHref(actionLedgerUrl: string | undefined, actionId: string | unde
   return actionLedgerUrl && actionId ? buildActionLedgerUrl(actionLedgerUrl, actionId) : null;
 }
 
-function LedgerLink({ href, children, className = 'studio-button runs-action' }: { href: string; children: ReactNode; className?: string }) {
+function LedgerLink({ href, children, icon = true, className = 'studio-button runs-action' }: { href: string; children: ReactNode; icon?: boolean; className?: string }) {
   return (
     <a className={className} href={href} target="_blank" rel="noopener noreferrer">
       {children}
+      {icon && <ExternalLink size={13} aria-hidden="true" />}
       <span className="studio-sr-only"> (opens in a new tab)</span>
-      <ExternalLink size={14} aria-hidden="true" />
+
     </a>
   );
 }
@@ -289,15 +266,14 @@ export function RunRow({
   linked: boolean;
   onToggle: () => void;
   actionLedgerUrl?: string;
-  children: ReactNode;
+  children: ReactNode | ((showSubject: (order?: string) => void) => ReactNode);
 }) {
+  const [subject, setSubject] = useState<string>();
   const state = runState(run);
-  const start = run.trigger && startsWhen(run.trigger);
-  const review = ledgerHref(actionLedgerUrl, run.pendingActionId);
+  const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, run.pendingActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
-  // Under an hour "12 min ago" already says how long an open run has been open.
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
-  const howLong = run.durationMs !== undefined ? durationText(run.durationMs) : openFor >= 3_600_000 ? `${durationText(openFor)} so far` : '';
+  const howLong = run.durationMs !== undefined ? durationText(run.durationMs) : openFor > 0 ? `${durationText(openFor)} so far` : '';
   const detailId = `run-detail-${run.id}`;
   const when = run.startedAt ? whenText(run.startedAt, now) : run.dryRun ? 'This visit' : 'Not started';
   // Rows share the words on their buttons, so each says which run it means.
@@ -306,20 +282,19 @@ export function RunRow({
 
   useEffect(() => {
     if (!linked) return;
-    toggle.current?.focus({ preventScroll: true });
+    if (state.filter !== 'failed') toggle.current?.focus({ preventScroll: true });
     toggle.current?.closest('li')?.scrollIntoView({ block: 'center' });
-  }, [linked]);
+  }, [linked, state.filter]);
 
   return (
     <li className="runs-item" data-tone={state.tone}>
       <div className="runs-grid">
         <div className="runs-what">
-          <ServiceIcon slug={start?.app ?? 'flows'} />
           <div>
-            <strong>{title}</strong>
-            {(run.dryRun || start) && <span>{run.dryRun ? 'Test run from the editor' : start?.words}</span>}
-            {state.filter === 'waiting_approval' && <span className="runs-note" data-tone="waiting">Waiting for a person to approve an action.</span>}
-            {state.filter === 'failed' && <span className="runs-note" data-tone="failed">{stoppedBecause(run.errorSummary, run.status)}</span>}
+            <strong className="studio-row-name" title={title} tabIndex={0}>{title}</strong>
+            {open && <span>{subject ?? (run.trigger && startsWhen(run.trigger).words)}</span>}
+            {run.dryRun && <span>Test run from the editor</span>}
+            {!open && state.filter === 'failed' && <span className="runs-note" data-tone="failed">{stoppedBecause(run.errorSummary, run.status)}</span>}
           </div>
         </div>
         <div className="runs-when">
@@ -331,35 +306,30 @@ export function RunRow({
         </div>
         <div className="runs-next">
           {review && (
-            <LedgerLink href={review}>
-              Review<span className="studio-sr-only">: {which}</span>
+            <LedgerLink href={review} icon={false}>
+              Open approval<span className="studio-sr-only">: {which}</span>
             </LedgerLink>
           )}
           <button
             ref={toggle}
             type="button"
-            className="studio-button runs-action"
+            className={open && state.filter === 'failed' ? "studio-sr-only focus:not-sr-only" : "studio-button runs-action"}
             aria-expanded={open}
             aria-controls={open ? detailId : undefined}
             onClick={onToggle}
           >
-            {open ? 'Hide' : 'Details'}
-            <span className="studio-sr-only">{open ? ' details of ' : ' of '}{which}</span>
-            {open ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+            {open ? 'Hide details' : state.filter === 'failed' ? 'See what failed' : 'Details'}
+            <span className="studio-sr-only">{' of '}{which}</span>
           </button>
         </div>
       </div>
-      {open && <div id={detailId} className="runs-detail">{children}</div>}
+      {open && <div id={detailId} className="runs-detail">{typeof children === 'function' ? children(setSubject) : children}</div>}
     </li>
   );
 }
 
-function StepIcon({ status }: { status: string }) {
-  const Icon = status === 'succeeded' ? CircleCheck : status === 'failed' || status === 'timed_out' ? CircleX : status === 'skipped' ? CircleDashed : Clock;
-  return <Icon size={18} aria-hidden="true" />;
-}
-
 function RunDetail({
+  showSubject,
   run,
   dataSource,
   actionLedgerUrl,
@@ -370,70 +340,100 @@ function RunDetail({
   dataSource: StudioDataSource;
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
-  onRunAgain: (nodeId: string, from: HTMLElement) => void;
+  showSubject: (order?: string) => void;
+  onRunAgain: (nodeId: string, from: HTMLElement, snapshot: Again['snapshot']) => void;
 }) {
+  const snapshot = useReplayVersion(dataSource, run);
+  const stepName = snapshot.name;
+
   const [resource, retry] = useResource(useCallback(() => dataSource.getRunSteps(run.id), [dataSource, run.id]));
+  useEffect(() => {
+    showSubject(resource.state === 'ready' ? recordedOrder(resource.data) : undefined);
+    return () => showSubject(undefined);
+  }, [resource, showSubject]);
   const state = runState(run);
+  const openFlow = run.flowSlug && <Link className="studio-button runs-action" href={`/flows/${encodeURIComponent(run.flowSlug)}`}>Open automation</Link>;
 
   return (
-    <ResourceView value={resource} retry={retry}>
+    <>
+    <ResourceView failure="Step details could not load." value={resource} retry={retry}>
       {rows => {
         const steps: StudioRunStep[] = [...new Map(rows.map(step => [step.nodeId, step])).values()];
         const stoppedAt = state.filter === 'failed' ? steps.findLastIndex(step => step.status === 'failed' || step.status === 'timed_out') : -1;
         const stopped = steps[stoppedAt];
+
         const actionId = run.pendingActionId ?? stopped?.actionId ?? steps.findLast(step => step.actionId)?.actionId;
         const action = ledgerHref(actionLedgerUrl, actionId);
         const code = run.errorSummary ?? stopped?.error;
+        const input = (
+          steps.some(step => step.input !== undefined) && (
+              <Disclosure className="runs-developers" summary="Input">
+                {steps.map((step, index) => step.input !== undefined && <div key={index}>
+                  <strong>{index + 1}. {stepName(step.nodeId)}</strong>
+                  <ResultView value={step.input} raw={false} />
+                </div>)}
+              </Disclosure>
+          )
+        );
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
         return (
           <>
+            {(state.filter === 'failed' || action) && <div className="runs-overview">
             {state.filter === 'failed' && (
               <div className="runs-stopped">
                 <TriangleAlert size={18} aria-hidden="true" />
                 <div>
-                  <strong>{stopped ? `Stopped at step ${stoppedAt + 1}: ${stepName(stopped.nodeId)}` : 'This run stopped'}</strong>
-                  <p>{stoppedBecause(code, run.status)}</p>
+                  <strong>{stopped ? `Stopped at step ${stoppedAt + 1}, ${stepName(stopped.nodeId)}` : 'This run stopped'}</strong>
+                  <p className="studio-muted">{stoppedBecause(code, run.status)}</p>
                 </div>
               </div>
             )}
             <div className="runs-buttons">
               {restartable && mayRunAgain && (
-                <button type="button" className="studio-button studio-primary runs-action" onClick={event => onRunAgain(stopped.nodeId, event.currentTarget)}>
-                  <RotateCcw size={14} aria-hidden="true" />
-                  Run again from this step
-                </button>
-              )}
-              {run.flowSlug && (
-                <Link className="studio-button runs-action" href={`/flows/${encodeURIComponent(run.flowSlug)}`}>
-                  Open automation
-                </Link>
+                <Button className="runs-action" disabled={snapshot.loading} onClick={event => onRunAgain(stopped.nodeId, event.currentTarget, snapshot)}>
+                  Run again from step {stoppedAt + 1}
+                </Button>
               )}
               {action && <LedgerLink href={action}>Open in Action Ledger</LedgerLink>}
             </div>
+            </div>}
             {restartable && !mayRunAgain && <p className="studio-muted">An owner or admin can run this again.</p>}
 
-            <h3 className="runs-steps-title">Steps in this run</h3>
+            <div className="runs-facts">
+              <span>Started {run.startedAt ? whenText(run.startedAt) : 'Not known'}</span>
+              <span>Duration {run.durationMs !== undefined ? durationText(run.durationMs) : 'Not known'}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="runs-steps-title">Steps in this run</h3>
+              {!stopped && openFlow}
+            </div>
             {steps.length ? (
-              <ol className="runs-steps">
+              <ol className={stopped ? "runs-steps" : "runs-plain-steps"}>
                 {steps.map((step, index) => {
+                  const definition = snapshot.version?.definition;
+                  const trigger = definition?.trigger.id === step.nodeId;
+                  const node = trigger ? definition.trigger : definition?.nodes.find(entry => entry.id === step.nodeId);
                   const receipt = step.receiptId ? ledgerHref(actionLedgerUrl, step.actionId) : null;
                   return (
                     <li key={step.nodeId} data-status={step.status}>
-                      <StepIcon status={step.status} />
+                      <span>{index + 1}</span>
+                      {stopped && (node ? <span className="studio-small-icon"><StepIcon visual={classifyFlowStep(trigger ? 'trigger' : 'node', node, false)} nodeType={node.type} /></span> : <Clock size={16} />)}
                       <div>
-                        <strong>{index + 1}. {stepName(step.nodeId)}</strong>
-                        <span>
+                        <span>{typeof node?.title === 'string' ? node.title : stepName(step.nodeId)}</span>
+                        <span className="runs-step-result">
                           {stepState(step.status)}
                           {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
                         </span>
-                        {(step.status === 'failed' || step.status === 'timed_out') && (
+                        {step.outputCleared && <p>Output removed.</p>}
+                        {step.outputTruncated && <p>Only part of the output is available.</p>}
+                        {step !== stopped && (step.status === 'failed' || step.status === 'timed_out') && (
                           <p>{stoppedBecause(step.error ?? (step.status === 'timed_out' ? 'TIMEOUT' : undefined))}</p>
                         )}
                       </div>
                       <div className="runs-step-side">
                         {receipt && <LedgerLink href={receipt} className="runs-receipt">Receipt</LedgerLink>}
-                        {step.durationMs !== undefined && <span>{durationText(step.durationMs)}</span>}
+                        {stopped && step.durationMs !== undefined && <span>{durationText(step.durationMs)}</span>}
                       </div>
                     </li>
                   );
@@ -443,11 +443,27 @@ function RunDetail({
               <p className="studio-muted">No steps were recorded for this run.</p>
             )}
 
-            <details className="runs-developers">
-              <summary>
-                <Code size={14} aria-hidden="true" />
-                For developers
-              </summary>
+            <div className="runs-buttons">
+              {stopped && openFlow}
+              {run.flowSlug && (
+                <Link className="studio-button runs-action" href={`/flows/${encodeURIComponent(run.flowSlug)}?tab=runs&run=${encodeURIComponent(run.id)}`}>
+                  Open run trace
+                </Link>
+              )}
+            </div>
+            {stopped && input}
+            <Disclosure className="runs-developers" summary="For developers">
+            {!stopped && input}
+            {steps.some(step => step.input !== undefined || step.output !== undefined) && (
+              <Disclosure summary="Step data">
+                <pre>{JSON.stringify(steps.map(({ nodeId, input, output }) => ({ nodeId, input, output })), null, 2)}</pre>
+              </Disclosure>
+            )}
+            {steps.some(step => step.output !== undefined) && <Disclosure summary="Output">
+              {steps.filter(step => step.output !== undefined).map(step => <div key={step.nodeId}>
+                <span>{stepName(step.nodeId)}</span><ResultView value={step.output} raw={false} />
+              </div>)}
+            </Disclosure>}
               <dl>
                 {[
                   ['Run ID', run.id],
@@ -465,15 +481,12 @@ function RunDetail({
                   </div>
                 ))}
               </dl>
-              {run.flowSlug && (
-                <Link className="studio-button runs-action" href={`/flows/${encodeURIComponent(run.flowSlug)}?tab=runs&run=${encodeURIComponent(run.id)}`}>
-                  Open run trace
-                </Link>
-              )}
-            </details>
+            </Disclosure>
           </>
         );
       }}
     </ResourceView>
+    {resource.state === 'error' && <div className="mt-3 grid w-full">{openFlow}</div>}
+    </>
   );
 }

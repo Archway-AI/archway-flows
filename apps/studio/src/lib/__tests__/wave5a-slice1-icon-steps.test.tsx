@@ -80,12 +80,11 @@ describe('Wave 5A slice 1 tokens', () => {
   const darkBlock = css.slice(css.indexOf(darkSelector), css.indexOf('}', css.indexOf(darkSelector)));
   const nestedLightSelector = "\n[data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas,\n.studio-canvas[data-ds-mode='light'] {";
 
-  it('defines the seven studio tokens with the light and dark values from the spec', () => {
+  it('defines the six studio tokens with the light and dark values from the spec', () => {
     const light: Record<string, string> = {
       'studio-start': '#1c1917',
       'studio-start-icon': '#ffffff',
       'studio-rule': 'color-mix(in srgb, var(--ds-line-strong) 16%, var(--ds-card))',
-      'studio-ledger': '#1c1917',
       'studio-channel-email': 'var(--ds-app-campaigns)',
       'studio-channel-text': '#b75787',
       'studio-channel-push': '#d9ccf2',
@@ -94,9 +93,8 @@ describe('Wave 5A slice 1 tokens', () => {
       ...light,
       'studio-start': '#09090b',
       'studio-start-icon': '#fafaf9',
-      'studio-ledger': '#52525b',
     };
-    expect(Object.keys(light)).toHaveLength(7);
+    expect(Object.keys(light)).toHaveLength(6);
     for (const [token, value] of Object.entries(light)) expect(lightBlock).toContain(`--${token}: ${value};`);
     for (const [token, value] of Object.entries(dark)) expect(darkBlock).toContain(`--${token}: ${value};`);
   });
@@ -155,7 +153,7 @@ describe('Wave 5A slice 1 step shapes', () => {
     expect(html).toContain('width="28"');
     expect(rule('.studio-check-shape')).toMatch(/fill: var\(--ds-card\);\s*stroke: var\(--ds-line-strong\);\s*stroke-width: 1\.25;/);
     expect(rule('.studio-flow-node.is-shape-check.is-selected')).toContain('outline: none;');
-    expect(rule('.studio-flow-node.is-shape-check.is-selected .studio-check-ring')).toContain('stroke: var(--studio-node-selected);');
+    expect(rule('.studio-flow-node.is-shape-check.is-selected .studio-check-ring')).toContain('stroke: var(--ds-accent);');
   });
 
   it('renders Wait or rule as a circle in the rule color with the clock only for wait and hold_until', () => {
@@ -203,7 +201,8 @@ describe('Wave 5A slice 1 step shapes', () => {
     expect(rule('.studio-step-app-icon .aui-app-icon')).toMatch(/width: 38px;\s*height: 38px;/);
     for (const [prefix, , mark] of EXTERNAL_SERVICE_PREFIXES) {
       const html = renderStep({ id: `post_${prefix}`, type: 'connect_tool', tool: `${prefix}_do_thing` });
-      expect(html).toContain(`<span class="studio-step-service-mark" aria-hidden="true">${mark}</span>`);
+      if (prefix === 'slack') expect(html).toContain('data-slot="connect-connector-icon"');
+      else expect(html).toContain(`<span class="studio-step-service-mark" aria-hidden="true">${mark}</span>`);
     }
     const mark = rule('.studio-step-service-mark');
     expect(mark).toContain('font-size: 22px;');
@@ -214,13 +213,13 @@ describe('Wave 5A slice 1 step shapes', () => {
     expect(tile).toContain('background-color: var(--ds-card);');
   });
 
-  it('renders Approval as a white tile with a 44 px Action Ledger icon in the ledger color', () => {
+  it('renders Approval as a white tile with a 44 px Action Ledger icon in the package colors', () => {
     const html = renderStep({ id: 'review_gate', type: 'approval' }, { ports: ['approved', 'rejected', 'expired'] });
     expect(html).toContain('data-step-shape="approval"');
     expect(html).toContain('studio-step-app-icon is-ledger');
     const ledger = rule('.studio-step-app-icon.is-ledger .aui-app-icon');
     expect(ledger).toMatch(/width: 44px;\s*height: 44px;/);
-    expect(ledger).toContain('background-color: var(--studio-ledger);');
+    expect(ledger).not.toContain('background');
   });
 
   it('renders End as an 8 px square and a word, filled for Done and outlined for Exit, with the target handle kept', () => {
@@ -251,13 +250,13 @@ describe('Wave 5A slice 1 step box and words', () => {
     expect(words).toContain('position: absolute;');
     expect(words).toContain(`top: calc(100% + ${STEP_LABEL_GAP}px);`);
     expect(words).toContain(`width: ${STEP_LABEL_WIDTH}px;`);
-    expect(words).toContain('background-color: var(--ds-subtle);');
+    expect(words).toContain('background-color: var(--ds-card);');
     expect(words).toContain('text-align: center;');
     expect(words).toContain('padding: 0;');
     expect(words).not.toMatch(/padding: 0 \d/);
     const title = rule('.studio-step-title');
-    expect(title).toContain('font-size: 14px;');
-    expect(title).toContain('line-height: 19px;');
+    expect(title).toContain('font-size: 13px;');
+    expect(title).toContain('line-height: 18px;');
     expect(title).toContain('font-weight: 600;');
     expect(title).toContain('-webkit-line-clamp: 2;');
     const subtitle = rule('.studio-step-subtitle');
@@ -284,6 +283,8 @@ describe('Wave 5A slice 1 step box and words', () => {
     expect(describeCondition({ op: 'gt', path: 'trigger.properties.total', value: 500 })).toBe('Total is over 500');
     expect(describeFlowStep('node', { id: 'lookup', type: 'query', tool: 'commerce_get_order' })).toEqual({ title: 'Get order', subtitle: 'Commerce' });
     expect(describeFlowStep('node', { id: 'ping', type: 'connect_tool', tool: 'slack_postMessage' })).toEqual({ title: 'Post message', subtitle: 'Slack' });
+    expect(describeFlowStep('node', { type: 'connect_tool', tool: 'slack_postMessage', args: { channel: '#ops' } }, true, true)).toEqual({ title: 'Post to the team', subtitle: 'Slack, confirm channel' });
+    expect(describeFlowStep('node', { type: 'connect_tool', tool: 'slack_postMessage', title: 'Custom' }, true, true)).toEqual({ title: 'Custom', subtitle: 'Slack, no channel yet' });
     expect(describeFlowStep('node', { id: 'mail', type: 'connect_tool', tool: 'campaigns_send_email' }).subtitle).toBe('Email in Campaigns');
     expect(describeFlowStep('node', { id: 'journey', type: 'subflow', flowSlug: 'campaigns-send-welcome' }).subtitle).toBe('Flow in Campaigns');
     expect(describeCondition({ op: 'exists', path: 'trigger.discount_code' })).toBe('Discount code is set');
@@ -341,16 +342,16 @@ describe('Wave 5A slice 1 state pill', () => {
       [{ ...everything, runStatus: 'running', pathState: 'on-path' }, 'Running'],
       [{ ...everything, runStatus: undefined, pathState: undefined }, '3 problems'],
       [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0 }, 'Changed'],
-      [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false }, 'Off'],
+      [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false }, 'Still runs'],
       [{ ...everything, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false, disabled: false, diffKind: undefined }, 'Pinned'],
       [{ runStatus: 'succeeded', pathState: 'on-path', runMode: 'manual' }, 'Done'],
       [{ runMode: 'manual' }, 'Asks first'],
       [{ runMode: 'draft' }, 'Skipped'],
       [all, 'Failed'],
       [{ ...all, runStatus: undefined, pathState: undefined }, '3 problems'],
-      [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 1 }, '1 problem'],
+      [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 1 }, '1 to check'],
       [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0 }, 'Changed'],
-      [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false }, 'Off'],
+      [{ ...all, runStatus: undefined, pathState: undefined, errorCount: 0, warningCount: 0, versionChanged: false }, 'Still runs'],
       [{ runStatus: 'succeeded', pathState: 'on-path' }, 'Done'],
     ];
     for (const [input, label] of order) expect(resolveStepState(input)?.label).toBe(label);
@@ -390,9 +391,9 @@ describe('Wave 5A slice 1 state pill', () => {
     const html = renderStep({ id: 'call', type: 'http_request' }, { runStatus: 'running' });
     expect(html).toContain('studio-step-state-pill is-running is-tone-brand');
     expect(rule('.studio-step-state-pill.is-tone-brand')).toContain('color: var(--ds-brand);');
-    expect(rule('.studio-flow-node.is-state-running .studio-node-tile')).toContain('border-color: var(--studio-accent);');
+    expect(rule('.studio-flow-node.is-state-running .studio-node-tile')).toContain('border-color: var(--ds-brand);');
     expect(rule('.studio-flow-node.is-shape-check.is-state-running .studio-check-shape')).toContain('stroke: var(--ds-brand);');
-    expect(rule('.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-running .studio-node-tile')).toContain('border-color: var(--studio-accent);');
+    expect(rule('.studio-flow-node.is-shape-message:is(.is-channel-email, .is-channel-text, .is-channel-push).is-state-running .studio-node-tile')).toContain('border-color: var(--ds-brand);');
     expect(css).not.toMatch(/is-state-running[^{]*\{[^}]*(?:--studio-status-running|--ds-info)/);
   });
 
@@ -423,10 +424,10 @@ describe('Wave 5A slice 1 state pill', () => {
     const canceled = rule('.studio-flow-node.is-state-canceled .studio-node-tile,\n.studio-flow-node.is-path-cancelled .studio-node-tile');
     expect(canceled).toContain('border-width: 2px;');
     expect(canceled).toContain('border-style: solid;');
-    expect(canceled).toContain('border-color: var(--studio-status-warn);');
-    expect(rule('.studio-flow-node.is-state-failed .studio-node-tile,\n.studio-flow-node.is-path-failed .studio-node-tile')).toContain('border-color: var(--studio-status-error);');
-    expect(rule('.studio-flow-node.is-state-waiting .studio-node-tile')).toContain('border-color: var(--studio-status-waiting);');
-    expect(rule('.studio-flow-node.is-state-done .studio-node-tile,\n.studio-flow-node.is-on-path .studio-node-tile')).toContain('border-color: var(--studio-accent);');
+    expect(canceled).toContain('border-color: var(--ds-warning);');
+    expect(rule('.studio-flow-node.is-state-failed .studio-node-tile,\n.studio-flow-node.is-path-failed .studio-node-tile')).toContain('border-color: var(--ds-danger);');
+    expect(rule('.studio-flow-node.is-state-waiting .studio-node-tile')).toContain('border-color: var(--ds-warning);');
+    expect(rule('.studio-flow-node.is-state-done .studio-node-tile,\n.studio-flow-node.is-on-path .studio-node-tile')).toContain('border-color: var(--ds-brand);');
     expect(rule('.studio-flow-node.is-version-changed .studio-node-tile')).toContain('border-style: dashed;');
     expect(rule('.studio-flow-node.is-shape-check.is-version-changed .studio-check-shape')).toContain('stroke-dasharray');
     const stepRules = css.slice(css.indexOf('.studio-flow-node {'), css.indexOf('.studio-note {'));
@@ -436,7 +437,7 @@ describe('Wave 5A slice 1 state pill', () => {
       '.studio-flow-node.is-shape-check.is-version-changed .studio-check-shape',
     ]);
     const selected = rule('.studio-flow-node.is-selected');
-    expect(selected).toContain('outline: 2px solid var(--studio-node-selected);');
+    expect(selected).toContain('outline: 2px solid var(--ds-accent);');
     expect(selected).toContain('outline-offset: 2px;');
   });
 
@@ -464,9 +465,11 @@ describe('Wave 5A slice 1 canvas', () => {
       const before = structuredClone(flow);
       const saved = flow.ui?.positions as Record<string, { x: number; y: number }>;
       expect(saved, template.slug).toBeDefined();
+      expect(computeAutoLayout(flow, { forceLayout: true, direction: 'down' })).toEqual(layoutFlow(flow, 'down'));
       const { nodes, edges } = flowToReactFlow(flow);
       for (const node of nodes.filter(entry => entry.data.kind !== 'note')) {
-        expect(node.position, `${template.slug}:${node.id}`).toEqual(saved[node.id]);
+        expect(flow.ui?.positions?.[node.id], `${template.slug}:${node.id}`).toEqual(before.ui?.positions?.[node.id]);
+        expect(node.position).toEqual(saved[node.id]);
       }
       expect(flow).toEqual(before);
       expect(reactFlowToFlow(nodes, edges, flow)).toEqual(before);
@@ -479,7 +482,7 @@ describe('Wave 5A slice 1 canvas', () => {
     expect(STEP_FOOTPRINT_HEIGHT).toBe(STEP_ICON_SIZE + STEP_LABEL_GAP + 2 * 19 + 16);
     for (const template of templates) {
       const flow = template.definition as unknown as StudioFlow;
-      const positions = computeAutoLayout(flow, { forceLayout: true });
+      const positions = computeAutoLayout(flow, { forceLayout: true, direction: 'right' });
       const offset = (STEP_FOOTPRINT_WIDTH - STEP_ICON_SIZE) / 2;
       const boxes = Object.entries(positions).map(([id, pos]) => ({ id, left: pos.x - offset, top: pos.y, right: pos.x - offset + STEP_FOOTPRINT_WIDTH, bottom: pos.y + STEP_FOOTPRINT_HEIGHT }));
       expect(boxes).toHaveLength(flow.nodes.length + 1);
@@ -503,8 +506,8 @@ describe('Wave 5A slice 1 canvas', () => {
 });
 
 describe('Wave 5A slice 1 design review fixes', () => {
-  it('lets the first fit zoom out far enough to show every shipped template whole in both directions', () => {
-    expect(canvasSource).toContain('initialFitDoneRef.current = true;\n    fitFlow({ animate: false, withToast: false });');
+  it('lets the Fit button zoom out far enough to show every shipped template whole in both directions', () => {
+    expect(canvasSource).toContain('fitViewport({ animate: false, withToast: false, opening: true });');
     expect(canvasSource).not.toMatch(/\n\s+fitView\n/);
     const viewport = { width: 800, height: 480 };
     for (const template of templates) {
@@ -548,10 +551,10 @@ describe('Wave 5A slice 1 design review fixes', () => {
     const channelStart = css.indexOf('.studio-flow-node.is-shape-message.is-channel-email .studio-node-tile {');
     const darkStart = css.lastIndexOf(":where([data-ds-mode='dark'] [data-ds-mode='light'] .studio-canvas");
     const states: [string, string][] = [
-      ['.is-state-failed', 'var(--studio-status-error)'],
-      ['.is-state-waiting', 'var(--studio-status-waiting)'],
-      ['.is-state-canceled', 'var(--studio-status-warn)'],
-      ['.is-state-done', 'var(--studio-accent)'],
+      ['.is-state-failed', 'var(--ds-danger)'],
+      ['.is-state-waiting', 'var(--ds-warning)'],
+      ['.is-state-canceled', 'var(--ds-warning)'],
+      ['.is-state-done', 'var(--ds-brand)'],
     ];
     for (const [state, color] of states) {
       const selector = `.studio-flow-node.is-shape-message:is(${channels})${state} .studio-node-tile`;
@@ -676,7 +679,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
     }
     const html = renderStep({ id: 'paused', type: 'http_request', disabled: true });
     expect(html).toContain('is-disabled');
-    expect(html).toContain('<span>Off</span>');
+    expect(html).toContain('<span>Still runs</span>');
     expect(rule('.studio-step-state-pill.is-tone-neutral')).toContain('background-color: var(--ds-card);');
   });
 
@@ -757,7 +760,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(words).toContain('transform: translateY(-50%);');
     expect(words).toContain('text-align: left;');
     expect(rule('.studio-step-end-mark')).toMatch(/width: 8px;\s*height: 8px;/);
-    expect(rule('.studio-step-title')).toMatch(/font-size: 14px;[\s\S]*line-height: 19px;/);
+    expect(rule('.studio-step-title')).toMatch(/font-size: 13px;[\s\S]*line-height: 18px;/);
   });
 
   it('draws every step that starts a flow in Campaigns as the purple tile with the flow icon', () => {
@@ -818,7 +821,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
         { from: 'saved_a', port: 'out', to: 'fresh_b' },
         { from: 'fresh_b', port: 'out', to: 'fresh_c' },
       ],
-      ui: { positions: { start: { x: 0, y: 0 }, saved_a: { x: 960, y: 300 } } },
+      ui: { direction: 'right', positions: { start: { x: 0, y: 0 }, saved_a: { x: 960, y: 300 } } },
     } as unknown as StudioFlow;
     const positions = computeAutoLayout(flow);
     expect(positions.saved_a).toEqual({ x: 960, y: 300 });
@@ -857,7 +860,7 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
       '.studio-path-badge.is-failed',
       '.studio-path-badge.is-cancelled',
       '.studio-path-badge.is-on-path',
-      '.studio-live-pill.is-on',
+
       '.studio-step-state-pill.is-tone-danger',
       '.studio-step-state-pill.is-tone-warning',
     ]) {
@@ -866,6 +869,7 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
       expect(block, selector).not.toContain('background-color');
     }
     expect(css).not.toMatch(/background-color: color-mix\([^;]*transparent\);/);
+    expect(css).not.toContain('.studio-live-pill');
     for (const selector of ['.studio-node-receipt', '.studio-preview-engine', '.studio-live-badge']) {
       expect(rule(selector), selector).toContain('background-color: var(--ds-card);');
     }
@@ -882,4 +886,23 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
     const html = renderStep({ id: 'nudge', type: 'connect_tool', tool: 'campaigns_send_push' });
     expect(html).toContain('<div class="studio-step-subtitle">App message in Campaigns</div>');
   });
+});
+
+it('keeps vertical warnings beside long titles and out of the insertion path', () => {
+  const title = 'Check all incoming orders for missing delivery instructions';
+  const html = renderStep({ id: 'check', type: 'query', title }, { direction: 'down', warningCount: 1 });
+  expect(html).toContain('1 to check');
+  expect(html.indexOf('studio-step-state-pill')).toBeGreaterThan(html.indexOf('studio-step-title'));
+  expect(rule('.studio-step-words.is-ttb > .studio-step-state-pill')).toContain('position: static');
+});
+
+it('opens with the entire flow fitted on phones', () => {
+  const bounds = { x: 0, y: 0, width: 1800, height: 800 };
+  const size = { width: 390, height: 600 };
+  const start = { x: 100, y: 400 };
+  const opening = resolveFitViewport(bounds, size, false, start)!;
+  expect(opening).toEqual(resolveFitViewport(bounds, size, false));
+  expect(opening.x + start.x * opening.zoom).toBeGreaterThan(0);
+  expect(opening.y + start.y * opening.zoom).toBeLessThan(size.height);
+  expect(resolveFitViewport(bounds, size, false)!.zoom).toBeLessThan(0.8);
 });

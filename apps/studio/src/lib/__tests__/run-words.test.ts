@@ -13,7 +13,7 @@ describe('the words on the Runs page', () => {
   });
 
   it('takes the word of the server on whether a run waits for a person', () => {
-    expect(runState({ status: 'running', awaitingApproval: true })).toMatchObject({ word: 'Waiting for approval', filter: 'waiting_approval' });
+    expect(runState({ status: 'running', awaitingApproval: true })).toMatchObject({ word: 'Needs approval', filter: 'waiting_approval' });
     expect(runState({ status: 'running' }).word).toBe('Running');
   });
 

@@ -37,16 +37,16 @@ export interface PublicChatMeta {
 
 export type FormValues = Record<string, string | boolean>;
 
-export const UNAVAILABLE_MESSAGE = 'This form is unavailable or has expired.';
-export const CHAT_UNAVAILABLE_MESSAGE = 'This chat is unavailable or has expired.';
-export const RETRY_MESSAGE = 'Please try again';
+export const UNAVAILABLE_MESSAGE = 'This form is not available';
+export const CHAT_UNAVAILABLE_MESSAGE = 'This chat is not available. The link may have expired.';
+export const RETRY_MESSAGE = 'This page could not load.';
 export const RETRY_DETAIL = 'We could not reach this page just now.';
 export const FORM_EXPIRED_MESSAGE = 'This form is no longer available.';
 export const CHAT_EXPIRED_MESSAGE = 'This chat is no longer available.';
 export const SUCCESS_MESSAGE = 'Thank you. Your response has been received.';
 export const CHAT_ACCEPTED_MESSAGE = 'Message received.';
-export const FORM_SIGNATURE_REQUIRED_MESSAGE = 'This form requires signed API submission and cannot be submitted from a browser.';
-export const CHAT_SIGNATURE_REQUIRED_MESSAGE = 'This chat requires signed API submission and cannot be used from a browser.';
+export const FORM_SIGNATURE_REQUIRED_MESSAGE = 'This form cannot be sent from a browser. It requires a signed request.';
+export const CHAT_SIGNATURE_REQUIRED_MESSAGE = 'This chat cannot receive messages from a browser. It requires a signed request.';
 export const CHAT_PLACEHOLDER = 'Type your message';
 export const FORM_FIELD_TYPES: readonly FormFieldType[] = ['string', 'number', 'integer', 'boolean', 'email', 'select', 'textarea'];
 export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;

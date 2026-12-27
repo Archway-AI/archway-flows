@@ -1,7 +1,7 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
 import { BUILTIN_ESTATE_MANIFESTS, TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
-import { stampNewFlowDirection } from './graph';
+import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
 
@@ -28,6 +28,7 @@ export function getStudioTemplate(slug: string): FlowTemplateDescriptor | undefi
 }
 
 export function createStandaloneDataSource(): StudioDataSource {
+  const copies = new Map<string, string>();
   const flows = new Map(STANDALONE_FLOWS.map(flow => [flow.slug, structuredClone(flow)]));
   const versions = new Map<string, StudioFlowVersion[]>();
   const runs = new Map<string, StudioRun>();
@@ -65,13 +66,16 @@ export function createStandaloneDataSource(): StudioDataSource {
     async getFlow(slug) { return structuredClone(get(slug)); },
     async getServerPinData(slug) { return structuredClone(get(slug).pinData ?? {}); },
     async listTemplates() { return structuredClone([...templates]); },
+    copiedFrom: slug => copies.get(slug),
     async createFlowFromTemplate(templateSlug, newSlug, title) {
       const template = templates.find(entry => entry.slug === templateSlug);
       if (!template) throw new Error('Template not found');
       if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug)) throw new Error('Choose a valid automation slug');
       if (flows.has(newSlug)) throw Object.assign(new Error(`Automation slug "${newSlug}" already exists.`), { status: 409 });
       if (!title.trim()) throw new Error('Title is required');
-      return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
+      const saved = await save(layoutTemplateCopy({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() }));
+      copies.set(newSlug, template.title);
+      return saved;
     },
     async createNewFlow(flow) {
       if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid automation slug');

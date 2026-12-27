@@ -291,7 +291,7 @@ function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccou
       : f.reason === 'import_unbrought'
         ? 'The key typed into this step is not brought in. Set the sign-in in the step.'
       : f.reason === 'account_unknown'
-        ? 'This step\'s account is not listed in Connected accounts. Publish is still allowed if it is set on the server.'
+        ? 'This step\'s account is not listed in Connected accounts. You can publish if the account is set up on the server.'
         : 'This step\'s account needs a check before it may run cleanly.',
   }));
 }

@@ -1,3 +1,4 @@
+import { EditorSelect } from '../../components/EditorSelect';
 import type {
   FlowAnalyticsResponse,
   FlowAuditFinding,
@@ -387,13 +388,13 @@ describe('Numbers in the step panel', () => {
     expect(none).not.toContain('No runs yet');
     const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
     const chart = inspector.indexOf('<TriggerAnomalyChart');
-    const reentry = inspector.indexOf('<ReentryPolicyField');
+    const reentry = inspector.indexOf('{isEvent && frequency}');
     expect(chart).toBeGreaterThan(-1);
     expect(reentry).toBeGreaterThan(chart);
-    expect(reentry).toBeLessThan(inspector.indexOf('aria-label="Condition filter preview"'));
-    expect(inspector.indexOf('aria-label="When this step runs"')).toBeGreaterThan(inspector.indexOf('aria-label="Condition filter preview"'));
-    expect(inspector.indexOf('<StepMetricsPanel')).toBeGreaterThan(inspector.indexOf('aria-label="If it fails"'));
-    expect(inspector.indexOf('<StepMetricsPanel')).toBeLessThan(inspector.indexOf('<summary>For developers</summary>'));
+    expect(reentry).toBeGreaterThan(inspector.indexOf('aria-label="Condition filter preview"'));
+    expect(inspector.indexOf('{!defaultControlMode && runModeField}')).toBeGreaterThan(inspector.indexOf('aria-label="Condition filter preview"'));
+    expect(inspector.indexOf('<StepMetricsPanel')).toBeGreaterThan(inspector.lastIndexOf('&& failureOptions}'));
+    expect(inspector.indexOf('<StepMetricsPanel')).toBeLessThan(inspector.indexOf('studio-developer-details'));
   });
 
   it('writes durations a person can read', () => {
@@ -520,15 +521,22 @@ describe('Fewer starts than usual', () => {
 });
 
 describe('When this step runs', () => {
+  it.each([['live', 'Runs by itself'], ['manual', 'Asks first'], ['draft', 'Skipped']] as const)(
+    'shows the selected mode %s on the closed control', (runMode, label) => {
+      const html = renderToStaticMarkup(<RunModeField node={{ id: 'send', type: 'connect_tool', runMode }}
+        disabled={false} onChange={() => undefined} />);
+      expect(html.match(/role="combobox".*?<\/button>/s)?.[0]).toContain('>' + label + '<');
+    },
+  );
+
   it('names the three modes in plain words and never says Draft', () => {
     expect(RUN_MODE_LABELS).toEqual({ live: 'Runs by itself', manual: 'Asks first', draft: 'Skipped' });
     const html = renderToStaticMarkup(<RunModeField node={{ id: 'send', type: 'connect_tool', runMode: 'draft' }} disabled={false} onChange={() => undefined} />);
     expect(html).toContain('When this step runs');
-    expect(html).toContain('Runs by itself');
-    expect(html).toContain('Asks first');
+    expect(html).toContain('role="combobox"');
     expect(html).toContain('Skipped');
     expect(html).not.toContain('Draft');
-    expect(html).toContain('checked="" value="draft"');
+    expect(html).toContain('aria-label="When this step runs"');
   });
 
   it('treats a missing or unknown mode as Runs by itself', () => {
@@ -537,7 +545,7 @@ describe('When this step runs', () => {
     expect(readRunMode({ runMode: 'nonsense' })).toBe('live');
     expect(readRunMode({ runMode: 'manual' })).toBe('manual');
     const html = renderToStaticMarkup(<RunModeField node={{ id: 'send', type: 'connect_tool' }} disabled={false} onChange={() => undefined} />);
-    expect(html).toContain('checked="" value="live"');
+    expect(html).toContain('Runs by itself');
   });
 
   it('stores the original values and clears the key for live', () => {
@@ -665,23 +673,25 @@ describe('How often can the same person or item start this', () => {
   });
 
   it('draws the heading and the three choices with the saved one chosen', () => {
+    vi.mocked(EditorSelect).mockClear();
     const always = renderToStaticMarkup(<ReentryPolicyField node={trigger} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />);
     expect(always).toContain('How often can the same person or item start this?');
+    expect(always).toContain('data-slot="radio-group"');
     expect(always).toContain('Every time');
     expect(always).toContain('Only once');
     expect(always).toContain('Again after');
-    expect(always).toContain('minutes');
-    expect(always).toContain('hours');
-    expect(always).toContain('days');
-    expect(always).toMatch(/<input type="radio"[^>]*checked=""[^>]*\/><span>Every time/);
+    expect(menuLabels()).toContain('Minutes');
+    expect(menuLabels()).toContain('Hours');
+    expect(menuLabels()).toContain('Days');
+    expect(always).toMatch(/<input type="radio"[^>]*checked=""[^>]*\/>(?:<span[^>]*>)+?Every time/);
     const once = renderToStaticMarkup(<ReentryPolicyField node={{ ...trigger, reentryPolicy: 'once' }} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />);
-    expect(once).toMatch(/checked=""[^>]*\/><span>Only once/);
+    expect(once).toMatch(/checked=""[^>]*\/>(?:<span[^>]*>)+?Only once/);
     const cooldown = renderToStaticMarkup(
       <ReentryPolicyField node={{ ...trigger, reentryPolicy: { kind: 'cooldown', seconds: 604800 } }} disabled={false} draft={undefined} onDraftChange={() => undefined} onChange={() => undefined} />,
     );
-    expect(cooldown).toMatch(/checked=""[^>]*\/><span>Again after/);
+    expect(cooldown).toMatch(/checked=""[^>]*\/>(?:<span[^>]*>)+?Again after/);
     expect(cooldown).toContain('value="7"');
-    expect(cooldown).toContain('<option value="days" selected="">days</option>');
+    expect(cooldown).toMatch(/aria-label="Unit of time".*>Days<\/span>/);
   });
 });
 
@@ -916,7 +926,7 @@ describe('Check with the server', () => {
     );
     const html = panelHtml(report);
     for (const heading of ['Must fix', 'Worth a look', 'Suggestions', 'Same start']) expect(html).toContain(`aria-label="${heading}"`);
-    expect(html).toContain('>Suggestion<');
+    expect(html).toContain('class="studio-check-suggestion"');
     expect(html).toContain('2 other automations also start on this event');
     expect(html).toContain('href="/flows/win-back"');
     expect(html).toContain('href="/flows/vip"');
@@ -1272,12 +1282,12 @@ describe('the stacked editor', () => {
     expect(pinned).not.toContain('Asks first');
   });
 
-  it('puts Numbers in the canvas controls between the direction buttons and Add step', () => {
+  it('keeps Numbers and Add step in the zoom menu before the direction switch', () => {
     const canvas = read('../../components/FlowCanvas.tsx');
     expect(canvas).not.toContain('studio-numbers-bar');
     expect(canvas).not.toContain('<Panel position="bottom-left"');
     const controls = canvas.slice(canvas.indexOf('function CanvasControls'), canvas.indexOf('export function resolveCanvasColorMode'));
-    const order = ['Zoom out', 'Math.round(zoom * 100)', 'Zoom in', 'Fit\n', 'DIRECTION_CHOICES', 'Numbers\n', '<span>Add step</span>'].map(marker => controls.indexOf(marker));
+    const order = ['Fit\n', 'Math.round(zoom * 100)', 'Zoom out', 'Zoom in', 'Numbers\n', '<span>Add step</span>', 'DIRECTION_CHOICES'].map(marker => controls.indexOf(marker));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(controls).toContain('aria-pressed={numbersOn}');
@@ -1308,7 +1318,7 @@ describe('the stacked editor', () => {
     let close = -1;
     let opened = false;
     for (const [index, line] of lines.entries()) {
-      if (!opened && line.startsWith('.studio-canvas[data-ds-mode] {') && index > 90) opened = true;
+      if (!opened && line.startsWith('.studio-canvas[data-ds-mode] {') && index > lines.indexOf('.studio-workspace {')) opened = true;
       if (!opened) continue;
       for (const char of line) {
         if (char === '{') depth += 1;
@@ -1327,3 +1337,9 @@ describe('the stacked editor', () => {
     expect(lines.findIndex(line => line.startsWith('@keyframes'))).toBeGreaterThan(close);
   });
 });
+
+// Closed menus render only the selected label on the server.
+vi.mock('../../components/EditorSelect', { spy: true });
+function menuLabels() {
+  return vi.mocked(EditorSelect).mock.calls.flatMap(([props]) => props.options.map(option => option.label));
+}

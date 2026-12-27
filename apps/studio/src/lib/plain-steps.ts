@@ -5,7 +5,7 @@ export interface PlainStep {
 
 /**
  * The words people read for a built-in step. The manifest titles and descriptions stay as they
- * are: they are part of the manifest and tool hashes, and the Copilot reads them.
+ * are: they are part of the manifest and tool hashes, and the Assistant reads them.
  */
 export const PLAIN_STEPS: Readonly<Record<string, PlainStep>> = {
   commerce_order_created: { name: 'Order created', text: 'Starts when a new order is created.' },

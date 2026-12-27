@@ -13,7 +13,7 @@ export default async function Page() {
   }
   const { apiEnabled } = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page">Loading automations</div>}>
+    <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading automations</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
       <AutomationsPage apiEnabled={apiEnabled} />
     </Suspense>
   );

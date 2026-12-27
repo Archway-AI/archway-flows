@@ -208,3 +208,14 @@ test('first-party Console profile scope requires firstPartyClientIds and respect
     false,
   );
 });
+
+test('only returns a readable account email with email scope', async () => {
+  for (const [scope, email, expected] of [
+    ['flows:read email', 'maya@example.test', 'maya@example.test'],
+    ['flows:read', 'maya@example.test', undefined],
+    ['flows:read email', 'not an email', undefined],
+  ]) {
+    const result = await verify(token({ ...payload, scope, email }));
+    assert.equal(result.ok && result.email, expected);
+  }
+});

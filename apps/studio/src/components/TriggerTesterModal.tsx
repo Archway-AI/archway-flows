@@ -1,6 +1,9 @@
 'use client';
 
-import { AlertCircle, Pin, Play, Plus, Trash2, X } from 'lucide-react';
+import { EditorSelect } from './EditorSelect';
+import { Checkbox, Button } from '@archwayai/ui/ui';
+
+import { AlertCircle, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { handleTablistKeyDown } from '../lib/tabs';
 import {
@@ -28,7 +31,7 @@ const MODE_LABELS: Readonly<Record<SyntheticTriggerMode, string>> = {
   webhook: 'Webhook',
   form: 'Form',
   poll: 'Poll',
-  manual: 'Manual / Event',
+  manual: 'Manual',
 };
 
 export type TriggerSimulationOutcome =
@@ -227,7 +230,7 @@ export function TriggerTesterModal({
     setPinning(true);
     try {
       await onPinFixture(buildResult.payload);
-      setPinNotice(`Pinned synthetic payload on trigger "${flow.trigger.id}". Save the automation to keep it.`);
+      setPinNotice('Test data added to the start. Save the draft to keep it.');
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : 'Unable to pin trigger fixture');
     } finally {
@@ -252,9 +255,10 @@ export function TriggerTesterModal({
         <div className="studio-modal-header">
           <div>
             <h2 id="studio-trigger-tester-title">Test with custom input</h2>
-            <p className="studio-muted">
-              Test data for <code className="mono">{flow.trigger.id}</code> ({flow.trigger.type.replaceAll('_', ' ')}). Nothing outside is changed.
-            </p>
+            <div className="studio-muted">
+              Nothing outside Archway changes during this simulation.
+
+            </div>
           </div>
           <button
             ref={closeButtonRef}
@@ -303,7 +307,7 @@ export function TriggerTesterModal({
                 <label className="studio-field">
                   <span className="studio-field-label">Event type (optional)</span>
                   <input
-                    className="studio-input mono"
+                    className="studio-input"
                     placeholder="orders/create"
                     value={webhookDraft.eventType}
                     onChange={event =>
@@ -314,7 +318,7 @@ export function TriggerTesterModal({
                 <label className="studio-field">
                   <span className="studio-field-label">Delivery ID (optional)</span>
                   <input
-                    className="studio-input mono"
+                    className="studio-input"
                     placeholder="del_test_01"
                     value={webhookDraft.deliveryId}
                     onChange={event =>
@@ -326,22 +330,22 @@ export function TriggerTesterModal({
                   <div className="studio-field-heading">
                     <span className="studio-field-label">Headers</span>
                     <button type="button" className="studio-button" onClick={addHeader}>
-                      <Plus size={13} aria-hidden="true" />
                       <span>Add header</span>
                     </button>
                   </div>
                   <div className="studio-kv-list">
+                    {webhookDraft.headers.length > 0 && <div className="studio-kv-row" aria-hidden><span>Name</span><span>Value</span></div>}
                     {webhookDraft.headers.map(row => (
                       <div key={row.id} className="studio-kv-row">
                         <input
-                          className="studio-input mono"
+                          className="studio-input"
                           aria-label="Header name"
                           placeholder="x-event-id"
                           value={row.key}
                           onChange={event => updateHeader(row.id, { key: event.target.value })}
                         />
                         <input
-                          className="studio-input mono"
+                          className="studio-input"
                           aria-label="Header value"
                           placeholder="value"
                           value={row.value}
@@ -349,18 +353,18 @@ export function TriggerTesterModal({
                         />
                         <button
                           type="button"
-                          className="studio-icon-button"
+                          className="studio-button"
                           aria-label={`Remove header ${row.key || row.id}`}
                           onClick={() => removeHeader(row.id)}
                         >
-                          <Trash2 size={14} aria-hidden="true" />
+                          Remove
                         </button>
                       </div>
                     ))}
                   </div>
                 </div>
                 <label className="studio-field">
-                  <span className="studio-field-label">Webhook JSON body</span>
+                  <span className="studio-field-label">Sample event data</span>
                   <textarea
                     className="studio-textarea mono"
                     rows={7}
@@ -378,7 +382,7 @@ export function TriggerTesterModal({
                 <label className="studio-field">
                   <span className="studio-field-label">Submission ID</span>
                   <input
-                    className="studio-input mono"
+                    className="studio-input"
                     placeholder="sub_studio_test_01"
                     value={formDraft.submissionId}
                     onChange={event =>
@@ -390,16 +394,25 @@ export function TriggerTesterModal({
                   <div className="studio-modal-fields">
                     {formDraft.fields.map(field => {
                       const currentVal = formDraft.values[field.name];
+                      if (field.options?.length) {
+                        const value = typeof currentVal === 'string' ? currentVal : '';
+                        const choices = value && !field.options.includes(value) ? [value, ...field.options] : field.options;
+                        return <label key={field.name} className="studio-field">
+                          <span className="studio-field-label">{field.label} {field.required && <span className="studio-muted">Required</span>}</span>
+                          <EditorSelect aria-label={field.label} value={value}
+                            options={[{ value: '', label: 'Choose' }, ...choices.map(option => ({ value: option, label: option }))]}
+                            onValueChange={next => setFormDraft(prev => ({ ...prev, values: { ...prev.values, [field.name]: next } }))} />
+                        </label>;
+                      }
                       if (field.type === 'boolean') {
                         return (
                           <label key={field.name} className="studio-checkbox-row">
-                            <input
-                              type="checkbox"
+                            <Checkbox
                               checked={currentVal === true}
-                              onChange={event =>
+                              onCheckedChange={checked =>
                                 setFormDraft(prev => ({
                                   ...prev,
-                                  values: { ...prev.values, [field.name]: event.target.checked },
+                                  values: { ...prev.values, [field.name]: checked === true },
                                 }))
                               }
                             />
@@ -409,16 +422,17 @@ export function TriggerTesterModal({
                           </label>
                         );
                       }
-                      if (field.type === 'json') {
+                      if (field.type === 'json' || field.multiline) {
                         return (
                           <label key={field.name} className="studio-field">
                             <span className="studio-field-label">
-                              {field.label} {field.required && <span className="studio-required">Required</span>}
+                              {field.label} {field.required && <span className="studio-muted">Required</span>}
                             </span>
                             <textarea
-                              className="studio-textarea mono"
+                              aria-required={field.required}
+                              className={field.multiline ? 'studio-textarea' : 'studio-textarea mono'}
                               rows={3}
-                              value={typeof currentVal === 'string' ? currentVal : '{}'}
+                              value={typeof currentVal === 'string' ? currentVal : field.multiline ? '' : '{}'}
                               onChange={event =>
                                 setFormDraft(prev => ({
                                   ...prev,
@@ -432,9 +446,10 @@ export function TriggerTesterModal({
                       return (
                         <label key={field.name} className="studio-field">
                           <span className="studio-field-label">
-                            {field.label} {field.required && <span className="studio-required">Required</span>}
+                            {field.label} {field.required && <span className="studio-muted">Required</span>}
                           </span>
                           <input
+                            aria-required={field.required}
                             type={field.type === 'number' ? 'number' : 'text'}
                             className={`studio-input${field.type === 'number' ? ' mono' : ''}`}
                             value={typeof currentVal === 'string' ? currentVal : ''}
@@ -467,20 +482,20 @@ export function TriggerTesterModal({
 
             {mode === 'poll' && (
               <>
-                <div className="studio-two-col">
+                <div className="studio-modal-fields">
                   <label className="studio-field">
-                    <span className="studio-field-label">Dedupe key</span>
+                    <span className="studio-field-label">Key for avoiding repeats</span>
                     <input
-                      className="studio-input mono"
+                      className="studio-input"
                       placeholder="item_001"
                       value={pollDraft.key}
                       onChange={event => setPollDraft(prev => ({ ...prev, key: event.target.value }))}
                     />
                   </label>
                   <label className="studio-field">
-                    <span className="studio-field-label">Cursor</span>
+                    <span className="studio-field-label">Next page token</span>
                     <input
-                      className="studio-input mono"
+                      className="studio-input"
                       placeholder="cursor_001"
                       value={pollDraft.cursor}
                       onChange={event =>
@@ -490,7 +505,7 @@ export function TriggerTesterModal({
                   </label>
                 </div>
                 <label className="studio-field">
-                  <span className="studio-field-label">Synthetic poll item JSON</span>
+                  <span className="studio-field-label">Sample item data</span>
                   <textarea
                     className="studio-textarea mono"
                     rows={7}
@@ -505,7 +520,7 @@ export function TriggerTesterModal({
 
             {mode === 'manual' && (
               <label className="studio-field">
-                <span className="studio-field-label">Trigger payload JSON</span>
+                <span className="studio-field-label">Sample start data</span>
                 <textarea
                   className="studio-textarea mono"
                   rows={8}
@@ -525,6 +540,7 @@ export function TriggerTesterModal({
               <p>{buildResult.error}</p>
             </div>
           )}
+
 
           {actionError && (
             <p className="studio-error" role="alert">
@@ -552,19 +568,17 @@ export function TriggerTesterModal({
                 title={!editable ? 'Switch to Edit mode to pin trigger fixtures' : undefined}
                 onClick={() => void handlePin()}
               >
-                <Pin size={14} aria-hidden="true" />
-                <span>{pinning ? 'Pinning…' : 'Pin as trigger fixture'}</span>
+                <span>{pinning ? 'Pinning…' : 'Save as test data'}</span>
               </button>
             )}
-            <button
+            <Button
               type="button"
-              className="studio-button studio-primary"
+              variant="primary"
               disabled={busy || pinning || submitting || !buildResult.ok}
               onClick={() => void handleRun()}
             >
-              <Play size={14} aria-hidden="true" />
-              <span>{busy || submitting ? 'Running…' : 'Run dry-run with payload'}</span>
-            </button>
+              <span>{busy || submitting ? 'Running…' : 'Test with this input'}</span>
+            </Button>
           </div>
         </div>
       </div>

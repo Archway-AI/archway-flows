@@ -3,52 +3,15 @@
 import { ConnectConnectorIcon } from '@archwayai/ui/connect';
 import { AppIcon } from '@archwayai/ui/frame';
 import { TOP25_CONNECTOR_PACK } from '@archwayai/flows-extensions';
-import { Check, Copy, Search } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
-
-/** The row above a list: search and filters on the left, a count on the right. */
-export function ListToolbar({ children, count }: { children: ReactNode; count?: string }) {
-  return (
-    <div className="studio-toolbar">
-      <div className="studio-toolbar-controls">{children}</div>
-      {count && <span className="studio-toolbar-count" role="status">{count}</span>}
-    </div>
-  );
-}
-
-export function SearchField({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-}) {
-  // The value comes back from the address after the key press. A field bound to it loses keys.
-  const [typed, setTyped] = useState<string>();
-  return (
-    <label className="studio-search">
-      <Search size={15} aria-hidden="true" />
-      <input
-        type="search"
-        aria-label={label}
-        placeholder={label}
-        value={typed ?? value}
-        onChange={event => {
-          setTyped(event.target.value);
-          onChange(event.target.value);
-        }}
-        onBlur={() => setTyped(undefined)}
-      />
-    </label>
-  );
-}
+import { Badge, Button, FilterChips, ListControls, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
+import { Check, ChevronDown, Copy, ListFilter } from 'lucide-react';
+import { useState, type ComponentProps, type ReactNode } from 'react';
 
 export interface FilterOption {
   readonly value: string;
   readonly label: string;
   /** Left out when the number on screen would not be true. */
+  readonly pending?: boolean;
   readonly count?: number;
   readonly icon?: ReactNode;
 }
@@ -65,33 +28,15 @@ export function FilterPills({
   value: string;
   onChange: (value: string) => void;
 }) {
-  return (
-    <div className="studio-pills" role="group" aria-label={label}>
-      {options.map(option => (
-        <button
-          key={option.value}
-          type="button"
-          className="studio-pill"
-          aria-pressed={option.value === value}
-          onClick={() => onChange(option.value)}
-        >
-          {option.icon}
-          <span>{option.label}</span>
-          {option.count !== undefined && <span className="studio-pill-count">{option.count}</span>}
-        </button>
-      ))}
-    </div>
-  );
+  return <FilterChips label={label} value={value} onValueChange={onChange}
+    options={options.map(option => ({ ...option, label: <>{option.icon}{option.label}{option.pending && ' ···'}</> }))} />;
 }
 
 export type StatusTone = 'ok' | 'waiting' | 'failed' | 'running' | 'neutral';
 
 export function StatusMark({ tone, children }: { tone: StatusTone; children: ReactNode }) {
-  return (
-    <span className="studio-status" data-tone={tone}>
-      {children}
-    </span>
-  );
+  const tones = { ok: 'ok', failed: 'bad', waiting: 'warn', running: 'info', neutral: 'idle' } as const;
+  return <Badge tone={tones[tone]}>{children}</Badge>;
 }
 
 const CONNECTED_SERVICES = new Set(TOP25_CONNECTOR_PACK.map(connector => connector.slug));
@@ -109,7 +54,7 @@ export function ServiceIcon({ slug }: { slug: string }) {
   );
 }
 
-export function CopyButton({ label, value }: { label: string; value: string }) {
+export function CopyButton({ label, value, text = 'Copy' }: { label: string; value: string; text?: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   return (
     <button
@@ -124,7 +69,50 @@ export function CopyButton({ label, value }: { label: string; value: string }) {
       onBlur={() => setState('idle')}
     >
       {state === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      <span role="status">{state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}</span>
+      <span role="status">{state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : text}</span>
     </button>
+  );
+}
+
+interface Choices {
+  label: string;
+  value: string;
+  onValueChange: (value: string) => void;
+  options: readonly FilterOption[];
+}
+
+export function FilterBar({ choices, ...controls }: Omit<ComponentProps<typeof ListControls>, 'filters'> & { choices: Choices }) {
+  return (
+    <div className="studio-filter-bar">
+      <ListControls {...controls} />
+      <ChoiceMenu choices={choices} />
+    </div>
+  );
+}
+
+export function ChoiceMenu({ choices, showSelection = false }: { choices: Choices; showSelection?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const selected = choices.options.find(option => option.value === choices.value);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        {showSelection ? <button type="button" className="flex whitespace-nowrap items-center gap-2 px-2 py-2 text-sm"
+          aria-label={choices.label + ', ' + (selected?.label ?? choices.value)}>
+          {selected?.label ?? choices.value}<ChevronDown size={14} aria-hidden />
+        </button> : <Button><ListFilter size={14} aria-hidden />Filter</Button>}
+      </PopoverTrigger>
+      <PopoverContent align="end" aria-label={choices.label} className="max-h-80 overflow-auto">
+        <p className="px-2 py-1 text-sm font-medium">{showSelection ? choices.label : 'Filter'}</p>
+        {!showSelection && choices.label !== 'App' && <p className="studio-muted px-2 py-1 text-sm font-medium">{choices.label}</p>}
+        {choices.options.map(({ value, label }) => (
+          <button key={value} type="button" aria-pressed={value === choices.value}
+            className="flex w-full items-center gap-2 rounded px-2 py-2 text-left text-[0.8125rem] leading-[1.125rem] text-ds-muted hover:bg-ds-subtle aria-pressed:bg-ds-subtle"
+            onClick={() => { choices.onValueChange(value); setOpen(false); }}>
+            {label}
+            {value === choices.value && <Check size={14} aria-hidden className="ml-auto" />}
+          </button>
+        ))}
+      </PopoverContent>
+    </Popover>
   );
 }

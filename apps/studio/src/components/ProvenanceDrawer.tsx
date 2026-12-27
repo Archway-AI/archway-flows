@@ -1,5 +1,9 @@
 'use client';
 
+import { stepName, stepState } from '../lib/run-words';
+
+import { Disclosure, Button } from '@archwayai/ui/ui';
+
 import { Copy, Download, RotateCcw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
@@ -24,12 +28,12 @@ const CLIPBOARD_UNAVAILABLE = 'Clipboard access is unavailable in this browser c
 
 function signatureExplanation(view: ProvenanceView): string {
   if (view.verification === 'verified' && view.signature) {
-    return `Signed with ${view.signature.algorithm} using key ${view.signature.keyId}. The Flows API verified this signature and the digest chain when it exported the bundle. Your browser holds no signing key, so use the CLI command below to verify it offline.`;
+    return `The Flows API verified this signature and the digest chain when it exported the bundle. Your browser holds no signing key, so use the command under For developers to verify it offline.`;
   }
   if (view.signature) {
-    return `Signed with ${view.signature.algorithm} using key ${view.signature.keyId}, but the bundle digest is not a sha256 digest, so Studio cannot vouch for it. Verify it offline with the CLI command below.`;
+    return `The record is signed, but the digest format is invalid. Studio cannot verify it. Verify it offline with the command under For developers.`;
   }
-  return 'This bundle is unsigned. Integrity is covered by the digest chain only. The Flows API checked that chain at export; use the CLI command below to recheck it offline.';
+  return 'This bundle is unsigned. Integrity is covered by the digest chain only. The Flows API checked that chain at export; use the command under For developers to recheck it offline.';
 }
 
 function ReceiptHash({ step }: { step: ProvenanceTimelineEntry }) {
@@ -38,7 +42,7 @@ function ReceiptHash({ step }: { step: ProvenanceTimelineEntry }) {
 }
 
 function LocalTime({ value, time }: { value: string | undefined; time: LocalTimeOptions }) {
-  if (!value) return <span className="studio-muted">Unknown time</span>;
+  if (!value) return <span className="studio-muted">Not known</span>;
   return <time dateTime={value}>{formatLocalDateTime(value, time)}</time>;
 }
 
@@ -67,33 +71,10 @@ function ProvenanceReady({
         <p className="w5c-prov-explain">{signatureExplanation(view)}</p>
       </section>
 
-      <section className="w5c-prov-section" aria-labelledby="w5c-prov-digest-title">
-        <div className="w5c-prov-section-head">
-          <h3 id="w5c-prov-digest-title">Bundle digest (SHA-256)</h3>
-          <button type="button" className="studio-button w5c-prov-copy" onClick={onCopyDigest}>
-            <Copy size={13} aria-hidden="true" />
-            <span>Copy digest</span>
-          </button>
-        </div>
-        <code className="w5c-prov-digest mono">{view.bundleDigest}</code>
-      </section>
-
       <dl className="w5c-prov-meta">
         <div>
-          <dt>Flow</dt>
-          <dd className="mono">{view.flowSlug || 'Unknown'}</dd>
-        </div>
-        <div>
-          <dt>Flow version</dt>
-          <dd className="mono">{view.flowVersionId || 'Unknown'}</dd>
-        </div>
-        <div>
-          <dt>Definition hash</dt>
-          <dd className="mono w5c-prov-hash">{view.definitionSha256}</dd>
-        </div>
-        <div>
           <dt>Run status</dt>
-          <dd className="mono">{view.runStatus}</dd>
+          <dd className="mono">{stepName(view.runStatus)}</dd>
         </div>
         <div>
           <dt>Started</dt>
@@ -118,9 +99,9 @@ function ProvenanceReady({
             {timeline.map(step => (
               <li key={`${step.seq}-${step.nodeId}-${step.attempt}`} className="w5c-prov-step">
                 <div className="w5c-prov-step-head">
-                  <strong className="mono">{step.nodeId}</strong>
-                  {step.nodeType && <span className="studio-muted mono">{step.nodeType}</span>}
-                  <span className="w5c-prov-step-status">{step.status}</span>
+                  <strong>{stepName(step.nodeId)}</strong>
+                  {step.nodeType && <span className="studio-muted mono">{stepName(step.nodeType)}</span>}
+                  <span className="w5c-prov-step-status">{stepState(step.status)}</span>
                   <span className="studio-muted">{`Attempt ${step.attempt}`}</span>
                   {step.startedAt && (
                     <span className="studio-muted">
@@ -128,6 +109,8 @@ function ProvenanceReady({
                     </span>
                   )}
                 </div>
+                <Disclosure summary="Step details">
+                <p>{step.nodeId} · {step.nodeType}</p>
                 <dl className="w5c-prov-step-facts">
                   <div>
                     <dt>Receipt hash</dt>
@@ -154,10 +137,38 @@ function ProvenanceReady({
                     </dd>
                   </div>
                 </dl>
+                </Disclosure>
               </li>
             ))}
           </ol>
         )}
+      </section>
+
+      <Disclosure summary="Record metadata">
+      <dl className="w5c-prov-meta">
+        <div>
+          {view.signature && <><dt>Signature</dt><dd>Signed with {view.signature.algorithm} using key {view.signature.keyId}</dd></>}
+          <dt>Flow</dt>
+          <dd className="mono">{view.flowSlug || 'Not known'}</dd>
+        </div>
+        <div>
+          <dt>Flow version</dt>
+          <dd className="mono">{view.flowVersionId || 'Not known'}</dd>
+        </div>
+        <div>
+          <dt>Definition hash</dt>
+          <dd className="mono w5c-prov-hash">{view.definitionSha256}</dd>
+        </div>
+      </dl>
+      <section className="w5c-prov-section" aria-labelledby="w5c-prov-digest-title">
+        <div className="w5c-prov-section-head">
+          <h3 id="w5c-prov-digest-title">Bundle digest (SHA-256)</h3>
+          <button type="button" className="studio-button w5c-prov-copy" onClick={onCopyDigest}>
+            <Copy size={13} aria-hidden="true" />
+            <span>Copy digest</span>
+          </button>
+        </div>
+        <code className="w5c-prov-digest mono">{view.bundleDigest}</code>
       </section>
 
       <section className="w5c-prov-section" aria-labelledby="w5c-prov-verify-title">
@@ -165,11 +176,14 @@ function ProvenanceReady({
         <p className="studio-muted">Download the bundle JSON, then run this command where the bundle is saved.</p>
         <code className="w5c-prov-command mono">{buildVerifyBundleCommand(view)}</code>
       </section>
+      </Disclosure>
     </>
   );
 }
 
 export interface ProvenanceDrawerViewProps {
+  inline?: boolean;
+  children?: React.ReactNode;
   state: ProvenanceDrawerState;
   runId: string;
   copyNotice: string;
@@ -185,6 +199,8 @@ export interface ProvenanceDrawerViewProps {
 }
 
 export function ProvenanceDrawerView({
+  inline,
+  children,
   state,
   runId,
   copyNotice,
@@ -199,6 +215,25 @@ export function ProvenanceDrawerView({
   locale,
 }: ProvenanceDrawerViewProps) {
   const time: LocalTimeOptions = { ...(timeZone ? { timeZone } : {}), ...(locale ? { locale } : {}) };
+  if (inline) {
+    const details = children && <Disclosure summary="For developers">{children}</Disclosure>;
+    if (state.phase === 'loading') return <><p role="status">Loading run record…</p>{details}</>;
+    if (state.phase === 'failed') return <><div role="alert">{state.message} <Button onClick={onRetry}>Try again</Button></div>{details}</>;
+    const { view } = state;
+    return <>
+      <p className="flex justify-between">Run record <span className="studio-proof-state" data-verified={view.verification === 'verified'}>{view.signature ? view.verification === 'verified' ? 'Signed' : 'Signature not verified' : 'Unsigned'}</span></p>
+      <Button onClick={onDownload}>Download run record</Button>
+      <Disclosure summary="For developers">
+        {children}
+        <div className="grid gap-2">
+          <Button onClick={onCopyDigest}>Copy digest</Button>
+          <Button onClick={onCopyCommand}>Copy verification command</Button>
+          <Button onClick={onClose}>Open run record</Button>
+        </div>
+      </Disclosure>
+      {copyNotice && <p role="status">{copyNotice}</p>}
+    </>;
+  }
   return (
     <div
       className="studio-modal-backdrop w5c-prov-backdrop nokey"
@@ -216,7 +251,7 @@ export function ProvenanceDrawerView({
         <div className="w5c-prov-header">
           <div>
             <h2 id="w5c-prov-title">Run provenance</h2>
-            <p className="studio-muted mono w5c-prov-run">{runId}</p>
+            <Disclosure summary="Run ID"><p className="studio-muted mono w5c-prov-run">{runId}</p></Disclosure>
           </div>
           <button
             ref={closeButtonRef}
@@ -242,7 +277,7 @@ export function ProvenanceDrawerView({
               <p>{state.message}</p>
               <button type="button" className="studio-button" onClick={onRetry}>
                 <RotateCcw size={14} aria-hidden="true" />
-                <span>Retry</span>
+                <span>Try again</span>
               </button>
             </div>
           )}
@@ -256,14 +291,16 @@ export function ProvenanceDrawerView({
 
         {state.phase === 'ready' && (
           <div className="w5c-prov-footer">
+            <Disclosure summary="For developers">
             <button type="button" className="studio-button" onClick={onCopyCommand}>
               <Copy size={14} aria-hidden="true" />
               <span>Copy CLI verify command</span>
             </button>
-            <button type="button" className="studio-button studio-primary" onClick={onDownload}>
+            </Disclosure>
+            <Button type="button" variant="primary" onClick={onDownload}>
               <Download size={14} aria-hidden="true" />
               <span>Download bundle JSON</span>
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -272,6 +309,8 @@ export function ProvenanceDrawerView({
 }
 
 export interface ProvenanceDrawerProps {
+  inline?: boolean;
+  children?: React.ReactNode;
   open: boolean;
   runId: string;
   loadProvenance?: (runId: string) => Promise<ProvenanceView>;
@@ -281,7 +320,7 @@ export interface ProvenanceDrawerProps {
   locale?: string;
 }
 
-export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initialState, timeZone, locale }: ProvenanceDrawerProps) {
+export function ProvenanceDrawer({ inline, children, open, runId, loadProvenance, onClose, initialState, timeZone, locale }: ProvenanceDrawerProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -301,7 +340,9 @@ export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initial
     const load = loaderRef.current ?? ((id: string) => getDefaultWave5cClient().fetchRunProvenance(id));
     load(runId).then(
       view => {
-        if (seq === seqRef.current) setState({ phase: 'ready', view });
+        if (seq !== seqRef.current) return;
+        setState(view.runId === runId ? { phase: 'ready', view }
+          : { phase: 'failed', message: 'The record did not match this run.' });
       },
       (reason: unknown) => {
         if (seq !== seqRef.current) return;
@@ -313,7 +354,7 @@ export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initial
     );
   }, [open, runId, attempt]);
 
-  useDialogFocusTrap(open, dialogRef, closeButtonRef, () => onCloseRef.current());
+  useDialogFocusTrap(open && !inline, dialogRef, closeButtonRef, () => onCloseRef.current());
 
   if (!open) return null;
 
@@ -331,6 +372,8 @@ export function ProvenanceDrawer({ open, runId, loadProvenance, onClose, initial
 
   return (
     <ProvenanceDrawerView
+      inline={inline}
+      children={children}
       state={state}
       runId={runId}
       copyNotice={copyNotice}

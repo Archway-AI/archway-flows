@@ -16,9 +16,11 @@ export interface WebhookHeaderRow {
 }
 
 export interface FormTriggerFieldSpec {
+  readonly options?: readonly string[];
   readonly name: string;
   readonly label: string;
   readonly type: 'string' | 'number' | 'boolean' | 'json';
+  readonly multiline?: boolean;
   readonly required: boolean;
 }
 
@@ -141,6 +143,9 @@ export function extractFormFieldSpecs(trigger: StudioNode): FormTriggerFieldSpec
         name,
         label: typeof rawField.label === 'string' && rawField.label.trim() ? rawField.label.trim() : name,
         type: normalizeFormFieldType(rawField.type),
+        ...(rawField.type === 'textarea' ? { multiline: true } : {}),
+        ...(rawField.type === 'select' && Array.isArray(rawField.options) && rawField.options.length &&
+          rawField.options.every(option => typeof option === 'string') ? { options: rawField.options } : {}),
         required: rawField.required === true,
       });
     }

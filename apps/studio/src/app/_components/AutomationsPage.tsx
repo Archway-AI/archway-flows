@@ -1,268 +1,212 @@
 'use client';
 
-import { Badge, Button, EmptyState } from '@archwayai/ui/ui';
-import { Search, TriangleAlert, Workflow, Zap } from 'lucide-react';
+import { SlowRetry } from '../../components/SlowRetry';
+import { DataTable, Badge, Button, EmptyState } from '@archwayai/ui/ui';
+import { Clock, Search, TriangleAlert, Workflow } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { ImportFlowModal } from '../../components/ImportFlowModal';
-import { FilterPills, ListToolbar, SearchField, ServiceIcon, StatusMark } from '../../components/list-parts';
+import { FilterBar, FilterPills, ServiceIcon, StatusMark } from '../../components/list-parts';
 import { FLOW_STATES, flowState, loadAutomations, startsWhen } from '../../lib/automations';
 import { runState, whenText } from '../../lib/run-words';
-import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
 import type { StudioFlowSummary } from '../../lib/types';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
-import { NewAutomationDialog, type NewStep } from './NewAutomationDialog';
+import { NewAutomationDialog, type BackgroundCreation, type ImportSource, type NewStep } from './NewAutomationDialog';
 import { useResource, useUrlFilters } from './resource';
-import { TemplateRows } from './TemplatesPage';
-
-const FIRST_TEMPLATES = ['commerce-high-value-order-hold', 'helpdesk-vip-ai-triage', 'reviews-negative-sla-alert'];
-
-// The roles are written out because a table laid out as blocks loses them in Safari.
-const COLUMNS = (
-  <thead role="rowgroup">
-    <tr role="row">
-      {['Automation', 'Starts when', 'State', 'Last run'].map(column => (
-        <th key={column} role="columnheader" scope="col">{column}</th>
-      ))}
-    </tr>
-  </thead>
-);
-
-function AutomationRow({ row }: { row: StudioFlowSummary }) {
-  const href = `/flows/${encodeURIComponent(row.slug)}`;
-  const start = row.trigger && startsWhen(row.trigger);
-  const state = flowState(row.status);
-  const result = row.lastRun ? runState(row.lastRun) : null;
-  const failed = result?.tone === 'failed';
+export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSummary[]; loading?: boolean }) {
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const row of rows) {
+    if (names.has(row.title)) duplicates.add(row.title);
+    names.add(row.title);
+  }
   return (
-    <tr role="row" data-failed={failed || undefined}>
-      <td role="cell" className="studio-auto-name">
-        <Link href={href}>{row.title}</Link>
-        {row.lastRun && failed ? (
-          <p>
-            <Link className="studio-auto-failed" href={`/runs?run=${encodeURIComponent(row.lastRun.id)}`}>
-              See what failed on the last run<span className="studio-sr-only"> of {row.title}</span>
-            </Link>
-          </p>
-        ) : (
-          row.description && <p>{row.description}</p>
-        )}
-      </td>
-      <td role="cell" className="studio-auto-start">
-        {start && (
-          <span>
-            {start.app ? (
-              <ServiceIcon slug={start.app} />
-            ) : (
-              <span className="studio-auto-choice-icon" aria-hidden="true">
-                <Zap size={14} />
-              </span>
-            )}
-            <span>{start.words}</span>
-          </span>
-        )}
-      </td>
-      <td role="cell">
-        <Badge tone={state.tone}>
-          <span className="studio-auto-dot" aria-hidden="true" />
-          {state.label}
-        </Badge>
-      </td>
-      <td role="cell" className="studio-auto-last">
-        {row.lastRun === null && <span className="studio-muted">Never run</span>}
-        {row.lastRun && result && (
-          <>
-            {(row.lastRun.dryRun || row.lastRun.startedAt) && (
-              <span>
-                {[row.lastRun.dryRun && 'Test run', row.lastRun.startedAt && whenText(row.lastRun.startedAt)].filter(Boolean).join(', ')}
-              </span>
-            )}
-            <StatusMark tone={result.tone}>{result.word}</StatusMark>
-          </>
-        )}
-      </td>
-    </tr>
+    <DataTable
+      label="Automations"
+      state={loading ? 'loading' : 'ready'}
+      rows={rows}
+      rowId={row => row.slug}
+      columns={[
+        {
+          id: 'title', width: '40%', label: 'Automation', phone: 'primary',
+          cell: row => <Link className="studio-row-name automation-title" title={duplicates.has(row.title) ? `${row.title} (${row.slug})` : row.title} href={`/flows/${encodeURIComponent(row.slug)}`}>{row.title}{duplicates.has(row.title) && ` (${row.slug})`}</Link>,
+          detail: row => <span className="line-clamp-1 font-normal text-ds-muted" title={row.description}>{row.description}</span>,
+        },
+        {
+          id: 'start', width: '28%', label: 'Starts when', phone: 'secondary',
+          cell: row => {
+            const start = row.trigger && startsWhen(row.trigger);
+            return start && <span className="studio-start-words inline-flex items-center gap-2">
+              {start.app ? <ServiceIcon slug={start.app} /> : row.trigger?.type === 'schedule' ? <Clock size={15} aria-hidden /> : null}
+              {start.words}
+            </span>;
+          },
+        },
+        {
+          id: 'state', label: 'State', phone: 'state',
+          cell: row => {
+            const state = flowState(row.status);
+            return state.tone === 'ok' ? <Badge tone="ok">{state.label}</Badge> :
+              <><span className="hidden sm:inline"><Badge tone="idle">{state.label}</Badge></span><span className="sm:hidden">{state.label}</span></>;
+          },
+        },
+        {
+          id: 'last', label: 'Last run', phone: 'value',
+          cell: ({ lastRun, title }) => {
+            if (!lastRun) return lastRun === null ? <span className="max-sm:text-[13px] text-ds-muted">Never run</span> : <span>—</span>;
+            const result = runState(lastRun);
+            return <div>
+              <span className="hidden sm:inline whitespace-nowrap">{[lastRun.dryRun && 'Test run', lastRun.startedAt && whenText(lastRun.startedAt)].filter(Boolean).join(', ')}</span>
+              {result.tone !== 'failed' && <div>{result.tone === 'ok' ? <span className="studio-muted studio-auto-succeeded">{result.word}</span> : <StatusMark tone={result.tone}>{result.word}</StatusMark>}</div>}
+              {result.tone === 'failed' && (
+                <Link className="studio-auto-failed" href={`/runs?run=${encodeURIComponent(lastRun.id)}`}>
+                  See failed run<span className="studio-sr-only"> of {title}</span>
+                </Link>
+              )}
+            </div>;
+          },
+        },
+      ]}
+    />
   );
 }
 
-export function AutomationTable({ rows }: { rows: readonly StudioFlowSummary[] }) {
-  return (
-    <table role="table" className="studio-auto-table">
-      {COLUMNS}
-      <tbody role="rowgroup">
-        {rows.map(row => (
-          <AutomationRow key={row.slug} row={row} />
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-function AutomationList({ rows }: { rows: readonly StudioFlowSummary[] }) {
+function AutomationList({ rows, loading }: { rows: readonly StudioFlowSummary[]; loading?: boolean }) {
   const { search, setParam } = useUrlFilters();
   const query = search.get('q') ?? '';
   const status = search.get('status') ?? '';
   const term = query.trim().toLowerCase();
+  const start = search.get('start') ?? '';
+  const triggers = [...new Set(rows.flatMap(row => row.trigger ? [startsWhen(row.trigger).words] : []))].sort();
   const shown = rows.filter(
     row =>
+      (!start || (row.trigger && startsWhen(row.trigger).words === start)) &&
       (!status || row.status === status) &&
       `${row.title} ${row.slug} ${row.description ?? ''}`.toLowerCase().includes(term),
   );
   const state = FLOW_STATES.find(entry => entry.value === status);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtering = Boolean(term || start || status);
 
   return (
     <>
-      <ListToolbar count={`${shown.length} of ${rows.length}`}>
-        <SearchField label="Search automations" value={query} onChange={q => setParam({ q })} />
-        <FilterPills
-          label="State"
-          value={status}
-          onChange={value => setParam({ status: value })}
-          options={[
-            { value: '', label: 'All', count: rows.length },
-            ...FLOW_STATES.map(({ value, label }) => ({ value, label, count: rows.filter(row => row.status === value).length })),
-          ]}
-        />
-      </ListToolbar>
-      {shown.length ? (
-        <AutomationTable rows={shown} />
+      {!filtering && (
+        <div className="sm:hidden">
+          <Button aria-expanded={filtersOpen} aria-controls="automation-filters" onClick={() => setFiltersOpen(open => !open)}>
+            <Search size={14} aria-hidden />Search and filter
+          </Button>
+        </div>
+      )}
+      <div id="automation-filters" className={filtersOpen || filtering ? undefined : 'hidden sm:block'}>
+        <FilterBar label="Search automations" placeholder="Search automations" query={query} onSearch={q => setParam({ q })}
+          choices={{ label: "Starts when", value: start || 'all',
+            onValueChange: value => setParam({ start: value === 'all' ? '' : value }),
+            options: [{ value: 'all', label: 'All triggers' }, ...triggers.map(label => ({ value: label, label }))]}}
+          appliedFilters={start ? [{ id: 'start', label: start, onRemove: () => setParam({ start: '' }) }] : []}>
+          <FilterPills
+            label="State"
+            value={status}
+            onChange={value => setParam({ status: value })}
+            options={[
+              { value: '', label: 'All', pending: loading, count: loading ? undefined : rows.length },
+              ...FLOW_STATES.map(({ value, label }) => ({ value, label, pending: loading, count: loading ? undefined : rows.filter(row => row.status === value).length })),
+            ]}
+          />
+        </FilterBar>
+      </div>
+      {loading || shown.length ? (
+        <div className={filtering ? 'studio-filtered-list' : undefined}>
+          <AutomationTable rows={shown} loading={loading} />
+          {!loading && filtering && <p className="studio-table-foot" role="status">{shown.length} of {rows.length} automations</p>}
+        </div>
       ) : (
         <EmptyState
-          icon={<Search size={16} />}
-          title="No automations match these filters"
+          icon={<Search />}
+          title={term ? `No automation matches “${query.trim()}”` : 'No automations match these filters'}
           description={
             term
-              ? `Nothing${state ? ` in ${state.label}` : ''} matched "${query.trim()}".`
+              ? 'Try another word, or look in all states.'
               : state && `Nothing is in ${state.label}.`
           }
-          secondaryLabel="Clear filters"
-          onSecondary={() => setParam({ q: '', status: '' })}
-        />
+        >
+          <Button onClick={() => setParam({ q: '', status: '', start: '' })}>Clear filters</Button>
+        </EmptyState>
       )}
     </>
   );
 }
 
-function NoAutomations({
-  apiEnabled,
-  canCreate,
-  onStart,
-}: {
-  apiEnabled: boolean;
-  canCreate: boolean;
-  onStart: (step: NewStep) => void;
-}) {
-  const templates = useMemo(() => listAllStudioTemplates(), []);
-  if (!canCreate) {
-    return (
-      <EmptyState icon={<Workflow size={16} />} title="No automations yet" description="Nobody in this organization has made one yet.">
-        <Link className="studio-button" href="/templates">
-          See templates
-        </Link>
-      </EmptyState>
-    );
-  }
-  return (
-    <>
-      <EmptyState
-        icon={<Workflow size={16} />}
-        title="No automations yet"
-        description="Start from a ready-made template, build one yourself, or import one from n8n."
-      >
-        <div className="studio-auto-empty-actions">
-          <Link className="studio-button" href="/templates">
-            Browse templates
-          </Link>
-          <Button onClick={() => onStart('empty')}>Start empty</Button>
-          <Button onClick={() => onStart('import')}>Import from n8n or a file</Button>
-        </div>
-      </EmptyState>
-      <section className="studio-section" aria-label="Start with a template">
-        <div className="studio-auto-section-head">
-          <h2>Start with a template</h2>
-          <Link href="/templates">Browse all {templates.length} templates</Link>
-        </div>
-        <TemplateRows
-          templates={templates.filter(template => FIRST_TEMPLATES.includes(template.slug))}
-          apiEnabled={apiEnabled}
-          canCreate
-          heading="h3"
-        />
-      </section>
-    </>
-  );
-}
-
-function Loading() {
-  const { search, setParam } = useUrlFilters();
-  return (
-    <>
-      <ListToolbar count="Loading…">
-        <SearchField label="Search automations" value={search.get('q') ?? ''} onChange={q => setParam({ q })} />
-      </ListToolbar>
-      <table role="table" className="studio-auto-table" aria-busy="true" aria-label="Loading automations">
-        {COLUMNS}
-        <tbody role="rowgroup" aria-hidden="true">
-          {[0, 1, 2, 3, 4].map(index => (
-            <tr role="row" key={index}>
-              {[0, 1, 2, 3].map(cell => (
-                <td role="cell" key={cell}>
-                  <div className="studio-skeleton" />
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </>
-  );
+function NoAutomations({ canCreate, onStart }: { canCreate: boolean; onStart: () => void }) {
+  return <EmptyState icon={<ServiceIcon slug="flows" />} title="No automations yet"
+    description={canCreate ? 'An automation does a job when something happens, like holding a large order.' : 'Runs start when an automation is turned on.'}>
+    <div className="studio-auto-empty-actions">
+      {canCreate && <Button variant="primary" onClick={onStart}>New automation</Button>}
+      <Link className={canCreate ? "studio-button" : "studio-button studio-test-primary"} href="/templates">See templates</Link>
+    </div>
+  </EmptyState>;
 }
 
 export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
   const canCreate = useCanCreate();
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
   const [resource, retry] = useResource(useCallback(() => loadAutomations(dataSource), [dataSource]));
+  const [background, setBackground] = useState<BackgroundCreation>();
   const [step, setStep] = useState<NewStep | null>(null);
-  const [openApi, setOpenApi] = useState(false);
+  const [review, setReview] = useState<ImportSource>();
   const router = useRouter();
+  const { search, setParam } = useUrlFilters();
+  useEffect(() => {
+    if (canCreate && search.get('new') === '1') {
+      setStep('choose');
+      setParam({ new: '' });
+    }
+  }, [canCreate, search, setParam]);
+  const empty = resource.state === 'ready' && !resource.data.length;
   useFlowsPageHeader(
     useMemo(
-      () => (canCreate ? { actions: { primary: { label: 'New automation', onSelect: () => setStep('choose') } } } : null),
-      [canCreate],
+      () => (canCreate && !empty && resource.state !== 'error' ? { actions: { secondary: [{ label: 'Templates', href: '/templates' }], primary: { label: 'New automation', onSelect: () => setStep('choose') } } } : null),
+      [canCreate, empty, resource.state],
     ),
   );
 
   return (
     <div className="studio-page studio-auto">
       {!canCreate && <ViewOnlyNote />}
-      {resource.state === 'loading' && <Loading />}
+      {resource.state === 'loading' && <><SlowRetry retry={retry} /><AutomationList rows={[]} loading /></>}
       {resource.state === 'error' && (
         <EmptyState
           role="alert"
-          icon={<TriangleAlert size={16} />}
-          title="Automations could not load"
+          icon={<TriangleAlert />}
+          title="Automations did not load"
           description={resource.message}
-          secondaryLabel="Try again"
-          onSecondary={retry}
+          primaryLabel="Try again"
+          onPrimary={retry}
         />
       )}
       {resource.state === 'ready' &&
         (resource.data.length ? (
           <AutomationList rows={resource.data} />
         ) : (
-          <NoAutomations apiEnabled={apiEnabled} canCreate={canCreate} onStart={setStep} />
+          <NoAutomations canCreate={canCreate} onStart={() => setStep('choose')} />
         ))}
+      {!step && background && <p role="status">{background.pending ? 'Creating…' : background.message}</p>}
       {step && canCreate && (
-        <NewAutomationDialog step={step} onStep={setStep} onOpenApi={() => setOpenApi(true)} dataSource={dataSource} />
+        <NewAutomationDialog background={background} onBackground={state => {
+          setBackground(state);
+          if (!state.pending) retry();
+        }} step={step} onStep={setStep} onReview={setReview} dataSource={dataSource} />
       )}
       <ImportFlowModal
-        open={openApi}
-        initialTab="openapi"
+        open={!!review}
+        initialTab={review?.tab}
+        initialText={review?.text}
+        initialFileName={review?.fileName}
+        initialAddress={review?.address}
         dataSource={dataSource}
-        onClose={() => setOpenApi(false)}
+        onClose={() => setReview(undefined)}
         onImportedFlow={saved => router.push(`/flows/${encodeURIComponent(saved.slug)}?mode=edit`)}
       />
     </div>

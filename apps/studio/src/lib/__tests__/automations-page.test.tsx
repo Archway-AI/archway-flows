@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AutomationTable } from '../../app/_components/AutomationsPage';
 import { ImportSummary } from '../../app/_components/NewAutomationDialog';
 import { TemplateRows } from '../../app/_components/TemplatesPage';
+import { appName } from '../app-names';
 import { readImport } from '../new-automation';
 import { listAllStudioTemplates } from '../standalone-catalog';
 import type { StudioFlowSummary } from '../types';
@@ -16,15 +17,15 @@ function cells(row: Partial<StudioFlowSummary>): string[] {
 }
 
 describe('one automation in the list', () => {
-  it('says "Never run" when it never ran and nothing when the server does not say', () => {
+  it('says "Never run" when it never ran and a dash when the server does not say', () => {
     expect(cells({ lastRun: null })[3]).toBe('Never run');
-    expect(cells({})[3]).toBe('');
+    expect(cells({})[3]).toBe('—');
   });
 
   it('keeps the meaning of a table for a screen reader', () => {
     const html = renderToStaticMarkup(<AutomationTable rows={[{ slug: 'held', title: 'Hold', status: 'active' }]} />);
-    for (const [role, count] of [['table', 1], ['rowgroup', 2], ['row', 2], ['columnheader', 4], ['cell', 4]] as const) {
-      expect(html.split(`role="${role}"`).length - 1, role).toBe(count);
+    for (const [tag, count] of [['table', 1], ['thead', 1], ['tbody', 1], ['tr', 2], ['th', 4], ['td', 4]] as const) {
+      expect(html.match(new RegExp(`<${tag}(?: |>)`, 'g')), tag).toHaveLength(count);
     }
   });
 
@@ -39,19 +40,25 @@ describe('one automation in the list', () => {
       trigger: { type: 'connections_event', eventName: 'order_created' },
       lastRun: { id: 'r1', status: 'running', awaitingApproval: true },
     });
-    expect([starts, state, last]).toEqual(['When an order is placed', 'Paused', 'Waiting for approval']);
+    expect([starts, last]).toEqual(['When an order is placed', 'Needs approval']);
+    const markup = renderToStaticMarkup(<AutomationTable rows={[{ slug: 'held', title: 'Hold', status: 'inactive' }]} />);
+    expect(markup).toContain('<span class="sm:hidden">Paused</span>');
+    expect(markup).toMatch(/<span class="hidden sm:inline">[^]*?Paused/);
+    expect(new Set(state?.split(' '))).toEqual(new Set(['Paused']));
   });
 
-  it('puts a way to the failed run in place of the description, without the raw error', () => {
+  it('keeps the failed run link in the phone value cell and the raw error off the list', () => {
     const html = renderToStaticMarkup(
       <AutomationTable
         rows={[{ slug: 'held', title: 'Hold', status: 'active', description: 'Holds orders', lastRun: { id: 'run 7', status: 'failed', errorSummary: 'ECONNREFUSED 10.0.0.1' } }]}
       />,
     );
     expect(html).toContain('href="/runs?run=run%207"');
-    expect(html).toContain('See what failed on the last run<span class="studio-sr-only"> of Hold</span>');
-    expect(html).toContain('Failed');
-    expect(html).not.toMatch(/ECONNREFUSED|Holds orders/);
+    expect(html).toContain('See failed run<span class="studio-sr-only"> of Hold</span>');
+    expect(html).toContain('See failed run');
+    expect(html).toContain('Holds orders');
+    expect(html).not.toContain('ECONNREFUSED');
+    expect(html).toMatch(/data-phone="value"[^>]*>(?:(?!<\/td>)[\s\S])*See failed run/);
   });
 });
 
@@ -61,7 +68,16 @@ describe('a template', () => {
     renderToStaticMarkup(<TemplateRows templates={[hold!]} apiEnabled={false} canCreate={canCreate} heading="h2" />);
 
   it('says it asks for approval and names its apps', () => {
-    expect(shown(true)).toMatch(/Asks for approval.*Commerce.*Slack/);
+    const html = shown(true);
+    expect(hold!.apps).toHaveLength(2);
+    let previous = html.indexOf(hold!.title);
+    expect(previous).toBeGreaterThan(-1);
+    for (const slug of hold!.apps) {
+      const position = html.indexOf(appName(slug), previous + 1);
+      expect(position).toBeGreaterThan(previous);
+      previous = position;
+    }
+    expect(html.indexOf('Asks first')).toBeGreaterThan(previous);
   });
 
   it('can be used only by a person who may create', () => {
@@ -78,8 +94,9 @@ describe('an imported file', () => {
   };
 
   it('says in words why it cannot be read', () => {
-    expect(said('{"nodes": [')).toBe('This is not an export from n8n or an Archway automation file.');
-    expect(said('{"schema":"archway.flows.definition.v1","slug":"a"}')).toBe('Parts of this file are missing.');
+    expect(said('{"nodes": [')).toMatch(/^Finish the JSON before importing. .*line 1.*column 12/i);
+    expect(said('{"other":true}')).toMatch(/Archway definition\. .+/);
+    expect(said('{"schema":"archway.flows.definition.v1","slug":"a"}')).toBe('Parts of this file are missing. It must include slug, title, trigger, nodes, and edges.');
   });
 
   it('counts what an n8n export brings over', () => {

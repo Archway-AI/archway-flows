@@ -56,7 +56,7 @@ function flowOf(trigger: Json, nodes: Json[]): StudioFlow {
 const branch = (id: string, condition: unknown): Json => ({ id, type: 'branch', condition });
 const leaf = (path: string, value: unknown, op = 'eq'): Json => ({ op, path, value });
 
-async function mountWorkspace(flow: StudioFlow, node: string) {
+async function mountWorkspace(flow: StudioFlow, node: string, overrides: Partial<StudioDataSource> = {}) {
   const saveDraft = vi.fn(async (next: StudioFlow) => next);
   const dataSource = {
     listFlowSummaries: async () => [],
@@ -74,6 +74,7 @@ async function mountWorkspace(flow: StudioFlow, node: string) {
       throw new Error('none');
     },
     listExtensions: async () => manifests,
+    ...overrides,
   } as unknown as StudioDataSource;
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -108,11 +109,19 @@ async function type(element: Element | null | undefined, text: string) {
 
 async function choose(element: Element | null | undefined, value: string) {
   if (!element) throw new Error('Nothing to choose from');
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  const labels: Record<string, string> = {
+    starts_with: 'starts with', ends_with: 'ends with', number: 'Number', boolean: 'Yes or no', text: 'Text', contains: 'contains',
+    has_value: 'has a value', in: 'is one of', not_in: 'is not one of', no_value: 'has no value',
+  };
   await act(async () => {
-    setter?.call(element, value);
-    element.dispatchEvent(new Event('change', { bubbles: true }));
+    element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   });
+  const option = Array.from(document.querySelectorAll('[role="option"]')).find(item => item.textContent === (labels[value] ?? value));
+  if (!option) throw new Error(`Missing option ${value}`);
+  await act(async () => {
+    option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+
 }
 
 async function blur(element: Element | null | undefined) {
@@ -196,7 +205,7 @@ describe('type menu on a list of choices', () => {
     await choose(labelled(host, `${label} value type`), 'number');
     const after = labelled<HTMLTextAreaElement>(host, `${label} choices`);
     expect(after.value).toBe('revision_mismatch\nterms_changed\ncancellation_inactive');
-    expect(labelled<HTMLSelectElement>(host, `${label} value type`).value).toBe('number');
+    expect(labelled<HTMLButtonElement>(host, `${label} value type`).textContent).toBe('Number');
     const row = after.closest('[data-condition-leaf]') as HTMLElement;
     expect(issues(row)).toEqual(['3 of 3 choices are not numbers']);
     expect(saveButton(host).disabled).toBe(true);
@@ -226,13 +235,13 @@ describe('numbers in a list stay numbers', () => {
     const flow = flowOf({}, [branch('route', { op: 'in', path: 'trigger.properties.count', values: [1, 2] })]);
     const { host, saveDraft } = await mountWorkspace(flow, 'route');
     const label = 'Condition 1';
-    expect(labelled<HTMLSelectElement>(host, `${label} value type`).value).toBe('number');
+    expect(labelled<HTMLButtonElement>(host, `${label} value type`).textContent).toBe('Number');
     await type(labelled(host, `${label} choices`), '1\n2\n-');
     const row = labelled(host, `${label} choices`).closest('[data-condition-leaf]') as HTMLElement;
     expect(labelled<HTMLTextAreaElement>(host, `${label} choices`).value).toBe('1\n2\n-');
     expect(issues(row)).toEqual(['1 of 3 choices is not a number']);
     expect(saveButton(host).disabled).toBe(true);
-    expect(labelled<HTMLSelectElement>(host, `${label} value type`).value).toBe('number');
+    expect(labelled<HTMLButtonElement>(host, `${label} value type`).textContent).toBe('Number');
     await type(labelled(host, `${label} choices`), '1\n2\n-5');
     expect(issues(row)).toEqual([]);
     expect(saveButton(host).disabled).toBe(false);
@@ -280,9 +289,9 @@ describe('older versions survive a visit to another step', () => {
     await click(modeButton(builder(host), 'Conditions'));
     await click(button(builder(host), 'Replace with conditions'));
     expect(rows(host)).toHaveLength(1);
-    expect(labelled<HTMLSelectElement>(host, 'Condition 1 operator').value).toBe('gt');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 operator').textContent).toBe('is more than');
     expect(labelled<HTMLInputElement>(host, 'Condition 1 value').value).toBe('5');
-    expect(fieldControl(rows(host)[0]).textContent).toContain('total');
+    expect(fieldControl(rows(host)[0]).textContent).toContain('Total');
   });
 
   it('keeps the older conditions after a save has not happened yet', async () => {
@@ -305,14 +314,14 @@ describe('the screen shows what is stored', () => {
     const value = labelled<HTMLInputElement>(host, 'Condition 1 value');
     expect(value.tagName).toBe('INPUT');
     expect(value.value).toBe('false');
-    expect(labelled<HTMLSelectElement>(host, 'Condition 1 value type').value).toBe('text');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 value type').textContent).toBe('Text');
   });
 
   it('shows a stored 500 text on a number field as 500 with the type menu beside it', async () => {
     const flow = flowOf({}, [branch('check', leaf('trigger.properties.total', '500'))]);
     const { host } = await mountWorkspace(flow, 'check');
     expect(labelled<HTMLInputElement>(host, 'Condition 1 value').value).toBe('500');
-    expect(labelled<HTMLSelectElement>(host, 'Condition 1 value type').value).toBe('text');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 value type').textContent).toBe('Text');
   });
 
   it('shows no type menu when the stored value fits a typed field', async () => {
@@ -336,7 +345,7 @@ describe('the screen shows what is stored', () => {
       const flow = flowOf({}, [branch('check', leaf('trigger.properties.unknown_field', word))]);
       const { host } = await mountWorkspace(flow, 'check');
       await choose(labelled(host, 'Condition 1 value type'), 'boolean');
-      expect(labelled<HTMLSelectElement>(host, 'Condition 1 value').value).toBe('false');
+      expect(labelled<HTMLButtonElement>(host, 'Condition 1 value').textContent).toBe('No');
       expect((await readStored(host) as Json).value).toBe(false);
       await act(async () => active?.root.unmount());
       active?.host.remove();
@@ -346,7 +355,7 @@ describe('the screen shows what is stored', () => {
     const { host } = await mountWorkspace(flow, 'check');
     await choose(labelled(host, 'Condition 1 value type'), 'boolean');
     expect(issues(builder(host))).toEqual(['"maybe" is not yes or no.']);
-    expect(labelled<HTMLSelectElement>(host, 'Condition 1 value').selectedOptions[0].textContent).toBe('maybe');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 value').textContent).toBe('maybe');
     expect(saveButton(host).disabled).toBe(true);
     expect((await readStored(host) as Json).value).toBe('maybe');
   });
@@ -364,7 +373,7 @@ describe('touching a field', () => {
     await type(input, `${path}x`);
     await type(input, path);
     await blur(input);
-    expect(labelled<HTMLSelectElement>(host, 'Condition 1 operator').value).toBe('gte');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 operator').textContent).toBe('is greater than or equal to');
     expect(labelled<HTMLInputElement>(host, 'Condition 1 value').value).toBe('500');
     expect(await readStored(host)).toEqual(leaf(path, 500, 'gte'));
     expect(issues(builder(host))).toEqual([]);
@@ -393,13 +402,13 @@ describe('the field menu', () => {
     expect(control.getAttribute('aria-expanded')).toBe('true');
     const options = Array.from(builder(host).querySelectorAll<HTMLElement>('[role="option"]'));
     const total = options.find(item => item.textContent?.includes('trigger.properties.total'));
-    expect(total?.querySelector('.studio-field-option-name')?.textContent).toBe('order total');
+    expect(total?.querySelector('.studio-field-option-name')?.textContent).toBe('Total');
     expect(total?.querySelector('.studio-field-option-path')?.textContent).toBe('trigger.properties.total');
     expect(options[options.length - 1].textContent).toContain('Other field');
     expect(builder(host).querySelector('input[data-condition-path-input]')).toBeNull();
     await click(total);
     expect(builder(host).querySelector('[role="listbox"]')).toBeNull();
-    expect(fieldControl(builder(host)).textContent).toContain('order total');
+    expect(fieldControl(builder(host)).textContent).toContain('Total');
     expect(fieldControl(builder(host)).textContent).not.toContain('trigger.properties.total');
     expect(document.activeElement).toBe(fieldControl(builder(host)));
     expect(issues(builder(host))).toEqual(['Enter a number.']);
@@ -599,7 +608,7 @@ describe('triggers, waiting and the every event line', () => {
   it('offers a filter on an email trigger and none on a schedule', async () => {
     const email = flowOf({ type: 'email' }, [branch('check', leaf('trigger.properties.name', 'x'))]);
     const first = await mountWorkspace(email, 'start');
-    expect(first.host.querySelector('section[aria-label="Condition filter preview"]')).not.toBeNull();
+    expect(builder(first.host).closest('details')?.querySelector('summary')?.textContent).toContain('Trigger filter');
     expect(builder(first.host).getAttribute('data-place')).toBe('trigger');
     expect(builder(first.host).textContent).toContain('Every event counts');
     await act(async () => active?.root.unmount());
@@ -607,7 +616,7 @@ describe('triggers, waiting and the every event line', () => {
     active = null;
     const schedule = flowOf({ type: 'schedule', cron: '0 9 * * *' }, [branch('check', leaf('trigger.properties.name', 'x'))]);
     const second = await mountWorkspace(schedule, 'start');
-    expect(second.host.querySelector('section[aria-label="Condition filter preview"]')).toBeNull();
+    expect(second.host.querySelector('[data-place="trigger"]')).toBeNull();
   });
 
   it('removes the filter of a trigger with its last condition and says every event counts', async () => {
@@ -641,10 +650,10 @@ describe('Ignore capitals and group numbers', () => {
   it('switches Ignore capitals on when the operator becomes a text match, typed value or not', async () => {
     for (const [value, op] of [['', 'contains'], ['vip', 'contains'], ['vip', 'starts_with'], ['', 'ends_with']] as const) {
       const { host } = await mountWorkspace(flowOf({}, [branch('check', leaf('trigger.properties.name', value))]), 'check');
-      expect(host.querySelector('.studio-condition-box input[type="checkbox"]')).toBeNull();
+      expect(host.querySelector('.studio-condition-box [role="checkbox"]')).toBeNull();
       await choose(labelled(host, 'Condition 1 operator'), op);
-      const box = host.querySelector<HTMLInputElement>('.studio-condition-box input[type="checkbox"]');
-      expect(box?.checked).toBe(true);
+      const box = host.querySelector<HTMLButtonElement>('.studio-condition-box [role="checkbox"]');
+      expect(box?.getAttribute('aria-checked')).toBe('true');
       if (value !== '') expect((await readStored(host) as Json).caseInsensitive).toBe(true);
       await act(async () => active?.root.unmount());
       active?.host.remove();
@@ -655,18 +664,18 @@ describe('Ignore capitals and group numbers', () => {
   it('shows Ignore capitals on lists and keeps a stored value', async () => {
     const list = flowOf({}, [branch('check', { op: 'contains', path: 'trigger.properties.tags', value: 'vip', caseInsensitive: false })]);
     const { host } = await mountWorkspace(list, 'check');
-    const box = host.querySelector<HTMLInputElement>('.studio-condition-box input[type="checkbox"]');
+    const box = host.querySelector<HTMLButtonElement>('.studio-condition-box [role="checkbox"]');
     expect(box).not.toBeNull();
-    expect(box?.checked).toBe(false);
+    expect(box?.getAttribute('aria-checked')).toBe('false');
     await choose(labelled(host, 'Condition 1 operator'), 'has_value');
-    expect(host.querySelector('.studio-condition-box input[type="checkbox"]')).toBeNull();
+    expect(host.querySelector('.studio-condition-box [role="checkbox"]')).toBeNull();
   });
 
   it('turns Ignore capitals on for a list when the operator becomes contains', async () => {
     const list = flowOf({}, [branch('check', leaf('trigger.properties.tags', true, 'exists'))]);
     const { host } = await mountWorkspace(list, 'check');
     await choose(labelled(host, 'Condition 1 operator'), 'contains');
-    expect(host.querySelector<HTMLInputElement>('.studio-condition-box input[type="checkbox"]')?.checked).toBe(true);
+    expect(host.querySelector<HTMLButtonElement>('.studio-condition-box [role="checkbox"]')?.getAttribute('aria-checked')).toBe('true');
   });
 
   it('keeps a long text instead of cutting it when is becomes contains', async () => {
@@ -699,7 +708,9 @@ describe('the unknown type row', () => {
     const row = rows(builder(host))[0];
     const valueRow = row.querySelector('.studio-condition-value-row');
     expect(valueRow?.classList.contains('has-type')).toBe(true);
-    expect(Array.from(valueRow?.children ?? []).map(child => child.tagName)).toEqual(['SELECT', 'SPAN', 'SELECT']);
+    expect(valueRow?.firstElementChild?.querySelector('[role="combobox"]')).toBeTruthy();
+    expect(valueRow?.children[1]?.tagName).toBe('SPAN');
+    expect(valueRow?.lastElementChild?.querySelector('[role="combobox"]')).toBeTruthy();
   });
 });
 
@@ -737,4 +748,257 @@ describe('shipped templates', () => {
     expect(builderShaped).toBe(30);
     expect(fallback).toBe(5);
   });
+});
+
+describe('control step drafts', () => {
+  const cases = [
+    [{ type: 'wait', durationSec: 86400 }, 'Wait for', '2', { durationSec: 172800 }],
+    [{ type: 'hold_until', eventName: 'order_paid', timeoutSec: 3600, correlationKey: { $expr: 'trigger.properties.order_id' },
+      filter: leaf('properties.total', 5, 'gt') }, 'Wait up to', '3', { timeoutSec: 10800 }],
+    [{ type: 'approval', target: 'shipment', risk: 'high', ledgerAction: 'org.action.review',
+      amountCents: 12550, currency: 'USD', input: { order: 1 } }, 'Expires after', '2', { expiresInSec: 172800 }],
+    [{ type: 'subflow', flowSlug: 'delivery', flowVersionId: 'first', input: { order: 1 } },
+      'Version', 'Version 2', { flowVersionId: 'second' }],
+    [{ type: 'for_each', items: { $expr: 'trigger.properties.items' }, body: [{ id: 'read', type: 'noop' }] },
+      'Items', 'Tags from the start', { items: { $expr: 'trigger.properties.tags' } }],
+    [{ type: 'merge', mode: 'wait_all_reachable', runMode: 'manual' }, 'Join paths', 'First completed path', { mode: 'first_completed' }],
+  ] as const;
+  for (const [fields, label, value, patch] of cases) {
+    it(`saves only the edited field of a ${fields.type} step`, async () => {
+      const step = { id: 'control', ...fields, title: 'Review', extraData: { preserved: true }, onError: { strategy: 'fail' } };
+      const flow = flowOf({}, [step]);
+      if (fields.type === 'merge') {
+        flow.nodes.push({ id: 'fork', type: 'parallel', branches: ['a', 'b'] }, { id: 'a', type: 'noop' }, { id: 'b', type: 'noop' });
+        flow.edges = [{ from: 'start', to: 'fork', port: 'out' }, ...['a', 'b'].flatMap(id =>
+          [{ from: 'fork', to: id, port: id }, { from: id, to: 'control', port: 'out' }])];
+      }
+      const before = structuredClone(flow);
+      const { host, saveDraft } = await mountWorkspace(flow, step.id, {
+        listFlowSummaries: async () => [{ slug: 'delivery', title: 'Delivery', status: 'active' }],
+        listVersions: async () => ['first', 'second'].map((id, i) => ({ id, version: i + 1, createdAt: '', contentSha256: '',
+          definition: { ...flow, slug: 'delivery' }, published: false })),
+      });
+      expect(saveDraft).not.toHaveBeenCalled();
+      if (fields.type === 'merge') expect(host.textContent).toContain('does not ask first');
+      if (fields.type === 'approval') expect(host.textContent).toContain('125.50');
+      const control = labelled(host, label);
+      if (fields.type === 'subflow' || fields.type === 'for_each' || fields.type === 'merge') {
+        const summary = control.closest('details')?.querySelector('summary');
+        expect(summary?.textContent).toBe('More');
+        await click(summary);
+      }
+      expect(control.closest('details:not([open])')).toBeNull();
+      if (control instanceof HTMLInputElement) await type(control, value);
+      else await choose(control, value);
+      await click(saveButton(host));
+      const saved = saveDraft.mock.calls[0]?.[0];
+      expect(saved?.nodes).toEqual([{ ...before.nodes[0], ...patch }, ...before.nodes.slice(1)]);
+      expect(saved?.edges).toEqual(before.edges);
+    });
+  }
+
+  it('keeps custom event matching and legacy details when removing a filter', async () => {
+    const step = { id: 'wait', type: 'hold_until', eventName: 'paid', correlationKey: { $expr: 'concat(trigger.id, "X")' },
+      timeoutSec: 91, condition: { legacy: true }, filter: leaf('properties.total', 5, 'gt') };
+    const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), step.id);
+    expect(host.textContent).toContain('Match by uses a custom value');
+    await click(labelled(host, 'Remove Resume event filter condition 1'));
+    await click(saveButton(host));
+    const { filter: _filter, ...rest } = step;
+    expect(saveDraft.mock.calls[0]?.[0].nodes[0]).toEqual(rest);
+  });
+});
+
+describe('step panel safeguards', () => {
+  it('keeps the event match while opening the additional filter', async () => {
+    const { host, saveDraft } = await mountWorkspace(flowOf({}, [{ id: 'hold', type: 'hold_until',
+      eventName: 'order_paid', correlationKey: { $expr: 'trigger.properties.order_id' }, timeoutSec: 91 }]), 'hold');
+    const menu = labelled(host, 'Condition');
+    expect(menu.textContent).toContain('Matches the starting order');
+    await choose(menu, 'Add an event filter');
+    expect(host.querySelector('.studio-condition-builder')).not.toBeNull();
+    expect(saveDraft).not.toHaveBeenCalled();
+  });
+
+  it('keeps the exact duration and explains a deadline outside the worker limit', async () => {
+    const { host, saveDraft } = await mountWorkspace(flowOf({}, [{ id: 'hold', type: 'hold_until',
+      eventName: 'order_paid', timeoutSec: 91 }]), 'hold');
+    const field = labelled<HTMLInputElement>(host, 'Wait up to');
+    expect(field.value).toBe('91');
+    await type(field, '604801');
+    expect(host.textContent).toContain('at most 7 days');
+    expect(saveDraft).not.toHaveBeenCalled();
+    await type(field, '2');
+    await choose(labelled(host, 'Wait up to unit'), 'hours');
+    await click(saveButton(host));
+    expect(saveDraft.mock.calls[0]?.[0].nodes[0]?.timeoutSec).toBe(7200);
+  });
+
+  it('shows the approval in words and keeps the bound action while changing its target', async () => {
+    const step = { id: 'ask', type: 'approval', ledgerAction: 'commerce.hold.fulfillment',
+      target: 'current', governedTool: 'commerce_hold_fulfillment', risk: 'high', expiresInSec: 90 };
+    const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+    expect(host.textContent).toContain('Hold the shipment');
+    await type(labelled(host, 'Target'), 'shipment');
+    await click(saveButton(host));
+    expect(saveDraft.mock.calls[0]?.[0].nodes[0]).toEqual({ ...step, target: 'shipment' });
+  });
+
+  it('never replaces an embedded automation with a catalog reference', async () => {
+    const step = { id: 'child', type: 'subflow', definition: { ...flowOf({}, []), title: 'Child' }, flowVersionId: 'old' };
+    const { host } = await mountWorkspace(flowOf({}, [step]), 'child');
+    expect(host.textContent).toContain('Run Child.');
+    expect(host.querySelector('[aria-label="Version"]')).toBeNull();
+  });
+
+  it('keeps a repeat formula with extra keys intact and opens the automation editor', async () => {
+    const items = { $expr: 'trigger.properties.tags', extra: true };
+    const { host } = await mountWorkspace(flowOf({}, [{ id: 'each', type: 'for_each', items }]), 'each');
+    expect(host.textContent).toContain('Items uses a custom value');
+    expect(host.querySelector('[aria-label="Items"]')).toBeNull();
+    await click(button(host, 'Open automation JSON'));
+    expect(Array.from(host.querySelectorAll('textarea')).some(input => input.value.includes('"extra": true'))).toBe(true);
+  });
+});
+
+it('names an untitled upstream step in the event matching menu', async () => {
+  const flow = flowOf({}, [{ id: 'raw_approval_id', type: 'approval' }, {
+    id: 'hold', type: 'hold_until', eventName: 'order_paid', correlationKey: { $expr: 'steps.raw_approval_id.output.decision' },
+  }]);
+  flow.edges = [flow.edges[0]!, { from: 'raw_approval_id', port: 'approved', to: 'hold' }];
+  const { host } = await mountWorkspace(flow, 'hold');
+  const menu = labelled(host, 'Match by');
+  expect(menu.textContent).toContain('Decision from Step 1');
+  expect(menu.textContent).not.toContain('raw_approval_id');
+});
+
+it('names an unbound approval action and confines the ledger code to developer settings', async () => {
+  const { host } = await mountWorkspace(flowOf({}, [{ id: 'ask', type: 'approval', ledgerAction: 'org.action.review' }]), 'ask');
+  expect(host.textContent).toContain('Review an action');
+  expect([...host.querySelectorAll('input')].find(input => input.value === 'org.action.review')?.closest('.studio-developer-details'))
+    .toBe(host.querySelector('.studio-developer-details'));
+});
+
+it('changes an automation and its pin together only after a version is chosen', async () => {
+  const step = { id: 'child', type: 'subflow', flowSlug: 'old', flowVersionId: 'pinned', input: { title: 'Ship' } };
+  const flow = flowOf({}, [step]);
+  const { host, saveDraft } = await mountWorkspace(flow, 'child', {
+    listFlowSummaries: async () => [{ slug: 'old', title: 'Original', status: 'active' }, { slug: 'new', title: 'Replacement', status: 'active' }],
+    listVersions: async slug => [{ id: slug === 'old' ? 'pinned' : 'next', version: 3, createdAt: '', contentSha256: '',
+      definition: { ...flow, slug }, published: false }],
+  });
+  await choose(labelled(host, 'Run'), 'Replacement');
+  expect(host.textContent).toContain('Choose a version to change the automation');
+  expect(saveDraft).not.toHaveBeenCalled();
+  await choose(labelled(host, 'Version'), 'Version 3');
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]).toEqual({ ...step, flowSlug: 'new', flowVersionId: 'next' });
+});
+
+it('saves a new approval target as a field reference', async () => {
+  const step = { id: 'ask', type: 'approval', ledgerAction: 'org.action.review' };
+  const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+  await choose(labelled(host, 'Target'), 'Name from the start');
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]).toEqual({ ...step, target: { $expr: 'trigger.properties.name' } });
+});
+
+it('warns about a literal path and lets the user replace it with a field', async () => {
+  const step = { id: 'ask', type: 'approval', ledgerAction: 'org.action.review', target: 'trigger.properties.order_id' };
+  const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+  expect(host.textContent).toContain("This is sent as fixed text. Choose a field to use the order's value.");
+  await click(button(host, 'Choose a field'));
+  await choose(labelled(host, 'Target'), 'Name from the start');
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]?.target).toEqual({ $expr: 'trigger.properties.name' });
+});
+
+it.each([
+  ['JPY', '78500', '78501'], ['USD', '785.00', '785.01'], ['KWD', '78.500', '78.501'],
+])('edits %s in its own units and saves exact minor units', async (currency, shown, next) => {
+  const step = { id: 'ask', type: 'approval', ledgerAction: 'org.action.review', target: 'order', amountCents: 78500, currency };
+  const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+  const field = labelled<HTMLInputElement>(host, 'Amount');
+  expect(field.value).toBe(shown);
+  await type(field, next);
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]).toEqual({ ...step, amountCents: 78501 });
+});
+
+it.each([
+  [{ type: 'hold_until', eventName: 'paid', timeoutSec: 999999 }, '999999 seconds'],
+  [{ type: 'approval', expiresInSec: 604801 }, '604801 seconds'],
+  [{ type: 'approval' }, 'approval action'],
+  [{ type: 'approval' }, 'target'],
+] as const)('warns before running invalid controls %j %s', async (fields, reason) => {
+  const { host } = await mountWorkspace(flowOf({}, [{ id: 'control', ...fields }]), 'control');
+  expect([...host.querySelectorAll('[role=alert]')].some(el =>
+    el.textContent?.includes('run will fail') && el.textContent.includes(reason))).toBe(true);
+});
+
+it('prompts for a field until fixed text is explicitly selected', async () => {
+  const step = { id: 'ask', type: 'approval', ledgerAction: 'org.action.review' };
+  const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+  expect(labelled(host, 'Target').textContent).toContain('Choose a field');
+  await click(button(host, 'Fixed text'));
+  await type(labelled(host, 'Target'), 'trigger.properties.order_id');
+  expect(host.textContent).toContain('This is sent as fixed text.');
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]?.target).toBe('trigger.properties.order_id');
+});
+
+it.each([{ type: 'approval' }, { type: 'hold_until', timeoutSec: 999999 }])('explains skipped $type issues', async fields => {
+  const { host } = await mountWorkspace(flowOf({}, [{ id: 'step', ...fields, runMode: 'draft' }]), 'step');
+  expect(host.textContent).toContain('This step is skipped. It will fail when you turn it on.');
+  expect(host.textContent).not.toContain('The run will fail.');
+});
+
+it.each(['-5', '100000000.01'])('rejects %s without replacing the last valid amount', async value => {
+  const step = { id: 'ask', type: 'approval', ledgerAction: 'review', target: 'order', amountCents: 123, currency: 'USD' };
+  const { host, saveDraft } = await mountWorkspace(flowOf({}, [step]), 'ask');
+  const field = labelled<HTMLInputElement>(host, 'Amount');
+  await type(field, '2.50');
+  await type(field, value);
+  expect(host.textContent).toContain('100,000,000.00 USD');
+  await click(saveButton(host));
+  expect(saveDraft.mock.calls[0]?.[0].nodes[0]?.amountCents).toBe(250);
+});
+
+it('shows the invalid saved amount and its warning', async () => {
+  const { host } = await mountWorkspace(flowOf({}, [{ id: 'ask', type: 'approval', amountCents: -500, currency: 'JPY' }]), 'ask');
+  expect(labelled<HTMLInputElement>(host, 'Amount').value).toBe('-500');
+  expect(host.textContent).toContain('10,000,000,000 JPY');
+  await type(labelled<HTMLInputElement>(host, 'Amount'), '1.2');
+  expect(host.textContent).toContain('Use a whole number.');
+});
+
+it('offers sources before fields and keeps advanced condition modes folded', async () => {
+  const { host } = await mountWorkspace(flowOf({}, [branch('check', leaf('trigger.properties.total', 12))]), 'check');
+  const panel = builder(host);
+  expect(panel.textContent).toContain('Use a field from');
+  const sections = Array.from(panel.querySelectorAll('details'));
+  const advanced = sections.find(section => section.querySelector('summary')?.textContent === 'For developers');
+  expect(advanced?.open).toBe(false);
+  expect(advanced?.textContent).toContain('Open automation JSON');
+  expect(advanced?.textContent).toContain('Formula');
+  const paths = panel.querySelector('[aria-label="Goes to"]');
+  expect(paths?.querySelector('h3')?.textContent).toBe('Goes to');
+  expect(paths?.closest('details')).toBeNull();
+  expect(paths?.querySelector('summary')).toBeNull();
+});
+
+it('can cancel local test value edits without changing saved values', async () => {
+  const { host } = await mountWorkspace(flowOf({}, [branch('check', leaf('trigger.properties.total', 12))]), 'check');
+  await click(host.querySelector<HTMLElement>('#studio-inspector-tab-input')!);
+  const area = host.querySelector<HTMLTextAreaElement>('[aria-label="Pinned JSON"]')!;
+  const editValues = Array.from(area.closest('section')!.querySelectorAll('button')).find(button => button.textContent === 'Edit values')!;
+  expect(editValues).toBeDefined();
+  await click(editValues);
+  expect(editValues.getAttribute('aria-expanded')).toBe('true');
+  const initial = area.value;
+  await type(area, '{"amount":99}');
+  expect(area.value).toBe('{"amount":99}');
+  await click(Array.from(area.closest('section')!.querySelectorAll('button')).find(button => button.textContent === 'Cancel')!);
+  expect(area.value).toBe(initial);
+  expect(editValues.getAttribute('aria-expanded')).toBe('false');
 });

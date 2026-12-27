@@ -17,6 +17,7 @@ import {
 } from '@archwayai/flows-extensions/openapi-pack';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { validateStudioUiMetadata } from './graph';
+import { stepName } from './run-words';
 import { isSlugConflictError } from './overview';
 import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioDataSource, StudioFlow, StudioNode } from './types';
@@ -273,6 +274,7 @@ function finalizeFlowImport(
     });
   }
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
+  const placeholders = collectPlaceholderWarnings(result.definition, result.report.warnings);
 
   return {
     kind: 'flow',
@@ -288,12 +290,9 @@ function finalizeFlowImport(
     errors,
     warnings,
     liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
-    placeholderWarnings: withoutRawSecrets(
-      collectPlaceholderWarnings(result.definition, result.report.warnings),
-      [],
-    ),
+    placeholderWarnings: withoutRawSecrets(placeholders, []),
     credentialMappings: withoutRawSecrets(result.credentialMappings ?? [], []),
-    graph: ok ? withoutRawSecrets(buildImportGraphPreview(result.definition), null) : null,
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(result.definition, new Set(placeholders.map(item => item.nodeId))), null) : null,
   };
 }
 
@@ -335,13 +334,15 @@ function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
 
 function collectPlaceholderWarnings(
   definition: Record<string, unknown>,
-  warnings: readonly { readonly message: string; readonly nodeId?: string }[],
+  warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[],
 ): ImportPlaceholderWarning[] {
   const nodes = Array.isArray(definition.nodes) ? definition.nodes : [];
   return nodes.flatMap(node => {
-    if (!isRecordValue(node) || typeof node.id !== 'string' || !isMigrationPlaceholder(node)) return [];
-    const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : node.id;
-    const reason = warnings.find(warning => warning.nodeId === node.id);
+    if (!isRecordValue(node) || typeof node.id !== 'string' || node.type !== 'noop') return [];
+    const unsupported = warnings.find(warning => warning.nodeId === node.id && warning.code === 'N8N_UNSUPPORTED_NODE');
+    if (!unsupported && !isMigrationPlaceholder(node)) return [];
+    const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : stepName(node.id);
+    const reason = unsupported ?? warnings.find(warning => warning.nodeId === node.id);
     return [{ nodeId: node.id, title, message: reason ? plainImportText(reason.message, PLACEHOLDER_DEFAULT_MESSAGE) : PLACEHOLDER_DEFAULT_MESSAGE }];
   });
 }
@@ -354,6 +355,11 @@ export function plainImportText(message: string, fallback: string): string {
 }
 
 const PLAIN_ISSUES: Readonly<Record<string, string>> = {
+  N8N_CREDENTIALS_STRIPPED: 'Saved sign-in details were left out. Choose an account before running this step.',
+  N8N_HTTP_AUTH_MAPPED: 'This web request needs a sign-in from Connected accounts. Choose one before publishing.',
+  N8N_UNSUPPORTED_NODE: 'This step became a placeholder. Replace it or remove it before publishing.',
+  N8N_SECRET_REDACTED: 'Content that could not be checked or might contain a password or key was replaced. Review the imported text.',
+  N8N_TRIGGER_FALLBACK: 'The original start was replaced by a webhook. Review how this automation starts.',
   IMPORT_FILE_TOO_LARGE: 'This file is larger than 1 MB, which is too big to bring in.',
   EMPTY_INPUT: 'Paste or choose a file to see what it brings in.',
   INVALID_SLUG: 'The short name must start with a letter and use only lowercase letters, numbers and dashes.',
@@ -367,7 +373,16 @@ const PLAIN_ISSUES: Readonly<Record<string, string>> = {
   INVALID_STUDIO_UI: 'The layout saved in this file could not be used.',
 };
 
+export function importNotices(warnings: readonly StudioImportIssue[], shown: { replacements: boolean; accounts: boolean }) {
+  return warnings.filter(issue =>
+    !(shown.replacements && issue.code === 'N8N_UNSUPPORTED_NODE') &&
+    !(shown.accounts && issue.code === 'N8N_CREDENTIALS_STRIPPED'));
+}
+
 export function describeImportIssue(issue: StudioImportIssue, severity: 'error' | 'warning'): string {
+  if (issue.code === 'OPENAPI_WARNING' && issue.message === 'no supported security scheme found; authKind defaulted to api_key') {
+    return 'The file has no supported sign-in method. The generated tools will use an API key.';
+  }
   const known = PLAIN_ISSUES[issue.code];
   if (known) return known;
   return plainImportText(
@@ -385,7 +400,7 @@ export interface ImportReachSummary {
 }
 
 function stepTitle(node: Record<string, unknown>): string {
-  return typeof node.title === 'string' && node.title.trim() ? node.title.trim() : String(node.id ?? 'Step');
+  return typeof node.title === 'string' && node.title.trim() ? node.title.trim() : stepName(String(node.id ?? 'Step'));
 }
 
 function isArchwayHost(host: string): boolean {
@@ -447,6 +462,7 @@ function graphLabel(node: Record<string, unknown>, fallback: string): string {
 
 export function buildImportGraphPreview(
   definition: StudioFlow | Record<string, unknown> | null,
+  placeholders?: ReadonlySet<string>,
 ): ImportGraphPreview | null {
   if (!definition || !isRecordValue(definition.trigger) || typeof definition.trigger.id !== 'string') return null;
   const trigger = definition.trigger;
@@ -531,7 +547,7 @@ export function buildImportGraphPreview(
   place(triggerId, trigger, 'trigger', 0);
   for (const id of placedSteps) {
     const raw = steps.get(id)!;
-    place(id, raw, isMigrationPlaceholder(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
+    place(id, raw, placeholders?.has(id) || isMigrationPlaceholder(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
   }
 
   const byId = new Map(nodes.map(node => [node.id, node]));

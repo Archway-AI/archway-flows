@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { POST as publicPost } from '../../app/api/public/[kind]/[token]/route';
-import { ConnectBindingCards } from '../../components/ConnectBindingCards';
 import { HostedChatRunner } from '../../components/HostedChatRunner';
 import { HostedFormRunner } from '../../components/HostedFormRunner';
 import { bindDialog } from '../../components/useDialogFocus';
@@ -564,10 +563,12 @@ describe('signed-only hosted triggers', () => {
 
   it('explains that a browser cannot submit instead of rendering a form or composer', () => {
     const formHtml = renderToStaticMarkup(<HostedFormRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: normalizeFormMeta(raw) as PublicFormMeta }} />);
+    expect(formHtml).toContain('This form cannot be sent from a browser.');
     expect(formHtml).toContain(FORM_SIGNATURE_REQUIRED_MESSAGE);
     expect(formHtml).not.toContain('<form');
     const chatMeta = normalizeChatMeta({ title: 'Chat', requiresSignature: true }) as PublicChatMeta;
     const chatHtml = renderToStaticMarkup(<HostedChatRunner token="tok_abcdefgh" initialLoad={{ status: 'ready', meta: chatMeta }} />);
+    expect(chatHtml).toContain('This chat cannot receive messages from a browser. It requires a signed request.');
     expect(chatHtml).toContain(CHAT_SIGNATURE_REQUIRED_MESSAGE);
     expect(chatHtml).not.toContain('<textarea');
   });
@@ -605,17 +606,7 @@ describe('Connect binding duplicate slugs', () => {
     expect(putBinding).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the duplicate slug error inline next to the slug field', () => {
-    const html = renderToStaticMarkup(
-      <ConnectBindingCards
-        client={createWave5bClient({ fetch: vi.fn() as unknown as typeof fetch })}
-        initialBindings={[BINDING]}
-        initialEditor={{ mode: 'add', draft: DRAFT, errors: { profileSlug: DUPLICATE_SLUG_MESSAGE } }}
-      />,
-    );
-    expect(html).toContain('aria-describedby="w5b-binding-slug-error"');
-    expect(html).toContain(`id="w5b-binding-slug-error" class="w5b-error" role="alert">${DUPLICATE_SLUG_MESSAGE}`);
-  });
+
 });
 
 describe('hosted form and chat announcements', () => {
@@ -733,4 +724,30 @@ describe('customer retry, focus and expiry handling', () => {
     const studioCss = readFileSync(`${root}studio.css`, 'utf8');
     expect(studioCss).toMatch(/^\.w5b-visually-hidden \{\n  position: absolute;/m);
   });
+});
+
+it('stops a superseded public read when the caller cancels it', async () => {
+  for (const method of ['loadPublicForm', 'loadPublicChat'] as const) {
+    const controller = new AbortController();
+    let signal: AbortSignal | null | undefined;
+    const api = createWave5bClient({ fetch: async (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>(() => {});
+    } });
+    const result = api[method]('tok_abcdefgh', controller.signal);
+    expect(signal?.aborted).toBe(false);
+    controller.abort();
+    expect(signal?.aborted).toBe(true);
+    expect(await result).toEqual({ status: 'retry' });
+  }
+});
+
+it('limits public metadata reads at the upstream proxy', async () => {
+  const deadline = vi.spyOn(AbortSignal, 'timeout');
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })));
+  try {
+    const handler = createPublicHandler({ env: { ARCHWAY_FLOWS_API_URL: 'https://flows.example.test' } });
+    await handler(publicRequest('tok_read0001', { method: 'GET' }), paramsOf('tok_read0001'));
+    expect(deadline).toHaveBeenCalledWith(20_000);
+  } finally { deadline.mockRestore(); vi.unstubAllGlobals(); }
 });

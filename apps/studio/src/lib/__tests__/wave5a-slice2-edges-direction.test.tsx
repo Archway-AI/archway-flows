@@ -294,15 +294,16 @@ describe('Wave 5A slice 2 layout metrics', () => {
     }
   });
 
-  it('treats a missing or unknown ui.direction as left to right for every saved flow', () => {
-    expect(normalizeFlowDirection(undefined)).toBe('right');
-    expect(normalizeFlowDirection('sideways')).toBe('right');
+  it('treats a missing or unknown ui.direction as top to bottom for every saved flow', () => {
+    expect(normalizeFlowDirection(undefined)).toBe('down');
+    expect(normalizeFlowDirection('sideways')).toBe('down');
     expect(normalizeFlowDirection('down')).toBe('down');
-    expect(resolveFlowDirection(flowOf([], []))).toBe('right');
-    expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'sideways' } }))).toBe('right');
-    expect(resolveFlowDirection(flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } }))).toBe('right');
+    expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'right' } }))).toBe('right');
+    expect(resolveFlowDirection(flowOf([], []))).toBe('down');
+    expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'sideways' } }))).toBe('down');
+    expect(resolveFlowDirection(flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } }))).toBe('down');
     expect(resolveFlowDirection(flowOf([], [], { ui: { direction: 'down', positions: { start: { x: 0, y: 0 } } } }))).toBe('down');
-    expect(readPreferredFlowDirection()).toBe('right');
+    expect(readPreferredFlowDirection()).toBe('down');
   });
 
   describe('with a remembered top to bottom preference', () => {
@@ -314,11 +315,11 @@ describe('Wave 5A slice 2 layout metrics', () => {
       vi.stubGlobal('window', { localStorage: { getItem: () => value, setItem: () => undefined } });
     };
 
-    it('stamps the remembered direction on a brand-new flow only', () => {
+    it('defaults to top to bottom on a brand-new flow only', () => {
       stubPreference('down');
       const fresh = flowOf([{ id: 'tag', type: 'transform' }], [['start', 'out', 'tag']]);
       expect(readPreferredFlowDirection()).toBe('down');
-      expect(resolveFlowDirection(fresh)).toBe('right');
+      expect(resolveFlowDirection(fresh)).toBe('down');
       expect(stampNewFlowDirection(fresh).ui?.direction).toBe('down');
       expect(stampNewFlowDirection(fresh, 'right').ui?.direction).toBe('right');
       const saved = flowOf([], [], { ui: { positions: { start: { x: 0, y: 0 } } } });
@@ -333,21 +334,24 @@ describe('Wave 5A slice 2 layout metrics', () => {
         [{ id: 'step_a', type: 'transform' }, { id: 'step_b', type: 'transform' }],
         [['start', 'out', 'step_a'], ['step_a', 'out', 'step_b']],
       );
-      expect(resolveFlowDirection(saved)).toBe('right');
-      expect(flowToReactFlow(saved).nodes.map(node => node.position)).toEqual(Object.values(layoutFlow(saved, 'right')));
+      expect(resolveFlowDirection(saved)).toBe('down');
+      expect(flowToReactFlow(saved).nodes.map(node => node.position)).toEqual(Object.values(layoutFlow(saved, 'down')));
       const tidied = applyAutoLayoutToFlow(saved);
-      expect(tidied.ui?.positions).toEqual(layoutFlow(saved, 'right'));
-      expect(tidied.ui?.direction).toBeUndefined();
+      expect(tidied.ui?.positions).toEqual(layoutFlow(saved, 'down'));
+      expect(tidied.ui?.direction).toBe('down');
       const inserted = insertNodeIntoFlow(saved, { id: 'step_c', type: 'transform' }, { source: { nodeId: 'step_b', port: 'out' } });
-      expect(inserted.flow.ui?.direction).toBeUndefined();
-      expect(inserted.flow.ui?.positions?.step_c).toEqual(layoutFlow(inserted.flow, 'right').step_c);
-      for (const { slug, flow } of templates) expect(resolveFlowDirection(flow), slug).toBe('right');
+      expect(inserted.flow.ui?.direction).toBe('down');
+      expect(inserted.flow.ui?.positions?.step_c).toEqual(layoutFlow(inserted.flow, 'down').step_c);
+      for (const { slug, flow } of templates) expect(resolveFlowDirection(flow), slug).toBe('down');
     });
 
     it('stamps ui.direction when a data source creates a new flow, and not when it saves one', async () => {
       stubPreference('down');
       const source = createStandaloneDataSource();
       const draft = { ...flowOf([{ id: 'done', type: 'noop', title: 'Done' }], [['start', 'out', 'done']]), slug: 'brand-new-flow', tenant: { connectProfileSlug: 'default' } };
+      stubPreference('right');
+      const copy = await source.createFlowFromTemplate!(templates[0]!.slug, 'template-copy', 'Template copy');
+      expect(copy.ui?.direction).toBe('down');
       const created = await source.createNewFlow!(draft);
       expect(created.ui?.direction).toBe('down');
       expect((await source.getFlow('brand-new-flow')).ui?.direction).toBe('down');
@@ -665,7 +669,7 @@ describe('Wave 5A slice 2 + insertion', () => {
     const arranged: StudioFlow = {
       ...chain,
       nodes: [...chain.nodes, { id: 'side_note', type: 'connect_tool', tool: 'slack.post_message' }],
-      ui: { positions: { start: { x: 0, y: 0 }, step_a: { x: 200, y: 16 }, step_b: { x: 400, y: 0 }, step_c: { x: 600, y: 40 }, side_note: { x: 400, y: 400 } } },
+      ui: { direction: 'right', positions: { start: { x: 0, y: 0 }, step_a: { x: 200, y: 16 }, step_b: { x: 400, y: 0 }, step_c: { x: 600, y: 40 }, side_note: { x: 400, y: 400 } } },
     };
     const result = insertNodeIntoFlow(arranged, { id: 'new_step', type: 'transform' }, { source: { nodeId: 'step_a', port: 'out', target: 'step_b' } });
     const positions = result.flow.ui!.positions!;
@@ -702,7 +706,7 @@ describe('Wave 5A slice 2 + insertion', () => {
     const blocked: StudioFlow = {
       ...chain,
       nodes: [...chain.nodes, { id: 'blocker', type: 'connect_tool', tool: 'slack.post_message' }],
-      ui: { positions: { start: { x: 0, y: 0 }, step_a: { x: 200, y: 0 }, step_b: { x: 400, y: 0 }, step_c: { x: 600, y: 0 }, blocker: { x: 740, y: 0 } } },
+      ui: { direction: 'right', positions: { start: { x: 0, y: 0 }, step_a: { x: 200, y: 0 }, step_b: { x: 400, y: 0 }, step_c: { x: 600, y: 0 }, blocker: { x: 740, y: 0 } } },
     };
     const result = insertNodeIntoFlow(blocked, { id: 'new_step', type: 'transform' }, { source: { nodeId: 'step_a', port: 'out', target: 'step_b' } });
     const positions = result.flow.ui!.positions!;
@@ -816,7 +820,7 @@ describe('Wave 5A slice 2 steps in both directions', () => {
     expect(words).toContain('width: 190px');
     expect(words).toContain('top: 50%');
     expect(words).toContain('transform: translateY(-50%)');
-    expect(cssRule('.studio-step-words')).toContain('background-color: var(--ds-subtle)');
+    expect(cssRule('.studio-step-words')).toContain('background-color: var(--ds-card)');
     expect(cssRule('.studio-flow-node')).toContain('width: 72px');
   });
 
@@ -927,7 +931,7 @@ describe('Wave 5A slice 2 steps in both directions', () => {
   });
 });
 
-describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
+describe('Wave 5A slice 2 direction switch, snap and Arrange', () => {
   const arranged: StudioFlow = {
     ...approvalFlow,
     ui: {
@@ -992,14 +996,32 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
     expect(canvasSource).toMatch(/snapToGrid\n\s*snapGrid=\{CANVAS_SNAP_GRID\}/);
   });
 
+  it('keeps legacy coordinates on open and when saving a single drag', () => {
+    const original = flowOf([{ id: 'end', type: 'noop' }], [['start', 'out', 'end']], {
+      ui: { positions: { start: { x: 300.25, y: 40 }, end: { x: 1200, y: 40 } } },
+    });
+    const before = structuredClone(original);
+    const { nodes, edges } = flowToReactFlow(original);
+    expect(nodes.map(node => node.position)).toEqual([{ x: 300.25, y: 40 }, { x: 1200, y: 40 }]);
+    nodes[1]!.position = { x: 900, y: 88 };
+    const saved = reactFlowToFlow(nodes, edges, original, { persistPositions: true, direction: resolveFlowDirection(original) });
+    expect(saved.ui?.direction).toBeUndefined();
+    expect(saved.ui?.positions).toEqual({ start: { x: 300.25, y: 40 }, end: { x: 900, y: 88 } });
+    expect(applyAutoLayoutToFlow(original).ui?.positions).toEqual(layoutFlow(original, 'down'));
+    expect(original).toEqual(before);
+    const horizontal = { ...original, ui: { ...original.ui, direction: 'right' as const } };
+    expect(flowToReactFlow(horizontal).nodes[1]!.position).toEqual(original.ui!.positions!.end);
+  });
+
   it('opens saved positions untouched and unsaved-free in both directions', () => {
     for (const { slug, flow } of templates) {
       const before = structuredClone(flow);
-      expect(resolveFlowDirection(flow), slug).toBe('right');
+      expect(resolveFlowDirection(flow), slug).toBe('down');
       for (const direction of DIRECTIONS) {
-        const { nodes, edges } = flowToReactFlow(flow, { direction });
+        const directed = { ...flow, ui: { ...flow.ui, direction } };
+        const { nodes, edges } = flowToReactFlow(directed, { direction });
         for (const node of nodes.filter(entry => entry.data.kind !== 'note')) expect(node.position, `${slug}:${node.id}`).toEqual(flow.ui!.positions![node.id]);
-        expect(reactFlowToFlow(nodes, edges, flow)).toEqual(before);
+        expect(reactFlowToFlow(nodes, edges, directed)).toEqual(directed);
       }
       expect(flow).toEqual(before);
     }
@@ -1014,12 +1036,12 @@ describe('Wave 5A slice 2 direction switch, snap and Tidy up', () => {
     expect(canvasSource).toContain('reactFlowToFlow(nextNodes, edges, flow, { persistPositions: true, direction })');
   });
 
-  it('wires Tidy up to arrange the flow in its direction in one undo step', () => {
+  it('wires Arrange to arrange the flow in its direction in one undo step', () => {
     const down = { ...arranged, ui: { ...arranged.ui, direction: 'down' } };
     const tidied = applyAutoLayoutToFlow(down);
     expect(tidied.ui?.positions).toEqual(layoutFlow(down, 'down'));
     expect(tidied.ui?.notes).toEqual(arranged.ui?.notes);
-    expect(workspaceSource).toContain("{ label: 'Tidy up', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled,");
+    expect(workspaceSource).toContain("{ label: 'Arrange', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled,");
     expect(workspaceSource).toMatch(/function handleAutoLayout\(\) \{\s*if \(!editable\) return;\s*if \(jsonDirtyRef\.current\) \{\s*setErrorMessage\(JSON_BLOCK_MESSAGE\);\s*return;\s*\}\s*commitFlow\(applyAutoLayoutToFlow\(flow\)\);/);
   });
 });
@@ -1051,7 +1073,7 @@ describe('Wave 5A slice 2 keyboard order', () => {
 
 describe('Wave 5A slice 2 design notes', () => {
   it('documents the slice in DESIGN.md', () => {
-    for (const phrase of ['ui.direction', 'Tidy up', 'Ends here', 'Declined or no answer', 'snapGrid', '8 px corner radius', 'Remove line', 'No dots stand along the edge of a step', 'never up or to the left', '"Anything else" comes last', 'every open end with its "Ends here"', 'returns the focus to that `+`', 'never covers Start']) {
+    for (const phrase of ['ui.direction', 'Arrange', 'Ends here', 'Declined or no answer', 'snapGrid', '8 px corner radius', 'Remove line', 'No dots stand along the edge of a step', 'never up or to the left', '"Anything else" comes last', 'every open end with its "Ends here"', 'returns the focus to that `+`', 'never covers Start']) {
       expect(designDoc, phrase).toContain(phrase);
     }
   });
@@ -1311,6 +1333,7 @@ describe('Wave 5A slice 2 picker heading', () => {
   );
 
   it('names where the step goes in the heading', () => {
+    expect(buildInsertAfterLabel(titled, { nodeId: 'removed_step_123', port: 'out' })).toBe('After removed step');
     expect(buildInsertAfterLabel(titled, { nodeId: 'check_total', port: 'true' })).toBe('After Total is over 500, Yes');
     expect(buildInsertAfterLabel(titled, { nodeId: 'ask_owner', port: 'rejected', ports: ['rejected', 'expired'] })).toBe('After Ask the owner, Declined or no answer');
     expect(buildInsertAfterLabel(titled, { nodeId: 'start', port: 'out' })).toBe('After Started by hand');
@@ -1319,7 +1342,8 @@ describe('Wave 5A slice 2 picker heading', () => {
     expect(resolvePickerHeading({ searching: true, insertAfterLabel: 'After X' })).toBe('Search results');
     expect(resolvePickerHeading({ searching: false, categoryTitle: 'Flow', insertAfterLabel: 'After X' })).toBe('Flow');
     const html = renderToStaticMarkup(<NodePalette items={[]} onAdd={() => undefined} onClose={() => undefined} insertAfterLabel="After Total is over 500, Yes" />);
-    expect(html).toContain('<h2>After Total is over 500, Yes</h2>');
+    expect(html).toContain('<h2>What happens next?</h2>');
+    expect(html).toContain('After Total is over 500, Yes');
     expect(workspaceSource).toContain('const pendingSourceLabel = pendingSource ? buildInsertAfterLabel(flow, pendingSource) : undefined;');
   });
 });
@@ -1703,7 +1727,7 @@ describe('Wave 5A slice 2 direction message placement', () => {
   it('sits at the top center edge and the fit after a switch leaves room so it never covers Start', () => {
     expect(TOAST_CLEARANCE).toBeGreaterThanOrEqual(TOAST_TOP_OFFSET + TOAST_HEIGHT);
     expect(canvasSource).toContain('<Panel position="top-center" className="studio-canvas-toast nokey" role="status" aria-live="polite" style={{ marginTop: TOAST_TOP_OFFSET }}>');
-    expect(canvasSource).toContain('fitFlow({ animate: true, withToast: true });');
+    expect(canvasSource).toContain('fitViewport({ animate: true, withToast: true });');
     for (const size of [{ width: 1440, height: 900 }, { width: 1024, height: 640 }]) {
       expect(resolveFitPadding(size, true).top).toBeGreaterThanOrEqual(TOAST_CLEARANCE);
       for (const { slug, flow } of templates) {
@@ -1717,4 +1741,21 @@ describe('Wave 5A slice 2 direction message placement', () => {
       }
     }
   });
+});
+
+it('draws legacy lines along the majority of connected steps without storing a direction', async () => {
+  const { canvasDirection } = await import('../edge-layout');
+  const template = templates[0]!.flow;
+  const before = structuredClone(template);
+  expect(canvasDirection(template)).toBe('right');
+  expect(template).toEqual(before);
+  const flow = flowOf([{ id: 'fork', type: 'branch' }, { id: 'yes', type: 'noop' }, { id: 'no', type: 'noop' }],
+    [['start', 'out', 'fork'], ['fork', 'true', 'yes'], ['fork', 'false', 'no']]);
+  flow.ui = { positions: { start: { x: 0, y: 0 }, fork: { x: 0, y: 300 }, yes: { x: 80, y: 600 }, no: { x: -80, y: 600 } } };
+  expect(canvasDirection(flow)).toBe('down');
+  flow.ui.positions = { ...flow.ui.positions, yes: { x: 300, y: 420 }, no: { x: 300, y: 180 } };
+  expect(canvasDirection(flow)).toBe('right');
+  expect(flow.ui.direction).toBeUndefined();
+  flow.ui.direction = 'down';
+  expect(canvasDirection(flow)).toBe('down');
 });

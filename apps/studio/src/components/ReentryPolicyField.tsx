@@ -1,5 +1,8 @@
 'use client';
 
+import { RadioGroup } from '@archwayai/ui/ui';
+import { EditorSelect } from './EditorSelect';
+
 import {
   applyReentryPolicy,
   COOLDOWN_UNITS,
@@ -52,30 +55,25 @@ export function ReentryPolicyField({
   };
 
   return (
-    <fieldset className="studio-field studio-reentry">
-      <legend className="studio-field-label">{REENTRY_HEADING}</legend>
-      <label className="studio-radio-row">
-        <input type="radio" name={name} checked={choice === 'always'} disabled={disabled} onChange={() => choose('always')} />
-        <span>Every time</span>
-      </label>
-      <label className="studio-radio-row">
-        <input type="radio" name={name} checked={choice === 'once'} disabled={disabled} onChange={() => choose('once')} />
-        <span>Only once</span>
-      </label>
-      <div className="studio-radio-row">
-        <label className="studio-radio-row">
-          <input
-            type="radio"
-            name={name}
-            checked={choice === 'cooldown'}
-            disabled={disabled}
-            onChange={() => {
-              const restored = restoreCooldownInput({ amount, unit }, null);
-              commitCooldown(restored.amount, restored.unit);
-            }}
-          />
-          <span>Again after</span>
-        </label>
+    <div className="studio-field studio-reentry">
+      <RadioGroup
+        legend={REENTRY_HEADING}
+        name={name}
+        disabled={disabled}
+        value={choice}
+        options={[
+          { value: 'always', label: 'Every time' },
+          { value: 'once', label: 'Only once' },
+          { value: 'cooldown', label: 'Again after' },
+        ]}
+        onValueChange={next => {
+          if (next === 'always' || next === 'once') return choose(next);
+          const restored = restoreCooldownInput({ amount, unit }, null);
+          commitCooldown(restored.amount, restored.unit);
+        }}
+      />
+      <div hidden={choice !== 'cooldown'} className={choice === 'cooldown' ? 'grid grid-cols-2 gap-2' : 'hidden'}>
+        <label className="studio-field"><span className="studio-field-label">Amount</span>
         <input
           className="studio-input studio-reentry-amount"
           type="number"
@@ -88,26 +86,27 @@ export function ReentryPolicyField({
           value={amount}
           onChange={event => commitCooldown(event.target.value, unit)}
         />
-        <select
-          className="studio-input studio-reentry-unit"
+        </label>
+        <label className="studio-field"><span className="studio-field-label">Unit of time</span>
+        <EditorSelect
           aria-label="Unit of time"
           disabled={disabled || choice !== 'cooldown'}
           value={unit}
-          onChange={event => commitCooldown(amount, event.target.value as CooldownUnit)}
-        >
-          {COOLDOWN_UNITS.map(option => (
-            <option key={option} value={option}>
-              {cooldownUnitLabel(option, amount)}
-            </option>
-          ))}
-        </select>
+          onValueChange={selected => commitCooldown(amount, selected as CooldownUnit)}
+          options={[
+            ...COOLDOWN_UNITS.map(option => (
+            { value: option, label: cooldownUnitLabel(option, amount).replace(/^./, first => first.toUpperCase()) }
+          )),
+          ]}
+        />
+        </label>
       </div>
       {error && (
         <p className="studio-field-error" role="alert">
           {error}
         </p>
       )}
-      <p className="studio-help">{REENTRY_SAME_EXPLANATION}</p>
-    </fieldset>
+      <p className="studio-help">{choice === 'cooldown' && 'From 1 minute to 365 days. '}{REENTRY_SAME_EXPLANATION}</p>
+    </div>
   );
 }
