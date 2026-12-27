@@ -82,3 +82,9 @@ Studio lists **Check consolidation status** and **Check consolidation status in 
 Through Connect, select `archway-subscriptions__subscriptions_consolidation_status`. Pass only the server-issued operation ID, for example `{"operationId":"01950000-0000-7000-8000-000000000034"}`. Never provide tenant, approval or payment details.
 
 The result may be `reserved`, `review_required`, `withdrawn`, `unchanged` or `contracts_combined`. For an unresolved or unavailable result, stop and ask the owner to review it. Every result keeps `retryAllowed` false and `renewals` at `not_assessed`. No outcome confirms payment or delivery, authorizes a retry or changes a subscription.
+
+### Gift checkout decisions
+
+Run `--reports-postgres` against Subscriptions with the optional gift reader and Connect with the named reports policy. The fixture uses the real gift decision writer to record a request in November and a handoff four seconds into December. The November report must count one handoff and leave payment unverified. The second tenant must see an empty report requiring review.
+
+The fixture compares both discovery descriptors with the extension registry. Removing the reader, server policy, principal grant or tenant viewer grant must suppress discovery and prevent dispatch. Invalid input, an audit failure and a revoked grant must withhold results. This test does not open checkout, collect money or connect to a hosted tenant.

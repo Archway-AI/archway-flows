@@ -58,7 +58,7 @@ describe('App steps', () => {
   it('counts events, lookups and actions for each app and leaves pickers out', () => {
     expect(apps.map(app => `${app.name}: ${stepSummary(app.steps)}`)).toEqual([
       'Commerce: 7 events, 6 lookups, 2 actions',
-      'Subscriptions: 6 events, 19 lookups, 4 actions',
+      'Subscriptions: 6 events, 21 lookups, 4 actions',
       'Reviews: 5 events, 4 lookups, 2 actions',
       'Campaigns: 5 events, 4 lookups, 5 actions',
       'Convert: 5 events, 4 lookups, 3 actions',
@@ -87,6 +87,10 @@ describe('App steps', () => {
       'Check consolidation status', 'Check consolidation status in Connect',
     ]]]);
     expect(found('consolidation', 'action')).toEqual([]);
+    expect(found('gift checkout decisions', 'lookup')).toEqual([['Subscriptions', [
+      'Review gift checkout decisions', 'Review gift checkout decisions in Connect',
+    ]]]);
+    expect(found('gift checkout', 'action')).toEqual([]);
     expect(found('no such thing')).toEqual([]);
   });
 

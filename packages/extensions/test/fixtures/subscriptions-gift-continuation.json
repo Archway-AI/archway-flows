@@ -1,0 +1,123 @@
+{
+  "name": "subscriptions_gift_continuation",
+  "title": "Review gift checkout decisions",
+  "description": "Count decisions on gift continuation offers reviewed in a completed UTC month. The cutoff includes ten more minutes. Missing decisions or unconfirmed requests require review. Handoffs do not prove payment or authorize a retry.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "month": {
+        "type": "string",
+        "minLength": 7,
+        "maxLength": 7,
+        "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+      }
+    },
+    "required": [
+      "month"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "as_of": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "month": {
+        "type": "string",
+        "minLength": 7,
+        "maxLength": 7,
+        "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
+      },
+      "coverage": {
+        "type": "string",
+        "const": "decisions_only"
+      },
+      "evidence_end_exclusive": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "has_evidence": {
+        "type": "boolean"
+      },
+      "review_required": {
+        "type": "boolean"
+      },
+      "payments_verified": {
+        "type": "boolean",
+        "const": false
+      },
+      "distinct_gifts": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "decision_reviews": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "gifts_requested": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "requests": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "withdrawn_before_request": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "withdrawn_after_request": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "gifts_handed_off": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "handoffs": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      },
+      "unconfirmed": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 50000
+      }
+    },
+    "required": [
+      "as_of",
+      "month",
+      "coverage",
+      "evidence_end_exclusive",
+      "has_evidence",
+      "review_required",
+      "payments_verified",
+      "distinct_gifts",
+      "decision_reviews",
+      "gifts_requested",
+      "requests",
+      "withdrawn_before_request",
+      "withdrawn_after_request",
+      "gifts_handed_off",
+      "handoffs",
+      "unconfirmed"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": true
+  }
+}
