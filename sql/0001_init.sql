@@ -156,11 +156,29 @@ BEGIN
         AND permissive = 'PERMISSIVE'
         AND roles = ARRAY['public']::name[]
         AND cmd = 'ALL'
-        AND qual = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
-        AND with_check = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
+        AND (
+          (
+            qual = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
+            AND with_check = '(org_id = NULLIF(btrim(current_setting(''app.org_id''::text, true)), ''''::text))'
+          )
+          OR (
+            qual IN (
+              '(org_id = ( SELECT public.archway_org_id() AS archway_org_id))',
+              '(org_id = ( SELECT archway_org_id() AS archway_org_id))'
+            )
+            AND with_check IN (
+              '(org_id = ( SELECT public.archway_org_id() AS archway_org_id))',
+              '(org_id = ( SELECT archway_org_id() AS archway_org_id))'
+            )
+          )
+        )
     ) THEN
       EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON public.%I', table_name);
-      EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);
+      IF pg_catalog.to_regprocedure('public.archway_org_id()') IS NOT NULL THEN
+        EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = (SELECT public.archway_org_id())) WITH CHECK (org_id = (SELECT public.archway_org_id()))', table_name);
+      ELSE
+        EXECUTE format('CREATE POLICY tenant_isolation ON public.%I USING (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), '''')) WITH CHECK (org_id = NULLIF(btrim(current_setting(''app.org_id'', true)), ''''))', table_name);
+      END IF;
     END IF;
   END LOOP;
 END $$;

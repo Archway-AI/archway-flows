@@ -31,7 +31,7 @@ bash scripts/verify-phase4.sh
 
 All contributions are licensed under the [Apache License 2.0](./LICENSE). Runtime and build dependencies must remain Apache-2.0 compatible (verified by `scripts/check-invariants.mjs` and `cargo deny`). Do not introduce AGPL, GPL, SSPL, or Sustainable Use License dependencies, and do not add `ee/` or `enterprise/` directories.
 
-1. **Tenant isolation first:** Every new Postgres table must define an `org_id` regex `CHECK`, `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, the exact `tenant_isolation` policy, and explicit grants in `sql/setup-app-role.sql`.
+1. **Tenant isolation first:** Every new Postgres table must define an `org_id` regex `CHECK`, `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, the canonical `tenant_isolation` policy scoped to `(SELECT public.archway_org_id())`, a `COMMENT ON TABLE`, an entry in `sql/migrations.json`, and explicit grants in `sql/setup-app-role.sql`.
 2. **Temporal workflow determinism:** Keep workflow execution strictly deterministic. All I/O, wall-clock lookups, random IDs, and secret resolution belong in activities or control-plane handlers.
 3. **No raw secrets in definitions or logs:** Never commit live credentials, and ensure new ingress or mutation routes run `scanRawSecrets` before persistence.
 4. **Rust and TypeScript parity:** Changes to Flow IR validation, filter evaluation, or `$expr` semantics must pass both `crates/flows-kernel` tests and `packages/kernel-wasm` parity tests.

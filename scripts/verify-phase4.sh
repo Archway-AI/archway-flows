@@ -26,6 +26,8 @@ for required_file in \
   sql/0009_enc_kv_webhook_secret_ref.sql \
   sql/0010_harden_definer_search_path_and_temp.sql \
   sql/0011_table_comments.sql \
+  sql/0012_rls_org_helper.sql \
+  sql/migrations.json \
   sql/schema.sql \
   sql/setup-backup-role.sql \
   docs/database.md \
@@ -66,10 +68,27 @@ import {
   scanRawSecrets,
   simulateFlowDryRun,
 } from "./packages/config/dist/index.js";
+import {
+  getConcurrentIndexNames,
+  getConcurrentMigrations,
+  getTransactionalMigrations,
+  loadMigrationsManifest,
+} from "./packages/db/dist/index.js";
 import { FLOWS_CONSOLE_APP_MANIFEST } from "./packages/extensions/dist/index.js";
 import { initKernel } from "./packages/kernel-wasm/dist/index.js";
 
 const wasmKernel = await initKernel();
+
+// 0. Validate unified sql/migrations.json manifest parity across sql/*.sql and compose.quickstart.yml
+const dbManifest = loadMigrationsManifest();
+const diskSqlMigrations = fs.readdirSync("sql").filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
+const manifestFiles = dbManifest.migrations.map((m) => m.file);
+assert.deepEqual([...manifestFiles].sort(), diskSqlMigrations, "sql/migrations.json must cover every sql/NNNN_*.sql file");
+assert.ok(getTransactionalMigrations(dbManifest).some((m) => m.file === "0012_rls_org_helper.sql"));
+assert.equal(getConcurrentMigrations(dbManifest).length, 3);
+assert.equal(getConcurrentIndexNames(dbManifest).length, 11);
+const composeManifestCheck = fs.readFileSync("compose.quickstart.yml", "utf8");
+assert.ok(composeManifestCheck.includes("/sql/migrations.json"), "compose.quickstart.yml must load /sql/migrations.json");
 
 // 1. Validate console-app.manifest.json matches exported TS manifest exactly
 const consoleManifest = JSON.parse(fs.readFileSync("console-app.manifest.json", "utf8"));

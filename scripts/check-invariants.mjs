@@ -132,31 +132,63 @@ function extractSearchPathTokens(stmt) {
 export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql')) {
   const errors = [];
   const files = readdirSync(sqlDir).filter(f => f.endsWith('.sql') && f !== 'schema.sql').sort();
-  const combined = files.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
   const tables = new Set();
-  for (const match of combined.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z0-9_]+)/gi)) {
-    tables.add(match[1]);
+  const enabledTables = new Set();
+  const forcedTables = new Set();
+  const policyKind = new Map();
+
+  for (const file of files) {
+    if (file === 'setup-app-role.sql' || file === 'setup-backup-role.sql') continue;
+    const text = readFileSync(path.join(sqlDir, file), 'utf8');
+    for (const match of text.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z0-9_]+)/gi)) {
+      tables.add(match[1]);
+    }
+    for (const match of text.matchAll(/ARRAY\[([^\]]+)\]/g)) {
+      const blockStart = Math.max(0, match.index - 200);
+      const blockEnd = Math.min(text.length, match.index + 3200);
+      const around = text.slice(blockStart, blockEnd);
+      const names = [...match[1].matchAll(/'([a-z0-9_]+)'/g)].map(m => m[1]);
+      if (/ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(around)) {
+        for (const name of names) enabledTables.add(name);
+      }
+      if (/FORCE\s+ROW\s+LEVEL\s+SECURITY/i.test(around)) {
+        for (const name of names) forcedTables.add(name);
+      }
+      const hasLegacyPolicy = /CREATE\s+POLICY\s+[^;]{0,300}current_setting\(''?app\.org_id''?,\s*true\)/i.test(around);
+      const hasHelperPolicy = /CREATE\s+POLICY\s+[^;]{0,300}\(\s*SELECT\s+(?:public\.)?archway_org_id\(\)\s*\)/i.test(around);
+      if (hasLegacyPolicy) {
+        for (const name of names) policyKind.set(name, 'legacy_current_setting');
+      } else if (hasHelperPolicy) {
+        for (const name of names) policyKind.set(name, 'archway_org_id');
+      }
+    }
+    for (const match of text.matchAll(/ALTER\s+TABLE\s+(?:public\.)?([a-z0-9_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi)) {
+      enabledTables.add(match[1]);
+    }
+    for (const match of text.matchAll(/ALTER\s+TABLE\s+(?:public\.)?([a-z0-9_]+)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY/gi)) {
+      forcedTables.add(match[1]);
+    }
+    for (const match of text.matchAll(/CREATE\s+POLICY\s+\S+\s+ON\s+(?:public\.)?([a-z0-9_]+)([\s\S]{0,400});/gi)) {
+      const table = match[1];
+      const body = match[2];
+      if (/\(\s*SELECT\s+(?:public\.)?archway_org_id\(\)\s*\)/i.test(body) && !/current_setting\(/i.test(body)) {
+        policyKind.set(table, 'archway_org_id');
+      } else if (/current_setting\(\s*''?app\.org_id''?\s*,\s*true\s*\)/i.test(body)) {
+        policyKind.set(table, 'legacy_current_setting');
+      }
+    }
   }
   if (tables.size === 0) errors.push('[sql-rls] No SQL tables found in sql/*.sql.');
 
-  const rlsLoopTables = new Set();
-  for (const match of combined.matchAll(/ARRAY\[([^\]]+)\]/g)) {
-    const blockStart = Math.max(0, match.index - 200);
-    const blockEnd = Math.min(combined.length, match.index + 2400);
-    const around = combined.slice(blockStart, blockEnd);
-    if (/FORCE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) && /ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) && /current_setting\(''app\.org_id'',\s*true\)|current_setting\('app\.org_id',\s*true\)/i.test(around)) {
-      for (const name of match[1].matchAll(/'([a-z0-9_]+)'/g)) rlsLoopTables.add(name[1]);
-    }
-  }
-
   for (const table of tables) {
-    if (rlsLoopTables.has(table)) continue;
-    const escaped = table.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const hasEnable = new RegExp(`ALTER\\s+TABLE\\s+(?:public\\.)?${escaped}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i').test(combined);
-    const hasForce = new RegExp(`ALTER\\s+TABLE\\s+(?:public\\.)?${escaped}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i').test(combined);
-    const hasPolicy = new RegExp(`CREATE\\s+POLICY\\s+\\S+\\s+ON\\s+(?:public\\.)?${escaped}[\\s\\S]{0,300}current_setting\\('app\\.org_id',\\s*true\\)`, 'i').test(combined);
-    if (!hasEnable || !hasForce || !hasPolicy) {
-      errors.push(`[sql-rls] Table public.${table} lacks ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY, or a tenant_isolation policy scoped to current_setting('app.org_id', true). Add it to the RLS loop or an explicit ALTER TABLE/CREATE POLICY block in sql/*.sql.`);
+    const hasEnable = enabledTables.has(table);
+    const hasForce = forcedTables.has(table);
+    const kind = policyKind.get(table);
+    if (hasEnable && hasForce && kind === 'archway_org_id') continue;
+    if (hasEnable && hasForce && kind === 'legacy_current_setting') {
+      errors.push(`[sql-rls] Table public.${table} still uses raw current_setting('app.org_id', true) instead of canonical (SELECT public.archway_org_id()). Upgrade its tenant_isolation policy to (SELECT public.archway_org_id()).`);
+    } else {
+      errors.push(`[sql-rls] Table public.${table} lacks ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY, or a canonical tenant_isolation policy scoped to (SELECT public.archway_org_id()). Add it to the RLS loop or an explicit ALTER TABLE/CREATE POLICY block in sql/*.sql.`);
     }
   }
 
@@ -172,6 +204,10 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     const revokesRoleTemp = /REVOKE\s+TEMPORARY\s+ON\s+DATABASE\b[^\n;]*\bFROM\b[^\n;]*(?:%I|flows_app)\b/i.test(setupSql);
     if (!revokesPublicTemp || !revokesRoleTemp) {
       errors.push('[sql-role] sql/setup-app-role.sql must revoke TEMPORARY ON DATABASE from PUBLIC and the runtime application role.');
+    }
+    const grantsHelper = /GRANT\s+EXECUTE\s+ON\s+FUNCTION\s+public\.archway_org_id\(\)\s+TO\s+(?:%I|flows_app)\b/i.test(setupSql);
+    if (!grantsHelper) {
+      errors.push('[sql-role] sql/setup-app-role.sql must grant EXECUTE ON FUNCTION public.archway_org_id() to the runtime application role.');
     }
   }
 
@@ -189,6 +225,8 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
         functions.set(key, {
           file,
           securityDefiner: /\bSECURITY\s+DEFINER\b/i.test(rest),
+          stable: /\bSTABLE\b/i.test(rest),
+          parallelRestricted: /\bPARALLEL\s+RESTRICTED\b/i.test(rest),
           searchPath: extractSearchPathTokens(rest),
           revokedFromPublic: prev?.revokedFromPublic ?? false,
         });
@@ -198,9 +236,13 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
       if (alterMatch) {
         const key = normalizeSqlFunctionKey(alterMatch[1], alterMatch[2]);
         const rest = alterMatch[3];
-        const entry = functions.get(key) ?? { file, securityDefiner: false, searchPath: null, revokedFromPublic: false };
+        const entry = functions.get(key) ?? { file, securityDefiner: false, stable: false, parallelRestricted: false, searchPath: null, revokedFromPublic: false };
         if (/\bSECURITY\s+DEFINER\b/i.test(rest)) entry.securityDefiner = true;
         if (/\bSECURITY\s+INVOKER\b/i.test(rest)) entry.securityDefiner = false;
+        if (/\bSTABLE\b/i.test(rest)) entry.stable = true;
+        if (/\b(?:VOLATILE|IMMUTABLE)\b/i.test(rest)) entry.stable = false;
+        if (/\bPARALLEL\s+RESTRICTED\b/i.test(rest)) entry.parallelRestricted = true;
+        if (/\bPARALLEL\s+(?:SAFE|UNSAFE)\b/i.test(rest)) entry.parallelRestricted = false;
         if (/\bRESET\s+(?:search_path|ALL)\b/i.test(rest)) entry.searchPath = null;
         const nextSearchPath = extractSearchPathTokens(rest);
         if (nextSearchPath !== null) entry.searchPath = nextSearchPath;
@@ -228,6 +270,17 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
       }
     }
   }
+  const helperFn = functions.get('public.archway_org_id()');
+  if (!helperFn) {
+    errors.push('[sql-rls] Missing canonical RLS helper function public.archway_org_id() in sql/*.sql.');
+  } else {
+    if (!helperFn.stable || helperFn.securityDefiner || !helperFn.parallelRestricted) {
+      errors.push(`[sql-rls] public.archway_org_id() (latest in sql/${helperFn.file}) must be STABLE SECURITY INVOKER PARALLEL RESTRICTED.`);
+    }
+    if (!helperFn.revokedFromPublic) {
+      errors.push(`[sql-rls] public.archway_org_id() (latest in sql/${helperFn.file}) must REVOKE ALL/EXECUTE FROM PUBLIC.`);
+    }
+  }
   for (const [fnSig, meta] of functions) {
     const pinned = Array.isArray(meta.searchPath)
       && meta.searchPath.length === 2
@@ -239,6 +292,69 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     }
     if (meta.securityDefiner && !meta.revokedFromPublic) {
       errors.push(`[sql-definer-acl] SECURITY DEFINER function ${fnSig} (latest in sql/${meta.file}) must REVOKE ALL/EXECUTE FROM PUBLIC.`);
+    }
+  }
+
+  const manifestPath = path.join(sqlDir, 'migrations.json');
+  const isRepoSqlDir = path.resolve(sqlDir) === path.resolve(ROOT, 'sql');
+  if (isRepoSqlDir && !existsSync(manifestPath)) {
+    errors.push('[sql-manifest] Missing sql/migrations.json unified migration manifest.');
+  } else if (existsSync(manifestPath)) {
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    } catch (err) {
+      errors.push(`[sql-manifest] Failed to parse sql/migrations.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (manifest && Array.isArray(manifest.migrations)) {
+      const diskMigrations = files.filter(f => /^\d{4}_/.test(f));
+      const declaredFiles = manifest.migrations.map(m => m.file);
+      const declaredSet = new Set(declaredFiles);
+      const diskSet = new Set(diskMigrations);
+      for (const file of diskMigrations) {
+        if (!declaredSet.has(file)) errors.push(`[sql-manifest] sql/${file} is not declared in sql/migrations.json.`);
+      }
+      for (const file of declaredFiles) {
+        if (!diskSet.has(file)) errors.push(`[sql-manifest] sql/migrations.json declares missing migration sql/${file}.`);
+      }
+      let seenConcurrent = false;
+      for (const entry of manifest.migrations) {
+        if (entry.phase === 'transactional' && seenConcurrent) {
+          errors.push(`[sql-manifest] Transactional migration ${entry.file} cannot appear after concurrent phase in sql/migrations.json.`);
+        }
+        if (entry.phase === 'concurrent') seenConcurrent = true;
+        const full = path.join(sqlDir, entry.file);
+        if (!existsSync(full)) continue;
+        const sqlText = readFileSync(full, 'utf8');
+        const concurrentMatches = [...sqlText.matchAll(/CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/gi)].map(m => m[1]);
+        if (entry.phase === 'concurrent') {
+          if (concurrentMatches.length === 0) {
+            errors.push(`[sql-manifest] Concurrent migration sql/${entry.file} contains no CREATE INDEX CONCURRENTLY IF NOT EXISTS statements.`);
+          } else if (JSON.stringify(entry.indexes ?? []) !== JSON.stringify(concurrentMatches)) {
+            errors.push(`[sql-manifest] Concurrent indexes in sql/migrations.json for ${entry.file} drifted from SQL statements.`);
+          }
+        } else if (/CREATE\s+INDEX\s+CONCURRENTLY\b/i.test(sqlText)) {
+          errors.push(`[sql-manifest] Transactional migration sql/${entry.file} contains CREATE INDEX CONCURRENTLY and must use phase "concurrent".`);
+        }
+      }
+      if (isRepoSqlDir) {
+        const composePath = path.join(ROOT, 'compose.quickstart.yml');
+        if (existsSync(composePath)) {
+          const composeText = readFileSync(composePath, 'utf8');
+          if (!composeText.includes('/sql/migrations.json') || !composeText.includes("'transactional'") || !composeText.includes("'concurrent'")) {
+            errors.push('[sql-manifest] compose.quickstart.yml must execute transactional and concurrent migrations from /sql/migrations.json.');
+          }
+        }
+        const deployReadmePath = path.join(ROOT, 'deploy/single-host/README.md');
+        if (existsSync(deployReadmePath)) {
+          const deployText = readFileSync(deployReadmePath, 'utf8');
+          for (const file of declaredFiles) {
+            if (!deployText.includes(`sql/${file}`)) {
+              errors.push(`[sql-manifest] deploy/single-host/README.md must list sql/${file}.`);
+            }
+          }
+        }
+      }
     }
   }
 

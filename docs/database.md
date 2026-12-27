@@ -31,28 +31,37 @@ Three tables (`fl_flow_versions`, `fl_config_revisions`, and `fl_audit_log`) are
 - **Breaking the circular publish dependency:** `fl_flows.active_version_id` references `fl_flow_versions (org_id, flow_id, id)` via `fl_flows_active_version_fk` declared **`DEFERRABLE INITIALLY DEFERRED`**. Publishing a flow and its initial version in one transaction can insert both rows and set `active_version_id` before commit while still rejecting dangling or cross-flow version pointers at commit time.
 - **Cross-tenant & cross-flow integrity:** Every foreign key includes `org_id` (and `flow_id` for version links on `fl_trigger_subscriptions` and `fl_runs`), guaranteeing a flow cannot point to another tenant's error handler or another flow's version.
 
-### 3. Fail-Closed `FORCE ROW LEVEL SECURITY` & Function Hardening
-- Every `fl_*` table enables `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` with a single `tenant_isolation` policy:
+### 3. Fail-Closed `FORCE ROW LEVEL SECURITY`, `public.archway_org_id()`, & Function Hardening
+- Every `fl_*` table enables `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` with a single canonical `tenant_isolation` policy (`sql/0012_rls_org_helper.sql`):
   ```sql
-  USING (org_id = NULLIF(btrim(current_setting('app.org_id', true)), ''))
-  WITH CHECK (org_id = NULLIF(btrim(current_setting('app.org_id', true)), ''))
+  USING (org_id = (SELECT public.archway_org_id()))
+  WITH CHECK (org_id = (SELECT public.archway_org_id()))
   ```
+- **`public.archway_org_id()` (`sql/0012_rls_org_helper.sql`):** Declared `LANGUAGE sql STABLE SECURITY INVOKER PARALLEL RESTRICTED SET search_path = pg_catalog, pg_temp`, returning `NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.org_id', true)), '')`. Wrapping the helper in an uncorrelated scalar subquery `(SELECT public.archway_org_id())` lets PostgreSQL 18 evaluate it as an `InitPlan` rather than once per row while remaining fail-closed (`NULL`) whenever `app.org_id` is unset or blank. `EXECUTE` is revoked from `PUBLIC` and granted strictly to the runtime application role (`flows_app`) in both `0012_rls_org_helper.sql` (for live upgrades) and `sql/setup-app-role.sql`.
+- **Bootstrap-overwrite protection:** Both `sql/0001_init.sql` and `sql/0003_phase4_quotas_audit.sql` recognize the canonical `(SELECT public.archway_org_id())` policy expression (under both default and restricted `search_path`), so re-running full bootstrap or replaying legacy scripts never downgrades canonical policies back to raw `current_setting(...)` or acquires unnecessary `ACCESS EXCLUSIVE` policy locks.
 - Application code scopes every transaction through `withOrgTx()` (`packages/db/src/index.ts`), validating `orgId` against `^[A-Za-z0-9_-]{1,128}$` before issuing transaction-local `SELECT set_config('app.org_id', $1, true)`. Unscoped queries return zero rows and writes fail with RLS errors.
 - **Narrow `SECURITY DEFINER` lookup & RPCs:** `fl_lookup_subscription_by_token_hash(text)` resolves an inbound webhook token hash to `(org_id, flow_id, subscription_id)` without exposing other tenants' rows. Quota RPCs (`fl_consume_run_quota`, `fl_record_step_usage`) verify `current_setting('app.org_id', true) = p_org_id` inside the database.
-- **Search-path & `TEMP` hardening (`0010_harden_definer_search_path_and_temp.sql`):** All four `fl_*` functions pin `SET search_path = pg_catalog, pg_temp`, revoke `EXECUTE` from `PUBLIC`, and revoke `TEMPORARY` on the database from both `PUBLIC` and `flows_app`. Both `scripts/check-invariants.mjs` and `packages/db/test/rls.test.ts` fail CI if any function drifts.
+- **Search-path & `TEMP` hardening (`0010_harden_definer_search_path_and_temp.sql`, `0012_rls_org_helper.sql`):** All five control-plane functions (`fl_lookup_subscription_by_token_hash`, `fl_reject_immutable_change`, `fl_consume_run_quota`, `fl_record_step_usage`, and `archway_org_id`) pin `SET search_path = pg_catalog, pg_temp`, revoke `EXECUTE` from `PUBLIC`, and revoke `TEMPORARY` on the database from both `PUBLIC` and `flows_app`. `scripts/check-invariants.mjs`, `packages/db/test/rls.test.ts`, and `packages/db/src/__tests__/pg-contract-gate.test.ts` fail CI if any function or policy drifts.
 
 ### 4. Least-Privilege Role Separation
-- **`sql/setup-app-role.sql` (`flows_app`):** Provisions a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` role with no role inheritance and no table ownership. Refreshes column-level and table-level grants idempotently and restricts `EXECUTE` on control-plane RPCs strictly to `flows_app`.
+- **`sql/setup-app-role.sql` (`flows_app`):** Provisions a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` role with no role inheritance and no table ownership. Refreshes column-level and table-level grants idempotently and restricts `EXECUTE` on control-plane RPCs and `public.archway_org_id()` strictly to `flows_app`. `assertNonPrivilegedRuntimeRole()` verifies role attributes, append-only revocations, quota RPCs, and `public.archway_org_id()` `EXECUTE` privilege at startup.
 - **`sql/setup-backup-role.sql` (`flows_backup`):** Provisions a dedicated `NOSUPERUSER BYPASSRLS` backup role configured with `default_transaction_read_only = on` and `pg_read_all_data` for consistent cross-tenant `pg_dump` backups across `FORCE RLS` tables.
 
-### 5. Forward-Only Migrations & Verified `sql/schema.sql`
-Migrations live under `sql/NNNN_<name>.sql` and are strictly forward-only and idempotent:
+### 5. Unified Transactional / Concurrent Migration Manifest & Verified `sql/schema.sql`
+Migrations live under `sql/NNNN_<name>.sql`, are strictly forward-only and idempotent, and are declared once in **`sql/migrations.json`** (validated and exported by `packages/db/src/migrations-manifest.ts`):
 
-- **Transactional DDL migrations** (`0001`–`0005`, `0009`–`0011`) run inside a single advisory-locked bootstrap transaction in `applyControlPlaneSchema()` (`packages/db/src/index.ts`), `compose.quickstart.yml`, and `deploy/single-host/README.md`.
-- **Concurrent index migrations** (`0006`–`0008`) contain `CREATE INDEX CONCURRENTLY IF NOT EXISTS` statements executed outside the transaction under an advisory lock (`archway-flows:schema-bootstrap-concurrent`) with automatic detection and `DROP INDEX CONCURRENTLY` recovery for any invalid index left behind by an interrupted build.
-- Every `sql/NNNN_*.sql` file must be wired into `applyControlPlaneSchema()`, `compose.quickstart.yml`, and `deploy/single-host/README.md` (enforced by `packages/db/test/rls.test.ts`).
+- **Phase 1 — Transactional DDL migrations** (`0001`–`0005`, `0009`–`0012`, followed by `setup-app-role.sql`) run inside a single advisory-locked bootstrap transaction (`archway-flows:schema-bootstrap`) with `SET LOCAL lock_timeout = '5s'` on new migrations (`0012_rls_org_helper.sql`).
+- **Phase 2 — Concurrent index migrations** (`0006`–`0008`) contain `CREATE INDEX CONCURRENTLY IF NOT EXISTS` statements executed outside the transaction under `archway-flows:schema-bootstrap-concurrent` with automatic `DROP INDEX CONCURRENTLY` recovery for any invalid index left behind by an interrupted build and post-create `indisvalid = true` verification across all `11` declared concurrent indexes.
+- **Single source of truth without drift:** `applyControlPlaneSchema()` (`packages/db/src/index.ts`), `compose.quickstart.yml` (`db-init`, parsing `/sql/migrations.json` directly with PostgreSQL `jsonb`), `scripts/verify-phase4.sh`, `scripts/check-invariants.mjs`, and CI all consume or validate `sql/migrations.json`. `deploy/single-host/README.md` mirrors the exact manifest list.
 - Every `fl_*` table carries a catalog `COMMENT ON TABLE` description (`sql/0011_table_comments.sql`).
 - **`sql/schema.sql`** is the deterministic PostgreSQL 18 schema snapshot produced by `pg_dump --schema-only --no-owner --no-privileges` (stripped of volatile version headers, `\restrict`/`\unrestrict` tokens, and cross-minor `pg_attver` lines).
+
+### 6. Live PostgreSQL 18 Catalog & Behavioral Contract Gate
+`packages/db/src/__tests__/pg-contract-gate.test.ts` runs against a fresh isolated PostgreSQL 18 database as the least-privilege runtime role (`NOSUPERUSER NOBYPASSRLS`) and blocks CI on any regression across:
+
+- **Catalog invariants:** 100% of `fl_*` tables (`12/12`) have `ENABLE + FORCE ROW LEVEL SECURITY`, 100% of org policies use `(SELECT public.archway_org_id())` with zero raw `current_setting` and zero duplicate permissive policies, `public.archway_org_id()` is `STABLE SECURITY INVOKER PARALLEL RESTRICTED` with `search_path = pg_catalog, pg_temp` and `InitPlan` planning, zero naive `timestamp without time zone` columns exist, 100% of indexes (including all `11` concurrent indexes) report `indisvalid = true`, and 100% of tables carry `COMMENT ON TABLE`.
+- **Behavioral isolation & pool reuse:** Two-org isolation (`org-a` vs `org-b`), fail-closed denial on unset/empty/whitespace scope (`SELECT` returns `0` rows, `INSERT` rejected), and single-backend pool reuse (`max: 1`, verified by `pg_backend_pid()`) across `COMMIT`, `ROLLBACK`, and `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
+- **Bootstrap replay survival:** Re-running full bootstrap (`0001`–`0012` + `setup-app-role.sql` + `0006`–`0008`) as well as standalone legacy `0001_init.sql` + `0003_phase4_quotas_audit.sql` + `setup-app-role.sql` replays confirms `public.archway_org_id()` policies survive intact without downgrade.
 
 Regenerate or verify `sql/schema.sql` locally (after building `@archwayai/flows-db`):
 
@@ -64,4 +73,4 @@ pnpm db:schema:dump
 pnpm db:schema:check
 ```
 
-`packages/db/test/schema-snapshot.test.ts` runs automatically on PostgreSQL 18 in CI (`typescript-postgres-and-studio` job with `FLOWS_REQUIRE_PG=1`) to enforce **zero schema drift** and **100% `COMMENT ON TABLE` coverage**.
+`packages/db/test/schema-snapshot.test.ts` and `packages/db/src/__tests__/pg-contract-gate.test.ts` run automatically on PostgreSQL 18 in CI (`typescript-postgres-and-studio` job with `FLOWS_REQUIRE_PG=1`) to enforce **zero schema drift**, **100% `COMMENT ON TABLE` coverage**, and the **live PG18 RLS & contract gate**.

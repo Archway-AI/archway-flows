@@ -48,8 +48,8 @@ test('SQL check fails when a table lacks FORCE ROW LEVEL SECURITY or adds raw cr
   });
 });
 
-test('SQL check enforces pg_catalog, pg_temp search_path on functions, PUBLIC revoke on definers, and TEMPORARY revoke on setup-app-role', () => {
-  const safeTable = `
+test('SQL check enforces canonical archway_org_id() RLS helper, pg_catalog, pg_temp search_path, PUBLIC revokes, and TEMPORARY revoke', () => {
+  const legacyTable = `
 CREATE TABLE public.fl_items (id text PRIMARY KEY, org_id text NOT NULL);
 ALTER TABLE public.fl_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.fl_items FORCE ROW LEVEL SECURITY;
@@ -60,12 +60,13 @@ DO $$ BEGIN
   -- rolsuper rolbypassrls
   EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS', 'flows_app');
   EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, %I', current_database(), 'flows_app');
+  EXECUTE format('GRANT EXECUTE ON FUNCTION public.archway_org_id() TO %I', 'flows_app');
 END $$;
 `;
   withTempDir(dir => {
     writeFileSync(
       path.join(dir, '0001_init.sql'),
-      `${safeTable}
+      `${legacyTable}
 CREATE OR REPLACE FUNCTION public.fl_bad_definer(p_id text) RETURNS text
 LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$ SELECT p_id $$;
 CREATE OR REPLACE FUNCTION public.fl_bad_invoker(p_id text) RETURNS text
@@ -74,13 +75,22 @@ LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$ SELECT p_id $$;
     );
     writeFileSync(path.join(dir, 'setup-app-role.sql'), safeRole);
     const badErrors = checkSqlMultiTenancyAndCredentials(dir);
+    assert.ok(badErrors.some(e => e.includes('public.fl_items') && e.includes('archway_org_id()')));
+    assert.ok(badErrors.some(e => e.includes('Missing canonical RLS helper function public.archway_org_id()')));
     assert.ok(badErrors.some(e => e.includes('public.fl_bad_definer(text)') && e.includes('pg_catalog, pg_temp')));
     assert.ok(badErrors.some(e => e.includes('public.fl_bad_definer(text)') && e.includes('REVOKE ALL/EXECUTE FROM PUBLIC')));
     assert.ok(badErrors.some(e => e.includes('public.fl_bad_invoker(text)') && e.includes('pg_catalog, pg_temp')));
 
     writeFileSync(
       path.join(dir, '0002_harden.sql'),
-      `CREATE OR REPLACE FUNCTION public.fl_bad_definer(p_id text) RETURNS text
+      `CREATE OR REPLACE FUNCTION public.archway_org_id() RETURNS text
+LANGUAGE sql STABLE SECURITY INVOKER PARALLEL RESTRICTED SET search_path = pg_catalog, pg_temp AS $$
+  SELECT NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.org_id', true)), '');
+$$;
+REVOKE ALL ON FUNCTION public.archway_org_id() FROM PUBLIC;
+DROP POLICY IF EXISTS tenant_isolation ON public.fl_items;
+CREATE POLICY tenant_isolation ON public.fl_items USING (org_id = (SELECT public.archway_org_id())) WITH CHECK (org_id = (SELECT public.archway_org_id()));
+CREATE OR REPLACE FUNCTION public.fl_bad_definer(p_id text) RETURNS text
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT p_id $$;
 REVOKE ALL ON FUNCTION public.fl_bad_definer(text) FROM PUBLIC;
 ALTER FUNCTION public.fl_bad_invoker(text) SET search_path = pg_catalog, pg_temp;
