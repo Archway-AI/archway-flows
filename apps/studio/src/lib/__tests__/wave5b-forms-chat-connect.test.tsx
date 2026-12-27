@@ -1319,8 +1319,8 @@ describe('Wave 5B removed surfaces', () => {
   it('mounts the Connect binding cards in Settings only when apiEnabled is true', () => {
     const enabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={true} />);
     const disabledHtml = renderToStaticMarkup(<SettingsPanel apiEnabled={false} />);
-    expect(enabledHtml).toContain('aria-label="Connect bindings"');
-    expect(disabledHtml).not.toContain('aria-label="Connect bindings"');
+    expect(enabledHtml).toContain('aria-label="Tool connections"');
+    expect(disabledHtml).not.toContain('aria-label="Tool connections"');
   });
 });
 

@@ -90,10 +90,10 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
         />,
       );
     });
-    const standaloneAside = host.querySelector('aside[aria-label="Schema-locked flow copilot"]');
+    const standaloneAside = host.querySelector('aside[aria-label="Automation copilot"]');
     expect(standaloneAside).not.toBeNull();
     expect(standaloneAside?.hasAttribute('data-in-frame')).toBe(false);
-    expect(standaloneAside?.querySelector('.studio-panel-header h2')?.textContent).toBe('Flow copilot');
+    expect(standaloneAside?.querySelector('.studio-panel-header h2')?.textContent).toBe('Automation copilot');
     expect(standaloneAside?.querySelector('button[aria-label="Close copilot"]')).not.toBeNull();
 
     await act(async () => {
@@ -109,7 +109,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
         />,
       );
     });
-    const framedAside = host.querySelector('aside[aria-label="Schema-locked flow copilot"]');
+    const framedAside = host.querySelector('aside[aria-label="Automation copilot"]');
     expect(framedAside).not.toBeNull();
     expect(framedAside?.hasAttribute('data-in-frame')).toBe(true);
     expect(framedAside?.querySelector('.studio-panel-header')).toBeNull();
@@ -145,7 +145,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
       copilotTrigger!.click();
     });
 
-    const assistantAside = host.querySelector('aside[aria-label="Schema-locked flow copilot"]');
+    const assistantAside = host.querySelector('aside[aria-label="Automation copilot"]');
     expect(assistantAside).not.toBeNull();
     expect(assistantAside?.hasAttribute('data-in-frame')).toBe(true);
     expect(assistantAside?.closest('.studio-frame-body')).not.toBeNull();
