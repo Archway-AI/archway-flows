@@ -485,7 +485,7 @@ test('new lifecycle triggers and refresh queries are registered without disturbi
     assert.equal(trigger?.refreshQueryId, refreshQueryId);
   }
   assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.map(m => [m.appSlug, m.triggers.length, m.queries.length, m.actions.length]), [
-    ['commerce', 7, 6, 2], ['subscriptions', 6, 21, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
+    ['commerce', 7, 6, 2], ['subscriptions', 6, 23, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
     ['convert', 5, 4, 3], ['helpdesk', 5, 3, 6], ['crm', 7, 8, 9],
   ]);
   for (const id of [
@@ -713,7 +713,9 @@ test('every tool published on main keeps its schema digest and only new tools ar
   for (const [name, schemaHash] of mainToolDigests) assert.equal(descriptors[name]?.schemaHash, schemaHash, name);
   const published = new Set(mainToolDigests.map(([name]) => name));
   const added = Object.keys(descriptors).filter(name => !published.has(name));
-  assert.equal(added.length, 36);
+  assert.equal(added.length, 38);
+  assert.ok(added.includes('subscriptions_recovery_cohort'));
+  assert.ok(added.includes('archway-subscriptions-reports__subscriptions_recovery_cohort'));
   assert.equal(descriptors.subscriptions_check_recovery_attempt?.schemaHash,
     'sha256:24743e57c0ad4564a49edf2496260a818dd117554f2ef96f3f8c1c97eb4e697d');
   // Connect exposes the private reader under this exact server slug.
