@@ -46,13 +46,14 @@ const retention = 'subscriptions_monthly_retention';
 const email = 'subscriptions_email_health';
 const slug = 'archway-subscriptions-reports';
 const names = [retention, email];
+const gift = 'subscriptions_gift_continuation';
 const claims = 'subscriptions_recovery_claims';
 const registry = createEstateExtensionRegistry().exportConnectToolDescriptors();
 const qualified = (name) => slug + '__' + name;
 const month = '2026-11';
 const args = { month, currency: 'KWD' };
 
-async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names, claimReader = false } = {}) {
+async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names, claimReader = false, giftReader = false } = {}) {
   const tenantId = randomUUID();
   const keyId = randomUUID();
   const contractId = randomUUID();
@@ -122,7 +123,13 @@ async function fixture({ opening = 2500, rejected = 1, serverTools = names, gran
     const { createRecoveryClaimReader } = await import('subscriptions-src/packages/store/src/pg-recovery-claim-report.ts');
     recoveryClaimReader = createRecoveryClaimReader('true', pool, 'sub_app');
   }
+  let giftContinuationReader;
+  if (giftReader) {
+    const { createGiftContinuationReader } = await import('subscriptions-src/packages/store/src/pg-gift-continuation-report.ts');
+    giftContinuationReader = createGiftContinuationReader('true', pool, 'sub_app');
+  }
   const app = createSubscriptionsApp({
+    giftContinuationReader,
     recoveryClaimReader,
     controlPlaneRepo: repo,
     kernel: unavailable,
@@ -276,6 +283,69 @@ it('withholds results after viewer reassignment, bad input or an audit outage', 
 });
 
 if (process.env.REVIEW_PG) {
+  const giftPolicy = { viewerTools: [gift], serverTools: [gift], grantTools: [gift], giftReader: true };
+
+  it('reports a recorded gift handoff without treating it as a payment or exposing the recipient', async () => {
+    const { recordGiftCheckoutDecision } = await import('subscriptions-src/apps/api/src/routes/gift-continuation.ts');
+    const a = await fixture(giftPolicy);
+    const b = await fixture(giftPolicy);
+    checkCatalog((await (await a.direct()).json()).result.tools, [gift]);
+    checkCatalog(await a.client.listTools(), [qualified(gift)]);
+    const id = randomUUID();
+    const customer = randomUUID();
+    await pool.query("INSERT INTO subs.customers(id,tenant_id,external_customer_id) VALUES ($1,$2,$3)", [customer, a.tenantId, customer]);
+    await pool.query(
+      `INSERT INTO subs.subscriptions(id,tenant_id,customer_id,host_kind,status,currency,billing_interval,
+         billing_interval_count,delivery_interval,delivery_interval_count,paused_at,current_cycle_index)
+       VALUES ($1,$2,$3,'shopify','paused','KWD','month',1,'month',1,'2026-11-01T00:00:00Z',2)`,
+      [id, a.tenantId, customer],
+    );
+    await pool.query(
+      `INSERT INTO subs.gift_redemptions(tenant_id,subscription_id,recipient_customer_id,code_hash,
+         prepaid_cycles,plan_variant_id,plan_title,currency,status,expires_at,redeemed_at)
+       VALUES ($1,$2,$3,repeat('a',64),1,'gid://shopify/ProductVariant/11','Gift','KWD','redeemed',
+         '2026-12-01T00:00:00Z','2026-11-01T00:00:00Z')`,
+      [a.tenantId, id, customer],
+    );
+    const repo = new PgControlPlaneRepo({ pool, runtimeRole: 'sub_app' });
+    const sub = await repo.getSubscription(a.tenantId, id);
+    const at = Date.parse('2026-11-30T23:59:59.000Z');
+    const receipt = randomUUID();
+    await recordGiftCheckoutDecision({ repo, now: () => new Date(at) }, sub, receipt, at, 'requested');
+    await recordGiftCheckoutDecision({ repo, now: () => new Date(at + 5000) }, sub, receipt, at, 'handedOff');
+    const report = (await a.read(gift, { month })).result.structuredContent;
+    expect(matchesJsonSchema(report, registry[qualified(gift)].outputSchema)).toBe(true);
+    expect(report).toMatchObject({
+      month, coverage: 'decisions_only', has_evidence: true, review_required: false, payments_verified: false,
+      distinct_gifts: 1, decision_reviews: 1, gifts_requested: 1, requests: 1, gifts_handed_off: 1,
+      handoffs: 1, unconfirmed: 0, evidence_end_exclusive: '2026-12-01T00:10:00.000Z',
+    });
+    for (const value of [a.tenantId, id, customer, receipt]) expect(JSON.stringify(report)).not.toContain(value);
+    expect((await b.read(gift, { month })).result.structuredContent).toMatchObject({
+      handoffs: 0, has_evidence: false, review_required: true, payments_verified: false,
+    });
+    expect(a.record).toHaveBeenCalledWith(a.tenantId, expect.objectContaining({
+      operation: 'mcp.' + gift, targetId: null, recordCount: 1,
+    }));
+    expect((await a.read(gift, { month, tenantId: b.tenantId })).result?.structuredContent).toBeUndefined();
+    expect(a.record).toHaveBeenCalledTimes(1);
+    a.record.mockRejectedValueOnce(new Error('private'));
+    expectDenied((await a.read(gift, { month })).result);
+    const count = a.calls.length;
+    a.grant.allowedTools = [];
+    a.grant.grantRevision++;
+    expect((await a.read(gift, { month })).result?.structuredContent).toBeUndefined();
+    expect(a.calls).toHaveLength(count);
+  });
+
+  it.each(['viewerTools', 'grantTools', 'serverTools', 'giftReader'])('withholds gift decisions without %s', async (layer) => {
+    const { client, read, calls, record } = await fixture({ ...giftPolicy, [layer]: layer === 'giftReader' ? false : names });
+    checkCatalog(await client.listTools(), []);
+    expect((await read(gift, { month })).result?.structuredContent).toBeUndefined();
+    expect(calls).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+  });
+
   const optIn = { viewerTools: [claims], serverTools: [claims], grantTools: [claims], claimReader: true };
   const query = { threshold_minutes: 60 };
 

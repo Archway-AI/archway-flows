@@ -17,9 +17,10 @@ const routes = [
 
 test('pins only two read-only status lookups and reproduces every entry in 1.5.0', () => {
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.6.0');
+  assert.equal(current.version, '1.7.0');
+  const earlier = current.queries.filter(q => !['subscriptions.gift_continuation', 'subscriptions.gift_continuation_connect'].includes(q.id));
   const previous = validateExtensionManifest({
-    ...current, version: '1.5.0', queries: current.queries.filter(q => !routes.some(([id]) => id === q.id)),
+    ...current, version: '1.5.0', queries: earlier.filter(q => !routes.some(([id]) => id === q.id)),
   });
   assert.ok(previous.ok);
   assert.equal(previous.manifest_sha256, '13c276f5fca624d8da122ec49c80aea480e0b80c34a01a8a9ea8364eb2b79454');
