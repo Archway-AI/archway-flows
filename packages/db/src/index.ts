@@ -43,7 +43,7 @@ export async function withOrgTx<T>(
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, encKvWebhookSecretRef, hardenDefinerSearchPathAndTemp, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
+  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, encKvWebhookSecretRef, hardenDefinerSearchPathAndTemp, tableComments, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
     readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
@@ -51,6 +51,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0009_enc_kv_webhook_secret_ref.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0010_harden_definer_search_path_and_temp.sql', import.meta.url), 'utf8'),
+    readFile(new URL('../../../sql/0011_table_comments.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0007_replay_audit_index.sql', import.meta.url), 'utf8'),
     readFile(new URL('../../../sql/0008_run_list_indexes.sql', import.meta.url), 'utf8'),
@@ -69,6 +70,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     await client.query(quotaReapIds);
     await client.query(encKvWebhookSecretRef);
     await client.query(hardenDefinerSearchPathAndTemp);
+    await client.query(tableComments);
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');

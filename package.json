@@ -15,6 +15,8 @@
     "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs",
     "test:source-grep-ratchet:unit": "node --test scripts/check-source-grep-tests.test.mjs",
     "check": "node scripts/check-invariants.mjs",
+    "db:schema:dump": "node scripts/db-schema.mjs --write",
+    "db:schema:check": "node scripts/db-schema.mjs --check",
     "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
   }
 }
