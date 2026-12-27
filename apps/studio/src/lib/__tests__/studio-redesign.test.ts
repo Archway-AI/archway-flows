@@ -166,15 +166,24 @@ describe('palette taxonomy', () => {
   it('drills Action in an app into per-app groups with Archway apps first and small leaf lists', () => {
     const apps = byId('apps');
     expect(apps.items.length).toBeGreaterThan(50);
-    expect(apps.groups.slice(0, 7).map(group => group.title)).toEqual([
+    expect(apps.groups.slice(0, 8).map(group => group.title)).toEqual([
       'Archway Commerce',
       'Archway Subscriptions',
+      'Archway Subscriptions reports',
       'Archway Reviews',
       'Archway Campaigns',
       'Archway Convert',
       'Archway Help Desk',
       'Archway CRM',
     ]);
+    const reports = apps.groups.find(group => group.id === 'app:subscriptions:reports')!;
+    expect(reports.items.every(item => item.kind === 'query')).toBe(true);
+    expect(reports.items.map(item => item.toolName)).toEqual(expect.arrayContaining([
+      'subscriptions_recovery_cohort',
+      'archway-subscriptions-reports__subscriptions_recovery_cohort',
+    ]));
+    const all = apps.groups.flatMap(group => group.items.map(item => item.id));
+    expect(all.sort()).toEqual(apps.items.map(item => item.id).sort());
     const shopify = apps.groups.find(group => group.appSlug === 'shopify')!;
     expect(shopify.title).toBe('Shopify');
     expect(shopify.items.map(item => item.toolName).sort()).toEqual(['shopify_add_order_tag', 'shopify_get_order', 'shopify_list_orders']);

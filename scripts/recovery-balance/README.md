@@ -90,3 +90,11 @@ Run `--reports-postgres` against Subscriptions with the optional gift reader and
 The fixture compares both discovery descriptors with the extension registry. Removing the reader, server policy, principal grant or tenant viewer grant must suppress discovery and prevent dispatch. Invalid input, an audit failure and a revoked grant must withhold results. This test does not open checkout, collect money or connect to a hosted tenant.
 
 The reports contract also exercises contradictory responses after the application reader and audit have completed. It checks that Connect withholds mismatched inputs, incorrect rates, false delivery or payment conclusions and inconsistent text. Run both reports modes with a checkout containing the Subscriptions report validation change. A successful HTTP exchange alone cannot qualify a report. The PostgreSQL cases use local fixtures only.
+
+### Payment recovery by horizon
+
+Pair the 1.8.0 registry with [Subscriptions #498](https://github.com/Archway-AI/archway-subscriptions/pull/498) and [Connect #202](https://github.com/Archway-AI/mcp-server/pull/202). Run both reporting commands above. The optional direct tool is `subscriptions_recovery_cohort` and the federated name is `archway-subscriptions-reports__subscriptions_recovery_cohort`. Use a reviewed reporting connection and grant the upstream name in each of the server, principal and report viewer policies. No implicit grant is sufficient.
+
+Pass one currency and a 7-, 14- or 30-day horizon. For example, `{"currency":"KWD","horizon_days":7}` reports the first failed charges from the last 90 days. Charges still within the horizon remain pending and do not affect the rate. An absent rate means there were no mature observations. A zero rate requires at least one mature charge. Keep overlapping horizons separate. Amounts are gross receipts before costs and refunds.
+
+The PostgreSQL fixture includes a success exactly seven days after the first failure, one pending observation and an unrelated tenant. The 30-day window has no mature charges. Other controls cover discovery, grant changes, invalid results and a failed audit. The lookup never initiates a retry.

@@ -318,6 +318,90 @@ it.each([
   await expectRefusedReport(name, input, {}, alterReply);
 });
 
+const cohort = 'subscriptions_recovery_cohort';
+const cohortGrant = { viewerTools: [cohort], serverTools: [cohort], grantTools: [cohort] };
+const cohortQuery = { currency: 'KWD', horizon_days: 7 };
+
+it('keeps no recovery observations distinct from zero recovered charges', async () => {
+  const a = await fixture(cohortGrant);
+  checkCatalog((await (await a.direct()).json()).result.tools, [cohort]);
+  checkCatalog(await a.client.listTools(), [qualified(cohort)]);
+  const { result } = await a.read(cohort, cohortQuery);
+  expect(result.structuredContent).toEqual({
+    ...cohortQuery, window_start: '2026-09-02T12:00:00.000Z', as_of: timestamp,
+    coverage: 'first_failures_90d', amount_basis: 'gross_receipts', currency_minor_exponent: 3,
+    has_evidence: false, has_mature_cohort: false, eligible: 0, pending: 0, recovered: 0,
+    failed_minor: 0, recovered_minor: 0,
+  });
+  expect(matchesJsonSchema(result.structuredContent, registry[qualified(cohort)].outputSchema)).toBe(true);
+  expect(a.record).toHaveBeenCalledWith(a.tenantId, expect.objectContaining({
+    operation: 'mcp.' + cohort, recordCount: 1, targetId: null,
+  }));
+  a.grant.allowedTools = names;
+  a.grant.grantRevision++;
+  expect((await a.read(cohort, cohortQuery)).result?.structuredContent).toBeUndefined();
+  expect(a.calls).toEqual([cohort]);
+});
+
+it.each(['viewerTools', 'grantTools', 'serverTools'])('requires a named recovery report at %s', async layer => {
+  const a = await fixture({ ...cohortGrant, [layer]: names });
+  checkCatalog(await a.client.listTools(), []);
+  expect((await a.read(cohort, cohortQuery)).result?.structuredContent).toBeUndefined();
+  expect(a.calls).toEqual([]);
+  expect(a.record).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['unsupported rate', { recovery_rate_bps: 0 }],
+  ['different observation window', { horizon_days: 30 }],
+  ['profit instead of gross receipts', { amount_basis: 'profit' }],
+  ['unearned recovery', { recovered: 1, recovered_minor: 2000 }],
+])('rejects %s after the recovery read', async (_, patch) => {
+  await expectRefusedReport(cohort, cohortQuery, cohortGrant, changeAggregate(patch));
+});
+
+if (process.env.REVIEW_PG) {
+  it('isolates charges and counts success at the exact horizon while another observation is pending', async () => {
+    const a = await fixture(cohortGrant);
+    const b = await fixture(cohortGrant);
+    await pool.query(
+      `INSERT INTO subs.billing_attempts
+       (tenant_id,charge_id,subscription_id,cycle_index,attempt_seq,event_kind,
+        idempotency_key,host_kind,amount_minor,currency,decline_class,decline_code,created_at)
+       SELECT tenant_id,id,subscription_id,cycle_index,1,'failed',idempotency_key,host_kind,
+              total_minor,currency,'soft','funds',
+              $2::timestamptz - CASE WHEN cycle_index=1 THEN interval '336 hours' ELSE interval '72 hours' END
+       FROM subs.charges WHERE tenant_id=$1`,
+      [a.tenantId, timestamp],
+    );
+    await pool.query(
+      `INSERT INTO subs.billing_attempts
+       (tenant_id,charge_id,subscription_id,cycle_index,attempt_seq,event_kind,
+        idempotency_key,host_kind,amount_minor,currency,host_order_id,created_at)
+       SELECT tenant_id,id,subscription_id,cycle_index,2,'succeeded',idempotency_key || '-retry',
+              host_kind,total_minor,currency,'order-fixture',$2::timestamptz - interval '168 hours'
+       FROM subs.charges WHERE tenant_id=$1 AND cycle_index=1`,
+      [a.tenantId, timestamp],
+    );
+    for (const horizon_days of [7, 14]) {
+      const { result } = await a.read(cohort, { ...cohortQuery, horizon_days });
+      expect(result.structuredContent).toMatchObject({
+        horizon_days, currency: 'KWD', eligible: 1, pending: 1, recovered: 1, recovery_rate_bps: 10000,
+        failed_minor: 2500, recovered_minor: 2500, has_evidence: true, has_mature_cohort: true,
+      });
+      expect(JSON.stringify(result)).not.toContain(a.tenantId);
+    }
+    const pending = (await a.read(cohort, { ...cohortQuery, horizon_days: 30 })).result.structuredContent;
+    expect(pending).toMatchObject({ pending: 2, eligible: 0, has_evidence: true, has_mature_cohort: false });
+    expect(pending).not.toHaveProperty('recovery_rate_bps');
+    expect((await b.read(cohort, cohortQuery)).result.structuredContent).toMatchObject({
+      has_evidence: false, eligible: 0, pending: 0, recovered: 0,
+    });
+    a.record.mockRejectedValueOnce(new Error('private'));
+    expectDenied((await a.read(cohort, cohortQuery)).result);
+  });
+}
+
 if (process.env.REVIEW_PG) {
   const giftPolicy = { viewerTools: [gift], serverTools: [gift], grantTools: [gift], giftReader: true };
 
