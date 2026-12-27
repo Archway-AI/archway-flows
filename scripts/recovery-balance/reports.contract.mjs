@@ -318,6 +318,91 @@ it.each([
   await expectRefusedReport(name, input, {}, alterReply);
 });
 
+const paidSave = 'subscriptions_paid_save_cohort';
+const paidGrant = { viewerTools: [paidSave], serverTools: [paidSave], grantTools: [paidSave] };
+const paidQuery = { offer_kind: 'delay_days', currency: 'KWD', horizon_days: 30 };
+
+it('pins both paid retention lookups, audits one row and rechecks the viewer grant', async () => {
+  const a = await fixture(paidGrant);
+  checkCatalog((await (await a.direct()).json()).result.tools, [paidSave]);
+  checkCatalog(await a.client.listTools(), [qualified(paidSave)]);
+  const { result } = await a.read(paidSave, paidQuery);
+  expect(result.structuredContent).toEqual({
+    ...paidQuery, window_start: '2026-06-04T12:00:00.000Z', as_of: timestamp,
+    coverage: 'first_customer_saves_180d', amount_basis: 'first_gross_receipt', currency_minor_exponent: 3,
+    has_evidence: false, has_mature_cohort: false, eligible: 0, pending: 0, undated_cancellations: 0,
+    paid: 0, paid_and_retained: 0, recancelled: 0, first_paid_minor: 0,
+  });
+  expect(matchesJsonSchema(result.structuredContent, registry[qualified(paidSave)].outputSchema)).toBe(true);
+  expect(a.record).toHaveBeenCalledWith(a.tenantId, expect.objectContaining({
+    operation: 'mcp.' + paidSave, recordCount: 1, targetId: null,
+  }));
+  a.grant.allowedTools = names;
+  a.grant.grantRevision++;
+  expect((await a.read(paidSave, paidQuery)).result?.structuredContent).toBeUndefined();
+  expect(a.calls).toEqual([paidSave]);
+});
+
+it.each(['viewerTools', 'grantTools', 'serverTools'])('requires a named paid retention report at %s', async layer => {
+  const a = await fixture({ ...paidGrant, [layer]: names });
+  checkCatalog(await a.client.listTools(), []);
+  expect((await a.read(paidSave, paidQuery)).result?.structuredContent).toBeUndefined();
+  expect(a.calls).toEqual([]);
+  expect(a.record).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['invented rate', { paid_retention_rate_bps: 0 }],
+  ['unrequested offer', { offer_kind: 'other' }],
+  ['unrequested horizon', { horizon_days: 60 }],
+  ['unearned gross payment', { first_paid_minor: 2500 }],
+  ['customer details', { subscriber: 'private' }],
+])('withholds paid retention on %s', async (_, patch) => {
+  await expectRefusedReport(paidSave, paidQuery, paidGrant, changeAggregate(patch));
+});
+
+if (process.env.REVIEW_PG) {
+  it('counts a payment at day 30 and a cancellation at day 60 without crediting another offer or tenant', async () => {
+    const a = await fixture(paidGrant);
+    const b = await fixture(paidGrant);
+    await pool.query(
+      `INSERT INTO subs.subscription_events
+       (id,tenant_id,subscription_id,event_type,actor_kind,actor_id,payload,created_at)
+       SELECT gen_random_uuid(),s.tenant_id,s.id,e.kind,'customer','fixture',e.body::jsonb,e.at::timestamptz
+       FROM subs.subscriptions s CROSS JOIN (VALUES
+         ('retention.offer_accepted','{"offerKind":"delay_days"}','2026-10-02T12:00:00Z'),
+         ('retention.offer_accepted','{"offerKind":"swap_product"}','2026-10-04T12:00:00Z'),
+         ('portal.cancel','{}','2026-12-01T12:00:00Z')
+       ) e(kind,body,at) WHERE s.tenant_id=$1`,
+      [a.tenantId],
+    );
+    await pool.query(
+      `INSERT INTO subs.billing_attempts
+       (tenant_id,charge_id,subscription_id,cycle_index,attempt_seq,event_kind,
+        idempotency_key,host_kind,amount_minor,currency,host_order_id,created_at)
+       SELECT tenant_id,id,subscription_id,cycle_index,1,'succeeded',idempotency_key,
+              host_kind,total_minor,currency,'save-order','2026-11-01T12:00:00Z'
+       FROM subs.charges WHERE tenant_id=$1 AND cycle_index=2`,
+      [a.tenantId],
+    );
+    const lookup = async (patch) => (await a.read(paidSave, { ...paidQuery, ...patch })).result.structuredContent;
+    expect(await lookup({})).toMatchObject({
+      eligible: 1, paid: 1, paid_and_retained: 1, paid_retention_rate_bps: 10000, first_paid_minor: 3000,
+    });
+    expect(await lookup({ horizon_days: 60 })).toMatchObject({
+      eligible: 1, paid: 1, paid_and_retained: 0, recancelled: 1, paid_retention_rate_bps: 0, first_paid_minor: 3000,
+    });
+    const pending = await lookup({ horizon_days: 90 });
+    expect(pending).toMatchObject({ eligible: 0, pending: 1, has_evidence: true, first_paid_minor: 0 });
+    expect(pending).not.toHaveProperty('paid_retention_rate_bps');
+    expect(await lookup({ offer_kind: 'swap_product' })).toMatchObject({ has_evidence: false, eligible: 0 });
+    expect(await lookup({ currency: 'JPY' })).toMatchObject({ has_evidence: false, currency_minor_exponent: 0 });
+    expect((await b.read(paidSave, paidQuery)).result.structuredContent).toMatchObject({ has_evidence: false });
+    a.record.mockRejectedValueOnce(new Error('private'));
+    expectDenied((await a.read(paidSave, paidQuery)).result);
+  });
+}
+
 const cohort = 'subscriptions_recovery_cohort';
 const cohortGrant = { viewerTools: [cohort], serverTools: [cohort], grantTools: [cohort] };
 const cohortQuery = { currency: 'KWD', horizon_days: 7 };

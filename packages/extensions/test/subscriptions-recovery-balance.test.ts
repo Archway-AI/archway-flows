@@ -39,10 +39,11 @@ test('both names pin the recovery balance read and preserve every prior subscrip
   }
   assert.equal(tools[direct + '_connect'], undefined);
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.8.0');
+  assert.equal(current.version, '1.9.0');
   const earlier = current.queries.filter(q => ![
     'subscriptions.consolidation_status', 'subscriptions.consolidation_status_connect',
     'subscriptions.gift_continuation', 'subscriptions.gift_continuation_connect',
+    'subscriptions.paid_save_cohort', 'subscriptions.paid_save_cohort_connect',
     'subscriptions.recovery_cohort', 'subscriptions.recovery_cohort_connect',
   ].includes(q.id));
   const reports = new Set(['subscriptions.monthly_retention', 'subscriptions.monthly_retention_connect',

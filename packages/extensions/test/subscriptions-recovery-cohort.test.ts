@@ -17,9 +17,11 @@ const routes = [
 
 test('adds two recovery cohort reads and preserves the previous Subscriptions manifest', () => {
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.8.0');
+  assert.equal(current.version, '1.9.0');
   const previous = validateExtensionManifest({
-    ...current, version: '1.7.0', queries: current.queries.filter(q => !routes.some(([id]) => id === q.id)),
+    ...current, version: '1.7.0', queries: current.queries.filter(q =>
+      !['subscriptions.paid_save_cohort', 'subscriptions.paid_save_cohort_connect'].includes(q.id) &&
+      !routes.some(([id]) => id === q.id)),
   });
   assert.ok(previous.ok);
   assert.equal(previous.manifest_sha256, 'aaa8ac1900ce3b9e120f72be11d9d3ae873995a28c3d4195bded41a4d070c396');

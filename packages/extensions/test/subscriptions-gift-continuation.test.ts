@@ -17,9 +17,10 @@ const routes = [
 
 test('adds only the two gift decision lookups to Subscriptions 1.6.0', () => {
   const current = registry.getManifest('subscriptions')!;
-  assert.equal(current.version, '1.8.0');
+  assert.equal(current.version, '1.9.0');
   const previous = validateExtensionManifest({
     ...current, version: '1.6.0', queries: current.queries.filter(q =>
+      !['subscriptions.paid_save_cohort', 'subscriptions.paid_save_cohort_connect'].includes(q.id) &&
       !['subscriptions.recovery_cohort', 'subscriptions.recovery_cohort_connect'].includes(q.id) &&
       !routes.some(([id]) => id === q.id)),
   });
