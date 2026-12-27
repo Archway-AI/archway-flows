@@ -53,7 +53,7 @@ const qualified = (name) => slug + '__' + name;
 const month = '2026-11';
 const args = { month, currency: 'KWD' };
 
-async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names, claimReader = false, giftReader = false } = {}) {
+async function fixture({ opening = 2500, rejected = 1, serverTools = names, grantTools = names, viewerTools = names, claimReader = false, giftReader = false, alterReply } = {}) {
   const tenantId = randomUUID();
   const keyId = randomUUID();
   const contractId = randomUUID();
@@ -195,7 +195,13 @@ async function fixture({ opening = 2500, rejected = 1, serverTools = names, gran
       expect(String(url)).toBe(server.endpointUrl);
       const body = JSON.parse(init.body);
       if (body.method === 'tools/call') calls.push(body.params.name);
-      return app.request('/mcp/reports', init);
+      const response = await app.request('/mcp/reports', init);
+      if (!alterReply || body.method !== 'tools/call') return response;
+      const wire = await response.json();
+      // Mutate only a successful response after the real reader and audit have run.
+      if (!wire.result?.structuredContent || wire.result.isError) throw new Error('Expected a successful report');
+      alterReply(wire.result);
+      return Response.json(wire);
     },
   });
   const read = (name, input = {}) => client.resolveAndCallTool('read', qualified(name), input);
@@ -282,6 +288,36 @@ it('withholds results after viewer reassignment, bad input or an audit outage', 
   expect(record).toHaveBeenCalledTimes(1);
 });
 
+function changeAggregate(patch) {
+  return (reply) => {
+    Object.assign(reply.structuredContent, patch);
+    reply.content[0].text = JSON.stringify(reply.structuredContent);
+  };
+}
+
+async function expectRefusedReport(name, input, profile, alterReply) {
+  const { read, record, calls } = await fixture({ ...profile, alterReply });
+  const { result } = await read(name, input);
+  expect(calls).toEqual([name]);
+  expect(record).toHaveBeenCalledTimes(1);
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toBeUndefined();
+  expect(JSON.parse(result.content[0].text).code).toBe('SUBSCRIPTIONS_REPORT_INVALID');
+  expect(JSON.stringify(result)).not.toContain('private-note');
+}
+
+it.each([
+  ['incorrect period', retention, args, changeAggregate({ month: '2026-10' })],
+  ['incorrect currency', retention, args, changeAggregate({ currency: 'USD' })],
+  ['wrong retained rate', retention, args, changeAggregate({ net_retention_bps: 10000 })],
+  ['missing queue count', email, {}, changeAggregate({ gifts_held: 1 })],
+  ['incorrect review flag', email, {}, changeAggregate({ review_required: false })],
+  ['missing data', email, {}, (r) => { delete r.structuredContent; }],
+  ['contradictory text', email, {}, (r) => { r.content[0].text = 'private-note'; }],
+])('withholds a report from the flow after %s', async (_, name, input, alterReply) => {
+  await expectRefusedReport(name, input, {}, alterReply);
+});
+
 if (process.env.REVIEW_PG) {
   const giftPolicy = { viewerTools: [gift], serverTools: [gift], grantTools: [gift], giftReader: true };
 
@@ -348,6 +384,16 @@ if (process.env.REVIEW_PG) {
 
   const optIn = { viewerTools: [claims], serverTools: [claims], grantTools: [claims], claimReader: true };
   const query = { threshold_minutes: 60 };
+
+  it.each([
+    ['gift receipt claims payment', gift, { month }, giftPolicy, { payments_verified: true }],
+    ['empty gift evidence marked clean', gift, { month }, giftPolicy, { review_required: false }],
+    ['wrong claim threshold', claims, query, optIn, { threshold_minutes: 30 }],
+    ['empty claims marked clean', claims, query, optIn, { review_required: false }],
+    ['claims with no group', claims, query, optIn, { pending: 1 }],
+  ])('withholds optional reports after %s', async (_, name, input, profile, patch) => {
+    await expectRefusedReport(name, input, profile, changeAggregate(patch));
+  });
 
   it('reads only the granted tenant reservations through Connect and rechecks the grant before dispatch', async () => {
     const a = await fixture(optIn);
