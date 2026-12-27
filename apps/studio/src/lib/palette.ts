@@ -343,16 +343,43 @@ function groupAppItems(items: readonly PaletteItem[]): PaletteGroup[] {
     bySlug.set(slug, [...(bySlug.get(slug) ?? []), item]);
   }
   return sortGroups(
-    [...bySlug.entries()].map(([slug, entries]) => {
-      const queries = entries.filter(entry => entry.kind === 'query').length;
-      const actions = entries.length - queries;
-      return {
-        id: `app:${slug}`,
-        title: paletteAppLabel(slug),
-        description: `${actions} action${actions === 1 ? '' : 's'}${queries ? ` · ${queries} quer${queries === 1 ? 'y' : 'ies'}` : ''}`,
-        appSlug: slug,
-        items: entries,
+    [...bySlug.entries()].flatMap(([slug, entries]) => {
+      const group = (items: PaletteItem[], suffix = '', label = ''): PaletteGroup => {
+        const queries = items.filter(entry => entry.kind === 'query').length;
+        const actions = items.length - queries;
+        return {
+          id: `app:${slug}${suffix}`,
+          title: paletteAppLabel(slug) + label,
+          description: `${actions} action${actions === 1 ? '' : 's'}${queries ? ` · ${queries} quer${queries === 1 ? 'y' : 'ies'}` : ''}`,
+          appSlug: slug,
+          items,
+        };
       };
+      if (slug !== 'subscriptions') return [group(entries)];
+
+      // Keep each report beside its direct counterpart. Only use registered
+      // extension queries here, never a similarly named live tool or trigger.
+      const prefix = 'archway-subscriptions-reports__';
+      const reports = new Set<string>();
+      for (const entry of entries) {
+        if (entry.extensionId && entry.kind === 'query' && entry.toolName?.startsWith(prefix)) {
+          reports.add(entry.toolName);
+          reports.add(entry.toolName.slice(prefix.length));
+        }
+      }
+      const main: PaletteItem[] = [];
+      const reads: PaletteItem[] = [];
+      for (const entry of entries) {
+        if (entry.extensionId && entry.kind === 'query' && entry.toolName && reports.has(entry.toolName)) {
+          reads.push(entry);
+        } else {
+          main.push(entry);
+        }
+      }
+      return [
+        ...(main.length ? [group(main)] : []),
+        ...(reads.length ? [group(reads, ':reports', ' reports')] : []),
+      ];
     }),
   );
 }
