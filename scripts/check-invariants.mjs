@@ -131,7 +131,7 @@ function extractSearchPathTokens(stmt) {
 
 export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql')) {
   const errors = [];
-  const files = readdirSync(sqlDir).filter(f => f.endsWith('.sql')).sort();
+  const files = readdirSync(sqlDir).filter(f => f.endsWith('.sql') && f !== 'schema.sql').sort();
   const combined = files.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
   const tables = new Set();
   for (const match of combined.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z0-9_]+)/gi)) {

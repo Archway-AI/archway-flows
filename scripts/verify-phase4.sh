@@ -25,7 +25,10 @@ for required_file in \
   sql/0008_run_list_indexes.sql \
   sql/0009_enc_kv_webhook_secret_ref.sql \
   sql/0010_harden_definer_search_path_and_temp.sql \
+  sql/0011_table_comments.sql \
+  sql/schema.sql \
   sql/setup-backup-role.sql \
+  docs/database.md \
   docs/OPERATIONS-AUTOSCALING.md \
   docs/MIGRATING-FROM-SHOPIFY-FLOW.md \
   docs/MIGRATING-FROM-N8N.md \
