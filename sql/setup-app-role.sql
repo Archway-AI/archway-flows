@@ -80,4 +80,15 @@ BEGIN
     EXECUTE format('REVOKE ALL ON FUNCTION public.fl_record_step_usage(text, double precision, integer) FROM %I', grantee_name);
   END LOOP;
   EXECUTE format('GRANT EXECUTE ON FUNCTION public.fl_record_step_usage(text, double precision, integer) TO %I', app_role);
+  REVOKE ALL ON FUNCTION public.archway_org_id() FROM PUBLIC;
+  FOR grantee_name IN
+    SELECT r.rolname FROM pg_catalog.pg_proc p
+    CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) acl
+    JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+    WHERE p.oid = 'public.archway_org_id()'::regprocedure
+      AND acl.grantee <> p.proowner AND r.rolname <> app_role
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION public.archway_org_id() FROM %I', grantee_name);
+  END LOOP;
+  EXECUTE format('GRANT EXECUTE ON FUNCTION public.archway_org_id() TO %I', app_role);
 END $$;

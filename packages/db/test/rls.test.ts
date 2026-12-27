@@ -5,7 +5,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Pool } from 'pg';
-import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, lookupSubscriptionByTokenHash, withOrgTx, RunsRepository } from '../dist/index.js';
+import { applyControlPlaneSchema, assertNonPrivilegedRuntimeRole, createPool, loadMigrationsManifest, lookupSubscriptionByTokenHash, withOrgTx, RunsRepository } from '../dist/index.js';
 
 const url = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://flows_admin:flows_dev_password@127.0.0.1:15439/archway_flows_dev';
 const password = process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026';
@@ -226,7 +226,8 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
       const lookupFnSig = 'public.fl_lookup_subscription_by_token_hash(text)';
       const quotaFnSig = 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)';
       const stepFnSig = 'public.fl_record_step_usage(text, double precision, integer)';
-      for (const fnSig of [lookupFnSig, quotaFnSig, stepFnSig]) {
+      const orgHelperFnSig = 'public.archway_org_id()';
+      for (const fnSig of [lookupFnSig, quotaFnSig, stepFnSig, orgHelperFnSig]) {
         assert.equal((await admin.query("SELECT has_function_privilege('public', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, false, fnSig);
         assert.equal((await admin.query("SELECT has_function_privilege('flows_app', $1, 'EXECUTE') AS allowed", [fnSig])).rows[0].allowed, true, fnSig);
       }
@@ -234,10 +235,10 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
         `SELECT p.oid::regprocedure::text AS sig, p.prosecdef, p.proconfig
          FROM pg_catalog.pg_proc p
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-         WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname LIKE 'fl\\_%' ESCAPE '\\')
+         WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname LIKE 'fl\\_%' ESCAPE '\\' OR p.proname = 'archway_org_id')
          ORDER BY sig`,
       );
-      assert.ok(hardenedProcs.rows.length >= 4, 'expected all 4 fl_* control-plane functions');
+      assert.ok(hardenedProcs.rows.length >= 5, 'expected all 5 control-plane functions including public.archway_org_id()');
       for (const row of hardenedProcs.rows) {
         assert.ok(
           row.proconfig?.includes('search_path=pg_catalog, pg_temp'),
@@ -356,6 +357,8 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const quotaReapIndex = statements.findIndex(sql => sql.includes('app.last_reaped_run_ids'));
   const encKvIndex = statements.findIndex(sql => sql.includes('enc_kv:whs_') && !sql.includes('CREATE TABLE IF NOT EXISTS public.fl_runs'));
   const hardenIndex = statements.findIndex(sql => sql.includes('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC') && sql.includes('ALTER FUNCTION public.fl_reject_immutable_change()'));
+  const tableCommentsIndex = statements.findIndex(sql => sql.includes('COMMENT ON TABLE public.fl_flows'));
+  const rlsHelperIndex = statements.findIndex(sql => sql.includes('CREATE OR REPLACE FUNCTION public.archway_org_id()'));
   const setupIndex = statements.findIndex(sql => sql.includes('flows.app_password') && !sql.startsWith('SELECT set_config'));
   const commitIndex = statements.indexOf('COMMIT');
   const concurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_due_idx'));
@@ -366,7 +369,7 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const outboxRunConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_state_kv_agent_cb_outbox_run_idx'));
   const runListConcurrentIndex = statements.findIndex(sql => sql.includes('CREATE INDEX CONCURRENTLY IF NOT EXISTS fl_runs_org_started_idx'));
   const unlockIndex = statements.findIndex(sql => sql.includes("pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))"));
-  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && encKvIndex > quotaReapIndex && hardenIndex > encKvIndex && setupIndex > hardenIndex && commitIndex > setupIndex);
+  assert.ok(schemaIndex > 0 && migrationIndex > schemaIndex && phase4Index > migrationIndex && quotaRpcIndex > phase4Index && quotaReapIndex > quotaRpcIndex && encKvIndex > quotaReapIndex && hardenIndex > encKvIndex && tableCommentsIndex > hardenIndex && rlsHelperIndex > tableCommentsIndex && setupIndex > rlsHelperIndex && commitIndex > setupIndex);
   assert.ok(
     concurrentIndex > commitIndex &&
     replayConcurrentIndex > commitIndex &&
@@ -514,6 +517,11 @@ test('SQL static guardrail: every function latest definition pins search_path = 
   const funcs = new Map<string, { file: string; securityDefiner: boolean; searchPath: string[] | null; revokedFromPublic: boolean }>();
   const composeSource = await readFile(path.join(repoRoot, 'compose.quickstart.yml'), 'utf8');
   const deployReadme = await readFile(path.join(repoRoot, 'deploy/single-host/README.md'), 'utf8');
+  const manifest = loadMigrationsManifest();
+  const manifestFiles = manifest.migrations.map((entry) => entry.file);
+  assert.deepEqual([...manifestFiles].sort(), [...migrationFiles].sort(), 'sql/migrations.json must list every sql/NNNN_*.sql file');
+  assert.ok(composeSource.includes('/sql/migrations.json'), 'compose.quickstart.yml must drive migrations from /sql/migrations.json');
+  assert.ok(composeSource.includes("'transactional'") && composeSource.includes("'concurrent'"), 'compose.quickstart.yml must execute both transactional and concurrent manifest phases');
 
   // Execute real applyControlPlaneSchema against a recording admin pool to prove every
   // sql/NNNN_*.sql migration and setup-app-role.sql is actually applied at runtime.
@@ -584,7 +592,6 @@ test('SQL static guardrail: every function latest definition pins search_path = 
         `applyControlPlaneSchema must execute sql/${file} inside the bootstrap transaction`,
       );
     }
-    assert.ok(composeSource.includes(`/sql/${file}`), `compose.quickstart.yml must apply /sql/${file}`);
     assert.ok(deployReadme.includes(`sql/${file}`), `deploy/single-host/README.md must list sql/${file}`);
 
     for (const stmt of stripCommentsAndBodies(content)) {
@@ -624,7 +631,7 @@ test('SQL static guardrail: every function latest definition pins search_path = 
     }
   }
 
-  assert.equal(funcs.size, 4, `expected 4 control-plane functions across sql/*.sql, found ${[...funcs.keys()].join(', ')}`);
+  assert.equal(funcs.size, 5, `expected 5 control-plane functions across sql/*.sql, found ${[...funcs.keys()].join(', ')}`);
   for (const [sig, meta] of funcs) {
     assert.deepEqual(
       meta.searchPath,

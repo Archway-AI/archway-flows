@@ -1,6 +1,25 @@
-import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import type { Pool, PoolClient, PoolConfig, QueryResultRow } from 'pg';
+import {
+  getConcurrentIndexNames,
+  getConcurrentMigrations,
+  getTransactionalMigrations,
+  loadMigrationsManifest,
+  readSqlAsset,
+} from './migrations-manifest.js';
+
+export {
+  MIGRATIONS_MANIFEST_URL,
+  getConcurrentIndexNames,
+  getConcurrentMigrations,
+  getTransactionalMigrations,
+  loadMigrationsManifest,
+  readSqlAsset,
+  validateMigrationsManifest,
+  type MigrationEntry,
+  type MigrationPhase,
+  type MigrationsManifest,
+} from './migrations-manifest.js';
 
 export function createPool(connectionString: string, opts: Omit<PoolConfig, 'connectionString'> = {}): Pool {
   return new pg.Pool({ max: 32, ...opts, connectionString });
@@ -43,34 +62,24 @@ export async function withOrgTx<T>(
 }
 
 export async function applyControlPlaneSchema(adminPool: Pool, options: { appRole?: string; appPassword: string }): Promise<void> {
-  const [schema, runtime, phase4, quotaRpcs, quotaReapIds, encKvWebhookSecretRef, hardenDefinerSearchPathAndTemp, tableComments, callbackIndexes, replayAuditIndex, runListIndexes, setup] = await Promise.all([
-    readFile(new URL('../../../sql/0001_init.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0009_enc_kv_webhook_secret_ref.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0010_harden_definer_search_path_and_temp.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0011_table_comments.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0007_replay_audit_index.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/0008_run_list_indexes.sql', import.meta.url), 'utf8'),
-    readFile(new URL('../../../sql/setup-app-role.sql', import.meta.url), 'utf8'),
+  const manifest = loadMigrationsManifest();
+  const transactionalEntries = getTransactionalMigrations(manifest);
+  const concurrentEntries = getConcurrentMigrations(manifest);
+  const expectedConcurrentIndexes = getConcurrentIndexNames(manifest);
+  const [transactionalSqls, concurrentSqls, setup] = await Promise.all([
+    Promise.all(transactionalEntries.map((entry) => readSqlAsset(entry.file, manifest))),
+    Promise.all(concurrentEntries.map((entry) => readSqlAsset(entry.file, manifest))),
+    readSqlAsset(manifest.roleSetup, manifest),
   ]);
   const client = await adminPool.connect();
   let rollbackError: Error | undefined;
   let releaseError: Error | undefined;
   try {
     await client.query('BEGIN');
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0))");
-    await client.query(schema);
-    await client.query(runtime);
-    await client.query(phase4);
-    await client.query(quotaRpcs);
-    await client.query(quotaReapIds);
-    await client.query(encKvWebhookSecretRef);
-    await client.query(hardenDefinerSearchPathAndTemp);
-    await client.query(tableComments);
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('${manifest.advisoryLocks.transactional}', 0))`);
+    for (const sql of transactionalSqls) {
+      await client.query(sql);
+    }
     await client.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [options.appRole ?? 'flows_app', options.appPassword]);
     await client.query(setup);
     await client.query('COMMIT');
@@ -80,13 +89,14 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
     throw error;
   }
   // The name check below reads a statement from its first word, so comment lines go first.
-  const indexStatements = [callbackIndexes, replayAuditIndex, runListIndexes]
-    .flatMap(sql => sql.replace(/^\s*--.*$/gm, '').split(';'))
-    .map(stmt => stmt.trim())
-    .filter(stmt => stmt.length > 0);
+  const indexStatements = concurrentSqls
+    .flatMap((sql) => sql.replace(/^\s*--.*$/gm, '').split(';'))
+    .map((stmt) => stmt.trim())
+    .filter((stmt) => stmt.length > 0);
+  const verifiedIndexes = new Set<string>();
   let locked = false;
   try {
-    await client.query("SELECT pg_advisory_lock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))");
+    await client.query(`SELECT pg_advisory_lock(hashtextextended('${manifest.advisoryLocks.concurrent}', 0))`);
     locked = true;
     for (const stmt of indexStatements) {
       const match = /^CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i.exec(stmt);
@@ -100,7 +110,7 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
            WHERE n.nspname = 'public' AND c.relname = $1`,
           [indexName],
         );
-        if (pre.rows.length > 0 && pre.rows.some(r => r.indisvalid === false)) {
+        if (pre.rows.length > 0 && pre.rows.some((r) => r.indisvalid === false)) {
           await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public."${indexName}"`);
         }
       }
@@ -117,12 +127,18 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
         if (post.rows.length !== 1 || post.rows[0]?.indisvalid !== true) {
           throw new Error(`Concurrent index ${indexName} missing or invalid after creation`);
         }
+        verifiedIndexes.add(indexName);
+      }
+    }
+    for (const expectedIndex of expectedConcurrentIndexes) {
+      if (!verifiedIndexes.has(expectedIndex)) {
+        throw new Error(`Declared concurrent index ${expectedIndex} was not created by concurrent migrations`);
       }
     }
   } finally {
     if (locked) {
       try {
-        await client.query("SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0))");
+        await client.query(`SELECT pg_advisory_unlock(hashtextextended('${manifest.advisoryLocks.concurrent}', 0))`);
       } catch (failure) {
         releaseError = failure instanceof Error ? failure : new Error(String(failure));
       }
@@ -141,10 +157,12 @@ export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<void> 
     AND pg_catalog.to_regprocedure('public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)') IS NOT NULL
     AND has_function_privilege(current_user, 'public.fl_consume_run_quota(text, double precision, double precision, text, boolean, integer, integer, bigint, integer)', 'EXECUTE')
     AND pg_catalog.to_regprocedure('public.fl_record_step_usage(text, double precision, integer)') IS NOT NULL
-    AND has_function_privilege(current_user, 'public.fl_record_step_usage(text, double precision, integer)', 'EXECUTE') AS safe
+    AND has_function_privilege(current_user, 'public.fl_record_step_usage(text, double precision, integer)', 'EXECUTE')
+    AND pg_catalog.to_regprocedure('public.archway_org_id()') IS NOT NULL
+    AND has_function_privilege(current_user, 'public.archway_org_id()', 'EXECUTE') AS safe
     FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass('public.fl_flows')
     WHERE r.rolname = current_user`);
-  if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged, must not own or inherit ownership of public.fl_flows, and requires 0004 quota RPC migrations');
+  if (result.rows[0]?.safe !== true) throw new Error('Runtime role must not be privileged, must not own or inherit ownership of public.fl_flows, and requires 0004 quota RPC and 0012 archway_org_id() migrations');
 }
 
 export async function assertEncKvWebhookSecretRefSupported(pool: Pool): Promise<void> {

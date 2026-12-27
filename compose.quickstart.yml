@@ -46,69 +46,79 @@ services:
       - -eu
       - -c
       - |
-        psql -q -v ON_ERROR_STOP=1 <<'SQL'
-        BEGIN;
-        SELECT pg_advisory_xact_lock(hashtextextended('archway-flows:schema-bootstrap', 0));
-        \i /sql/0001_init.sql
-        \i /sql/0002_phase1_runtime.sql
-        \i /sql/0003_phase4_quotas_audit.sql
-        \i /sql/0004_perf_quota_rpcs.sql
-        \i /sql/0005_agent_ops_quota_reap_ids.sql
-        \i /sql/0009_enc_kv_webhook_secret_ref.sql
-        \i /sql/0010_harden_definer_search_path_and_temp.sql
-        \i /sql/0011_table_comments.sql
-        \getenv app_password FLOWS_APP_PASSWORD
-        SELECT set_config('flows.app_role', 'flows_app', true) IS NOT NULL AS role_set,
-               set_config('flows.app_password', :'app_password', true) IS NOT NULL AS password_set;
-        \i /sql/setup-app-role.sql
-        COMMIT;
+        MANIFEST_JSON="$$(cat /sql/migrations.json)"
+        TX_SQL="$$(psql -tAq -v ON_ERROR_STOP=1 -v manifest="$$MANIFEST_JSON" <<'SQL'
+        WITH doc AS (
+          SELECT (:'manifest'::jsonb) AS j
+        ),
+        tx_rows AS (
+          SELECT ord, elem->>'file' AS file
+          FROM doc, jsonb_array_elements(j->'migrations') WITH ORDINALITY AS m(elem, ord)
+          WHERE elem->>'phase' = 'transactional'
+        ),
+        validated AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0
+              AND bool_and(file ~ '^[0-9]{4}_[a-z0-9_]+\.sql$$')
+              AND bool_and((doc.j->>'roleSetup') ~ '^[a-z0-9_-]+\.sql$$')
+            THEN 1 ELSE 0 END AS files_ok,
+            string_agg(format('\i /sql/%s', file), E'\n' ORDER BY ord) AS include_lines
+          FROM doc, tx_rows
+        )
+        SELECT E'BEGIN;\n'
+          || format('SELECT pg_advisory_xact_lock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'transactional') || E'\n'
+          || validated.include_lines || E'\n'
+          || E'\\getenv app_password FLOWS_APP_PASSWORD\n'
+          || E'SELECT set_config(''flows.app_role'', ''flows_app'', true) IS NOT NULL AS role_set,\n'
+          || E'       set_config(''flows.app_password'', :''app_password'', true) IS NOT NULL AS password_set;\n'
+          || format('\i /sql/%s', doc.j->>'roleSetup') || E'\n'
+          || 'COMMIT;'
+        FROM doc, validated
+        WHERE validated.files_ok = 1;
         SQL
-        psql -q -v ON_ERROR_STOP=1 <<'SQL'
-        SELECT pg_advisory_lock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));
-        SELECT format('DROP INDEX CONCURRENTLY IF EXISTS public.%I;', c.relname)
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-        WHERE n.nspname = 'public'
-          AND c.relname IN (
-            'fl_state_kv_agent_cb_outbox_due_idx',
-            'fl_state_kv_agent_cb_outbox_lease_idx',
-            'fl_runs_org_terminal_finished_idx',
-            'fl_dedupe_keys_agent_cb_expires_idx',
-            'fl_state_kv_agent_cb_approval_ts_expires_idx',
-            'fl_audit_log_replay_org_resource_idx',
-            'fl_audit_log_agent_trigger_org_resource_idx',
-            'fl_audit_log_callback_delivered_idx',
-            'fl_dedupe_keys_agent_cb_sent_run_idx',
-            'fl_state_kv_agent_cb_outbox_run_idx',
-            'fl_runs_org_started_idx'
-          )
-          AND NOT i.indisvalid
-        \gexec
-        \i /sql/0006_agent_callback_indexes.sql
-        \i /sql/0007_replay_audit_index.sql
-        \i /sql/0008_run_list_indexes.sql
-        SELECT 1 / CASE WHEN COUNT(*) = 11 THEN 1 ELSE 0 END AS all_concurrent_indexes_valid
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-        WHERE n.nspname = 'public'
-          AND c.relname IN (
-            'fl_state_kv_agent_cb_outbox_due_idx',
-            'fl_state_kv_agent_cb_outbox_lease_idx',
-            'fl_runs_org_terminal_finished_idx',
-            'fl_dedupe_keys_agent_cb_expires_idx',
-            'fl_state_kv_agent_cb_approval_ts_expires_idx',
-            'fl_audit_log_replay_org_resource_idx',
-            'fl_audit_log_agent_trigger_org_resource_idx',
-            'fl_audit_log_callback_delivered_idx',
-            'fl_dedupe_keys_agent_cb_sent_run_idx',
-            'fl_state_kv_agent_cb_outbox_run_idx',
-            'fl_runs_org_started_idx'
-          )
-          AND i.indisvalid;
-        SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));
+        )"
+        printf '%s\n' "$$TX_SQL" | psql -q -v ON_ERROR_STOP=1
+        CONCURRENT_SQL="$$(psql -tAq -v ON_ERROR_STOP=1 -v manifest="$$MANIFEST_JSON" <<'SQL'
+        WITH doc AS (
+          SELECT (:'manifest'::jsonb) AS j
+        ),
+        conc_rows AS (
+          SELECT ord, elem->>'file' AS file, COALESCE(elem->'indexes', '[]'::jsonb) AS indexes
+          FROM doc, jsonb_array_elements(j->'migrations') WITH ORDINALITY AS m(elem, ord)
+          WHERE elem->>'phase' = 'concurrent'
+        ),
+        idx_rows AS (
+          SELECT idx
+          FROM conc_rows, jsonb_array_elements_text(indexes) AS idx
+        ),
+        validated_files AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0 AND bool_and(file ~ '^[0-9]{4}_[a-z0-9_]+\.sql$$') THEN 1 ELSE 0 END AS files_ok,
+            string_agg(format('\i /sql/%s', file), E'\n' ORDER BY ord) AS include_lines
+          FROM conc_rows
+        ),
+        validated_idx AS (
+          SELECT
+            1 / CASE WHEN COUNT(*) > 0 AND bool_and(idx ~ '^[a-z_][a-z0-9_]*$$') THEN 1 ELSE 0 END AS idx_ok,
+            string_agg(quote_literal(idx), ', ') AS literals,
+            COUNT(*) AS total
+          FROM idx_rows
+        )
+        SELECT format('SELECT pg_advisory_lock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent') || E'\n'
+          || 'SELECT format(''DROP INDEX CONCURRENTLY IF EXISTS public.%I;'', c.relname) '
+          || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND NOT i.indisvalid' || E'\n'
+          || E'\\gexec\n'
+          || validated_files.include_lines || E'\n'
+          || 'SELECT 1 / CASE WHEN COUNT(*) = ' || validated_idx.total || ' THEN 1 ELSE 0 END AS all_concurrent_indexes_valid '
+          || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND i.indisvalid;' || E'\n'
+          || format('SELECT pg_advisory_unlock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent')
+        FROM doc, validated_files, validated_idx
+        WHERE validated_files.files_ok = 1 AND validated_idx.idx_ok = 1;
         SQL
+        )"
+        printf '%s\n' "$$CONCURRENT_SQL" | psql -q -v ON_ERROR_STOP=1
 
   temporal-init:
     image: postgres:18-alpine

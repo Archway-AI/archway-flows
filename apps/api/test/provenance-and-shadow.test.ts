@@ -1104,18 +1104,24 @@ test('production wiring exposes provenance routes in discovery, compose, agent p
   assert.ok(spec.paths['/v1/runs/{runId}/bundle']!.get.responses['409']);
   assert.deepEqual(spec.paths['/v1/flows/{slug}/shadow-replay']!.post.requestBody.content['application/json'].schema.additionalProperties, false);
 
+  const { loadMigrationsManifest, getConcurrentMigrations } = await import('@archwayai/flows-db');
+  const manifest = loadMigrationsManifest();
+  assert.equal(manifest.advisoryLocks.concurrent, 'archway-flows:schema-bootstrap-concurrent');
+  const concurrentFiles = getConcurrentMigrations(manifest).map((entry) => entry.file);
+  assert.ok(concurrentFiles.includes('0006_agent_callback_indexes.sql'));
+  assert.ok(concurrentFiles.includes('0007_replay_audit_index.sql'));
+  assert.ok(concurrentFiles.indexOf('0006_agent_callback_indexes.sql') < concurrentFiles.indexOf('0007_replay_audit_index.sql'));
+
   const compose = readFileSync(`${root}compose.quickstart.yml`, 'utf8');
-  const lockStmt = "SELECT pg_advisory_lock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));";
-  const unlockStmt = "SELECT pg_advisory_unlock(hashtextextended('archway-flows:schema-bootstrap-concurrent', 0));";
-  const mig6 = '\\i /sql/0006_agent_callback_indexes.sql';
-  const mig7 = '\\i /sql/0007_replay_audit_index.sql';
+  const lockStmt = "SELECT pg_advisory_lock(hashtextextended(%L, 0));";
+  const unlockStmt = "SELECT pg_advisory_unlock(hashtextextended(%L, 0));";
+  const includeToken = 'validated_files.include_lines';
+  assert.ok(compose.includes('/sql/migrations.json'));
   assert.ok(compose.includes(lockStmt));
   assert.ok(compose.includes(unlockStmt));
-  assert.ok(compose.includes(mig6));
-  assert.ok(compose.includes(mig7));
-  assert.ok(compose.indexOf(lockStmt) < compose.indexOf(mig6));
-  assert.ok(compose.indexOf(mig6) < compose.indexOf(mig7));
-  assert.ok(compose.indexOf(mig7) < compose.indexOf(unlockStmt));
+  assert.ok(compose.includes(includeToken));
+  assert.ok(compose.indexOf(lockStmt) < compose.indexOf(includeToken));
+  assert.ok(compose.indexOf(includeToken) < compose.indexOf(unlockStmt));
   assert.ok(compose.includes('ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY:'));
   assert.ok(compose.includes('ARCHWAY_FLOWS_PROVENANCE_SIGNING_KEY_ID:'));
 
