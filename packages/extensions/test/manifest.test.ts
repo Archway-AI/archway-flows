@@ -398,7 +398,7 @@ test('every estate trigger refreshes live state through a closed read-only query
   const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
   const referenced = new Set<string>();
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
-    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.8.0' : '1.1.0', manifest.appSlug);
+    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.9.0' : '1.1.0', manifest.appSlug);
     for (const trigger of manifest.triggers) {
       const label = `${manifest.appSlug}: ${trigger.id}`;
       assert.equal(typeof trigger.refreshQueryId, 'string', label);
@@ -485,7 +485,7 @@ test('new lifecycle triggers and refresh queries are registered without disturbi
     assert.equal(trigger?.refreshQueryId, refreshQueryId);
   }
   assert.deepEqual(BUILTIN_ESTATE_MANIFESTS.map(m => [m.appSlug, m.triggers.length, m.queries.length, m.actions.length]), [
-    ['commerce', 7, 6, 2], ['subscriptions', 6, 23, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
+    ['commerce', 7, 6, 2], ['subscriptions', 6, 25, 4], ['reviews', 5, 4, 2], ['campaigns', 5, 4, 5],
     ['convert', 5, 4, 3], ['helpdesk', 5, 3, 6], ['crm', 7, 8, 9],
   ]);
   for (const id of [
@@ -713,7 +713,9 @@ test('every tool published on main keeps its schema digest and only new tools ar
   for (const [name, schemaHash] of mainToolDigests) assert.equal(descriptors[name]?.schemaHash, schemaHash, name);
   const published = new Set(mainToolDigests.map(([name]) => name));
   const added = Object.keys(descriptors).filter(name => !published.has(name));
-  assert.equal(added.length, 38);
+  assert.equal(added.length, 40);
+  assert.ok(added.includes('subscriptions_paid_save_cohort'));
+  assert.ok(added.includes('archway-subscriptions-reports__subscriptions_paid_save_cohort'));
   assert.ok(added.includes('subscriptions_recovery_cohort'));
   assert.ok(added.includes('archway-subscriptions-reports__subscriptions_recovery_cohort'));
   assert.equal(descriptors.subscriptions_check_recovery_attempt?.schemaHash,

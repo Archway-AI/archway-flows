@@ -1,7 +1,7 @@
 {
   "schema": "archway.flow-extension.v1",
   "appSlug": "subscriptions",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "title": "Subscriptions",
   "description": "Flows integration for subscriptions.",
   "triggers": [
@@ -2519,6 +2519,331 @@
       },
       "sideEffects": "none",
       "connectToolName": "archway-subscriptions-reports__subscriptions_recovery_cohort"
+    },
+    {
+      "id": "subscriptions.paid_save_cohort",
+      "title": "Review paid retention after a save offer",
+      "description": "Review the first customer save per subscription in the last 180 days. Choose one offer, currency and horizon of 30, 60 or 90 days. The rate counts eligible subscriptions that paid and stayed through the horizon. Pending observations and undated cancellations are excluded. The rate is absent without eligible observations. First payments are gross minor units before refunds and can include later cancellations. Do not add horizons or infer causal lift.",
+      "toolOrOperation": "subscriptions_paid_save_cohort",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "offer_kind": {
+            "type": "string",
+            "enum": [
+              "discount_percent",
+              "skip_next_cycle",
+              "pause_subscription",
+              "swap_product",
+              "delay_days",
+              "stacked",
+              "other"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "horizon_days": {
+            "type": "integer",
+            "enum": [
+              30,
+              60,
+              90
+            ]
+          }
+        },
+        "required": [
+          "offer_kind",
+          "currency",
+          "horizon_days"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "window_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "coverage": {
+            "type": "string",
+            "const": "first_customer_saves_180d"
+          },
+          "amount_basis": {
+            "type": "string",
+            "const": "first_gross_receipt"
+          },
+          "offer_kind": {
+            "type": "string",
+            "enum": [
+              "discount_percent",
+              "skip_next_cycle",
+              "pause_subscription",
+              "swap_product",
+              "delay_days",
+              "stacked",
+              "other"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "currency_minor_exponent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "horizon_days": {
+            "type": "integer",
+            "enum": [
+              30,
+              60,
+              90
+            ]
+          },
+          "has_evidence": {
+            "type": "boolean"
+          },
+          "has_mature_cohort": {
+            "type": "boolean"
+          },
+          "eligible": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "pending": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "undated_cancellations": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid_and_retained": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "recancelled": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "first_paid_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid_retention_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        "required": [
+          "window_start",
+          "as_of",
+          "coverage",
+          "amount_basis",
+          "offer_kind",
+          "currency",
+          "currency_minor_exponent",
+          "horizon_days",
+          "has_evidence",
+          "has_mature_cohort",
+          "eligible",
+          "pending",
+          "undated_cancellations",
+          "paid",
+          "paid_and_retained",
+          "recancelled",
+          "first_paid_minor"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "subscriptions.paid_save_cohort_connect",
+      "title": "Review paid retention after a save offer in Connect",
+      "description": "Review the first customer save per subscription in the last 180 days. Choose one offer, currency and horizon of 30, 60 or 90 days. The rate counts eligible subscriptions that paid and stayed through the horizon. Pending observations and undated cancellations are excluded. The rate is absent without eligible observations. First payments are gross minor units before refunds and can include later cancellations. Do not add horizons or infer causal lift.",
+      "toolOrOperation": "subscriptions_paid_save_cohort_connect",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "offer_kind": {
+            "type": "string",
+            "enum": [
+              "discount_percent",
+              "skip_next_cycle",
+              "pause_subscription",
+              "swap_product",
+              "delay_days",
+              "stacked",
+              "other"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "horizon_days": {
+            "type": "integer",
+            "enum": [
+              30,
+              60,
+              90
+            ]
+          }
+        },
+        "required": [
+          "offer_kind",
+          "currency",
+          "horizon_days"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "window_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "coverage": {
+            "type": "string",
+            "const": "first_customer_saves_180d"
+          },
+          "amount_basis": {
+            "type": "string",
+            "const": "first_gross_receipt"
+          },
+          "offer_kind": {
+            "type": "string",
+            "enum": [
+              "discount_percent",
+              "skip_next_cycle",
+              "pause_subscription",
+              "swap_product",
+              "delay_days",
+              "stacked",
+              "other"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "currency_minor_exponent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "horizon_days": {
+            "type": "integer",
+            "enum": [
+              30,
+              60,
+              90
+            ]
+          },
+          "has_evidence": {
+            "type": "boolean"
+          },
+          "has_mature_cohort": {
+            "type": "boolean"
+          },
+          "eligible": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "pending": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "undated_cancellations": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid_and_retained": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "recancelled": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "first_paid_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paid_retention_rate_bps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        },
+        "required": [
+          "window_start",
+          "as_of",
+          "coverage",
+          "amount_basis",
+          "offer_kind",
+          "currency",
+          "currency_minor_exponent",
+          "horizon_days",
+          "has_evidence",
+          "has_mature_cohort",
+          "eligible",
+          "pending",
+          "undated_cancellations",
+          "paid",
+          "paid_and_retained",
+          "recancelled",
+          "first_paid_minor"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none",
+      "connectToolName": "archway-subscriptions-reports__subscriptions_paid_save_cohort"
     }
   ],
   "actions": [

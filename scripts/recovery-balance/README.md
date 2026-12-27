@@ -98,3 +98,11 @@ Pair the 1.8.0 registry with [Subscriptions #498](https://github.com/Archway-AI/
 Pass one currency and a 7-, 14- or 30-day horizon. For example, `{"currency":"KWD","horizon_days":7}` reports the first failed charges from the last 90 days. Charges still within the horizon remain pending and do not affect the rate. An absent rate means there were no mature observations. A zero rate requires at least one mature charge. Keep overlapping horizons separate. Amounts are gross receipts before costs and refunds.
 
 The PostgreSQL fixture includes a success exactly seven days after the first failure, one pending observation and an unrelated tenant. The 30-day window has no mature charges. Other controls cover discovery, grant changes, invalid results and a failed audit. The lookup never initiates a retry.
+
+### Paid retention after a save offer
+
+Use the 1.9.0 registry with [Connect #203](https://github.com/Archway-AI/mcp-server/pull/203) and [Subscriptions #520](https://github.com/Archway-AI/archway-subscriptions/pull/520) for the pilot or [#521](https://github.com/Archway-AI/archway-subscriptions/pull/521) for the later schema. Run both reporting commands above. The optional lookup is `subscriptions_paid_save_cohort` or `archway-subscriptions-reports__subscriptions_paid_save_cohort` through Connect. The upstream viewer, server policy and principal grant must each allow the exact upstream name.
+
+Pass one offer, currency and horizon, for example `{"offer_kind":"delay_days","currency":"KWD","horizon_days":30}`. The first customer acceptance per subscription in 180 days determines the offer. Look for `paid_and_retained` divided by `eligible` at 30, 60 or 90 days. Pending and undated cases are reported separately. A missing rate means the denominator is empty. Gross first payments include customers who paid and then cancelled within the window. Avoid adding overlapping windows and drawing conclusions about causal lift.
+
+The PostgreSQL example has one customer who pays on day 30 and cancels on day 60. The day 90 observation is pending. The second accepted offer gets no credit. The example also checks an unrelated store, a different currency and a failed audit. No payment or retry is initiated.
