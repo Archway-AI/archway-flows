@@ -284,7 +284,7 @@ describe('Wave 5A slice 1 step box and words', () => {
     expect(describeCondition({ op: 'gt', path: 'trigger.properties.total', value: 500 })).toBe('Total is over 500');
     expect(describeFlowStep('node', { id: 'lookup', type: 'query', tool: 'commerce_get_order' })).toEqual({ title: 'Get order', subtitle: 'Commerce' });
     expect(describeFlowStep('node', { id: 'ping', type: 'connect_tool', tool: 'slack_postMessage' })).toEqual({ title: 'Post message', subtitle: 'Slack' });
-    expect(describeFlowStep('node', { id: 'mail', type: 'connect_tool', tool: 'campaigns_send_email' }).subtitle).toBe('Email · Campaigns');
+    expect(describeFlowStep('node', { id: 'mail', type: 'connect_tool', tool: 'campaigns_send_email' }).subtitle).toBe('Email in Campaigns');
     expect(describeFlowStep('node', { id: 'journey', type: 'subflow', flowSlug: 'campaigns-send-welcome' }).subtitle).toBe('Flow in Campaigns');
     expect(describeCondition({ op: 'exists', path: 'trigger.discount_code' })).toBe('Discount code is set');
     expect(describeCondition({ op: 'exists', path: 'trigger.discount_code', value: true })).toBe('Discount code is set');
@@ -687,7 +687,7 @@ describe('Wave 5A slice 1 design review fixes', () => {
     expect(buildStepAriaLabel(words, undefined, detail)).toContain('Pinned test data');
     const html = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true, durationMs: 120, receiptId: 'rcpt_1' });
     expect(html).toContain('<span>Pinned</span>');
-    expect(html).toMatch(/<div class="studio-flow-node[^"]*" title="[^"]*Pinned · 120 ms · Action Ledger receipt rcpt_1"/);
+    expect(html).toMatch(/<div class="studio-flow-node[^"]*" title="[^"]*Pinned, 120 ms, Action Ledger receipt rcpt_1"/);
     expect(html).not.toContain('Pinned test data');
     const failed = renderStep({ id: 'lookup', type: 'http_request' }, { pinned: true, runStatus: 'failed', durationMs: 120 });
     expect(failed).toContain('Pinned test data');
@@ -871,14 +871,15 @@ describe('Wave 5A slice 1 review 34 remaining items', () => {
     }
   });
 
-  it('fits App notification · Campaigns in the words box inside the horizontal step pitch', () => {
-    const measured = 157;
+  it('fits the longest channel captions in the words box inside the horizontal step pitch', () => {
+    // Instrument Sans 12px in the browser: "Text message in Campaigns" 154px, "App message in Campaigns" 153.3px.
+    const measured = 154;
     expect(STEP_LABEL_WIDTH).toBeGreaterThanOrEqual(measured);
     const width = Number(rule('.studio-step-words').match(/\n  width: (\d+)px;/)?.[1]);
     expect(width).toBe(STEP_LABEL_WIDTH);
     expect(width).toBeGreaterThanOrEqual(measured);
     expect(LAYER_SPACING_X - width).toBeGreaterThan(0);
     const html = renderStep({ id: 'nudge', type: 'connect_tool', tool: 'campaigns_send_push' });
-    expect(html).toContain('<div class="studio-step-subtitle">App notification · Campaigns</div>');
+    expect(html).toContain('<div class="studio-step-subtitle">App message in Campaigns</div>');
   });
 });

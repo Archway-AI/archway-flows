@@ -117,10 +117,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
 
   return (
     <div className="studio-page studio-auto">
-      <p className="studio-page-lead">
-        Pick a ready-made automation by app or purpose. Each copy opens as a draft, so you can check it before turning it
-        on.
-      </p>
+      <p className="studio-page-lead">Each copy opens as a draft.</p>
       {!canCreate && <ViewOnlyNote />}
       <div className="studio-auto-filters">
         <ListToolbar>

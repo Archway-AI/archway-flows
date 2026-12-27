@@ -289,7 +289,6 @@
   flex-direction: column;
   gap: 0.5rem;
   padding: 0.875rem;
-  border: 1px solid var(--ds-line);
   border-radius: var(--ds-radius-md);
   background: var(--ds-card);
 }

@@ -559,7 +559,7 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     if (confirm) await click(confirm);
     await settle(80);
     expect(publishFlow).toHaveBeenCalledTimes(1);
-    expect(statusTexts(host)).toContain('Published active flow version.');
+    expect(statusTexts(host)).toContain('Published active automation version.');
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
@@ -567,7 +567,7 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     await click(button(host, 'Publish'));
     await settle(80);
     expect(publishFlow).toHaveBeenCalledTimes(1);
-    expect(statusTexts(host)).toContain('Published active flow version.');
+    expect(statusTexts(host)).toContain('Published active automation version.');
     expect(statusTexts(host)).not.toContain(PUBLISH_WAIT_MESSAGE);
 
     await settle(650);

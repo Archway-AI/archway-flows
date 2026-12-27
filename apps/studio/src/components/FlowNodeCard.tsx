@@ -137,7 +137,7 @@ function startSubtitle(def: Record<string, unknown>, nodeType: string): string {
 const CHANNEL_LABELS: Record<MessageChannel, string> = {
   email: 'Email',
   text: 'Text message',
-  push: 'App notification',
+  push: 'App message',
 };
 
 export function detectMessageChannel(toolName: string): MessageChannel | undefined {
@@ -247,7 +247,7 @@ export function classifyFlowStep(
         return {
           shape: 'message',
           appSlug: 'campaigns',
-          subtitle: channel ? `${CHANNEL_LABELS[channel]} · Campaigns` : 'Campaigns',
+          subtitle: channel ? `${CHANNEL_LABELS[channel]} in Campaigns` : 'Campaigns',
           ...(channel ? { channel } : {}),
         };
       }
@@ -270,7 +270,7 @@ export function classifyFlowStep(
   }
 
   if (nodeType === 'subflow') {
-    return { shape: 'action', appSlug: 'flows', subtitle: 'Subflow' };
+    return { shape: 'action', appSlug: 'flows', subtitle: 'Another automation' };
   }
 
   const fallbackLabel =
@@ -387,7 +387,7 @@ const BUILT_IN_TITLES: Record<string, string> = {
   respond_to_webhook: 'Reply to webhook',
   stop_and_error: 'Exit',
   noop: 'Done',
-  subflow: 'Run another flow',
+  subflow: 'Run another automation',
   for_each: 'For each item',
   parallel: 'Run side by side',
 };
@@ -695,13 +695,13 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const pill = state ? (
     <span
       className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
-      title={detail.length ? `${state.label} · ${detail.join(' · ')}` : state.label}
+      title={detail.length ? `${state.label}, ${detail.join(', ')}` : state.label}
     >
       <StatePillIcon state={state} />
       <span>{state.label}</span>
     </span>
   ) : null;
-  const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(' · ');
+  const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(', ');
 
   return (
     <div

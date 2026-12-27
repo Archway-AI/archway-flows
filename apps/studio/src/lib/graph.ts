@@ -113,11 +113,11 @@ const isPlainUiRecord = (value: unknown): value is Record<string, unknown> =>
 
 export function validateStudioUiMetadata(ui: unknown): string | null {
   if (ui === undefined) return null;
-  if (!isPlainUiRecord(ui)) return 'Flow ui metadata must be an object.';
+  if (!isPlainUiRecord(ui)) return 'Automation ui metadata must be an object.';
   if (ui.positions !== undefined) {
-    if (!isPlainUiRecord(ui.positions)) return 'Flow ui.positions must be an object.';
+    if (!isPlainUiRecord(ui.positions)) return 'Automation ui.positions must be an object.';
     for (const [key, entry] of Object.entries(ui.positions)) {
-      if (FORBIDDEN_UI_KEYS.has(key)) return 'Flow ui.positions contains a forbidden key.';
+      if (FORBIDDEN_UI_KEYS.has(key)) return 'Automation ui.positions contains a forbidden key.';
       if (
         !isPlainUiRecord(entry) ||
         typeof entry.x !== 'number' ||
@@ -125,34 +125,34 @@ export function validateStudioUiMetadata(ui: unknown): string | null {
         !Number.isFinite(entry.x) ||
         !Number.isFinite(entry.y)
       ) {
-        return `Flow ui.positions["${key}"] must have finite numeric x and y coordinates.`;
+        return `Automation ui.positions["${key}"] must have finite numeric x and y coordinates.`;
       }
     }
   }
   if (ui.notes !== undefined) {
-    if (!Array.isArray(ui.notes)) return 'Flow ui.notes must be an array.';
-    if (ui.notes.length > 200) return 'Flow ui.notes cannot exceed 200 notes.';
+    if (!Array.isArray(ui.notes)) return 'Automation ui.notes must be an array.';
+    if (ui.notes.length > 200) return 'Automation ui.notes cannot exceed 200 notes.';
     const seenNoteIds = new Set<string>();
     for (let i = 0; i < ui.notes.length; i++) {
       const note = ui.notes[i];
-      if (!isPlainUiRecord(note)) return `Flow ui.notes[${i}] must be an object.`;
+      if (!isPlainUiRecord(note)) return `Automation ui.notes[${i}] must be an object.`;
       if (typeof note.id !== 'string' || !note.id.trim() || FORBIDDEN_UI_KEYS.has(note.id)) {
-        return `Flow ui.notes[${i}].id must be a non-empty string.`;
+        return `Automation ui.notes[${i}].id must be a non-empty string.`;
       }
       if (seenNoteIds.has(note.id)) {
-        return `Flow ui.notes contains duplicate note id "${note.id}".`;
+        return `Automation ui.notes contains duplicate note id "${note.id}".`;
       }
       seenNoteIds.add(note.id);
       if (note.text !== undefined && typeof note.text !== 'string') {
-        return `Flow ui.notes[${i}].text must be a string.`;
+        return `Automation ui.notes[${i}].text must be a string.`;
       }
       for (const coord of ['x', 'y', 'width', 'height'] as const) {
         if (note[coord] !== undefined && (typeof note[coord] !== 'number' || !Number.isFinite(note[coord]))) {
-          return `Flow ui.notes[${i}].${coord} must be a finite number.`;
+          return `Automation ui.notes[${i}].${coord} must be a finite number.`;
         }
       }
       if (note.color !== undefined && typeof note.color !== 'string') {
-        return `Flow ui.notes[${i}].color must be a string.`;
+        return `Automation ui.notes[${i}].color must be a string.`;
       }
     }
   }

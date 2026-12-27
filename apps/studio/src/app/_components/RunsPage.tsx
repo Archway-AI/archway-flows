@@ -119,7 +119,7 @@ export function RunsPage({
   return (
     <div className="studio-page studio-runs">
       <p className="studio-page-lead">
-        See what your automations did, what is waiting for a person, and where a run stopped. The list shows up to {RUN_PAGE} runs, newest first.
+        Shows up to {RUN_PAGE} runs, newest first.
       </p>
       <p className="runs-notice" role="status" tabIndex={-1} ref={noticeRef}>
         {notice || (linked.state === 'error' && shown && !shown.some(run => run.id === wanted) ? 'The run in the link could not be opened.' : '')}

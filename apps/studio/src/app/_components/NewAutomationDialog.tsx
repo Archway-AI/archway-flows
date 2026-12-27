@@ -10,7 +10,6 @@ import { problemText, startsWhen } from '../../lib/automations';
 import { commitImportedStudioFlow, MAX_IMPORT_FILE_BYTES } from '../../lib/import-flow';
 import { blankAutomation, readImport, TOO_LARGE, type ImportPreview } from '../../lib/new-automation';
 import { isSlugConflictError } from '../../lib/overview';
-import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import type { StudioDataSource } from '../../lib/types';
 
 export type NewStep = 'choose' | 'empty' | 'import';
@@ -18,7 +17,7 @@ export type NewStep = 'choose' | 'empty' | 'import';
 const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   choose: ['New automation', 'Choose how to start.'],
   empty: ['Start empty', 'Give it a name and choose what starts it.'],
-  import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out.'],
+  import: ['Import from n8n or a file', 'Saved passwords are left out.'],
 };
 
 const TRIGGER_CHOICES = [
@@ -238,7 +237,7 @@ function ImportFile({ dataSource, onBack, onOpenApi }: { dataSource: StudioDataS
   );
 }
 
-function Choice({ icon, title, line }: { icon: ReactNode; title: string; line: string }) {
+function Choice({ icon, title }: { icon: ReactNode; title: string }) {
   return (
     <>
       <span className="studio-auto-choice-icon" aria-hidden="true">
@@ -246,7 +245,6 @@ function Choice({ icon, title, line }: { icon: ReactNode; title: string; line: s
       </span>
       <span>
         <strong>{title}</strong>
-        <small>{line}</small>
       </span>
     </>
   );
@@ -299,17 +297,16 @@ export function NewAutomationDialog({
             {step === 'choose' && (
               <div className="studio-auto-choices">
                 <button type="button" autoFocus={left === 'empty'} onClick={() => onStep('empty')}>
-                  <Choice icon={<Plus size={16} />} title="Start empty" line="Open a blank automation and add your own steps." />
+                  <Choice icon={<Plus size={16} />} title="Start empty" />
                 </button>
                 <Link href="/templates">
                   <Choice
                     icon={<LayoutTemplate size={16} />}
                     title="Start from a template"
-                    line={`Copy one of ${listAllStudioTemplates().length} ready-made automations.`}
                   />
                 </Link>
                 <button type="button" autoFocus={left === 'import'} onClick={() => onStep('import')}>
-                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" line="Paste or upload an n8n export or an Archway file." />
+                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" />
                 </button>
               </div>
             )}

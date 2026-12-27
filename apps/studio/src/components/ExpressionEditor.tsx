@@ -1,5 +1,6 @@
 'use client';
 
+import { CircleAlert } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { validateExpressionPreview, type UpstreamPath } from '../lib/upstream-schema';
 import { previewExpression, type BrowserWasmKernel } from '../lib/wasm-preview';
@@ -123,14 +124,17 @@ export function ExpressionEditor({
           role="status"
           aria-label={`${label} live preview`}
         >
-          <span className="studio-preview-engine mono">{livePreview.engine.toUpperCase()}</span>
+          <span className="studio-preview-engine mono">{livePreview.engine === 'wasm' ? 'WASM' : 'TS'}</span>
           {livePreview.ok ? (
             <>
               <span className="studio-preview-value mono">{livePreview.formatted}</span>
               <span className="studio-preview-type mono">{livePreview.valueType}</span>
             </>
           ) : (
-            <span className="studio-preview-value">{livePreview.error}</span>
+            <>
+              <CircleAlert size={14} aria-hidden="true" />
+              <span className="studio-preview-value">{livePreview.error}</span>
+            </>
           )}
         </div>
       )}

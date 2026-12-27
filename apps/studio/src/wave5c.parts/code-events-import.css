@@ -113,7 +113,7 @@
 .w5c-import-graph-rect { fill: var(--ds-card); stroke: var(--ds-line-strong); stroke-width: 1; }
 .w5c-import-graph-node.is-trigger .w5c-import-graph-rect { stroke: var(--ds-brand); }
 .w5c-import-graph-node.is-placeholder .w5c-import-graph-rect { stroke: var(--ds-warning); stroke-dasharray: 4 3; }
-.w5c-import-graph-badge { fill: var(--ds-muted); font-size: 9px; text-transform: uppercase; }
+.w5c-import-graph-badge { fill: var(--ds-muted); font-size: 9px; }
 .w5c-import-graph-label { fill: var(--ds-foreground); font-size: 12px; }
 .w5c-import-graph-caption { margin: 0; }
 .w5c-import-connect { justify-self: start; text-decoration: none; }

@@ -236,8 +236,8 @@ export function TestResultsPanel({
       )}
       {run && stale && (
         <div className="studio-test-empty">
-          <h3>Workflow changed since last test</h3>
-          <p className="studio-muted">Those results came from an earlier version of this workflow. Press Test to see what each step does now.</p>
+          <h3>Automation changed since last test</h3>
+          <p className="studio-muted">Those results came from an earlier version of this automation. Press Test to see what each step does now.</p>
         </div>
       )}
       {run && !stale && steps.length === 0 && run.errorSummary && (
@@ -264,7 +264,7 @@ export function TestResultsPanel({
                     <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
                   )}
                   {step.usedPinData && <span className="studio-test-step-note">Pinned data</span>}
-                  <span className="studio-test-step-note studio-test-step-duration mono">{stepDurationLabel(step.durationMs) ?? ''}</span>
+                  <span className="studio-test-step-note studio-test-step-duration">{stepDurationLabel(step.durationMs) ?? ''}</span>
                   <span className={`studio-node-status is-${step.status}`}>{stepStateWord(step.status)}</span>
                 </button>
                 {selected && (

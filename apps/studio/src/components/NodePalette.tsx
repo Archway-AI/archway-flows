@@ -116,7 +116,7 @@ function PickerRowButton({
           <strong>{row.title}</strong>
           <span>{row.description}</span>
         </span>
-        <span className="studio-picker-row-count mono">{row.count}</span>
+        <span className="studio-picker-row-count tabular-nums">{row.count}</span>
         <ChevronRight size={16} aria-hidden="true" />
       </button>
     </li>

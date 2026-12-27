@@ -1923,10 +1923,10 @@ describe('Wave 5.3 Studio trigger palette, upstream schema pills, and Top-25 tem
 
     const ds = createStandaloneDataSource();
     await ds.saveDraft(mutatingPollFlow);
-    await expect(ds.publishFlow(mutatingPollFlow.slug)).rejects.toThrow(/Cannot publish invalid flow/);
+    await expect(ds.publishFlow(mutatingPollFlow.slug)).rejects.toThrow(/Cannot publish invalid automation/);
     await ds.saveDraft(singleRecordPollFlow);
-    await expect(ds.publishFlow(singleRecordPollFlow.slug)).rejects.toThrow(/Cannot publish invalid flow/);
+    await expect(ds.publishFlow(singleRecordPollFlow.slug)).rejects.toThrow(/Cannot publish invalid automation/);
     await ds.saveDraft(unknownPollFlow);
-    await expect(ds.publishFlow(unknownPollFlow.slug)).rejects.toThrow(/Cannot publish invalid flow/);
+    await expect(ds.publishFlow(unknownPollFlow.slug)).rejects.toThrow(/Cannot publish invalid automation/);
   });
 });

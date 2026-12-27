@@ -256,7 +256,7 @@ function finalizeFlowImport(
   if (hasForbiddenKeys(result.definition)) {
     errors.push({
       code: 'FORBIDDEN_PROPERTY_KEY',
-      message: 'Imported flow definition contains a forbidden property key.',
+      message: 'Imported automation definition contains a forbidden property key.',
     });
   }
 
@@ -619,7 +619,7 @@ export function resolveCredentialMappingRows(
   );
   const profileConflict =
     stepProfiles.size > 1
-      ? `A flow uses one Connect profile, but its steps would use ${[...stepProfiles].sort().join(', ')}. Choose the same profile for these credentials.`
+      ? `An automation uses one Connect profile, but its steps would use ${[...stepProfiles].sort().join(', ')}. Choose the same profile for these credentials.`
       : '';
   return { rows, ok: profileConflict === '' && rows.every(row => row.ready), profileConflict };
 }
@@ -656,7 +656,7 @@ export function applyCredentialMappingDrafts(
     };
   }
   if (scanRawSecrets(mapped).length > 0 || hasForbiddenKeys(mapped)) {
-    return { ok: false, error: 'The mapped workflow would contain a raw credential, so it was not created.' };
+    return { ok: false, error: 'The mapped automation would contain a raw credential, so it was not created.' };
   }
   return { ok: true, definition: mapped as unknown as StudioFlow };
 }
@@ -897,7 +897,7 @@ export function resolveImportAccounts(
   const blockingError = invalid
     ? `${invalid.mapping.n8nNodeName}: ${invalid.error}`
     : profiles.size > 1
-      ? 'A flow uses one connection for its web requests. Choose the same account for these steps.'
+      ? 'An automation uses one connection for its web requests. Choose the same account for these steps.'
       : '';
   const stepsNeedingAccount = rows.filter(row => row.chosen === '' || row.needsSignIn).flatMap(row => row.need.steps);
   return { rows, otherNeeds, developerRows: resolved.rows, stepsNeedingAccount, blockingError, triggerSignInExcluded };
@@ -1322,7 +1322,7 @@ export async function commitImportedStudioFlow(
   explicitSlug?: string,
 ): Promise<StudioFlow> {
   if (scanRawSecrets(definition).length > 0) {
-    throw new Error('Raw secrets are forbidden in imported flow definitions.');
+    throw new Error('Raw secrets are forbidden in imported automation definitions.');
   }
   const baseCandidate = structuredClone(definition);
   const trimmedSlug = explicitSlug?.trim();
@@ -1331,7 +1331,7 @@ export async function commitImportedStudioFlow(
     const existing = new Set((await dataSource.listFlowSummaries()).map(summary => summary.slug));
     if (trimmedSlug) {
       if (existing.has(trimmedSlug)) {
-        throw new Error(`Flow slug "${trimmedSlug}" already exists.`);
+        throw new Error(`Automation slug "${trimmedSlug}" already exists.`);
       }
       baseCandidate.slug = trimmedSlug;
     } else {

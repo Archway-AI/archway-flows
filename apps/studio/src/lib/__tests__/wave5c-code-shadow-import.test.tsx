@@ -972,7 +972,7 @@ describe('Wave 5C past runs comparison offered in Test results', () => {
     expect(failure.code).toBe('invalid_definition');
     expect(failure.findings).toEqual(findings);
     const html = view({ state: { phase: 'failed', message: failure.message, findings: failure.findings } });
-    expect(html).toContain('The draft is not a valid flow yet.');
+    expect(html).toContain('The draft is not a valid automation yet.');
     expect(html).toContain('Unknown trigger type');
     expect(html).toContain('Try again');
     expectPlainWords(html);
@@ -1270,7 +1270,7 @@ describe('Wave 5C import upgrades', () => {
     expect(preview.liquidTranslations.length).toBeGreaterThan(0);
     const html = renderToStaticMarkup(<LiquidTranslationTable rows={preview.liquidTranslations} />);
     expect(html).toContain('In Shopify Flow');
-    expect(html).toContain('In this flow');
+    expect(html).toContain('In this automation');
     expect(html).toContain('{{ order.name }}');
     expectPlainWords(html);
   });
@@ -1468,8 +1468,8 @@ describe('Wave 5C trigger tester recent events', () => {
     if (scrubbed.status !== 'ok') throw new Error('Expected ok');
     expect(scrubbed.events.map(event => event.orderName)).toEqual(['#1042', '#1043', undefined]);
     const summary = summarizeRecentEvent(scrubbed.events[0]!, NEW_YORK);
-    expect(summary).toEqual({ eventId: 'evt_20', name: 'Order created', time: 'Dec 24, 2026, 10:04 AM', orderName: '#1042', label: 'Order created · Dec 24, 2026, 10:04 AM · #1042' });
-    expect(summarizeRecentEvent(scrubbed.events[2]!, NEW_YORK).label).toBe('Product created · Dec 24, 2026, 12:00 PM');
+    expect(summary).toEqual({ eventId: 'evt_20', name: 'Order created', time: 'Dec 24, 2026, 10:04 AM', orderName: '#1042', label: 'Order created #1042, Dec 24, 2026, 10:04 AM' });
+    expect(summarizeRecentEvent(scrubbed.events[2]!, NEW_YORK).label).toBe('Product created, Dec 24, 2026, 12:00 PM');
   });
 
   it('formats event names and local times without raw UTC strings', () => {

@@ -2652,18 +2652,12 @@ a {
   align-items: center;
   gap: 0.5rem;
   padding: 0.375rem 0.625rem;
-  border-left: 2px solid var(--ds-line-strong);
-  border-radius: 0;
+  border-radius: var(--ds-radius-sm);
   background-color: var(--ds-subtle);
   font-size: 0.75rem;
 }
 
-.studio-preview-bar.is-ok {
-  border-left-color: var(--studio-status-ok);
-}
-
 .studio-preview-bar.is-error {
-  border-left-color: var(--studio-status-error);
   color: var(--studio-status-error);
 }
 
@@ -3454,7 +3448,7 @@ a {
 .studio-auto-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.375rem;
+  gap: 0.375rem 0.875rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -3464,9 +3458,6 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
-  padding: 0.125rem 0.625rem 0.125rem 0.25rem;
-  border: 1px solid var(--ds-line);
-  border-radius: 999px;
   font-size: 0.75rem;
 }
 
@@ -3535,12 +3526,10 @@ a {
   background-color: var(--ds-hover);
 }
 
-.studio-auto-choices strong,
-.studio-auto-choices small {
+.studio-auto-choices strong {
   display: block;
 }
 
-.studio-auto-choices small,
 .studio-auto-field small {
   color: var(--ds-muted);
   font-size: 0.8125rem;
@@ -4557,11 +4546,6 @@ a {
   font-weight: 600;
 }
 
-.studio-step-metric-sep {
-  color: var(--ds-muted);
-  font-weight: 400;
-}
-
 .studio-step-end-count {
   position: absolute;
   top: 0;
@@ -5106,17 +5090,6 @@ a {
     gap: 0.25rem;
   }
 
-  .studio-copilot-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
   .studio-numbers-note {
     flex: none;
     max-width: 6.75rem;
@@ -5138,4 +5111,15 @@ a {
   --studio-customer-action: #fafaf9;
   --studio-customer-action-hover: #e7e5e4;
   --studio-on-customer-action: #09090b;
+}
+
+/* The frame fills its primary action. While viewing, that action is Edit, which is drawn outlined. */
+.aui-frame:has(.studio-workspace[data-outline-primary]) .aui-frame__actions > .aui-frame-button--primary {
+  border-color: var(--ds-line-strong);
+  background: var(--ds-card);
+  color: var(--ds-foreground);
+}
+
+.aui-frame:has(.studio-workspace[data-outline-primary]) .aui-frame__actions > .aui-frame-button--primary:hover {
+  background: var(--ds-hover);
 }

@@ -230,10 +230,10 @@ describe('Numbers on the steps', () => {
     expect(metricsText(line('wait', 'pause', 'wait')!)).toBe('12 waiting');
     expect(metricsText(line('wait', 'pause', 'hold_until')!)).toBe('12 waiting');
     expect(metricsText(line('wait', 'rule', 'dedupe')!)).toBe('1,298 done');
-    expect(metricsText(line('action', 'rule', 'transform')!)).toBe('1,298 done · 4 failed');
-    expect(metricsText(line('message', 'send', 'connect_tool')!)).toBe('1,204 done · 8 failed');
+    expect(metricsText(line('action', 'rule', 'transform')!)).toBe('1,298 done, 4 failed');
+    expect(metricsText(line('message', 'send', 'connect_tool')!)).toBe('1,204 done, 8 failed');
     expect(metricsText(line('action', 'clean', 'http_request')!)).toBe('1,204 done');
-    expect(metricsText(line('approval', 'ok', 'approval')!)).toBe('3 waiting · 41 done');
+    expect(metricsText(line('approval', 'ok', 'approval')!)).toBe('3 waiting, 41 done');
   });
 
   it('puts the end count after its word', () => {
@@ -1095,7 +1095,7 @@ describe('audit fixes', () => {
   });
 
   it('shows failures on transform', () => {
-    expect(metricsText(line('action', 'shape', 'transform')!)).toBe('30 done · 3 failed');
+    expect(metricsText(line('action', 'shape', 'transform')!)).toBe('30 done, 3 failed');
   });
 
   it('draws the end count outside the end box so Numbers never moves it', () => {

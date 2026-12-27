@@ -846,7 +846,7 @@ describe('round 3 review regressions', () => {
     expect(workspace).toContain('testRunStale={isDryRunStale(Boolean(dryRun), dryRunMatchesDraft)}');
     expect(workspace).toContain('onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}');
     const results = readFileSync(new URL('../../components/TestResultsPanel.tsx', import.meta.url), 'utf8');
-    expect(results).toContain('Workflow changed since last test');
+    expect(results).toContain('Automation changed since last test');
     expect(workspace).toContain('stale={!dryRunMatchesDraft}');
   });
 
@@ -1445,7 +1445,7 @@ describe('Codex round 6 regressions', () => {
 
   it('keeps Flow settings mounted but hidden while the picker is open so Escape can restore focus', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="This automation's settings"\s+hidden=\{showPicker\}/);
     const openPicker = workspace.slice(workspace.indexOf('const openPicker = useCallback('), workspace.indexOf('const tabRef = useRef(tab);'));
     expect(openPicker).not.toContain('setSettingsOpen(false)');
   });
@@ -1553,7 +1553,7 @@ describe('Codex round 7 regressions', () => {
   it('keeps Backspace and Delete inside the sticky note and Flow settings panels', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Sticky note settings"\s+hidden=\{showPicker\}/);
-    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="Flow settings"\s+hidden=\{showPicker\}/);
+    expect(workspace).toMatch(/<aside\s+className="studio-inspector studio-panel nokey"\s+aria-label="This automation's settings"\s+hidden=\{showPicker\}/);
     expect(workspace).not.toMatch(/className="studio-inspector studio-panel" aria-label=/);
   });
 
@@ -1966,13 +1966,13 @@ describe('Codex round 9 regressions', () => {
     expect(commitBody).not.toContain('dataSource');
     expect(commitBody).toContain('commitLocalPin({ flow: latestFlowRef.current, nodeId, payload, ledger: pinIdentityLedgerRef.current })');
     expect(commitBody).toContain('setHistory(prev => pushHistory(prev, nextFlow));');
-    expect(commitBody).toContain('Save the workflow to keep this fixture.');
+    expect(commitBody).toContain('Save the automation to keep this fixture.');
   });
   it('surfaces refused fixture commits as errors instead of pinned notices', async () => {
     const flow = httpFlow('https://api.example.com/v1');
     const ledger = derivePersistedPinState(flow).ledger;
     expect(() => commitLocalPin({ flow, nodeId: '__proto__', payload: {}, ledger })).toThrow('Reserved node ID');
-    expect(() => commitLocalPin({ flow, nodeId: 'missing', payload: {}, ledger })).toThrow('Node missing is not part of this flow.');
+    expect(() => commitLocalPin({ flow, nodeId: 'missing', payload: {}, ledger })).toThrow('Node missing is not part of this automation.');
     expect(() => commitLocalPin({ flow, nodeId: 'fetch', payload: { token: ['Bearer', 'abcdefghijklmnopqrstuvwxyz123456'].join(' ') }, ledger })).toThrow('Raw secrets are forbidden in fixture data.');
     expect(ledger.size).toBe(0);
     const notice = async (pin: () => Promise<void>) => {
@@ -2381,7 +2381,7 @@ describe('Codex round 10 regressions', () => {
     expect(isCanvasKey('Backspace')).toBe(true);
     expect(isCanvasKey('Delete')).toBe(true);
     const copilot = read('../../components/CopilotPanel.tsx');
-    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Schema-locked flow copilot" data-in-frame={inFrame ? \'\' : undefined}>');
+    expect(copilot).toContain('<aside className="studio-inspector studio-panel nokey" aria-label="Automation copilot" data-in-frame={inFrame ? \'\' : undefined}>');
     for (const file of ['FlowsStudioWorkspace', 'CopilotPanel', 'RunInspector', 'NodeInspector', 'NodePalette']) {
       const source = read(`../../components/${file}.tsx`);
       const asides = [...source.matchAll(/<aside\b[^>]*className="([^"]*)"/g)].map(match => match[1]!);
@@ -2679,7 +2679,7 @@ describe('Codex round 11 regressions', () => {
 
     const inspector = read('../../components/NodeInspector.tsx');
     expect(inspector).toContain('const currentStepResult = stepTestView === \'current\' ? visibleStepTest?.result ?? null : null;');
-    expect(inspector).toContain('Workflow changed since last step test.');
+    expect(inspector).toContain('Automation changed since last step test.');
     expect(inspector).toContain("if (resolveStepTestView(stepTestState, { key: currentStepKey, signature: latestStepSignatureRef.current }) !== 'current') return;");
     expect(inspector).toMatch(/\{!disabled && currentStepResult\.output !== null && \(/);
     expect(inspector).not.toMatch(/visibleStepTest\.result\.output/);
@@ -2868,8 +2868,8 @@ describe('Codex round 12 regressions', () => {
       nodeId: 'crm',
       testStep,
     });
-    expect(blocked).toEqual({ kind: 'blocked', message: 'Save your workflow first so cleared fixtures are removed on the server.' });
-    expect(STEP_TEST_UNSYNCED_PINS_MESSAGE).toBe('Save your workflow first so cleared fixtures are removed on the server.');
+    expect(blocked).toEqual({ kind: 'blocked', message: 'Save your automation first so cleared fixtures are removed on the server.' });
+    expect(STEP_TEST_UNSYNCED_PINS_MESSAGE).toBe('Save your automation first so cleared fixtures are removed on the server.');
     expect(calls).toHaveLength(0);
 
     const unknown = await runStepTest({

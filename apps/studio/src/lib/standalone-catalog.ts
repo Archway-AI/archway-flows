@@ -32,10 +32,10 @@ export function createStandaloneDataSource(): StudioDataSource {
   const versions = new Map<string, StudioFlowVersion[]>();
   const runs = new Map<string, StudioRun>();
   let sequence = 0;
-  const get = (slug: string): StudioFlow => { const flow = flows.get(slug); if (!flow) throw new Error(`Flow not found: ${slug}`); return flow; };
+  const get = (slug: string): StudioFlow => { const flow = flows.get(slug); if (!flow) throw new Error(`Automation not found: ${slug}`); return flow; };
   const run = (id: string): StudioRun => { const value = runs.get(id); if (!value) throw new Error(`Run not found: ${id}`); return value; };
   const save = (flow: StudioFlow): StudioFlow => {
-    if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in flow definitions');
+    if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in automation definitions');
     const snapshot = structuredClone(flow);
     const history = versions.get(flow.slug) ?? [];
     const version = history.length + 1;
@@ -68,15 +68,15 @@ export function createStandaloneDataSource(): StudioDataSource {
     async createFlowFromTemplate(templateSlug, newSlug, title) {
       const template = templates.find(entry => entry.slug === templateSlug);
       if (!template) throw new Error('Template not found');
-      if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug)) throw new Error('Choose a valid flow slug');
-      if (flows.has(newSlug)) throw Object.assign(new Error(`Flow slug "${newSlug}" already exists.`), { status: 409 });
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug)) throw new Error('Choose a valid automation slug');
+      if (flows.has(newSlug)) throw Object.assign(new Error(`Automation slug "${newSlug}" already exists.`), { status: 409 });
       if (!title.trim()) throw new Error('Title is required');
       return save({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() });
     },
     async createNewFlow(flow) {
-      if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid flow slug');
+      if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid automation slug');
       if (flows.has(flow.slug)) {
-        throw Object.assign(new Error(`Flow slug "${flow.slug}" already exists.`), { status: 409 });
+        throw Object.assign(new Error(`Automation slug "${flow.slug}" already exists.`), { status: 409 });
       }
       return save(stampNewFlowDirection(flow));
     },
@@ -88,7 +88,7 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (versionId && !selected) throw new Error('Version not found');
       const definition = selected?.definition ?? current;
       const validation = validateFlowDefinition(definition, { strict: true, toolSchemas: buildStudioToolSchemas() });
-      if (!validation.ok) throw new Error(`Cannot publish invalid flow: ${validation.findings.map(f => f.message).join('; ')}`);
+      if (!validation.ok) throw new Error(`Cannot publish invalid automation: ${validation.findings.map(f => f.message).join('; ')}`);
       if (!selected) save(current);
       const saved = versions.get(slug) ?? [];
       const published = selected ?? saved.at(-1)!;

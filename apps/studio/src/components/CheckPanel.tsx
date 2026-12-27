@@ -82,7 +82,7 @@ function FindingItem({
             className="studio-button studio-check-show"
             onClick={onOpenSettings}
           >
-            Open flow settings
+            Open this automation&apos;s settings
           </button>
         )}
       </div>
@@ -179,7 +179,7 @@ export function CheckPanel({
       </div>
       <div className="studio-inspector-body" key={focusId ?? 'check'}>
         {report.state === 'not-run' && (
-          <p className="studio-muted" role="status">This flow has not been checked yet.</p>
+          <p className="studio-muted" role="status">This automation has not been checked yet.</p>
         )}
         {report.state === 'failed' && (
           <p className="studio-check-unavailable" role="alert">The check could not run. Try again in a moment.</p>
@@ -192,7 +192,7 @@ export function CheckPanel({
         )}
         <FindingSection
           title="Must fix"
-          description="These stop the flow from being published."
+          description="These stop the automation from being published."
           findings={report.mustFix}
           stepName={stepName}
           onShowStep={onShowStep}
@@ -201,7 +201,7 @@ export function CheckPanel({
         />
         <FindingSection
           title="Worth a look"
-          description="The flow can be published with these."
+          description="The automation can be published with these."
           findings={report.worthALook}
           stepName={stepName}
           onShowStep={onShowStep}
@@ -210,7 +210,7 @@ export function CheckPanel({
         />
         <FindingSection
           title="Suggestions"
-          description="Ideas that can make the flow better."
+          description="Ideas that can make the automation better."
           findings={report.suggestions}
           stepName={stepName}
           onShowStep={onShowStep}
