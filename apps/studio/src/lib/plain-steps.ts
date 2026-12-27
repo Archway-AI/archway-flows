@@ -51,6 +51,8 @@ export const PLAIN_STEPS: Readonly<Record<string, PlainStep>> = {
   'subscriptions.consolidation_status_connect': { name: 'Check consolidation status in Connect', text: 'Use the store connection to check a consolidation. This lookup cannot confirm payments or deliveries.' },
   'subscriptions.gift_continuation': { name: 'Review gift checkout decisions', text: 'Count requests, withdrawals and handoffs for a completed UTC month. A handoff does not confirm payment.' },
   'subscriptions.gift_continuation_connect': { name: 'Review gift checkout decisions in Connect', text: 'Use the store connection to review monthly gift decisions. Investigate missing or unconfirmed requests without retrying checkout.' },
+  'subscriptions.recovery_cohort': { name: 'Review payment recovery by horizon', text: 'See how many failed payments recovered within 7, 14 or 30 days in one currency. Recent charges still waiting are shown separately.' },
+  'subscriptions.recovery_cohort_connect': { name: 'Review payment recovery by horizon in Connect', text: 'Use the store connection to check recovered payments and gross receipts for one currency and time window.' },
   'subscriptions.retry_billing': { name: 'Retry payment', text: 'Try charging a subscription again after a failed payment.' },
   'subscriptions.skip_next_charge': { name: 'Skip next charge', text: 'Skip the next charge on a subscription.' },
   'subscriptions.apply_retention_offer': { name: 'Apply retention offer', text: 'Apply an approved offer to keep a subscriber.' },

@@ -1,0 +1,128 @@
+{
+  "name": "subscriptions_recovery_cohort",
+  "title": "Review payment recovery by horizon",
+  "description": "Review first failed payments in the last 90 days for one currency. Choose 7, 14 or 30 days after failure. Eligible charges have completed that window. The rate counts recovered charges, excludes pending observations and is absent without eligible charges. Amounts are gross minor units before refunds and costs. Do not add overlapping windows or infer incremental lift.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "currency": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 3,
+        "pattern": "^[A-Z]{3}$"
+      },
+      "horizon_days": {
+        "type": "integer",
+        "enum": [
+          7,
+          14,
+          30
+        ]
+      }
+    },
+    "required": [
+      "currency",
+      "horizon_days"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "window_start": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "as_of": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "coverage": {
+        "type": "string",
+        "const": "first_failures_90d"
+      },
+      "amount_basis": {
+        "type": "string",
+        "const": "gross_receipts"
+      },
+      "currency": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 3,
+        "pattern": "^[A-Z]{3}$"
+      },
+      "currency_minor_exponent": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "horizon_days": {
+        "type": "integer",
+        "enum": [
+          7,
+          14,
+          30
+        ]
+      },
+      "has_evidence": {
+        "type": "boolean"
+      },
+      "has_mature_cohort": {
+        "type": "boolean"
+      },
+      "eligible": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "pending": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "recovered": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "failed_minor": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "recovered_minor": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "recovery_rate_bps": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000
+      }
+    },
+    "required": [
+      "window_start",
+      "as_of",
+      "coverage",
+      "amount_basis",
+      "currency",
+      "currency_minor_exponent",
+      "horizon_days",
+      "has_evidence",
+      "has_mature_cohort",
+      "eligible",
+      "pending",
+      "recovered",
+      "failed_minor",
+      "recovered_minor"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": true
+  }
+}

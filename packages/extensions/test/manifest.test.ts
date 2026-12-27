@@ -398,7 +398,7 @@ test('every estate trigger refreshes live state through a closed read-only query
   const descriptors = createEstateExtensionRegistry().exportConnectToolDescriptors();
   const referenced = new Set<string>();
   for (const manifest of BUILTIN_ESTATE_MANIFESTS) {
-    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.7.0' : '1.1.0', manifest.appSlug);
+    assert.equal(manifest.version, manifest.appSlug === 'subscriptions' ? '1.8.0' : '1.1.0', manifest.appSlug);
     for (const trigger of manifest.triggers) {
       const label = `${manifest.appSlug}: ${trigger.id}`;
       assert.equal(typeof trigger.refreshQueryId, 'string', label);
