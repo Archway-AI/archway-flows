@@ -184,6 +184,19 @@ describe('Studio capability alignment across live, offline, templates, and edito
     expect(upgradedHost.querySelector('section.is-optional')).toBeNull();
   });
 
+  it('does not promise that a template will save based on the provider list alone', async () => {
+    mockApiDataSource.listExtensions.mockResolvedValue(providerManifests);
+    const host = await renderDom(<TemplatesPage apiEnabled />);
+    const warnings = Array.from(host.querySelectorAll('ul.studio-auto-templates > li')).filter(
+      item => item.textContent?.includes('Check optional steps'),
+    );
+    expect(warnings).toHaveLength(3);
+    expect(host.textContent).toContain('Get account health (CRM), Open ticket (Help Desk)');
+    expect(host.textContent).toContain('If your connected profile lacks these steps, the draft may not save.');
+    expect(host.textContent).not.toContain('Optional steps unavailable');
+    expect(host.textContent).not.toContain('Opens as a draft');
+  });
+
   it('identifies templates with unavailable optional steps across offline, live, upgraded live, and failed-discovery modes', async () => {
     const allTemplates = listAllStudioTemplates();
     const flaggedSlugs = allTemplates
@@ -208,6 +221,7 @@ describe('Studio capability alignment across live, offline, templates, and edito
     mockApiDataSource.listExtensions.mockResolvedValue(catalogManifests);
     const liveFullHost = await renderDom(<TemplatesPage apiEnabled />);
     expect(liveFullHost.textContent).not.toContain('Optional steps unavailable');
+    expect(liveFullHost.textContent).not.toContain('Check optional steps');
     expect(liveFullHost.textContent).not.toContain('Live app capabilities could not be loaded.');
 
     await act(async () => active!.root.unmount());
@@ -218,7 +232,7 @@ describe('Studio capability alignment across live, offline, templates, and edito
     const fallbackHost = await renderDom(<TemplatesPage apiEnabled />);
     expect(fallbackHost.textContent).toContain('Live app capabilities could not be loaded. Showing standard provider steps.');
     const fallbackWarned = Array.from(fallbackHost.querySelectorAll('ul.studio-auto-templates > li')).filter(
-      item => item.textContent?.includes('Optional steps unavailable'),
+      item => item.textContent?.includes('Check optional steps'),
     );
     expect(fallbackWarned).toHaveLength(3);
   });

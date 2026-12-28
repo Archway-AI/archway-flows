@@ -67,13 +67,17 @@ export function TemplateRows({
                 <Heading>{template.title}</Heading>
                 {asksForApproval(template) && <Badge tone="warn">Asks for approval</Badge>}
                 {capabilities.hasUnavailableOptionalSteps && (
-                  <Badge tone="warn">Optional steps unavailable</Badge>
+                  <Badge tone="warn">{apiEnabled ? 'Check optional steps' : 'Optional steps unavailable'}</Badge>
                 )}
               </div>
               <p>{template.description}</p>
               {capabilities.hasUnavailableOptionalSteps && (
                 <p className="studio-auto-template-note">
-                  Unavailable optional steps: {capabilities.unavailableOptionalSteps.map(step => `${step.name} (${step.appName})`).join(', ')}. Opens as a draft so you can replace them before publishing.
+                  {apiEnabled ? 'Check with your connected profile: ' : 'Unavailable optional steps: '}
+                  {capabilities.unavailableOptionalSteps.map(step => `${step.name} (${step.appName})`).join(', ')}.{' '}
+                  {apiEnabled
+                    ? 'If your connected profile lacks these steps, the draft may not save.'
+                    : 'Opens as a draft so you can replace them before publishing.'}
                 </p>
               )}
               <ul className="studio-auto-chips" aria-label="Apps">
@@ -160,7 +164,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
 
   return (
     <div className="studio-page studio-auto">
-      <p className="studio-page-lead">Each copy opens as a draft.</p>
+      <p className="studio-page-lead">Each saved copy opens as a draft.</p>
       {extensionsUnavailable && (
         <p className="studio-auto-capability-note" role="status">
           Live app capabilities could not be loaded. Showing standard provider steps.
