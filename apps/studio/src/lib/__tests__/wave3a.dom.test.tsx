@@ -236,7 +236,13 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
             'Payment side effects require operator confirmation',
           );
         }
-        return { run_record_id: 'run_replayed_99' };
+        return {
+          ok: true,
+          status: 'running',
+          run_record_id: 'run_replayed_99',
+          run_id: 'execution_99',
+          workflow_id: 'workflow_99',
+        };
       },
     } as unknown as StudioDataSource;
 
