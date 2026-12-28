@@ -17,6 +17,9 @@
     "check": "node scripts/check-invariants.mjs",
     "db:schema:dump": "node scripts/db-schema.mjs --write",
     "db:schema:check": "node scripts/db-schema.mjs --check",
-    "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
+    "wasm:build": "node packages/kernel-wasm/scripts/build.mjs",
+    "db:privileges:provision": "node scripts/db-privileges.mjs --provision",
+    "db:privileges:write": "node scripts/db-privileges.mjs --write",
+    "db:privileges:check": "node scripts/db-privileges.mjs --check"
   }
 }

@@ -60,6 +60,7 @@ COPY --from=api-build /app/packages/config/dist ./packages/config/dist
 COPY --from=ts-prod-deps /app/packages/config/node_modules ./packages/config/node_modules
 COPY --from=api-build /app/packages/db/package.json ./packages/db/package.json
 COPY --from=api-build /app/packages/db/dist ./packages/db/dist
+COPY --from=api-build /app/packages/db/runtime-smoke.mjs ./packages/db/runtime-smoke.mjs
 COPY --from=ts-prod-deps /app/packages/db/node_modules ./packages/db/node_modules
 COPY --from=api-build /app/packages/extensions/package.json ./packages/extensions/package.json
 COPY --from=api-build /app/packages/extensions/dist ./packages/extensions/dist

@@ -43,8 +43,13 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
     const pool = createPool(runtimeUrl.toString(), { connectionTimeoutMillis: 2000 });
     const unscoped = await pool.connect();
     try {
-      const role = await pool.query("SELECT current_user AS username, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
-      assert.deepEqual(role.rows[0], { username: 'flows_app', rolsuper: false, rolbypassrls: false });
+      const role = await pool.query(`SELECT session_user AS login, current_user AS username,
+        rolcanlogin, rolinherit, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication
+        FROM pg_roles WHERE rolname = current_user`);
+      assert.deepEqual(role.rows[0], {
+        login: 'flows_app', username: 'flows_app', rolcanlogin: true, rolinherit: true,
+        rolsuper: false, rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false,
+      });
       await assertNonPrivilegedRuntimeRole(pool);
       await assert.rejects(assertNonPrivilegedRuntimeRole(admin), /Runtime role must not be privileged/);
       const suffix = randomUUID().replaceAll('-', '');
@@ -342,7 +347,7 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const client = {
     async query(sql: string) {
       statements.push(sql);
-      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: true }] };
+      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: true, indisready: true }] };
       return { rows: [] };
     },
     release() {},
@@ -394,12 +399,12 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
       }
       if (sql.includes('i.indisvalid')) {
         if (params?.[0] === 'fl_runs_org_terminal_finished_idx') {
-          return { rows: [{ indisvalid: droppedInvalid }] };
+          return { rows: [{ indisvalid: droppedInvalid, indisready: true }] };
         }
         if (params?.[0] === 'fl_dedupe_keys_agent_cb_sent_run_idx') {
-          return { rows: [{ indisvalid: droppedReplayInvalid }] };
+          return { rows: [{ indisvalid: droppedReplayInvalid, indisready: true }] };
         }
-        return { rows: [{ indisvalid: true }] };
+        return { rows: [{ indisvalid: true, indisready: true }] };
       }
       return { rows: [] };
     },
@@ -418,7 +423,7 @@ test('bootstrap applies migrations before refreshing app role grants in one tran
   const runListClient = {
     async query(sql: string, params?: unknown[]) {
       if (sql.includes('DROP INDEX CONCURRENTLY IF EXISTS public."fl_runs_org_started_idx"')) droppedRunList = true;
-      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: params?.[0] !== 'fl_runs_org_started_idx' || droppedRunList }] };
+      if (sql.includes('i.indisvalid')) return { rows: [{ indisvalid: true, indisready: params?.[0] !== 'fl_runs_org_started_idx' || droppedRunList }] };
       return { rows: [] };
     },
     release() {},
@@ -552,7 +557,7 @@ test('SQL static guardrail: every function latest definition pins search_path = 
             return { rows: [] };
           }
           if (trimmed.includes('FROM pg_catalog.pg_class c') && trimmed.includes('JOIN pg_catalog.pg_index i')) {
-            return { rows: [{ indisvalid: true }] };
+            return { rows: [{ indisvalid: true, indisready: true }] };
           }
           if (inTx) txQueries.push(sql);
           else if (inConcurrentLock) concurrentQueries.push(trimmed);

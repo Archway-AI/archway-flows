@@ -49,6 +49,8 @@ cp .env.example .env
 docker compose -f compose.quickstart.yml up --build
 ```
 
+See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the open cold and warm startup measurements.
+
 For single-host Linux systemd production deployments with atomic nightly Postgres and blob backups (supporting optional `age` encryption), see [deploy/single-host/README.md](deploy/single-host/README.md).
 
 ## Public Forms and Chat
@@ -98,6 +100,8 @@ cp .env.example .env
 # Populate required hex secrets in .env (for example with `openssl rand -hex 24`)
 docker compose -f compose.quickstart.yml up --build
 ```
+
+See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the startup measurement procedure.
 
 All ports bind to `127.0.0.1` by default (`4101` for `flows-api`, `4102` for `flows-studio`, `7233` for Temporal, `8233` for Temporal UI, and `5439` for Postgres 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
 

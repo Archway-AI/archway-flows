@@ -75,6 +75,7 @@ jobs:
       postgres:
         image: postgres:18-alpine
         env:
+          POSTGRES_DB: flows_privileges
           POSTGRES_PASSWORD: ci_postgres_password
         ports:
           - 5432:5432
@@ -144,6 +145,14 @@ jobs:
             node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json
           fi
           node --test scripts/check-source-grep-tests.test.mjs
+      - name: Verify the PG18 privilege manifest and runtime login
+        env:
+          FLOWS_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/flows_privileges
+        run: |
+          export FLOWS_APP_PASSWORD="$(openssl rand -hex 32)"
+          pnpm db:privileges:provision
+          pnpm db:privileges:check
+          DATABASE_URL="postgres://flows_app:${FLOWS_APP_PASSWORD}@127.0.0.1:5432/flows_privileges" timeout 60s node packages/db/runtime-smoke.mjs
       - name: Run Postgres 18 FORCE RLS and workspace tests
         env:
           FLOWS_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
