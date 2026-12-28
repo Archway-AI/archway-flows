@@ -49,6 +49,7 @@ interface FlowsFrameContextValue {
   readonly consoleState: FrameConsole | 'unavailable' | 'none';
   readonly signedIn: boolean;
   readonly orgRole?: string;
+  readonly replayScope?: string;
   readonly consoleUrl?: string;
   readonly mode: 'light' | 'dark';
   readonly setPageHeader: (override: FlowsPageHeaderOverride | null) => void;
@@ -173,7 +174,7 @@ export function FlowsAppFrame({
         : consoleConfigured
           ? [
               {
-                label: 'Sign in',
+                label: 'Sign in with Archway Console',
                 href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}`,
               },
             ]
@@ -192,6 +193,7 @@ export function FlowsAppFrame({
       consoleState,
       signedIn,
       orgRole: initialContext.orgRole,
+      replayScope: initialContext.replayScope,
       consoleUrl: initialContext.consoleUrl,
       mode,
       setPageHeader,
@@ -202,6 +204,7 @@ export function FlowsAppFrame({
       consoleState,
       initialContext.consoleUrl,
       initialContext.orgRole,
+      initialContext.replayScope,
       mode,
       setPageHeader,
       signedIn,

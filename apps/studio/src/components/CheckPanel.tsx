@@ -201,7 +201,7 @@ export function CheckPanel({
         />
         <FindingSection
           title="Worth a look"
-          description="The automation can be published with these."
+          description="Review these steps before publishing."
           findings={report.worthALook}
           stepName={stepName}
           onShowStep={onShowStep}

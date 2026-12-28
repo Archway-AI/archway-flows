@@ -9,6 +9,7 @@ import { CopyButton, FilterPills, ListToolbar, ServiceIcon, StatusMark } from '.
 import { buildActionLedgerUrl, ReplayConflictError } from '../../lib/api-client';
 import { startsWhen } from '../../lib/automations';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
+import { createReplayAttempt, replayMessage } from '../../lib/run-replay';
 import { loadRuns, readRuns, RUN_PAGE, type RunList } from '../../lib/run-list';
 import { durationText, RUN_FILTERS, runAgainProblem, runState, stepName, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { getStudioDataSource } from '../../lib/studio-data-source';
@@ -24,6 +25,7 @@ const ARM_MS = 1000;
 interface Again {
   readonly run: StudioRun;
   readonly nodeId: string;
+  readonly retrying?: boolean;
   readonly blocked?: readonly string[];
 }
 
@@ -35,7 +37,14 @@ export function RunsPage({
   actionLedgerUrl?: string;
 }) {
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const scope = useFlowsFrame()?.replayScope;
+  return <RunsForSource key={apiEnabled ? scope ?? 'connected' : 'standalone'} dataSource={dataSource} actionLedgerUrl={actionLedgerUrl} />;
+}
+
+function RunsForSource({ dataSource, actionLedgerUrl }: { dataSource: StudioDataSource; actionLedgerUrl?: string }) {
   const frame = useFlowsFrame();
+  const scope = frame?.replayScope;
+  const replay = useMemo(() => createReplayAttempt(dataSource, scope), [dataSource, scope]);
   const mayRunAgain = !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const { search, setParam } = useUrlFilters();
   const flow = search.get('flow') ?? '';
@@ -77,8 +86,9 @@ export function RunsPage({
   }, [blocked]);
 
   function ask(next: Again | undefined) {
+    replay.cancel();
     setProblem('');
-    setAgain(next);
+    setAgain(next && scope ? { ...next, retrying: replay.resume(next.run.id, next.nodeId) } : next);
   }
 
   async function runAgain({ run, nodeId, blocked }: Again) {
@@ -86,13 +96,16 @@ export function RunsPage({
     setBusy(true);
     setProblem('');
     try {
-      await dataSource.replayRun(run.id, nodeId, Boolean(blocked));
+      const result = await replay.replayRun(run.id, nodeId, Boolean(blocked));
       setAgain(undefined);
-      setNotice('A new run started.');
+      setNotice(replayMessage(result));
       retry();
     } catch (reason) {
       if (reason instanceof ReplayConflictError) setAgain({ run, nodeId, blocked: reason.blockedNodes });
-      else setProblem(runAgainProblem(reason instanceof Error ? reason.message : 'The new run could not start.'));
+      else {
+        if (replay.pendingKey(run.id, nodeId)) setAgain({ run, nodeId, blocked, retrying: true });
+        setProblem(runAgainProblem(reason instanceof Error ? reason.message : 'The new run could not start.'));
+      }
     } finally {
       setBusy(false);
     }
@@ -219,8 +232,10 @@ export function RunsPage({
               <DialogTitle className="pr-8">Run again from “{stepName(again.nodeId)}”?</DialogTitle>
               <DialogDescription>
                 {blocked
-                  ? 'Nothing has started yet.'
-                  : 'This starts a new run from this step. If a step could repeat a real action, you are asked once more.'}
+                  ? 'Only confirm if repeating these steps is safe.'
+                  : again.retrying
+                    ? 'If the earlier request went through, you’ll see its result. Otherwise, the run will start now.'
+                    : 'This starts a new run from this step. If a step could repeat a real action, you are asked once more.'}
               </DialogDescription>
             </DialogHeader>
             {blocked && (
@@ -247,7 +262,7 @@ export function RunsPage({
                 onMouseDown={event => { if (held) event.preventDefault(); }}
                 onClick={() => void runAgain(again)}
               >
-                {blocked ? 'Run again anyway' : 'Run again'}
+                {blocked ? 'Run again anyway' : again.retrying ? 'Retry this request' : 'Run again'}
               </Button>
             </div>
           </DialogContent>

@@ -1,7 +1,9 @@
 import { act } from 'react';
+import { createEstateExtensionRegistry } from '@archwayai/flows-extensions';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
+import { createStandaloneDataSource } from '../standalone-catalog';
 import type { StudioDataSource, StudioFlow, StudioRun } from '../types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -70,11 +72,12 @@ async function settle(ms = 0) {
   });
 }
 
-async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
-  const saveDraft = vi.fn(async (next: StudioFlow) => next);
-  const publishFlow = vi.fn(async () => undefined);
+async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }, source: Partial<StudioDataSource> = {}) {
+  const saveDraft = vi.fn(source.saveDraft ?? (async (next: StudioFlow) => next));
+  const publishFlow = vi.fn(source.publishFlow ?? (async () => undefined));
   const simulateFlow = vi.fn(async () => loopRun);
   const dataSource = {
+    ...source,
     listFlowSummaries: async () => [{ slug: flow.slug, title: flow.title, status: 'active' }],
     listFlows: async () => [flow],
     getFlow: async () => flow,
@@ -87,7 +90,7 @@ async function mount(flow: StudioFlow, query: Json = { mode: 'edit' }) {
     getRunSteps: async () => [],
     replayRun: async () => ({}),
     simulateFlow,
-    listExtensions: async () => manifests,
+    listExtensions: source.listExtensions ?? (async () => manifests),
   } as unknown as StudioDataSource;
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -361,5 +364,174 @@ describe('review 41 item 8: panel title focus and return', () => {
     await settle();
     expect(host.querySelector<HTMLElement>('.studio-check-panel')?.hidden ?? true).toBe(true);
     expect(document.activeElement).toBe(check);
+  });
+});
+
+it('adds exactly one immutable version when publishing a saved standalone draft', async () => {
+  const source = createStandaloneDataSource();
+  const flow = await source.createFlowFromTemplate!('commerce-vip-tier-tag', 'vip-local', 'Tag customers');
+  const { host } = await mount(flow, { mode: 'edit' }, source);
+  await click(button(host, 'Save draft'));
+  const before = await source.listVersions!(flow.slug);
+  expect(before).toHaveLength(2);
+
+  await click(button(host, 'Publish'));
+  const versions = await source.listVersions!(flow.slug);
+  expect(versions).toHaveLength(3);
+  expect(versions.slice(0, 2)).toEqual(before);
+  expect(versions[2]).toMatchObject({ version: 3, published: true, definition: before[1]!.definition });
+});
+
+async function mountVersionHistory() {
+  const source = createStandaloneDataSource();
+  const flow = await source.createFlowFromTemplate!('commerce-vip-tier-tag', 'vip-history', 'Tag customers');
+  await source.saveDraft(flow);
+  const { host, publishFlow, simulateFlow } = await mount(flow, { mode: 'edit' }, source);
+  await click(button(host, 'Publish'));
+  await openMore(host);
+  await click(menuItem(host, 'GitOps'));
+  const status = () => Array.from(host.querySelectorAll('[role="status"]'), item => item.textContent).filter(Boolean);
+  const restore = async (version: number) => {
+    const row = host.querySelectorAll('.studio-json-pane li')[version - 1]!;
+    await click(button(row, 'Rollback & publish'));
+    const confirm = button(row, 'Confirm rollback');
+    confirm.focus();
+    await click(confirm);
+  };
+  return { host, publishFlow, restore, status, simulateFlow, versions: () => source.listVersions!(flow.slug) };
+}
+
+it('only reports the latest rollback result, including rejection and recovery', async () => {
+  const { host, publishFlow, restore, status } = await mountVersionHistory();
+  await restore(2);
+  expect(status()).toEqual(['Published version 2.']);
+  expect(document.activeElement).toBe(host.querySelector('.studio-json-pane h2'));
+  publishFlow.mockRejectedValueOnce(new Error('Cannot publish this version.'));
+  await restore(1);
+  expect(status()).toEqual([]);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe('Cannot publish this version.');
+  expect(document.activeElement?.textContent).toBe('Confirm rollback');
+  await restore(3);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(status()).toEqual(['Published version 3.']);
+  expect(document.activeElement).toBe(host.querySelector('.studio-json-pane h2'));
+});
+
+it.each([
+  ['Publish', 4],
+  ['Save draft', 2],
+] as const)('refreshes the open GitOps history after toolbar %s without losing import text', async (action, active) => {
+  const { host, restore, status } = await mountVersionHistory();
+  await restore(2);
+  const input = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Config JSON"]');
+  const pending = '  ' + host.querySelector('.studio-json-pane .studio-pre')!.textContent;
+  await type(input(), pending);
+  await click(button(host, action));
+
+  const rows = Array.from(host.querySelectorAll('.studio-json-pane li'));
+  expect(rows.map(row => row.querySelector('strong')?.textContent)).toEqual(['v1', 'v2', 'v3', 'v4']);
+  for (const [index, row] of rows.entries()) {
+    expect(row.textContent?.includes('Published')).toBe(index + 1 === active);
+    expect(button(row, 'Rollback & publish').disabled).toBe(index + 1 === active);
+  }
+  expect(status()).not.toContain('Published version 2.');
+  expect(input()?.value).toBe(pending);
+});
+
+it('refreshes the open GitOps history when Publish saves a draft but activation fails', async () => {
+  const { host, restore, publishFlow, status } = await mountVersionHistory();
+  await restore(2);
+  publishFlow.mockRejectedValueOnce(new Error('Could not activate this draft.'));
+  await click(button(host, 'Publish'));
+  const rows = host.querySelectorAll('.studio-json-pane li');
+  expect(rows[3]?.textContent).toContain('v4 Draft');
+  expect(rows[1]?.textContent).toContain('v2 Published');
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not activate this draft.');
+  expect(status()).toEqual([]);
+});
+
+it('refreshes the open GitOps history after Test saves a draft and simulation fails', async () => {
+  const { host, restore, simulateFlow, versions, status } = await mountVersionHistory();
+  await restore(2);
+  await openMore(host);
+  await click(menuItem(host, 'Add note'));
+  simulateFlow.mockRejectedValueOnce(new Error('Simulation failed.'));
+  await click(button(host, 'Test'));
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Simulation failed.');
+  expect(await versions()).toHaveLength(4);
+  const rows = host.querySelectorAll('.studio-json-pane li');
+  expect(rows).toHaveLength(4);
+  expect(rows[3]?.textContent).toContain('v4 Draft');
+  expect(rows[1]?.textContent).toContain('v2 Published');
+  expect(status()).toEqual([]);
+});
+
+describe('optional steps in an existing draft', () => {
+  async function draft() {
+    const source = createStandaloneDataSource();
+    const flow = await source.createFlowFromTemplate!('estate-vip-churn-rescue', 'vip-draft', 'VIP rescue');
+    return { source, flow };
+  }
+
+  it('opens Check instead of attempting a publication that standalone will refuse', async () => {
+    const { source, flow } = await draft();
+    const { host, publishFlow, saveDraft } = await mount(flow, { mode: 'edit' }, source);
+    await click(button(host, 'Publish'));
+    await settle(40);
+    expect(publishFlow).not.toHaveBeenCalled();
+    expect(saveDraft).not.toHaveBeenCalled();
+    expect(await source.listVersions!(flow.slug)).toHaveLength(1);
+    const blocking = host.querySelector('[aria-label="Must fix"]');
+    expect(blocking?.textContent).toContain('Get account health');
+    expect(blocking?.textContent).toContain('Open ticket');
+  });
+
+  it('keeps the explanation and repair advice visible after Show step', async () => {
+    const { source, flow } = await draft();
+    const { host } = await mount(flow, { mode: 'edit' }, source);
+    await click(host.querySelector('.studio-check-button'));
+    const issue = Array.from(host.querySelectorAll('.studio-check-finding')).find(row => row.textContent?.includes('Get account health'));
+    await click(issue?.querySelector('button'));
+    await settle(20);
+    const setup = host.querySelector('[aria-label="Validation findings"]');
+    expect(setup?.textContent).toContain('Get account health');
+    expect(setup?.textContent).toContain('Replace');
+    expect(button(host, 'Save draft').disabled).toBe(false);
+  });
+
+  it.each([{ skippedCount: 1, truncated: false }, { skippedCount: 0, truncated: true }])(
+    'keeps incomplete discovery blocking without claiming the tool is absent (%o)', async partial => {
+      const { source, flow } = await draft();
+      const { host } = await mount(flow, { mode: 'edit' }, {
+        listExtensions: source.listExtensions,
+        listConnectTools: async () => ({ liveAvailable: true, tools: [], ...partial }),
+      });
+      await click(host.querySelector('.studio-check-button'));
+      const blocking = host.querySelector('[aria-label="Must fix"]');
+      expect(blocking?.textContent).not.toContain('absent from live Connect discovery');
+      expect(blocking?.textContent).toContain('could not verify');
+      expect(blocking?.textContent).toContain('Refresh Connect tools');
+    },
+  );
+
+  it('clears the unverified lookup when a refresh finds the live tool', async () => {
+    const { source, flow } = await draft();
+    const lookup = createEstateExtensionRegistry('catalog').exportConnectToolDescriptors().crm_get_account_health!;
+    const listConnectTools = vi.fn<NonNullable<StudioDataSource['listConnectTools']>>()
+      .mockResolvedValueOnce({ liveAvailable: true, tools: [], truncated: true, skippedCount: 0 })
+      .mockResolvedValue({ liveAvailable: true, tools: [lookup], truncated: false, skippedCount: 0 });
+    const { host } = await mount(flow, { mode: 'edit', node: 'refresh_account' }, {
+      listExtensions: source.listExtensions,
+      listConnectTools,
+    });
+    expect(host.querySelector('[aria-label="Validation findings"]')?.textContent).toContain('could not verify');
+    await click(button(host, 'Refresh Connect tools'));
+    await settle(20);
+    expect(listConnectTools).toHaveBeenLastCalledWith(flow.tenant!.connectProfileSlug, { refresh: true });
+    expect(host.querySelector('[aria-label="Validation findings"]')?.textContent ?? '').not.toContain('could not verify');
+    await click(host.querySelector('.studio-check-button'));
+    const issues = host.querySelector('.studio-check-panel')?.textContent ?? '';
+    expect(issues).not.toContain('Get account health is an optional');
+    expect(issues).toContain('Open ticket is an optional');
   });
 });

@@ -5,6 +5,7 @@ import { clearConsoleJwksCache } from '@archwayai/flows-extensions/console-auth'
 import {
   buildConsoleSignOutResponse,
   completeConsoleSignInCallback,
+  consolePageGate,
   fetchConsoleFrameData,
   readConsoleSessionFromRequest,
   readConsoleSignInEnvConfig,
@@ -67,6 +68,31 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
     expect(sanitizeReturnTo('/a\r\nb', origin)).toBe('/');
   });
 
+  it('checks the session against the linked organization and retries a run only once', () => {
+    const page = new URL('https://flows.example/runs?org_id=org_a&run=24&_rsc=private');
+    expect(consolePageGate(new URL('/runs', page), 'org_b')).toBeUndefined();
+    expect(consolePageGate(page, 'org_a')).toBeUndefined();
+    for (const current of ['org_b', undefined]) {
+      const retry = consolePageGate(page, current);
+      expect(retry?.status).toBe(302);
+      const signIn = new URL(retry!.headers.get('location')!, page);
+      expect(signIn.pathname).toBe('/api/auth/sign-in');
+      expect(signIn.searchParams.get('org_id')).toBe('org_a');
+      const back = new URL(signIn.searchParams.get('returnTo')!, page);
+      expect(back.pathname).toBe('/runs');
+      expect(back.searchParams.get('run')).toBe('24');
+      expect(back.searchParams.get('org_id')).toBe('org_a');
+      expect(back.searchParams.has('_rsc')).toBe(false);
+      expect(consolePageGate(back, 'org_a')).toBeUndefined();
+      for (const stillWrong of ['org_b', undefined]) {
+        const stop = consolePageGate(back, stillWrong);
+        expect(stop?.status).toBe(403);
+        expect(stop?.headers.has('location')).toBe(false);
+      }
+    }
+    expect(consolePageGate(new URL('/?org_id=org_a&org_id=org_b', page), 'org_a')?.status).toBe(400);
+  });
+
   it('rejects cross-origin JWKS URL at config load time', () => {
     process.env.ARCHWAY_CONSOLE_URL = 'https://console.archwayai.com';
     process.env.ARCHWAY_CONSOLE_CLIENT_ID = 'client_1';
@@ -83,7 +109,7 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
     const config = makeConfig();
 
     const startRes = startConsoleSignIn(
-      new Request('https://flows.archwayai.com/api/auth/sign-in?returnTo=%2Fruns'),
+      new Request('https://flows.archwayai.com/api/auth/sign-in?returnTo=%2Fruns&org_id=org_fieldwork'),
       config,
       { nowMs: () => nowMs },
     );
@@ -188,6 +214,22 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
     );
     expect(missingTypeRes.status).toBe(302);
     expect(missingTypeRes.headers.get('location')).toBe('/sign-in?error=token_exchange_failed');
+
+    const other = startConsoleSignIn(
+      new Request('https://flows.archwayai.com/api/auth/sign-in?org_id=org_other'),
+      config,
+      { nowMs: () => nowMs },
+    );
+    const otherState = new URL(other.headers.get('location')!).searchParams.get('state')!;
+    const mismatch = await completeConsoleSignInCallback(
+      new Request(`https://flows.archwayai.com/api/auth/callback?code=other_code&state=${encodeURIComponent(otherState)}`, {
+        headers: { cookie: other.headers.get('set-cookie')!.split(';')[0]! },
+      }),
+      config,
+      { fetchImpl: mockFetch, nowMs: () => nowMs },
+    );
+    expect(mismatch.headers.get('location')).toBe('/sign-in?error=organization_mismatch');
+    expect(mismatch.headers.get('set-cookie')).not.toContain('archway-flows-session-');
 
     const cbRes = await completeConsoleSignInCallback(
       new Request(`https://flows.archwayai.com/api/auth/callback?code=code_123&state=${encodeURIComponent(state)}`, {

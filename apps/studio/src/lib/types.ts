@@ -195,6 +195,8 @@ export interface StudioSimulateOptions {
   readonly triggerPayload?: Record<string, unknown>;
 }
 export interface StudioDataSource {
+  /** Standalone publication rejects drafts using unavailable optional steps. */
+  readonly blocksUnavailableOptionalSteps?: boolean;
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
   listFlows(): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
@@ -213,7 +215,7 @@ export interface StudioDataSource {
   getRun(id: string): Promise<StudioRun>;
   getRunSteps(id: string): Promise<StudioRunStep[]>;
   subscribeRunStream?(id: string, handlers: StudioRunStreamHandlers): () => void;
-  replayRun(id: string, fromNodeId: string, overridePolicy?: boolean): Promise<unknown>;
+  replayRun(id: string, fromNodeId: string, overridePolicy?: boolean, idempotencyKey?: string): Promise<unknown>;
   simulateFlow(slug: string, options?: StudioSimulateOptions): Promise<StudioRun>;
   testStep?(
     slug: string,

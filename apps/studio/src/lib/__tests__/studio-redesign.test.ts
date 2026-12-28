@@ -2753,12 +2753,16 @@ describe('Codex round 11 regressions', () => {
     expect(source).toContain("workbench.querySelectorAll(':scope > .studio-inspector, .studio-stage > .studio-picker')");
   });
 
-  it('switches every mobile rule at the same inclusive 768px breakpoint', () => {
+  it('matches the fixed tabs below 768px and uses the inclusive breakpoint for Studio layout', () => {
     const css = read('../../studio.css');
     expect(css).not.toContain('not all and (min-width: 48rem)');
     expect(css).not.toMatch(/@media \(min-width: 48rem\)/);
     expect(css).not.toMatch(/max-width: 768px|max-width: 47\./);
-    const queries = [...css.matchAll(/@media ([^{]+)\{/g)].map(match => match[1]!.trim());
+    // Shared frame tabs disappear at 768px. Only their focus clearance follows that boundary.
+    const tabClearance = /@media \(width < 48rem\) \{\s*\.aui-frame:has\(> \.aui-frame__tabs\) \.studio-runs :focus \{\s*scroll-margin-block-end: calc\(var\(--aui-frame-tabs-h\)[^;]*;\s*\}\s*\}/;
+    expect(css).toMatch(tabClearance);
+    const layout = css.replace(tabClearance, '');
+    const queries = [...layout.matchAll(/@media ([^{]+)\{/g)].map(match => match[1]!.trim());
     const mobileQueries = queries.filter(query => /48(\.0625)?rem/.test(query));
     expect(mobileQueries.every(query => query === '(max-width: 48rem)' || query.startsWith('(min-width: 48.0625rem)'))).toBe(true);
     const blocks: string[] = [];

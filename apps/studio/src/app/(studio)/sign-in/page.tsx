@@ -3,6 +3,7 @@ import { readServerFrameContext } from '../../../lib/server-frame';
 export const dynamic = 'force-dynamic';
 
 const ERROR_COPY: Record<string, string> = {
+  organization_mismatch: 'Choose the requested organization in Console and open Automations again.',
   console_denied: 'Archway Console declined the sign-in request.',
   invalid_callback: 'The sign-in callback was incomplete. Try signing in again.',
   expired_sign_in: 'That sign-in attempt expired. Start a fresh sign-in below.',
@@ -49,7 +50,7 @@ export default async function SignInPage({
               className="studio-button studio-primary whitespace-nowrap"
               href={`/api/auth/sign-in?returnTo=${encodeURIComponent(returnTo)}`}
             >
-              Sign in with Console
+              Sign in with Archway Console
             </a>
             {ctx.consoleUrl && (
               <a className="studio-button" href={ctx.consoleUrl}>

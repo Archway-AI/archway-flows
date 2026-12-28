@@ -484,6 +484,30 @@ a {
   font-weight: 500;
 }
 
+.studio-steps-optional-count {
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
+}
+
+.studio-steps-group.is-optional {
+  background-color: var(--ds-subtle);
+}
+
+.studio-steps-optional-note {
+  margin: 0;
+  padding: 0.5rem 0.875rem;
+  border-bottom: 1px solid var(--ds-line);
+  color: var(--ds-muted);
+  font-size: 0.8125rem;
+}
+
+.studio-steps-optional-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .studio-steps-group {
   overflow: hidden;
   border: 1px solid var(--ds-line);
@@ -1682,9 +1706,15 @@ a {
 
 .studio-json-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+}
+
+.studio-json-bar > .mono,
+.studio-json-pane :is(code, p).mono {
+  overflow-wrap: anywhere;
 }
 
 .studio-json-editor {
@@ -3445,6 +3475,17 @@ a {
   font-size: 0.875rem;
 }
 
+.studio-auto-template-note,
+.studio-auto-capability-note {
+  margin: 0;
+  color: var(--ds-warning);
+  font-size: 0.8125rem;
+}
+
+.studio-auto-capability-note {
+  margin-bottom: 0.75rem;
+}
+
 .studio-auto-chips {
   display: flex;
   flex-wrap: wrap;
@@ -3546,7 +3587,8 @@ a {
   font-weight: 500;
 }
 
-.studio-auto-field input[type="file"] {
+.studio-auto-field input[type="file"],
+.studio-json-pane input[type="file"] {
   max-width: 100%;
 }
 
@@ -4716,6 +4758,12 @@ a {
 @media (max-width: 48rem) {
   body:has(.studio-auto, .studio-runs) [data-slot="select-item"] {
     min-height: 2.75rem;
+  }
+}
+
+@media (width < 48rem) {
+  .aui-frame:has(> .aui-frame__tabs) .studio-runs :focus {
+    scroll-margin-block-end: calc(var(--aui-frame-tabs-h) + env(safe-area-inset-bottom) + 0.5rem);
   }
 }
 

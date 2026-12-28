@@ -23,7 +23,7 @@ export function ConsoleSignInGate({
           className="studio-button studio-primary whitespace-nowrap"
           href={`/api/auth/sign-in?returnTo=${encodeURIComponent(safeReturnTo)}`}
         >
-          Sign in with Console
+          Sign in with Archway Console
         </a>
         {frame.consoleUrl && (
           <a className="studio-button whitespace-nowrap" href={frame.consoleUrl}>

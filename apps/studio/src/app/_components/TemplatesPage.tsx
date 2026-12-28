@@ -3,12 +3,13 @@
 import { Badge, Button, EmptyState, SelectField } from '@archwayai/ui/ui';
 import { Search } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { useMemo, useState } from 'react';
-import type { FlowTemplateDescriptor } from '@archwayai/flows-extensions';
+import { useEffect, useMemo, useState } from 'react';
+import type { ExtensionManifest, FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { FilterPills, ListToolbar, SearchField, ServiceIcon } from '../../components/list-parts';
 import { appName, purposeName } from '../../lib/app-names';
 import { problemText } from '../../lib/automations';
+import { DEFAULT_STUDIO_MANIFESTS, inspectTemplateCapabilities } from '../../lib/capabilities';
 import { createTemplateCopy } from '../../lib/overview';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
 import { getStudioDataSource } from '../../lib/studio-data-source';
@@ -25,11 +26,13 @@ export function TemplateRows({
   apiEnabled,
   canCreate,
   heading: Heading,
+  manifests = DEFAULT_STUDIO_MANIFESTS,
 }: {
   templates: readonly FlowTemplateDescriptor[];
   apiEnabled: boolean;
   canCreate: boolean;
   heading: 'h2' | 'h3';
+  manifests?: readonly ExtensionManifest[];
 }) {
   const router = useRouter();
   const [copying, setCopying] = useState<string | null>(null);
@@ -55,39 +58,50 @@ export function TemplateRows({
 
   return (
     <ul className="studio-auto-templates">
-      {templates.map(template => (
-        <li key={template.slug}>
-          <div className="studio-auto-template-text">
-            <div className="studio-auto-template-head">
-              <Heading>{template.title}</Heading>
-              {asksForApproval(template) && <Badge tone="warn">Asks for approval</Badge>}
+      {templates.map(template => {
+        const capabilities = inspectTemplateCapabilities(template, manifests);
+        return (
+          <li key={template.slug}>
+            <div className="studio-auto-template-text">
+              <div className="studio-auto-template-head">
+                <Heading>{template.title}</Heading>
+                {asksForApproval(template) && <Badge tone="warn">Asks for approval</Badge>}
+                {capabilities.hasUnavailableOptionalSteps && (
+                  <Badge tone="warn">Optional steps unavailable</Badge>
+                )}
+              </div>
+              <p>{template.description}</p>
+              {capabilities.hasUnavailableOptionalSteps && (
+                <p className="studio-auto-template-note">
+                  Unavailable optional steps: {capabilities.unavailableOptionalSteps.map(step => `${step.name} (${step.appName})`).join(', ')}. Opens as a draft so you can replace them before publishing.
+                </p>
+              )}
+              <ul className="studio-auto-chips" aria-label="Apps">
+                {template.apps.map(slug => (
+                  <li key={slug}>
+                    <ServiceIcon slug={slug} />
+                    <span>{appName(slug)}</span>
+                  </li>
+                ))}
+              </ul>
+              {problem?.slug === template.slug && (
+                <p className="studio-auto-problem" role="alert">
+                  {problem.message}
+                </p>
+              )}
             </div>
-            <p>{template.description}</p>
-            <ul className="studio-auto-chips" aria-label="Apps">
-              {template.apps.map(slug => (
-                <li key={slug}>
-                  <ServiceIcon slug={slug} />
-                  <span>{appName(slug)}</span>
-                </li>
-              ))}
-            </ul>
-            {problem?.slug === template.slug && (
-              <p className="studio-auto-problem" role="alert">
-                {problem.message}
-              </p>
+            {canCreate && (
+              <Button
+                aria-label={copying === template.slug ? `Creating ${template.title}` : `Use template: ${template.title}`}
+                disabled={copying !== null}
+                onClick={() => void copy(template)}
+              >
+                {copying === template.slug ? 'Creating…' : 'Use template'}
+              </Button>
             )}
-          </div>
-          {canCreate && (
-            <Button
-              aria-label={copying === template.slug ? `Creating ${template.title}` : `Use template: ${template.title}`}
-              disabled={copying !== null}
-              onClick={() => void copy(template)}
-            >
-              {copying === template.slug ? 'Creating…' : 'Use template'}
-            </Button>
-          )}
-        </li>
-      ))}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -100,6 +114,35 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   const app = search.get('app') ?? '';
   const purpose = search.get('purpose') ?? '';
   const templates = useMemo(() => listAllStudioTemplates(), []);
+  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const [manifests, setManifests] = useState<readonly ExtensionManifest[]>(DEFAULT_STUDIO_MANIFESTS);
+  const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setExtensionsUnavailable(false);
+    if (typeof dataSource.listExtensions !== 'function') {
+      setManifests(DEFAULT_STUDIO_MANIFESTS);
+      return;
+    }
+    dataSource
+      .listExtensions()
+      .then(items => {
+        if (active) {
+          setManifests(items);
+          setExtensionsUnavailable(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setManifests(DEFAULT_STUDIO_MANIFESTS);
+          setExtensionsUnavailable(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [dataSource]);
 
   const apps = [...new Set(templates.flatMap(template => [...template.apps]))].sort((a, b) =>
     appName(a).localeCompare(appName(b)),
@@ -118,6 +161,11 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   return (
     <div className="studio-page studio-auto">
       <p className="studio-page-lead">Each copy opens as a draft.</p>
+      {extensionsUnavailable && (
+        <p className="studio-auto-capability-note" role="status">
+          Live app capabilities could not be loaded. Showing standard provider steps.
+        </p>
+      )}
       {!canCreate && <ViewOnlyNote />}
       <div className="studio-auto-filters">
         <ListToolbar>
@@ -155,7 +203,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
         </ListToolbar>
       </div>
       {shown.length ? (
-        <TemplateRows templates={shown} apiEnabled={apiEnabled} canCreate={canCreate} heading="h2" />
+        <TemplateRows templates={shown} apiEnabled={apiEnabled} canCreate={canCreate} heading="h2" manifests={manifests} />
       ) : (
         <EmptyState
           icon={<Search size={16} />}

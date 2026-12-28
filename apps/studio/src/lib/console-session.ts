@@ -40,6 +40,7 @@ export type ReadConsoleSessionResult =
   | { readonly status: 'unavailable' };
 
 interface PendingSignInPayload {
+  readonly expectedOrgId?: string;
   readonly codeVerifier: string;
   readonly returnTo: string;
   readonly expiresAtMs: number;
@@ -359,6 +360,35 @@ export async function readConsoleSessionFromRequest(
   return res.status === 'authenticated' ? res.session : null;
 }
 
+// The link selects a destination, never a tenant. Recheck the verified session on the way back.
+export function consolePageGate(page: URL, sessionOrgId?: string): Response | undefined {
+  const orgs = page.searchParams.getAll('org_id');
+  if (!orgs.length) return;
+  const [org] = orgs;
+  if (orgs.length !== 1 || !org || !IDENTIFIER_RE.test(org)) {
+    return new Response('Open a new organization link from Console.', { status: 400 });
+  }
+  if (org === sessionOrgId) return;
+  if (page.searchParams.get('flows_reauth') === '1') {
+    return new Response('Choose the requested organization in Console and open Automations again.', {
+      status: 403,
+      headers: securityHeaders(),
+    });
+  }
+
+  const back = new URL(page);
+  for (const key of ['_rsc', 'code', 'state', 'error']) back.searchParams.delete(key);
+  back.searchParams.set('flows_reauth', '1');
+  const returnTo = sanitizeReturnTo(back.pathname + back.search, page.origin);
+  const signIn = new URL('/api/auth/sign-in', page);
+  signIn.search = new URLSearchParams({ org_id: org, returnTo }).toString();
+  const storeId = page.searchParams.get('store_id');
+  if (storeId) signIn.searchParams.set('store_id', storeId);
+  const headers = securityHeaders();
+  headers.set('Location', signIn.href);
+  return new Response(null, { status: 302, headers });
+}
+
 export function startConsoleSignIn(
   request: Request,
   config: ConsoleSignInEnvConfig,
@@ -386,6 +416,7 @@ export function startConsoleSignIn(
   const pendingValue = sealRecord(sealingKey, pendingCookieName, {
     codeVerifier,
     returnTo,
+    ...(query.get('org_id') ? { expectedOrgId: query.get('org_id')! } : {}),
     expiresAtMs: nowMs() + PENDING_TTL_SEC * 1000,
   } satisfies PendingSignInPayload);
   setCookies.push(buildCookieHeader(pendingCookieName, pendingValue, names.attributes, PENDING_TTL_SEC));
@@ -511,6 +542,10 @@ export async function completeConsoleSignInCallback(
   }
   if (verified.status !== 'authenticated') {
     return failRedirect('token_refused', [clearPending]);
+  }
+
+  if (pending.expectedOrgId && pending.expectedOrgId !== verified.session.auth.orgId) {
+    return failRedirect('organization_mismatch', [clearPending]);
   }
 
   const sealedSession = sealRecord(keys[0]!, names.sessionCookie, {

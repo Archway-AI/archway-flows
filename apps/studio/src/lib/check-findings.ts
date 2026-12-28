@@ -1,4 +1,6 @@
 import type { FlowAuditFinding, FlowOverlapFinding, FlowValidationFinding } from '@archwayai/flows-config';
+import type { ExtensionManifest, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
 import { findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 import type { OverlapsResult, ServerAuditResult } from './insights-api';
@@ -22,6 +24,7 @@ export interface CheckFinding {
   readonly nodeId?: string;
   readonly innerNodeId?: string;
   readonly action?: CheckAction;
+  readonly optionalStep?: { readonly toolError?: FlowValidationFinding };
   readonly message: string;
   readonly suggestion: string;
 }
@@ -55,6 +58,10 @@ export interface CheckInput {
   readonly overlaps?: readonly FlowOverlapFinding[];
   readonly pendingInspectorErrors?: Readonly<Record<string, string>>;
   readonly rawSecretPaths?: readonly string[];
+  readonly availableManifests?: readonly ExtensionManifest[] | null;
+  readonly blocksUnavailableOptionalSteps?: boolean;
+  readonly connectDiscoveryIncomplete?: boolean;
+  readonly liveConnectTools?: readonly PinnedConnectToolDescriptor[];
 }
 
 const RULE_SUGGESTIONS: readonly (readonly [string, string])[] = [
@@ -70,6 +77,7 @@ const RULE_SUGGESTIONS: readonly (readonly [string, string])[] = [
   ['R11_', 'Read the data again after the wait so it is current.'],
 ];
 
+const REFRESH_TOOLS = 'Select Refresh Connect tools in Setup, or reopen the draft to check again.';
 const FALLBACK_SUGGESTION = 'Open the step and change the setting this names.';
 
 export function suggestionForRule(rule: string): string {
@@ -79,6 +87,7 @@ export function suggestionForRule(rule: string): string {
 export function adviceForFinding(finding: { readonly rule: string; readonly path: string; readonly message: string }): string {
   const { rule, path, message } = finding;
   if (rule === 'ACCOUNT_LIST_UNAVAILABLE') return 'Refresh the page or check your connection to check accounts.';
+  if (rule === 'CONNECT_DISCOVERY_INCOMPLETE') return REFRESH_TOOLS;
   if (message.includes('must start with ^')) {
     return 'Open the step and start the field pattern with ^, or remove the pattern.';
   }
@@ -91,6 +100,9 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   }
   if (message.includes('JSON Schema keyword that Flows does not support')) {
     return 'Open the step and simplify the output schema to supported JSON Schema fields.';
+  }
+  if (rule === 'OPTIONAL_STEP_UNAVAILABLE') {
+    return 'Replace this step with an available step, or connect a provider that supports it before publishing.';
   }
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
@@ -229,8 +241,14 @@ function nodeIdForFinding(validation: ValidationSummary, finding: FlowValidation
   return undefined;
 }
 
-function fromValidation(flow: StudioFlow, validation: ValidationSummary, unfinished: ReadonlySet<string>): CheckFinding[] {
+function fromValidation(
+  flow: StudioFlow,
+  validation: ValidationSummary,
+  unfinished: ReadonlySet<string>,
+  optional: readonly CheckFinding[],
+): CheckFinding[] {
   const kept = validation.findings.filter(finding => {
+    if (optional.some(item => item.optionalStep?.toolError === finding)) return false;
     if (!finding.rule.startsWith('R04_')) return true;
     const owner = nodeIdForFinding(validation, finding);
     return owner === undefined || !unfinished.has(owner);
@@ -331,6 +349,52 @@ function skippedStepWarnings(flow: StudioFlow): CheckFinding[] {
     }));
 }
 
+function optionalStepFindings(input: CheckInput): CheckFinding[] {
+  const { flow, availableManifests, liveConnectTools } = input;
+  if (availableManifests === undefined) return [];
+  const findings: CheckFinding[] = [];
+  for (const usage of inspectFlowUnavailableOptionalSteps(flow, availableManifests ?? DEFAULT_STUDIO_MANIFESTS, liveConnectTools)) {
+    for (const nodeId of usage.nodeIds) {
+      const ownerId = selectableStepId(flow, nodeId);
+      const toolError = input.validationFailed ? undefined : input.validation?.findingsByNode.get(ownerId)?.find(error =>
+        (error.rule === 'UNKNOWN_TOOL' || error.rule === 'CONNECT_DISCOVERY_INCOMPLETE') &&
+        (resolveFindingNodes(flow, error.path).innerId ?? ownerId) === nodeId);
+      const unknown = availableManifests === null ||
+        (usage.kind !== 'event' && (input.connectDiscoveryIncomplete || toolError?.rule === 'CONNECT_DISCOVERY_INCOMPLETE'));
+      const code = unknown ? 'OPTIONAL_STEP_UNKNOWN' : 'OPTIONAL_STEP_UNAVAILABLE';
+      findings.push({
+        id: `optional:${ownerId}:${nodeId}:${usage.operation}`,
+        section: toolError?.severity === 'error' || (!unknown && input.blocksUnavailableOptionalSteps) ? 'must-fix' : 'worth-a-look',
+        code: toolError?.rule ?? code,
+        optionalStep: { toolError },
+        nodeId: ownerId,
+        ...(nodeId !== ownerId ? { innerNodeId: nodeId } : {}),
+        message: unknown
+          ? `Studio could not verify whether ${usage.name} is available for ${usage.appName}.`
+          : `${usage.name} is an optional ${usage.appName} step that is not available in this deployment.`,
+        suggestion: unknown
+          ? usage.kind === 'event' ? 'Reopen the draft to check the start event again.' : REFRESH_TOOLS
+          : 'Replace this step with an available step, or connect a provider that supports it before publishing.',
+      });
+    }
+  }
+  return findings;
+}
+
+export function setupFindings(validation: ValidationSummary, report: CheckReport, nodeId: string): FlowValidationFinding[] {
+  const original = validation.findingsByNode.get(nodeId) ?? [];
+  const steps = [...report.mustFix, ...report.worthALook].filter(item => item.nodeId === nodeId && item.optionalStep);
+  return [
+    ...original.filter(error => !steps.some(item => item.optionalStep?.toolError === error)),
+    ...steps.map((item): FlowValidationFinding => ({
+      rule: item.code,
+      path: item.optionalStep?.toolError?.path ?? '$',
+      severity: item.section === 'must-fix' ? 'error' : 'warning',
+      message: `${item.message} ${item.suggestion}`,
+    })),
+  ];
+}
+
 function fromOverlaps(overlaps: readonly FlowOverlapFinding[], flowSlug: string): SameStartFinding[] {
   const seen = new Set<string>();
   const result: SameStartFinding[] = [];
@@ -361,9 +425,14 @@ export function buildCheckReport(input: CheckInput): CheckReport {
   const state: CheckState = input.validationFailed ? 'failed' : input.validation ? 'ready' : 'not-run';
   const pendingErrors = input.pendingInspectorErrors ?? {};
   const unfinished = new Set(Object.keys(pendingErrors).map(nodeId => selectableStepId(input.flow, nodeId)));
-  const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation, unfinished) : [];
+  const optional = optionalStepFindings(input);
+  const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation, unfinished, optional) : [];
   const pending = fromPendingInspectorErrors(input.flow, pendingErrors);
-  const flowWarnings = [...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow)];
+  const flowWarnings = [
+    ...directMessageWarnings(input.flow),
+    ...skippedStepWarnings(input.flow),
+    ...optional,
+  ];
   const all = [
     ...pending,
     ...local,
