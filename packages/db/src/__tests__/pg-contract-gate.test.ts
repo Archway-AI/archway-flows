@@ -204,6 +204,31 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     const target = new URL(ADMIN_URL);
     target.pathname = '/' + scratchDb;
     target.searchParams.set('options', '-c default_transaction_read_only=on');
+    const existing = await serverPool.query("SELECT 1 FROM pg_roles WHERE rolname = 'flows_app'");
+    if (!existing.rowCount) await serverPool.query('CREATE ROLE flows_app LOGIN');
+    try {
+      for (const override of [undefined, '', '   ', 'flows_app', appRole]) {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          FLOWS_TEST_DATABASE_URL: target.href,
+          FLOWS_APP_PASSWORD: appPassword,
+        };
+        if (override === undefined) delete env.FLOWS_APP_ROLE;
+        else env.FLOWS_APP_ROLE = override;
+        await assert.rejects(
+          promisify(execFile)(process.execPath, ['scripts/db-privileges.mjs', '--provision'], {
+            cwd: fileURLToPath(new URL('../../../../', import.meta.url)),
+            env,
+            timeout: 30000,
+          }),
+          { code: 1, stderr: /Fixture role already exists/ },
+          `provision must reject existing login before bootstrap for override ${JSON.stringify(override)}`,
+        );
+      }
+    } finally {
+      if (!existing.rowCount) await serverPool.query('DROP ROLE flows_app');
+    }
+
     const checkCli = () => promisify(execFile)('pnpm', ['db:privileges:check'], {
       cwd: fileURLToPath(new URL('../../../../', import.meta.url)),
       env: { ...process.env, FLOWS_TEST_DATABASE_URL: target.href, FLOWS_APP_ROLE: appRole },

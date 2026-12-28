@@ -65,8 +65,10 @@ export async function runSmoke(pool, tempPool) {
     for (const [org, id] of committed) {
       try {
         await withOrgTx(pool, org, async (c) => {
-          await c.query("DELETE FROM public.fl_state_kv WHERE org_id = $1 AND namespace = 'runtime-smoke' AND key = $2", [org, suffix]);
-          await c.query('DELETE FROM public.fl_flows WHERE id = $1 AND org_id = $2', [id, org]);
+          const state = await c.query("DELETE FROM public.fl_state_kv WHERE org_id = $1 AND namespace = 'runtime-smoke' AND key = $2", [org, suffix]);
+          assert.equal(state.rowCount, 1, 'Expected to delete one runtime smoke row from fl_state_kv');
+          const flow = await c.query('DELETE FROM public.fl_flows WHERE id = $1 AND org_id = $2', [id, org]);
+          assert.equal(flow.rowCount, 1, 'Expected to delete one runtime smoke row from fl_flows');
         });
       } catch (error) {
         errors.push(error);

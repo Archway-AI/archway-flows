@@ -275,7 +275,7 @@ async function main([mode, ...args]) {
     return;
   }
   const pool = createPool(url, { max: 1 });
-  const appRole = process.env.FLOWS_APP_ROLE ?? 'flows_app';
+  const appRole = (process.env.FLOWS_APP_ROLE || '').trim() || 'flows_app';
   try {
     if (mode === '--provision') {
       const appPassword = process.env.FLOWS_APP_PASSWORD;

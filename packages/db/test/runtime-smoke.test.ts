@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { runSmoke } from '../runtime-smoke.mjs';
 
-function recordingPools(failure: 'identity' | 'unexpected insert' | 'cleanup' | 'second commit') {
+function recordingPools(failure: 'identity' | 'unexpected insert' | 'cleanup' | 'second commit' | 'fl_state_kv' | 'fl_flows') {
   const statements: string[] = [];
   const closed: string[] = [];
   let commits = 0;
@@ -26,7 +26,13 @@ function recordingPools(failure: 'identity' | 'unexpected insert' | 'cleanup' | 
           if (sql.startsWith('INSERT INTO public.fl_flows') && values[1] !== scope && (scope || failure !== 'unexpected insert')) {
             throw Object.assign(new Error('denied'), { code: '42501' });
           }
-          if (sql.startsWith('DELETE') && scope?.startsWith('smoke_a_') && failure === 'cleanup') throw new Error('cleanup failed');
+          if (sql.startsWith('DELETE')) {
+            if (scope?.startsWith('smoke_a_')) {
+              if (failure === 'cleanup') throw new Error('cleanup failed');
+              if (sql.startsWith(`DELETE FROM public.${failure} `)) return { rowCount: 0 };
+            }
+            return { rowCount: 1 };
+          }
           if (sql.startsWith('SELECT title')) return { rows: [{ title: scope }] };
           if (sql.startsWith('SELECT id')) return { rowCount: Number(values[0] === scope?.replace('smoke_', 'smoke_flow_')) };
           if (sql.startsWith('SELECT key')) return { rowCount: Number(values[0] === scope) };
@@ -73,3 +79,11 @@ test('smoke attempts the second cleanup after the first fails and reports failur
   assert.equal(statements.filter(sql => sql.startsWith('DELETE FROM public.fl_flows')).length, 1);
   assert.deepEqual(closed, ['app', 'temp']);
 });
+
+for (const table of ['fl_state_kv', 'fl_flows'] as const) {
+  test(`smoke fails when cleanup deletes no row from ${table}`, async () => {
+    const { run, closed } = recordingPools(table);
+    await assert.rejects(run(), { code: 'ERR_ASSERTION', actual: 0, expected: 1 });
+    assert.deepEqual(closed, ['app', 'temp']);
+  });
+}
