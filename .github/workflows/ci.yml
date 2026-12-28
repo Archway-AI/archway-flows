@@ -3,14 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -149,7 +151,8 @@ jobs:
         env:
           FLOWS_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/flows_privileges
         run: |
-          export FLOWS_APP_PASSWORD="$(openssl rand -hex 32)"
+          FLOWS_APP_PASSWORD="$(openssl rand -hex 32)"
+          export FLOWS_APP_PASSWORD
           pnpm db:privileges:provision
           pnpm db:privileges:check
           DATABASE_URL="postgres://flows_app:${FLOWS_APP_PASSWORD}@127.0.0.1:5432/flows_privileges" timeout 60s node packages/db/runtime-smoke.mjs
@@ -181,12 +184,12 @@ jobs:
           studio_port=$(node -e "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => { console.log(s.address().port); s.close(); });")
           pnpm --filter @archwayai/flows-studio exec next start -H 127.0.0.1 -p "$studio_port" >"$tmp_dir/studio.log" 2>&1 &
           studio_pid=$!
-          for i in $(seq 1 120); do
+          for _ in $(seq 1 120); do
             if curl -sf "http://127.0.0.1:${studio_port}/api/health" >/dev/null; then break; fi
             sleep 0.25
           done
-          node -e '
-            const base = `http://127.0.0.1:${process.argv[1]}`;
+          node - "$studio_port" <<'JS'
+            const base = `http://127.0.0.1:${process.argv[2]}`;
             (async () => {
               const health = await fetch(`${base}/api/health`);
               if (health.status !== 200 || (await health.json()).ok !== true) throw new Error("health failed");
@@ -197,7 +200,7 @@ jobs:
                 if (res.headers.get("x-content-type-options") !== "nosniff") throw new Error(`missing nosniff on ${route}`);
               }
             })().catch(err => { console.error(err); process.exit(1); });
-          ' "$studio_port"
+          JS
 
   temporal-e2e-integration:
     name: Live Temporal E2E and cross-runtime bridge contract
@@ -229,7 +232,7 @@ jobs:
           temporal server start-dev --headless --ip 127.0.0.1 --port "$port" &
           temporal_pid=$!
           trap 'kill -TERM "$temporal_pid" 2>/dev/null || true' EXIT
-          for i in $(seq 1 120); do
+          for _ in $(seq 1 120); do
             if temporal operator cluster health --address "$TEMPORAL_ADDRESS" >/dev/null 2>&1; then break; fi
             sleep 0.25
           done
@@ -241,3 +244,30 @@ jobs:
           cargo test -p flows-worker --test wave5_3_triggers -- --nocapture
           cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
+
+  standalone:
+    name: Self-hosted draft and simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Start with no Console or provider account
+        run: |
+          set -euo pipefail
+          for key in POSTGRES_ADMIN_PASSWORD FLOWS_APP_PASSWORD ARCHWAY_FLOWS_TOKEN ARCHWAY_FLOWS_WEBHOOK_SECRET ARCHWAY_FLOWS_INTERNAL_SECRET ARCHWAY_FLOWS_BRIDGE_SECRET ACTION_LEDGER_API_KEY; do
+            export "$key=$(openssl rand -hex 32)"
+          done
+          export ACTION_LEDGER_URL=http://127.0.0.1:4110
+          docker compose -f compose.quickstart.yml up --build --wait --wait-timeout 240
+          node scripts/smoke-standalone.mjs
+
+  publish:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [rust-and-linux-sandbox, typescript-postgres-and-studio, temporal-e2e-integration, standalone]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-images.yml
