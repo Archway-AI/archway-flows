@@ -16,10 +16,12 @@ use flows_kernel::validate_flow;
 use flows_worker::{
     bridge::{WorkerConfig, WorkerHandle, WorkerServices, start_worker_and_bridge},
     control_plane::{sign_internal_request, unix_secs_now, verify_internal_signature},
-    workflow::{FlowBatchChild, FlowRun},
+    workflow::{ConnectionsEventSignal, FlowBatchChild, FlowRun},
 };
 use serde_json::{Value, json};
-use temporalio_client::{Client, Connection, ConnectionOptions, Url, WorkflowHandle};
+use temporalio_client::{
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowHandle,
+};
 use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_sdk::workflow_replayer::{ReplayHistory, WorkflowReplayer, WorkflowReplayerOptions};
 use tokio::{
@@ -176,6 +178,7 @@ impl Run {
 
 pub struct Harness {
     pub worker: WorkerHandle,
+    config: WorkerConfig,
     pub connect: Connect,
     pub pins: BTreeMap<String, String>,
     pub replay: WorkflowReplayer,
@@ -206,7 +209,7 @@ impl Harness {
             .merge(ledger.router());
         let control_plane =
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let worker = start_worker_and_bridge(WorkerConfig {
+        let config = WorkerConfig {
             services,
             temporal_address,
             namespace: "default".into(),
@@ -222,8 +225,8 @@ impl Harness {
             ledger_token: LEDGER_TOKEN.into(),
             poll_interval_sec: None,
             activity_timeout_sec: Some(2),
-        })
-        .await?;
+        };
+        let worker = start_worker_and_bridge(config.clone()).await?;
         let replay = WorkflowReplayer::new(
             WorkflowReplayerOptions::new()
                 .register_workflow::<FlowRun>()?
@@ -234,6 +237,7 @@ impl Harness {
         )?;
         Ok(Self {
             worker,
+            config,
             connect,
             pins,
             replay,
@@ -243,6 +247,58 @@ impl Harness {
             control_plane,
             _temporal: temporal,
         })
+    }
+
+    pub async fn restart_worker(mut self, services: WorkerServices) -> Result<Self> {
+        self.worker.shutdown().await?;
+        self.config.services = services;
+        self.worker = start_worker_and_bridge(self.config.clone()).await?;
+        Ok(self)
+    }
+
+    pub async fn crash_during_write(
+        mut self,
+        id: &str,
+        signal: ConnectionsEventSignal,
+        tool: &str,
+    ) -> Result<Self> {
+        self.worker.shutdown().await?;
+        let c = &self.config;
+        let url = Url::parse(&format!("http://{}", c.temporal_address))?;
+        let client = Client::connect(
+            ConnectionOptions::new(url).build(),
+            ClientOptions::new(c.namespace.clone()).build(),
+        )
+        .await?;
+        let (received, reply) = self.connect.pause_next(tool);
+        client
+            .get_workflow_handle::<FlowRun>(id)
+            .signal(FlowRun::connections_event, signal, Default::default())
+            .await?;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_flows-worker"))
+            .env_clear()
+            .env("RUST_LOG", "warn")
+            .env("TEMPORAL_ADDRESS", &c.temporal_address)
+            .env("TEMPORAL_TASK_QUEUE", &c.task_queue)
+            .env("ARCHWAY_FLOWS_BRIDGE_BIND", "127.0.0.1:0")
+            .env("ARCHWAY_FLOWS_INTERNAL_SECRET", &c.internal_secret)
+            .env("ARCHWAY_FLOWS_API_URL", &c.control_plane_url)
+            .env("ARCHWAY_FLOWS_SINGLE_TENANT_DEV", "1")
+            .env("ARCHWAY_FLOWS_ALLOW_IN_MEMORY_BLOBS", "1")
+            .env("ARCHWAY_CONNECT_URL", &c.connect_url)
+            .env("ARCHWAY_CONNECT_TOKEN", &c.connect_token)
+            .env("ACTION_LEDGER_URL", &c.ledger_url)
+            .env("ACTION_LEDGER_API_KEY", &c.ledger_token)
+            .spawn()?;
+        let receipt = timeout(DEADLINE, received).await;
+        let stopped = child.kill();
+        let exit = child.wait()?;
+        stopped?;
+        receipt??;
+        assert!(!exit.success());
+        drop(reply);
+        self.worker = start_worker_and_bridge(c.clone()).await?;
+        Ok(self)
     }
 
     pub async fn shutdown(self) -> Result<()> {

@@ -216,6 +216,114 @@ fn hold(timeout_sec: u64) -> Value {
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_restart_resumes_a_hold_without_repeating_a_completed_write() -> TestResult<()> {
+    let h = Harness::new().await?;
+    let id = "resume-after-write";
+    let definition = flow(
+        json!([
+            {"id":"note","type":"connect_tool","tool":WRITE,"schemaHash":h.pins[WRITE],
+                "sideEffects":"non_idempotent","idempotencyKey":{"$expr":"trigger.id"}},
+            {"id":"hold","type":"hold_until","timeoutSec":60,
+                "eventName":"settled","correlationKey":{"$expr":"trigger.id"}},
+            {"id":"hit","type":"transform","output":{"$expr":"steps.note.output"}},
+            {"id":"miss","type":"transform","output":false}
+        ]),
+        &[
+            ("note", "out", "hold"),
+            ("hold", "matched", "hit"),
+            ("hold", "timeout", "miss"),
+        ],
+    );
+    h.start(id, definition, json!({"id":"A1"}), json!({}))
+        .await?;
+    wait_for_timer(&h, id).await?;
+    assert_eq!(h.connect.count(WRITE), 1);
+    let before = h.handle(id).describe(Default::default()).await?;
+
+    let h = h.restart_worker(Default::default()).await?;
+    h.signed(
+        "/workflows/resume-after-write/signal/event",
+        json!({"eventName":"settled","correlationKey":"A1","payload":{"paid":true}}),
+    )
+    .header("x-archway-org-id", ORG)
+    .send()
+    .await?
+    .error_for_status()?;
+    let run = h.finish(id).await?;
+    let after = h.handle(id).describe(Default::default()).await?;
+    assert_eq!(before.run_id(), after.run_id());
+    assert_eq!(run.output, json!({"added":true}));
+    assert_eq!(h.connect.count(WRITE), 1);
+    assert_eq!(
+        h.connect.keys(WRITE),
+        [(Some("A1".into()), Some("A1".into()))]
+    );
+    h.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_crash_during_a_write_fails_without_sending_again() -> TestResult<()> {
+    let h = Harness::new().await?;
+    let id = "crash-during-write";
+    let definition = flow(
+        json!([
+            {"id":"hold","type":"hold_until","timeoutSec":60,
+                "eventName":"settled","correlationKey":{"$expr":"trigger.id"}},
+            {"id":"note","type":"connect_tool","tool":WRITE,"schemaHash":h.pins[WRITE],
+                "sideEffects":"non_idempotent","idempotencyKey":{"$expr":"trigger.id"},
+                "retry":{"maxAttempts":5}},
+            {"id":"miss","type":"stop_and_error"}
+        ]),
+        &[("hold", "matched", "note"), ("hold", "timeout", "miss")],
+    );
+    h.start(id, definition, json!({"id":"A1"}), json!({}))
+        .await?;
+    wait_for_timer(&h, id).await?;
+    let handle = h.handle(id);
+    let before = handle.describe(Default::default()).await?;
+    let signal = ConnectionsEventSignal {
+        event_id: None,
+        org_id: Some(ORG.into()),
+        event_name: "settled".into(),
+        correlation_key: Some("A1".into()),
+        payload: json!({"paid":true}),
+    };
+    let h = h.crash_during_write(id, signal, WRITE).await?;
+    let handle = h.handle(id);
+    assert!(
+        timeout(
+            Duration::from_secs(20),
+            handle.get_result(Default::default())
+        )
+        .await?
+        .is_err()
+    );
+    let after = handle.describe(Default::default()).await?;
+    assert_eq!(before.run_id(), after.run_id());
+    assert_eq!(after.status(), WorkflowExecutionStatus::Failed);
+    let records = h.records.lock().unwrap().clone();
+    let note = records
+        .iter()
+        .rev()
+        .find(|r| r["node_id"] == "note")
+        .unwrap();
+    assert_eq!(note["status"], "failed");
+    assert_eq!(note["run_status"], "failed");
+    wait_for_event(&h, id, |e| {
+        matches!(e, Attributes::ActivityTaskTimedOutEventAttributes(_))
+    })
+    .await?;
+    h.replay
+        .replay_workflow(handle.fetch_history(Default::default()))
+        .await?;
+    assert_eq!(
+        h.connect.keys(WRITE),
+        [(Some("A1".into()), Some("A1".into()))]
+    );
+    h.shutdown().await
+}
+
 async fn hold_until(h: &Harness) -> TestResult<()> {
     let trigger = json!({"eventName":"settled","id":"A1"});
     let signal = json!({"eventName":"settled","correlationKey":"A1","payload":{"paid":true}});
