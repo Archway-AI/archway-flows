@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-// The catalog reader is plain JavaScript shared with the CLI.
-// @ts-expect-error No TypeScript declaration is needed for this repository-local script.
-import { readPrivileges, serializePrivileges, comparePrivileges, assertPrivilegePolicy } from '../../../../scripts/db-privileges.mjs';
+import {
+  readPrivileges,
+  serializePrivileges,
+  comparePrivileges,
+  assertPrivilegePolicy,
+  withFixture,
+} from '../../../../scripts/db-privileges.mjs';
 import { test } from 'node:test';
 import type { Pool, PoolClient } from 'pg';
 import {
@@ -156,34 +163,23 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
   const scratchDb = `flows_gate_${suffix}`;
   const appRole = `flows_gate_app_${suffix}`;
   const appPassword = `flows_gate_pw_${randomBytes(12).toString('hex')}`;
-  let scratchAdminPool: Pool | undefined;
-  let singleBackendPool: Pool | undefined;
-  let dbCreated = false;
+  t.after(() => serverPool.end());
 
   try {
-    try {
-      await serverPool.query('SELECT 1');
-    } catch (error) {
-      if (REQUIRED) throw error;
-      t.skip('Postgres unavailable; set FLOWS_REQUIRE_PG=1 to require it');
-      return;
-    }
+    await serverPool.query('SELECT 1');
+  } catch (error) {
+    if (REQUIRED) throw error;
+    t.skip('Postgres unavailable; set FLOWS_REQUIRE_PG=1 to require it');
+    return;
+  }
 
-    const versionRes = await serverPool.query<{ version: number }>(
-      "SELECT current_setting('server_version_num')::integer AS version",
-    );
-    assert.ok((versionRes.rows[0]?.version ?? 0) >= 180000, 'PostgreSQL 18 or newer is required');
+  await withFixture(serverPool, scratchDb, appRole, runGate, ADMIN_URL);
 
-    await serverPool.query(`CREATE DATABASE ${scratchDb}`);
-    dbCreated = true;
-    const scratchAdminUrl = new URL(ADMIN_URL);
-    scratchAdminUrl.pathname = `/${scratchDb}`;
-    scratchAdminPool = createPool(scratchAdminUrl.toString(), { max: 4 });
-    scratchAdminPool.on('error', () => {});
-
+  async function runGate(scratchAdminPool: Pool) {
     const ownerRole = (await scratchAdminPool.query<{ owner: string }>('SELECT current_user AS owner')).rows[0]!.owner;
     await applyControlPlaneSchema(scratchAdminPool, { appRole, appPassword });
-    const expectedManifest = JSON.parse(await readFile(new URL('../../../../sql/privileges.json', import.meta.url), 'utf8'));
+    const baseline = await readFile(new URL('../../../../sql/privileges.json', import.meta.url), 'utf8');
+    const expectedManifest = JSON.parse(baseline);
     const snapshot = async (client: PoolClient, role = appRole) => readPrivileges(client, { appRole: role, ownerRole });
     const checkManifest = async (pool: Pool, role = appRole) => {
       const client = await pool.connect();
@@ -192,8 +188,10 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
         const actual = await snapshot(client, role);
         assertPrivilegePolicy(actual);
         assert.deepEqual(comparePrivileges(actual, expectedManifest), [], 'privilege manifest must match baseline');
+        const bytes = serializePrivileges(actual);
+        assert.ok(bytes === baseline, 'privilege manifest formatting differs despite identical JSON values');
         await client.query('COMMIT');
-        return serializePrivileges(actual);
+        return bytes;
       } catch (error) {
         await client.query('ROLLBACK').catch(() => {});
         throw error;
@@ -203,24 +201,65 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     };
     const freshManifest = await checkManifest(scratchAdminPool);
 
+    const target = new URL(ADMIN_URL);
+    target.pathname = '/' + scratchDb;
+    target.searchParams.set('options', '-c default_transaction_read_only=on');
+    const checkCli = () => promisify(execFile)('pnpm', ['db:privileges:check'], {
+      cwd: fileURLToPath(new URL('../../../../', import.meta.url)),
+      env: { ...process.env, FLOWS_TEST_DATABASE_URL: target.href, FLOWS_APP_ROLE: appRole },
+      timeout: 30000,
+    });
+    assert.match((await checkCli()).stdout, /snapshot matches/);
+    await scratchAdminPool.query('ALTER TABLE public.fl_flows NO FORCE ROW LEVEL SECURITY');
+    try {
+      await assert.rejects(checkCli(), (error: Error & { code?: number, stderr?: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr ?? '', /Privilege policy: fl_flows owner, RLS or effective table grants/);
+        return true;
+      });
+    } finally {
+      await scratchAdminPool.query('ALTER TABLE public.fl_flows FORCE ROW LEVEL SECURITY');
+    }
+    assert.equal(await checkManifest(scratchAdminPool), freshManifest);
+
+    const identity = await scratchAdminPool.connect();
+    try {
+      await identity.query('BEGIN');
+      await identity.query('CREATE ROLE id');
+      await identity.query('CREATE TABLE public.identity_probe (id integer)');
+      await identity.query('ALTER TABLE public.identity_probe OWNER TO id');
+      const named = await readPrivileges(identity, { appRole, ownerRole: 'id' });
+      assert.equal(named.owner.name, 'flows_owner');
+      assert.ok(named.columns.some(c => c.relation === 'identity_probe' && c.name === 'id'));
+      await identity.query('CREATE ROLE flows_owner');
+      await identity.query('GRANT SELECT ON public.identity_probe TO flows_owner');
+      await assert.rejects(readPrivileges(identity, { appRole, ownerRole: 'id' }), /reserved principal: flows_owner/);
+    } finally {
+      try { await identity.query('ROLLBACK'); } finally { identity.release(); }
+    }
+
     // Compare a second independent install, not just a replay of the same database.
     const secondDb = `flows_gate_second_${suffix}`;
     const secondRole = `flows_gate_second_app_${suffix}`;
-    let secondPool: Pool | undefined;
-    let secondCreated = false;
-    try {
-      await serverPool.query(`CREATE DATABASE ${secondDb}`);
-      secondCreated = true;
-      const secondUrl = new URL(ADMIN_URL);
-      secondUrl.pathname = `/${secondDb}`;
-      secondPool = createPool(secondUrl.toString(), { max: 2 });
+    await withFixture(serverPool, secondDb, secondRole, async (secondPool) => {
       await applyControlPlaneSchema(secondPool, { appRole: secondRole, appPassword });
       assert.equal(await checkManifest(secondPool, secondRole), freshManifest, 'fresh installs must be byte-identical');
-    } finally {
-      await secondPool?.end();
-      if (secondCreated) await serverPool.query(`DROP DATABASE IF EXISTS ${secondDb} WITH (FORCE)`);
-      await serverPool.query(`DROP ROLE IF EXISTS ${secondRole}`);
-    }
+    }, ADMIN_URL);
+
+    const sentinel = () => serverPool.query('SELECT oid, rolcanlogin FROM pg_roles WHERE rolname = $1', [appRole]);
+    const before = await sentinel();
+    assert.equal(before.rowCount, 1);
+    await assert.rejects(withFixture(serverPool, secondDb, appRole, async () => {
+      assert.fail('setup ran with an existing login');
+    }, ADMIN_URL), /already exists/);
+    assert.deepEqual((await sentinel()).rows, before.rows);
+
+    await assert.rejects(withFixture(serverPool, secondDb, secondRole, async (pool) => {
+      await applyControlPlaneSchema(pool, { appRole: secondRole, appPassword });
+      throw new Error('simulated setup failure');
+    }, ADMIN_URL), /simulated setup failure/);
+    assert.equal((await serverPool.query('SELECT 1 FROM pg_database WHERE datname = $1', [secondDb])).rowCount, 0);
+    assert.equal((await serverPool.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [secondRole])).rowCount, 0);
 
     // Future objects are made by the same creator and discarded after probing defaults.
     const probe = await scratchAdminPool.connect();
@@ -232,49 +271,93 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
         "SELECT has_table_privilege($1, 'public.fl_default_probe', 'SELECT') AS table_select, has_sequence_privilege($1, 'public.fl_default_probe_seq', 'USAGE') AS sequence_usage", [appRole],
       );
       assert.deepEqual(rights.rows[0], { table_select: false, sequence_usage: false });
-      await probe.query('ROLLBACK');
+      assert.deepEqual((await snapshot(probe)).sequences, [{
+        schema: 'public',
+        name: 'fl_default_probe_seq',
+        owner: 'flows_owner',
+        acl_null: true,
+        acl: ['SELECT', 'UPDATE', 'USAGE'].map(privilege => ({
+          grantor: 'flows_owner', grantee: 'flows_owner', privilege, grantable: false,
+        })),
+        effective: [],
+        public_effective: [],
+      }]);
     } finally {
-      probe.release();
+      try {
+        await probe.query('ROLLBACK');
+      } finally {
+        probe.release();
+      }
     }
     assert.equal(await checkManifest(scratchAdminPool), freshManifest);
 
     // Each drift is introduced and inspected on the same client, then rolled back.
+    const lookup = 'fl_lookup_subscription_by_token_hash(text)';
+    const appGrant = (privilege: string) => JSON.stringify([{
+      grantee: 'flows_app', grantor: 'flows_owner', grantable: false, privilege,
+    }]);
     const drifts = [
-      ['owner', `ALTER TABLE public.fl_flows OWNER TO ${appRole}`],
-      ['membership', `GRANT pg_read_all_data TO ${appRole}`],
-      ['TEMP', `GRANT TEMPORARY ON DATABASE ${scratchDb} TO PUBLIC`],
-      ['audit column', `GRANT INSERT (created_at) ON public.fl_audit_log TO ${appRole}`],
-      ['audit table', `GRANT INSERT ON public.fl_audit_log TO ${appRole}`],
-      ['missing grant', `REVOKE UPDATE ON public.fl_flows FROM ${appRole}`],
-      ['default ACL', `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${appRole}`],
-      ['FORCE RLS', 'ALTER TABLE public.fl_flows NO FORCE ROW LEVEL SECURITY'],
-      ['definer path', 'ALTER FUNCTION public.fl_lookup_subscription_by_token_hash(text) SET search_path = public, pg_temp'],
-      ['PUBLIC execute', 'GRANT EXECUTE ON FUNCTION public.fl_lookup_subscription_by_token_hash(text) TO PUBLIC'],
+      [`ALTER TABLE public.fl_flows OWNER TO ${appRole}`,
+        'relations.public.fl_flows.owner', '"flows_app"', 'fl_flows owner, RLS or effective table grants'],
+      [`GRANT pg_read_all_data TO ${appRole}`,
+        'memberships.flows_app.pg_read_all_data.', '"member":"flows_app"', 'runtime role membership'],
+      [`GRANT TEMPORARY ON DATABASE ${scratchDb} TO PUBLIC`,
+        'database.public_temp', 'true', 'database owner or access'],
+      [`GRANT INSERT (created_at) ON public.fl_audit_log TO ${appRole}`,
+        'columns.public.fl_audit_log.created_at.acl', appGrant('INSERT'), 'fl_audit_log.created_at grants'],
+      [`GRANT INSERT ON public.fl_audit_log TO ${appRole}`,
+        'relations.public.fl_audit_log.effective', '["INSERT","SELECT"]', 'fl_audit_log owner, RLS or effective table grants'],
+      [`REVOKE UPDATE ON public.fl_flows FROM ${appRole}`,
+        'relations.public.fl_flows.effective', '["DELETE","INSERT","SELECT"]', 'fl_flows owner, RLS or effective table grants'],
+      [`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${appRole}`,
+        'defaults.flows_owner.public.r', appGrant('SELECT'), 'creator default ACLs'],
+      ['ALTER TABLE public.fl_flows NO FORCE ROW LEVEL SECURITY',
+        'relations.public.fl_flows.force_rls', 'false', 'fl_flows owner, RLS or effective table grants'],
+      [`ALTER FUNCTION public.${lookup} SET search_path = public, pg_temp`,
+        `routines.public.${lookup}.config`, 'search_path=public, pg_temp', `${lookup} owner, mode or path`],
+      [`GRANT EXECUTE ON FUNCTION public.${lookup} TO PUBLIC`,
+        `routines.public.${lookup}.public_execute`, 'true', `${lookup} execute access`],
     ] as const;
     const driftClient = await scratchAdminPool.connect();
     try {
-      for (const [name, sql] of drifts) {
+      for (const [sql, field, value, reason] of drifts) {
         await driftClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
         try {
           await driftClient.query(sql);
           const drift = await snapshot(driftClient);
-          assert.notEqual(serializePrivileges(drift), freshManifest, `${name} must change the manifest`);
-          assert.ok(comparePrivileges(drift, expectedManifest).length > 0, `${name} must be rejected`);
-          assert.throws(() => assertPrivilegePolicy(drift), /Privilege policy:/, `${name} must fail the independent policy`);
+          const differences = comparePrivileges(drift, expectedManifest);
+          assert.ok(differences.some(line => line.startsWith(`catalog.${field}`) && line.split('; actual ')[1]?.includes(value)),
+            `Expected ${field} to change to ${value}, got ${differences.join('\n')}`);
+          assert.throws(() => assertPrivilegePolicy(drift), { message: `Privilege policy: ${reason}` });
         } finally {
           await driftClient.query('ROLLBACK');
         }
-        assert.equal(await checkManifest(scratchAdminPool), freshManifest, `${name} must roll back`);
+        assert.equal(await checkManifest(scratchAdminPool), freshManifest, `${field} must roll back`);
       }
     } finally {
       driftClient.release();
     }
 
-    const runtimeUrl = new URL(scratchAdminUrl.toString());
+    const runtimeUrl = new URL(ADMIN_URL);
+    runtimeUrl.pathname = `/${scratchDb}`;
     runtimeUrl.username = appRole;
     runtimeUrl.password = appPassword;
     // Pin max: 1 to guarantee single-backend connection reuse across commit, rollback, and savepoints.
-    singleBackendPool = createPool(runtimeUrl.toString(), { max: 1, connectionTimeoutMillis: 2000 });
+    const singleBackendPool = createPool(runtimeUrl.toString(), { max: 1, connectionTimeoutMillis: 2000 });
+    try {
+      await checkRuntime(scratchAdminPool, singleBackendPool, runtimeUrl, checkManifest, freshManifest);
+    } finally {
+      await singleBackendPool.end();
+    }
+  }
+
+  async function checkRuntime(
+    scratchAdminPool: Pool,
+    singleBackendPool: Pool,
+    runtimeUrl: URL,
+    checkManifest: (pool: Pool) => Promise<string>,
+    freshManifest: string,
+  ) {
     singleBackendPool.on('error', () => {});
 
     // Verify the actual login and RLS activation through the runtime connection.
@@ -429,7 +512,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     const orgB = 'org-b';
 
     const seedOrg = async (org: string) => {
-      await withOrgTx(singleBackendPool!, org, async (c) => {
+      await withOrgTx(singleBackendPool, org, async (c) => {
         await c.query(
           'INSERT INTO public.fl_flows (id, org_id, slug, title) VALUES ($1, $2, $3, $4)',
           [`flow_${org}`, org, `slug-${org}`, `Flow ${org}`],
@@ -521,9 +604,12 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
           client.query("INSERT INTO public.fl_state_kv (org_id, namespace, key, value_json) VALUES ($1, 'gate', 'unscoped', '{}'::jsonb)", [orgA]),
           { code: '42501' },
         );
-        await client.query('ROLLBACK');
       } finally {
-        client.release();
+        try {
+          await client.query('ROLLBACK');
+        } finally {
+          client.release();
+        }
       }
     }
 
@@ -688,13 +774,5 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
       return rows.rows.map((r) => r.key);
     });
     assert.deepEqual(remainingB, ['k1']);
-  } finally {
-    await singleBackendPool?.end().catch(() => {});
-    await scratchAdminPool?.end().catch(() => {});
-    if (dbCreated) {
-      await serverPool.query(`DROP DATABASE IF EXISTS ${scratchDb} WITH (FORCE)`).catch(() => {});
-    }
-    await serverPool.query(`DROP ROLE IF EXISTS ${appRole}`).catch(() => {});
-    await serverPool.end().catch(() => {});
   }
 });

@@ -43,8 +43,13 @@ test('Postgres 18 enforces tenant isolation and immutable records', async (t) =>
     const pool = createPool(runtimeUrl.toString(), { connectionTimeoutMillis: 2000 });
     const unscoped = await pool.connect();
     try {
-      const role = await pool.query("SELECT current_user AS username, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
-      assert.deepEqual(role.rows[0], { username: 'flows_app', rolsuper: false, rolbypassrls: false });
+      const role = await pool.query(`SELECT session_user AS login, current_user AS username,
+        rolcanlogin, rolinherit, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication
+        FROM pg_roles WHERE rolname = current_user`);
+      assert.deepEqual(role.rows[0], {
+        login: 'flows_app', username: 'flows_app', rolcanlogin: true, rolinherit: true,
+        rolsuper: false, rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false,
+      });
       await assertNonPrivilegedRuntimeRole(pool);
       await assert.rejects(assertNonPrivilegedRuntimeRole(admin), /Runtime role must not be privileged/);
       const suffix = randomUUID().replaceAll('-', '');
