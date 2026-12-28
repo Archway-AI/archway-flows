@@ -49,6 +49,16 @@ test('the curated Shopify catalog lists six unique, well-formed recipes', () => 
   assert.equal(getShopifyRecipe('Shopify-VIP'), undefined);
 });
 
+test('core Shopify recipes require no Slack workspace and approval still gates a hold', () => {
+  for (const recipe of SHOPIFY_RECIPE_CATALOG.filter(item => item.requiredModules.length === 0)) {
+    assert.doesNotMatch(JSON.stringify(recipe.buildDefinition()), /slack_postMessage|notify_hold/);
+  }
+  const hold = getShopifyRecipe('shopify-high-value-order-hold')!.buildDefinition();
+  assert.deepEqual(hold.edges.filter(edge => edge.to === 'hold_fulfillment'), [
+    { from: 'approve_hold', port: 'approved', to: 'hold_fulfillment' },
+  ]);
+});
+
 test('every recipe builds a strictly valid, secret-free definition that dry-runs cleanly', async () => {
   for (const recipe of SHOPIFY_RECIPE_CATALOG) {
     for (const options of [undefined, { connectProfileSlug: 'acme-store' }]) {

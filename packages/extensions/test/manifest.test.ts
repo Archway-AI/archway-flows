@@ -838,3 +838,25 @@ test('the conditional retention offer requires all six atomic CAS preconditions 
   assert.ok(health.required.includes('contract_revision'));
   assert.ok(health.required.includes('retention_offer_applied_for_request_id'));
 });
+
+test('provider discovery excludes optional tools while existing authoring pins remain available', () => {
+  const providers = createEstateExtensionRegistry('providers');
+  const catalog = createEstateExtensionRegistry();
+  for (const slug of ['crm', 'helpdesk']) {
+    const base = providers.listManifests().find(m => m.appSlug === slug)!;
+    const full = catalog.listManifests().find(m => m.appSlug === slug)!;
+    assert.equal(base.version, '1.0.0');
+    assert.equal(full.version, '1.1.0');
+    for (const kind of ['queries', 'actions'] as const) {
+      for (const tool of base[kind]) {
+        assert.deepEqual(full[kind].find(t => t.id === tool.id), tool);
+      }
+    }
+  }
+  const provided = providers.exportConnectToolDescriptors();
+  const optional = catalog.exportConnectToolDescriptors();
+  for (const tool of ['crm_upsert_contact', 'crm_get_company', 'helpdesk_create_ticket', 'helpdesk_get_ticket_sla']) {
+    assert.equal(provided[tool], undefined);
+    assert.ok(optional[tool], tool);
+  }
+});

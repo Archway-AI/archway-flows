@@ -4,7 +4,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { canonicalizeJson, sha256Hex } from '@archwayai/flows-config';
-import { SHOPIFY_RECIPE_CATALOG, getShopifyRecipe } from '@archwayai/flows-extensions';
+import { SHOPIFY_RECIPE_CATALOG, getShopifyRecipe, createEstateExtensionRegistry } from '@archwayai/flows-extensions';
 import { createApp, createStaticTokenAuthResolver, TenantRateLimiter } from '../dist/index.js';
 
 const bridgeSecret = 'shopify-flows-bridge-secret-material-0001';
@@ -162,7 +162,7 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
     parsedAppUrl.username = 'flows_app';
     parsedAppUrl.password = appPassword;
   }
-  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: 1000 });
+  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: process.env.FLOWS_TEST_DATABASE_URL ? 15_000 : 1000 });
   try {
     await adminPool.query('SELECT 1');
   } catch (error) {
@@ -190,7 +190,18 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
     pool,
     internalAuthSecret: 'internal_test_secret_shopify_recipes_pg_1',
     ingressResolver: async () => null,
-    workflowStarter,
+    workflowStarter: {
+      ...workflowStarter,
+      async listConnectTools() {
+        return { liveAvailable: true, skippedCount: 0, truncated: false,
+          tools: [...Object.values(createEstateExtensionRegistry().exportConnectToolDescriptors()), {
+            name: 'slack_postMessage',
+            schemaHash: 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb',
+            inputSchema: { type: 'object' },
+            annotations: { readOnlyHint: false, idempotentHint: true },
+          }] };
+      },
+    },
     shopifyBridgeSecret: bridgeSecret,
     authResolver: createStaticTokenAuthResolver({
       [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
@@ -242,6 +253,48 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.deepEqual(missingModules.body, { ok: false, error: 'missing_required_modules', missingModules: ['helpdesk', 'campaigns'] });
   assert.equal((await bearerInstall(tokViewerA, 'shopify-vip-churn-rescue')).status, 403);
 
+  const baseline = Object.values(createEstateExtensionRegistry('providers').exportConnectToolDescriptors());
+  const limited = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools({ connectProfileSlug }) {
+      if (connectProfileSlug === 'acme-store') return common.workflowStarter.listConnectTools();
+      return { liveAvailable: true, skippedCount: 0, truncated: false, tools: baseline };
+    },
+  } });
+  const headers = { authorization: `Bearer ${tokEditorA}` };
+  const visible = await (await limited.request('/v1/recipes/shopify', { headers })).json() as { recipes: { slug: string }[] };
+  assert.deepEqual(visible.recipes.map(r => r.slug), ['shopify-high-value-order-hold', 'shopify-vip-spend-tier-tagging', 'shopify-low-inventory-restock-alert']);
+  const custom = await limited.request('/v1/recipes/shopify?connectProfileSlug=acme-store', { headers });
+  assert.equal((await custom.json() as { recipes: unknown[] }).recipes.length, 6);
+  assert.equal((await limited.request('/v1/recipes/shopify?connectProfileSlug=Bad', { headers })).status, 400);
+  for (const recipe of SHOPIFY_RECIPE_CATALOG.filter(r => r.requiredModules.length)) {
+    const response = await limited.request(installPath(recipe.slug), { method: 'POST', headers, body: '{}' });
+    assert.equal(response.status, 422, recipe.slug);
+    assert.equal((await response.json() as { error: string }).error, 'recipe_tools_unavailable');
+  }
+  const allTools = await common.workflowStarter.listConnectTools();
+  const mismatched = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() {
+      return { ...allTools, tools: allTools.tools.map(t => t.name === 'helpdesk_create_ticket'
+        ? { ...t, schemaHash: 'sha256:' + '0'.repeat(64) } : t) };
+    },
+  } });
+  const vipPath = installPath('shopify-vip-churn-rescue');
+  assert.equal((await mismatched.request(vipPath, { method: 'POST', headers, body: '{}' })).status, 422);
+  const offline = createApp({ ...common, workflowStarter });
+  const offlineList = await offline.request('/v1/recipes/shopify', { headers });
+  assert.equal(offlineList.status, 503);
+  assert.equal((await offlineList.json() as { error: string }).error, 'connect_discovery_unavailable');
+  const empty = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() { return { liveAvailable: true, skippedCount: 0, truncated: false, tools: [] }; },
+  } });
+  const noTools = await empty.request('/v1/recipes/shopify', { headers });
+  assert.equal(noTools.status, 422);
+  assert.equal((await noTools.json() as { error: string }).error, 'recipe_tools_unavailable');
+  assert.equal((await offline.request(vipPath, { method: 'POST', headers, body: '{}' })).status, 503);
+
   const first = await bearerInstall(tokEditorA, 'shopify-vip-churn-rescue', { enabledModules: ['subscriptions', 'crm', 'helpdesk', 'campaigns', 'reviews'], connectProfileSlug: 'acme-store' });
   assert.equal(first.status, 201);
   assert.equal(first.body.ok, true);
@@ -254,6 +307,14 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.equal(again.status, 200);
   assert.deepEqual(again.body, { ...first.body, status: 'already_installed' });
 
+  const duringOutage = await offline.request('/v1/recipes/shopify', { headers });
+  assert.equal(duringOutage.status, 200);
+  const partial = await duringOutage.json() as { discoveryUnavailable: boolean; recipes: { slug: string }[] };
+  assert.equal(partial.discoveryUnavailable, true);
+  assert.deepEqual(partial.recipes.map(r => r.slug), ['shopify-vip-churn-rescue']);
+  const retry = await offline.request(vipPath, { method: 'POST', headers, body: '{}' });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), again.body);
   const stored = await withOrgTx(pool, orgA, async client => ({
     flows: (await client.query<{ slug: string; status: string; title: string; active_version_id: string | null }>('SELECT slug,status,title,active_version_id FROM fl_flows WHERE org_id=$1', [orgA])).rows,
     versions: (await client.query<{ id: string; version_num: number; content_sha256: string; definition_json: any; published_by: string }>('SELECT id,version_num,content_sha256,definition_json,published_by FROM fl_flow_versions WHERE org_id=$1', [orgA])).rows,

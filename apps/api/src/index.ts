@@ -3195,7 +3195,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       capturedGenerations,
     };
   };
-  const extensionRegistry = deps.extensionRegistry ?? createEstateExtensionRegistry();
+  const extensionRegistry = deps.extensionRegistry ?? createEstateExtensionRegistry('providers');
   const signalWithdrawal = async (orgId: string, person: string, eventId: string, reason?: string): Promise<string[]> => {
     const trimmedPerson = person.trim();
     const runs = await withOrgTx(deps.pool, orgId, client => client.query<{ workflow_id: string }>("SELECT workflow_id FROM fl_runs WHERE person_key=$1 AND cancel_on_withdrawal=TRUE AND status IN ('pending','queued','running','waiting','waiting_approval') ORDER BY workflow_id", [trimmedPerson]));
@@ -3627,12 +3627,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.get(SHOPIFY_RECIPES_PATH, async (c) => {
     const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
     if (caller instanceof Response) return caller;
+    const profile = c.req.query('connectProfileSlug');
+    // Bridge v1 signs the pathname and body only. Use the default profile for bridge GETs.
+    if (profile !== undefined && (caller.kind === 'bridge' || !SHOPIFY_CONNECT_PROFILE_RE.test(profile))) {
+      return c.json({ ok: false, error: 'invalid_connect_profile' }, 400);
+    }
     const installed = await withOrgTx(deps.pool, caller.orgId, client => client.query<{ slug: string; status: string }>(
       'SELECT slug, status FROM fl_flows WHERE org_id = $1 AND slug = ANY($2::text[])',
       [caller.orgId, SHOPIFY_RECIPE_CATALOG.map(recipe => recipe.slug)],
     ), { readOnly: true });
     const bySlug = new Map(installed.rows.map(row => [row.slug, row]));
-    const recipes = SHOPIFY_RECIPE_CATALOG.map(recipe => {
+    // Existing drafts remain accessible during a Connect outage. New
+    // recipes must be satisfiable by the selected profile, including schema pins.
+    const candidates = SHOPIFY_RECIPE_CATALOG
+      .filter(recipe => !bySlug.has(recipe.slug))
+      .map(recipe => recipe.buildDefinition(profile ? { connectProfileSlug: profile } : undefined));
+    const resolved = await resolveValidatorForDefinitions(caller.orgId, candidates, undefined, { forceStrict: true });
+    if (!resolved.ok && bySlug.size === 0) return resolved.errorResponse;
+    const unavailable = new Set(candidates.filter(definition =>
+      !resolved.ok || !resolved.validator.validateFlow(definition).ok,
+    ).map(definition => definition.slug));
+    const recipes = SHOPIFY_RECIPE_CATALOG.filter(recipe => !unavailable.has(recipe.slug)).map(recipe => {
       const existing = bySlug.get(recipe.slug);
       return {
         slug: recipe.slug,
@@ -3646,7 +3661,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         ...(existing ? { installedFlowSlug: existing.slug, installedStatus: existing.status, studioPath: `/flows/${existing.slug}` } : {}),
       };
     });
-    return c.json({ ok: true, recipes }, 200, { 'Cache-Control': 'private, no-store' });
+    if (!recipes.length && unavailable.size > 0) {
+      return c.json({ ok: false, error: 'recipe_tools_unavailable' }, 422, { 'Cache-Control': 'private, no-store' });
+    }
+    return c.json({ ok: true, recipes, ...(!resolved.ok ? { discoveryUnavailable: true } : {}) }, 200, { 'Cache-Control': 'private, no-store' });
   });
   app.post(`${SHOPIFY_RECIPES_PATH}/:slug/install`, async (c) => {
     const rawBody = new Uint8Array(await c.req.arrayBuffer());
@@ -3698,7 +3716,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
        FROM fl_flows f WHERE f.org_id = $1 AND f.slug = $2`,
       [caller.orgId, slug],
     )).rows[0];
-    const outcome: RecipeInstallOutcome = await withOrgTx(deps.pool, caller.orgId, async (client): Promise<RecipeInstallOutcome> => {
+    let installed: RecipeInstallOutcome | undefined;
+    const live = await resolveValidatorForDefinitions(caller.orgId, [definition], undefined, { forceStrict: true });
+    const check = live.ok ? live.validator.validateFlow(definition) : undefined;
+    if (!check?.ok) {
+      const existing = await withOrgTx(deps.pool, caller.orgId, readInstalled, { readOnly: true });
+      if (!existing) {
+        if (!live.ok) return live.errorResponse;
+        return c.json({ ok: false, error: 'recipe_tools_unavailable', findings: check?.findings }, 422);
+      }
+      installed = { status: 'already_installed', versionId: existing.version_id };
+    }
+    const outcome: RecipeInstallOutcome = installed ?? await withOrgTx(deps.pool, caller.orgId, async (client): Promise<RecipeInstallOutcome> => {
       const existing = await readInstalled(client);
       if (existing) return { status: 'already_installed', versionId: existing.version_id };
       const flowId = randomUUID();
@@ -13261,8 +13290,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       const callbackRows = await client.query<{ source: string; ref: string; data: unknown; at: unknown }>(
         `SELECT source,ref,data,at FROM (
-           SELECT 'audit' AS source, 0 AS rank, id AS ref, metadata_json AS data, created_at AS at
-           FROM fl_audit_log WHERE org_id=$1 AND action='agent_callback.delivered' AND resource_type='run' AND resource_id=$3
+           SELECT CASE WHEN action='agent_callback.failed' THEN 'failure' ELSE 'audit' END AS source,
+                  0 AS rank, id AS ref, metadata_json AS data, created_at AS at
+           FROM fl_audit_log WHERE org_id=$1 AND action IN ('agent_callback.delivered','agent_callback.failed')
+             AND resource_type='run' AND resource_id=$3
            UNION ALL
            SELECT 'sent' AS source, 1 AS rank, dedupe_key AS ref, metadata_json AS data, created_at AS at
            FROM fl_dedupe_keys WHERE org_id=$1 AND scope='_agent_cb_sent' AND COALESCE(metadata_json->>'run_record_id', split_part(dedupe_key, ':', 3))=$3
@@ -13292,7 +13323,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             : `audit:${sha256Hex(row.ref).slice(0, 32)}`
           : `legacy:${sha256Hex(`${row.source}:${row.ref}`).slice(0, 32)}`);
       if (callbackByDelivery.has(deliveryId)) continue;
-      if (row.source === 'audit') {
+      if (row.source === 'failure') {
+        callbackByDelivery.set(deliveryId, {
+          deliveryId,
+          eventType: typeof data.event === 'string' ? data.event : 'unknown',
+          status: 'failed',
+          payloadSha256: null,
+          deliveredAt: null,
+        });
+      } else if (row.source === 'audit') {
         const rawPayloadSha = data.payload_sha256;
         const payloadMissing = rawPayloadSha === undefined || rawPayloadSha === null;
         callbackByDelivery.set(deliveryId, {
