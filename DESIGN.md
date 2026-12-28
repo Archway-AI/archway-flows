@@ -256,6 +256,14 @@ After five seconds of loading, offer Try again alongside the current read. Only 
 
 Use shared disclosures and studio choices. Keep the public form’s required native input with a custom check in the customer action color. Use neutral notices with a side mark and keep warning text visible.
 
-On phones, fit the whole graph on open. Keep the saved direction and coordinates. App steps previews up to three entries per kind and shows all search hits. Developer facts can be opened across all apps. Keep the service address and credential reference together and reveal errors in that group.
+On phones, fit the whole graph on open. Keep the saved direction and coordinates. App steps previews up to three entries per kind and shows all search hits. Each open app keeps its own Show all and Show fewer control in its heading row. Developer facts can be opened across all apps. Keep the service address and credential reference together and reveal errors in that group.
 
 Show outgoing paths under a plain heading. Keep required keys and signing requirements visible. On phones, keep the graph hidden behind the step list until the user selects the canvas or its controls.
+
+Keep Save draft and Publish unavailable while the automation JSON has a syntax error. Show the error next to the editor and keep Discard JSON available.
+
+Keep required step keys and their expression controls beside the settings they protect.
+Connected tools put optional technical editors under For developers. A broken expression links to its repair.
+Use the published definition for changed-step outlines and the run's pinned version
+for record titles. The run record opens below the frame bar with both download and
+verification actions available.

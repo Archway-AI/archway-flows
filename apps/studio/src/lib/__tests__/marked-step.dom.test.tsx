@@ -1,15 +1,26 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { NodeInspector } from '../../components/NodeInspector';
 import { buildCheckReport, publishBlocked } from '../check-findings';
 import { createHistory, pushHistory, undoHistory } from '../history';
 import type { StudioDataSource, StudioFlow, StudioNode } from '../types';
 
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetchFixture = vi.fn<typeof fetch>(async () => new Response('{}', { status: 404 }));
+  vi.stubGlobal('fetch', fetchFixture);
+  return () => {
+    vi.unstubAllGlobals();
+    for (const [input, init] of fetchFixture.mock.calls) {
+      expect([init?.method ?? 'GET', input]).toEqual(['GET', '/api/kernel-wasm']);
+    }
+  };
+});
+
 it('shows both required response fields when setting up polling', async () => {
   const host = document.createElement('div');
   const root = createRoot(host);
-  vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
   const trigger = { id: 'start', type: 'poll' };
   const flow: StudioFlow = { schema: 'flows/v1', slug: 'test', title: 'Test', trigger, nodes: [], edges: [] };
   try {
@@ -20,13 +31,12 @@ it('shows both required response fields when setting up polling', async () => {
       const field = Array.from(host.querySelectorAll('label')).find(label => label.textContent === name)!;
       expect(field.querySelector('input')!.closest('details:not([open])')).toBeNull();
     }
-  } finally { await act(() => root.unmount()); vi.unstubAllGlobals(); }
+  } finally { await act(() => root.unmount()); }
 });
 
 it('warns about old marks and converts them to Skipped in one edit only where supported', async () => {
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
-  vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
   const change = vi.fn();
   const nodes: StudioNode[] = [
     { id: 'fork', type: 'parallel', disabled: true },
@@ -71,7 +81,7 @@ it('warns about old marks and converts them to Skipped in one edit only where su
         if (node.id !== 'plain') expect(host.textContent).toContain('Remove the step or change the lines');
       }
     }
-  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+  } finally { await act(() => root.unmount()); host.remove(); }
 });
 
 it('names the automation-wide scope before choosing an account', async () => {
@@ -80,14 +90,13 @@ it('names the automation-wide scope before choosing an account', async () => {
   const node = { id: 'post', type: 'connect_tool', tool: 'chat.post' };
   const flow: StudioFlow = { schema: 'flows/v1', slug: 'test', title: 'Test',
     trigger: { id: 'start', type: 'manual' }, nodes: [node], edges: [] };
-  vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
   try {
     await act(() => root.render(<NodeInspector node={node} flow={flow} isTrigger={false}
       dataSource={{} as StudioDataSource} manifests={[]} runSteps={[]} commitFlow={vi.fn()}
       palette={[]} pickers={[]} findings={[]} disabled={false} onChange={vi.fn()} />));
     expect(host.querySelector('[aria-label="Account for this automation"]')).not.toBeNull();
     expect(host.textContent).toContain('affects all steps');
-  } finally { await act(() => root.unmount()); vi.unstubAllGlobals(); }
+  } finally { await act(() => root.unmount()); }
 });
 
 it('keeps an unlisted app event intact and offers the catalog without replacing the start', async () => {
@@ -111,11 +120,10 @@ it('shows the signing credential outside folds and asks for an idempotency key o
   const host = document.createElement('div');
   const root = createRoot(host);
   const trigger = { id: 'start', type: 'webhook', provider: 'shopify' };
-  const write: StudioNode = { id: 'write', type: 'connect_tool', sideEffects: 'non_idempotent' };
+  const write: StudioNode = { id: 'write', type: 'connect_tool', tool: 'send_update', sideEffects: 'non_idempotent' };
   const flow: StudioFlow = { schema: 'flows/v1', slug: 'test', title: 'Test', trigger, nodes: [write], edges: [] };
-  vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
   try {
-    for (const node of [trigger, write]) {
+    for (const node of [trigger, write, { ...write, idempotencyKey: 'order-key' }]) {
       await act(() => root.render(<NodeInspector key={node.id} node={node} flow={flow} isTrigger={node === trigger}
         dataSource={{} as StudioDataSource} manifests={[]} runSteps={[]} commitFlow={vi.fn()}
         palette={[]} pickers={[]} findings={[]} disabled={false} onChange={vi.fn()} />));
@@ -123,29 +131,37 @@ it('shows the signing credential outside folds and asks for an idempotency key o
         const help = [...host.querySelectorAll('p')].find(p => p.textContent?.includes('app client secret'));
         expect.soft(help?.closest('details')).toBeNull();
       } else {
-        expect(host.textContent?.match(/Enter (?:an )?idempotency key\./gi)).toHaveLength(1);
+        expect(host.querySelector('.studio-step-more[open]')).toBeNull();
+        expect(host.querySelector('.studio-developer-list')?.closest('details:not([open])')).toBeTruthy();
+        expect(host.querySelector('.studio-developer-list')?.closest('details')?.querySelector('summary')?.textContent).toContain('For developers');
+        const key = [...host.querySelectorAll('.studio-field-label')].find(el => el.textContent?.startsWith('Idempotency key'));
+        expect(key?.closest('details')).toBeNull();
+        if (!('idempotencyKey' in node)) expect(host.textContent?.match(/Enter (?:an )?idempotency key\./gi)).toHaveLength(1);
       }
     }
-  } finally { await act(() => root.unmount()); vi.unstubAllGlobals(); }
+  } finally { await act(() => root.unmount()); }
 });
 
-it.each([undefined, 'fixed', { $expr: 'steps.missing.output.id' }, { $expr: '' }])(
-  'opens the required HTTP key editor for an unusable key %j', async idempotencyKey => {
-    const host = document.createElement('div');
-    const root = createRoot(host);
-    const node: StudioNode = { id: 'post', type: 'http_request', method: 'POST', url: 'https://example.test',
-      sideEffects: 'non_idempotent', idempotencyKey };
-    const flow: StudioFlow = { schema: 'flows/v1', slug: 'test', title: 'Test',
-      trigger: { id: 'start', type: 'manual' }, nodes: [node], edges: [] };
-    vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
-    try {
-      await act(() => root.render(<NodeInspector node={node} flow={flow} isTrigger={false}
-        dataSource={{} as StudioDataSource} manifests={[]} runSteps={[]} commitFlow={vi.fn()}
-        palette={[]} pickers={[]} findings={[]} disabled={false} onChange={vi.fn()} />));
-      const editor = [...host.querySelectorAll('.studio-value-mode')].find(group =>
-        group.parentElement?.querySelector('span')?.textContent === 'Idempotency key ($expr)');
-      expect(editor).toBeDefined();
-      expect(editor!.closest('details:not([open])')).toBeNull();
-    } finally { await act(() => root.unmount()); vi.unstubAllGlobals(); }
-  },
-);
+for (const step of [
+  { id: 'post', type: 'http_request', method: 'POST', url: 'https://example.test' },
+  { id: 'write', type: 'connect_tool', tool: 'send_update' },
+]) {
+  it.each([undefined, 'fixed', { $expr: 'steps.missing.output.id' }, { $expr: '' }])(
+    `opens the required ${step.type} key editor for an unusable key %j`, async idempotencyKey => {
+      const host = document.createElement('div');
+      const root = createRoot(host);
+      const node: StudioNode = { ...step, sideEffects: 'non_idempotent', idempotencyKey };
+      const flow: StudioFlow = { schema: 'flows/v1', slug: 'test', title: 'Test',
+        trigger: { id: 'start', type: 'manual' }, nodes: [node], edges: [] };
+      try {
+        await act(() => root.render(<NodeInspector node={node} flow={flow} isTrigger={false}
+          dataSource={{} as StudioDataSource} manifests={[]} runSteps={[]} commitFlow={vi.fn()}
+          palette={[]} pickers={[]} findings={[]} disabled={false} onChange={vi.fn()} />));
+        const editor = [...host.querySelectorAll('.studio-value-mode')].find(group =>
+          group.parentElement?.querySelector('span')?.textContent === (step.type === 'http_request' ? 'Idempotency key ($expr)' : 'Idempotency key'));
+        expect(editor?.textContent).toMatch(/Expression|Calculation/);
+        expect(editor!.closest('details:not([open])')).toBeNull();
+      } finally { await act(() => root.unmount()); }
+    },
+  );
+}

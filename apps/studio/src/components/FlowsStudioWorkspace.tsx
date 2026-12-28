@@ -84,6 +84,7 @@ import {
   mergeLocalObservedSchemas,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
+import { changedStepIds } from '../lib/version-diff';
 import { runDiffMapsEqual, type RunStepDiffKind } from '../lib/run-diff';
 import type {
   PaletteItem,
@@ -367,7 +368,9 @@ export function EditorActionButtons({ actions, onDiscard, publishDisabled, needs
   const render = (action: EditorAction, primary: boolean) => (
     <Button
       key={action.id}
-      className={action.id === 'publish' && needsChannel ? 'studio-blocked-publish' : undefined}
+      className={action.id !== 'publish' ? undefined
+        : needsChannel ? 'studio-blocked-publish'
+        : publishDisabled && primary ? 'studio-invalid-publish' : undefined}
       type="button"
       variant={primary && action.id !== 'edit' ? 'primary' : 'secondary'}
       aria-busy={action.busy}
@@ -479,6 +482,7 @@ export function FlowsStudioWorkspace({
   const [flowMeta, setFlowMeta] = useState<{
     status: string;
     versionLabel?: string;
+    liveDefinition: StudioFlow | undefined;
     draftLabel: string;
     runsKnown: boolean;
     windowKnown: boolean;
@@ -535,6 +539,7 @@ export function FlowsStudioWorkspace({
   const canPublishFlow =
     !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const flow = history.present;
+  const changedSteps = useMemo(() => changedStepIds(flowMeta?.liveDefinition, flow), [flowMeta?.liveDefinition, flow]);
   const flowNodeOrder = useMemo(
     () => [flow.trigger.id, ...flow.nodes.map(node => node.id)],
     [flow.trigger.id, flow.nodes],
@@ -1893,6 +1898,7 @@ export function FlowsStudioWorkspace({
         : [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · ');
       setFlowMeta({
         status: summary.status,
+        liveDefinition: versions.find(item => item.version === publishedVersion)?.definition,
         versionLabel,
         draftLabel: [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · '),
         runsKnown: runsRes.status === 'fulfilled' && countsKnown,
@@ -2118,7 +2124,7 @@ export function FlowsStudioWorkspace({
         canEdit: canEditFlow,
         canPublish: canPublishFlow,
         busyAction,
-        draftsBlocked: hasPendingInspectorErrors,
+        draftsBlocked: hasPendingInspectorErrors || Boolean(jsonProblem),
         onTest: () => dryRunHandlerRef.current(),
         onSaveDraft: () => saveHandlerRef.current(),
         onPublish: () => publishHandlerRef.current(),
@@ -2127,7 +2133,7 @@ export function FlowsStudioWorkspace({
           modeHandlerRef.current('edit');
         },
       }),
-    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors, editPublishGuard],
+    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors, jsonProblem, editPublishGuard],
   );
 
   const checkHandler = useRef(toggleCheck);
@@ -2167,8 +2173,8 @@ export function FlowsStudioWorkspace({
         </div> : (
           <div className="studio-title-actions">
             {editable && <CheckButton report={checkReport} open={showCheck} onToggle={() => checkHandler.current()} />}
-            {canEditFlow && <EditorActionButtons actions={editorActions} publishDisabled={needsChannel || publishBlocked(checkReport)} needsChannel={needsChannel}
-              secondary={tab === 'json' || copilotOpen || (showPicker || rightPanel !== 'none')}
+            {canEditFlow && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem) || needsChannel || publishBlocked(checkReport)} needsChannel={needsChannel}
+              secondary={!jsonProblem && (tab === 'json' || copilotOpen || (showPicker || rightPanel !== 'none'))}
               onDiscard={unsaved && editable ? () => setConfirmDiscard(true) : undefined} />}
           </div>
         ),
@@ -2230,6 +2236,7 @@ export function FlowsStudioWorkspace({
     copilotOpen,
     contentSha256,
     jsonDirty,
+    jsonProblem,
     copilotConnectTools,
   ]);
   useFlowsPageHeader(frameHeaderOverride);
@@ -2288,8 +2295,8 @@ export function FlowsStudioWorkspace({
     ...(!canEditFlow ? [
       { label: 'Test', onSelect: () => dryRunHandlerRef.current(), disabled: Boolean(busyAction) },
     ] : []),
-    ...(editable ? [{ label: 'View automation', onSelect: () => updateMode('view') }] : []),
     { label: 'Arrange', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled, ...(controls.tidyUp.reason ? { reason: controls.tidyUp.reason } : {}) },
+    ...(editable ? [{ label: 'View automation', onSelect: () => updateMode('view') }] : []),
     { label: 'Add note', onSelect: handleAddStickyNote, disabled: controls.addNote.disabled, ...(controls.addNote.reason ? { reason: controls.addNote.reason } : {}) },
     ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
     { label: 'Keyboard shortcuts', onSelect: () => setShortcuts(true) },
@@ -2308,9 +2315,9 @@ export function FlowsStudioWorkspace({
         <div className="studio-editor-bar-start" aria-label="Automation status">
           {!frame && <h1 className="studio-editor-title">{flow.title}</h1>}
           {!canEditFlow && <span className="studio-view-only">View only</span>}
-          {editable && flowMeta?.draftLabel.startsWith('Draft of version') && <span className="studio-view-only hidden sm:inline">Draft</span>}
+          {editable && !sourceTemplate && flowMeta?.draftLabel.startsWith('Draft of version') && <span className="studio-view-only hidden sm:inline">Draft</span>}
           {flowMeta?.versionLabel && <span className={canEditFlow && !editable && !unsaved && /^Version [0-9]+ is live$/.test(flowMeta.versionLabel) ? 'studio-version-label live-version' : 'studio-version-label'} title={editable || unsaved ? flowMeta.draftLabel : flowMeta.versionLabel}>
-            {editable || unsaved ? flowMeta.draftLabel.split(' · ')[0] : flowMeta.versionLabel.replace(/^Version (\d+) is live$/, canEditFlow ? 'On   Version $1' : 'Live version $1')}
+            {editable && sourceTemplate ? 'Draft' : editable || unsaved ? flowMeta.draftLabel.split(' · ')[0] : flowMeta.versionLabel.replace(/^Version (\d+) is live$/, canEditFlow ? 'On   Version $1' : 'Live version $1')}
           </span>}
 
           {sourceTemplate && <span className="studio-template-source">Copy of the template “{sourceTemplate}”</span>}
@@ -2346,7 +2353,6 @@ export function FlowsStudioWorkspace({
         </div>
 
         <div className="studio-editor-bar-end">
-          {frame && tab !== 'editor' && <Button onClick={() => updateTab('editor')}>Canvas</Button>}
           {(editable || unsaved) && <span role="status" className="studio-unsaved">{unsaved ? 'Not saved' : 'Saved'}</span>}
           {editable && (
             <div className="studio-toolbar-group" role="group" aria-label="History">
@@ -2378,10 +2384,11 @@ export function FlowsStudioWorkspace({
               </button>
             </div>
           )}
+          {frame && tab !== 'editor' && <Button onClick={() => updateTab('editor')}>Canvas</Button>}
           {!canEditFlow && <span className="studio-muted">You can inspect this automation</span>}
           {(!frame || (!editable && checkReport.problemCount > 0)) && canEditFlow && <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />}
           <MoreMenu items={moreItems} />
-          {!frame && <EditorActionButtons actions={editorActions} />}
+          {!frame && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem)} />}
           {!frame && copilotAvailable && (
             <button
               type="button"
@@ -2462,6 +2469,7 @@ export function FlowsStudioWorkspace({
               <Disclosure open summary="Automation JSON">
               <textarea
                 aria-label="Canonical flow definition JSON"
+                aria-invalid={Boolean(jsonProblem)}
                 className="studio-json-editor mono"
                 readOnly={!editable}
                 value={jsonDraft}
@@ -2491,7 +2499,7 @@ export function FlowsStudioWorkspace({
                 )}
                 <span className="studio-muted mono">SHA-256 {contentSha256}</span>
               </div>
-              <p className="studio-muted text-sm">Apply JSON keeps the changes in this draft until you save.</p>
+              <p className="studio-muted text-sm">Apply JSON updates the canvas. Changes are not saved until you save the draft.</p>
             </div>
           ) : (
             <>
@@ -2506,11 +2514,12 @@ export function FlowsStudioWorkspace({
               <Button onClick={() => handleCanvasSelect(channelStep.id)}>Choose channel</Button>
             </div>}
             <FlowCanvas
+              changedSteps={changedSteps}
               compact={phone && tab === 'editor' && !showPicker && !showDiagram ? <>
                 <button type="button" className="studio-button studio-canvas-switch" onClick={() => setShowDiagram(true)}>
                   <span className="studio-muted">View</span> Canvas <ChevronDown size={14} aria-hidden />
                 </button>
-                <StepList flow={flow} onSelect={handleCanvasSelect} validation={stepValidation}
+                <StepList changedSteps={changedSteps} flow={flow} onSelect={handleCanvasSelect} validation={stepValidation}
                   pendingChannelId={channelStep ? channelStep.id : undefined}
                   steps={dryRun?.steps ?? []} highlightPath={dryRunMatchesDraft}
                   runStatus={dryRun?.status} errorSummary={dryRun?.errorSummary} />

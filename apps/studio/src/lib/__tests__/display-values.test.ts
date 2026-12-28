@@ -4,8 +4,9 @@ import { testFields, displayField, displayValue, recordedOrder, recordedOrderTot
 
 it('labels money and preserves other quantities and unknown values', () => {
   expect(displayField('total_cents', 78500)).toBe('Total');
-  expect(displayValue('total_cents', 78500)).toBe('$785.00');
-  expect(displayValue('total_cents', 0)).toBe('$0.00');
+  expect(displayValue('total_cents', 78500)).toBe('78500 minor units');
+  expect(displayValue('total_cents', 78500, 'USD')).toBe('$785.00');
+  expect(displayValue('total_cents', 0, undefined)).toBe('0 minor units');
   expect(displayValue('total_cents', 'Unavailable')).toBe('Unavailable');
   expect(displayValue('order_number', 78500)).toBe('78500');
 });

@@ -1,7 +1,7 @@
 'use client';
 
 import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, RadioGroup, SelectField, SidePanel, Disclosure } from '@archwayai/ui/ui';
-import { FileUp, LayoutTemplate, Plus } from 'lucide-react';
+import { Upload, Copy, Plus } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -132,16 +132,13 @@ function StartEmpty({ dataSource, onBack, onBackground }: CreationProps & { data
           <Input autoFocus placeholder="Untitled automation" value={name} onChange={event => setName(event.target.value)} />
         </label>
         <div className="studio-auto-field">
-          {conflict ? <>
-            <RadioGroup name="start" legend="Starts when" options={TRIGGER_CHOICES.filter(item => !item.value.includes(':') || item.value === 'webhook:shopify')}
-              value={choice} onValueChange={setChoice} />
-            <SelectField aria-label="Other services" placeholder="Other services" options={TRIGGER_CHOICES.filter(item => item.value.includes(':') && item.value !== 'webhook:shopify')}
-              value={choice.startsWith('webhook:') && choice !== 'webhook:shopify' ? choice : ''} onValueChange={setChoice} />
-          </> : <>
             <span aria-hidden="true">Starts when</span>
             <SelectField aria-label="Starts when" options={TRIGGER_CHOICES} value={choice} onValueChange={setChoice} />
-          </>}
           <small>You can also start by hand, on a schedule, from a chat or from another service.</small>
+          {conflict && <>
+            <RadioGroup name="start" legend={<span className="studio-sr-only">Starts when</span>} options={TRIGGER_CHOICES.filter(item => !item.value.includes(':') || item.value === 'webhook:shopify')}
+              value={choice} onValueChange={setChoice} />
+          </>}
           {choice === 'schedule' && <small>Every day at 9:00 UTC to begin with. You can change it next.</small>}
         </div>
         <Disclosure summary="For developers" openOnError>
@@ -268,7 +265,7 @@ function ImportFile({ dataSource, onBack, onReview }: { dataSource: StudioDataSo
     <div className="studio-auto-form" data-import-error={!!fileError || preview?.kind === 'error'}>
       <label className="studio-auto-field">
         <span className="flex flex-wrap items-center gap-2">
-          <span className="studio-button">Choose file</span>
+          <span className="studio-button"><Upload size={15} aria-hidden />Choose file</span>
           {selectedFile ? <span className="break-all">{selectedFile}</span> :
             !fileError && preview?.kind !== 'error' && <span className="font-normal text-ds-dim">or paste its contents below</span>}
         </span>
@@ -326,7 +323,7 @@ function ImportFile({ dataSource, onBack, onReview }: { dataSource: StudioDataSo
         </p>
       )}
       <DialogFooter>
-        <Button disabled={busy} onClick={onBack}>Back</Button>
+        <Button className="mr-auto" disabled={busy} onClick={onBack}>Back</Button>
         <Button variant="primary" disabled={busy || reading || !!fileError || !definition || (preview?.kind === 'flow' && !preview.ok)} onClick={() => void save()}>
           {busy ? 'Importing…' : preview?.kind === 'native' || fileError || preview?.kind === 'error' ? 'Import and open' : 'Check the file'}
         </Button>
@@ -392,7 +389,7 @@ export function NewAutomationDialog({
         {/* The dialog renders outside the page, so it needs the page's style scope again. */}
         <div className="studio-frame-body">
           <div className="studio-auto-dialog">
-            <DialogHeader className={step === 'import' ? 'gap-2 pb-0' : undefined}>
+            <DialogHeader className={step === 'import' ? 'gap-2 pb-0' : 'pb-0'}>
               <DialogTitle>{title}</DialogTitle>
               <DialogDescription>{line}</DialogDescription>
             </DialogHeader>
@@ -405,14 +402,14 @@ export function NewAutomationDialog({
                 </button>
                 <Link href="/templates">
                   <Choice
-                    icon={<LayoutTemplate size={16} />}
+                    icon={<Copy size={16} />}
                     title="Start from a template"
                     detail={`Copy one of ${listAllStudioTemplates().length} ready-made automations.`}
                   />
                 </Link>
                 {background && <p role="status">{background.pending ? 'Creating…' : background.message}</p>}
                 <button type="button" disabled={background?.pending} autoFocus={left === 'import'} onClick={() => onStep('import')}>
-                  <Choice icon={<FileUp size={16} />} title="Import from n8n or a file" detail="Paste or upload n8n, Shopify Flow or Archway JSON." />
+                  <Choice icon={<Upload size={16} />} title="Import from n8n or a file" detail="Paste or upload n8n, Shopify Flow or Archway JSON." />
                 </button>
                 <DialogFooter><Button onClick={() => onStep(null)}>Cancel</Button></DialogFooter>
               </div>

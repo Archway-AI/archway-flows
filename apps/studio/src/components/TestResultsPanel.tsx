@@ -81,13 +81,13 @@ export function TestDataMenu({
         <span>{alternate ? 'Use another order' : 'Test data'}</span>
         {!alternate && <ChevronDown size={14} aria-hidden="true" />}
       </button>
-      {(!alternate || choice.kind !== 'sample') && <span className="studio-muted">{choice.kind === 'sample' ? 'Sample event' : choice.label}</span>}
+      {(!alternate || choice.kind !== 'sample') && <span className="studio-muted">{choice.kind === 'sample' ? 'Example event' : choice.label}</span>}
       {open && (
         <ul className="studio-menu" role="menu" aria-label="Test data">
           <li role="presentation" className="p-2 font-medium">Test data</li>
           <li role="none">
             <button type="button" role="menuitemradio" aria-checked={choice.kind === 'sample'} onClick={() => pick({ kind: 'sample' })}>
-              Sample event {choice.kind === 'sample' && <Check className="ml-auto" size={14} aria-hidden />}
+              Example event {choice.kind === 'sample' && <Check className="ml-auto" size={14} aria-hidden />}
             </button>
           </li>
           {recent.map(entry => (
@@ -271,7 +271,7 @@ export function TestResultsPanel({
               {stepIcon?.(trigger.id)}
               <span className="studio-test-step-name">{stepName(trigger.id)}</span>
               <span className="studio-muted">{testData.kind === 'recent' ? testData.label :
-                String(trigger.eventName).startsWith('order') ? 'Example order' : 'Sample event'}</span>
+                String(trigger.eventName).startsWith('order') ? 'Example order' : 'Example event'}</span>
             </li>
           )}
           {steps.map((step, index) => {

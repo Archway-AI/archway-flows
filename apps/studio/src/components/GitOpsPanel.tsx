@@ -27,7 +27,7 @@ function StepChanges({ before, after }: { before?: StudioFlow; after?: StudioFlo
     !previous.has(id) || !next.has(id) || canonicalizeJson(previous.get(id)) !== canonicalizeJson(next.get(id)));
   if (!changed.length) return null;
   const removed = changed.filter(id => !next.has(id)).length;
-  return <table className="studio-result-table border border-ds-line sm:col-span-3">
+  return <table className="studio-result-table changes-table sm:col-span-3">
     <caption><div className="flex items-baseline justify-between gap-2"><h3 className="font-semibold">What this file changes</h3><span className="studio-muted">{changed.length} {changed.length === 1 ? 'change' : 'changes'}, {removed || 'nothing'} removed</span></div></caption>
     <thead><tr><th>Step</th><th>Now</th><th>After</th></tr></thead>
     <tbody>{changed.map(id => {
@@ -134,6 +134,8 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   const target = versions.find(version => version.id === rollbackId);
   const loaded = loadedVersion(versions, baseline, dataSource.getLoadedVersionId?.(flow.slug) ?? undefined);
   const draft = loaded && !loaded.published ? loaded.id : undefined;
+  const savedTime = (version: StudioFlowVersion) => Date.parse(version.createdAt) > 0
+    ? <time dateTime={version.createdAt}>{whenText(version.createdAt)}</time> : '—';
   const previous = new Map(versions.map(version => [version.version, version.definition]));
   const filename = `${flow.slug}.flows-config.json`;
   const fileRead = useRef(0);
@@ -176,20 +178,19 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     {!importOpen && !loadingVersions && !versionFailure && (versions.length ? <DataTable label="Version history" rows={[...versions].sort((a,b) => b.version - a.version)}
       rowId={version => version.id}
       columns={[
-        { id: 'version', label: 'Version', phone: 'primary', cell: version => {
+        { id: 'version', label: 'Version', width: comparison ? '40%' : '52%', phone: 'primary', cell: version => {
           const before = previous.get(version.version - 1);
           return <><span className="font-medium">Version {version.version}</span>
-            <p className="studio-muted">{before ? changes(before, version.definition) : version.version === 1 ? 'First version' : ''}</p></>;
+            <p className="studio-muted">{comparison ? savedTime(version) : before ? changes(before, version.definition) : version.version === 1 ? 'First version' : ''}</p></>;
         } },
-        { id: 'saved', label: 'Saved', phone: 'secondary', cell: version =>
-          Date.parse(version.createdAt) > 0 ? <time dateTime={version.createdAt}>{whenText(version.createdAt)}</time> : '—' },
+        ...comparison ? [] : [{ id: 'saved', label: 'Saved', phone: 'secondary' as const, cell: savedTime }],
         { id: 'state', label: 'State', phone: 'state', cell: version =>
           version.id !== draft && !version.published ? 'Earlier' :
           <Badge className="font-normal" tone={version.published ? 'ok' : 'idle'}>
             {version.id === draft ? 'Draft' : status === 'inactive' ? 'Paused' : 'Live'}
           </Badge> },
       ]}
-      rowActions={version => version.id === draft ? null : <div className="flex flex-wrap justify-end gap-2 md:flex-nowrap whitespace-nowrap">
+      rowActions={version => version.id === draft ? null : <div className="flex flex-wrap justify-end gap-2 whitespace-nowrap">
         <Button aria-pressed={comparison?.id === version.id} onClick={() => setDiffVersionId(comparison?.id === version.id ? null : version.id)}>
           {comparison?.id === version.id ? 'Hide changes' : 'Compare with draft'}
         </Button>
@@ -237,7 +238,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         {hasUnappliedDrafts && <p role="alert">Apply or discard pending edits first.</p>}
         {error && <p role="alert">{error}</p>}
         <DialogFooter>
-          <Button onClick={() => setRollbackId(null)}>{loaded ? `Keep version ${loaded.version}` : 'Cancel'}</Button>
+          <Button onClick={() => setRollbackId(null)}>{loaded && draft ? `Keep draft version ${loaded.version}` : 'Cancel'}</Button>
           <Button variant="primary" disabled={mutationBusy || hasUnappliedDrafts || !editable || !canPublish}
             onClick={() => void rollback(target.id)}>Publish version {target.version}</Button>
         </DialogFooter>
@@ -306,10 +307,10 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
           return <div className="grid gap-2 pb-3 sm:grid-cols-3" key={operation.slug}>
             {(plan.operations.length > 1 || operation.slug !== flow.slug) && <strong>{after?.title ?? before?.title ?? stepName(operation.slug)}</strong>}
             <StepChanges before={before} after={after} />
-            {before && after && <p className="sm:col-span-3">{changes(before, after, false)}</p>}
+            {before && after && <p className="studio-muted mt-3 sm:col-span-3">{changes(before, after, false)}</p>}
           </div>;
         })}
-        <p className="studio-muted">Risk · {plan.risk}. This saves drafts only. If a later save fails, earlier saves stay in place.</p>
+        <p className="studio-muted">Risk · {plan.risk}. This saves drafts only. A draft can remove steps. Plans that delete entire resources are blocked. If a later save fails, earlier saves stay in place.</p>
       </>}
       <Disclosure summary="For developers" openOnError open={!importName || !plan?.ok || undefined}>
         <label className="grid gap-2">Paste JSON

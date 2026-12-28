@@ -14,7 +14,7 @@ export function displayField(key: string, value?: unknown) {
   return stepName(label.replace(/([a-z])([A-Z])/g, '$1 $2'));
 }
 
-export function displayValue(key: string, value: unknown, currency: unknown = 'USD') {
+export function displayValue(key: string, value: unknown, currency?: unknown) {
   if (/^order[ _]?id$/i.test(key) && typeof value === 'string' && /^ord_\d+$/.test(value)) return value.slice(4);
   if (key === 'reason' && typeof value === 'string' && /^[a-z]+(_[a-z]+)+$/.test(value)) return stepName(value);
   if (isMinorAmount(key, value)) {

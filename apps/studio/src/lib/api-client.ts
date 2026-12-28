@@ -68,6 +68,7 @@ export class ReplayConflictError extends FlowsApiError {
     if (reason) this.reason = reason;
   }
 }
+export const REQUEST_REFUSED = 'The server refused this request.';
 const NO_ANSWER = 'The server is not answering. Try again in a moment.';
 const MESSAGE_BY_CODE = new Map([
   ['upstream_unavailable', NO_ANSWER],
@@ -80,7 +81,7 @@ const MESSAGE_BY_CODE = new Map([
 ]);
 function errorMessage(status: number, body: unknown): string {
   if (!object(body)) return status >= 500 ? NO_ANSWER : `The server refused this request (${status}).`;
-  const said = String(body.message ?? body.error ?? body.code ?? `The server refused this request (${status}).`);
+  const said = String(body.message ?? body.error ?? body.code ?? REQUEST_REFUSED);
   return MESSAGE_BY_CODE.get(said) ?? said;
 }
 type ApiRecord = Record<string, unknown>;

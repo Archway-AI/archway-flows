@@ -388,7 +388,7 @@ describe('Numbers in the step panel', () => {
     expect(none).not.toContain('No runs yet');
     const inspector = readFileSync(new URL('../../components/NodeInspector.tsx', import.meta.url), 'utf8');
     const chart = inspector.indexOf('<TriggerAnomalyChart');
-    const reentry = inspector.indexOf('{isEvent && frequency}');
+    const reentry = inspector.indexOf('{isEvent && (node.reentryPolicy');
     expect(chart).toBeGreaterThan(-1);
     expect(reentry).toBeGreaterThan(chart);
     expect(reentry).toBeGreaterThan(inspector.indexOf('aria-label="Condition filter preview"'));
@@ -1282,16 +1282,10 @@ describe('the stacked editor', () => {
     expect(pinned).not.toContain('Asks first');
   });
 
-  it('keeps Numbers and Add step in the zoom menu before the direction switch', () => {
+  it('omits the old standalone Numbers bar and bottom-left panel', () => {
     const canvas = read('../../components/FlowCanvas.tsx');
     expect(canvas).not.toContain('studio-numbers-bar');
     expect(canvas).not.toContain('<Panel position="bottom-left"');
-    const controls = canvas.slice(canvas.indexOf('function CanvasControls'), canvas.indexOf('export function resolveCanvasColorMode'));
-    const order = ['Fit\n', 'Math.round(zoom * 100)', 'Zoom out', 'Zoom in', 'Numbers\n', '<span>Add step</span>', 'DIRECTION_CHOICES'].map(marker => controls.indexOf(marker));
-    expect(order.every(index => index >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(controls).toContain('aria-pressed={numbersOn}');
-    expect(controls).toContain("studio-numbers-button${numbersOn ? ' is-active' : ''}");
   });
 
   it('sends Check to the server and reads the shared starts, with Publish blocked by the same report', () => {

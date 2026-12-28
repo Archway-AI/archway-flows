@@ -81,7 +81,7 @@ it('asks twice on the runs page and uses the server’s blocked steps for the se
   } finally { await act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); }
 });
 
-it.each(['double press', 'gateway', 'override', 'timeout', 'disconnect', 'refusal', 'step modes'])(
+it.each(['double press', 'gateway', 'override', 'timeout', 'disconnect', 'refusal', 'step modes', 'missing definition'])(
   'protects a replay on the Runs page — %s', async scenario => {
     const { RunsPage } = await import('../../app/_components/RunsPage');
     const { standaloneDataSource: source } = await import('../standalone-catalog');
@@ -89,7 +89,7 @@ it.each(['double press', 'gateway', 'override', 'timeout', 'disconnect', 'refusa
     const list = vi.spyOn(source, 'listRuns').mockResolvedValue([{ id: 'one', status: 'failed', flowSlug: 'orders', flowVersionId: 'v1' }]);
     vi.spyOn(source, 'listFlowSummaries').mockResolvedValue([]);
     vi.spyOn(source, 'getRunSteps').mockResolvedValue([{ nodeId: 'note', status: 'failed' }]);
-    vi.spyOn(source, 'listVersions').mockResolvedValue([{
+    const versions = vi.spyOn(source, 'listVersions').mockResolvedValue([{
       id: 'v1', version: 1, published: true, contentSha256: '', createdAt: '',
       definition: { schema: 'archway.flows.definition.v1', slug: 'orders', title: 'Orders', trigger: { id: 'start', type: 'manual' },
         nodes: [
@@ -101,6 +101,9 @@ it.each(['double press', 'gateway', 'override', 'timeout', 'disconnect', 'refusa
         ],
         edges: ['note', 'check', 'route', 'delay'].map((from, i) => ({ from, to: ['check', 'route', 'delay', 'send'][i]!, port: 'out' })) },
     }]);
+    if (scenario === 'missing definition') {
+      versions.mockResolvedValue([{ id: 'v1', version: 1, published: true } as StudioFlowVersion]);
+    }
     const replay = vi.spyOn(source, 'replayRun');
     if (scenario === 'override') replay.mockRejectedValueOnce(new ReplayConflictError(['note'], {}));
     replay.mockRejectedValue(scenario === 'timeout' ? new DOMException('Timed out', 'TimeoutError')
@@ -118,6 +121,12 @@ it.each(['double press', 'gateway', 'override', 'timeout', 'disconnect', 'refusa
       expect(host.querySelector('.runs-detail')).toBeNull();
       await act(async () => host.querySelector<HTMLButtonElement>('.runs-action[aria-expanded="false"]')!.click());
       await press('Run again from step 1');
+      if (scenario === 'missing definition') {
+        expect(dialog()?.textContent).toContain('Run again from “Note”?');
+        expect(dialog()?.textContent).toContain('This uses version 1');
+        expect(replay).not.toHaveBeenCalled();
+        return;
+      }
       if (scenario === 'step modes') {
         const words = dialog()?.textContent;
         expect(words).toContain('Add note is switched off, but runs again here.');

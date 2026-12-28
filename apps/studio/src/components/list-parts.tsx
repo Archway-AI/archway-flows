@@ -101,12 +101,12 @@ export function ChoiceMenu({ choices, showSelection = false }: { choices: Choice
           {selected?.label ?? choices.value}<ChevronDown size={14} aria-hidden />
         </button> : <Button><ListFilter size={14} aria-hidden />Filter</Button>}
       </PopoverTrigger>
-      <PopoverContent align="end" aria-label={choices.label} className="max-h-80 overflow-auto">
+      <PopoverContent align="end" aria-label={choices.label} className="studio-choice-menu max-h-80 overflow-auto">
         <p className="px-2 py-1 text-sm font-medium">{showSelection ? choices.label : 'Filter'}</p>
         {!showSelection && choices.label !== 'App' && <p className="studio-muted px-2 py-1 text-sm font-medium">{choices.label}</p>}
         {choices.options.map(({ value, label }) => (
           <button key={value} type="button" aria-pressed={value === choices.value}
-            className="flex w-full items-center gap-2 rounded px-2 py-2 text-left text-[0.8125rem] leading-[1.125rem] text-ds-muted hover:bg-ds-subtle aria-pressed:bg-ds-subtle"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[0.8125rem] leading-[1.125rem] text-ds-muted hover:bg-ds-subtle aria-pressed:bg-ds-subtle"
             onClick={() => { choices.onValueChange(value); setOpen(false); }}>
             {label}
             {value === choices.value && <Check size={14} aria-hidden className="ml-auto" />}

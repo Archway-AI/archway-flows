@@ -300,7 +300,7 @@ export function ConnectBindingCards({ beforeTools, client, initialBindings, init
 
       {saveFailure && <p className="w5b-error" role="alert">{saveFailure}</p>}
       {(loading || error || !bindings.length) && (
-        <div className={error ? 'w5b-row-between font-medium rounded border border-ds-line bg-ds-subtle p-3' : 'w5b-row-between px-4 py-3 text-ds-muted'} role={error ? 'alert' : 'status'}>
+        <div className={error ? 'w5b-row-between tools-error font-medium rounded border border-ds-line bg-ds-subtle p-3' : 'w5b-row-between px-4 py-3 text-ds-muted'} role={error ? 'alert' : 'status'}>
           <span className="flex items-center gap-2">
             {error && <TriangleAlert size={16} aria-hidden="true" className="text-ds-danger" />}
             {error ? error === 'Something went wrong. Please try again.' ? 'Outside tools could not load.' : `Outside tools could not load. ${error}` : loading ? 'Loading outside tools…' : 'No outside tools added yet.'}

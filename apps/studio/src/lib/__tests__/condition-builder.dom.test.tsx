@@ -373,7 +373,7 @@ describe('touching a field', () => {
     await type(input, `${path}x`);
     await type(input, path);
     await blur(input);
-    expect(labelled<HTMLButtonElement>(host, 'Condition 1 operator').textContent).toBe('is greater than or equal to');
+    expect(labelled<HTMLButtonElement>(host, 'Condition 1 operator').textContent).toBe('Is greater than or equal to');
     expect(labelled<HTMLInputElement>(host, 'Condition 1 value').value).toBe('500');
     expect(await readStored(host)).toEqual(leaf(path, 500, 'gte'));
     expect(issues(builder(host))).toEqual([]);

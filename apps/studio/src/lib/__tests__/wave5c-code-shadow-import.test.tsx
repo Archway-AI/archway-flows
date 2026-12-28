@@ -1037,6 +1037,16 @@ describe('Wave 5C provenance drawer', () => {
     expect(urls[0]).toBe('/api/flows/v1/runs/run_42/bundle');
   });
 
+  it('distinguishes an unsigned record from an unchecked signature', () => {
+    const view = normalizeProvenanceBundle({ ...bundle, signature: undefined });
+    const html = renderToStaticMarkup(
+      <ProvenanceDrawerView state={{ phase: 'ready', view }} runId="run_42" copyNotice=""
+        onCopyCommand={noop} onDownload={noop} onRetry={noop} onClose={noop} {...NEW_YORK} />,
+    );
+    expect(html).toContain('Not signed');
+    expect(html).not.toContain('Not checked');
+  });
+
   it('renders digest, badge, version, receipt hash, copy command, and download', () => {
     const html = renderToStaticMarkup(
       <ProvenanceDrawerView
@@ -1060,9 +1070,10 @@ describe('Wave 5C provenance drawer', () => {
     expect(html).toContain(receiptHash);
     expect(html).toContain('No receipt hash');
     expect(html).not.toContain('Action Ledger receipt');
-    expect(html).toContain('command under For developers');
-    expect(html).toContain('Copy CLI verify command');
-    expect(html).toContain('Download bundle JSON');
+    expect(html).toContain('Run record');
+    expect(html).toContain('Steps recorded');
+    expect(html).toContain('Copy verification command');
+    expect(html).toContain('Download run record');
     expect(html).toMatch(/Verified/);
   });
 });
@@ -1452,7 +1463,7 @@ describe('Wave 5C trigger tester recent events', () => {
     expect(html).not.toContain('Recent events');
     expect(html).not.toContain('Test input source');
     expect(html).not.toContain('Use this event');
-    expect(html).toContain('Sample event data');
+    expect(html).toContain('Example event data');
     expect(html).toContain('Event type (optional)');
   });
 

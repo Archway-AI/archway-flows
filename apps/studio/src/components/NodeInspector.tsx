@@ -374,7 +374,9 @@ export function NodeInspector({
   const earlierValues = samples.filter((sample, index) => samples.findIndex(other => other.path === sample.path) === index);
   const [showAllFor, setShowAllFor] = useState('');
   const showAll = showAllFor === node.id;
-  const usedValues = earlierValues.filter(path => usesInput(node, path.path));
+  const inputSummary = earlierValues.filter(({ path, sourceId }) =>
+    usesInput(node, path) || /\.(total_cents|totalCents)$/.test(path) ||
+    flow.nodes.some(step => step.id === sourceId && step.type === 'approval'));
   const accounts = connectedAccounts?.filter(account => account.enabled && account.status !== 'unauthorized') ?? [];
   const allowedIds = useMemo(() => upstreamIds(flow, node.id), [flow, node.id]);
   const { kernel: wasmKernel } = useBrowserWasmKernel();
@@ -480,13 +482,6 @@ export function NodeInspector({
       validateExpressionPreview(value.$expr, allowedIds).error?.startsWith('Unknown upstream step:'))
     .map(([key]) => key);
   const brokenArgument = brokenFields.length > 0;
-  const visibleFindings = findings.filter(finding => {
-    if (invalidSchedule && finding.path === '$.trigger.cron' && finding.rule === 'R01_GRAPH_IDS_AND_PORTS') return false;
-    if (changedTool && finding.message === 'Tool name or schema hash does not match the Connect descriptor.') return false;
-    if (finding.message === 'Expression references an unavailable value' && brokenFields.some(key => finding.path.endsWith(`.args.${key}`))) return false;
-    if (missingUrlSource && finding.path.endsWith('.url') && finding.message === 'Expression references an unavailable value') return false;
-    return true;
-  });
   const frequency = isTrigger && offersReentryPolicy(node.type) && (
     <ReentryPolicyField
       node={node}
@@ -562,6 +557,16 @@ export function NodeInspector({
   const keyIssue = typeof keyExpression === 'string' ? validateExpressionPreview(keyExpression, allowedIds).error
     : node.sideEffects === 'non_idempotent' && !node.idempotencyKey ? 'Enter an idempotency key.' : undefined;
 
+  const httpKeyFinding = node.type === 'http_request' && findings.find(finding =>
+    finding.rule === 'MISSING_IDEMPOTENCY_KEY' || finding.rule === 'INVALID_IDEMPOTENCY_KEY');
+  const visibleFindings = findings.filter(finding => {
+    if (finding === httpKeyFinding && requiresKey) return false;
+    if (invalidSchedule && finding.path === '$.trigger.cron' && finding.rule === 'R01_GRAPH_IDS_AND_PORTS') return false;
+    if (changedTool && finding.message === 'Tool name or schema hash does not match the Connect descriptor.') return false;
+    if (finding.message === 'Expression references an unavailable value' && brokenFields.some(key => finding.path.endsWith(`.args.${key}`))) return false;
+    if (missingUrlSource && finding.path.endsWith('.url') && finding.message === 'Expression references an unavailable value') return false;
+    return true;
+  });
   const stepJson = !isTrigger && !isCodeNode && <>
     <div className="studio-step-type flex justify-between"><span>Step type</span><span>{node.type}</span></div>
     <div className="studio-field">
@@ -583,6 +588,7 @@ export function NodeInspector({
       allowedIds={allowedIds}
       previewContext={previewBundle.context}
       wasmKernel={wasmKernel}
+      inlineEditor={requiresKey}
       label="Idempotency key"
       schema={{ type: 'string', description: 'Required when side effects are non-idempotent.' }}
       value={node.idempotencyKey ?? ''}
@@ -598,9 +604,9 @@ export function NodeInspector({
         onChange(next);
       }}
     />
-    {typeof keyExpression === 'string' && keyIssue && <p className="studio-help" role="alert">{keyIssue}</p>}
   </div>;
-  const extraSettings = (!isTrigger || exits || node.type === 'webhook' || (node.type === 'manual' && frequency)) && <Disclosure className="studio-step-more" summary="More" openOnError open={requiresKey || keyIssue ? true : undefined}>
+  const toolDetails = !isTrigger && typeof node.tool === 'string' && !['branch', 'poll', 'webhook', 'http_request', 'chat'].includes(node.type);
+  const extraSettings = <>
         {isTrigger ? <>
           {exits}
           {node.type === 'manual' && frequency}
@@ -730,7 +736,7 @@ export function NodeInspector({
           </>
         )}
         </>}
-  </Disclosure>;
+  </>;
   const condition = filterFieldKey && conditionPlace && (
     <ConditionBuilder
       key={node.id}
@@ -754,6 +760,11 @@ export function NodeInspector({
     />
   );
 
+  const groupStartSettings = isTrigger && ['form', 'chat', 'webhook'].includes(node.type);
+  const startSettings = groupStartSettings && <>
+    {condition && <section aria-label="Trigger filter"><h3>Trigger filter</h3>{condition}</section>}
+    {extraSettings}
+  </>;
   const simpleHead = isTrigger || ['merge', 'for_each', 'branch', 'switch', 'wait', 'hold_until', 'code', 'http_request'].includes(node.type);
   const webhookStart = isTrigger && node.type === 'webhook' && !node.title;
   const stepNameField = <label className="studio-field">
@@ -809,21 +820,24 @@ export function NodeInspector({
       <div className="studio-inspector-body" role="tabpanel" id="studio-inspector-panel-input"
         aria-labelledby="studio-inspector-tab-input" hidden={inspectorTab !== 'input'}>
         <section className="studio-inspector-section">
-          {!isTrigger && Object.entries(Object.groupBy(showAll ? earlierValues : usedValues, path => path.sourceId ?? '')).map(([source, paths]) => {
+          {!isTrigger && Object.entries(Object.groupBy(showAll ? earlierValues : inputSummary, path => path.sourceId ?? '')).map(([source, paths]) => {
             const from = flow.nodes.find(item => item.id === source) ?? flow.trigger;
             return <div key={source}>
               <h3 className="input-source">From {describeFlowStep(from === flow.trigger ? 'trigger' : 'node', from, false).title}</h3>
-              {paths?.map(path => (
-                <div className="flex justify-between gap-2 text-sm" key={path.path}>
-                  <span>{displayField(path.fieldLabel!.replace(/^properties[. ]/i, ''), path.sampleValue)}</span>
-                  <span className="break-all">{displayValue(path.fieldLabel!, path.sampleValue,
-                    earlierValues.find(item => item.path === path.path.replace(/[^.]+$/, 'currency'))?.sampleValue)}</span>
-                </div>
-              ))}
+              {paths?.map(path => {
+                const field = path.fieldLabel!.replace(/^properties[. ]/i, '');
+                const answer = from.type === 'approval' && field === 'approved' && typeof path.sampleValue === 'boolean';
+                const currency = earlierValues.find(item => item.path === path.path.replace(/[^.]+$/, 'currency'))?.sampleValue;
+                return <div className="flex justify-between gap-2 text-sm" key={path.path}>
+                  <span>{answer ? 'Answer' : displayField(field, path.sampleValue)}</span>
+                  <span className="break-all">{answer ? (path.sampleValue ? 'Approved' : 'Not approved') :
+                    displayValue(field, path.sampleValue, currency ?? null)}</span>
+                </div>;
+              })}
             </div>;
           })}
-          {!isTrigger && usedValues.length < earlierValues.length && (
-            <Button className="studio-show-all" onClick={() => setShowAllFor(showAll ? '' : node.id)}>{showAll ? 'Show used fields' : 'Show all'}</Button>
+          {!isTrigger && inputSummary.length < earlierValues.length && (
+            <Button className="studio-show-all" onClick={() => setShowAllFor(showAll ? '' : node.id)}>{showAll ? 'Show fewer fields' : 'Show all'}</Button>
           )}
         </section>
       <PinDataPanel
@@ -849,7 +863,7 @@ export function NodeInspector({
         setInspectorTab('results');
         void handleRunSingleStep();
       }}>Test this step</Button>
-        <span className="studio-muted">{stepPayload ? 'Custom data' : String(flow.trigger.eventName).startsWith('order') ? 'Example order' : 'Sample event'}</span>
+        <span className="studio-muted">{stepPayload ? 'Custom data' : String(flow.trigger.eventName).startsWith('order') ? 'Example order' : 'Example event'}</span>
       </div>}
       </div>
 
@@ -876,7 +890,7 @@ export function NodeInspector({
               <span>{visibleStepTest?.running ? 'Testing…' : stepTestView === 'stale' ? 'Test again' : 'Test this step'}</span>
             </button>
             {currentStepResult && (
-              <span className="studio-badge mono">
+              <span className={currentStepResult.status === 'succeeded' ? 'studio-sr-only' : 'studio-muted text-sm'}>
                 {stepState(currentStepResult.status)}{currentStepResult.durationMs !== undefined && ` · ${durationText(currentStepResult.durationMs)}`}
               </span>
             )}
@@ -959,7 +973,11 @@ export function NodeInspector({
 
       <section className="studio-inspector-section studio-step-general">
         {stepNameField}
-        {extraSettings}
+        {!toolDetails && !groupStartSettings && (!isTrigger || exits || node.type === 'webhook' || (node.type === 'manual' && frequency)) && (
+          <Disclosure className="studio-step-more" summary="More" openOnError open={keyIssue && !requiresKey ? true : undefined}>
+            {extraSettings}
+          </Disclosure>
+        )}
 
         {!isTrigger && isStepDisabled(node) && (
           <div className="studio-marked-off" role="alert">
@@ -1665,6 +1683,7 @@ export function NodeInspector({
                   <p className="studio-muted">{providerMeta.setupSummary}</p>
                 </>}
                 <Disclosure summary="For developers" open>
+                  {startSettings}
                   <div className="studio-meta-block">
                     <span className="studio-signature">{providerMeta.requiresSecretRef ? 'Signature required' : 'Signature verification'}</span>
                     {!providerMeta.requiresSecretRef && <p className="studio-muted">{providerMeta.setupSummary}</p>}
@@ -1697,7 +1716,7 @@ export function NodeInspector({
                   />
                   </label>
                   <p className="studio-help">Leave empty to accept all verified events.</p>
-                  <p className="studio-help">Set up the signing credential outside the automation.</p>
+                  <p className="studio-help block mt-3">Set up the signing credential outside the automation.</p>
 
                   {observationTarget && createPortal(<>
                   <p>Choose event types</p>
@@ -1757,7 +1776,7 @@ export function NodeInspector({
               />
             </label>
             {Array.isArray(node.fields) && (
-              <div className="studio-form-list">
+              <div className="studio-form-list mt-4">
                 <span>Form fields · {node.fields.length} configured</span>
                 <div className="studio-form-fields">{node.fields.map((field, index) => field && typeof field === 'object' && (
                   <div key={index} className="grid grid-cols-2 gap-1 py-2">
@@ -1821,9 +1840,10 @@ export function NodeInspector({
                   if (Number.isSafeInteger(n)) updateField('maxMessageBytes', n);
                 }}
               />
-              <span className="studio-help">64 to 65,536 bytes. The hosted chat limits the composer to 4,000 characters.</span>
+              <span className="studio-help">64 to 65,536 bytes<br />The hosted chat limits the composer to 4,000 characters.</span>
             </label>
             {frequency}
+            {startSettings}
             </Disclosure>
           </>
         )}
@@ -2221,6 +2241,29 @@ export function NodeInspector({
               </>
             )}
 
+            {requiresKey && <>
+              {httpKeyFinding && <div role="alert" className="studio-error">
+                Choose Expression and use a unique value from the start, an earlier step or the current loop item. The key must stay the same on a retry.
+                <Disclosure summary="Issue details">{httpKeyFinding.message}</Disclosure>
+              </div>}
+              <SchemaForm
+                key={`${node.id}-http-idempotency-key`}
+                expressionPaths={expressionPaths}
+                allowedIds={allowedIds}
+                previewContext={previewBundle.context}
+                wasmKernel={wasmKernel}
+                inlineEditor
+                label="Idempotency key ($expr)"
+                schema={{
+                  type: 'string',
+                  description: 'This key helps prevent the same change from being made twice.',
+                }}
+                value={node.idempotencyKey ?? ''}
+                disabled={disabled}
+                required
+                onChange={value => updateField('idempotencyKey', value)}
+              />
+            </>}
             {failureOptions}
             <Disclosure openOnError summary="For developers" open={!readOnlyMethod || requiresKey ? true : undefined}>
 
@@ -2295,26 +2338,8 @@ export function NodeInspector({
                       { value: "non_idempotent", label: "non_idempotent" },
                     ]}
                   />
-                  <span className="studio-help">For write requests, check what a retry can repeat.</span>
+                  <span className="studio-help">For requests that change data, check what trying again can repeat.</span>
                 </label>
-                {requiresKey ? (
-                  <SchemaForm
-                    key={`${node.id}-http-idempotency-key`}
-                    expressionPaths={expressionPaths}
-                    allowedIds={allowedIds}
-                    previewContext={previewBundle.context}
-                    wasmKernel={wasmKernel}
-                    label="Idempotency key ($expr)"
-                    schema={{
-                      type: 'string',
-                      description: 'Dynamic $expr (trigger, steps, or loop) required for non-idempotent HTTP writes.',
-                    }}
-                    value={node.idempotencyKey ?? ''}
-                    disabled={disabled}
-                    required
-                    onChange={value => updateField('idempotencyKey', value)}
-                  />
-                ) : null}
               </>
             )}
 
@@ -2353,7 +2378,7 @@ export function NodeInspector({
         </section>
       )}
 
-      {condition && (isTrigger
+      {!groupStartSettings && condition && (isTrigger
         ? <Disclosure summary={eventName.startsWith('order_') ? 'Limit which orders can start it' : 'Trigger filter'}
             open={node.filter != null || undefined}>{condition}</Disclosure>
         : node.type === 'hold_until' && node.filter == null && filterEditor !== node.id
@@ -2371,7 +2396,7 @@ export function NodeInspector({
         : <section className="studio-inspector-section" aria-label="Condition filter preview">
             <h3>Condition</h3>{condition}
           </section>)}
-      {isEvent && frequency}
+      {isEvent && (node.reentryPolicy || reentryDrafts[node.id]) && frequency}
       {isEvent && onToggleNumbers && <>
         <div className="studio-metrics-row py-4 text-sm">
           <span>Starts in the last {starts?.windowDays ?? 30} days</span>
@@ -2432,9 +2457,10 @@ export function NodeInspector({
 
       {!schema && node.args != null && <div className="studio-inspector-section"><p className="studio-muted">These fields can only be edited in the automation’s For developers view.</p></div>}
       {!isTrigger && !isCodeNode && node.type !== 'branch' && typeof node.tool !== 'string' && exits}
-      {(!isTrigger || node.type === 'schedule' || typeof node.eventName === 'string' || (!isEvent && node.type !== 'manual' && frequency)) &&
-        !['branch', 'poll', 'webhook', 'http_request', 'chat'].includes(node.type) && <Disclosure className="studio-inspector-section studio-developer-details" open={keyIssue || invalidSchedule || isCodeNode || activeCodeInputError || ['wait', 'hold_until', 'subflow', 'merge', 'for_each', 'approval'].includes(node.type) ? true : undefined} openOnError summary="For developers">
-        {!isEvent && frequency}
+      {(!isTrigger || node.type === 'schedule' || isEvent || groupStartSettings || typeof node.eventName === 'string' || (!isEvent && node.type !== 'manual' && frequency)) &&
+        !['branch', 'poll', 'webhook', 'http_request', 'chat'].includes(node.type) && <Disclosure className="studio-inspector-section studio-developer-details" open={(groupStartSettings && (node.filter != null || filterDrafts[node.id])) || (keyIssue && !requiresKey) || invalidSchedule || isCodeNode || activeCodeInputError || ['wait', 'hold_until', 'subflow', 'merge', 'for_each', 'approval'].includes(node.type) ? true : undefined} openOnError summary="For developers">
+        {(!isEvent || (!node.reentryPolicy && !reentryDrafts[node.id])) && frequency}
+        {startSettings}
         {isTrigger && typeof node.eventName === 'string' && (
           <label className="studio-field">
             <span className="studio-field-label">Event name</span>
@@ -2539,7 +2565,7 @@ export function NodeInspector({
               <textarea
                 aria-label="Inline code source"
                 className="studio-textarea mono"
-                rows={10}
+                rows={4}
                 spellCheck={false}
                 disabled={disabled}
                 placeholder={'export default function run(input) {\n  return input;\n}'}
@@ -2653,6 +2679,7 @@ export function NodeInspector({
 
 
         {stepTools}
+        {toolDetails && extraSettings}
       </Disclosure>}
 
       {isTrigger && onOpenFlowSettings && <Button onClick={onOpenFlowSettings}>Flow settings</Button>}

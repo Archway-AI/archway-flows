@@ -18,7 +18,7 @@ import {
   CopyMinus,
   Filter,
   Gauge,
-  GitBranch,
+  ShoppingBag,
   GitCompare,
   Globe,
   Mail,
@@ -607,7 +607,7 @@ function ChannelIcon({ channel }: { channel: MessageChannel }) {
 export function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: string }) {
   switch (visual.shape) {
     case 'start':
-      return <Play size={30} aria-hidden="true" />;
+      return visual.subtitle === 'Commerce' ? <ShoppingBag size={30} aria-hidden /> : <Play size={30} aria-hidden="true" />;
     case 'check':
       return (
         <>
@@ -615,7 +615,10 @@ export function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nod
             <polygon className="studio-check-ring" points={HEXAGON_RING_POINTS} />
             <polygon className="studio-check-shape" points={HEXAGON_POINTS} />
           </svg>
-          <GitBranch className="studio-step-glyph" size={28} aria-hidden="true" />
+          <svg className="studio-step-glyph" width="28" height="28" viewBox="0 0 28 28" fill="currentColor" aria-hidden="true">
+            <path d="M6 14 21 6M6 14l15 8" stroke="currentColor" strokeWidth="2" />
+            <circle cx="6" cy="14" r="3" /><circle cx="21" cy="6" r="3" /><circle cx="21" cy="22" r="3" />
+          </svg>
         </>
       );
     case 'wait':

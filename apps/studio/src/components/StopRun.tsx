@@ -51,8 +51,8 @@ export function StopRun({ run, source, onRefresh, completed }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Stop this run?</DialogTitle>
-          <DialogDescription>This asks the service to cancel the run. Messages, charges and other actions that completed stay in place.</DialogDescription>
-          {completed?.length ? <p>Already done · {completed.join(', ')}</p> : null}
+          <DialogDescription>This asks the service to cancel the run between steps. A step already under way can finish. Messages, charges and other actions that completed stay in place.</DialogDescription>
+          {completed?.length ? <p className="text-[13px] leading-[18px] text-ds-muted">Already done · {completed.join(', ')}</p> : null}
         </DialogHeader>
         <DialogFooter>
           <Button disabled={busy} onClick={() => setOpen(false)}>Keep running</Button>

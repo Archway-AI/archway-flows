@@ -972,12 +972,12 @@ describe('Wave 5A slice 2 direction switch, snap and Arrange', () => {
     expect(undone.ui?.direction).toBeUndefined();
   });
 
-  it('announces the switch with an Undo and offers both buttons only while editing', () => {
+  it('announces the switch with an Undo and names the other direction on the switch', () => {
     expect(DIRECTION_CHOICES.map(choice => choice.label)).toEqual(['Left to right', 'Top to bottom']);
     expect(describeDirectionSwitch('down')).toBe('Steps arranged top to bottom');
     expect(describeDirectionSwitch('right')).toBe('Steps arranged left to right');
-    expect(canvasSource).toMatch(/onSwitchDirection &&\s*DIRECTION_CHOICES\.map/);
-    expect(canvasSource).toContain('aria-label={choice.label}');
+    expect(canvasSource).toContain('onSwitchDirection(nextDirection.direction)');
+    expect(canvasSource).toContain('{nextDirection.label}');
     expect(canvasSource).toContain('className="studio-canvas-toast-action"');
     expect(canvasSource).toMatch(/onUndoRef\.current\?\.\(\);/);
     expect(canvasSource).toContain('writePreferredFlowDirection(next);');

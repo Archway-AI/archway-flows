@@ -1,6 +1,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { TemplateRows } from '../../app/_components/TemplatesPage';
+import { listAllStudioTemplates } from '../standalone-catalog';
 import { AppStepsPage } from '../../app/_components/AppStepsPage';
 import { AutomationsPage } from '../../app/_components/AutomationsPage';
 import { RunsPage } from '../../app/_components/RunsPage';
@@ -71,9 +73,58 @@ it('reveals the full app catalog and keeps one developer view across open apps',
     const developers = Array.from(host.querySelectorAll('button')).filter(b => b.textContent === 'For developers');
     expect(developers).toHaveLength(1);
     await act(async () => developers[0]!.click());
-    expect(host.textContent).toContain('Operation');
+    const appDetails = (name: string) => {
+      const heading = Array.from(host.querySelectorAll('h2 button')).find(b => b.textContent?.startsWith(name))!;
+      expect(heading.getAttribute('aria-expanded')).toBe('true');
+      return document.getElementById(heading.getAttribute('aria-controls')!)!.querySelector('details')!;
+    };
+    const commerce = appDetails('Commerce');
+    const subscriptions = appDetails('Subscriptions');
+    for (const details of [commerce, subscriptions]) {
+      await act(async () => details.querySelector('summary')!.click());
+      expect(details.open).toBe(true);
+    }
+    const fact = (details: HTMLDetailsElement) => {
+      const label = details.querySelector('dt')!;
+      return [label.textContent, label.nextElementSibling?.textContent];
+    };
+    expect(fact(commerce)).toEqual(['Event', 'order_created']);
+    expect(fact(subscriptions)).toEqual(['Event', 'billing_attempt_failed']);
+
+    const step = commerce.querySelector('select')!;
+    const lookup = Array.from(step.options).find(option => option.textContent === 'Get order')!;
+    await act(async () => {
+      step.value = lookup.value;
+      step.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(fact(commerce)).toEqual(['Operation', 'commerce_get_order']);
+    expect(fact(subscriptions)).toEqual(['Event', 'billing_attempt_failed']);
   } finally {
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+it.each([
+  [{}, 'The server refused this request (403).'],
+  [{ message: '' }, 'The server refused this request (403).'],
+  [{ code: 'forbidden' }, 'You do not have access to this.'],
+])('shows the reason or status when copying a template fails with %j', async (body, expected) => {
+  const request = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ flows: [] }))
+    .mockResolvedValueOnce(Response.json(body, { status: 403 }));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<TemplateRows templates={listAllStudioTemplates().slice(0, 1)}
+      apiEnabled canCreate heading="h2" />));
+    await act(async () => host.querySelector<HTMLButtonElement>('.template-copy')!.click());
+    expect(request).toHaveBeenCalledTimes(2);
+    const alert = host.querySelector('[role="alert"]')?.textContent;
+    expect(alert).toContain('The automation could not be created.');
+    expect(alert).toContain(expected);
+  } finally {
+    await act(async () => root.unmount());
+    request.mockRestore();
   }
 });

@@ -194,7 +194,7 @@ function CredentialFields({ developerRows, onDeveloperChange, disabled }: {
                       onChange={event => onDeveloperChange(syncCredentialRefProfile(row.draft, event.target.value))}
                     />
                   </label>
-                  <Disclosure summary="For developers" open={row.error ? true : undefined} openOnError>
+                  <div>
                     <code>{row.mapping.credentialType}</code>
                     <label className="studio-field">
                     <span className="studio-field-label">Reference</span>
@@ -210,7 +210,7 @@ function CredentialFields({ developerRows, onDeveloperChange, disabled }: {
                       onChange={event => onDeveloperChange({ ...row.draft, credentialRef: event.target.value })}
                     />
                     </label>
-                  </Disclosure>
+                  </div>
                 </div>
                 {row.error && (
                   <p id={errorId} className="w5c-import-inline-error" role="alert">
@@ -832,7 +832,7 @@ export function ImportFlowModal({
     setCredentialDrafts(prev => ({ ...prev, [draft.id]: draft }));
   }
   const fileChoice = (<div
-              className={`studio-dropzone${dragActive ? ' is-dragging' : ''}`}
+              data-api={tab === 'openapi'} className={`studio-dropzone${dragActive ? ' is-dragging' : ''}`}
               onDragOver={event => {
                 event.preventDefault();
                 setDragActive(true);
@@ -948,7 +948,7 @@ export function ImportFlowModal({
             <div><dt>Accounts chosen</dt><dd>{accountState.rows.filter(row => row.chosen).length} of {accountState.rows.length}</dd></div>
             <div><dt>Saved passwords</dt><dd>0</dd></div>
           </dl>
-          <div className="flex justify-end gap-2"><Button disabled>Cancel</Button><Button disabled>Importing…</Button></div>
+          <div className="flex gap-2"><Button disabled>Cancel</Button><Button disabled>Importing…</Button></div>
         </div> : <>
         <div className="studio-modal-header">
           <div className="flex items-center gap-2 min-w-0">
@@ -1037,9 +1037,9 @@ export function ImportFlowModal({
                 {fileChoice}
                 {preview?.kind === 'flow' && preview.ok && <>
                   <Button onClick={refreshAccounts} disabled={busy || accountsState.phase === 'loading'}>Check again</Button>
-                  {accountState.developerRows.length > 0 && <CredentialFields developerRows={accountState.developerRows} onDeveloperChange={changeCredential} disabled={busy} />}
                 </>}
-                <Disclosure summary="For developers" openOnError open={!initialText ? true : undefined}>
+                <Disclosure summary="For developers" openOnError open={(!initialText && !accountState.developerRows.length) || accountState.developerRows.some(row => row.error || !row.ready) ? true : undefined}>
+                  {preview?.kind === 'flow' && preview.ok && accountState.developerRows.length > 0 && <CredentialFields developerRows={accountState.developerRows} onDeveloperChange={changeCredential} disabled={busy} />}
                   {overrides}
                   {documentField}
                   {preview?.kind === 'flow' && preview.graph && <Disclosure summary="Show connections">
@@ -1058,10 +1058,10 @@ export function ImportFlowModal({
               <div className="studio-import-preview">
                 {(!preview.ok || preview.kind === 'openapi') && <div className="studio-field-heading">
                   <span
-                    className={`studio-validation-pill${preview.ok ? ' is-ok' : ' is-error'}`}
+                    className={preview.ok ? "studio-import-ready" : "studio-validation-pill is-error"}
                   >
                     {preview.ok ? (
-                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span className="size-1.5 rounded-full bg-ds-success" aria-hidden="true" />
                     ) : (
                       <AlertCircle size={14} aria-hidden="true" />
                     )}

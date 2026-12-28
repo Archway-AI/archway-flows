@@ -2,7 +2,7 @@
 
 import { SlowRetry } from '../../components/SlowRetry';
 import { DataTable, Badge, Button, EmptyState } from '@archwayai/ui/ui';
-import { Clock, Search, TriangleAlert, Workflow } from 'lucide-react';
+import { Play, Clock, Search, TriangleAlert, Workflow } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -40,7 +40,7 @@ export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSu
           cell: row => {
             const start = row.trigger && startsWhen(row.trigger);
             return start && <span className="studio-start-words inline-flex items-center gap-2">
-              {start.app ? <ServiceIcon slug={start.app} /> : row.trigger?.type === 'schedule' ? <Clock size={15} aria-hidden /> : null}
+              <span className="studio-start-icon">{start.app ? <ServiceIcon slug={start.app} /> : row.trigger?.type === 'schedule' ? <Clock size={15} aria-hidden /> : row.trigger?.type === 'manual' ? <Play size={15} aria-hidden /> : <Workflow size={15} aria-hidden />}</span>
               {start.words}
             </span>;
           },
@@ -63,7 +63,7 @@ export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSu
               {result.tone !== 'failed' && <div>{result.tone === 'ok' ? <span className="studio-muted studio-auto-succeeded">{result.word}</span> : <StatusMark tone={result.tone}>{result.word}</StatusMark>}</div>}
               {result.tone === 'failed' && (
                 <Link className="studio-auto-failed" href={`/runs?run=${encodeURIComponent(lastRun.id)}`}>
-                  See failed run<span className="studio-sr-only"> of {title}</span>
+                  <span className="hidden sm:inline">See failed run</span><span className="sm:hidden">Failed</span><span className="studio-sr-only"> of {title}</span>
                 </Link>
               )}
             </div>;

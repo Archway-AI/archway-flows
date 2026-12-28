@@ -84,6 +84,8 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const [load, setLoad] = useState<PublicLoad<PublicChatMeta> | 'loading'>(initialLoad ?? 'loading');
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages ?? []);
   const [draft, setDraft] = useState('');
+  const [expiredToken, setExpiredToken] = useState<string>();
+  const expired = expiredToken === token;
   const [typing, setTyping] = useState(initialTyping === true);
   const sessionRef = useRef<string>('');
   const attempts = useRef(createAttemptTracker());
@@ -120,7 +122,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
         <section className="w5b-card w5b-chat-shell">
           <h1 className="w5b-title">Chat</h1>
           <p className="w5b-muted" role="status">Loading chat…</p>
-          <div className="w5b-placeholder" />
+          <div className="w5b-placeholder" aria-hidden="true"><span /><span /><span /></div>
           <SlowRetry publicPage retry={retry} />
           <UnavailableComposer />
         </section>
@@ -165,7 +167,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
 
   const send = async (): Promise<void> => {
     const text = draft.trim();
-    if (!text || typing) return;
+    if (!text || typing || expired) return;
     const messageId = attempts.current.idFor(text);
     const userId = nextId.current++;
     setMessages(current => [...current, { id: userId, role: 'user', text }]);
@@ -177,8 +179,10 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
       const reply = result.reply ?? CHAT_ACCEPTED_MESSAGE;
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: reply }]);
     } catch (error) {
+      const unavailable = error instanceof Wave5bApiError && error.status === 404;
+      if (unavailable) setExpiredToken(token);
       const message =
-        error instanceof Wave5bApiError && error.status === 404 ? CHAT_EXPIRED_MESSAGE
+        unavailable ? CHAT_EXPIRED_MESSAGE
           : error instanceof Wave5bApiError && error.message !== 'Something went wrong. Please try again.'
             ? error.message : 'Message could not be sent. Try again.';
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: message, failed: true }]);
@@ -247,7 +251,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
             onChange={event => setDraft(event.target.value)}
             onKeyDown={onKeyDown}
           />
-          <button type="submit" className="w5b-button w5b-button-customer w5b-composer-send" disabled={typing || draft.trim() === ''}>
+          <button type="submit" className="w5b-button w5b-button-customer w5b-composer-send" disabled={expired || typing || draft.trim() === ''}>
             Send
           </button>
         </form>

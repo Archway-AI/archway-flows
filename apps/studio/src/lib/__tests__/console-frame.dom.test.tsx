@@ -260,28 +260,44 @@ it('distinguishes the loaded draft and opens export and publication review witho
   active = { host, root };
   const ds = makeDataSource();
   ds.publishFlow = vi.fn();
-  ds.getLoadedVersionId = () => 'v2';
+  const replaceFlow = vi.fn();
   ds.listVersions = async () => [1, 2, 3].map(version => ({
     id: 'v' + version, version, published: version === 3, definition: SAMPLE_FLOW, createdAt: '', contentSha256: '',
   }));
   const click = async (label: string) => act(async () => {
     Array.from(document.querySelectorAll('button')).find(b => b.textContent === label)!.click();
   });
-  for (const status of ['active', 'inactive']) {
-    await act(async () => root.render(<GitOpsPanel flow={SAMPLE_FLOW} status={status} dataSource={ds}
-      editable onChange={vi.fn()} onReplaceFlow={vi.fn()} />));
-    const rows = Array.from(host.querySelectorAll('tbody tr'), row => row.textContent);
-    expect(rows[1]).toMatch(/Draft/);
-    expect(rows[1]).not.toMatch(/Compare|Go back/);
-    expect(rows[0]).toContain(status === 'active' ? 'Live' : 'Paused');
-    expect(rows[2]).toContain('Earlier');
-    await click('Go back to it');
-    const dialog = document.querySelector('[role="dialog"]');
-    expect(dialog?.textContent).toMatch(/publishes version 1 for new runs.*keep the version/);
-    expect(dialog?.textContent?.includes('also turns')).toBe(status === 'inactive');
-    await click('Keep version 2');
+  for (const loaded of ['v2', 'v3']) {
+    ds.getLoadedVersionId = () => loaded;
+    for (const status of ['active', 'inactive']) {
+      await act(async () => root.render(<GitOpsPanel flow={SAMPLE_FLOW} status={status} dataSource={ds}
+        editable onChange={vi.fn()} onReplaceFlow={replaceFlow} />));
+      const rows = Array.from(host.querySelectorAll('tbody tr'), row => row.textContent);
+      if (loaded === 'v2') {
+        expect(rows[1]).toMatch(/Draft/);
+        expect(rows[1]).not.toMatch(/Compare|Go back/);
+      } else {
+        expect(rows.join(' ')).not.toContain('Draft');
+      }
+      expect(rows[0]).toContain(status === 'active' ? 'Live' : 'Paused');
+      expect(rows[2]).toContain('Earlier');
+      await act(async () => {
+        Array.from(host.querySelectorAll('tbody tr')[2]!.querySelectorAll('button'))
+          .find(button => button.textContent === 'Go back to it')!.click();
+      });
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toMatch(/publishes version 1 for new runs.*keep the version/);
+      expect(dialog.textContent?.includes('also turns')).toBe(status === 'inactive');
+      const cancel = loaded === 'v2' ? 'Keep draft version 2' : 'Cancel';
+      await act(async () => {
+        Array.from(dialog.querySelectorAll('button')).find(button => button.textContent === cancel)!.click();
+      });
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(ds.publishFlow).not.toHaveBeenCalled();
+      expect(replaceFlow).not.toHaveBeenCalled();
+      expect(Array.from(host.querySelectorAll('tbody tr'), row => row.textContent)).toEqual(rows);
+    }
   }
-  expect(ds.publishFlow).not.toHaveBeenCalled();
   await click('Import a file');
   expect(host.querySelector('#import-version textarea')).not.toBeNull();
   expect(host.querySelector('tbody')).toBeNull();
@@ -312,6 +328,8 @@ it('labels read-only access and explains standalone settings', async () => {
     <SettingsPanel services={false} apiEnabled={false} />
   </FlowsAppFrame>));
   expect(host.textContent).toContain('This installation runs without Console.');
+  expect([...host.querySelectorAll('dt')].find(el => el.textContent === 'Catalog')?.nextElementSibling?.textContent).toBe('Local catalog');
+  expect(host.querySelector('dt')?.closest('details')).toBeNull();
   const session = [...host.querySelectorAll('p, dd')].find(el => el.textContent === 'Standalone, no Console session');
   expect(session).toBeDefined();
   expect(session!.closest('details')).toBeNull();

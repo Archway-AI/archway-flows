@@ -33,7 +33,7 @@ export default async function SignInPage({
       : '/';
 
   return (
-    <LonePage><section className="grid gap-5 text-[0.8125rem] leading-[1.125rem]" aria-label="Sign in">
+    <LonePage><section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-[0.8125rem] leading-[1.125rem]" aria-label="Sign in">
       <h1 className="text-center text-2xl font-semibold tracking-tight">Sign in to {ctx.appName}</h1>
       {errorMessage && (
         <p className="text-ds-danger" role="alert">
@@ -43,7 +43,7 @@ export default async function SignInPage({
       )}
       {ctx.consoleConfigured ? (
         <>
-          <div className="grid gap-3">
+          <div className="grid gap-5">
             <a
               className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 text-center font-medium"
               href={`/api/auth/sign-in?returnTo=${encodeURIComponent(returnTo)}`}

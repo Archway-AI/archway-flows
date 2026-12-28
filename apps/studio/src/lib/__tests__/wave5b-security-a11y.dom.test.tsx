@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectBindingCards } from '../../components/ConnectBindingCards';
+import { HostedChatRunner } from '../../components/HostedChatRunner';
 import { HostedFormRunner } from '../../components/HostedFormRunner';
 import { emptyBindingDraft } from '../connect-bindings';
 import { createWave5bClient } from '../wave5b-api';
@@ -78,6 +79,47 @@ describe('HostedFormRunner focus management in DOM', () => {
     expect(failureEl?.getAttribute('tabindex')).toBe('-1');
     expect(document.activeElement).toBe(failureEl);
   });
+});
+
+it.each(['form', 'chat'])('keeps the draft and blocks resubmission after the %s link expires', async kind => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  active = { root, host };
+  const request = vi.fn(async () => new Response('{}', { status: 404 }));
+  const client = createWave5bClient({ fetch: request });
+  const props = { token: 'tok_abcdefgh', client };
+  const formMeta = normalizeFormMeta({
+    title: 'Feedback', fields: [{ name: 'note', label: 'Note', type: 'string', required: true }],
+  }) as PublicFormMeta;
+  await act(async () => {
+    root.render(kind === 'form'
+      ? <HostedFormRunner {...props} initialLoad={{ status: 'ready', meta: formMeta }} />
+      : <HostedChatRunner {...props} initialLoad={{ status: 'ready', meta: { title: 'Help', welcomeMessage: 'How can we help?' } }} />);
+  });
+  const field = host.querySelector<HTMLInputElement | HTMLTextAreaElement>('#w5b-form-note, #w5b-chat-input')!;
+  const send = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!;
+    setter.call(field, 'Please help');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(send.disabled).toBe(false);
+  await act(async () => send.click());
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain(`This ${kind} is no longer available.`);
+  expect(field.value).toBe('Please help');
+  expect(send.disabled).toBe(true);
+  await act(async () => {
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  if (kind === 'chat') {
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+  }
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(field.value).toBe('Please help');
 });
 
 describe('ConnectBindingCards dialog focus and Escape handling in DOM', () => {

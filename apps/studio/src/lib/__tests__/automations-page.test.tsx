@@ -54,7 +54,7 @@ describe('one automation in the list', () => {
       />,
     );
     expect(html).toContain('href="/runs?run=run%207"');
-    expect(html).toContain('See failed run<span class="studio-sr-only"> of Hold</span>');
+    expect(html).toContain('See failed run</span><span class="sm:hidden">Failed</span><span class="studio-sr-only"> of Hold</span>');
     expect(html).toContain('See failed run');
     expect(html).toContain('Holds orders');
     expect(html).not.toContain('ECONNREFUSED');

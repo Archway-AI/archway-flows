@@ -53,6 +53,15 @@ function toDiffItem(node: StudioNode): FlowVersionNodeDiffItem {
   };
 }
 
+export function changedStepIds(live: StudioFlow | undefined, draft: StudioFlow): Set<string> {
+  const ids = new Set<string>();
+  if (!live || live.slug !== draft.slug) return ids;
+  const diff = diffStudioFlowVersions(live, draft);
+  if (diff.triggerChanged) ids.add(draft.trigger.id);
+  for (const step of [...diff.addedNodes, ...diff.modifiedNodes]) ids.add(step.id);
+  return ids;
+}
+
 export function diffStudioFlowVersions(base: StudioFlow, draft: StudioFlow): FlowVersionDiffSummary {
   const triggerChanged = safeCanonical(base.trigger) !== safeCanonical(draft.trigger);
   const tenantChanged = safeCanonical(base.tenant ?? null) !== safeCanonical(draft.tenant ?? null);

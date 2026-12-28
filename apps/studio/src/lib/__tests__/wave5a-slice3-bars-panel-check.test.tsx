@@ -165,8 +165,8 @@ describe('title bar slots from one action list', () => {
 
   it('hands the frame the same action list the frameless editor bar renders', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('<EditorActionButtons actions={editorActions} publishDisabled={needsChannel || publishBlocked(checkReport)}');
-    expect(workspace).toContain('{!frame && <EditorActionButtons actions={editorActions} />}');
+    expect(workspace).toContain('<EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem) || needsChannel || publishBlocked(checkReport)}');
+    expect(workspace).toContain('{!frame && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem)} />}');
     expect(workspace.match(/buildEditorActions\(/g)).toHaveLength(1);
     expect(workspace).toContain("name: 'Assistant',");
     const html = renderToStaticMarkup(<EditorActionButtons actions={buildEditorActions(actionInput({ editing: true }))} />);
@@ -288,7 +288,7 @@ describe('the 44px editor bar', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const more = workspace.slice(workspace.indexOf('const moreItems: MoreMenuItem[] = ['), workspace.indexOf('];', workspace.indexOf('const moreItems')));
     const labels = [...more.matchAll(/label: (?:'([^']+)'|"([^"]+)")/g)].map(match => match[1] ?? match[2]);
-    expect(labels).toEqual(['For developers', 'Flow settings', 'Check', 'Test', 'View automation', 'Arrange', 'Add note', 'Import', 'Keyboard shortcuts']);
+    expect(labels).toEqual(['For developers', 'Flow settings', 'Check', 'Test', 'Arrange', 'View automation', 'Add note', 'Import', 'Keyboard shortcuts']);
   });
 
   it('removes the right rail, the bottom test buttons and the old validity pill', () => {

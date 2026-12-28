@@ -289,6 +289,7 @@ describe('review 41 item 5: the panel belongs to Canvas', () => {
     await click(viewTab(host, 'For developers'));
     expect(panel(host)).toBeNull();
     const apply = button(host, 'Apply JSON');
+    expect(host.textContent).toContain('Changes are not saved until you save the draft.');
     expect(apply.closest('.studio-inspector')).toBeNull();
     await click(viewTab(host, 'Canvas'));
     expect(panelTitle(host)).toBe('Each order');
@@ -368,4 +369,24 @@ describe('review 41 item 8: panel title focus and return', () => {
     expect(host.querySelector<HTMLElement>('.studio-check-panel')?.hidden ?? true).toBe(true);
     expect(document.activeElement).toBe(check);
   });
+});
+
+it.each(['Save draft', 'Publish'])('blocks %s until invalid JSON is corrected', async label => {
+  const { host, saveDraft, publishFlow } = await mount(loopFlow(), { mode: 'edit', tab: 'json' });
+  const editor = host.querySelector<HTMLTextAreaElement>('.studio-json-editor')!;
+  const original = editor.value;
+  expect(button(host, label).disabled).toBe(false);
+  await type(editor, '{"title":');
+  expect(host.textContent).toContain('Unexpected end of JSON');
+  expect(button(host, label).disabled).toBe(true);
+  await click(button(host, label));
+  expect(saveDraft).not.toHaveBeenCalled();
+  expect(publishFlow).not.toHaveBeenCalled();
+  await type(editor, original);
+  expect(host.textContent).not.toContain('Unexpected end of JSON');
+  await click(button(host, 'Apply JSON'));
+  expect(button(host, label).disabled).toBe(false);
+  await type(editor, '{"title":');
+  await click(button(host, 'Discard JSON'));
+  expect(button(host, label).disabled).toBe(false);
 });

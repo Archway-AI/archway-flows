@@ -352,7 +352,7 @@ function RunDetail({
     return () => showSubject(undefined);
   }, [resource, showSubject]);
   const state = runState(run);
-  const openFlow = run.flowSlug && <Link className="studio-button runs-action" href={`/flows/${encodeURIComponent(run.flowSlug)}`}>Open automation</Link>;
+  const openFlow = run.flowSlug && <Link className={resource.state !== 'error' && state.filter === 'failed' ? "runs-flow-link" : "studio-button runs-action"} href={`/flows/${encodeURIComponent(run.flowSlug)}`}>Open automation</Link>;
 
   return (
     <>
@@ -409,7 +409,7 @@ function RunDetail({
               {!stopped && openFlow}
             </div>
             {steps.length ? (
-              <ol className={stopped ? "runs-steps" : "runs-plain-steps"}>
+              <ol className={state.filter === 'failed' ? "runs-steps" : "runs-plain-steps"}>
                 {steps.map((step, index) => {
                   const definition = snapshot.version?.definition;
                   const trigger = definition?.trigger.id === step.nodeId;

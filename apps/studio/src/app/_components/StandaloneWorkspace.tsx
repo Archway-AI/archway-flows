@@ -79,7 +79,7 @@ export function StandaloneWorkspace({
     return (
       <div className="studio-page">
         <OpeningTitle name={name} />
-        {error.missing && <div className="h-12 border-b border-ds-line" aria-hidden />}
+        <div className="opening-status" aria-hidden />
         {error.missing ? <div role="alert" className="grid justify-items-center gap-4 py-24">
           <Search className="rounded bg-ds-subtle p-3" size={40} aria-hidden />
           <h1 className="text-[15px] font-semibold">{name} was not found</h1>
@@ -103,7 +103,7 @@ export function StandaloneWorkspace({
     return (
       <div className="studio-page" aria-busy="true" aria-label="Loading automation">
         <OpeningTitle name={name} />
-        <div className="h-12 border-b border-ds-line" aria-hidden />
+        <div className="opening-status" aria-hidden />
         <p role="status">Opening {name}…</p>
         <SlowRetry retry={() => setAttempt(current => current + 1)} />
         <div className="studio-skeleton" style={{ height: '55vh' }} />

@@ -30,7 +30,8 @@ export function useReplayVersion(source: StudioDataSource, run?: StudioRun) {
   const current = snapshot && snapshot.slug === slug && snapshot.id === id ? snapshot : undefined;
   const nodes = collectNodes(current?.version?.definition?.nodes ?? []);
   function name(key: string) {
-    const node = nodes.find(item => item.id === key);
+    const trigger = current?.version?.definition?.trigger;
+    const node = trigger?.id === key ? trigger : nodes.find(item => item.id === key);
     return String(node?.title || node?.name || stepName(key));
   }
   return { ...current, name, loading: Boolean(id && slug && source.listVersions && !current) };
@@ -88,13 +89,13 @@ export function ReplayDialog({ run, node, snapshot, blocked, reason, busy, uncer
     return words;
   });
   return <Dialog open onOpenChange={open => { if (!open && !busy) onCancel(); }}>
-    <DialogContent className="[&>p+p]:mt-3" onCloseAutoFocus={event => {
+    <DialogContent className="[&>p+p]:mt-3 [&_p:where(:not(.text-ds-muted))]:text-sm" onCloseAutoFocus={event => {
       const target = returnTo?.();
       if (target) { event.preventDefault(); target.focus(); }
     }}>
       <DialogHeader>
         <DialogTitle>Run again from “{name(node)}”?</DialogTitle>
-        <DialogDescription>{refused ? 'The service refused to start this run again.' : blocked ? 'This replay may repeat real actions.' : loading ? 'Checking the starting version…' :
+        <DialogDescription>{refused ? 'The service refused to start this run again.' : blocked ? 'This request was blocked.' : loading ? 'Checking the starting version…' :
           version ? `This uses version ${version.version}, the one this run started on.${live && live !== version.version ? ` Version ${live} is live now.` : ''}`
           : 'This uses the version this run started on. Its number and full step list are unavailable. Check what already happened.'}</DialogDescription>
       </DialogHeader>

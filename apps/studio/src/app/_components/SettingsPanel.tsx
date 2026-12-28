@@ -1,6 +1,6 @@
 'use client';
 
-import { Disclosure, Card, CardContent, CardHeader, CardTitle } from '@archwayai/ui/ui';
+import { Card, CardContent, CardHeader, CardTitle } from '@archwayai/ui/ui';
 import { BindingStatus, ConnectBindingCards, type ConnectBindingCardsProps } from '../../components/ConnectBindingCards';
 import { useMemo } from 'react';
 import { useFlowsFrame, useFlowsPageHeader } from '../../components/FlowsAppFrame';
@@ -72,22 +72,22 @@ export function SettingsPanel({
           </div>
           {consoleObj?.links.orgSettings && <a className="studio-button service-link organization-settings-link" href={consoleObj.links.orgSettings}>Organization settings</a>}
         </div>
-        {frame?.orgRole && <div className="mt-4 grid gap-2 border-t border-ds-line pt-4">
+        {frame?.orgRole && <div className="mt-4 -mx-4 grid gap-1 border-t border-ds-line px-4 pt-4">
           <p className="flex justify-between"><span className="font-medium">Your role</span><span className="capitalize">{frame.orgRole}</span></p>
-          <p>Owners and admins can publish. Editors can build drafts. Viewers can inspect automations and runs.</p>
+          <p className="studio-muted">Owners and admins can publish. Editors can save drafts. Viewers can inspect.</p>
         </div>}
-        <p className="studio-muted mt-4">{frame?.consoleConfigured && frame.signedIn
-          ? 'Signing out ends your Automations session on this browser without signing out of Archway Console.'
-          : 'Standalone, no Console session'}</p>
+        {frame?.consoleConfigured && frame.signedIn && <p className="studio-muted mt-4">Signing out ends your Automations session on this browser without signing out of Archway Console.</p>}
       </CardContent>
     </Card>
-    <Disclosure summary="For developers" open={!frame?.consoleConfigured}>
+    <Card>
+      <CardHeader><CardTitle>For developers</CardTitle></CardHeader>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-3 px-4 py-7 text-[0.8125rem] leading-[1.125rem] sm:px-8 [&>dt]:text-ds-muted [&>dd]:text-right [&>dd]:break-words">
         <dt>Deployment</dt><dd>{frame?.consoleConfigured ? 'Console' : 'Standalone'}</dd>
         <dt>Catalog</dt><dd>{apiEnabled ? 'Server' : 'Local catalog'}</dd>
         <dt>Control plane API</dt><dd>{apiEnabled ? <code>/api/flows</code> : 'Unavailable'}</dd>
+        <dt>Session</dt><dd>{frame?.consoleConfigured ? frame.signedIn ? 'Signed in' : 'Not signed in' : 'Standalone, no Console session'}</dd>
       </dl>
-    </Disclosure>
+    </Card>
     </div>
   );
 }

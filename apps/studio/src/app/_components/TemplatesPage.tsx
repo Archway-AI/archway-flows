@@ -7,6 +7,7 @@ import { useMemo, useState } from 'react';
 import type { FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { FilterBar, FilterPills, ServiceIcon } from '../../components/list-parts';
+import { FlowsApiError, REQUEST_REFUSED } from '../../lib/api-client';
 import { appName, purposeName } from '../../lib/app-names';
 import { problemText } from '../../lib/automations';
 import { createTemplateCopy } from '../../lib/overview';
@@ -48,7 +49,10 @@ export function TemplateRows({
       const flow = await createTemplateCopy(slug, taken, copySlug => createFrom(slug, copySlug, `${title} copy`));
       router.push(`/flows/${encodeURIComponent(flow.slug)}?mode=edit`);
     } catch (reason) {
-      setProblem({ slug, message: problemText(reason, 'The automation could not be created.') });
+      const message = problemText(reason, '');
+      const missingReason = !message.trim() || message === REQUEST_REFUSED;
+      setProblem({ slug, message: missingReason && reason instanceof FlowsApiError && reason.status > 0
+        ? `The server refused this request (${reason.status}).` : message });
     } finally {
       setCopying(null);
     }
@@ -59,8 +63,8 @@ export function TemplateRows({
       columns={[
         { id: 'name', width: '45%', label: 'Template', phone: 'primary', cell: template => <><Heading className="studio-row-name" tabIndex={0} title={template.title}>{template.title}</Heading>
           <span className="studio-muted block font-normal" title={template.description}>{template.description}</span>
-            {problem?.slug === template.slug && <div className="runs-notice" role="alert"><TriangleAlert size={15} />The automation could not be created.
-              {problem.message !== 'The automation could not be created.' && !/^The server refused this request \(5\d\d\)/.test(problem.message) && <span>{problem.message}</span>}
+            {problem?.slug === template.slug && <div className="runs-notice" role="alert"><span className="flex items-center gap-2"><TriangleAlert size={15} />The automation could not be created.</span>
+              {problem.message && problem.message !== 'The automation could not be created.' && <span>{problem.message}</span>}
             </div>}
           </> },
         { id: 'apps', label: 'Apps', phone: 'secondary', cell: template =>
@@ -122,17 +126,17 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
               value, label: value, count: templates.filter(template => purposeName(template.category) === value).length,
             }))]} />
         </FilterBar>
-        {!canCreate && <ViewOnlyNote />}
+        {!canCreate && <div className="py-3"><ViewOnlyNote /></div>}
       {canCreate && shown.length > 0 && (term || app || purpose) && <p className="studio-muted text-sm" role="status">{shown.length} of {templates.length}</p>}
       </div>
       {shown.length ? (
-        <>
+        <div className="template-list">
           <TemplateRows templates={shown.slice(0, limit)} apiEnabled={apiEnabled} canCreate={canCreate} heading="h2" />
           <div className="flex items-center justify-between p-4">
             <span className="studio-muted" role="status">{Math.min(limit, shown.length)} of {shown.length} templates</span>
             {limit < shown.length && <Button onClick={() => setLimit(current => current + PAGE_SIZE)}>Show more</Button>}
           </div>
-        </>
+        </div>
       ) : (
         <div className="rounded border border-ds-line">
         <div className="hidden grid-cols-[45%_20%_1fr] border-b border-ds-line p-3 text-xs font-medium text-ds-muted sm:grid"><span>Template</span><span>Apps</span><span>Approval</span></div>

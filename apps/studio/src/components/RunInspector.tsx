@@ -879,8 +879,7 @@ export function RunInspector({
                 <DialogContent className="studio-run-dialog max-h-[85dvh] overflow-auto sm:max-w-3xl">
                   <div className="flex items-center justify-between pr-8">
                     <DialogTitle>Compare runs</DialogTitle>
-                    {runDiff && <Button aria-controls="comparison-details" aria-expanded={showComparisonDetails}
-                      onClick={() => setShowComparisonDetails(open => !open)}>More</Button>}
+
                   </div>
                   <DialogDescription>{activeRun?.flowTitle ?? stepName(flowSlug)}</DialogDescription>
                     <label className="studio-field">
@@ -976,20 +975,29 @@ export function RunInspector({
                         );
                       })}
                     </table>
-                    {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
-                      const pair = [entry.baseStep, entry.compareStep];
-                      return <div key={entry.nodeId}>
-                        {expandedDiffNodes.size > 1 && <h3>{snapshot.name(entry.nodeId)}</h3>}
-                                <ChangedValues steps={pair} labels={[runDiff.baseRun, runDiff.compareRun].map((run, i) => run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run')} />
-                                {pair.map((item, side) => (item?.error || item?.outputTruncated) && (
-                                  <div key={side}>
-                                    <strong>{side ? 'Other run' : 'This run'}</strong>
-                                    {item.error && <p className="studio-test-error">{stoppedBecause(item.error, item.status)}</p>}
-                                    {item.outputTruncated && <p>Only part of the output is available.</p>}
-                                  </div>
-                                ))}
-                      </div>;
-                    })}
+                    <div className="flow-root">
+                      <Button className="float-right bg-transparent" onClick={() => {
+                        setCompareRunId('');
+                        setExpandedDiffNodes(new Set());
+                        setShowComparisonDetails(false);
+                      }}>Clear compare</Button>
+                      {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
+                        const pair = [entry.baseStep, entry.compareStep];
+                        return <div key={entry.nodeId}>
+                          {expandedDiffNodes.size > 1 && <h3>{snapshot.name(entry.nodeId)}</h3>}
+                                  <ChangedValues steps={pair} labels={[runDiff.baseRun, runDiff.compareRun].map((run, i) => run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run')} />
+                                  {pair.map((item, side) => (item?.error || item?.outputTruncated) && (
+                                    <div key={side}>
+                                      <strong>{side ? 'Other run' : 'This run'}</strong>
+                                      {item.error && <p className="studio-test-error">{stoppedBecause(item.error, item.status)}</p>}
+                                      {item.outputTruncated && <p>Only part of the output is available.</p>}
+                                    </div>
+                                  ))}
+                        </div>;
+                      })}
+                    </div>
+                    <Button aria-controls="comparison-details" aria-expanded={showComparisonDetails}
+                      onClick={() => setShowComparisonDetails(open => !open)}>More</Button>
                     <div id="comparison-details" hidden={!showComparisonDetails}>
                     {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
                       const pair = [entry.baseStep, entry.compareStep];
@@ -1120,7 +1128,7 @@ export function RunInspector({
                         </strong>
                       </span>
                       <span className="studio-step-meta">
-                        <StatusMark tone={runState(entry).tone}>{stepState(entry.status)}</StatusMark>
+                        <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
                       </span>
                       <span className="studio-step-meta">
                         {entry.durationMs != null ? durationText(entry.durationMs) : '—'}
@@ -1139,7 +1147,9 @@ export function RunInspector({
                 <span className="studio-step-name">
                   <span>{steps.length + index + 1}</span>
                   <span className="studio-small-icon"><StepIcon visual={classifyFlowStep('node', node, false)} nodeType={node.type} /></span>
-                  <strong>{snapshot.name(node.id)}</strong>
+                  <strong>{snapshot.name(node.id)}
+                    <span className="block font-normal studio-muted">{describeFlowStep('node', node).subtitle || classifyFlowStep('node', node, false).subtitle}</span>
+                  </strong>
                 </span>
                 <span className="studio-step-meta"><StatusMark tone="neutral">
                   {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
@@ -1155,6 +1165,9 @@ export function RunInspector({
         <section className="studio-inspector-section" aria-label="Selected step details">
           <div className="studio-field-heading">
             <h3>{snapshot.name(step.nodeId)}</h3>
+            {canReplay && runVerified && activeRun?.awaitingApproval && !isRecordedRun && (
+              <Button disabled title="This run is waiting for approval.">Run again from here</Button>
+            )}
             {canReplay && isRecordedRun && (
               <Button
                 type="button"
@@ -1313,7 +1326,7 @@ export function RunInspector({
               </button>
             </div>
             </ProvenanceDrawer>
-            {proof === activeRun.id && <ProvenanceDrawer loadProvenance={dataSource.loadRunRecord} key={proof} open runId={proof} onClose={() => setProof('')} />}
+            {proof === activeRun.id && <ProvenanceDrawer stepTitle={snapshot.name} awaitingApproval={activeRun.awaitingApproval} loadProvenance={dataSource.loadRunRecord} key={proof} open runId={proof} onClose={() => setProof('')} />}
         </section>
       )}
     </aside>

@@ -250,7 +250,7 @@ export function PinDataPanel({
         )}
       {dataSource.uploadBlob && <p className="studio-help">Files must be between 1 byte and 5 MiB.</p>}
       {error && (
-        <p className="text-ds-danger" role="alert">
+        <p className="text-ds-danger text-[13px] leading-[18px]" role="alert">
           {error}
         </p>
       )}

@@ -19,12 +19,13 @@ export function usePhoneLayout() {
 
 type ListProps = {
   flow: StudioFlow;
+  changedSteps?: ReadonlySet<string>;
   onSelect: (id: string) => void;
   validation?: ValidationSummary;
   pendingChannelId?: string | undefined;
 } & Partial<Omit<Parameters<typeof buildCanvasPathView>[0], 'flow'>>;
 
-export function StepList({ flow, onSelect, validation, pendingChannelId, steps = [], highlightPath = false, runStatus, errorSummary }: ListProps) {
+export function StepList({ flow, changedSteps, onSelect, validation, pendingChannelId, steps = [], highlightPath = false, runStatus, errorSummary }: ListProps) {
   const path = buildCanvasPathView({ flow, steps, highlightPath, runStatus, errorSummary });
   return <ol className="studio-step-list" aria-label="Automation steps">
     {[flow.trigger, ...flow.nodes].map(node => {
@@ -39,6 +40,7 @@ export function StepList({ flow, onSelect, validation, pendingChannelId, steps =
         runStatus: step?.status, pathState,
         errorCount: findings.filter(item => item.severity === 'error').length,
         warningCount: findings.filter(item => item.severity === 'warning').length,
+        versionChanged: changedSteps?.has(node.id),
         disabled: isStepDisabled(node), pinned: Object.hasOwn(flow.pinData ?? {}, node.id),
         runMode: node.runMode, nodeType: node.type,
       });
@@ -47,7 +49,7 @@ export function StepList({ flow, onSelect, validation, pendingChannelId, steps =
         : words.subtitle;
       return <li key={node.id}>
         <button type="button" onClick={() => onSelect(node.id)}>
-          <span className="studio-small-icon"><StepIcon visual={visual} nodeType={node.type} /></span>
+          <span data-shape={visual.shape} data-channel={visual.channel} data-changed={changedSteps?.has(node.id)} className="studio-small-icon"><StepIcon visual={visual} nodeType={node.type} /></span>
           <span><strong>{words.title}</strong><span className="studio-muted">{paths}</span>{state && <StepStatePill state={state} />}</span>
         </button>
       </li>;

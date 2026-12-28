@@ -410,7 +410,7 @@ describe('field list and preview', () => {
       value: leaf('trigger.properties.total', 5),
       fields: buildConditionFields(paths, 'branch'),
     });
-    expect(menuLabels()).toContain('is greater than or equal to');
+    expect(menuLabels()).toContain('Is greater than or equal to');
     expect(menuLabels()).not.toContain('starts with');
   });
 

@@ -94,6 +94,7 @@ interface FlowCanvasProps {
   onShowDiagram?: () => void;
   highlightPath?: boolean;
   pendingChannelId?: string | undefined;
+  changedSteps?: ReadonlySet<string>;
   diffByNode?: ReadonlyMap<string, RunStepDiffKind>;
   runStatus?: string | undefined;
   runErrorSummary?: string | undefined;
@@ -441,6 +442,7 @@ function CanvasControls({
   numbersHint?: string | undefined;
   onToggleNumbers?: (() => void) | undefined;
 }) {
+  const nextDirection = DIRECTION_CHOICES.find(choice => choice.direction !== direction)!;
   const { zoomIn, zoomOut, zoomTo } = useReactFlow();
   const { zoom } = useViewport();
   return (
@@ -496,19 +498,10 @@ function CanvasControls({
       </div>
         </details>
         {onSwitchDirection &&
-          DIRECTION_CHOICES.map(choice => choice.direction !== direction && (
-            <button
-              key={choice.direction}
-              type="button"
-              className={`studio-canvas-control studio-direction-button${choice.direction === direction ? ' is-active' : ''}`}
-              aria-label={choice.label}
-              title={choice.label}
-              aria-pressed={choice.direction === direction}
-              onClick={() => onSwitchDirection(choice.direction)}
-            >
-              {choice.label}
-            </button>
-          ))}
+          <button type="button" className="studio-canvas-control"
+            onClick={() => onSwitchDirection(nextDirection.direction)}>
+            {nextDirection.label}
+          </button>}
       </div>
     </div>
   );
@@ -595,6 +588,7 @@ function CanvasInner({
   onShowDiagram,
   highlightPath = true,
   pendingChannelId,
+  changedSteps,
   diffByNode,
   runStatus,
   runErrorSummary,
@@ -710,6 +704,7 @@ function CanvasInner({
                 errorCount,
                 warningCount,
                 disabled: isStepDisabled(node.data.definition),
+                versionChanged: changedSteps?.has(node.id),
                 diffKind: diffByNode?.get(node.id),
                 pinned: isPinned,
                 runMode: node.data.definition.runMode,
@@ -737,6 +732,7 @@ function CanvasInner({
             ...node.data,
             direction,
             isTerminal,
+            versionChanged: changedSteps?.has(node.id) ?? false,
             pendingChannel: node.id === pendingChannelId,
             errorCount,
             warningCount,
@@ -767,7 +763,7 @@ function CanvasInner({
         };
       });
     });
-  }, [converted, flow, validation, pathView, pendingChannelId, diffByNode, selectedNodeId, direction, numbers, elapsedLabels, handleOpenStart, setNodes, setEdges]);
+  }, [converted, flow, validation, pathView, pendingChannelId, changedSteps, diffByNode, selectedNodeId, direction, numbers, elapsedLabels, handleOpenStart, setNodes, setEdges]);
 
   const renderedDirection = (nodes.find(node => node.data.kind !== 'note')?.data as { direction?: string } | undefined)?.direction;
   const stepIdsKey = nodes.filter(node => node.data.kind !== 'note').map(node => node.id).join('\n');

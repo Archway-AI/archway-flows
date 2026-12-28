@@ -3,7 +3,7 @@
 import { EditorSelect } from './EditorSelect';
 import { Checkbox, Button } from '@archwayai/ui/ui';
 
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { handleTablistKeyDown } from '../lib/tabs';
 import {
@@ -260,16 +260,6 @@ export function TriggerTesterModal({
 
             </div>
           </div>
-          <button
-            ref={closeButtonRef}
-            type="button"
-            className="studio-icon-button"
-            aria-label="Close trigger tester"
-            disabled={busy || pinning}
-            onClick={onClose}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
         </div>
 
         <div className="studio-modal-body">
@@ -364,7 +354,7 @@ export function TriggerTesterModal({
                   </div>
                 </div>
                 <label className="studio-field">
-                  <span className="studio-field-label">Sample event data</span>
+                  <span className="studio-field-label">Example event data</span>
                   <textarea
                     className="studio-textarea mono"
                     rows={7}
@@ -505,7 +495,7 @@ export function TriggerTesterModal({
                   </label>
                 </div>
                 <label className="studio-field">
-                  <span className="studio-field-label">Sample item data</span>
+                  <span className="studio-field-label">Example item data</span>
                   <textarea
                     className="studio-textarea mono"
                     rows={7}
@@ -520,7 +510,7 @@ export function TriggerTesterModal({
 
             {mode === 'manual' && (
               <label className="studio-field">
-                <span className="studio-field-label">Sample start data</span>
+                <span className="studio-field-label">Example start data</span>
                 <textarea
                   className="studio-textarea mono"
                   rows={8}
@@ -556,7 +546,7 @@ export function TriggerTesterModal({
         </div>
 
         <div className="studio-modal-footer">
-          <button type="button" className="studio-button" disabled={busy || pinning} onClick={onClose}>
+          <button ref={closeButtonRef} type="button" className="studio-button" disabled={busy || pinning} onClick={onClose}>
             Cancel
           </button>
           <div className="studio-toolbar-group">

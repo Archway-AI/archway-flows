@@ -433,6 +433,7 @@ describe('Wave 5A slice 1 state pill', () => {
     const stepRules = css.slice(css.indexOf('.studio-flow-node {'), css.indexOf('.studio-note {'));
     const dashed = [...stepRules.matchAll(/([^{}]+)\{[^}]*(?:dashed|dasharray)[^}]*\}/g)].map(match => match[1]!.trim());
     expect(dashed).toEqual([
+      '.studio-step-list [data-changed="true"]',
       '.studio-flow-node.is-version-changed .studio-node-tile',
       '.studio-flow-node.is-shape-check.is-version-changed .studio-check-shape',
     ]);

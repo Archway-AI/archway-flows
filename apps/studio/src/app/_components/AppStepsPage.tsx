@@ -136,6 +136,8 @@ function AppRow({
   const frame = useFlowsFrame();
   const [chosen, setChosen] = useState<{ view: string; open: boolean }>();
   const [expanded, setExpanded] = useState(false);
+  const [operation, setOperation] = useState('');
+  const selected = app.hits.find(step => step.id === operation) ?? app.hits[0];
   const canExpand = !filtering && STEP_KINDS.some(({ kind }) => app.hits.filter(step => step.kind === kind).length > 3);
   const open = chosen?.view === view ? chosen.open : startsOpen;
   const status = appStatus(app.slug, frame?.consoleState);
@@ -143,27 +145,35 @@ function AppRow({
 
   return (
     <li className="studio-steps-app">
-      <h2>
-        <button
-          type="button"
-          className="studio-steps-row"
-          aria-expanded={open}
-          aria-controls={open ? bodyId : undefined}
-          onClick={() => setChosen({ view, open: !open })}
-        >
-          <ServiceIcon slug={app.slug} />
-          <span className="studio-steps-title">
-            <span className="studio-steps-name">{app.name}</span>
-            <span className="studio-steps-counts">{stepSummary(app.steps)}</span>
-          </span>
-          {status && (
-            <span className="studio-steps-state">
-              <StatusMark tone={status.on ? 'ok' : 'neutral'}>{status.words}</StatusMark>
+      <div className="flex items-center">
+        <h2 className="min-w-0 flex-1">
+          <button
+            type="button"
+            className="studio-steps-row"
+            aria-expanded={open}
+            aria-controls={open ? bodyId : undefined}
+            onClick={() => setChosen({ view, open: !open })}
+          >
+            <ServiceIcon slug={app.slug} />
+            <span className="studio-steps-title">
+              <span className="studio-steps-name">{app.name}</span>
+              <span className="studio-steps-counts">{stepSummary(app.steps)}</span>
             </span>
-          )}
-          <ChevronDown className="studio-steps-chevron" size={16} aria-hidden="true" />
-        </button>
-      </h2>
+            {status && (
+              <span className="studio-steps-state">
+                <StatusMark tone={status.on ? 'ok' : 'neutral'}>{status.words}</StatusMark>
+              </span>
+            )}
+            {!(open && canExpand) && <ChevronDown className="studio-steps-chevron" size={16} aria-hidden="true" />}
+          </button>
+        </h2>
+        {open && canExpand && (
+          <button type="button" className="studio-steps-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? 'Show fewer steps' : `Show all ${app.hits.length} steps`}
+            <ChevronDown size={14} aria-hidden />
+          </button>
+        )}
+      </div>
       {open && (
         <div id={bodyId} className="studio-steps-body">
           <div className="studio-steps-bar">
@@ -176,11 +186,6 @@ function AppRow({
               <a className="studio-steps-link" href={`${frame.consoleUrl}/apps`}>
                 Turn on {app.name} in Console
               </a>
-            )}
-            {canExpand && (
-              <Button size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-                {expanded ? 'Show fewer steps' : `Show all ${app.hits.length} steps`}
-              </Button>
             )}
           </div>
           {STEP_KINDS.map(({ kind, heading }) => {
@@ -195,13 +200,24 @@ function AppRow({
                     <li key={step.id}>
                       <span>{step.name}</span>
                       {step.text && <p>{step.text}</p>}
-                      {developers && <DeveloperFacts step={step} />}
                     </li>
                   ))}
                 </ul>
               </section>
             ) : null;
           })}
+          {developers && selected && (
+            <details>
+              <summary>For developers</summary>
+              <label className="studio-field">
+                <span>Step</span>
+                <select className="studio-input" value={selected.id} onChange={event => setOperation(event.target.value)}>
+                  {app.hits.map(step => <option key={step.id} value={step.id}>{step.name}</option>)}
+                </select>
+              </label>
+              <DeveloperFacts key={selected.id} step={selected} />
+            </details>
+          )}
         </div>
       )}
     </li>
@@ -225,10 +241,6 @@ function DeveloperFacts({ step }: { step: AppStep }) {
     <div className="studio-steps-dev">
       <dl>
         <div>
-          <dt>ID</dt>
-          <dd className="mono">{step.id}</dd>
-        </div>
-        <div>
           <dt>{operationLabel}</dt>
           <dd>{step.operation}</dd>
         </div>
@@ -238,17 +250,16 @@ function DeveloperFacts({ step }: { step: AppStep }) {
           <div><dt>Effect</dt><dd>{step.tool.sideEffects === 'none' ? 'Read only' :
             step.tool.sideEffects === 'idempotent' ? 'Repeating the request has the same effect' : 'Each request can write again'}</dd></div>
         </>}
-        {step.schemaHash && (
-          <div>
-            <dt>Schema hash</dt>
-            <dd className="mono" title={step.schemaHash}>
-              {step.schemaHash.slice(0, 23)}…
-            </dd>
-          </div>
-        )}
       </dl>
       {step.tool && <CopyButton label={`Copy operation ID of ${step.name}`} text="Copy operation ID" value={step.operation} />}
-      <CopyButton label={`Copy ${copied} of ${step.name}`} value={step.schemaHash ?? step.operation} />
+      <details>
+        <summary>Identifiers</summary>
+        <dl>
+          <div><dt>ID</dt><dd className="mono">{step.id}</dd></div>
+          {step.schemaHash && <div><dt>Schema hash</dt><dd className="mono">{step.schemaHash}</dd></div>}
+        </dl>
+        <CopyButton label={`Copy ${copied} of ${step.name}`} text={`Copy ${copied}`} value={step.schemaHash ?? step.operation} />
+      </details>
     </div>
   );
 }

@@ -45,6 +45,7 @@ interface SchemaFormProps {
   hideLabel?: boolean;
   disabled?: boolean;
   required?: boolean;
+  inlineEditor?: boolean;
   allowExpressions?: boolean;
   mapInEditor?: boolean;
   expressionPaths?: readonly UpstreamPath[];
@@ -67,6 +68,7 @@ export function SchemaForm({
   hideLabel,
   disabled,
   required,
+  inlineEditor,
   allowExpressions = true,
   mapInEditor = false,
   expressionPaths,
@@ -150,7 +152,7 @@ export function SchemaForm({
       );
   const editor = <div ref={controls} className="studio-field">
         {mapInEditor && <>{mapButton}{mapper}</>}
-        <span className={missingStep ? 'studio-sr-only' : undefined}>{name}</span>
+        <span className={missingStep || inlineEditor ? 'studio-sr-only' : undefined}>{name}</span>
         {allowExpressions && <div className="studio-toolbar-group studio-value-mode">
           <button type="button" className="studio-button" disabled={disabled} aria-pressed={mode === 'literal'} onClick={switchToLiteral}>{missingStep ? 'Fixed value' : 'Literal'}</button>
           <button type="button" className="studio-button" disabled={disabled} aria-pressed={mode === 'expr'} onClick={switchToExpr}>{missingStep ? 'Calculation' : 'Expression'}</button>
@@ -209,7 +211,7 @@ export function SchemaForm({
       )}
       {sourceTarget && missingStep ? createPortal(sourceDetails, sourceTarget) : sourceDetails}
       {issue && mode !== 'expr' && <p className="studio-error" role="alert">{issue}</p>}
-      {allowExpressions || expression ? target ? createPortal(editor, target) :
+      {allowExpressions || expression ? inlineEditor ? editor : target ? createPortal(editor, target) :
         <Disclosure summary={missingStep ? 'For developers' : 'Expression editor'}>{editor}</Disclosure> : null}
       {mode === 'expr' ? null : schema.enum ? (
         <EditorSelect

@@ -87,7 +87,7 @@ export function SubflowFields({ node, detailsTarget, parent, dataSource, disable
     </p>}
   </>;
   return detailsTarget && selected === slug && saved && pin && !unknownPin && versions
-    ? <><p className="flex justify-between text-[13px]"><span className="studio-muted">Run</span>{saved.title}</p>
+    ? <><p className="studio-subflow-fact flex justify-between text-[13px]"><span className="studio-muted">Run</span>{saved.title}</p>
         {createPortal(fields, detailsTarget)}</>
     : fields;
 }

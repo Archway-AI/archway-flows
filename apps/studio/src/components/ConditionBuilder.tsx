@@ -419,7 +419,7 @@ function ConditionRow({
           onValueChange={selected => onEdit({ kind: 'op', op: selected as OperatorKey })}
           options={[
             ...operators.map(key => (
-            { value: key, label: OPERATOR_LABELS[key] }
+            { value: key, label: key === 'gte' ? 'Is greater than or equal to' : OPERATOR_LABELS[key] }
           )),
           ]}
         />

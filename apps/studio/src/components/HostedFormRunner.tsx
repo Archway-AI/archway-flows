@@ -5,7 +5,7 @@ import { SlowRetry } from './SlowRetry';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createWave5bClient, type PublicLoad } from '../lib/wave5b-api';
 import { submitFormFlow } from '../lib/wave5b-controllers';
-import { FORM_SIGNATURE_REQUIRED_MESSAGE, SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
+import { FORM_EXPIRED_MESSAGE, FORM_SIGNATURE_REQUIRED_MESSAGE, SUCCESS_MESSAGE, UNAVAILABLE_MESSAGE, buildSubmission, createAttemptTracker, ensureCsrfToken, initialFormValues, type FormValues, type PublicFormField, type PublicFormMeta } from '../lib/wave5b-forms';
 import '../wave5b.css';
 import { EditorSelect } from './EditorSelect';
 import { PublicBrandHeader } from './PublicBrandHeader';
@@ -112,6 +112,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
   const [loadAttempt, setLoadAttempt] = useState(0);
   const attempts = useRef(createAttemptTracker());
   const confirmationRef = useRef<HTMLHeadingElement | null>(null);
+  const expired = failure === FORM_EXPIRED_MESSAGE;
   const failureRef = useRef<HTMLParagraphElement | null>(null);
 
   useEffect(() => {
@@ -129,7 +130,10 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
     const read = new AbortController();
     void api.loadPublicForm(token, read.signal).then(result => {
       if (read.signal.aborted) return;
-      if (result.status === 'ready') setValues(initialFormValues(result.meta.fields));
+      if (result.status === 'ready') {
+        setValues(initialFormValues(result.meta.fields));
+        setFailure(null);
+      }
       setLoad(result);
     });
     return () => read.abort();
@@ -145,6 +149,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
       <main className="w5b-public" aria-busy="true">
         <h1 className="w5b-title">Form</h1>
         <p className="w5b-muted" role="status">Loading form…</p>
+        <div className="w5b-placeholder" aria-hidden="true"><span /><span /><span /></div>
         <SlowRetry publicPage retry={retry} />
       </main>
     );
@@ -186,7 +191,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (submitting) return;
+    if (submitting || expired) return;
     setSubmitting(true);
     setFailure(null);
     const outcome = await submitFormFlow(api, token, meta.fields, values, attempts.current.idFor(JSON.stringify(buildSubmission(meta.fields, values))));
@@ -243,7 +248,7 @@ export function HostedFormRunner({ token, initialLoad, initialSubmitted, client 
               {failure}
             </p>
           )}
-          <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting}>
+          <button type="submit" className="w5b-button w5b-button-customer" disabled={submitting || expired}>
             {submitting ? 'Sending…' : meta.submitLabel}
           </button>
         </form>

@@ -78,8 +78,8 @@ const anomaly: TriggerAnomalyReport = {
   windowDays: 30,
 };
 
-describe('Numbers toggle', () => {
-  it('turns metrics on and off and survives localStorage throwing', async () => {
+describe('Canvas controls', () => {
+  async function renderCanvas() {
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
       get() {
@@ -89,6 +89,7 @@ describe('Numbers toggle', () => {
     const flow = {
       schema: 'flows/v1',
       slug: 'dom-flow',
+      ui: { direction: 'down' },
       title: 'Dom flow',
       trigger: { id: 'start', type: 'connections_event', eventName: 'order.created' },
       nodes: [{ id: 'a', type: 'noop', title: 'Tag order' }],
@@ -114,13 +115,46 @@ describe('Numbers toggle', () => {
       fetchFlowAnalytics,
     } as unknown as StudioDataSource;
     const host = await render(<FlowsStudioWorkspace initialFlow={flow} dataSource={dataSource} initialQuery={{ mode: 'edit' } as never} />);
+    return { host, fetchFlowAnalytics };
+  }
+
+  it('keeps Numbers and Add step in the zoom menu before the direction switch', async () => {
+    const { host } = await renderCanvas();
+    const toolbar = host.querySelector('[role="toolbar"][aria-label="Canvas controls"]')!;
+    const menu = toolbar.querySelector('details')!;
+    const zoom = menu.querySelector('summary')!;
+    expect(zoom.textContent).toMatch(/^\d+%$/);
+    await click(zoom);
+    expect(menu.open).toBe(true);
+    const labels = (scope: Element) => Array.from(scope.querySelectorAll('button, summary'),
+      control => control.getAttribute('aria-label') ?? control.textContent?.trim());
+    const options = ['Zoom out', `Zoom ${zoom.textContent}, show at 100%`, 'Zoom in', 'Numbers', 'Add step'];
+    expect(labels(menu)).toEqual([zoom.textContent, ...options]);
+    expect(labels(toolbar)).toEqual(['Fit', zoom.textContent, ...options, 'Left to right']);
+    await click(zoom);
+    expect(menu.open).toBe(false);
+
+    const canvas = toolbar.closest('[data-direction]')!;
+    expect(canvas.getAttribute('data-direction')).toBe('down');
+    await click(byText(toolbar, 'Left to right'));
+    expect(canvas.getAttribute('data-direction')).toBe('right');
+    expect(labels(toolbar).at(-1)).toBe('Top to bottom');
+    await click(byText(toolbar, 'Top to bottom'));
+    expect(canvas.getAttribute('data-direction')).toBe('down');
+    expect(labels(toolbar).at(-1)).toBe('Left to right');
+  });
+
+  it('turns metrics on and off and survives localStorage throwing', async () => {
+    const { host, fetchFlowAnalytics } = await renderCanvas();
     const numbers = byText(host, 'Numbers');
     expect(numbers.getAttribute('aria-pressed')).toBe('false');
     await click(numbers);
     expect(byText(host, 'Numbers').getAttribute('aria-pressed')).toBe('true');
+    expect(byText(host, 'Numbers').classList.contains('is-active')).toBe(true);
     expect(fetchFlowAnalytics).toHaveBeenCalledTimes(1);
     await click(byText(host, 'Numbers'));
     expect(byText(host, 'Numbers').getAttribute('aria-pressed')).toBe('false');
+    expect(byText(host, 'Numbers').classList.contains('is-active')).toBe(false);
     expect(host.querySelector('.studio-canvas-controls')).not.toBeNull();
   });
 });
