@@ -102,30 +102,30 @@ export async function applyControlPlaneSchema(adminPool: Pool, options: { appRol
       const match = /^CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i.exec(stmt);
       const indexName = match?.[1];
       if (indexName) {
-        const pre = await client.query<{ indisvalid: boolean }>(
-          `SELECT i.indisvalid
+        const pre = await client.query<{ indisvalid: boolean; indisready: boolean }>(
+          `SELECT i.indisvalid, i.indisready
            FROM pg_catalog.pg_class c
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
            JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
            WHERE n.nspname = 'public' AND c.relname = $1`,
           [indexName],
         );
-        if (pre.rows.length > 0 && pre.rows.some((r) => r.indisvalid === false)) {
+        if (pre.rows.length > 0 && pre.rows.some((r) => r.indisvalid === false || r.indisready === false)) {
           await client.query(`DROP INDEX CONCURRENTLY IF EXISTS public."${indexName}"`);
         }
       }
       await client.query(stmt);
       if (indexName) {
-        const post = await client.query<{ indisvalid: boolean }>(
-          `SELECT i.indisvalid
+        const post = await client.query<{ indisvalid: boolean; indisready: boolean }>(
+          `SELECT i.indisvalid, i.indisready
            FROM pg_catalog.pg_class c
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
            JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
            WHERE n.nspname = 'public' AND c.relname = $1`,
           [indexName],
         );
-        if (post.rows.length !== 1 || post.rows[0]?.indisvalid !== true) {
-          throw new Error(`Concurrent index ${indexName} missing or invalid after creation`);
+        if (post.rows.length !== 1 || (post.rows[0]?.indisvalid !== true || post.rows[0]?.indisready !== true)) {
+          throw new Error(`Concurrent index ${indexName} missing, invalid, or not ready after creation`);
         }
         verifiedIndexes.add(indexName);
       }

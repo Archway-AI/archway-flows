@@ -41,10 +41,10 @@ Three tables (`fl_flow_versions`, `fl_config_revisions`, and `fl_audit_log`) are
 - **Bootstrap-overwrite protection:** Both `sql/0001_init.sql` and `sql/0003_phase4_quotas_audit.sql` recognize the canonical `(SELECT public.archway_org_id())` policy expression (under both default and restricted `search_path`), so re-running full bootstrap or replaying legacy scripts never downgrades canonical policies back to raw `current_setting(...)` or acquires unnecessary `ACCESS EXCLUSIVE` policy locks.
 - Application code scopes every transaction through `withOrgTx()` (`packages/db/src/index.ts`), validating `orgId` against `^[A-Za-z0-9_-]{1,128}$` before issuing transaction-local `SELECT set_config('app.org_id', $1, true)`. Unscoped queries return zero rows and writes fail with RLS errors.
 - **Narrow `SECURITY DEFINER` lookup & RPCs:** `fl_lookup_subscription_by_token_hash(text)` resolves an inbound webhook token hash to `(org_id, flow_id, subscription_id)` without exposing other tenants' rows. Quota RPCs (`fl_consume_run_quota`, `fl_record_step_usage`) verify `current_setting('app.org_id', true) = p_org_id` inside the database.
-- **Search-path & `TEMP` hardening (`0010_harden_definer_search_path_and_temp.sql`, `0012_rls_org_helper.sql`):** All five control-plane functions (`fl_lookup_subscription_by_token_hash`, `fl_reject_immutable_change`, `fl_consume_run_quota`, `fl_record_step_usage`, and `archway_org_id`) pin `SET search_path = pg_catalog, pg_temp`, revoke `EXECUTE` from `PUBLIC`, and revoke `TEMPORARY` on the database from both `PUBLIC` and `flows_app`. `scripts/check-invariants.mjs`, `packages/db/test/rls.test.ts`, and `packages/db/src/__tests__/pg-contract-gate.test.ts` fail CI if any function or policy drifts.
+- **Search-path & `TEMP` hardening (`0010_harden_definer_search_path_and_temp.sql`, `0012_rls_org_helper.sql`):** All five control-plane functions (`fl_lookup_subscription_by_token_hash`, `fl_reject_immutable_change`, `fl_consume_run_quota`, `fl_record_step_usage`, and `archway_org_id`) pin `SET search_path = pg_catalog, pg_temp`. The four callable functions deny `PUBLIC` execution; the invoker trigger retains its default PUBLIC execution grant. Setup revokes `TEMPORARY` on the database from both `PUBLIC` and `flows_app`. `scripts/check-invariants.mjs`, `packages/db/test/rls.test.ts`, and `packages/db/src/__tests__/pg-contract-gate.test.ts` fail CI if any function or policy drifts.
 
 ### 4. Least-Privilege Role Separation
-- **`sql/setup-app-role.sql` (`flows_app`):** Provisions a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` role with no role inheritance and no table ownership. Refreshes column-level and table-level grants idempotently and restricts `EXECUTE` on control-plane RPCs and `public.archway_org_id()` strictly to `flows_app`. `assertNonPrivilegedRuntimeRole()` verifies role attributes, append-only revocations, quota RPCs, and `public.archway_org_id()` `EXECUTE` privilege at startup.
+- **`sql/setup-app-role.sql` (`flows_app`):** Provisions a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` role with no memberships and no table ownership. Refreshes column-level and table-level grants idempotently and restricts `EXECUTE` on control-plane RPCs and `public.archway_org_id()` strictly to `flows_app`. `assertNonPrivilegedRuntimeRole()` verifies role attributes, append-only revocations, quota RPCs, and `public.archway_org_id()` `EXECUTE` privilege at startup.
 - **`sql/setup-backup-role.sql` (`flows_backup`):** Provisions a dedicated `NOSUPERUSER BYPASSRLS` backup role configured with `default_transaction_read_only = on` and `pg_read_all_data` for consistent cross-tenant `pg_dump` backups across `FORCE RLS` tables.
 
 ### 5. Unified Transactional / Concurrent Migration Manifest & Verified `sql/schema.sql`
@@ -74,3 +74,24 @@ pnpm db:schema:check
 ```
 
 `packages/db/test/schema-snapshot.test.ts` and `packages/db/src/__tests__/pg-contract-gate.test.ts` run automatically on PostgreSQL 18 in CI (`typescript-postgres-and-studio` job with `FLOWS_REQUIRE_PG=1`) to enforce **zero schema drift**, **100% `COMMENT ON TABLE` coverage**, and the **live PG18 RLS & contract gate**.
+
+## Privilege manifest and timing
+
+`sql/privileges.json` records the PostgreSQL 18 ownership and privilege catalog after both migration phases and role setup. Build `@archwayai/flows-db` first, then use an isolated PostgreSQL 18 admin connection in `FLOWS_TEST_DATABASE_URL`:
+
+```sh
+pnpm db:privileges:write  # regenerate the reviewed baseline
+pnpm db:privileges:check  # compare without writing
+```
+
+The database-only bootstrap took **0.358 seconds** on 2026-12-27 at base revision `28e05c8121947451d867864161a15ed26a507130`. This was one monotonic `performance.now()` measurement around `applyControlPlaneSchema` on a newly created empty database, including role setup and concurrent indexes. Database creation, dependency build, server startup and application smoke were outside the measurement. The local host ran Linux 6.12.117 x86_64, Node 26.14.0 and PostgreSQL 18.7, with a newly initialized local cluster and no network pulls. This is not a full-stack startup measurement.
+
+After `db-init` completes and `flows-api` is ready, run the tenant proof through the API container's configured database connection:
+
+```sh
+timeout 60s docker compose -f compose.quickstart.yml exec -T flows-api node packages/db/runtime-smoke.mjs
+```
+
+The proof creates and deletes uniquely named runtime rows. It checks the login, RLS, tenant isolation, denied writes, and TEMP denial.
+
+Cold and warm Docker Compose full-stack measurements remain open on a Docker host. For each, time `docker compose -f compose.quickstart.yml up --build` through successful readiness and the tenant isolation proof, using an isolated project. Cold runs require empty volumes and uncached images and build layers. Warm runs start stopped services with the same initialized volumes and caches. Record environment, cache, pulls, seed work, failures and raw paired runs, and use new smoke IDs on each run. Do not prune shared caches or volumes.

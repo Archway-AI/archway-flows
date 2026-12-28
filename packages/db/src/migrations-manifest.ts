@@ -151,23 +151,6 @@ export function getConcurrentIndexNames(manifest: MigrationsManifest = loadMigra
   return getConcurrentMigrations(manifest).flatMap((entry) => entry.indexes ?? []);
 }
 
-const SQL_ASSET_URLS: Readonly<Record<string, URL>> = {
-  '0001_init.sql': new URL('../../../sql/0001_init.sql', import.meta.url),
-  '0002_phase1_runtime.sql': new URL('../../../sql/0002_phase1_runtime.sql', import.meta.url),
-  '0003_phase4_quotas_audit.sql': new URL('../../../sql/0003_phase4_quotas_audit.sql', import.meta.url),
-  '0004_perf_quota_rpcs.sql': new URL('../../../sql/0004_perf_quota_rpcs.sql', import.meta.url),
-  '0005_agent_ops_quota_reap_ids.sql': new URL('../../../sql/0005_agent_ops_quota_reap_ids.sql', import.meta.url),
-  '0006_agent_callback_indexes.sql': new URL('../../../sql/0006_agent_callback_indexes.sql', import.meta.url),
-  '0007_replay_audit_index.sql': new URL('../../../sql/0007_replay_audit_index.sql', import.meta.url),
-  '0008_run_list_indexes.sql': new URL('../../../sql/0008_run_list_indexes.sql', import.meta.url),
-  '0009_enc_kv_webhook_secret_ref.sql': new URL('../../../sql/0009_enc_kv_webhook_secret_ref.sql', import.meta.url),
-  '0010_harden_definer_search_path_and_temp.sql': new URL('../../../sql/0010_harden_definer_search_path_and_temp.sql', import.meta.url),
-  '0011_table_comments.sql': new URL('../../../sql/0011_table_comments.sql', import.meta.url),
-  '0012_rls_org_helper.sql': new URL('../../../sql/0012_rls_org_helper.sql', import.meta.url),
-  'setup-app-role.sql': new URL('../../../sql/setup-app-role.sql', import.meta.url),
-  'setup-backup-role.sql': new URL('../../../sql/setup-backup-role.sql', import.meta.url),
-};
-
 export async function readSqlAsset(fileName: string, manifest: MigrationsManifest = loadMigrationsManifest()): Promise<string> {
   const allowed = new Set<string>([
     manifest.roleSetup,
@@ -177,9 +160,8 @@ export async function readSqlAsset(fileName: string, manifest: MigrationsManifes
   if (!allowed.has(fileName)) {
     throw new Error(`SQL asset ${fileName} is not declared in sql/migrations.json`);
   }
-  const assetUrl = SQL_ASSET_URLS[fileName];
-  if (!assetUrl) {
-    throw new Error(`SQL asset ${fileName} is missing from SQL_ASSET_URLS in packages/db/src/migrations-manifest.ts`);
+  if (!MIGRATION_FILE_RE.test(fileName) && !ROLE_FILE_RE.test(fileName)) {
+    throw new Error(`Invalid SQL asset filename ${fileName}`);
   }
-  return readFile(assetUrl, 'utf8');
+  return readFile(new URL(fileName, MIGRATIONS_MANIFEST_URL), 'utf8');
 }

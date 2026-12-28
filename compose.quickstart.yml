@@ -107,12 +107,12 @@ services:
         SELECT format('SELECT pg_advisory_lock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent') || E'\n'
           || 'SELECT format(''DROP INDEX CONCURRENTLY IF EXISTS public.%I;'', c.relname) '
           || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
-          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND NOT i.indisvalid' || E'\n'
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND (NOT i.indisvalid OR NOT i.indisready)' || E'\n'
           || E'\\gexec\n'
           || validated_files.include_lines || E'\n'
           || 'SELECT 1 / CASE WHEN COUNT(*) = ' || validated_idx.total || ' THEN 1 ELSE 0 END AS all_concurrent_indexes_valid '
           || 'FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid '
-          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND i.indisvalid;' || E'\n'
+          || 'WHERE n.nspname = ''public'' AND c.relname IN (' || validated_idx.literals || ') AND i.indisvalid AND i.indisready;' || E'\n'
           || format('SELECT pg_advisory_unlock(hashtextextended(%L, 0));', doc.j->'advisoryLocks'->>'concurrent')
         FROM doc, validated_files, validated_idx
         WHERE validated_files.files_ok = 1 AND validated_idx.idx_ok = 1;

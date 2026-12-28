@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+// The catalog reader is plain JavaScript shared with the CLI.
+// @ts-expect-error No TypeScript declaration is needed for this repository-local script.
+import { readPrivileges, serializePrivileges, comparePrivileges, assertPrivilegePolicy } from '../../../../scripts/db-privileges.mjs';
 import { test } from 'node:test';
 import type { Pool, PoolClient } from 'pg';
 import {
@@ -177,7 +181,94 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     scratchAdminPool = createPool(scratchAdminUrl.toString(), { max: 4 });
     scratchAdminPool.on('error', () => {});
 
+    const ownerRole = (await scratchAdminPool.query<{ owner: string }>('SELECT current_user AS owner')).rows[0]!.owner;
     await applyControlPlaneSchema(scratchAdminPool, { appRole, appPassword });
+    const expectedManifest = JSON.parse(await readFile(new URL('../../../../sql/privileges.json', import.meta.url), 'utf8'));
+    const snapshot = async (client: PoolClient, role = appRole) => readPrivileges(client, { appRole: role, ownerRole });
+    const checkManifest = async (pool: Pool, role = appRole) => {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const actual = await snapshot(client, role);
+        assertPrivilegePolicy(actual);
+        assert.deepEqual(comparePrivileges(actual, expectedManifest), [], 'privilege manifest must match baseline');
+        await client.query('COMMIT');
+        return serializePrivileges(actual);
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+    };
+    const freshManifest = await checkManifest(scratchAdminPool);
+
+    // Compare a second independent install, not just a replay of the same database.
+    const secondDb = `flows_gate_second_${suffix}`;
+    const secondRole = `flows_gate_second_app_${suffix}`;
+    let secondPool: Pool | undefined;
+    let secondCreated = false;
+    try {
+      await serverPool.query(`CREATE DATABASE ${secondDb}`);
+      secondCreated = true;
+      const secondUrl = new URL(ADMIN_URL);
+      secondUrl.pathname = `/${secondDb}`;
+      secondPool = createPool(secondUrl.toString(), { max: 2 });
+      await applyControlPlaneSchema(secondPool, { appRole: secondRole, appPassword });
+      assert.equal(await checkManifest(secondPool, secondRole), freshManifest, 'fresh installs must be byte-identical');
+    } finally {
+      await secondPool?.end();
+      if (secondCreated) await serverPool.query(`DROP DATABASE IF EXISTS ${secondDb} WITH (FORCE)`);
+      await serverPool.query(`DROP ROLE IF EXISTS ${secondRole}`);
+    }
+
+    // Future objects are made by the same creator and discarded after probing defaults.
+    const probe = await scratchAdminPool.connect();
+    try {
+      await probe.query('BEGIN');
+      await probe.query('CREATE TABLE public.fl_default_probe (id integer)');
+      await probe.query('CREATE SEQUENCE public.fl_default_probe_seq');
+      const rights = await probe.query<{ table_select: boolean; sequence_usage: boolean }>(
+        "SELECT has_table_privilege($1, 'public.fl_default_probe', 'SELECT') AS table_select, has_sequence_privilege($1, 'public.fl_default_probe_seq', 'USAGE') AS sequence_usage", [appRole],
+      );
+      assert.deepEqual(rights.rows[0], { table_select: false, sequence_usage: false });
+      await probe.query('ROLLBACK');
+    } finally {
+      probe.release();
+    }
+    assert.equal(await checkManifest(scratchAdminPool), freshManifest);
+
+    // Each drift is introduced and inspected on the same client, then rolled back.
+    const drifts = [
+      ['owner', `ALTER TABLE public.fl_flows OWNER TO ${appRole}`],
+      ['membership', `GRANT pg_read_all_data TO ${appRole}`],
+      ['TEMP', `GRANT TEMPORARY ON DATABASE ${scratchDb} TO PUBLIC`],
+      ['audit column', `GRANT INSERT (created_at) ON public.fl_audit_log TO ${appRole}`],
+      ['audit table', `GRANT INSERT ON public.fl_audit_log TO ${appRole}`],
+      ['missing grant', `REVOKE UPDATE ON public.fl_flows FROM ${appRole}`],
+      ['default ACL', `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${appRole}`],
+      ['FORCE RLS', 'ALTER TABLE public.fl_flows NO FORCE ROW LEVEL SECURITY'],
+      ['definer path', 'ALTER FUNCTION public.fl_lookup_subscription_by_token_hash(text) SET search_path = public, pg_temp'],
+      ['PUBLIC execute', 'GRANT EXECUTE ON FUNCTION public.fl_lookup_subscription_by_token_hash(text) TO PUBLIC'],
+    ] as const;
+    const driftClient = await scratchAdminPool.connect();
+    try {
+      for (const [name, sql] of drifts) {
+        await driftClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+        try {
+          await driftClient.query(sql);
+          const drift = await snapshot(driftClient);
+          assert.notEqual(serializePrivileges(drift), freshManifest, `${name} must change the manifest`);
+          assert.ok(comparePrivileges(drift, expectedManifest).length > 0, `${name} must be rejected`);
+          assert.throws(() => assertPrivilegePolicy(drift), /Privilege policy:/, `${name} must fail the independent policy`);
+        } finally {
+          await driftClient.query('ROLLBACK');
+        }
+        assert.equal(await checkManifest(scratchAdminPool), freshManifest, `${name} must roll back`);
+      }
+    } finally {
+      driftClient.release();
+    }
 
     const runtimeUrl = new URL(scratchAdminUrl.toString());
     runtimeUrl.username = appRole;
@@ -185,6 +276,18 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     // Pin max: 1 to guarantee single-backend connection reuse across commit, rollback, and savepoints.
     singleBackendPool = createPool(runtimeUrl.toString(), { max: 1, connectionTimeoutMillis: 2000 });
     singleBackendPool.on('error', () => {});
+
+    // Verify the actual login and RLS activation through the runtime connection.
+    const identity = await singleBackendPool.query<{ session_user: string; current_user: string; active: boolean }>(
+      "SELECT session_user, current_user, row_security_active('public.fl_flows') AS active",
+    );
+    assert.deepEqual(identity.rows[0], { session_user: appRole, current_user: appRole, active: true });
+    const freshRuntime = createPool(runtimeUrl.toString(), { max: 1, connectionTimeoutMillis: 2000 });
+    try {
+      await assert.rejects(freshRuntime.query('CREATE TEMP TABLE forbidden_temp (id integer)'), { code: '42501' });
+    } finally {
+      await freshRuntime.end();
+    }
 
     // --- 1. Least-privilege role verification ---
     const roleCheck = await singleBackendPool.query<{
@@ -349,6 +452,31 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     await seedOrg(orgA);
     await seedOrg(orgB);
 
+    // The audit insert grant covers only the approved columns, not created_at or mutation.
+    await withOrgTx(singleBackendPool, orgA, async (c) => {
+      for (const statement of [
+        "INSERT INTO public.fl_audit_log (id, org_id, actor_id, actor_role, action, resource_type, resource_id, summary, metadata_json, created_at) VALUES ('audit_bad', 'org-a', 'gate', 'admin', 'create', 'flow', 'flow_org-a', 'bad', '{}'::jsonb, now())",
+        "UPDATE public.fl_audit_log SET summary = 'bad' WHERE id = 'audit_org-a'",
+        "DELETE FROM public.fl_audit_log WHERE id = 'audit_org-a'",
+      ]) {
+        await c.query('SAVEPOINT audit_denial');
+        await assert.rejects(c.query(statement), { code: '42501' });
+        await c.query('ROLLBACK TO SAVEPOINT audit_denial');
+        await c.query('RELEASE SAVEPOINT audit_denial');
+      }
+    });
+
+    // A committed row is readable by A, and B can read its own row but not change A's.
+    await withOrgTx(singleBackendPool, orgA, async (c) => {
+      assert.deepEqual((await c.query('SELECT id, title FROM public.fl_flows WHERE id = $1', [`flow_${orgA}`])).rows,
+        [{ id: `flow_${orgA}`, title: `Flow ${orgA}` }]);
+    });
+    await withOrgTx(singleBackendPool, orgB, async (c) => {
+      assert.equal((await c.query('SELECT id FROM public.fl_flows WHERE id = $1', [`flow_${orgB}`])).rowCount, 1);
+      assert.equal((await c.query('SELECT id FROM public.fl_flows WHERE id = $1', [`flow_${orgA}`])).rowCount, 0);
+      assert.equal((await c.query("UPDATE public.fl_flows SET title = 'hijacked' WHERE id = $1", [`flow_${orgA}`])).rowCount, 0);
+    });
+
     // Cross-org isolation (SELECT, UPDATE, DELETE, INSERT WITH CHECK)
     await withOrgTx(singleBackendPool, orgA, async (c) => {
       assert.equal((await c.query<{ id: string | null }>('SELECT public.archway_org_id() AS id')).rows[0]?.id, orgA);
@@ -360,7 +488,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
       await c.query('SAVEPOINT sp_cross_insert');
       await assert.rejects(
         c.query("INSERT INTO public.fl_state_kv (org_id, namespace, key, value_json) VALUES ($1, 'gate', 'bad', '{}'::jsonb)", [orgB]),
-        /row-level security/,
+        { code: '42501' },
       );
       await c.query('ROLLBACK TO SAVEPOINT sp_cross_insert');
     });
@@ -373,7 +501,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
       await c.query('SAVEPOINT sp_cross_insert_b');
       await assert.rejects(
         c.query("INSERT INTO public.fl_flows (id, org_id, slug, title) VALUES ('bad_a', $1, 'bad-a', 'Bad')", [orgA]),
-        /row-level security/,
+        { code: '42501' },
       );
       await c.query('ROLLBACK TO SAVEPOINT sp_cross_insert_b');
     });
@@ -391,7 +519,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
         assert.equal((await client.query('SELECT * FROM public.fl_state_kv')).rowCount, 0);
         await assert.rejects(
           client.query("INSERT INTO public.fl_state_kv (org_id, namespace, key, value_json) VALUES ($1, 'gate', 'unscoped', '{}'::jsonb)", [orgA]),
-          /row-level security/,
+          { code: '42501' },
         );
         await client.query('ROLLBACK');
       } finally {
@@ -464,7 +592,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
       await c.query('SAVEPOINT sp_rls_violation');
       await assert.rejects(
         c.query("INSERT INTO public.fl_state_kv (org_id, namespace, key, value_json) VALUES ($1, 'reuse', 'blocked', '{}'::jsonb)", [orgB]),
-        /row-level security/,
+        { code: '42501' },
       );
       await c.query('ROLLBACK TO SAVEPOINT sp_rls_violation');
       await c.query('RELEASE SAVEPOINT sp_rls_violation');
@@ -483,6 +611,7 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     // 5a. Full bootstrap replay via applyControlPlaneSchema
     await applyControlPlaneSchema(scratchAdminPool, { appRole, appPassword });
     await assertCanonicalCatalogPolicies(scratchAdminPool);
+    assert.equal(await checkManifest(scratchAdminPool), freshManifest, 'full bootstrap replay must be byte-identical');
 
     // 5b. Standalone legacy 0001_init.sql + 0003_phase4_quotas_audit.sql replay WITHOUT re-running 0012
     const initSql = await readSqlAsset('0001_init.sql');
@@ -506,6 +635,46 @@ test('PG18 contract gate: catalog invariants, least-privilege isolation, single-
     // Policies must STILL be canonical archway_org_id() with zero downgrade to raw current_setting!
     await assertCanonicalCatalogPolicies(scratchAdminPool);
     await assertNonPrivilegedRuntimeRole(singleBackendPool);
+
+    // The legacy policy replay also restores two unsafe historical paths. Repair them
+    // before comparing the supported installed state.
+    const replayPaths = await scratchAdminPool.query<{ proname: string; proconfig: string[] }>(`
+      SELECT proname, proconfig FROM pg_catalog.pg_proc
+      WHERE oid IN ('public.fl_lookup_subscription_by_token_hash(text)'::regprocedure,
+                    'public.fl_reject_immutable_change()'::regprocedure)
+      ORDER BY proname
+    `);
+    assert.deepEqual(replayPaths.rows, [
+      { proname: 'fl_lookup_subscription_by_token_hash', proconfig: ['search_path=public, pg_temp'] },
+      { proname: 'fl_reject_immutable_change', proconfig: ['search_path=pg_catalog'] },
+    ]);
+    const repair = await scratchAdminPool.connect();
+    try {
+      await repair.query('BEGIN');
+      await repair.query("SELECT set_config('flows.app_role', $1, true), set_config('flows.app_password', $2, true)", [appRole, appPassword]);
+      await repair.query(await readSqlAsset('0010_harden_definer_search_path_and_temp.sql'));
+      await repair.query(await readSqlAsset('0012_rls_org_helper.sql'));
+      await repair.query(setupRoleSql);
+      await repair.query('COMMIT');
+    } catch (error) {
+      await repair.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      repair.release();
+    }
+    const repairedPaths = await scratchAdminPool.query<{ proconfig: string[] }>(`
+      SELECT proconfig FROM pg_catalog.pg_proc
+      WHERE oid IN ('public.fl_lookup_subscription_by_token_hash(text)'::regprocedure,
+                    'public.fl_reject_immutable_change()'::regprocedure)
+    `);
+    assert.deepEqual(repairedPaths.rows.map((row) => row.proconfig), [
+      ['search_path=pg_catalog, pg_temp'], ['search_path=pg_catalog, pg_temp'],
+    ]);
+    assert.equal(await checkManifest(scratchAdminPool), freshManifest, 'hardening after legacy replay must restore manifest');
+    await withOrgTx(singleBackendPool, orgA, async (c) => {
+      assert.deepEqual((await c.query('SELECT title FROM public.fl_flows WHERE id = $1', [`flow_${orgA}`])).rows,
+        [{ title: `Flow ${orgA}` }]);
+    });
 
     // Existing org-a and org-b rows remain intact and strictly isolated after all replays
     const remainingA = await withOrgTx(singleBackendPool, orgA, async (c) => {
