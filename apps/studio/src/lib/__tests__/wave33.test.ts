@@ -75,6 +75,20 @@ describe('Wave 3.3', () => {
     expect(plan.ok).toBe(true);
     if (plan.ok) { expect(plan.operations).toEqual([{ resource: 'flow', action: 'update', slug: first.slug }]); expect(plan.unmanaged).toEqual([{ resource: 'flow', slug: second.slug }]); }
   });
+  it('publishes the exact standalone snapshot even if a newer draft was saved', async () => {
+    const ds = createStandaloneDataSource();
+    const flow = await ds.getFlow('commerce-vip-tier-tag');
+    const first = ds.saveDraftWithVersion!(flow);
+    await ds.saveDraft({ ...flow, title: 'Later draft' });
+    const saved = await first;
+    saved.flow.title = 'Local edit';
+    await ds.publishFlow(flow.slug, saved.versionId);
+    expect(await ds.getFlow(flow.slug)).toEqual(flow);
+    expect(await ds.listVersions!(flow.slug)).toMatchObject([
+      { id: saved.versionId, published: true, definition: flow },
+      { published: false, definition: { title: 'Later draft' } },
+    ]);
+  });
   it('saves, publishes, and rolls back immutable versions', async () => {
     const ds = createStandaloneDataSource(); const flow = await ds.getFlow(templates[0]!.slug);
     await ds.saveDraft(flow); await ds.saveDraft({ ...flow, title: 'Changed' });

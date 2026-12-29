@@ -202,7 +202,10 @@ export class FlowsApiClient {
   }
   getRun(id: string) { return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}`); }
   getRunSteps(id: string) { return this.request<{ steps: ApiRecord[] }>(`/v1/runs/${safeSegment(id, 'runId')}/steps`); }
-  replayRun(id: string, fromNodeId: string, overridePolicy = false) { safeSegment(fromNodeId, 'nodeId'); return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/replay`, 'POST', { fromNodeId, overridePolicy }); }
+  replayRun(id: string, fromNodeId: string, overridePolicy = false, idempotencyKey?: string) {
+    safeSegment(fromNodeId, 'nodeId');
+    return this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/replay`, 'POST', { fromNodeId, overridePolicy, idempotencyKey });
+  }
   listExtensions() { return this.request<{ extensions: ExtensionManifest[] }>('/v1/extensions'); }
   listConnectTools(profile: string, options?: { refresh?: boolean }) {
     const refreshQuery = options?.refresh ? '&refresh=1' : '';
@@ -592,7 +595,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
       return client.streamRun(id, handlers);
     },
-    async replayRun(id, fromNodeId, overridePolicy) { return client.replayRun(id, fromNodeId, overridePolicy); },
+    async replayRun(id, fromNodeId, overridePolicy, idempotencyKey) { return client.replayRun(id, fromNodeId, overridePolicy, idempotencyKey); },
     async simulateFlow(slug, options) {
       if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length) {
         throw new Error('Raw secrets are forbidden in trigger payloads');

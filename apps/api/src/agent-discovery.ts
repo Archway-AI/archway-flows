@@ -569,7 +569,12 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
         get: {
           tags: ['Recipes'],
           security: [...bearerSecurity, { shopifyBridgeSignature: [] }],
-          summary: 'List curated one-click Shopify recipes with install state for the caller organization',
+          summary: 'List installed Shopify recipes and new recipes supported by the connected profile',
+          parameters: [{
+            name: 'connectProfileSlug', in: 'query', required: false,
+            description: 'Bearer only. Signed bridge v1 lists the default profile.',
+            schema: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$', default: 'store-primary' },
+          }],
           responses: {
             ...okJson('Recipe catalog with installed, installedFlowSlug, installedStatus and studioPath per recipe'),
             '401': {

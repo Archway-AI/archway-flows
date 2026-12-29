@@ -4,6 +4,7 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 
 ## Architecture, Operations, and Migration Docs
 
+- [Standalone and paired deployments](docs/ESTATE-COMPATIBILITY.md) explains template availability, Connect profiles and how to verify CRM and Help Desk compatibility.
 - [docs/RFC-PHASE-0.md](docs/RFC-PHASE-0.md) documents the architecture RFC, security invariants, schemas, and phased roadmap.
 - [docs/OPERATIONS-AUTOSCALING.md](docs/OPERATIONS-AUTOSCALING.md) covers production scaling for Temporal worker fleets, shared blob storage, Postgres 18 and PgBouncer sizing, tenant quotas, and disaster recovery.
 - [docs/MIGRATING-FROM-SHOPIFY-FLOW.md](docs/MIGRATING-FROM-SHOPIFY-FLOW.md) maps Shopify Flow triggers, waits, loops, and actions to `archway.flows.definition.v1`.

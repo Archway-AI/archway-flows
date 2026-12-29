@@ -4,6 +4,7 @@ import { readServerFrameContext } from '../../../lib/server-frame';
 export const dynamic = 'force-dynamic';
 
 const ERROR_COPY: Record<string, string> = {
+  organization_mismatch: 'Choose the requested organization in Console and open Automations again.',
   console_denied: 'Archway Console declined the sign-in request.',
   invalid_callback: 'We could not finish signing you in. Start again.',
   expired_sign_in: 'That sign-in took too long. Start again.',
@@ -48,7 +49,7 @@ export default async function SignInPage({
               className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 text-center font-medium"
               href={`/api/auth/sign-in?returnTo=${encodeURIComponent(returnTo)}`}
             >
-              Continue with Archway
+              Sign in with Archway Console
             </a>
             {ctx.consoleUrl && (
               <a className="text-center font-medium text-ds-muted hover:underline" href={ctx.consoleUrl}>

@@ -4,12 +4,13 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 ## Today, 27 December 2026
 
-- Uses `@archwayai/ui` 0.14.0 and wraps the signed-in workspace in `AppFrame` (`apps/studio/src/components/FlowsAppFrame.tsx`).
+- Uses `@archwayai/ui` 0.15.0 and wraps the signed-in workspace in `AppFrame` (`apps/studio/src/components/FlowsAppFrame.tsx`).
 - The title row holds editor checks, testing, draft and publish controls. The run inspector can use the full workspace for the trace and selected step. Outside tools open in a shared side panel.
 - The run list uses regular result words and muted column labels. A failed run opens above the filtered list. Its stop reason and the effect of running again stay visible.
 - The step panel keeps its actions at the foot. Required keys, validation failures and warnings stay visible. Advanced settings keep the full values available under For developers.
 - Empty search shows recent automations from the current frame and actions the user can take. Search results use the shared frame and group matches by kind.
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
+- “Sign in with Archway Console” returns to the requested page. A link for a different organization starts sign-in once. If the organization still differs, the app asks the person to choose it in Console.
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` when Console says nothing, and when running standalone with `console="none"`).
 - Renders flow steps with distinct shapes by role (dark Start, hexagonal Check, round Wait or rule, Action Ledger Approval, purple Campaigns Message, neutral Action tile with `AppIcon` or service badge, and terminal Done/Exit markers).
 - Renders Automations steps as 72 × 72 px icon steps with their words outside the icon (see "Icon steps" below).
@@ -22,13 +23,19 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - App steps shows one row per app with what it can start, look up and do. The words come from `apps/studio/src/lib/plain-steps.ts`; a step without them shows its manifest text. IDs and schema hashes appear only under For developers. An app that is on says `On`, or names the store or the number of stores when that is not all of them. "Not turned on" shows only to owners and admins, because Console's app list leaves store apps out for others.
 - An error says what happened in one sentence. A page from a gateway is never shown as text (`errorMessage` in `apps/studio/src/lib/api-client.ts`).
 - The Runs page shows up to 50 runs, newest first: what started each one, its result in words and what a person can do next. Error codes, IDs and the technical trace stay behind "For developers". "Run again" is offered to owners and admins, and asks first; after the server refuses, focus is on Cancel and "Run again anyway" waits a moment.
-- The server decides which runs wait for approval, and both lists use its answer. The menu counts failed runs and pending approvals in the newest 50, excluding tests. A lost replay response closes the question, refreshes the list and warns before another attempt. The worker ignores the editor’s on/off switch on ordinary and repeated runs.
+- The server decides which runs wait for approval, and both lists use its answer. The menu counts failed runs and pending approvals in the newest 50, excluding tests. The worker ignores the editor’s on/off switch on ordinary and repeated runs.
+- When a replay has no confirmed result, Runs and the editor offer `Retry this request`. Reloading or reopening the dialog sends nothing. A retry uses the original request and asks for permission again if steps may repeat real actions. After confirmation the next replay starts a separate run.
+- The tab keeps only a random request key under a digest scoped to the Console person, organization, store, run and step, or to a configured standalone single-tenant API, run and step. The tab forgets it after a valid receipt. Without tab storage, retry in the current view before leaving.
 - A number on a filter shows only when every run is here to be counted. Otherwise the server is asked for the matching runs and the page says when it shows only the newest.
 - `/runs?run=<id>` opens one run, also one the list does not reach.
 - A control that repeats on every row names its run or automation for a screen reader, and a link that opens a new tab says so.
 - The account shows the person's name from Console's token, or "Your account" when the token has none.
 - Attention items (`archway.console-attention.v1`) are not reported by Flows yet.
 - The frame title bar carries Check and its open count. The second row shows draft version, save state, Undo, Redo and More. Readers see View only. The Automations link returns to the list through the unsaved changes guard.
+- In the standalone editor, Check lists unavailable optional steps under Must fix. The draft stays editable. Show step carries the repair advice into Settings. An incomplete Connect result asks the operator to check again.
+- In the JSON editor, the SHA-256 value wraps on narrow screens so Discard JSON and Apply JSON stay visible without sideways scrolling.
+- With Versions open, Save draft and Publish refresh version history and clear previous feedback. Test does the same when it saves a draft, even if the test then fails. Text entered in Paste JSON stays in place.
+- Versions wraps long hashes in the version history and export. A rollback clears the previous result and announces which version was published or why the attempt failed. After confirmation, focus returns to the Versions heading or the status message in the shared frame.
 
 ## Where it is in the code
 
@@ -186,7 +193,7 @@ A flow runs left to right or top to bottom. "Along" is the way it runs and "acro
 - **Bottom left on the canvas.** One small group, in this order: `−`, the zoom (`100%`, a click shows the flow at 100%), `+` and `Fit`. While editing, `→` and `↓` follow (see "Direction and Arrange"). Then comes `Numbers`, when the server can answer, and while editing `Add step`, which opens the same picker as `Cmd+K`. The minimap shows only when `Fit` would need less than 50% zoom, and never on a phone (767 px and narrower).
 - The canvas and inspector or step picker occupy separate columns. On small screens the panel fills the canvas area.
 - One panel at a time: a step, the start, Check, a note or This automation’s settings. The picker hides the panel without closing it.
-- The panel belongs to `Canvas`. In `JSON` and `GitOps` it is hidden and it comes back with the canvas, so it never covers `Apply JSON` or `Rollback & publish`. `Runs` shows only its own run panel. While the assistant drawer is open in the frame, the panel is hidden too and comes back when the assistant closes.
+- The panel belongs to `Canvas`. It stays hidden in `JSON` and `Versions` and returns with the canvas. `Runs` shows only its own run panel. While the assistant drawer is open in the frame, the panel is hidden too and comes back when the assistant closes.
 - **Assistant drawer.** It sits in the frame's drawer, outside `.studio-workspace`, so its content is wrapped in `studio-frame-body`. Inside the frame it shows no title and no close button of its own, and the card fills the drawer (`width: 100%`, no border, radius or shadow) instead of sitting at 380px with a gap on the left.
 - **Focus.** When a panel opens (step, start, Check, This automation’s settings, a note), the focus moves to its title (`tabIndex={-1}`), also when `Enter` opens a step. When the panel closes, the focus goes back to where it came from: the step, the `Check` button or the `More` button. `Escape` closes the innermost thing first: a menu, then the panel.
 - On open, fit the steps to the space available. Recalculate the visible canvas when a panel changes its width.

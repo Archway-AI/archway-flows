@@ -10,10 +10,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ResultView } from '../../components/TestResultsPanel';
 import { useFlowsFrame } from '../../components/FlowsAppFrame';
 import { ChoiceMenu, CopyButton, FilterBar, FilterPills, StatusMark } from '../../components/list-parts';
-import { buildActionLedgerUrl, ReplayConflictError } from '../../lib/api-client';
+import { buildActionLedgerUrl, FlowsApiError, ReplayConflictError } from '../../lib/api-client';
 import { StepIcon, classifyFlowStep } from '../../components/FlowNodeCard';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
-import { replayMayHaveStarted, UNCERTAIN_REPLAY } from '../../lib/run-replay';
+import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { getStudioDataSource } from '../../lib/studio-data-source';
@@ -28,6 +28,7 @@ interface Again {
   readonly nodeId: string;
   snapshot: ReturnType<typeof useReplayVersion>;
   reason?: string;
+  readonly retrying?: boolean;
   readonly blocked?: readonly string[];
 }
 
@@ -39,6 +40,16 @@ export function RunsPage({
   actionLedgerUrl?: string;
 }) {
   const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const scope = useFlowsFrame()?.replayScope;
+  const replay = useMemo(() => apiEnabled ? createReplayAttempt(dataSource, scope) : undefined, [apiEnabled, dataSource, scope]);
+  return <RunsForSource key={apiEnabled ? scope ?? 'connected' : 'standalone'} dataSource={dataSource} replay={replay} actionLedgerUrl={actionLedgerUrl} />;
+}
+
+function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
+  dataSource: StudioDataSource;
+  replay?: ReturnType<typeof createReplayAttempt>;
+  actionLedgerUrl?: string;
+}) {
   const frame = useFlowsFrame();
   const mayRunAgain = !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const { search, setParam } = useUrlFilters();
@@ -64,29 +75,43 @@ export function RunsPage({
   const sending = useRef(false);
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
+  const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
   const opener = useRef<HTMLElement>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
   function ask(next: Again | undefined) {
+    replay?.cancel();
     setProblem('');
-    setAgain(next);
+    setAgain(next && replay ? { ...next, retrying: replay.resume(next.run.id, next.nodeId) } : next);
   }
 
-  async function runAgain({ run, nodeId, blocked, snapshot }: Again) {
+  async function runAgain(request: Again) {
+    const { run, nodeId, blocked } = request;
     if (sending.current) return;
     sending.current = true;
     setBusy(true);
     setProblem('');
     try {
-      const reply = await dataSource.replayRun(run.id, nodeId, Boolean(blocked));
+      const reply = await (replay ?? dataSource).replayRun(run.id, nodeId, Boolean(blocked));
       setAgain(undefined);
-      const status = reply && typeof reply === 'object' && 'status' in reply && typeof reply.status === 'string'
-        ? runState({ status: reply.status }).word : undefined;
-      setNotice(status ? `Run again · ${status}` : 'Run requested. Check the run list for its status.');
+      setUnconfirmed(undefined);
+      setNotice(replayMessage(reply));
       retry();
     } catch (reason) {
-      if (reason instanceof ReplayConflictError) setAgain({ run, nodeId, snapshot, blocked: reason.blockedNodes, reason: reason.reason });
-      else if (replayMayHaveStarted(reason)) {
+      if (reason instanceof ReplayConflictError) {
+        setAgain({ ...request, blocked: reason.blockedNodes, reason: reason.reason });
+      } else if (reason instanceof FlowsApiError && (reason.status === 401 || reason.status === 403)) {
+        setProblem('Access denied');
+      } else if (replay) {
+        // Keep the pinned version and request key together while the operator retries.
+        if (replay.pendingKey(run.id, nodeId)) {
+          setAgain({ ...request, retrying: true });
+          setNotice(UNCERTAIN_REPLAY);
+          retry();
+        }
+        setProblem(runAgainProblem(reason instanceof Error ? reason.message : 'The new run could not start.'));
+      } else if (replayMayHaveStarted(reason)) {
         // Return focus to the warning even when the replay button is far down the list.
+        setUnconfirmed({ runId: run.id, nodeId });
         opener.current = null;
         setAgain(undefined);
         setNotice(UNCERTAIN_REPLAY);
@@ -183,8 +208,8 @@ export function RunsPage({
       </FilterBar>
       <p className="runs-notice" role="status" tabIndex={-1} ref={noticeRef}>
         {(missingRun || notice === UNCERTAIN_REPLAY) && <TriangleAlert aria-hidden size={16} className="text-ds-danger" />}
-        {notice === 'Run requested. Check the run list for its status.' ? <>
-          <Check size={16} aria-hidden /><strong>Run requested</strong> <span className="studio-muted">Check the run list for its status.</span>
+        {notice === 'A new run started.' ? <>
+          <Check size={16} aria-hidden /><strong>{notice}</strong> <span className="studio-muted">Check the run list for its status.</span>
         </> : notice === UNCERTAIN_REPLAY ? <>
           <strong>This run may have started.</strong> <span className="studio-muted">Check the list before you run it again.</span>
         </> : notice || (missingRun ? 'The run in the link could not be opened.' : '')}
@@ -226,7 +251,9 @@ export function RunsPage({
       )}
 
       {again && <ReplayDialog run={again.run} node={again.nodeId} snapshot={again.snapshot}
-        blocked={again.blocked} reason={again.reason} uncertain={notice === UNCERTAIN_REPLAY} problem={problem} busy={busy}
+        blocked={again.blocked} reason={again.reason} retrying={again.retrying}
+        uncertain={again.retrying || (unconfirmed?.runId === again.run.id && unconfirmed.nodeId === again.nodeId)}
+        problem={problem} busy={busy}
         returnTo={() => opener.current?.isConnected ? opener.current : noticeRef.current}
         onCancel={() => ask(undefined)} onConfirm={() => void runAgain(again)} />}
     </div>

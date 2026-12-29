@@ -335,6 +335,28 @@ it('labels read-only access and explains standalone settings', async () => {
   expect(session!.closest('details')).toBeNull();
 });
 
+it('keeps Publish disabled in the shared frame and explains unavailable steps in Check', async () => {
+  const { createStandaloneDataSource } = await import('../standalone-catalog');
+  const source = createStandaloneDataSource();
+  const flow = await source.createFlowFromTemplate!('estate-vip-churn-rescue', 'frame-test-flow', 'VIP rescue');
+  const publish = vi.spyOn(source, 'publishFlow');
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  await act(async () => root.render(<FlowsAppFrame initialContext={FRAME_CONTEXT}>
+    <FlowsStudioWorkspace dataSource={source} initialFlow={flow} initialQuery={{ mode: 'edit' }} />
+  </FlowsAppFrame>));
+  const actions = host.querySelector('.studio-title-actions')!;
+  const button = [...actions.querySelectorAll('button')].find(item => item.textContent?.trim() === 'Publish')!;
+  expect(button.disabled).toBe(true);
+  await act(async () => actions.querySelector<HTMLButtonElement>('.studio-check-button')!.click());
+  const issues = host.querySelector('[aria-label="Must fix"]');
+  expect(issues?.textContent).toContain('Get account health');
+  expect(issues?.textContent).toContain('Open ticket');
+  expect(publish).not.toHaveBeenCalled();
+  expect(await source.listVersions!(flow.slug)).toHaveLength(1);
+});
+
 it('reviews discard before clearing a change and restores the saved draft', async () => {
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);

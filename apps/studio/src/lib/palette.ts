@@ -1,6 +1,7 @@
 import { WEBHOOK_PROVIDERS } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, computeToolDigest, exportTop25ConnectTools, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import { ExtensionRegistry, computeToolDigest, exportTop25ConnectTools, type ExtensionManifest, type JsonSchema, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
+import { DEFAULT_STUDIO_MANIFESTS } from './capabilities';
 import type { PaletteCategory, PaletteItem, StudioNode } from './types';
 ensureBrowserBuffer();
 
@@ -85,7 +86,7 @@ export function generateUniqueNodeId(base: string, existingIds: Iterable<string>
   return `${root}_${counter}`;
 }
 
-export function buildNodePalette(manifests: readonly ExtensionManifest[] = BUILTIN_ESTATE_MANIFESTS as unknown as readonly ExtensionManifest[], connectTools: readonly PinnedConnectToolDescriptor[] = [], onWarning?: (message: string) => void): PaletteItem[] {
+export function buildNodePalette(manifests: readonly ExtensionManifest[] = DEFAULT_STUDIO_MANIFESTS, connectTools: readonly PinnedConnectToolDescriptor[] = [], onWarning?: (message: string) => void): PaletteItem[] {
   const items: PaletteItem[] = core.map(([category, type, title]) => ({
     ...(type === 'subflow' ? { searchTerms: category === 'Triggers' ? 'subflow trigger' : 'run subflow' } : {}),
     id: `core:${type}:${category}`,

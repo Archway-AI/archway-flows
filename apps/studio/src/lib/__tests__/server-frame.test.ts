@@ -51,7 +51,7 @@ function parseSetCookies(res: Response): Map<string, string> {
   return out;
 }
 
-async function mintSealedSessionCookie(): Promise<{ name: string; value: string }> {
+async function mintSealedSessionCookie(subject = 'usr_sf_1', orgId = 'org_sf'): Promise<{ name: string; value: string }> {
   const config = readConsoleSignInEnvConfig()!;
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
@@ -65,11 +65,11 @@ async function mintSealedSessionCookie(): Promise<{ name: string; value: string 
   const accessToken = signJwt({
     iss: config.consoleUrl,
     aud: config.resourceUri,
-    sub: 'usr_sf_1',
+    sub: subject,
     client_id: config.clientId,
     actor_kind: 'person',
     scope: 'profile',
-    org_id: 'org_sf',
+    org_id: orgId,
     org_role: 'admin',
     name: 'Alex',
     iat: nowSec,
@@ -176,10 +176,37 @@ describe('readServerFrameContext', () => {
       appName: 'Automations',
       signedIn: true,
       accountName: 'Alex',
+      replayScope: expect.stringMatching(/^[a-f0-9]{64}$/),
       orgRole: 'admin',
       storeId: undefined,
       consoleUrl: 'https://console.archwayai.com',
     });
+  });
+
+  it('keeps retries scoped to the same signed-in person and organization across sign-ins', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('down', { status: 503 })) as unknown as typeof fetch;
+    async function scopeFor(person: string, org: string) {
+      const cookie = await mintSealedSessionCookie(person, org);
+      cookieJar.set(cookie.name, cookie.value);
+      return (await readServerFrameContext()).replayScope;
+    }
+    const original = await scopeFor('usr_sf_1', 'org_sf');
+    expect(original).toBeTruthy();
+    expect(await scopeFor('usr_sf_2', 'org_sf')).not.toBe(original);
+    expect(await scopeFor('usr_sf_1', 'org_other')).not.toBe(original);
+    expect(await scopeFor('usr_sf_1', 'org_sf')).toBe(original);
+  });
+
+  it('enables standalone recovery only for an explicitly configured single-tenant proxy', async () => {
+    delete process.env.ARCHWAY_CONSOLE_URL;
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
+    process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '0';
+    expect((await readServerFrameContext()).replayScope).toBeUndefined();
+    process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '1';
+    const first = (await readServerFrameContext()).replayScope;
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4201';
+    expect((await readServerFrameContext()).replayScope).not.toBe(first);
   });
 
   it('ships non-empty favicon.ico and icon.svg assets', () => {

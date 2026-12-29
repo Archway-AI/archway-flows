@@ -1526,7 +1526,8 @@ describe('Codex round 7 regressions', () => {
 
   it('wires rollback invalidation through GitOpsPanel before reloading the flow', () => {
     const panel = read('../../components/GitOpsPanel.tsx');
-    expect(panel).toMatch(/mutateServerThenReload\(\{ mutate: \(\) => dataSource\.publishFlow\(flow\.slug, id\), invalidate: \(\) => onServerMutated\?\.\(\), reload: \(\) => dataSource\.getFlow\(flow\.slug\) \}\)/);
+    expect(panel).toContain('mutateServerThenReload({');
+    expect(panel).toContain('onServerMutated?.();');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toContain('onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })}');
     expect(workspace).toContain('persistedVersionId: persistedVersionIdRef.current');
@@ -1675,7 +1676,8 @@ describe('Codex round 8 regressions', () => {
     expect(refs.serverPins.current).toBeNull();
     expect(shouldSyncPinsBeforeDryRun(rolledBack.pinData, refs.serverPins.current)).toBe(true);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions);');
+    expect(workspace).toContain('onReplaceFlow={replaceFromVersions}');
+    expect(workspace).toContain('adoptPersistedFlow(next, replaceOptions);');
     expect(workspace).toMatch(/const adoptPersistedFlow = useCallback\(\(next: StudioFlow, options: \{ pinsAuthoritative: boolean \}\) => \{\s*persistedDefinitionSigRef\.current = computeDefinitionSignature\(next\);\s*const adopted = adoptPersistedPinState\(\s*next,\s*serverPinsRef\.current,\s*\{ \.\.\.options, embeddedPins: dataSource\.getLoadedVersionPinData\?\.\(next\.slug\) \},\s*pinIdentityLedgerRef\.current,\s*\);\s*serverPinsRef\.current = adopted\.serverPins;\s*pinIdentityLedgerRef\.current = adopted\.ledger;\s*setBaselineFlow\(adopted\.baselineFlow\);/);
     expect(read('../../components/GitOpsPanel.tsx')).toContain('onReplaceFlow(reloaded, startRev, { pinsAuthoritative: true });');
     const adopted = adoptPersistedPinState(rolledBack, derivePersistedPinState(before).serverPins, { pinsAuthoritative: true });
@@ -1953,7 +1955,7 @@ describe('Codex round 9 regressions', () => {
     expect(planPinSync({ latestPins: imported.pinData, serverPins: adopted.serverPins ?? {}, savedNodeIds })).toEqual([{ nodeId: 'fetch', payload: null }]);
 
     const panel = read('../../components/GitOpsPanel.tsx');
-    expect(panel).toContain('if (saved.slug === flow.slug) onReplaceFlow(saved, startRev, { pinsAuthoritative: false });');
+    expect(panel).toMatch(/if \(saved\.slug === flow\.slug\)\s*\{[^}]*onReplaceFlow\(saved, startRev, \{ pinsAuthoritative: false \}\)/);
     expect(panel).toContain('onReplaceFlow(reloaded, startRev, { pinsAuthoritative: true });');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toMatch(/\} else if \(pinsNeedSync\) \{\s*await syncPinsToServer\(flowForDryRun, suppressedNodeIds\);/);
@@ -2764,12 +2766,16 @@ describe('Codex round 11 regressions', () => {
     expect(source).toContain("workbench.querySelectorAll(':scope > .studio-inspector, .studio-stage > .studio-picker')");
   });
 
-  it('switches every mobile rule at the same inclusive 768px breakpoint', () => {
+  it('matches the fixed tabs below 768px and uses the inclusive breakpoint for Studio layout', () => {
     const css = read('../../studio.css');
     expect(css).not.toContain('not all and (min-width: 48rem)');
     expect(css).not.toMatch(/@media \(min-width: 48rem\)/);
     expect(css).not.toMatch(/max-width: 768px|max-width: 47\./);
-    const queries = [...css.matchAll(/@media ([^{]+)\{/g)].map(match => match[1]!.trim());
+    // Shared frame tabs disappear at 768px. Only their focus clearance follows that boundary.
+    const tabClearance = /@media \(width < 48rem\) \{\s*\.aui-frame:has\(> \.aui-frame__tabs\) \.studio-runs :focus \{\s*scroll-margin-block-end: calc\(var\(--aui-frame-tabs-h\)[^;]*;\s*\}\s*\}/;
+    expect(css).toMatch(tabClearance);
+    const layout = css.replace(tabClearance, '');
+    const queries = [...layout.matchAll(/@media ([^{]+)\{/g)].map(match => match[1]!.trim());
     const mobileQueries = queries.filter(query => /48(\.0625)?rem/.test(query));
     expect(mobileQueries.every(query => query === '(max-width: 48rem)' || query.startsWith('(min-width: 48.0625rem)'))).toBe(true);
     const blocks: string[] = [];

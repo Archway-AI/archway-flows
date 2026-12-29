@@ -24,7 +24,7 @@ export function ConsoleSignInGate({
           className="rounded-ds-sm border border-ds-line px-4 py-2 text-center font-medium"
           href={`/api/auth/sign-in?returnTo=${encodeURIComponent(safeReturnTo)}`}
         >
-          Continue with Archway
+          Sign in with Archway Console
         </a>
         {frame.consoleUrl && (
           <a className="text-center underline" href={frame.consoleUrl}>

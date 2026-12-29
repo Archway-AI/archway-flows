@@ -159,7 +159,8 @@ export function stepName(nodeId: string): string {
 /** The server answers a refused "run again" with a code. A person gets a sentence. */
 export function runAgainProblem(message: string): string {
   if (message === 'workflow_start_uncertain') return 'It is not known whether the new run started. Look at the list before you try again.';
-  if (message === 'workflow_start_failed' || message === 'run_persistence_failed') return 'The new run could not start. Try again in a moment.';
+  if (message === 'run_persistence_failed') return 'The run started, but its status could not be saved. Check the list or retry here.';
+  if (message === 'workflow_start_failed') return 'The new run could not start. Try again in a moment.';
   return /^[A-Za-z]+(_[A-Za-z]+)+$/.test(message) ? 'This run cannot be run again from this step.' : message;
 }
 

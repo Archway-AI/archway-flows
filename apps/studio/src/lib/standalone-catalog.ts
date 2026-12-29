@@ -1,6 +1,7 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
-import { BUILTIN_ESTATE_MANIFESTS, TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
+import { TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
+import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
@@ -31,21 +32,25 @@ export function createStandaloneDataSource(): StudioDataSource {
   const copies = new Map<string, string>();
   const flows = new Map(STANDALONE_FLOWS.map(flow => [flow.slug, structuredClone(flow)]));
   const versions = new Map<string, StudioFlowVersion[]>();
+  const loadedVersionBySlug = new Map<string, string>();
   const runs = new Map<string, StudioRun>();
   let sequence = 0;
   const get = (slug: string): StudioFlow => { const flow = flows.get(slug); if (!flow) throw new Error(`Automation not found: ${slug}`); return flow; };
   const run = (id: string): StudioRun => { const value = runs.get(id); if (!value) throw new Error(`Run not found: ${id}`); return value; };
-  const save = (flow: StudioFlow): StudioFlow => {
+  const save = (flow: StudioFlow) => {
     if (scanRawSecrets(flow).length) throw new Error('Raw secrets are forbidden in automation definitions');
     const snapshot = structuredClone(flow);
     const history = versions.get(flow.slug) ?? [];
     const version = history.length + 1;
-    history.push({ id: `${flow.slug}-v${version}`, version, createdAt: new Date().toISOString(), contentSha256: sha256Hex(canonicalizeJson(snapshot)), definition: snapshot, published: false });
+    const versionId = `${flow.slug}-v${version}`;
+    history.push({ id: versionId, version, createdAt: new Date().toISOString(), contentSha256: sha256Hex(canonicalizeJson(snapshot)), definition: snapshot, published: false });
     versions.set(flow.slug, history);
     flows.set(flow.slug, structuredClone(snapshot));
-    return structuredClone(snapshot);
+    loadedVersionBySlug.set(flow.slug, versionId);
+    return { flow: structuredClone(snapshot), versionId };
   };
   return {
+    blocksUnavailableOptionalSteps: true,
     async listFlowSummaries() {
       // The only runs without a server are test runs, newest last.
       const newest = new Map([...runs.values()].map(item => [item.flowSlug, item]));
@@ -64,6 +69,7 @@ export function createStandaloneDataSource(): StudioDataSource {
     },
     async listFlows() { return structuredClone([...flows.values()]); },
     async getFlow(slug) { return structuredClone(get(slug)); },
+    getLoadedVersionId: slug => loadedVersionBySlug.get(slug),
     async getServerPinData(slug) { return structuredClone(get(slug).pinData ?? {}); },
     async listTemplates() { return structuredClone([...templates]); },
     copiedFrom: slug => copies.get(slug),
@@ -73,24 +79,30 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (!/^[a-z][a-z0-9-]{1,62}$/.test(newSlug)) throw new Error('Choose a valid automation slug');
       if (flows.has(newSlug)) throw Object.assign(new Error(`Automation slug "${newSlug}" already exists.`), { status: 409 });
       if (!title.trim()) throw new Error('Title is required');
-      const saved = await save(layoutTemplateCopy({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() }));
+      const saved = save(layoutTemplateCopy({ ...structuredClone(template.definition) as unknown as StudioFlow, slug: newSlug, title: title.trim() }));
       copies.set(newSlug, template.title);
-      return saved;
+      return saved.flow;
     },
     async createNewFlow(flow) {
       if (!/^[a-z][a-z0-9-]{1,62}$/.test(flow.slug)) throw new Error('Choose a valid automation slug');
       if (flows.has(flow.slug)) {
         throw Object.assign(new Error(`Automation slug "${flow.slug}" already exists.`), { status: 409 });
       }
-      return save(stampNewFlowDirection(flow));
+      return save(stampNewFlowDirection(flow)).flow;
     },
-    async saveDraft(flow) { return save(flow); },
+    async saveDraft(flow) { return save(flow).flow; },
+    async saveDraftWithVersion(flow) { return save(flow); },
     async listVersions(slug) { get(slug); return structuredClone(versions.get(slug) ?? []); },
     async publishFlow(slug, versionId) {
       const current = get(slug);
       const selected = versionId ? (versions.get(slug) ?? []).find(v => v.id === versionId) : undefined;
       if (versionId && !selected) throw new Error('Version not found');
       const definition = selected?.definition ?? current;
+      const missing = inspectFlowUnavailableOptionalSteps(definition);
+      if (missing.length) {
+        const names = missing.map(step => `${step.appName} · ${step.name}`).join(', ');
+        throw new Error(`Replace unavailable steps before publishing this draft: ${names}.`);
+      }
       const validation = validateFlowDefinition(definition, { strict: true, toolSchemas: buildStudioToolSchemas() });
       if (!validation.ok) throw new Error(`Cannot publish invalid automation: ${validation.findings.map(f => f.message).join('; ')}`);
       if (!selected) save(current);
@@ -98,6 +110,7 @@ export function createStandaloneDataSource(): StudioDataSource {
       const published = selected ?? saved.at(-1)!;
       for (const version of saved) version.published = version.id === published.id;
       flows.set(slug, structuredClone(published.definition));
+      loadedVersionBySlug.set(slug, published.id);
     },
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
@@ -142,7 +155,7 @@ export function createStandaloneDataSource(): StudioDataSource {
     },
     async draftWithCopilot(request: StudioCopilotDraftRequest): Promise<StudioCopilotDraftResponse> {
       const result = await generateSchemaLockedFlowDraft(request, {
-        manifests: BUILTIN_ESTATE_MANIFESTS as unknown as ExtensionManifest[],
+        manifests: DEFAULT_STUDIO_MANIFESTS as unknown as ExtensionManifest[],
       });
       if (!result.ok) throw new Error(result.error);
       return {
@@ -150,7 +163,7 @@ export function createStandaloneDataSource(): StudioDataSource {
         definition: result.definition as unknown as StudioFlow,
       };
     },
-    async listExtensions() { return structuredClone(BUILTIN_ESTATE_MANIFESTS) as unknown as ExtensionManifest[]; },
+    async listExtensions() { return structuredClone(DEFAULT_STUDIO_MANIFESTS) as ExtensionManifest[]; },
   };
 }
 export const standaloneDataSource = createStandaloneDataSource();
