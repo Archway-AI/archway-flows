@@ -45,6 +45,7 @@ jobs:
         run: |
           cargo build --locked -p flows-js-runner --bin flows-js-runner
           cargo test --workspace --exclude flows-worker
+          (umask 077 && cargo test --locked -p flows-data --lib)
           cargo test -p flows-worker --lib --bins --test ledger_conformance
       - name: Run cargo-deny license, advisory, and source audit
         uses: EmbarkStudios/cargo-deny-action@v2
