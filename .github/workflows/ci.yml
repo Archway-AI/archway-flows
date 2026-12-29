@@ -103,6 +103,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
       - run: pnpm -r typecheck
+      - name: Check API blob permissions with a private umask
+        run: (umask 077 && node --test --test-name-pattern=LocalDiskBlobStore apps/api/test/parity3.test.ts)
       - name: Check source-grep test ratchet
         shell: bash
         env:
