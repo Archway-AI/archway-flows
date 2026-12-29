@@ -5013,6 +5013,10 @@ button.studio-inline-link {
 }
 @media (max-width: 48rem) {
   .studio-runs .studio-filter-bar > button { grid-row: 3; }
+  .studio-runs [data-slot="filter-chips"] {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
 }
 @media (min-width: 80rem) {
   .studio-runs [data-slot="list-controls"]:not(:has([aria-label="Applied filters"])) { flex-wrap: nowrap; }
