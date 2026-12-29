@@ -6129,7 +6129,12 @@ button.studio-inline-link {
   box-shadow: none;
 }
 .studio-start-icon { display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; border-radius: .375rem; background: var(--ds-subtle); }
-.studio-choice-menu[role="dialog"] { padding: 0; min-width: 14rem; }
+.studio-choice-menu[role="dialog"] {
+  padding: 0;
+  min-width: min(14rem, 100vw - 2rem);
+  max-width: min(100vw - 2rem, var(--radix-popover-content-available-width, 100vw));
+}
+.studio-choice-menu > button { white-space: normal; overflow-wrap: anywhere; }
 .studio-choice-menu > p:first-child { padding: .75rem; border-bottom: 1px solid var(--ds-line); }
 .studio-frame-body .studio-auto .studio-auto-empty-actions > :is(button, a) { height: 2rem; min-height: 2rem; }
 @media (max-width: 48rem) {
