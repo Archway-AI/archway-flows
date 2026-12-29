@@ -5013,6 +5013,15 @@ button.studio-inline-link {
 }
 @media (max-width: 48rem) {
   .studio-runs .studio-filter-bar > button { grid-row: 3; }
+  .studio-runs [data-slot="list-controls"] > button[aria-haspopup] {
+    grid-column: 1 / -1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .studio-runs [data-slot="list-controls"] > div:has(input[type="search"]) {
+    grid-area: 3 / 1;
+    width: 100%;
+  }
   .studio-runs [data-slot="filter-chips"] {
     flex-wrap: wrap;
     overflow: visible;
