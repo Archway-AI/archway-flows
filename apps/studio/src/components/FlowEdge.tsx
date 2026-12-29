@@ -41,7 +41,7 @@ export function buildPlusAriaLabel(fromTitle: string, label: string): string {
 export function buildInsertAfterLabel(flow: StudioFlow, source: { nodeId: string; port: string; ports?: readonly string[] }): string {
   const isTrigger = source.nodeId === flow.trigger.id;
   const node = isTrigger ? flow.trigger : flow.nodes.find(entry => entry.id === source.nodeId);
-  if (!node) return `After ${source.nodeId}`;
+  if (!node) return 'After removed step';
   const title = describeFlowStep(isTrigger ? 'trigger' : 'node', node, !flow.edges.some(edge => edge.from === node.id)).title;
   const label = joinExitLabels(node, source.ports?.length ? source.ports : [source.port]);
   return label ? `After ${title}, ${label}` : `After ${title}`;

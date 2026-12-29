@@ -1,5 +1,7 @@
 'use client';
 
+import { TriangleAlert } from 'lucide-react';
+import { SlowRetry } from './SlowRetry';
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createWave5bClient, Wave5bApiError, type PublicLoad } from '../lib/wave5b-api';
 import {
@@ -18,7 +20,7 @@ import {
 } from '../lib/wave5b-forms';
 import '../wave5b.css';
 import { PublicBrandHeader } from './PublicBrandHeader';
-import { PublicRetry } from './PublicRetry';
+import { PublicRetry, UnavailableComposer } from './PublicRetry';
 
 export interface ChatMessage {
   id: number;
@@ -82,6 +84,8 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const [load, setLoad] = useState<PublicLoad<PublicChatMeta> | 'loading'>(initialLoad ?? 'loading');
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages ?? []);
   const [draft, setDraft] = useState('');
+  const [expiredToken, setExpiredToken] = useState<string>();
+  const expired = expiredToken === token;
   const [typing, setTyping] = useState(initialTyping === true);
   const sessionRef = useRef<string>('');
   const attempts = useRef(createAttemptTracker());
@@ -96,43 +100,50 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
 
   useEffect(() => {
     if (initialLoad && loadAttempt === 0) return;
-    let active = true;
-    void api.loadPublicChat(token).then(result => {
-      if (active) setLoad(result);
+    const read = new AbortController();
+    void api.loadPublicChat(token, read.signal).then(result => {
+      if (!read.signal.aborted) setLoad(result);
     });
-    return () => {
-      active = false;
-    };
+    return () => read.abort();
   }, [api, token, initialLoad, loadAttempt]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: 'end' });
   }, [messages, typing]);
 
+  const retry = () => {
+    setLoad('loading');
+    setLoadAttempt(current => current + 1);
+  };
+
   if (load === 'loading') {
     return (
-      <main className="w5b-public" aria-busy="true">
-        <p className="w5b-muted" role="status">
-          Loading chat
-        </p>
+      <main className="w5b-public w5b-chat" aria-busy="true">
+        <section className="w5b-card w5b-chat-shell">
+          <h1 className="w5b-title">Chat</h1>
+          <p className="w5b-muted" role="status">Loading chat…</p>
+          <div className="w5b-placeholder" aria-hidden="true"><span /><span /><span /></div>
+          <SlowRetry publicPage retry={retry} />
+          <UnavailableComposer />
+        </section>
       </main>
     );
   }
   if (load.status === 'retry') {
     return (
-      <PublicRetry
-        onRetry={() => {
-          setLoad('loading');
-          setLoadAttempt(current => current + 1);
-        }}
+      <PublicRetry chat
+        onRetry={retry}
       />
     );
   }
   if (load.status === 'unavailable') {
     return (
-      <main className="w5b-public">
-        <section className="w5b-card w5b-center" role="alert">
-          <h1 className="w5b-title">{CHAT_UNAVAILABLE_MESSAGE}</h1>
+      <main className="w5b-public w5b-chat">
+        <section className="w5b-card w5b-chat-shell" role="alert">
+          <h1 className="w5b-title">Chat</h1>
+          <p className="w5b-muted"><TriangleAlert size={16} aria-hidden />{CHAT_UNAVAILABLE_MESSAGE}</p>
+          <button type="button" className="w5b-button self-start" onClick={retry}>Try again</button>
+          <UnavailableComposer />
         </section>
       </main>
     );
@@ -141,11 +152,13 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
   const meta = load.meta;
   if (meta.requiresSignature) {
     return (
-      <main className="w5b-public">
-        <section className="w5b-card w5b-center">
-          <PublicBrandHeader brand={meta.brand} />
-          <h1 className="w5b-title">{meta.title}</h1>
+      <main className="w5b-public w5b-chat">
+        <PublicBrandHeader brand={meta.brand} />
+        <section className="w5b-card w5b-chat-shell">
+          <h1 className="w5b-title flex justify-between gap-2">{meta.title}<span className="w5b-muted font-normal">{meta.brand?.name}</span></h1>
+          <TriangleAlert size={16} aria-hidden="true" />
           <p role="alert">{CHAT_SIGNATURE_REQUIRED_MESSAGE}</p>
+          <UnavailableComposer />
         </section>
       </main>
     );
@@ -154,7 +167,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
 
   const send = async (): Promise<void> => {
     const text = draft.trim();
-    if (!text || typing) return;
+    if (!text || typing || expired) return;
     const messageId = attempts.current.idFor(text);
     const userId = nextId.current++;
     setMessages(current => [...current, { id: userId, role: 'user', text }]);
@@ -166,8 +179,12 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
       const reply = result.reply ?? CHAT_ACCEPTED_MESSAGE;
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: reply }]);
     } catch (error) {
+      const unavailable = error instanceof Wave5bApiError && error.status === 404;
+      if (unavailable) setExpiredToken(token);
       const message =
-        error instanceof Wave5bApiError ? (error.status === 404 ? CHAT_EXPIRED_MESSAGE : error.message) : 'Something went wrong. Please try again.';
+        unavailable ? CHAT_EXPIRED_MESSAGE
+          : error instanceof Wave5bApiError && error.message !== 'Something went wrong. Please try again.'
+            ? error.message : 'Message could not be sent. Try again.';
       setMessages(current => [...current, { id: nextId.current++, role: 'assistant', text: message, failed: true }]);
       setDraft(current => current || text);
     } finally {
@@ -189,9 +206,9 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
 
   return (
     <main className="w5b-public w5b-chat">
+      <PublicBrandHeader brand={meta.brand} />
       <section className="w5b-card w5b-chat-shell" aria-label={meta.title}>
-        <PublicBrandHeader brand={meta.brand} />
-        <h1 className="w5b-title">{meta.title}</h1>
+        <h1 className="w5b-title flex justify-between gap-2">{meta.title}<span className="w5b-muted font-normal">{meta.brand?.name}</span></h1>
         <div className="w5b-chat-log" role="log" aria-live="polite">
           <div className="w5b-bubble w5b-bubble-assistant">
             <span className="w5b-visually-hidden">{speakerName}: </span>
@@ -208,9 +225,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
           ))}
           {typing && (
             <div className="w5b-bubble w5b-bubble-assistant w5b-typing" role="status" aria-label="Assistant is typing">
-              <span className="w5b-dot" />
-              <span className="w5b-dot" />
-              <span className="w5b-dot" />
+              …
             </div>
           )}
           <div ref={endRef} />
@@ -236,7 +251,7 @@ export function HostedChatRunner({ token, initialLoad, initialMessages, initialT
             onChange={event => setDraft(event.target.value)}
             onKeyDown={onKeyDown}
           />
-          <button type="submit" className="w5b-button w5b-button-customer w5b-composer-send" disabled={typing || draft.trim() === ''}>
+          <button type="submit" className="w5b-button w5b-button-customer w5b-composer-send" disabled={expired || typing || draft.trim() === ''}>
             Send
           </button>
         </form>

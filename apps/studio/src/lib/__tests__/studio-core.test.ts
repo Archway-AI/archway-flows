@@ -159,8 +159,8 @@ describe('Deterministic DAG auto-layout', () => {
     'produces deterministic non-overlapping coordinates for %s',
     relativePath => {
       const flow = loadExampleFlow(relativePath);
-      const first = computeAutoLayout(flow, { forceLayout: true });
-      const second = computeAutoLayout(flow, { forceLayout: true });
+      const first = computeAutoLayout(flow, { forceLayout: true, direction: 'right' });
+      const second = computeAutoLayout(flow, { forceLayout: true, direction: 'right' });
       expect(first).toEqual(second);
 
       const ids = [flow.trigger.id, ...flow.nodes.map(node => node.id)];
@@ -462,7 +462,7 @@ describe('Adversarial boundary regressions', () => {
 
   it('protects the trigger and handles reserved position keys and duplicate edges', () => {
     const base = loadExampleFlow(EXAMPLE_FLOW_PATHS[0]);
-    const flow = { ...base, nodes: [...base.nodes, { id: '__proto__', type: 'noop' }], ui: { positions: JSON.parse('{"__proto__":{"x":10,"y":20}}') } };
+    const flow = { ...base, nodes: [...base.nodes, { id: '__proto__', type: 'noop' }], ui: { direction: 'right' as const, positions: JSON.parse('{"__proto__":{"x":10,"y":20}}') } };
     const { nodes, edges } = flowToReactFlow(flow);
     expect(nodes[0]?.deletable).toBe(false);
     expect(nodes.find(node => node.id === '__proto__')?.position).toEqual({ x: 10, y: 20 });

@@ -10,7 +10,6 @@ import {
   listStepExits,
   pointAt,
   positionsMatchLayout,
-  readPreferredFlowDirection,
   rectsOverlap,
   resolveFlowDirection,
   STEP_SIZE,
@@ -97,11 +96,15 @@ export function computeAutoLayout(flow: StudioFlow, options: LayoutOptions = {})
 }
 
 export function withFlowDirection(flow: StudioFlow, direction: FlowDirection): StudioFlow {
-  if (direction === 'right' && flow.ui?.direction === undefined) return flow;
   return { ...flow, ui: { ...(flow.ui ?? {}), direction } };
 }
 
-export function stampNewFlowDirection(flow: StudioFlow, preferred: FlowDirection = readPreferredFlowDirection()): StudioFlow {
+export function layoutTemplateCopy(flow: StudioFlow): StudioFlow {
+  const { positions: _positions, ...ui } = flow.ui ?? {};
+  return { ...flow, ui: { ...ui, direction: 'down' } };
+}
+
+export function stampNewFlowDirection(flow: StudioFlow, preferred: FlowDirection = 'down'): StudioFlow {
   const stored = flow.ui?.direction;
   if (stored === 'right' || stored === 'down' || hasSavedPositions(flow)) return flow;
   return { ...flow, ui: { ...(flow.ui ?? {}), direction: preferred } };
@@ -205,9 +208,14 @@ export function reactFlowToFlow(nodes: StudioGraphNode[], edges: StudioGraphEdge
     const positions: GraphPositions = Object.assign(Object.create(null), flow.ui?.positions);
     const valid = new Set(nodes.filter(node => node.data.kind !== 'note').map(node => node.id));
     for (const id of Object.keys(positions)) if (!valid.has(id)) delete positions[id];
-    for (const node of nodes) if (node.data.kind !== 'note') positions[node.id] = { x: roundCoordinate(node.position.x), y: roundCoordinate(node.position.y) };
+    for (const node of nodes) {
+      if (node.data.kind === 'note') continue;
+      const saved = positions[node.id];
+      if (saved?.x === node.position.x && saved.y === node.position.y) continue;
+      positions[node.id] = { x: roundCoordinate(node.position.x), y: roundCoordinate(node.position.y) };
+    }
     flow.ui = { ...flow.ui, positions };
-    if (options.direction) return withFlowDirection(flow, options.direction);
+    if (options.direction && !hasSavedPositions(baseFlow)) return withFlowDirection(flow, options.direction);
   }
   return flow;
 }

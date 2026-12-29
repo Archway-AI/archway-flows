@@ -1,3 +1,4 @@
+import { EditorSelect } from '../../components/EditorSelect';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -171,7 +172,7 @@ describe('operators', () => {
 
   it('offers the exact operators per field type in order', () => {
     expect(labels('text')).toEqual(['is', 'is not', 'is one of', 'is not one of', 'contains', 'starts with', 'ends with', 'has a value', 'has no value']);
-    expect(labels('number')).toEqual(['is', 'is not', 'is more than', 'is at least', 'is less than', 'is at most', 'is one of', 'is not one of', 'has a value', 'has no value']);
+    expect(labels('number')).toEqual(['is', 'is not', 'is more than', 'is greater than or equal to', 'is less than', 'is at most', 'is one of', 'is not one of', 'has a value', 'has no value']);
     expect(labels('boolean')).toEqual(['is', 'has a value', 'has no value']);
     expect(labels('list')).toEqual(['contains', 'has a value', 'has no value']);
     expect(labels('unknown')).toHaveLength(13);
@@ -186,9 +187,13 @@ describe('operators', () => {
   it('shows Ignore capitals checked for new matches and the type menu for unknown fields', () => {
     const html = markup({ place: 'branch', value: { op: 'contains', path: 'a', value: 'vip', caseInsensitive: true } });
     expect(html).toContain('Ignore capitals');
-    expect(html).toMatch(/type="checkbox"[^>]*checked/);
-    expect(markup({ place: 'branch', value: leaf('a') })).toContain('Yes or no');
-    expect(markup({ place: 'branch', value: leaf('a'), fields: [{ path: 'a', label: 'A', kind: 'text' }] })).not.toContain('Yes or no');
+    expect(html).toMatch(/role="checkbox"[^>]*aria-checked="true"/);
+    vi.mocked(EditorSelect).mockClear();
+    markup({ place: 'branch', value: leaf('a') });
+    expect(menuLabels()).toContain('Yes or no');
+    vi.mocked(EditorSelect).mockClear();
+    markup({ place: 'branch', value: leaf('a'), fields: [{ path: 'a', label: 'A', kind: 'text' }] });
+    expect(menuLabels()).not.toContain('Yes or no');
     expect(markup({ place: 'branch', value: leaf('a') })).not.toContain('Ignore capitals');
   });
 
@@ -217,8 +222,9 @@ describe('help lines and lead-ins', () => {
   });
 
   it('shows the combinator as all or any with "of these are true"', () => {
+    vi.mocked(EditorSelect).mockClear();
     const html = markup({ place: 'trigger', value: { op: 'or', children: [leaf('a'), leaf('b')] } });
-    expect(html).toContain('>all<');
+    expect(menuLabels()).toContain('all');
     expect(html).toContain('>any<');
     expect(html).toContain('of these are true');
     expect(html).toContain('Add condition');
@@ -398,21 +404,25 @@ describe('field list and preview', () => {
   });
 
   it('uses the known type to narrow operators', () => {
-    const html = markup({
+    vi.mocked(EditorSelect).mockClear();
+    markup({
       place: 'branch',
       value: leaf('trigger.properties.total', 5),
       fields: buildConditionFields(paths, 'branch'),
     });
-    expect(html).toContain('is at least');
-    expect(html).not.toContain('starts with');
+    expect(menuLabels()).toContain('Is greater than or equal to');
+    expect(menuLabels()).not.toContain('starts with');
   });
 
-  it('reports True or False for the test data when a context exists', () => {
+  it('shows the path taken by the sample when a context exists', () => {
     const value = leaf('trigger.total', 5, 'gte');
-    expect(markup({ place: 'branch', value, previewContext: { trigger: { total: 9 } } })).toContain('True for the test data');
-    expect(markup({ place: 'branch', value, previewContext: { trigger: { total: 1 } } })).toContain('False for the test data');
-    expect(markup({ place: 'branch', value })).not.toContain('for the test data');
-    expect(markup({ place: 'branch', value: { op: 'eq', path: '', value: '' }, previewContext: {} })).not.toContain('for the test data');
+    expect(markup({ place: 'branch', value, previewContext: { trigger: { total: 9 } } })).toContain('The example takes the Yes path');
+    expect(markup({ place: 'branch', value, previewContext: { trigger: { total: 1 } } })).toContain('The example takes the No path');
+    const plain = markup({ place: 'branch', value }).split('<details')[0];
+    expect(plain).toContain('Add condition');
+    expect(plain).toContain('Add group');
+    expect(markup({ place: 'branch', value })).not.toContain('The example takes the ');
+    expect(markup({ place: 'branch', value: { op: 'eq', path: '', value: '' }, previewContext: {} })).not.toContain('The example takes the ');
   });
 });
 
@@ -522,7 +532,7 @@ describe('review fixes: modes and drafts', () => {
 
   it('shows no test evaluation for a formula under Conditions', () => {
     const html = markup({ place: 'branch', value: formula, initialMode: 'conditions', previewContext: { trigger: { total: 9 } } });
-    expect(html).not.toContain('for the test data');
+    expect(html).not.toContain('The example takes the ');
   });
 
   it('replaces a formula with the remembered conditions or a new row', () => {
@@ -646,12 +656,12 @@ describe('review fixes: previews', () => {
   const fallbackValue = { op: 'not', child: leaf('trigger.total', 5, 'gte') };
 
   it('keeps the live preview in the fallback view', () => {
-    expect(markup({ place: 'branch', value: fallbackValue, previewContext: context })).toContain('False for the test data');
+    expect(markup({ place: 'branch', value: fallbackValue, previewContext: context })).toContain('The example takes the No path');
   });
 
   it('keeps the live preview in JSON mode', () => {
     const html = markup({ place: 'branch', value: leaf('trigger.total', 5, 'gte'), previewContext: context, initialMode: 'json' });
-    expect(html).toContain('True for the test data');
+    expect(html).toContain('The example takes the Yes path');
   });
 
   it('shows the preview for a hold_until filter', () => {
@@ -660,8 +670,8 @@ describe('review fixes: previews', () => {
   });
 
   it('hides the preview for an incomplete condition and in Formula mode', () => {
-    expect(markup({ place: 'branch', value: { op: 'gt', path: 'a', value: '' }, previewContext: context })).not.toContain('for the test data');
-    expect(markup({ place: 'branch', value: leaf('trigger.total', 5, 'gte'), previewContext: context, initialMode: 'formula' })).not.toContain('for the test data');
+    expect(markup({ place: 'branch', value: { op: 'gt', path: 'a', value: '' }, previewContext: context })).not.toContain('The example takes the ');
+    expect(markup({ place: 'branch', value: leaf('trigger.total', 5, 'gte'), previewContext: context, initialMode: 'formula' })).not.toContain('The example takes the ');
   });
 
   it('feeds hold_until a preview from its own pinned event', () => {
@@ -798,13 +808,13 @@ describe('review fixes: choice, null, undo and formula-draft edge cases', () => 
   it('P2-8 hides the live test preview while the JSON draft is broken', () => {
     const value = leaf('a', 'x');
     const context = { a: 'x' };
-    expect(markup({ place: 'branch', value, previewContext: context })).toContain('True for the test data');
+    expect(markup({ place: 'branch', value, previewContext: context })).toContain('The example takes the Yes path');
     const formatted = JSON.stringify(value, null, 2);
     const entry = applyConditionJsonEdit('{bad', formatted, 'branch').entry;
     const broken = markup({ place: 'branch', value, previewContext: context, draft: entry, initialMode: 'json' });
-    expect(broken).not.toContain('True for the test data');
-    expect(broken).not.toContain('False for the test data');
-    expect(markup({ place: 'branch', value: lonely, previewContext: context })).not.toContain('for the test data');
+    expect(broken).not.toContain('The example takes the Yes path');
+    expect(broken).not.toContain('The example takes the No path');
+    expect(markup({ place: 'branch', value: lonely, previewContext: context })).not.toContain('The example takes the ');
   });
 });
 
@@ -827,4 +837,14 @@ describe('source hygiene', () => {
       expect(source).not.toMatch(/\/\*/);
     }
   });
+});
+
+vi.mock('../../components/EditorSelect', { spy: true });
+function menuLabels() {
+  return vi.mocked(EditorSelect).mock.calls.flatMap(([props]) => props.options.map(option => option.label));
+}
+
+it('puts the branch sample before advanced condition controls', () => {
+  const html = markup({ place: 'branch', value: leaf('trigger.total', 5, 'gte'), previewContext: { trigger: { total: 9 } } });
+  expect(html.indexOf('The example takes the Yes path')).toBeLessThan(html.indexOf('Add condition'));
 });

@@ -1,5 +1,10 @@
 'use client';
 
+import { ServiceIcon } from './list-parts';
+import { startsWhen } from '../lib/automations';
+import { TriangleAlert, Workflow } from 'lucide-react';
+
+import { Disclosure, Checkbox, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, SelectField, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 import { canonicalizeJson, scanRawSecrets, sha256Hex } from '@archwayai/flows-config';
 import {
   exportTop25ConnectTools,
@@ -8,7 +13,7 @@ import {
   type ExtensionPicker,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
-import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, X } from 'lucide-react';
+import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
 import { pruneStaleCredentialMappings } from '../lib/import-flow';
@@ -79,6 +84,7 @@ import {
   mergeLocalObservedSchemas,
   pruneSuppressedFlowPins,
 } from '../lib/upstream-schema';
+import { changedStepIds } from '../lib/version-diff';
 import { runDiffMapsEqual, type RunStepDiffKind } from '../lib/run-diff';
 import type {
   PaletteItem,
@@ -142,12 +148,12 @@ import {
   editorViewLabel,
   guardBusy,
   runListHref,
-  statusWord,
-  toFrameActions,
+
   type EditorAction,
   type EditorActionList,
 } from '../lib/editor-actions';
 import { rememberRecentEvent, selectTestResult, stepsNotReached, type TestDataChoice } from '../lib/test-results';
+import { recentRuns } from '../lib/recent-runs';
 import { CheckButton, CheckPanel } from './CheckPanel';
 import { CopilotPanel } from './CopilotPanel';
 import {
@@ -155,16 +161,17 @@ import {
   useFlowsPageHeader,
   type FlowsPageHeaderOverride,
 } from './FlowsAppFrame';
-import { GitOpsPanel } from './GitOpsPanel';
+import { GitOpsPanel, loadedVersion } from './GitOpsPanel';
+import { StepList, usePhoneLayout } from './StepList';
 import { FlowCanvas, useHostColorMode } from './FlowCanvas';
 import { buildInsertAfterLabel } from './FlowEdge';
 import { ImportFlowModal } from './ImportFlowModal';
 import { LeaveDialog } from './LeaveDialog';
-import { describeFlowStep } from './FlowNodeCard';
+import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
 import { NodeInspector, type InspectorTab } from './NodeInspector';
 import { NodePalette } from './NodePalette';
 import { RunInspector } from './RunInspector';
-import { TestResultsPanel } from './TestResultsPanel';
+import { TestDataMenu, TestResultsPanel } from './TestResultsPanel';
 import { TriggerTesterModal } from './TriggerTesterModal';
 
 ensureBrowserBuffer();
@@ -313,13 +320,13 @@ function MoreMenu({ items }: { items: readonly MoreMenuItem[] }) {
       <button
         ref={buttonRef}
         type="button"
-        className="studio-icon-button studio-more-button"
+        className="studio-button studio-more-button"
         aria-label="More"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(value => !value)}
       >
-        <MoreHorizontal size={16} aria-hidden="true" />
+        <MoreHorizontal size={16} aria-hidden="true" /> More
       </button>
       {open && (
         <ul className="studio-menu is-end" role="menu" aria-label="More">
@@ -351,23 +358,34 @@ function MoreMenu({ items }: { items: readonly MoreMenuItem[] }) {
   );
 }
 
-export function EditorActionButtons({ actions }: { actions: EditorActionList }) {
+export function EditorActionButtons({ actions, onDiscard, publishDisabled, needsChannel, secondary }: {
+  secondary?: boolean;
+  actions: EditorActionList;
+  onDiscard?: () => void;
+  publishDisabled?: boolean;
+  needsChannel?: boolean;
+}) {
   const render = (action: EditorAction, primary: boolean) => (
-    <button
+    <Button
       key={action.id}
+      className={action.id !== 'publish' ? undefined
+        : needsChannel ? 'studio-blocked-publish'
+        : publishDisabled && primary ? 'studio-invalid-publish' : undefined}
       type="button"
-      className={primary ? 'studio-button studio-primary' : 'studio-button'}
+      variant={primary && action.id !== 'edit' ? 'primary' : 'secondary'}
       aria-busy={action.busy}
-      disabled={action.disabled}
+      disabled={action.disabled || action.busy || (action.id === 'publish' && publishDisabled)}
       onClick={action.onSelect}
     >
       {action.label}
-    </button>
+    </Button>
   );
   return (
     <div className="studio-editor-actions" role="group" aria-label="Flow actions">
-      {actions.secondary.map(action => render(action, false))}
-      {actions.primary && render(actions.primary, actions.primary.id !== 'edit')}
+      {actions.secondary.filter(action => action.id === 'test').map(action => render(action, false))}
+      {onDiscard && <Button onClick={onDiscard}>Discard</Button>}
+      {actions.secondary.filter(action => action.id !== 'test').map(action => render(action, false))}
+      {actions.primary && render(actions.primary, !secondary)}
     </div>
   );
 }
@@ -410,6 +428,8 @@ export function FlowsStudioWorkspace({
   const [history, setHistory] = useState(() => createHistory(initialFlow));
   const [mode, setMode] = useState<StudioMode>(() => normalizeMode(initialQuery?.mode));
   const [tab, setTab] = useState<StudioTab>(() => normalizeTab(initialQuery?.tab));
+  const phone = usePhoneLayout();
+  const [showDiagram, setShowDiagram] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(initialQuery?.node ?? '');
   const [selectedRunId, setSelectedRunId] = useState<string>(initialQuery?.run ?? '');
   const selectedNodeIdRef = useRef(selectedNodeId);
@@ -421,6 +441,7 @@ export function FlowsStudioWorkspace({
   const handleFocusNodeHandled = useCallback((seq: number) => {
     setFocusNodeRequest(prev => (prev && prev.seq === seq ? null : prev));
   }, []);
+  const [checkRevision, setCheckRevision] = useState(0);
   const [checkOpen, setCheckOpen] = useState(false);
   const [numbersOn, setNumbersOn] = useState(false);
   const [analyticsResult, setAnalyticsResult] = useState<AnalyticsResult | 'loading' | null>(null);
@@ -450,15 +471,21 @@ export function FlowsStudioWorkspace({
     dataSource.getLoadedVersionId?.(initialFlow.slug),
   );
   const [runRefreshToken, setRunRefreshToken] = useState(0);
+  const [replaceStart, setReplaceStart] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFocusToken, setPickerFocusToken] = useState(0);
   const [pendingSource, setPendingSource] = useState<PendingNodeSource | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [assistantQuery, setAssistantQuery] = useState('');
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [manifests, setManifests] = useState<ExtensionManifest[] | undefined>(undefined);
   const [flowMeta, setFlowMeta] = useState<{
     status: string;
     versionLabel?: string;
+    liveDefinition: StudioFlow | undefined;
+    draftLabel: string;
+    runsKnown: boolean;
+    windowKnown: boolean;
     totalRuns: number;
     runsCapped: boolean;
     heldRuns: number;
@@ -512,6 +539,7 @@ export function FlowsStudioWorkspace({
   const canPublishFlow =
     !frame?.consoleConfigured || frame.orgRole === 'owner' || frame.orgRole === 'admin';
   const flow = history.present;
+  const changedSteps = useMemo(() => changedStepIds(flowMeta?.liveDefinition, flow), [flowMeta?.liveDefinition, flow]);
   const flowNodeOrder = useMemo(
     () => [flow.trigger.id, ...flow.nodes.map(node => node.id)],
     [flow.trigger.id, flow.nodes],
@@ -519,6 +547,15 @@ export function FlowsStudioWorkspace({
   const editable = canEditFlow && mode === 'edit';
   const latestFlowRef = useRef(flow);
   latestFlowRef.current = flow;
+  const jsonProblem = useMemo(() => {
+    if (!jsonDirty) return '';
+    try { JSON.parse(jsonDraft); return ''; }
+    catch (error) {
+      return error instanceof SyntaxError && /end of JSON/i.test(error.message)
+        ? 'Unexpected end of JSON. Finish the definition before applying it.'
+        : 'Check the JSON before applying it.';
+    }
+  }, [jsonDirty, jsonDraft]);
   const jsonDirtyRef = useRef(jsonDirty);
   jsonDirtyRef.current = jsonDirty;
   const serverPinsRef = useRef<Record<string, unknown> | null>(structuredClone(initialFlow.pinData ?? {}));
@@ -766,7 +803,7 @@ export function FlowsStudioWorkspace({
     } catch {
       return { summary: null, failed: true };
     }
-  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable]);
+  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable, checkRevision]);
   const validation = useMemo(
     () =>
       validationResult.summary ?? {
@@ -779,6 +816,7 @@ export function FlowsStudioWorkspace({
       },
     [validationResult],
   );
+  const readStarts = selectedNodeId === flow.trigger.id && flow.trigger.type === 'connections_event';
   const canShowNumbers = Boolean(dataSource.fetchFlowAnalytics);
 
   useEffect(() => {
@@ -786,7 +824,7 @@ export function FlowsStudioWorkspace({
   }, []);
 
   useEffect(() => {
-    if (!numbersOn || !dataSource.fetchFlowAnalytics) {
+    if ((!numbersOn && !readStarts) || !dataSource.fetchFlowAnalytics) {
       setAnalyticsResult(null);
       return;
     }
@@ -798,7 +836,7 @@ export function FlowsStudioWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [numbersOn, dataSource, flow.slug, runRefreshToken]);
+  }, [numbersOn, readStarts, dataSource, flow.slug, runRefreshToken]);
 
   const numbers = useMemo<NumbersState>(() => {
     if (!numbersOn || !canShowNumbers) return { status: 'off' };
@@ -889,7 +927,7 @@ export function FlowsStudioWorkspace({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [checkOpen, dataSource, flow, editable, canEditFlow, draftDirty, contentSha256]);
+  }, [checkOpen, checkRevision, dataSource, flow, editable, canEditFlow, draftDirty, contentSha256]);
 
   useEffect(() => {
     if (!checkOpen || !dataSource.fetchFlowOverlaps) return;
@@ -900,7 +938,7 @@ export function FlowsStudioWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [checkOpen, dataSource, flow.slug, runRefreshToken]);
+  }, [checkOpen, checkRevision, dataSource, flow.slug, runRefreshToken]);
   const definitionSignature = useMemo(() => computeDefinitionSignature(flow), [flow]);
   const dryRunMatchesDraft = Boolean(dryRun) && matchesDryRunDraft(dryRunDefinitionSig, definitionSignature);
   const baselineDefinitionSignature = useMemo(() => computeDefinitionSignature(baselineFlow), [baselineFlow]);
@@ -1020,6 +1058,7 @@ export function FlowsStudioWorkspace({
     }
     if (!canUndo(history)) return;
     const next = undoHistory(history);
+    setStatusMessage(current => current === 'Arranged the steps.' ? '' : current);
     latestFlowRef.current = next.present;
     flowRevision.current += 1;
     setHistory(next);
@@ -1079,6 +1118,7 @@ export function FlowsStudioWorkspace({
       });
       if (!allowed) return;
       if (shortcut === 'picker') {
+        if ((frame && !event.shiftKey) || event.repeat || event.isComposing) return;
         if (tabRef.current !== 'editor') return;
         event.preventDefault();
         togglePickerRef.current();
@@ -1090,7 +1130,7 @@ export function FlowsStudioWorkspace({
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editable, handleUndo, handleRedo]);
+  }, [editable, frame, handleUndo, handleRedo]);
 
   function updateTab(nextTab: StudioTab) {
     if (nextTab !== 'editor') {
@@ -1146,12 +1186,13 @@ export function FlowsStudioWorkspace({
   }, [closePicker]);
 
   const openPicker = useCallback(
-    (options: { source?: PendingNodeSource; returnFocusKey?: string } = {}) => {
+    (options: { replaceStart?: boolean; source?: PendingNodeSource; returnFocusKey?: string } = {}) => {
       if (jsonDirtyRef.current) {
         setErrorMessage(JSON_BLOCK_MESSAGE);
         return;
       }
       pickerReturnKeyRef.current = options.returnFocusKey ?? null;
+      setReplaceStart(Boolean(options.replaceStart));
       setPendingSource(options.source ?? null);
       setPickerOpen(true);
       setCopilotOpen(false);
@@ -1237,7 +1278,7 @@ export function FlowsStudioWorkspace({
 
   function closeCheck() {
     setCheckOpen(false);
-    panelFocus.restore(() => rootRef.current?.querySelector<HTMLElement>('.studio-check-button'));
+    panelFocus.restore(() => document.querySelector<HTMLElement>('.studio-check-button'));
   }
 
   function closeSelectedPanel() {
@@ -1252,6 +1293,7 @@ export function FlowsStudioWorkspace({
   }
 
   function handleCanvasSelect(nodeId: string) {
+    if (panelTab === 'test') setPanelTab('setup');
     closePicker();
     setSettingsOpen(false);
     if (nodeId) {
@@ -1279,7 +1321,7 @@ export function FlowsStudioWorkspace({
     setCopilotOpen(false);
     setDryRunStepSelection(dryRun ? { run: dryRun, index: selection.index } : null);
     updateSelectedNode(selection.selectedNodeId);
-    setPanelTab(selection.panelTab);
+    setPanelTab(selection.panelTab === 'results' ? 'test' : selection.panelTab);
     setFocusNodeRequest(previous => ({ id: selection.focusNodeId, seq: (previous?.seq ?? 0) + 1 }));
   }
 
@@ -1333,7 +1375,7 @@ export function FlowsStudioWorkspace({
       return;
     }
     commitFlow(applyAutoLayoutToFlow(flow));
-    setStatusMessage('Tidied up the steps.');
+    setStatusMessage('Arranged the steps.');
   }
 
   function handleAddStickyNote(origin?: HTMLElement | null) {
@@ -1393,7 +1435,15 @@ export function FlowsStudioWorkspace({
       adoptSavedPins(cleanSaved);
       setBaselineFlow(cleanSaved);
       syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(cleanSaved.slug));
-      await syncPinsToServer(flowToSave, suppressedNodeIds);
+      try {
+        await syncPinsToServer(flowToSave, suppressedNodeIds);
+      } catch (reason) {
+        if (mountedRef.current && latestFlowRef.current.slug === initiatingSlug) {
+          const detail = reason instanceof Error ? reason.message : '';
+          setErrorMessage(('Some test data could not be saved. ' + detail).trim());
+        }
+        return false;
+      }
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return false;
       if (revision === flowRevision.current) {
         saveCurrent = true;
@@ -1402,7 +1452,7 @@ export function FlowsStudioWorkspace({
         setCodeInputDrafts({});
         setFilterDrafts({});
     setReentryDrafts({});
-        setStatusMessage('Saved draft version.');
+        setStatusMessage('Saved');
       } else {
         setStatusMessage('Saved earlier draft; newer local edits were preserved.');
       }
@@ -1527,22 +1577,22 @@ export function FlowsStudioWorkspace({
       return;
     }
     if (expectedFingerprint !== contentSha256) {
-      setErrorMessage('The automation changed since this Copilot draft was generated. Generate a fresh draft before applying.');
+      setErrorMessage('The automation changed since this Assistant draft was generated. Generate a fresh draft before applying.');
       return;
     }
     if (nextFlow.slug !== latestFlowRef.current.slug) {
-      setErrorMessage('Refused Copilot draft whose automation slug does not match the open automation.');
+      setErrorMessage('The Assistant draft was refused because it is for a different automation.');
       return;
     }
     if (scanRawSecrets(nextFlow).length > 0) {
-      setErrorMessage('Refused Copilot draft containing raw secrets.');
+      setErrorMessage('Refused Assistant draft containing raw secrets.');
       return;
     }
     const checked = liveConnectAvailable
       ? validateStudioFlow(nextFlow, liveConnectTools, { liveOnly: true })
       : validateStudioFlow(nextFlow, effectiveConnectTools);
     if (!checked.ok) {
-      setErrorMessage('Refused Copilot draft that failed Studio validation.');
+      setErrorMessage('Refused Assistant draft that failed Studio validation.');
       return;
     }
     const laidOut = pruneStaleHttpPins(applyAutoLayoutToFlow(nextFlow)).flow;
@@ -1550,7 +1600,7 @@ export function FlowsStudioWorkspace({
     setCopilotOpen(false);
     updateTab('editor');
     updateSelectedNode(laidOut.nodes[0]?.id ?? laidOut.trigger.id);
-    setStatusMessage(`Applied Copilot draft: ${summary}`);
+    setStatusMessage('Applied Assistant changes to the draft.');
   }
 
   const handleDryRun = useCallback(async (
@@ -1655,7 +1705,7 @@ export function FlowsStudioWorkspace({
       if (!typing) {
         setTab('editor');
         onQueryChange?.({ tab: 'editor', run: run.id });
-        setPanelTab('results');
+        setPanelTab('test');
         setCheckOpen(false);
         setCopilotOpen(false);
         setSettingsOpen(false);
@@ -1665,7 +1715,7 @@ export function FlowsStudioWorkspace({
           updateSelectedNode(latestFlowRef.current.trigger.id);
         }
       }
-      setStatusMessage(`Test finished: ${run.status.replaceAll('_', ' ')}.`);
+      setStatusMessage('');
       return { ok: true, openedResults: !typing };
     } catch (reason) {
       const error = reason instanceof Error ? reason.message : 'Unable to run simulation';
@@ -1826,7 +1876,7 @@ export function FlowsStudioWorkspace({
       dataSource.listVersions ? dataSource.listVersions(flow.slug) : Promise.resolve([]),
     ]).then(([summariesRes, runsRes, versionsRes]) => {
       if (!active) return;
-      if (summariesRes.status !== 'fulfilled' || runsRes.status !== 'fulfilled') {
+      if (summariesRes.status !== 'fulfilled') {
         setFlowMeta(null);
         return;
       }
@@ -1835,22 +1885,26 @@ export function FlowsStudioWorkspace({
         setFlowMeta(null);
         return;
       }
-      const serverRuns = runsRes.value.filter(run => !run.dryRun);
+      const { rows: serverRuns, windowKnown, capped, countsKnown } = recentRuns(runsRes.status === 'fulfilled' ? runsRes.value : []);
       const versions = versionsRes.status === 'fulfilled' ? versionsRes.value : [];
       const publishedVersion =
         summary.activeVersionNum ?? versions.find(item => item.published)?.version;
-      const latestVersion = versions.reduce((max, item) => Math.max(max, item.version), 0);
-      const versionLabel =
-        publishedVersion !== undefined
-          ? `Version ${publishedVersion}`
-          : summary.status === 'draft' && latestVersion > 0
-            ? `Draft v${latestVersion}`
-            : undefined;
+      const loaded = loadedVersion(versions, baselineFlow, dataSource.getLoadedVersionId?.(flow.slug) ?? undefined);
+      const live = summary.status === 'active'
+        ? (publishedVersion === undefined ? 'Live version unknown' : `Version ${publishedVersion} is live`)
+        : summary.status === 'inactive' ? 'Paused' : '';
+      const versionLabel = loaded?.published
+        ? (summary.status === 'inactive' ? `Version ${loaded.version} is paused` : live)
+        : [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · ');
       setFlowMeta({
         status: summary.status,
-        ...(versionLabel ? { versionLabel } : {}),
+        liveDefinition: versions.find(item => item.version === publishedVersion)?.definition,
+        versionLabel,
+        draftLabel: [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · '),
+        runsKnown: runsRes.status === 'fulfilled' && countsKnown,
         totalRuns: serverRuns.length,
-        runsCapped: serverRuns.length >= 50,
+        windowKnown,
+        runsCapped: capped,
         heldRuns: serverRuns.filter(r => runState(r).filter === 'waiting_approval').length,
         failedRuns: serverRuns.filter(r => runState(r).filter === 'failed').length,
       });
@@ -1858,7 +1912,7 @@ export function FlowsStudioWorkspace({
     return () => {
       active = false;
     };
-  }, [dataSource, flow.slug, runRefreshToken]);
+  }, [dataSource, flow.slug, runRefreshToken, baselineFlow]);
 
   const dryRunHandlerRef = useRef<() => void>(() => {});
   const publishHandlerRef = useRef<() => void>(() => {});
@@ -1881,6 +1935,7 @@ export function FlowsStudioWorkspace({
     hasStep: Boolean(selectedNode),
     settingsOpen,
   });
+  const inlineStart = showPicker && replaceStart && rightPanel === 'step' && selectedNode?.id === flow.trigger.id;
   const showInlineCopilot = rightPanel === 'assistant';
   const showCheck = rightPanel === 'check';
   const showSidePanel = rightPanel !== 'none';
@@ -1992,6 +2047,9 @@ export function FlowsStudioWorkspace({
     document.addEventListener('click', onClick, true);
     return () => document.removeEventListener('click', onClick, true);
   }, []);
+  const [shortcuts, setShortcuts] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmPublish, setConfirmPublish] = useState(false);
   const publishWaitTimerRef = useRef(0);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2066,7 +2124,7 @@ export function FlowsStudioWorkspace({
         canEdit: canEditFlow,
         canPublish: canPublishFlow,
         busyAction,
-        draftsBlocked: hasPendingInspectorErrors,
+        draftsBlocked: hasPendingInspectorErrors || Boolean(jsonProblem),
         onTest: () => dryRunHandlerRef.current(),
         onSaveDraft: () => saveHandlerRef.current(),
         onPublish: () => publishHandlerRef.current(),
@@ -2075,26 +2133,67 @@ export function FlowsStudioWorkspace({
           modeHandlerRef.current('edit');
         },
       }),
-    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors, editPublishGuard],
+    [editable, canEditFlow, canPublishFlow, busyAction, hasPendingInspectorErrors, jsonProblem, editPublishGuard],
   );
 
+  const checkHandler = useRef(toggleCheck);
+  checkHandler.current = toggleCheck;
+  const [versionImport, setVersionImport] = useState(false);
+  const [versionActions, setVersionActions] = useState<HTMLDivElement | null>(null);
+  const [runBadge, setRunBadge] = useState<HTMLSpanElement | null>(null);
+  const [runActions, setRunActions] = useState<HTMLDivElement | null>(null);
+  const [runTime, setRunTime] = useState('');
+  const sourceTemplate = dataSource.copiedFrom?.(flow.slug);
+  const [confirmedChannels, setConfirmedChannels] = useState(new Set<string>());
+  const channelStep = editable && sourceTemplate && flow.nodes.find(node => {
+    if (typeof node.tool !== 'string' || !/slack/i.test(node.tool)) return false;
+    const channel = node.args && typeof node.args === 'object' && 'channel' in node.args ? node.args.channel : undefined;
+    const original = initialFlow.nodes.find(step => step.id === node.id)?.args;
+    if (channel === undefined && !(original && typeof original === 'object' && 'channel' in original)) return false;
+    if (typeof channel === 'string' ? !channel.trim() : !channel) return true;
+    return original && typeof original === 'object' && 'channel' in original &&
+      original.channel === channel && !confirmedChannels.has(node.id);
+  });
+  const needsChannel = Boolean(channelStep);
   const frameHeaderOverride = useMemo<FlowsPageHeaderOverride | null>(() => {
     if (!frame) return null;
     return {
-      title: flow.title,
-      back: { label: frame.appName, href: '/' },
-      actions: toFrameActions(editorActions),
+      showShortcuts: () => setShortcuts(true),
+      requestLeave: unsaved ? (proceed: () => void) => leaveGuard.request(() => {
+        markLeaving();
+        proceed();
+      }) : undefined,
+      automation: { label: initialFlow.title, href: '/flows/' + encodeURIComponent(initialFlow.slug) },
+      titleBadge: tab === 'runs' ? <span ref={setRunBadge} /> : undefined,
+      title: tab === 'gitops' ? (versionImport ? 'Import a file' : 'Versions') : tab === 'runs' && runTime ? `${flow.title}, ${runTime}` : flow.title,
+      back: tab === 'gitops' ? { label: flow.title, href: '/flows/' + encodeURIComponent(flow.slug) + (editable ? '?mode=edit' : '') } : tab === 'runs' ? { label: 'Runs', href: '/runs' } : { label: frame.appName, href: '/' },
+      actions: {
+        content: tab === 'gitops' ? <div className="studio-title-actions" ref={setVersionActions} /> : tab === 'runs' ? <div className="studio-title-actions" ref={setRunActions}>
+          <Button onClick={() => updateTab('editor')}>Open automation</Button>
+        </div> : (
+          <div className="studio-title-actions">
+            {editable && <CheckButton report={checkReport} open={showCheck} onToggle={() => checkHandler.current()} />}
+            {canEditFlow && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem) || needsChannel || publishBlocked(checkReport)} needsChannel={needsChannel}
+              secondary={!jsonProblem && (tab === 'json' || copilotOpen || (showPicker || rightPanel !== 'none'))}
+              onDiscard={unsaved && editable ? () => setConfirmDiscard(true) : undefined} />}
+          </div>
+        ),
+      },
       ...(copilotAvailable
         ? {
+            askAssistant: !copilotOpen ? (query: string) => {
+              setAssistantQuery(query);
+              setCopilotOpen(true);
+            } : undefined,
             assistant: {
-              name: 'Copilot',
-              context: flow.title,
+              name: 'Assistant',
               open: copilotOpen,
               onOpenChange: setCopilotOpen,
               content: (
                 <div className="studio-frame-body">
                   <CopilotPanel
                     inFrame
+                    initialPrompt={assistantQuery}
                     flow={flow}
                     flowFingerprint={contentSha256}
                     hasUnappliedJson={jsonDirty}
@@ -2115,15 +2214,29 @@ export function FlowsStudioWorkspace({
     };
   }, [
     frame,
+    unsaved,
+    leaveGuard,
+    markLeaving,
     flow,
     editorActions,
+    versionImport,
+    initialFlow,
+    runTime,
+    tab,
+    checkReport,
+    needsChannel,
+    showPicker,
+    rightPanel,
+    showCheck,
     copilotAvailable,
     canEditFlow,
     editable,
     dataSource,
+    assistantQuery,
     copilotOpen,
     contentSha256,
     jsonDirty,
+    jsonProblem,
     copilotConnectTools,
   ]);
   useFlowsPageHeader(frameHeaderOverride);
@@ -2146,6 +2259,7 @@ export function FlowsStudioWorkspace({
     void handleSaveDraft().finally(restore);
   });
   publishHandlerRef.current = guardBusy(isBusy, () => {
+    if (needsChannel) return;
     const blockReason = editPublishGuard.publishBlockReason();
     if (blockReason === 'repeat') return;
     if (blockReason === 'edit') {
@@ -2161,7 +2275,7 @@ export function FlowsStudioWorkspace({
       openCheck({ focusFirst: true });
       return;
     }
-    void handlePublish();
+    setConfirmPublish(true);
   });
   modeHandlerRef.current = next => {
     if (!canEditFlow && next === 'edit') return;
@@ -2173,11 +2287,19 @@ export function FlowsStudioWorkspace({
 
   const controls = editingControls({ editable, jsonDirty, canUndo: canUndo(history), canRedo: canRedo(history) });
   const moreItems: MoreMenuItem[] = [
-    { label: "This automation's settings", onSelect: openFlowSettings },
-    { label: 'Tidy up', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled, ...(controls.tidyUp.reason ? { reason: controls.tidyUp.reason } : {}) },
+    ...(frame ? [...EDITOR_VIEWS, { id: 'json', label: 'For developers' } as const]
+      .filter(view => view.id !== tab)
+      .map(view => ({ label: view.label, onSelect: () => updateTab(view.id) })) : []),
+    { label: 'Flow settings', onSelect: openFlowSettings },
+    ...(!canEditFlow || (frame && !editable && !checkReport.problemCount) ? [{ label: 'Check', onSelect: toggleCheck }] : []),
+    ...(!canEditFlow ? [
+      { label: 'Test', onSelect: () => dryRunHandlerRef.current(), disabled: Boolean(busyAction) },
+    ] : []),
+    { label: 'Arrange', onSelect: handleAutoLayout, disabled: controls.tidyUp.disabled, ...(controls.tidyUp.reason ? { reason: controls.tidyUp.reason } : {}) },
+    ...(editable ? [{ label: 'View automation', onSelect: () => updateMode('view') }] : []),
     { label: 'Add note', onSelect: handleAddStickyNote, disabled: controls.addNote.disabled, ...(controls.addNote.reason ? { reason: controls.addNote.reason } : {}) },
     ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
-    { label: 'GitOps', onSelect: () => updateTab('gitops') },
+    { label: 'Keyboard shortcuts', onSelect: () => setShortcuts(true) },
   ];
 
   return (
@@ -2186,71 +2308,52 @@ export function FlowsStudioWorkspace({
       className="studio-workspace"
       data-ds-theme={frame ? undefined : 'archway'}
       data-ds-mode={frame ? undefined : hostColorMode}
+      data-needs-channel={needsChannel}
       data-outline-primary={editorActions.primary?.id === 'edit' ? '' : undefined}
       aria-label={`Automation editor for ${flow.title}`}>
-      <header className="studio-editor-bar nokey">
+      {(!frame || (tab !== 'runs' && tab !== 'gitops')) && <header className="studio-editor-bar nokey">
         <div className="studio-editor-bar-start" aria-label="Automation status">
           {!frame && <h1 className="studio-editor-title">{flow.title}</h1>}
-          {flowMeta && (
-            <span className={`studio-live-pill${flowMeta.status === 'active' ? ' is-on' : ''}`}>
-              <span className="studio-live-dot" aria-hidden="true" />
-              <span>{statusWord(flowMeta.status)}</span>
-            </span>
-          )}
-          {flowMeta?.versionLabel && <span className="studio-version-label">{flowMeta.versionLabel}</span>}
+          {!canEditFlow && <span className="studio-view-only">View only</span>}
+          {editable && !sourceTemplate && flowMeta?.draftLabel.startsWith('Draft of version') && <span className="studio-view-only hidden sm:inline">Draft</span>}
+          {flowMeta?.versionLabel && <span className={canEditFlow && !editable && !unsaved && /^Version [0-9]+ is live$/.test(flowMeta.versionLabel) ? 'studio-version-label live-version' : 'studio-version-label'} title={editable || unsaved ? flowMeta.draftLabel : flowMeta.versionLabel}>
+            {editable && sourceTemplate ? 'Draft' : editable || unsaved ? flowMeta.draftLabel.split(' · ')[0] : flowMeta.versionLabel.replace(/^Version (\d+) is live$/, canEditFlow ? 'On   Version $1' : 'Live version $1')}
+          </span>}
+
+          {sourceTemplate && <span className="studio-template-source">Copy of the template “{sourceTemplate}”</span>}
           {(numbers.status === 'unavailable' || numbers.status === 'none') && (
             <span className="studio-numbers-note" role="status">
               {numbers.status === 'none' ? NUMBERS_AFTER_PUBLISH_MESSAGE : NUMBERS_UNAVAILABLE_MESSAGE}
             </span>
           )}
-          {unsaved && <span className="studio-unsaved">Unsaved changes</span>}
-          {!editable && flowMeta && (
-            <span className="studio-run-counts">
+          {!editable && canEditFlow && flowMeta && (
+            flowMeta.runsKnown ? <><span className="studio-muted">{flowMeta.windowKnown ? 'Last 30 days' : 'Recent runs'}{flowMeta.runsCapped && ' · Latest 50 records only'}</span><span className="studio-run-counts">
               <a href={runListHref(flow.slug)}>
                 {flowMeta.totalRuns}
                 {flowMeta.runsCapped ? '+' : ''} run{flowMeta.totalRuns === 1 && !flowMeta.runsCapped ? '' : 's'}
               </a>
               <a href={runListHref(flow.slug, 'waiting_approval')}>{flowMeta.heldRuns} held</a>
               <a href={runListHref(flow.slug, 'failed')}>{flowMeta.failedRuns} failed</a>
-            </span>
+              <a className="studio-button" href={runListHref(flow.slug)}>See runs</a>
+            </span></> : <span>Runs · Not known{flowMeta.runsCapped && ' · Latest 50 records only'} <a href={runListHref(flow.slug)}>See runs</a></span>
           )}
         </div>
 
         <div className="studio-editor-bar-middle">
-          <div className="studio-segmented studio-view-tabs" role="tablist" aria-label="Workspace view">
-            {EDITOR_VIEWS.map(view => (
-              <button
-                key={view.id}
-                type="button"
-                role="tab"
-                className="studio-segment-btn"
-                aria-selected={tab === view.id}
-                onClick={() => updateTab(view.id)}
-              >
-                {view.label}
-              </button>
-            ))}
-          </div>
-          <label className="studio-view-menu">
-            <span className="studio-sr-only">View</span>
-            <select
-              className="studio-input"
-              aria-label="View"
-              value={tab}
-              onChange={event => updateTab(normalizeTab(event.target.value))}
-            >
-              {EDITOR_VIEWS.map(view => (
-                <option key={view.id} value={view.id}>
-                  {view.label}
-                </option>
-              ))}
-              {tab === 'gitops' && <option value="gitops">{editorViewLabel('gitops')}</option>}
-            </select>
-            <ChevronDown size={14} aria-hidden="true" />
-          </label>
+          {!frame && <Tabs className="studio-view-tabs" value={tab} onValueChange={value => updateTab(normalizeTab(value))}>
+            <TabsList variant="page" aria-label="Workspace view">
+              {EDITOR_VIEWS.map(view => <TabsTrigger key={view.id} value={view.id}>{view.label}</TabsTrigger>)}
+              <TabsTrigger value="json">For developers</TabsTrigger>
+            </TabsList>
+          </Tabs>}
+          {!frame && <div className="studio-view-menu">
+            <SelectField aria-label="View" value={tab} onValueChange={value => updateTab(normalizeTab(value))}
+              options={[...EDITOR_VIEWS.map(({ id, label }) => ({ value: id, label })), { value: 'json', label: 'For developers' }]} />
+          </div>}
         </div>
 
         <div className="studio-editor-bar-end">
+          {(editable || unsaved) && <span role="status" className="studio-unsaved">{unsaved ? 'Not saved' : 'Saved'}</span>}
           {editable && (
             <div className="studio-toolbar-group" role="group" aria-label="History">
               <button
@@ -2281,28 +2384,16 @@ export function FlowsStudioWorkspace({
               </button>
             </div>
           )}
-          <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />
+          {frame && tab !== 'editor' && <Button onClick={() => updateTab('editor')}>Canvas</Button>}
+          {!canEditFlow && <span className="studio-muted">You can inspect this automation</span>}
+          {(!frame || (!editable && checkReport.problemCount > 0)) && canEditFlow && <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />}
           <MoreMenu items={moreItems} />
-          {editable && (
-            <button
-              type="button"
-              className="studio-button"
-              onClick={() => {
-                modeHandlerRef.current('view');
-                window.requestAnimationFrame(() => {
-                  if (focusLost(document.activeElement, document.body)) focusButtonByLabel(document, ['Edit']);
-                });
-              }}
-            >
-              Done
-            </button>
-          )}
-          {!frame && <EditorActionButtons actions={editorActions} />}
+          {!frame && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem)} />}
           {!frame && copilotAvailable && (
             <button
               type="button"
               className="studio-button studio-copilot-button"
-              title="AI Copilot"
+              title="Assistant"
               aria-pressed={copilotOpen}
               onClick={() => {
                 if (!copilotOpen) {
@@ -2314,11 +2405,12 @@ export function FlowsStudioWorkspace({
                 setCopilotOpen(open => !open);
               }}
             >
-              <span className="studio-copilot-label">AI Copilot</span>
+              <Wand2 size={14} aria-hidden="true" />
+              <span className="studio-copilot-label">Assistant</span>
             </button>
           )}
         </div>
-      </header>
+      </header>}
 
       {extensionsUnavailable && (
         <div className="studio-banner nokey" role="status">
@@ -2343,7 +2435,14 @@ export function FlowsStudioWorkspace({
         </div>
       )}
 
-      {(statusMessage || errorMessage) && (
+      {errorMessage.startsWith('Some test data could not be saved.') ? (
+        <div className="runs-notice channel-notice" role="alert">
+          <TriangleAlert size={16} className="text-ds-danger" aria-hidden />
+          Some test data could not be saved.
+          <span className="studio-muted">{errorMessage.slice('Some test data could not be saved.'.length)}</span>
+          <Button disabled={Boolean(busyAction)} onClick={() => saveHandlerRef.current()}>Try again</Button>
+        </div>
+      ) : ((statusMessage && statusMessage !== 'Saved') || errorMessage) && (
         <div
           className={errorMessage ? 'studio-banner is-error nokey' : 'studio-banner nokey'}
           role={errorMessage ? 'alert' : 'status'}
@@ -2362,30 +2461,15 @@ export function FlowsStudioWorkspace({
         </div>
       )}
 
-      <div className={`studio-workbench${showSidePanel && !showPicker ? ' has-side-panel' : ''}`}>
-        <div className={`studio-stage${showPicker ? ' has-drawer' : ''}`}>
-          {tab === 'gitops' ? <GitOpsPanel flow={flow} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setReentryDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+      <div className={`studio-workbench${showSidePanel && (!showPicker || inlineStart) ? ' has-side-panel' : ''}`}>
+        <div className={`studio-stage${showPicker && !inlineStart ? ' has-drawer' : ''}`}>
+          {tab === 'gitops' ? <GitOpsPanel onImportView={setVersionImport} actionsTarget={versionActions} flow={flow} baseline={baselineFlow} status={flowMeta?.status} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setReentryDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
             <div className="studio-json-pane">
-              <div className="studio-json-bar">
-                <span className="studio-muted mono">SHA-256 {contentSha256}</span>
-                {editable && (
-                  <div className="studio-toolbar-group">
-                    <button type="button" className="studio-button" disabled={!jsonDirty} onClick={handleDiscardJson}>
-                      Discard JSON
-                    </button>
-                    <button
-                      type="button"
-                      className="studio-button"
-                      disabled={!jsonDirty}
-                      onClick={handleApplyJson}
-                    >
-                      Apply JSON
-                    </button>
-                  </div>
-                )}
-              </div>
+              <h2>For developers</h2>
+              <Disclosure open summary="Automation JSON">
               <textarea
                 aria-label="Canonical flow definition JSON"
+                aria-invalid={Boolean(jsonProblem)}
                 className="studio-json-editor mono"
                 readOnly={!editable}
                 value={jsonDraft}
@@ -2395,10 +2479,54 @@ export function FlowsStudioWorkspace({
                   setJsonDirty(true);
                 }}
               />
+              </Disclosure>
+              {jsonProblem && <p role="alert" className="studio-test-error">{jsonProblem}</p>}
+              <div className="studio-json-bar">
+                {editable && (
+                  <div className="studio-toolbar-group">
+                    <button type="button" className="studio-button" disabled={!jsonDirty} onClick={handleDiscardJson}>
+                      Discard JSON
+                    </button>
+                    <Button
+                      type="button"
+                      variant="primary"
+                      disabled={!jsonDirty || Boolean(jsonProblem)}
+                      onClick={handleApplyJson}
+                    >
+                      Apply JSON
+                    </Button>
+                  </div>
+                )}
+                <span className="studio-muted mono">SHA-256 {contentSha256}</span>
+              </div>
+              <p className="studio-muted text-sm">Apply JSON updates the canvas. Changes are not saved until you save the draft.</p>
             </div>
           ) : (
             <>
+            {showCheck && checkReport.mustFix.length > 0 && <p className="runs-notice channel-notice" role="status">
+              <TriangleAlert size={16} aria-hidden />Fix the problems before publishing.
+            </p>}
+            {channelStep && <div className="runs-notice channel-notice">
+              <TriangleAlert size={16} aria-hidden />Choose where to post before you publish. <span className="studio-muted">The copy is a draft.</span>
+              {channelStep.args != null && typeof channelStep.args === 'object' && 'channel' in channelStep.args &&
+                typeof channelStep.args.channel === 'string' && channelStep.args.channel.trim() &&
+                <Button onClick={() => setConfirmedChannels(current => new Set(current).add(channelStep.id))}>Keep {channelStep.args.channel}</Button>}
+              <Button onClick={() => handleCanvasSelect(channelStep.id)}>Choose channel</Button>
+            </div>}
             <FlowCanvas
+              changedSteps={changedSteps}
+              compact={phone && tab === 'editor' && !showPicker && !showDiagram ? <>
+                <button type="button" className="studio-button studio-canvas-switch" onClick={() => setShowDiagram(true)}>
+                  <span className="studio-muted">View</span> Canvas <ChevronDown size={14} aria-hidden />
+                </button>
+                <StepList changedSteps={changedSteps} flow={flow} onSelect={handleCanvasSelect} validation={stepValidation}
+                  pendingChannelId={channelStep ? channelStep.id : undefined}
+                  steps={dryRun?.steps ?? []} highlightPath={dryRunMatchesDraft}
+                  runStatus={dryRun?.status} errorSummary={dryRun?.errorSummary} />
+              </> : null}
+              onShowDiagram={() => setShowDiagram(true)}
+              pendingChannelId={channelStep ? channelStep.id : undefined}
+              panelOpen={showPicker ? 'picker' : showSidePanel}
               flow={flow}
               editable={contentEditable}
               selectedNodeId={selectedNodeId}
@@ -2430,9 +2558,15 @@ export function FlowsStudioWorkspace({
               onToggleNumbers={canShowNumbers ? toggleNumbers : undefined}
               onOpenStart={openStartPanel}
             />
-            {showPicker && (
+            {phone && tab === 'editor' && showDiagram && !showPicker && (
+              <Button className="studio-show-steps" onClick={() => setShowDiagram(false)}>Show steps</Button>
+            )}
+            {showPicker && !inlineStart && (
               <NodePalette
-                items={pickerItems}
+                key={String(replaceStart)}
+                liveTools={liveConnectAvailable ? liveConnectToolNames : undefined}
+                replaceStart={replaceStart}
+                items={replaceStart ? pickerItems.filter(isTriggerPaletteItem) : pickerItems}
                 onAdd={item => addPaletteItem(item)}
                 onClose={dismissPicker}
                 focusToken={pickerFocusToken}
@@ -2460,6 +2594,8 @@ export function FlowsStudioWorkspace({
           />
         ) : rightPanel === 'runs' ? (
           <RunInspector
+            actionsTarget={runActions} badgeTarget={runBadge}
+            onRunTime={setRunTime}
             dataSource={dataSource}
             flowSlug={flow.slug}
             runId={selectedRunId || undefined}
@@ -2467,6 +2603,7 @@ export function FlowsStudioWorkspace({
             nodeOrder={flowNodeOrder}
             refreshToken={runRefreshToken}
             editable={editable}
+            canStop={canEditFlow}
             canReplay={canPublishFlow}
             onRunChange={updateSelectedRun}
             onNodeChange={updateSelectedNode}
@@ -2490,6 +2627,11 @@ export function FlowsStudioWorkspace({
             report={checkReport}
             stepName={stepName}
             onShowStep={showStepFromCheck}
+            onAddStep={editable && !jsonDirty ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}
+            onCheckAgain={() => {
+              refreshConnectedAccounts();
+              setCheckRevision(value => value + 1);
+            }}
             onOpenSettings={() => openFlowSettings()}
             onClose={closeCheck}
             focusFirstProblem={checkFocus.first}
@@ -2507,7 +2649,6 @@ export function FlowsStudioWorkspace({
             <div className="studio-panel-header">
               <h2 tabIndex={-1} data-panel-title>Sticky note</h2>
               <div className="studio-panel-header-end">
-                <span className="studio-code-tag mono">{selectedNote.id}</span>
                 <button type="button" className="studio-icon-button" aria-label="Close inspector" onClick={closeSelectedPanel}>
                   <X size={15} aria-hidden="true" />
                 </button>
@@ -2524,10 +2665,11 @@ export function FlowsStudioWorkspace({
                   onChange={event => handleUpdateNote(event.target.value)}
                 />
               </label>
+              <Disclosure summary="Note ID"><code>{selectedNote.id}</code></Disclosure>
               {editable && (
                 <button
                   type="button"
-                  className="studio-button studio-danger-btn"
+                  className="studio-button"
                   onClick={handleDeleteNote}
                 >
                   <Trash2 size={14} aria-hidden="true" />
@@ -2538,7 +2680,11 @@ export function FlowsStudioWorkspace({
           </aside>
         ) : rightPanel === 'step' && selectedNode ? (
           <NodeInspector
-            hidden={showPicker}
+            hidden={showPicker && !inlineStart}
+            startPicker={inlineStart && <NodePalette replaceStart items={pickerItems.filter(isTriggerPaletteItem)}
+              onAdd={item => addPaletteItem(item)} onClose={dismissPicker} focusToken={pickerFocusToken} />}
+            starts={analyticsResult && analyticsResult !== 'loading' && analyticsResult.status === 'ok' ? analyticsResult.data : undefined}
+            onToggleNumbers={canShowNumbers ? toggleNumbers : undefined}
             numbers={canShowNumbers ? numbers : undefined}
             flow={flow}
             dataSource={dataSource}
@@ -2588,7 +2734,10 @@ export function FlowsStudioWorkspace({
               setReentryDrafts(updater);
             }}
             onCommitPin={contentEditable ? handleCommitPinData : undefined}
-            onOpenFlowSettings={isSelectedTrigger ? () => openFlowSettings() : undefined}
+            onReplaceStart={editable ? () => openPicker({ replaceStart: true }) : undefined}
+            onSimulate={!busyAction ? () => dryRunHandlerRef.current() : undefined}
+            onOpenJson={() => updateTab('json')}
+            onOpenFlowSettings={() => openFlowSettings()}
             prepareStepTest={prepareStepTest}
             onChange={handleUpdateNode}
             onDelete={!isSelectedTrigger ? handleDeleteSelectedNode : undefined}
@@ -2600,16 +2749,35 @@ export function FlowsStudioWorkspace({
             testRunStatus={dryRun?.status}
             testRunErrorSummary={dryRun?.errorSummary}
             tab={panelTab}
-            onTabChange={setPanelTab}
+            onTabChange={next => { if (inlineStart) dismissPicker(); setPanelTab(next); }}
             stepTitle={stepName(selectedNode.id)}
+            stepPayload={testData.kind === 'recent' ? testData.payload : undefined}
+            stepDataMenu={<TestDataMenu choice={testData} recent={recentEvents}
+              disabled={busyAction === 'simulate'} onChoose={setTestData}
+              onOpenCustomData={() => setTriggerTesterOpen(true)} />}
             testResults={
               <TestResultsPanel
+                trigger={flow.trigger}
                 run={dryRun}
                 stale={!dryRunMatchesDraft}
                 busy={busyAction === 'simulate'}
                 selectedNodeId={selectedNodeId}
                 selectedIndex={selectedDryRunStepIndex}
-                stepName={stepName}
+                stepName={id => {
+                  if (id !== flow.trigger.id || stepName(id) !== 'Start') return stepName(id);
+                  return flow.trigger.eventName === 'order_created' ? 'Order placed' : describeFlowStep('trigger', flow.trigger).title;
+                }}
+                onTest={panelTab === 'test' ? () => dryRunHandlerRef.current() : undefined}
+                stepIcon={id => {
+                  const trigger = id === flow.trigger.id;
+                  if (trigger && typeof flow.trigger.eventName === 'string') {
+                    const { app } = startsWhen({ type: flow.trigger.type, eventName: flow.trigger.eventName });
+                    if (app) return <ServiceIcon slug={app} />;
+                  }
+                  const step = trigger ? flow.trigger : flow.nodes.find(node => node.id === id);
+                  return step && <span className="studio-small-icon"><StepIcon
+                    visual={classifyFlowStep(trigger ? 'trigger' : 'node', step, false)} nodeType={step.type} /></span>;
+                }}
                 onSelectStep={handleTestResultSelect}
                 stepOwner={stepOwner}
                 notReached={notReachedIds}
@@ -2683,15 +2851,15 @@ export function FlowsStudioWorkspace({
         ) : (
           <aside
             className="studio-inspector studio-panel nokey"
-            aria-label="This automation's settings"
+            aria-label="Flow settings"
             hidden={showPicker}
             tabIndex={-1}
             onKeyDown={event => handlePanelEscape(event, closeFlowSettings)}
           >
             <div className="studio-panel-header">
-              <h2 tabIndex={-1} data-panel-title>This automation&apos;s settings</h2>
+              <div className="flex items-center gap-2"><span className="rounded border p-1"><Workflow size={16} aria-hidden /></span><h2 tabIndex={-1} data-panel-title>Flow settings</h2></div>
               <div className="studio-panel-header-end">
-                                <button type="button" className="studio-icon-button" aria-label="Close this automation's settings" onClick={closeFlowSettings}>
+                                <button type="button" className="studio-icon-button" aria-label="Close Flow settings" onClick={closeFlowSettings}>
                   <X size={15} aria-hidden="true" />
                 </button>
               </div>
@@ -2722,58 +2890,61 @@ export function FlowsStudioWorkspace({
                   }}
                 />
               </label>
-              <label className="studio-field">
-                <span className="studio-field-label">Connect profile</span>
-                <input
-                  className="studio-input mono"
-                  disabled={!contentEditable}
-                  value={flow.tenant?.connectProfileSlug ?? ''}
-                  onChange={event =>
-                    commitFlow({
-                      ...flow,
-                      tenant: {
-                        ...(flow.tenant ?? {}),
-                        connectProfileSlug: event.target.value,
-                      },
-                    })
-                  }
-                />
-              </label>
               <label className="studio-checkbox-row">
-                <input
-                  type="checkbox"
+                <Checkbox
                   disabled={!contentEditable}
                   checked={flow.tenant?.consentPolicy?.cancelOnWithdrawal === true}
-                  onChange={event =>
+                  onCheckedChange={checked =>
                     commitFlow({
                       ...flow,
                       tenant: {
                         ...(flow.tenant ?? {}),
                         consentPolicy: {
                           ...(flow.tenant?.consentPolicy ?? {}),
-                          cancelOnWithdrawal: event.target.checked,
+                          cancelOnWithdrawal: checked === true,
                         },
                       },
                     })
                   }
                 />
-                <span>Cancel active runs on consent withdrawal</span>
+                <span className="text-[13px] text-ds-muted">Cancel active runs on consent withdrawal</span>
               </label>
-              <label className="studio-field">
-                <span className="studio-field-label">Automation to run on errors</span>
-                <input
-                  className="studio-input mono"
-                  disabled={!contentEditable}
-                  placeholder="Optional automation slug"
-                  value={flow.errorFlowSlug ?? ''}
-                  onChange={event => {
-                    const next: StudioFlow = { ...flow };
-                    if (event.target.value) next.errorFlowSlug = event.target.value;
-                    else delete next.errorFlowSlug;
-                    commitFlow(next);
-                  }}
-                />
-              </label>
+              <p className="studio-muted text-sm">This applies to active runs matched to the withdrawn consent.</p>
+              <Disclosure open summary="For developers">
+                <label className="studio-field">
+                  <span className="studio-field-label">Connect profile</span>
+                  <input
+                    className="studio-input"
+                    disabled={!contentEditable}
+                    value={flow.tenant?.connectProfileSlug ?? ''}
+                    onChange={event =>
+                      commitFlow({
+                        ...flow,
+                        tenant: {
+                          ...(flow.tenant ?? {}),
+                          connectProfileSlug: event.target.value,
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="studio-field">
+                  <span className="studio-field-label">Error handler automation</span>
+                  <input
+                    className="studio-input"
+                    disabled={!contentEditable}
+                    placeholder="Optional address name"
+                    value={flow.errorFlowSlug ?? ''}
+                    onChange={event => {
+                      const next: StudioFlow = { ...flow };
+                      if (event.target.value) next.errorFlowSlug = event.target.value;
+                      else delete next.errorFlowSlug;
+                      commitFlow(next);
+                    }}
+                  />
+                </label>
+              </Disclosure>
+              <p className="studio-muted text-sm">Save draft keeps these edits. Publish applies them to new runs.</p>
             </section>
 
           </aside>
@@ -2818,7 +2989,68 @@ export function FlowsStudioWorkspace({
           leaveGuard.request(open);
         }}
       />
-      {leaveState.open && <LeaveDialog state={leaveState} onChoose={choice => void leaveGuard.choose(choice)} />}
+      <Dialog open={shortcuts} onOpenChange={setShortcuts}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Keyboard shortcuts</DialogTitle>
+            <DialogDescription>Use Control instead of Command on Windows.</DialogDescription>
+          </DialogHeader>
+          <table className="w-full text-[13px] leading-[18px]">
+            <tbody>
+              {[
+                ...(frame ? [['Search', 'Command K']] : []),
+                ['Add step', 'Command Shift K'],
+                ['Undo', 'Command Z'],
+                ['Redo', 'Command Shift Z'],
+              ].map(([action, keys]) => <tr key={action}>
+                <th className="p-2 text-left font-normal text-ds-muted">{action}</th>
+                <td className="p-2 text-right">{keys}</td>
+              </tr>)}
+            </tbody>
+          </table>
+          <DialogFooter><Button onClick={() => setShortcuts(false)}>Close</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Discard changes to “{flow.title}”?</DialogTitle>
+            <DialogDescription>This restores the saved draft and removes unsaved edits and undo history.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button onClick={() => setConfirmDiscard(false)}>Cancel</Button>
+            <Button variant="danger" disabled={Boolean(busyAction)} onClick={() => {
+              latestFlowRef.current = baselineFlow;
+              flowRevision.current += 1;
+              setHistory(createHistory(baselineFlow));
+              setJsonDraft(JSON.stringify(baselineFlow, null, 2));
+              setJsonDirty(false);
+              setCodeDrafts({});
+              setCodeInputDrafts({});
+              setCodeInputModes({});
+              setFilterDrafts({});
+              setReentryDrafts({});
+              setDryRun(null);
+              setErrorMessage('');
+              setStatusMessage('');
+              setConfirmDiscard(false);
+            }}>Discard changes</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={confirmPublish} onOpenChange={setConfirmPublish}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Publish “{flow.title}”?</DialogTitle>
+            <DialogDescription>This saves the draft and turns it on for new runs. Its steps may contact customers or spend money. Runs in progress keep the version they started with.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button onClick={() => setConfirmPublish(false)}>Cancel</Button>
+            <Button variant="primary" disabled={needsChannel || Boolean(busyAction) || !canPublishFlow || !editable}
+              onClick={() => { setConfirmPublish(false); void handlePublish(); }}>Publish</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {leaveState.open && <LeaveDialog draftLabel={flowMeta?.draftLabel} state={leaveState} onChoose={choice => void leaveGuard.choose(choice)} />}
     </section>
   );
 }

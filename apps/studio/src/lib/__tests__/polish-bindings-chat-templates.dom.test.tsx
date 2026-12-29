@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 
+vi.mock('../../components/EditorSelect', { spy: true });
 const routerPush = vi.fn();
 const mockDataSource = {
   listFlowSummaries: vi.fn(async () => []),
@@ -22,7 +23,8 @@ vi.mock('../studio-data-source', () => ({
 import { TemplateRows } from '../../app/_components/TemplatesPage';
 import { ConnectBindingCards } from '../../components/ConnectBindingCards';
 import { HostedChatRunner } from '../../components/HostedChatRunner';
-import type { ConnectBinding } from '../connect-bindings';
+import { EditorSelect } from '../../components/EditorSelect';
+import { DUPLICATE_SLUG_MESSAGE, validateBindingDraft, type ConnectBinding } from '../connect-bindings';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createWave5bClient, DEFAULT_WAVE5B_TIMEOUT_MS, safeErrorMessage, Wave5bApiError } from '../wave5b-api';
@@ -78,6 +80,31 @@ function buttonByText(host: ParentNode, text: string): HTMLButtonElement {
 }
 
 describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () => {
+  it('renders the editor with inline validation errors', () => {
+    vi.mocked(EditorSelect).mockClear();
+    const draft = { ...binding('alpha', 'Alpha'), credentialRef: '', url: 'http://x.test' };
+    renderDom(<ConnectBindingCards initialBindings={[]}
+      initialEditor={{ mode: 'add', draft, errors: validateBindingDraft(draft) }} />);
+    const panel = document.querySelector('[role=dialog]')!;
+    expect(panel.querySelector('label')?.textContent).toBe('Name');
+    expect(panel.querySelector('#w5b-binding-slug')?.closest('details')?.open).toBe(true);
+    expect(panel.querySelector('label[for=w5b-binding-url]')?.textContent).toBe('Server address');
+    expect(panel.textContent).toContain('URL must use HTTPS');
+    expect(panel.querySelector('#w5b-binding-ref')?.getAttribute('placeholder')).toBe('connect:profile/key');
+    const labels = vi.mocked(EditorSelect).mock.calls.flatMap(([props]) => props.options.map(option => option.label));
+    expect(labels).toContain('Console sign-in');
+    expect(labels).toContain('Saved credential');
+  });
+
+  it('shows the duplicate slug error inline next to the slug field', () => {
+    const existing = binding('alpha', 'Alpha');
+    renderDom(<ConnectBindingCards initialBindings={[existing]}
+      initialEditor={{ mode: 'add', draft: { ...existing, credentialRef: 'connect:alpha/token' }, errors: { profileSlug: DUPLICATE_SLUG_MESSAGE } }} />);
+    const panel = document.querySelector('[role=dialog]')!;
+    expect(panel.querySelector('#w5b-binding-slug')?.getAttribute('aria-describedby')).toBe('w5b-binding-slug-error');
+    expect(panel.querySelector('#w5b-binding-slug-error.w5b-error[role=alert]')?.textContent).toBe(DUPLICATE_SLUG_MESSAGE);
+  });
+
   it('links display name, URL, and credential errors with aria-describedby', () => {
     const host = renderDom(
       <ConnectBindingCards
@@ -94,12 +121,12 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
         }}
       />,
     );
-    expect(host.querySelector('#w5b-binding-name')?.getAttribute('aria-describedby')).toBe('w5b-binding-name-error');
-    expect(host.querySelector('#w5b-binding-name-error')?.textContent).toBe('Name required');
-    expect(host.querySelector('#w5b-binding-url')?.getAttribute('aria-describedby')).toBe('w5b-binding-url-error');
-    expect(host.querySelector('#w5b-binding-url-error')?.textContent).toBe('HTTPS required');
-    expect(host.querySelector('#w5b-binding-ref')?.getAttribute('aria-describedby')).toBe('w5b-binding-ref-error');
-    expect(host.querySelector('#w5b-binding-ref-error')?.textContent).toBe('Use $secretRef');
+    expect(document.querySelector('#w5b-binding-name')?.getAttribute('aria-describedby')).toBe('w5b-binding-name-error');
+    expect(document.querySelector('#w5b-binding-name-error')?.textContent).toBe('Name required');
+    expect(document.querySelector('#w5b-binding-url')?.getAttribute('aria-describedby')).toBe('w5b-binding-url-error');
+    expect(document.querySelector('#w5b-binding-url-error')?.textContent).toBe('HTTPS required');
+    expect(document.querySelector('#w5b-binding-ref')?.getAttribute('aria-describedby')).toBe('w5b-binding-ref-error');
+    expect(document.querySelector('#w5b-binding-ref-error')?.textContent).toBe('Use $secretRef');
   });
 
   it('guards delete, toggle, and concurrent tests while keeping switch focus via aria-disabled', async () => {
@@ -166,7 +193,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     await act(async () => {
       deleteButtons[0]!.click();
     });
-    const confirmBtn = buttonByText(host, 'Confirm delete');
+    const confirmBtn = buttonByText(host, 'Delete');
     await act(async () => {
       confirmBtn.click();
     });
@@ -210,15 +237,15 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       buttonByText(cards[0]!, 'Delete').click();
     });
     await act(async () => {
-      buttonByText(cards[0]!, 'Confirm delete').click();
+      buttonByText(cards[0]!, 'Delete').click();
     });
-    expect(cards[0]!.textContent).toContain('Delete refused on alpha');
+    expect(host.querySelector('.runs-notice[role=alert]')?.textContent).toContain('Alpha could not be deleted. Delete refused on alpha');
     expect(cards[1]!.textContent).not.toContain('Delete refused on alpha');
 
     await act(async () => {
       buttonByText(cards[1]!, 'Disable').click();
     });
-    expect(cards[0]!.textContent).toContain('Delete refused on alpha');
+    expect(host.querySelector('.runs-notice[role=alert]')?.textContent).toContain('Alpha could not be deleted. Delete refused on alpha');
   });
 
   it('locks duplicate saves, allows closing the save modal while waiting, and times out stalled requests', async () => {
@@ -248,7 +275,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       />,
     );
 
-    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const form = document.querySelector<HTMLFormElement>('form.w5b-modal')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -257,12 +284,12 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     });
     expect(putBinding).toHaveBeenCalledTimes(1);
 
-    const cancelBtn = buttonByText(host, 'Cancel');
+    const cancelBtn = buttonByText(document.querySelector('form.w5b-modal')!, 'Cancel');
     expect(cancelBtn.disabled).toBe(false);
     await act(async () => {
       cancelBtn.click();
     });
-    expect(host.querySelector('form.w5b-modal')).toBeNull();
+    expect(document.querySelector('form.w5b-modal')).toBeNull();
 
     await act(async () => {
       finishSave!(binding('crm-new', 'CRM'));
@@ -384,7 +411,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
           }, { once: true });
         })) as typeof fetch,
     });
-    const hangingPromise = hangingClient.listBindings();
+    const hangingPromise = hangingClient.testBinding('inventory');
     const caught = hangingPromise.catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(44_999);
     let settled = false;
@@ -420,14 +447,14 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       />,
     );
 
-    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const form = document.querySelector<HTMLFormElement>('form.w5b-modal')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     await act(async () => {
-      buttonByText(host, 'Cancel').click();
+      buttonByText(document.querySelector('form.w5b-modal')!, 'Cancel').click();
     });
-    expect(host.querySelector('form.w5b-modal')).toBeNull();
+    expect(document.querySelector('form.w5b-modal')).toBeNull();
     await act(async () => {
       failEdit!(new Wave5bApiError('Could not save Alpha.', 500));
     });
@@ -437,9 +464,9 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     let failAdd: ((err: unknown) => void) | null = null;
     putBinding.mockImplementationOnce(() => new Promise<ConnectBinding>((_resolve, reject) => { failAdd = reject; }));
     await act(async () => {
-      buttonByText(host, 'Add connection').click();
+      buttonByText(host, 'Add outside tool').click();
     });
-    const addForm = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const addForm = document.querySelector<HTMLFormElement>('form.w5b-modal')!;
     const setInput = (id: string, val: string) => {
       const el = addForm.querySelector<HTMLInputElement>(`#${id}`)!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, val);
@@ -454,7 +481,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       addForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     await act(async () => {
-      buttonByText(host, 'Cancel').click();
+      buttonByText(document.querySelector('form.w5b-modal')!, 'Cancel').click();
     });
     await act(async () => {
       failAdd!(new Wave5bApiError('Could not add Beta.', 500));
@@ -496,16 +523,16 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       />,
     );
 
-    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const form = document.querySelector<HTMLFormElement>('form.w5b-modal')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     expect(listBindings).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('Alpha Saved');
-    expect(host.textContent).toContain(safeErrorMessage(408));
+    expect(form.textContent).toContain(safeErrorMessage(408));
 
     await act(async () => {
-      buttonByText(host, 'Cancel').click();
+      buttonByText(document.querySelector('form.w5b-modal')!, 'Cancel').click();
     });
     await act(async () => {
       buttonByText(host, 'Disable').click();
@@ -518,7 +545,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       buttonByText(host, 'Delete').click();
     });
     await act(async () => {
-      buttonByText(host, 'Confirm delete').click();
+      buttonByText(host, 'Delete').click();
     });
     expect(listBindings).toHaveBeenCalledTimes(3);
     expect(host.querySelectorAll('li.w5b-binding')).toHaveLength(0);
@@ -572,7 +599,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     await act(async () => {
       btnIn(cards()[0]!, 'Test connection').click();
     });
-    expect(btnIn(cards()[0]!, 'Testing').disabled).toBe(true);
+    expect(btnIn(cards()[0]!, 'Testing…').disabled).toBe(true);
     expect(btnIn(cards()[0]!, 'Enable').getAttribute('aria-disabled')).toBe('true');
     expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(true);
     expect(btnIn(cards()[0]!, 'Delete').disabled).toBe(true);
@@ -586,12 +613,12 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     await act(async () => {
       btnIn(cards()[0]!, 'Edit').click();
     });
-    const form = host.querySelector<HTMLFormElement>('form.w5b-modal')!;
+    const form = document.querySelector<HTMLFormElement>('form.w5b-modal')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     await act(async () => {
-      buttonByText(host, 'Cancel').click();
+      buttonByText(document.querySelector('form.w5b-modal')!, 'Cancel').click();
     });
     expect(btnIn(cards()[0]!, 'Edit').disabled).toBe(true);
     expect(btnIn(cards()[0]!, 'Delete').disabled).toBe(true);
@@ -622,7 +649,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     );
 
     const cardBySlug = (slug: string) =>
-      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.textContent?.includes(slug))!;
+      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.getAttribute('data-profile') === slug)!;
     const btnIn = (card: Element, label: string) =>
       Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
 
@@ -630,13 +657,13 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       btnIn(cardBySlug('alpha'), 'Delete').click();
     });
     await act(async () => {
-      btnIn(cardBySlug('alpha'), 'Confirm delete').click();
+      btnIn(cardBySlug('alpha'), 'Delete').click();
     });
     await act(async () => {
       btnIn(cardBySlug('beta'), 'Delete').click();
     });
     await act(async () => {
-      btnIn(cardBySlug('beta'), 'Confirm delete').click();
+      btnIn(cardBySlug('beta'), 'Delete').click();
     });
     await act(async () => {
       btnIn(cardBySlug('gamma'), 'Delete').click();
@@ -644,7 +671,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
 
     expect(btnIn(cardBySlug('alpha'), 'Edit').disabled).toBe(true);
     expect(btnIn(cardBySlug('beta'), 'Edit').disabled).toBe(true);
-    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+    expect(btnIn(cardBySlug('gamma'), 'Delete').disabled).toBe(false);
 
     await act(async () => {
       resolvers.get('beta')!();
@@ -653,16 +680,16 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     expect(btnIn(cardBySlug('alpha'), 'Edit').disabled).toBe(true);
     expect(btnIn(cardBySlug('alpha'), 'Test connection').disabled).toBe(true);
     expect(btnIn(cardBySlug('alpha'), 'Disable').getAttribute('aria-disabled')).toBe('true');
-    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+    expect(btnIn(cardBySlug('gamma'), 'Delete').disabled).toBe(false);
 
     await act(async () => {
       resolvers.get('alpha')!();
     });
     expect(host.textContent).not.toContain('Alpha');
-    expect(btnIn(cardBySlug('gamma'), 'Confirm delete').disabled).toBe(false);
+    expect(btnIn(cardBySlug('gamma'), 'Delete').disabled).toBe(false);
   });
 
-  it('moves keyboard focus through delete confirmation, cancel, next card, and Add binding', async () => {
+  it('moves keyboard focus through delete confirmation, cancel, next card, and Add outside tool', async () => {
     const deleteBinding = vi.fn(async () => {});
     const client = {
       deleteBinding,
@@ -677,14 +704,14 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
     );
 
     const cardBySlug = (slug: string) =>
-      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.textContent?.includes(slug))!;
+      Array.from(host.querySelectorAll('li.w5b-binding')).find(el => el.getAttribute('data-profile') === slug)!;
     const btnIn = (card: Element, label: string) =>
       Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent?.trim() === label)!;
 
     await act(async () => {
       btnIn(cardBySlug('alpha'), 'Delete').click();
     });
-    expect(document.activeElement).toBe(btnIn(cardBySlug('alpha'), 'Confirm delete'));
+    expect(document.activeElement).toBe(btnIn(cardBySlug('alpha'), 'Cancel'));
 
     await act(async () => {
       btnIn(cardBySlug('alpha'), 'Cancel').click();
@@ -695,7 +722,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       btnIn(cardBySlug('alpha'), 'Delete').click();
     });
     await act(async () => {
-      btnIn(cardBySlug('alpha'), 'Confirm delete').click();
+      btnIn(cardBySlug('alpha'), 'Delete').click();
     });
     expect(document.activeElement).toBe(btnIn(cardBySlug('beta'), 'Delete'));
 
@@ -703,9 +730,9 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       btnIn(cardBySlug('beta'), 'Delete').click();
     });
     await act(async () => {
-      btnIn(cardBySlug('beta'), 'Confirm delete').click();
+      btnIn(cardBySlug('beta'), 'Delete').click();
     });
-    expect(document.activeElement).toBe(buttonByText(host, 'Add connection'));
+    expect(document.activeElement).toBe(buttonByText(host, 'Add outside tool'));
   });
 
   it('clears a stale card error after a successful test and keeps a card busy until 408 reload finishes', async () => {
@@ -732,7 +759,7 @@ describe('ConnectBindingCards, HostedChatRunner, and TemplatesPage polish', () =
       btnIn('Delete').click();
     });
     await act(async () => {
-      btnIn('Confirm delete').click();
+      btnIn('Delete').click();
     });
     expect(host.textContent).toContain('Delete timed out.');
     expect(btnIn('Test connection').disabled).toBe(true);

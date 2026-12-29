@@ -214,6 +214,11 @@ describe('Review 43 imports: where data goes and plain words', () => {
     expect(describeImportIssue({ code: 'INVALID_JSON', message: 'Unexpected token } in JSON at position 4' }, 'error')).toBe('This file could not be read. Check that you copied all of it.');
     expect(describeImportIssue({ code: 'SOME_NEW_CODE', message: 'Imported as a noop placeholder using $secretRef' }, 'warning')).toBe('Part of this file needs a look before you publish.');
     expect(describeImportIssue({ code: 'SOME_NEW_CODE', message: 'The Slack step has no channel.' }, 'warning')).toBe('The Slack step has no channel.');
+    expect(describeImportIssue({ code: 'N8N_HTTP_AUTH_MAPPED', message: 'Mapped to a header' }, 'warning')).toContain('Connected accounts');
+    expect(describeImportIssue({ code: 'N8N_CREDENTIALS_STRIPPED', message: 'Credentials removed' }, 'warning')).toContain('sign-in');
+    expect(describeImportIssue({ code: 'N8N_UNSUPPORTED_NODE', message: 'Node converted to noop' }, 'warning')).toContain('placeholder');
+    expect(describeImportIssue({ code: 'OPENAPI_WARNING', message: 'no supported security scheme found; authKind defaulted to api_key' }, 'warning')).toContain('API key');
+    expect(summarizeImportReach({ nodes: [{ id: 'shell_step_42', type: 'cli' }] }).codeSteps).toEqual(['Shell step 42']);
     expect(plainImportText('2 nodes mapped', 'Fallback')).toBe('Fallback');
     expect(plainImportText('Left empty on purpose.', 'Fallback')).toBe('Left empty on purpose.');
   });

@@ -880,18 +880,18 @@ export function createLlmCopilotProvider(config: LlmGatewayConfig): CopilotProvi
     const { pinData: currentPins, ui, ...flow } = input.currentFlow ?? {};
     const flowText = input.currentFlow ? JSON.stringify(flow) : null;
     if (flowText !== null && byteLength(flowText) > MAX_COPILOT_CANDIDATE_BYTES) {
-      return { ok: false, error: 'The current flow is too large for Copilot' };
+      return { ok: false, error: 'The current flow is too large for Assistant' };
     }
     const result = await callLlmGateway(config, {
       system: buildCopilotSystemPrompt(),
       prompt: buildCopilotUserPrompt(input, flowText),
       json: true,
     });
-    if (!result.ok) return { ok: false, error: `Copilot LLM call failed (${result.code}): ${result.error}` };
+    if (!result.ok) return { ok: false, error: `Assistant LLM call failed (${result.code}): ${result.error}` };
     const reply = result.parsedJson;
     const definition = isObject(reply) && isObject(reply.definition) ? reply.definition : reply;
     if (!isObject(definition) || definition.schema !== 'archway.flows.definition.v1') {
-      return { ok: false, error: 'Copilot LLM reply did not contain an archway.flows.definition.v1 flow' };
+      return { ok: false, error: 'Assistant LLM reply did not contain an archway.flows.definition.v1 flow' };
     }
     const drafted = { ...definition };
     delete drafted.pinData;

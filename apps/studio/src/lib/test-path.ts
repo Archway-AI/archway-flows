@@ -477,6 +477,7 @@ export async function runStepTest(input: {
   editMode: boolean;
   flow: StudioFlow;
   nodeId: string;
+  triggerPayload?: Record<string, unknown>;
   testStep: NonNullable<StudioDataSource['testStep']>;
   onStart?: () => void;
 }): Promise<StepTestOutcome> {
@@ -489,6 +490,7 @@ export async function runStepTest(input: {
   const result = await input.testStep(input.flow.slug, input.nodeId, {
     ...(input.editMode ? { definition: sanitizedDefinition } : {}),
     ...(input.editMode && input.plan.pinData ? { pinData: input.plan.pinData } : {}),
+    ...(input.triggerPayload !== undefined ? { triggerPayload: input.triggerPayload } : {}),
     ignoreTargetPin: true,
   });
   return { kind: 'result', result };

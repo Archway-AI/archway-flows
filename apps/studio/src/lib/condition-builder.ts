@@ -75,7 +75,7 @@ export const OPERATOR_LABELS: Record<OperatorKey, string> = {
   eq: 'is',
   neq: 'is not',
   gt: 'is more than',
-  gte: 'is at least',
+  gte: 'is greater than or equal to',
   lt: 'is less than',
   lte: 'is at most',
   in: 'is one of',
@@ -419,6 +419,8 @@ export function enumerateConditionSites(
 }
 
 export interface ConditionField {
+  source?: string;
+  name?: string;
   path: string;
   label: string;
   kind: FieldKind;
@@ -439,7 +441,7 @@ export function buildConditionFields(paths: readonly UpstreamPath[], place: Cond
     seen.add(path);
     const source = item.sourceLabel ?? item.sourceId;
     const name = item.fieldLabel ?? path;
-    fields.push({ path, label: source ? `${source} ${name}` : name, kind: fieldKindFromSchemaType(item.type) });
+    fields.push({ path, source, name, label: source ? `${source} ${name}` : name, kind: fieldKindFromSchemaType(item.type) });
   }
   return fields;
 }

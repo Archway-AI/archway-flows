@@ -165,20 +165,20 @@ describe('title bar slots from one action list', () => {
 
   it('hands the frame the same action list the frameless editor bar renders', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('actions: toFrameActions(editorActions),');
-    expect(workspace).toContain('{!frame && <EditorActionButtons actions={editorActions} />}');
+    expect(workspace).toContain('<EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem) || needsChannel || publishBlocked(checkReport)}');
+    expect(workspace).toContain('{!frame && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem)} />}');
     expect(workspace.match(/buildEditorActions\(/g)).toHaveLength(1);
-    expect(workspace).toContain("name: 'Copilot',");
+    expect(workspace).toContain("name: 'Assistant',");
     const html = renderToStaticMarkup(<EditorActionButtons actions={buildEditorActions(actionInput({ editing: true }))} />);
     expect(html).toContain('>Test</button>');
     expect(html).toContain('>Save draft</button>');
-    expect(html).toContain('class="studio-button studio-primary" aria-busy="false">Publish</button>');
+    expect(html).toMatch(/data-slot="button"[^>]*aria-busy="false"[^>]*>Publish<\/button>/);
   });
 
   it('opens Check at the first problem instead of publishing while something must be fixed', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const publish = workspace.slice(workspace.indexOf('publishHandlerRef.current = guardBusy('), workspace.indexOf('modeHandlerRef.current = next =>'));
-    expect(publish).toMatch(/if \(publishBlocked\(checkReport\)\) \{\s*openCheck\(\{ focusFirst: true \}\);\s*return;\s*\}\s*void handlePublish\(\);/);
+    expect(publish).toMatch(/if \(publishBlocked\(checkReport\)\) \{\s*openCheck\(\{ focusFirst: true \}\);\s*return;\s*\}\s*setConfirmPublish\(true\);/);
     const blocked = buildCheckReport({
       flow: demoFlow(),
       validation: summary([{ rule: 'R01_GRAPH_IDS_AND_PORTS', severity: 'error', path: '$.edges.0', message: 'Edge points to a missing step' }]),
@@ -202,7 +202,7 @@ describe('title bar slots from one action list', () => {
     expect(bar).not.toContain('studio-editor-title');
     expect(bar).not.toContain('Save draft');
     expect(bar).not.toContain('AI Copilot');
-    expect(bar).toContain('>Done</button>');
+    expect(bar).not.toContain('>Done</button>');
     expect(html.match(/class="studio-editor-bar nokey"/g)).toHaveLength(1);
   });
 
@@ -210,8 +210,8 @@ describe('title bar slots from one action list', () => {
     const viewing = renderWorkspace(demoFlow());
     const editing = renderWorkspace(demoFlow(), { mode: 'edit' });
     const button = (html: string, label: string) => html.match(new RegExp(`<button[^>]*>${label}</button>`))?.[0] ?? '';
-    expect(button(viewing, 'Edit')).not.toContain('studio-primary');
-    expect(button(editing, 'Publish')).toContain('studio-primary');
+    expect(button(viewing, 'Edit')).toContain('data-variant="secondary"');
+    expect(button(editing, 'Publish')).toContain('data-variant="primary"');
     expect(viewing).toContain('data-outline-primary');
     expect(editing).not.toContain('data-outline-primary');
   });
@@ -229,7 +229,7 @@ describe('title bar slots from one action list', () => {
     const editActions = editing.slice(editing.indexOf('aria-label="Flow actions"'));
     expect(editActions).toContain('>Save draft</button>');
     expect(editActions).toContain('>Publish</button>');
-    expect(editing).toContain('>Done</button>');
+    expect(editing).not.toContain('>Done</button>');
     expect(editing).not.toContain('aria-label="Workspace mode"');
   });
 });
@@ -244,7 +244,7 @@ describe('the 44px editor bar', () => {
     expect(rule).toContain('border-bottom: 1px solid var(--ds-line);');
   });
 
-  it('puts status and version on the left, the views in the middle and Check, More and Done on the right', () => {
+  it('puts status and version on the left, the views in the middle and Check, More on the right', () => {
     const editing = renderWorkspace(demoFlow(), { mode: 'edit' });
     const start = editing.indexOf('studio-editor-bar-start');
     const middle = editing.indexOf('studio-editor-bar-middle');
@@ -252,10 +252,10 @@ describe('the 44px editor bar', () => {
     expect(start).toBeLessThan(middle);
     expect(middle).toBeLessThan(end);
     const middleHtml = editing.slice(middle, end);
-    for (const view of ['Canvas', 'Runs', 'JSON']) expect(middleHtml).toContain(`>${view}</button>`);
+    for (const view of ['Canvas', 'Runs', 'Versions', 'For developers']) expect(middleHtml).toContain(`>${view}</button>`);
     expect(middleHtml).not.toContain('GitOps');
     const endHtml = editing.slice(end, editing.indexOf('</header>'));
-    const order = ['aria-label="Undo"', 'aria-label="Redo"', 'studio-check-button', 'aria-label="More"', '>Done</button>'].map(token => endHtml.indexOf(token));
+    const order = ['aria-label="Undo"', 'aria-label="Redo"', 'studio-check-button', 'aria-label="More"'].map(token => endHtml.indexOf(token));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
@@ -267,7 +267,7 @@ describe('the 44px editor bar', () => {
     expect(runListHref('demo-orders')).toBe('/runs?flow=demo-orders');
     expect(runListHref('demo-orders', 'failed')).toBe('/runs?flow=demo-orders&status=failed');
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('{unsaved && <span className="studio-unsaved">Unsaved changes</span>}');
+    expect(workspace).toContain("{unsaved ? 'Not saved' : 'Saved'}");
     expect(workspace).toContain("<a href={runListHref(flow.slug, 'waiting_approval')}>{flowMeta.heldRuns} held</a>");
     expect(workspace).toContain("<a href={runListHref(flow.slug, 'failed')}>{flowMeta.failedRuns} failed</a>");
   });
@@ -279,21 +279,21 @@ describe('the 44px editor bar', () => {
     expect(block).not.toContain('studio-editor-bar-end');
     expect(block).not.toContain('studio-check-button');
     const html = renderWorkspace(demoFlow(), { tab: 'json' });
-    expect(html).toMatch(/<select class="studio-input" aria-label="View">.*<option value="json" selected="">JSON<\/option>/);
-    expect(EDITOR_VIEWS.map(view => view.label)).toEqual(['Canvas', 'Runs', 'JSON']);
-    expect(editorViewLabel('gitops')).toBe('GitOps');
+    expect(html).toMatch(/aria-label="View".*For developers/);
+    expect(EDITOR_VIEWS.map(view => view.label)).toEqual(['Canvas', 'Runs', 'Versions']);
+    expect(editorViewLabel('gitops')).toBe('Versions');
   });
 
-  it('keeps Flow settings, Tidy up, Add note, Import and GitOps in More', () => {
+  it('keeps Flow settings, Arrange, Add note, Import in More', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const more = workspace.slice(workspace.indexOf('const moreItems: MoreMenuItem[] = ['), workspace.indexOf('];', workspace.indexOf('const moreItems')));
     const labels = [...more.matchAll(/label: (?:'([^']+)'|"([^"]+)")/g)].map(match => match[1] ?? match[2]);
-    expect(labels).toEqual(["This automation's settings", 'Tidy up', 'Add note', 'Import', 'GitOps']);
+    expect(labels).toEqual(['For developers', 'Flow settings', 'Check', 'Test', 'Arrange', 'View automation', 'Add note', 'Import', 'Keyboard shortcuts']);
   });
 
   it('removes the right rail, the bottom test buttons and the old validity pill', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    for (const gone of ['studio-tool-rail', 'studio-stage-cta', 'Test with custom input', 'Test workflow', 'Dry run', 'Run trace', 'See runs', 'studio-validation-pill', 'DryRunDrawer', 'Workspace mode']) {
+    for (const gone of ['studio-tool-rail', 'studio-stage-cta', 'Test with custom input', 'Test workflow', 'Dry run', 'Run trace', 'studio-validation-pill', 'DryRunDrawer', 'Workspace mode']) {
       expect(workspace).not.toContain(gone);
     }
     expect(existsSync(new URL('../../components/DryRunDrawer.tsx', import.meta.url))).toBe(false);
@@ -307,7 +307,7 @@ describe('the 44px editor bar', () => {
     expect(canvas).toContain('{Math.round(zoom * 100)}%');
     expect(canvas).toMatch(/>\s*Fit\s*</);
     expect(canvas).toContain('<span>Add step</span>');
-    expect(canvas).toContain('<CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={editable ? switchDirection : undefined} numbersOn={numbers ? numbers.status !== \'off\' && numbers.status !== \'none\' : undefined} numbersHint={numbers?.status === \'none\' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />');
+    expect(canvas).toContain('<CanvasControls onFit={() => fitFlow({ animate: true, withToast: toastCurrent })} onAddStep={editable ? onAddStep : undefined} direction={direction} onSwitchDirection={switchDirection} numbersOn={numbers ? numbers.status !== \'off\' && numbers.status !== \'none\' : undefined} numbersHint={numbers?.status === \'none\' ? NUMBERS_AFTER_PUBLISH_MESSAGE : undefined} onToggleNumbers={numbers ? onToggleNumbers : undefined} />');
     const rule = css.slice(css.indexOf('.studio-canvas-controls {'), css.indexOf('}', css.indexOf('.studio-canvas-controls {')));
     expect(rule).toContain('left: 16px;');
     expect(rule).toContain('bottom: 16px;');
@@ -323,22 +323,21 @@ describe('the 44px editor bar', () => {
   });
 });
 
-describe('the 400px floating panel', () => {
+describe('the docked panel', () => {
   const css = read('../../studio.css');
 
-  it('floats 400px wide, 16px from the edges with its own scroll', () => {
+  it('reserves up to 400px beside the canvas with its own scroll', () => {
     const block = css.slice(css.indexOf('@media (min-width: 48.0625rem) {\n  .studio-workbench > .studio-inspector,'));
     const rule = block.slice(0, block.indexOf('}'));
     for (const declaration of [
-      'position: absolute;',
-      'top: 16px;',
-      'right: 16px;',
-      'bottom: 16px;',
-      'width: 400px;',
+      'position: static;',
+      'flex: 0 0 min(400px, 45%);',
+      'border-left: 1px solid var(--ds-line);',
+      'height: 100%;',
+      'width: min(400px, 45%);',
       'padding: 16px;',
       'background-color: var(--ds-card);',
-      'box-shadow: var(--ds-shadow-float);',
-      'border-radius: var(--ds-radius-md);',
+      'box-sizing: border-box;',
       'overflow-y: auto;',
     ]) {
       expect(rule).toContain(declaration);
@@ -358,13 +357,13 @@ describe('the 400px floating panel', () => {
     expect(resolvePanelReveal({ node: { x: 1100, y: 200, width: 72, height: 72 }, viewport, canvasWidth: 1200, panelInset: 0 })).toBeNull();
     const canvas = read('../../components/FlowCanvas.tsx');
     expect(canvas).not.toContain('Math.max(getZoom(), 0.85)');
-    expect(canvas).toContain('const zoom = getViewport().zoom;');
+    expect(canvas).toContain('const zoom = Math.max(0.8, getViewport().zoom);');
   });
 
   it('shows one panel at a time: step, start, Check, note or settings', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     const chain = workspace.slice(workspace.indexOf('{showInlineCopilot ? ('), workspace.indexOf('</>)}'));
-    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="This automation\'s settings"'].map(token => chain.indexOf(token));
+    const order = ["rightPanel === 'runs' ? (", 'showCheck ? (', "rightPanel === 'note' && selectedNote ? (", "rightPanel === 'step' && selectedNode ? (", 'aria-label="Flow settings"'].map(token => chain.indexOf(token));
     expect(order.every(index => index > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const openCheck = workspace.slice(workspace.indexOf('function openCheck('), workspace.indexOf('function toggleCheck('));
@@ -377,10 +376,11 @@ describe('the 400px floating panel', () => {
     expect(html.match(/<aside class="studio-inspector/g)).toHaveLength(1);
   });
 
-  it('gives a step Setup and Test results tabs, and Check and notes none', () => {
+  it('gives a step Settings, Input and Output tabs, and Check and notes none', () => {
     const html = renderWorkspace(demoFlow(), { node: 'big_order' });
-    expect(html).toContain('>Setup</button>');
-    expect(html).toContain('>Test results</button>');
+    expect(html).toContain('>Settings</button>');
+    expect(html).toContain('>Input</button>');
+    expect(html).toContain('>Output</button>');
     expect(html).not.toContain('>Configuration</button>');
     expect(html).toContain('<h2 tabindex="-1" data-panel-title="true">Total is over 500</h2>');
     const check = renderToStaticMarkup(
@@ -392,22 +392,25 @@ describe('the 400px floating panel', () => {
     expect(note).not.toContain('role="tablist"');
   });
 
-  it('orders Setup: title, main fields, conditions, run mode, failure, numbers, then For developers', () => {
+  it('orders Setup: title, main fields, conditions, failure, run mode, numbers, then For developers', () => {
     const inspector = read('../../components/NodeInspector.tsx');
     const setup = inspector.slice(inspector.indexOf('id="studio-inspector-panel-setup"'));
     const markers = [
-      '<span className="studio-field-label">Title</span>',
-      '<h3>Parameters</h3>',
+      '{stepNameField}',
+      '<p>{MARKED_OFF_WARNING}</p>',
+      'label="Arguments"',
       'aria-label="Condition filter preview"',
-      'aria-label="When this step runs"',
-      '<h3>If it fails</h3>',
+      '&& failureOptions}',
+      '{!defaultControlMode && runModeField}',
       '<StepMetricsPanel numbers={numbers}',
-      '<summary>For developers</summary>',
+      'studio-developer-details',
     ].map(marker => setup.indexOf(marker));
     expect(markers.every(index => index >= 0)).toBe(true);
     expect([...markers].sort((a, b) => a - b)).toEqual(markers);
-    const developers = setup.slice(setup.indexOf('<summary>For developers</summary>'));
-    for (const label of ['Step ID', 'Tool name', 'Schema hash', 'Step JSON']) expect(developers).toContain(label);
+    const developers = setup.slice(setup.indexOf('studio-developer-details'));
+    expect(developers).toContain('{stepTools}');
+    const tools = inspector.slice(inspector.indexOf('const stepJson ='), inspector.indexOf('const stepNameField ='));
+    for (const label of ['Step ID', 'Tool name', 'Schema hash', 'Step JSON']) expect(tools).toContain(label);
     expect(inspector).not.toContain('<details open');
   });
 });
@@ -449,13 +452,16 @@ describe('Test results replace the drawer', () => {
     expect(html).not.toContain('big_order');
   });
 
-  it('shows the chosen step as a Name and Value table with a Table and JSON switch', () => {
+  it('shows the chosen step as a Name and Value table with the full JSON under For developers', () => {
     const html = renderToStaticMarkup(<TestResultsPanel {...props} selectedNodeId="start" />);
     expect(html).toContain('<th scope="col">Name</th><th scope="col">Value</th>');
-    expect(html).toContain('order.total</th><td>640</td>');
-    expect(html).toContain('order.tags.0</th><td>vip</td>');
-    expect(html).toContain('aria-pressed="true">Table</button>');
-    expect(html).toContain('aria-pressed="false">JSON</button>');
+    expect(html.indexOf('studio-test-step-detail')).toBeGreaterThan(html.indexOf('</ol>'));
+    expect(html).toContain('Order total</th><td>640</td>');
+    expect(html).toContain('Order tags 0</th><td>vip</td>');
+    expect(html).toMatch(/<details data-slot="disclosure"><summary><span>For developers<\/span>.*?<\/summary><pre[^>]*>.*&quot;order&quot;.*&quot;total&quot;: 640.*&quot;vip&quot;.*<\/pre><\/details>/s);
+    expect(html.match(/Nothing outside Archway was changed\./g)).toHaveLength(1);
+    expect(html).not.toContain('No action outside Archway was carried out.');
+    expect(html).toContain('<pre class="studio-test-output mono">');
     expect(flattenResult({ a: { b: 1 }, list: [] })).toEqual([
       { name: 'a.b', value: '1' },
       { name: 'list', value: 'No items' },
@@ -470,7 +476,7 @@ describe('Test results replace the drawer', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
     expect(workspace).toContain('onSelectStep={handleTestResultSelect}');
     expect(workspace).toMatch(/function handleTestResultSelect\(nodeId: string, index: number\) \{\s*handleDryRunStepSelect\(nodeId, index\);\s*\}/);
-    expect(workspace).toContain('setPanelTab(selection.panelTab);');
+    expect(workspace).toContain("setPanelTab(selection.panelTab === 'results' ? 'test' : selection.panelTab);");
     expect(workspace).toContain('selectedNodeId={selectedNodeId}');
   });
 
@@ -521,9 +527,10 @@ describe('Check', () => {
       <CheckPanel report={report} stepName={id => stepDisplayName(demoFlow(), id)} onShowStep={() => {}} onClose={() => {}} />,
     );
     expect(html).toContain('aria-label="Must fix"');
+    expect(html).toContain("These stop the flow from being published.");
     expect(html).toContain('aria-label="Worth a look"');
     expect(html).toContain('aria-label="Suggestions"');
-    expect(html).toContain('class="studio-check-tag">Suggestion</span>');
+    expect(html).toContain('<strong class="studio-check-message">');
     expect(html).toContain('aria-label="Same start"');
     expect(html).toContain('2 other automations also start on this event');
     expect(html).toContain('href="/flows/other-flow"');
@@ -547,7 +554,7 @@ describe('Check', () => {
       expect(renderToStaticMarkup(<CheckButton report={report} open={false} onToggle={() => {}} />)).not.toContain('No problems');
       expect(renderToStaticMarkup(<CheckPanel report={report} stepName={() => undefined} onShowStep={() => {}} onClose={() => {}} />)).not.toContain('No problems');
     }
-    expect(renderToStaticMarkup(<CheckButton report={clean} open={false} onToggle={() => {}} />)).toContain('<span>No problems</span>');
+    expect(renderToStaticMarkup(<CheckButton report={clean} open={false} onToggle={() => {}} />)).toContain('<span>Check</span>');
     const unavailable = buildCheckReport({ flow: demoFlow(), validation: summary([]), audit: 'unavailable' });
     expect(renderToStaticMarkup(<CheckPanel report={unavailable} stepName={() => undefined} onShowStep={() => {}} onClose={() => {}} />)).toContain('Suggestions are not available right now.');
   });
@@ -668,18 +675,18 @@ describe('layout audit fixes', () => {
     expect(css).toMatch(/\.studio-editor-bar-start > \.studio-editor-title \{[^}]*text-overflow: ellipsis;/);
   });
 
-  it('gives the floating panel exact geometry and a scroll container', () => {
+  it('gives the docked panel exact geometry and a scroll container', () => {
     const block = css.slice(css.indexOf('@media (min-width: 48.0625rem) {\n  .studio-workbench > .studio-inspector,'));
     const rule = block.slice(0, block.indexOf('}') + 1);
-    expect(rule).toContain('width: 400px;');
-    expect(rule).toContain('top: 16px;');
-    expect(rule).toContain('right: 16px;');
-    expect(rule).toContain('bottom: 16px;');
+    expect(rule).toContain('width: min(400px, 45%);');
+    expect(rule).toContain('flex: 0 0 min(400px, 45%);');
+    expect(rule).toContain('border-left: 1px solid var(--ds-line);');
+    expect(rule).toContain('height: 100%;');
     expect(rule).toContain('padding: 16px;');
-    expect(rule).toContain('border-radius: var(--ds-radius-md);');
-    expect(rule).toContain('box-shadow: var(--ds-shadow-float);');
+    expect(rule).toContain('box-sizing: border-box;');
+    expect(rule).toContain('background-color: var(--ds-card);');
     expect(rule).toContain('overflow-y: auto;');
-    expect(rule).toContain('max-height: calc(100% - 32px);');
+    expect(rule).toContain('position: static;');
   });
 });
 
@@ -742,7 +749,7 @@ describe('panel exclusivity', () => {
     for (const name of ['openFlowSettings', 'openCheck', 'showStepFromCheck', 'handleDryRunStepSelect', 'handleCanvasSelect']) {
       expect(body(name), name).toContain('setCopilotOpen(false)');
     }
-    const finished = workspace.slice(workspace.indexOf("setPanelTab('results');"), workspace.indexOf("setPanelTab('results');") + 200);
+    const finished = workspace.slice(workspace.indexOf("setPanelTab('test');"), workspace.indexOf("setPanelTab('test');") + 200);
     expect(finished).toContain('setCopilotOpen(false)');
   });
 });
@@ -820,11 +827,11 @@ describe('long test results', () => {
 });
 
 describe('public naming', () => {
-  it('uses only Copilot as the assistant name', () => {
+  it('uses only Assistant as the assistant name', () => {
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain("name: 'Copilot',");
+    expect(workspace).toContain("name: 'Assistant',");
     const labels = Array.from(workspace.matchAll(/name: '([A-Za-z ]+)',/g)).map(match => match[1]);
-    expect(labels.filter(label => label === 'Copilot').length).toBeGreaterThan(0);
+    expect(labels.filter(label => label === 'Assistant').length).toBeGreaterThan(0);
   });
 });
 
@@ -907,7 +914,7 @@ describe('review 41 item 1: typed JSON is never thrown away', () => {
     expect(blocked).toHaveBeenCalledTimes(1);
   });
 
-  it('turns off Tidy up, Add note, Undo, Redo, Add step, the direction switch and the assistant Apply with the reason', () => {
+  it('turns off Arrange, Add note, Undo, Redo, Add step, the direction switch and the assistant Apply with the reason', () => {
     const typed = editingControls({ editable: true, jsonDirty: true, canUndo: true, canRedo: true });
     for (const control of Object.values(typed)) expect(control).toEqual({ disabled: true, reason: JSON_BLOCK_MESSAGE });
     const free = editingControls({ editable: true, jsonDirty: false, canUndo: true, canRedo: false });
@@ -916,7 +923,7 @@ describe('review 41 item 1: typed JSON is never thrown away', () => {
     expect(free.redo.disabled).toBe(true);
   });
 
-  it('keeps the typed text when Tidy up and Add note are pressed: nothing reaches the flow', () => {
+  it('keeps the typed text when Arrange and Add note are pressed: nothing reaches the flow', () => {
     const state = { jsonDraft: '{ "typed": true }', jsonDirty: true, commits: 0, error: '' };
     const gate = createCommitGate({ isJsonDirty: () => state.jsonDirty, onBlocked: message => (state.error = message) });
     const commit = (options?: { applyingJson?: boolean }) => {
@@ -986,7 +993,7 @@ describe('review 41 item 2: results of steps inside a loop open', () => {
     );
     expect(html).toContain('Pass 3 of 10');
     expect(html.match(/class="is-selected"/g)).toHaveLength(1);
-    expect(html).toMatch(/<th scope="row" class="mono">pass<\/th><td>3<\/td>/);
+    expect(html).toMatch(/<th scope="row">Pass<\/th><td>3<\/td>/);
   });
 
   it('wires the loop owner through the workspace selection', () => {
@@ -1004,8 +1011,8 @@ describe('review 41 item 3: one guard for every way out', () => {
     expect(hasUnsavedWork({ dirty: false, jsonDirty: false, pendingInspectorErrors: true })).toBe(true);
     expect(hasUnsavedWork({ dirty: false, jsonDirty: false })).toBe(false);
     const workspace = read('../../components/FlowsStudioWorkspace.tsx');
-    expect(workspace).toContain('{unsaved && <span className="studio-unsaved">Unsaved changes</span>}');
-    expect(workspace).toContain('{!editable && flowMeta && (');
+    expect(workspace).toContain("{unsaved ? 'Not saved' : 'Saved'}");
+    expect(workspace).toContain('{!editable && canEditFlow && flowMeta && (');
   });
 
   it('opens the three-choice guard on a run, held or failed link after Done and does not navigate', () => {
@@ -1023,7 +1030,7 @@ describe('review 41 item 3: one guard for every way out', () => {
     expect(states.at(-1)).toEqual({ open: false, saving: false, error: '' });
     const html = renderToStaticMarkup(<LeaveDialog state={{ open: true, saving: false, error: '' }} onChoose={() => {}} />);
     const labels = [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(match => match[1]);
-    expect(labels).toEqual(['Save draft and leave', 'Leave without saving', 'Stay']);
+    expect(labels).toEqual(['Stay', 'Leave without saving', 'Save draft and leave']);
     expect(LEAVE_CHOICES.map(choice => choice.label)).toEqual(labels);
     expect(html).toContain('role="alertdialog"');
   });
@@ -1302,7 +1309,7 @@ describe('review 41 should-fix 6: advice that fits the error', () => {
     expect(nested.nodeId).toBe('each');
     const shown: string[] = [];
     const html = renderToStaticMarkup(<CheckPanel report={report} stepName={id => stepDisplayName(flow, id)} onShowStep={id => shown.push(id)} onClose={() => {}} />);
-    expect(html).toContain('Inner check in Each order');
+    expect(html).toContain('>Inner check in Each order<');
     expect(html).toContain('>Show step</button>');
     expect(resolveFindingNodes(flow, '$.nodes.0.body.nodes.0.condition')).toEqual({ ownerId: 'each', innerId: 'inner' });
     expect(resolveFindingNodes(flow, '$.nodes.1')).toEqual({ ownerId: 'done', innerId: 'done' });
@@ -1343,7 +1350,7 @@ describe('review 41 should-fix 9 and 10: the bar and the outside warning', () =>
     expect(risky.indexOf('studio-test-warning')).toBeLessThan(risky.indexOf('studio-test-steps'));
     const unknown = render({ ...loopRun(), executedExternalWrites: undefined });
     expect(unknown).toContain('may have done something outside Archway');
-    expect(css).toMatch(/\.studio-test-warning \{[^}]*border: 1px solid var\(--ds-danger\);[^}]*color: var\(--ds-danger\);/);
+    expect(css).toMatch(/\.studio-test-warning \{[^}]*border-inline-start: 3px solid var\(--ds-danger\);[^}]*color: var\(--ds-danger\);/);
   });
 });
 
@@ -1368,7 +1375,7 @@ describe('review 41 small items', () => {
     expect(stepDurationLabel(1500)).toBe('1.5 s');
     expect(stepDurationLabel(undefined)).toBeNull();
     const html = renderToStaticMarkup(
-      <TestResultsPanel run={{ ...loopRun(1), steps }} stale={false} busy={false} selectedNodeId="" selectedIndex={null} stepName={id => id} onSelectStep={() => {}} notReached={['done']} testData={{ kind: 'sample' }} recentEvents={[]} onChooseTestData={() => {}} onOpenCustomData={() => {}} editable />,
+      <TestResultsPanel run={{ ...loopRun(1), steps }} stale={false} busy={false} selectedNodeId="start" selectedIndex={0} stepName={id => id} onSelectStep={() => {}} notReached={['done']} testData={{ kind: 'sample' }} recentEvents={[]} onChooseTestData={() => {}} onOpenCustomData={() => {}} editable />,
     );
     expect(html).toContain('Pinned data');
     expect(html).toContain('1.5 s');
@@ -1385,11 +1392,11 @@ describe('review 41 small items', () => {
     expect(testDataLabel(chosen)).toBe('Test data: your data');
   });
 
-  it('marks no view active in GitOps and offers Flow settings from the Start step', () => {
+  it('marks Versions active and keeps Flow settings in More without duplicating the button on Start', () => {
     const gitops = renderWorkspace(demoFlow(), { tab: 'gitops' });
-    expect(gitops).not.toContain('aria-selected="true"');
+    expect(gitops).toMatch(/aria-selected="true"[^>]*>Versions<\/button>/);
     const start = renderWorkspace(demoFlow(), { mode: 'edit', node: 'start' });
-    expect(start).toContain('Open this automation&#x27;s settings');
+    expect(start).not.toContain('Open this automation&#x27;s settings');
     const step = renderWorkspace(demoFlow(), { mode: 'edit', node: 'big_order' });
     expect(step).not.toContain('Open this automation&#x27;s settings');
   });
@@ -1433,4 +1440,57 @@ describe('schema pattern advice in check findings', () => {
       }),
     ).toBe('Open the step and simplify the output schema to supported JSON Schema fields.');
   });
+});
+
+vi.mock('next/navigation', () => ({ useRouter: () => ({}), usePathname: () => '/' }));
+
+it('blocks publishing for each invalid deadline and missing approval field', () => {
+  const flow = demoFlow();
+  flow.nodes = [
+    { id: 'hold', type: 'hold_until', eventName: 'paid', timeoutSec: 999999 },
+    { id: 'ask', type: 'approval', expiresInSec: 604801 },
+    { id: 'ok', type: 'approval', expiresInSec: 604800, ledgerAction: 'review', target: { $expr: 'trigger.order' } },
+  ];
+  const report = buildCheckReport({ flow, validation: summary([]) });
+  expect(report.mustFix.map(item => item.nodeId).sort()).toEqual(['ask', 'ask', 'ask', 'hold']);
+  expect(publishBlocked(report)).toBe(true);
+});
+
+it.each([
+  { type: 'approval' },
+  { type: 'hold_until', timeoutSec: 999999 },
+  { type: 'for_each', body: [{ id: 'child', type: 'approval' }] },
+])('keeps invalid $type settings visible without blocking a skipped step', fields => {
+  const flow = demoFlow();
+  flow.edges = [{ from: flow.trigger.id, port: 'out', to: 'step' }];
+  for (const runMode of ['draft', 'live', 'manual']) {
+    flow.nodes = [{ id: 'step', ...fields, runMode, disabled: true }];
+    const report = buildCheckReport({ flow, validation: summary([]) });
+    expect(publishBlocked(report)).toBe(runMode !== 'draft');
+    if (runMode === 'draft') expect(report.worthALook.some(item =>
+      item.message.includes('This step is skipped. It will fail when you turn it on.'))).toBe(true);
+  }
+});
+
+it('keeps a blocked path advisory unless another route can run it', () => {
+  const flow = demoFlow();
+  flow.nodes = [{ id: 'ask', type: 'approval', runMode: 'draft' }, { id: 'hold', type: 'hold_until', timeoutSec: 999999 }];
+  flow.edges = [{ from: flow.trigger.id, port: 'out', to: 'ask' }, { from: 'ask', port: 'approved', to: 'hold' }];
+  const check = () => buildCheckReport({ flow, validation: summary([]) });
+  expect(check().worthALook.some(item => item.nodeId === 'hold' && item.message.includes('999999'))).toBe(true);
+  expect(publishBlocked(check())).toBe(false);
+  flow.edges.push({ from: flow.trigger.id, port: 'out', to: 'hold' });
+  expect(publishBlocked(check())).toBe(true);
+});
+
+it.each([-1, 0, 10_000_000_000, 10_000_000_001])('checks Ledger bounds for %s minor units', amountCents => {
+  const flow = demoFlow();
+  flow.edges = [{ from: flow.trigger.id, port: 'out', to: 'ask' }];
+  const invalid = amountCents < 0 || amountCents > 10_000_000_000;
+  for (const runMode of ['live', 'draft']) {
+    flow.nodes = [{ id: 'ask', type: 'approval', ledgerAction: 'review', target: 'order', amountCents, runMode }];
+    const report = buildCheckReport({ flow, validation: summary([]) });
+    expect(publishBlocked(report)).toBe(invalid && runMode === 'live');
+    expect(report.worthALook.some(item => item.code === 'INVALID_AMOUNT')).toBe(invalid && runMode === 'draft');
+  }
 });

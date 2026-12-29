@@ -15,6 +15,7 @@ export function ExpressionEditor({
   allowedIds = [],
   previewContext,
   wasmKernel,
+  missingSource,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -23,6 +24,7 @@ export function ExpressionEditor({
   paths?: readonly UpstreamPath[];
   allowedIds?: Iterable<string>;
   previewContext?: Record<string, unknown>;
+  missingSource?: boolean;
   wasmKernel?: BrowserWasmKernel | null;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -59,7 +61,7 @@ export function ExpressionEditor({
 
   return (
     <div className="studio-expr-editor">
-      <div className="studio-expr-input-row">
+      <div className={missingSource ? 'grid min-w-0 gap-2' : 'studio-expr-input-row'}>
         <input
           ref={input}
           role="combobox"
@@ -72,7 +74,7 @@ export function ExpressionEditor({
           value={value}
           placeholder="trigger.properties.order_id"
           onChange={event => onChange(event.target.value)}
-          onFocus={() => setOpen(true)}
+          onFocus={() => setOpen(!missingSource)}
           onBlur={() => {
             setOpen(false);
             setActive(-1);
@@ -100,6 +102,7 @@ export function ExpressionEditor({
             }
           }}
         />
+        {missingSource && <p className="studio-help">Calculation unavailable until the source is replaced.</p>}
         {hasDataPills && !disabled && (
           <button
             type="button"
@@ -107,18 +110,18 @@ export function ExpressionEditor({
             aria-expanded={pillsOpen}
             onClick={() => setPillsOpen(prev => !prev)}
           >
-            Pills
+            Pick data from an earlier step
           </button>
         )}
       </div>
 
-      {!validation.ok && (
+      {!missingSource && !validation.ok && (
         <p className="studio-help" role="status">
           {validation.error}
         </p>
       )}
 
-      {livePreview && (
+      {!missingSource && livePreview && (
         <div
           className={`studio-preview-bar${livePreview.ok ? ' is-ok' : ' is-error'}`}
           role="status"

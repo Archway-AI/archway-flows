@@ -1,3 +1,7 @@
+import { TemplatesPage } from '../../app/_components/TemplatesPage';
+import { GitOpsPanel } from '../../components/GitOpsPanel';
+import { SettingsPanel } from '../../app/_components/SettingsPanel';
+import { studioSearch, searchLists } from '../../components/studio-search';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -77,6 +81,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
     active = { root, host };
     const ds = makeDataSource();
 
+
     await act(async () => {
       root.render(
         <CopilotPanel
@@ -90,11 +95,11 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
         />,
       );
     });
-    const standaloneAside = host.querySelector('aside[aria-label="Automation copilot"]');
+    const standaloneAside = host.querySelector('aside[aria-label="Automation assistant"]');
     expect(standaloneAside).not.toBeNull();
     expect(standaloneAside?.hasAttribute('data-in-frame')).toBe(false);
-    expect(standaloneAside?.querySelector('.studio-panel-header h2')?.textContent).toBe('Automation copilot');
-    expect(standaloneAside?.querySelector('button[aria-label="Close copilot"]')).not.toBeNull();
+    expect(standaloneAside?.querySelector('.studio-panel-header h2')?.textContent).toBe('Assistant');
+    expect(standaloneAside?.querySelector('button[aria-label="Close Assistant"]')).not.toBeNull();
 
     await act(async () => {
       root.render(
@@ -109,7 +114,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
         />,
       );
     });
-    const framedAside = host.querySelector('aside[aria-label="Automation copilot"]');
+    const framedAside = host.querySelector('aside[aria-label="Automation assistant"]');
     expect(framedAside).not.toBeNull();
     expect(framedAside?.hasAttribute('data-in-frame')).toBe(true);
     expect(framedAside?.querySelector('.studio-panel-header')).toBeNull();
@@ -120,6 +125,8 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     active = { root, host };
+    const guarded = { ...SAMPLE_FLOW, nodes: [{ id: 'approve', type: 'approval', title: 'Review order' }, ...SAMPLE_FLOW.nodes],
+      edges: [{ from: 'start', port: 'out', to: 'approve' }, { from: 'approve', port: 'approved', to: 'step_1' }] };
     const ds = makeDataSource();
 
     await act(async () => {
@@ -127,7 +134,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
         <FlowsAppFrame initialContext={FRAME_CONTEXT}>
           <FlowsStudioWorkspace
             dataSource={ds}
-            initialFlow={SAMPLE_FLOW}
+            initialFlow={guarded}
           />
         </FlowsAppFrame>,
       );
@@ -137,7 +144,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
     });
 
     const copilotTrigger = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.includes('Copilot'),
+      btn.textContent?.includes('Assistant'),
     );
     expect(copilotTrigger).toBeDefined();
 
@@ -145,10 +152,306 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
       copilotTrigger!.click();
     });
 
-    const assistantAside = host.querySelector('aside[aria-label="Automation copilot"]');
+    const assistantAside = host.querySelector('aside[aria-label="Automation assistant"]');
     expect(assistantAside).not.toBeNull();
     expect(assistantAside?.hasAttribute('data-in-frame')).toBe(true);
     expect(assistantAside?.closest('.studio-frame-body')).not.toBeNull();
     expect(assistantAside?.querySelector('.studio-panel-header')).toBeNull();
+    const makeDraft = vi.spyOn(ds, 'draftWithCopilot').mockRejectedValue(new Error('Provider unavailable'));
+    const starter = assistantAside!.querySelector<HTMLButtonElement>('.studio-copilot-starters button')!;
+    await act(() => starter.click());
+    expect(assistantAside!.querySelector('textarea')!.value).toBe(starter.textContent);
+    expect(makeDraft).not.toHaveBeenCalled();
+    const submit = Array.from(assistantAside!.querySelectorAll('button')).find(button => button.textContent === 'Make a draft')!;
+    await act(async () => { submit.click(); submit.click(); });
+    expect(makeDraft).toHaveBeenCalledTimes(1);
+    expect(assistantAside!.querySelector('[role=alert]')?.textContent).toContain('Provider unavailable');
+    makeDraft.mockResolvedValueOnce({
+      ok: true, mode: 'deterministic', summary: 'Change paths', usedTools: [],
+      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] },
+      definition: { ...guarded, edges: SAMPLE_FLOW.edges }, validation: { ok: true, findings: [] },
+      diff: { addedNodes: [], removedNodes: [], modifiedNodes: [], addedEdges: 1, removedEdges: 2,
+        triggerChanged: false, errorFlowChanged: false, tenantChanged: false, slugChanged: false, pinDataChanged: false },
+    });
+    await act(async () => submit.click());
+    expect(assistantAside!.querySelector('.studio-assistant-card')?.textContent).toContain('Paths change · 1 added, 2 removed');
+    expect(assistantAside!.querySelector('.studio-assistant-card')?.textContent).toContain('A path now skips the approval “Review order”.');
+    const added = Array.from({ length: 6 }, (_, i) => ({ id: 'added_' + i, type: 'noop', title: 'Check stock ' + i }));
+    makeDraft.mockResolvedValueOnce({
+      ok: true, mode: 'deterministic', summary: 'Review changes', usedTools: [],
+      definition: { ...SAMPLE_FLOW, nodes: added }, validation: { ok: true, findings: [] },
+      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] },
+      diff: { addedNodes: added.map(node => node.id), removedNodes: ['step_1'], modifiedNodes: [],
+        addedEdges: 0, removedEdges: 0, triggerChanged: false, errorFlowChanged: false,
+        tenantChanged: false, slugChanged: false, pinDataChanged: false },
+    });
+    await act(async () => submit.click());
+    const preview = assistantAside!.querySelector('[aria-label="Assistant draft preview"]')!;
+    expect(preview.textContent).toContain('6 steps added, 1 removed');
+    const lines = [...preview.querySelectorAll('strong')].filter(line => !line.closest('details:not([open])'));
+    expect(lines).toHaveLength(5);
+    const more = preview.querySelector('details')!;
+    expect(more.querySelector('[aria-label="Removed"]')).not.toBeNull();
+    expect(more.hasAttribute('open')).toBe(false);
+    await act(() => more.querySelector('summary')!.click());
+    expect(more.hasAttribute('open')).toBe(true);
   });
+});
+
+it('shows the signed-in organization and bound store while navigating settings', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  active = { root, host };
+  const context: ServerFrameContext = {
+    appName: 'Automations', consoleConfigured: true, signedIn: true, orgRole: 'owner',
+    accountName: 'Local Owner', storeId: 'one',
+    consoleState: {
+      org: { id: 'org', name: 'Example group', role: 'owner' }, otherOrgs: [],
+      apps: [{ slug: 'flows', name: 'Automations', url: 'https://flows.example.test', group: 'run', storeIds: ['one'] }],
+      stores: [{ id: 'one', name: 'Example Shop', host: 'archway' }],
+      attention: { total: 0, byApp: {}, incomplete: [] },
+      links: { home: '/', stores: '/stores', people: null, attention: '/attention', orgSettings: '/settings', mySettings: '/me' },
+    },
+  };
+  for (const services of [false, true]) {
+    await act(async () => root.render(
+      <FlowsAppFrame initialContext={context}>
+        <SettingsPanel services={services} apiEnabled={false} />
+      </FlowsAppFrame>,
+    ));
+    expect(host.textContent).toContain('Example Shop');
+    expect(host.textContent).toContain(services ? 'Passwords, keys and tokens stay in Archway Connect.' : 'Example group');
+    if (!services) {
+      const notice = [...host.querySelectorAll('p, dd')].find(el =>
+        el.textContent === 'Signing out ends your Automations session on this browser without signing out of Archway Console.');
+      expect(notice).toBeDefined();
+      expect(notice!.closest('details')).toBeNull();
+    }
+  }
+});
+
+it('shares one record lookup between keystrokes and limits creation to editors', async () => {
+  const source = makeDataSource();
+  const lookup = vi.spyOn(source, 'listFlowSummaries').mockResolvedValue([
+    { slug: SAMPLE_FLOW.slug, title: SAMPLE_FLOW.title, status: 'draft' },
+  ]);
+  const runs = vi.spyOn(source, 'listRuns').mockRejectedValueOnce(new Error('Unavailable'));
+  const visit = vi.fn();
+  const lists = searchLists(source);
+  const search = studioSearch(source, false, visit, lists);
+  expect((await search('')).some(row => row.label === 'New automation')).toBe(false);
+  expect((await studioSearch(source, true, visit)('')).some(row => row.label === 'New automation')).toBe(true);
+  const partial = await search('fr');
+  expect(partial.some(row => row.label === SAMPLE_FLOW.title)).toBe(true);
+  expect(partial.at(-1)?.detail).toContain('Some results could not load.');
+  expect(partial[0]?.icon).toBeTruthy();
+  await studioSearch(source, false, visit, lists)('fr');
+  expect(runs).toHaveBeenCalledTimes(2);
+  const rows = await search('frame test');
+  rows.find(row => row.label === SAMPLE_FLOW.title)!.onSelect();
+  expect(visit).toHaveBeenCalledWith('/flows/' + SAMPLE_FLOW.slug);
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
+it('distinguishes the loaded draft and opens export and publication review without publishing', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  const ds = makeDataSource();
+  ds.publishFlow = vi.fn();
+  const replaceFlow = vi.fn();
+  ds.listVersions = async () => [1, 2, 3].map(version => ({
+    id: 'v' + version, version, published: version === 3, definition: SAMPLE_FLOW, createdAt: '', contentSha256: '',
+  }));
+  const click = async (label: string) => act(async () => {
+    Array.from(document.querySelectorAll('button')).find(b => b.textContent === label)!.click();
+  });
+  for (const loaded of ['v2', 'v3']) {
+    ds.getLoadedVersionId = () => loaded;
+    for (const status of ['active', 'inactive']) {
+      await act(async () => root.render(<GitOpsPanel flow={SAMPLE_FLOW} status={status} dataSource={ds}
+        editable onChange={vi.fn()} onReplaceFlow={replaceFlow} />));
+      const rows = Array.from(host.querySelectorAll('tbody tr'), row => row.textContent);
+      if (loaded === 'v2') {
+        expect(rows[1]).toMatch(/Draft/);
+        expect(rows[1]).not.toMatch(/Compare|Go back/);
+      } else {
+        expect(rows.join(' ')).not.toContain('Draft');
+      }
+      expect(rows[0]).toContain(status === 'active' ? 'Live' : 'Paused');
+      expect(rows[2]).toContain('Earlier');
+      await act(async () => {
+        Array.from(host.querySelectorAll('tbody tr')[2]!.querySelectorAll('button'))
+          .find(button => button.textContent === 'Go back to it')!.click();
+      });
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toMatch(/publishes version 1 for new runs.*keep the version/);
+      expect(dialog.textContent?.includes('also turns')).toBe(status === 'inactive');
+      const cancel = loaded === 'v2' ? 'Keep draft version 2' : 'Cancel';
+      await act(async () => {
+        Array.from(dialog.querySelectorAll('button')).find(button => button.textContent === cancel)!.click();
+      });
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(ds.publishFlow).not.toHaveBeenCalled();
+      expect(replaceFlow).not.toHaveBeenCalled();
+      expect(Array.from(host.querySelectorAll('tbody tr'), row => row.textContent)).toEqual(rows);
+    }
+  }
+  await click('Import a file');
+  expect(host.querySelector('#import-version textarea')).not.toBeNull();
+  expect(host.querySelector('tbody')).toBeNull();
+  const config = host.querySelector<HTMLTextAreaElement>('#import-version textarea')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(config, '{}');
+    config.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const reasons = host.querySelectorAll('#import-version [role=alert] > ul > li');
+  expect(reasons.length).toBeGreaterThan(1);
+  expect(Array.from(reasons, li => li.textContent).join(' ')).toMatch(/resources/i);
+  await click('Cancel');
+  expect(host.querySelector('#import-version')).toBeNull();
+  expect(host.querySelectorAll('tbody tr')).toHaveLength(3);
+  await click('Export');
+  expect(document.querySelector('[role="dialog"]')?.textContent).toMatch(/Export .+before sharing.*frame-test-flow\.flows-config\.json.*For developers.*Close.*Copy.*Download file/s);
+});
+
+it('labels read-only access and explains standalone settings', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  await act(() => root.render(<FlowsAppFrame initialContext={{ ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgRole: 'viewer' }}>
+    <FlowsStudioWorkspace dataSource={makeDataSource()} initialFlow={SAMPLE_FLOW} />
+  </FlowsAppFrame>));
+  expect(host.textContent).toContain('View only');
+  await act(() => root.render(<FlowsAppFrame key="local" initialContext={{ ...FRAME_CONTEXT, consoleConfigured: false }}>
+    <SettingsPanel services={false} apiEnabled={false} />
+  </FlowsAppFrame>));
+  expect(host.textContent).toContain('This installation runs without Console.');
+  expect([...host.querySelectorAll('dt')].find(el => el.textContent === 'Catalog')?.nextElementSibling?.textContent).toBe('Local catalog');
+  expect(host.querySelector('dt')?.closest('details')).toBeNull();
+  const session = [...host.querySelectorAll('p, dd')].find(el => el.textContent === 'Standalone, no Console session');
+  expect(session).toBeDefined();
+  expect(session!.closest('details')).toBeNull();
+});
+
+it('reviews discard before clearing a change and restores the saved draft', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  const ds = makeDataSource();
+  ds.saveDraft = vi.fn();
+  await act(() => root.render(<FlowsAppFrame initialContext={FRAME_CONTEXT}>
+    <FlowsStudioWorkspace dataSource={ds} initialFlow={{ ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' } }} initialQuery={{ mode: 'edit', node: 'step_1' }} />
+  </FlowsAppFrame>));
+  const input = host.querySelector<HTMLInputElement>('.studio-inspector input[placeholder]')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Revised');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const click = async (label: string) => act(() => {
+    Array.from(document.querySelectorAll<HTMLButtonElement>(label === 'Cancel' ? '[role=dialog] button' : 'button')).find(b => b.textContent === label)!.click();
+  });
+  expect(Array.from(host.querySelectorAll('.studio-title-actions button'), b => b.textContent).slice(1))
+    .toEqual(['Test', 'Discard', 'Save draft', 'Publish']);
+  await click('Publish');
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('Runs in progress keep the version they started with.');
+  await click('Cancel');
+  await click('Discard');
+  expect(document.querySelector('[role="dialog"]')?.textContent).toMatch(/Frame Test Flow.*unsaved edits and undo history/);
+  await click('Cancel');
+  expect(input.value).toBe('Revised');
+  await click('Discard');
+  await click('Discard changes');
+  expect(host.querySelector<HTMLInputElement>('.studio-inspector input[placeholder]')?.value).toBe('');
+  expect(ds.saveDraft).not.toHaveBeenCalled();
+});
+
+it('labels the standalone organization without a Console sign-out', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  await act(() => root.render(<FlowsAppFrame initialContext={{ ...FRAME_CONTEXT, organizationName: 'Local team' }}>
+    <div>Local catalog</div>
+  </FlowsAppFrame>));
+  expect(host.textContent).toContain('Local team');
+  expect(host.textContent).not.toContain('Sign out');
+});
+
+it('keeps version history retryable through a slow read and a refusal', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  const ds = makeDataSource();
+  let finish!: () => void;
+  ds.listVersions = vi.fn().mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve([]);
+  })).mockRejectedValueOnce(new Error('Access refused')).mockResolvedValue([]);
+  const retry = () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Try again');
+  vi.useFakeTimers();
+  try {
+    await act(async () => root.render(<GitOpsPanel flow={SAMPLE_FLOW} dataSource={ds}
+      editable onChange={vi.fn()} onReplaceFlow={vi.fn()} />));
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(retry()).toBeDefined();
+    await act(async () => retry()!.click());
+    await act(async () => finish());
+    expect(host.textContent).toContain('Access refused');
+    expect(host.textContent).not.toContain('No saved versions');
+    await act(async () => retry()!.click());
+    expect(host.textContent).toContain('No saved versions');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('groups available actions under Do before typing', async () => {
+  const actions = await studioSearch(makeDataSource(), true, vi.fn())('');
+  expect(actions.find(action => action.label === 'New automation')?.group).toBe('Do');
+});
+
+it('follows system appearance while Auto is selected', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  const media = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal('matchMedia', () => media);
+  sessionStorage.setItem('flows-studio-mode', 'auto');
+  try {
+    await act(() => root.render(<FlowsAppFrame initialContext={FRAME_CONTEXT}>Content</FlowsAppFrame>));
+    expect(document.documentElement.dataset.dsMode).toBe('dark');
+    media.matches = false;
+    await act(() => { media.dispatchEvent(new Event('change')); });
+    expect(document.documentElement.dataset.dsMode).toBe('light');
+  } finally {
+    sessionStorage.removeItem('flows-studio-mode');
+  }
+});
+
+it('lists an opened automation before actions and preserves its destination', async () => {
+  const visit = vi.fn();
+  const source = makeDataSource();
+  const search = studioSearch(source, true, visit, searchLists(source), [{ label: 'Review orders', href: '/flows/orders' }]);
+  const rows = await search('');
+  expect(rows[0]).toMatchObject({ group: 'Recent', label: 'Review orders' });
+  rows[0]!.onSelect();
+  expect(visit).toHaveBeenCalledWith('/flows/orders');
+});
+
+it.each(['editor', 'viewer'] as const)('shows templates six at a time for role %s', async orgRole => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  await act(() => root.render(<FlowsAppFrame initialContext={{ ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgRole }}>
+    <TemplatesPage />
+  </FlowsAppFrame>));
+  for (const count of [6, 12]) {
+    if (count === 12) {
+      const more = [...host.querySelectorAll('button')].find(button => button.textContent === 'Show more');
+      await act(() => more!.click());
+    }
+    expect(host.querySelectorAll('[role="row"] [role="cell"]:first-child')).toHaveLength(count);
+    expect(host.querySelectorAll('.template-copy')).toHaveLength(orgRole === 'editor' ? count : 0);
+    expect(host.textContent).toMatch(new RegExp(count + ' of [0-9]+ templates'));
+  }
 });

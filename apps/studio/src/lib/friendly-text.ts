@@ -30,7 +30,18 @@ export function stepTitleFor(flow: StudioFlow, nodeId: string): string | undefin
 }
 
 export function friendlyStepText(flow: StudioFlow, text: string): string {
-  let result = text.replace(RULE_CODE, '').replace(/\s{2,}/g, ' ').replace(/\s+([.,:;])/g, '$1').trim();
+  const messages: Record<string, string> = {
+    'Tool name or schema hash does not match the Connect descriptor.': 'The saved tool or its fields differ from the current version. Review the change before updating.',
+    'Tool annotations do not permit read-only execution; sideEffects cannot be none.': 'This tool may change data. It cannot run as a read-only step.',
+    'Tool annotations do not establish idempotency; use sideEffects: non_idempotent with an idempotencyKey.': 'Repeating this action could make the same change twice. Mark it as unsafe to repeat and set a unique key for each request.',
+    'sideEffects cannot be null.': 'Choose whether this step can change data.',
+    'Poll trigger requires exactly one of cron or intervalSec.': 'Choose either a schedule or a time between checks.',
+    'Poll trigger requires a source object.': 'Choose where to check for new items.',
+    'Poll trigger requires itemsPath (safe dot path or $).': 'Choose the list of items in the response.',
+    'Poll trigger requires a safe dedupeKeyPath.': 'Choose a field that identifies each item so duplicates can be skipped.',
+    'intervalSec must be an integer between 30 and 86400.': 'Enter a whole number of seconds between 30 and 86,400.',
+  };
+  let result = (Object.hasOwn(messages, text) ? messages[text]! : text).replace(RULE_CODE, '').replace(/\s{2,}/g, ' ').replace(/\s+([.,:;])/g, '$1').trim();
   const ids = [flow.trigger.id, ...collectNodes(flow.nodes).map(node => node.id)]
     .filter((id, index, all) => id.length > 0 && all.indexOf(id) === index)
     .sort((a, b) => b.length - a.length);

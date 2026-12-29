@@ -69,13 +69,34 @@ describe('the list of runs', () => {
 
 describe('one run in the list', () => {
   const html = renderToStaticMarkup(
-    <RunRow run={run('r1', 'running', { awaitingApproval: true, pendingActionId: 'action-1' })} title="Hold large orders" now={new Date()} open={false} linked={false} onToggle={() => {}} actionLedgerUrl="https://ledger.example.test">
+    <RunRow run={run('r1', 'running', { awaitingApproval: true, pendingActionId: 'action-1', trigger: { type: 'manual' } })} title="Hold large orders" now={new Date()} open={false} linked={false} onToggle={() => {}} actionLedgerUrl="https://ledger.example.test">
       {null}
     </RunRow>,
   );
   const names = [...html.matchAll(/<(a|button)\b[^>]*>(.*?)<\/\1>/g)].map(match => match[2]!.replace(/<svg.*?<\/svg>/g, '').replace(/<[^>]+>/g, ''));
 
-  it('names the run on each control, and says which link opens a new tab', () => {
-    expect(names).toEqual(['Review: Hold large orders, Not started (opens in a new tab)', 'Details of Hold large orders, Not started']);
+  it('keeps the trigger in details without presenting it as the run subject', () => {
+    const expanded = renderToStaticMarkup(
+      <RunRow run={run('r1', 'running', { trigger: { type: 'manual' } })} title="Hold large orders"
+        now={new Date()} open linked={false} onToggle={() => {}}>{null}</RunRow>,
+    );
+    expect(html).not.toContain('When someone starts it');
+    expect(expanded).toContain('When someone starts it');
+    expect(html).toContain('Needs approval');
   });
+
+  it('names the run on each control, and says which link opens a new tab', () => {
+    expect(html).not.toContain('lucide-external-link');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(names).toEqual(['Open approval: Hold large orders, Not started (opens in a new tab)', 'Details of Hold large orders, Not started']);
+  });
+});
+
+it('shows duration on a second line in the time column', () => {
+  const row = renderToStaticMarkup(
+    <RunRow run={run('r1', 'succeeded', { durationMs: 60000 })} title="Check stock" now={new Date()} open={false} linked={false} onToggle={() => {}}>
+      {null}
+    </RunRow>,
+  );
+  expect(row).toContain('<span>1 min</span>');
 });

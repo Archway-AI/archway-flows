@@ -1,6 +1,12 @@
 import { FlowsApiError, ReplayConflictError } from './api-client';
 import type { StudioDataSource } from './types';
 
+export const UNCERTAIN_REPLAY = 'This run may have started. Check the list before you run it again.';
+
+export function replayMayHaveStarted(error: unknown): boolean {
+  return !(error instanceof FlowsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
+}
+
 export interface PendingReplayOverride {
   readonly runId: string;
   readonly fromNodeId: string;
@@ -9,6 +15,7 @@ export interface PendingReplayOverride {
 }
 
 export type ReplayAttemptOutcome =
+  | { readonly kind: 'uncertain' }
   | {
       readonly kind: 'replayed';
       readonly fromNodeId: string;
@@ -92,6 +99,7 @@ export async function requestNodeReplay(
         },
       };
     }
+    if (replayMayHaveStarted(error)) return { kind: 'uncertain' };
     return {
       kind: 'error',
       message: error instanceof Error ? error.message : 'Replay failed',
@@ -113,6 +121,7 @@ export async function confirmOverrideReplay(
       response,
     };
   } catch (error) {
+    if (replayMayHaveStarted(error)) return { kind: 'uncertain' };
     return {
       kind: 'error',
       message: error instanceof Error ? error.message : 'Override replay failed',

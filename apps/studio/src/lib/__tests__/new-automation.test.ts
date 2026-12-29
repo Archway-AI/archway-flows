@@ -65,10 +65,11 @@ describe('reading a file', () => {
   });
 
   it('refuses in words what is none of these, is too large, or has an address name that cannot be used', () => {
-    for (const text of ['{"nodes": [', '[]', '7', '{"hello":"world"}']) {
-      expect(readImport(text, ''), text).toMatchObject({ kind: 'error', message: expect.stringMatching(/^This is not an export/) });
+    expect(readImport('{"nodes": [', '')).toMatchObject({ kind: 'error', message: 'Finish the JSON before importing.' });
+    for (const text of ['[]', '7', '{"hello":"world"}']) {
+      expect(readImport(text, ''), text).toMatchObject({ kind: 'error', message: 'Use an n8n, Shopify Flow or Archway definition.' });
     }
-    expect(readImport(' '.repeat(2_000_000) + '{}', '')).toMatchObject({ kind: 'error', message: 'This file is larger than 1 MB.' });
+    expect(readImport(' '.repeat(2_000_000) + '{}', '')).toMatchObject({ kind: 'error', message: 'Choose a readable file no larger than 1 MiB.' });
     expect(readImport(JSON.stringify(shopify), 'NOT GOOD')).toMatchObject({ kind: 'error', message: 'This address name cannot be used.' });
     expect(readImport('   ', '')).toBeNull();
   });

@@ -35,6 +35,10 @@ describe('What a person reads when the API fails', () => {
   };
   const json = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
 
+  it('keeps status on an empty refusal without putting it into the message', async () => {
+    expect(await failure(json(503, {}))).toEqual({ message: 'The server refused this request.', status: 503 });
+  });
+
   it('never shows the page of a gateway', async () => {
     const page = '<!DOCTYPE html><html><body>upstream connect error</body></html>';
     expect(await failure(async () => new Response(page, { status: 503 }))).toEqual({
@@ -54,6 +58,9 @@ describe('What a person reads when the API fails', () => {
   });
 
   it('puts the codes a person meets into words and keeps every other message', async () => {
+    expect((await failure(json(500, { error: 'internal' }))).message).toBe(
+      'The server is not answering. Try again in a moment.',
+    );
     expect((await failure(json(502, { ok: false, error: 'upstream_unavailable' }))).message).toBe(
       'The server is not answering. Try again in a moment.',
     );

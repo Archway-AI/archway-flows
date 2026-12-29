@@ -1,4 +1,4 @@
-import { brandInitial, safeLogoUrl, type PublicBrand } from '../lib/wave5b-forms';
+import { safeLogoUrl, type PublicBrand } from '../lib/wave5b-forms';
 
 export function PublicBrandHeader({ brand }: { brand?: PublicBrand }) {
   if (!brand) return null;
@@ -7,14 +7,8 @@ export function PublicBrandHeader({ brand }: { brand?: PublicBrand }) {
   if (!name && !logoUrl) return null;
   return (
     <div className="w5b-brand">
-      {logoUrl ? (
+      {logoUrl && (
         <img className="w5b-brand-logo" src={logoUrl} alt={name ? '' : 'Shop logo'} referrerPolicy="no-referrer" />
-      ) : (
-        name && (
-          <span className="w5b-brand-mark" aria-hidden="true">
-            {brandInitial(name)}
-          </span>
-        )
       )}
       {name && <span className="w5b-brand-name">{name}</span>}
     </div>

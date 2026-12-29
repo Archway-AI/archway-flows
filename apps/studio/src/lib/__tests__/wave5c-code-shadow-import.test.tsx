@@ -1037,6 +1037,16 @@ describe('Wave 5C provenance drawer', () => {
     expect(urls[0]).toBe('/api/flows/v1/runs/run_42/bundle');
   });
 
+  it('distinguishes an unsigned record from an unchecked signature', () => {
+    const view = normalizeProvenanceBundle({ ...bundle, signature: undefined });
+    const html = renderToStaticMarkup(
+      <ProvenanceDrawerView state={{ phase: 'ready', view }} runId="run_42" copyNotice=""
+        onCopyCommand={noop} onDownload={noop} onRetry={noop} onClose={noop} {...NEW_YORK} />,
+    );
+    expect(html).toContain('Not signed');
+    expect(html).not.toContain('Not checked');
+  });
+
   it('renders digest, badge, version, receipt hash, copy command, and download', () => {
     const html = renderToStaticMarkup(
       <ProvenanceDrawerView
@@ -1060,8 +1070,10 @@ describe('Wave 5C provenance drawer', () => {
     expect(html).toContain(receiptHash);
     expect(html).toContain('No receipt hash');
     expect(html).not.toContain('Action Ledger receipt');
-    expect(html).toContain('Copy CLI verify command');
-    expect(html).toContain('Download bundle JSON');
+    expect(html).toContain('Run record');
+    expect(html).toContain('Steps recorded');
+    expect(html).toContain('Copy verification command');
+    expect(html).toContain('Download run record');
     expect(html).toMatch(/Verified/);
   });
 });
@@ -1138,8 +1150,8 @@ describe('Wave 5C import upgrades', () => {
     const html = checklist(state, accounts);
     expect(html).toContain('Orders API');
     expect(html).toContain('Used by Fetch');
-    expect(html).toContain('<select');
-    expect(html).toMatch(/<option value="orders-api" selected="">Orders API<\/option>/);
+    expect(html).toContain('role="combobox"');
+    expect(html).toMatch(/role="combobox"[^>]*>.*Orders API.*<\/button>/);
     expect(html).toContain('1 of 1 chosen');
     const applied = applyImportAccounts(preview.definition!, preview.credentialMappings, accounts, drafts);
     if (!applied.ok) throw new Error(applied.error);
@@ -1176,7 +1188,7 @@ describe('Wave 5C import upgrades', () => {
     expect(developers).toBeGreaterThan(0);
     expect(html.indexOf('connect:')).toBeGreaterThan(developers);
     expect(html.slice(0, developers)).not.toContain('Connect profile');
-    expect(html).toMatch(/<details[^>]*>\s*<summary>For developers<\/summary>/);
+    expect(html).toMatch(/<details[^>]*>\s*<summary><span>For developers<\/span>.*?<\/summary>/);
     expect(html).not.toMatch(/<details[^>]*open/);
     expect(buildConnectionsHref('https://console.example.com/base/')).toBe('https://console.example.com/base/connect/federation');
     expect(buildConnectionsHref(undefined)).toBe('/settings');
@@ -1451,7 +1463,7 @@ describe('Wave 5C trigger tester recent events', () => {
     expect(html).not.toContain('Recent events');
     expect(html).not.toContain('Test input source');
     expect(html).not.toContain('Use this event');
-    expect(html).toContain('Webhook JSON body');
+    expect(html).toContain('Example event data');
     expect(html).toContain('Event type (optional)');
   });
 

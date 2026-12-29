@@ -107,3 +107,13 @@ describe('App steps', () => {
     expect(words(['s1', 's2', 's3'])).toBe('On');
   });
 });
+
+it('keeps the registered operation schemas and effect beside its name', () => {
+  const [warehouse] = listAppSteps([ownPack]);
+  expect(warehouse?.steps[0]?.tool).toMatchObject({
+    name: 'warehouse_print_label',
+    inputSchema: { type: 'object' },
+    outputSchema: { type: 'object' },
+    sideEffects: 'idempotent',
+  });
+});

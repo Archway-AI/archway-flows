@@ -1,4 +1,5 @@
 import { isNodeRunMode, type NodeRunMode } from '@archwayai/flows-config';
+import { ancestorsOf, descendantsOf } from './edge-layout';
 import { classifyFlowStep } from '../components/FlowNodeCard';
 import type { StudioFlow, StudioNode } from './types';
 
@@ -16,8 +17,32 @@ export function isCheckNodeType(type: unknown): boolean {
   return typeof type === 'string' && CHECK_NODE_TYPES.has(type);
 }
 
+export const MARKED_OFF_WARNING = 'This step is marked as off, but it still runs.';
+export const ROUTING_ADVICE = 'Remove the step or change the lines that lead to it.';
+
+export function canSkipStep(flow: StudioFlow, node: StudioNode): boolean {
+  if (isCheckNodeType(node.type) || node.type === 'parallel') return false;
+  if (node.type !== 'merge') return true;
+
+  // The worker executes the first common merge directly, bypassing its run mode.
+  const loops = new Set(flow.nodes.filter(step => step.type === 'for_each').map(step => step.id));
+  const graph = { ...flow, edges: flow.edges.filter(edge => edge.port !== 'item' || !loops.has(edge.from)) };
+  const upstream = ancestorsOf(graph, node.id);
+  const merges = flow.nodes.filter(step => step.type === 'merge' && upstream.has(step.id));
+  return !flow.nodes.some(fork => {
+    if (fork.type !== 'parallel' || !upstream.has(fork.id)) return false;
+    const routesErrors = (fork.onError as { strategy?: string } | undefined)?.strategy === 'route';
+    const paths = graph.edges
+      .filter(edge => edge.from === fork.id && !(routesErrors && edge.port === 'error'))
+      .map(edge => descendantsOf(graph, edge.to));
+    const common = merges.filter(merge => paths.every(path => path.has(merge.id)));
+    return paths.length >= 2 && common.length === 1 && common[0]?.id === node.id;
+  });
+}
+
 export function readRunMode(node: Readonly<Record<string, unknown>>): NodeRunMode {
-  if (!isNodeRunMode(node.runMode)) return 'live';
+  // The worker dispatches parallel forks before checking the run mode.
+  if (node.type === 'parallel' || !isNodeRunMode(node.runMode)) return 'live';
   return node.runMode === 'draft' && isCheckNodeType(node.type) ? 'live' : node.runMode;
 }
 

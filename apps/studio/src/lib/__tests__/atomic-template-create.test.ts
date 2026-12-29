@@ -36,7 +36,10 @@ describe('atomic flow creation', () => {
       const created = await ds.createFlowFromTemplate!(template.slug, slug, 'My copy');
       expect(posts(calls)).toEqual(['/v1/flows']);
       expect(calls[0]!.body).toMatchObject({ slug, title: 'My copy', definition: { slug, title: 'My copy' } });
-      expect(created).toEqual({ ...template.definition, slug, title: 'My copy' });
+      const original = template.definition as unknown as StudioFlow;
+      const { positions: _positions, ...ui } = original.ui ?? {};
+      expect(created).toEqual({ ...original, slug, title: 'My copy', ui: { ...ui, direction: 'down' } });
+      expect(calls[0]!.body?.definition).toEqual(created);
       expect(ds.getLoadedVersionId!(slug)).toBe(`ver_${slug}`);
       expect(await ds.getFlow(slug)).toEqual(created);
     }

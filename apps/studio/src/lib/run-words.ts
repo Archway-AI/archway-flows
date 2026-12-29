@@ -20,7 +20,7 @@ const STATES: Record<string, RunState> = {
   queued: { word: 'Waiting to start', tone: 'running', filter: 'running' },
   running: { word: 'Running', tone: 'running', filter: 'running' },
   waiting: { word: 'Waiting', tone: 'running', filter: 'running' },
-  waiting_approval: { word: 'Waiting for approval', tone: 'waiting', filter: 'waiting_approval' },
+  waiting_approval: { word: 'Needs approval', tone: 'waiting', filter: 'waiting_approval' },
   succeeded: { word: 'Succeeded', tone: 'ok', filter: 'succeeded' },
   failed: { word: 'Failed', tone: 'failed', filter: 'failed' },
   cancelled: { word: 'Cancelled', tone: 'neutral', filter: 'cancelled' },

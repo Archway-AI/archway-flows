@@ -207,9 +207,12 @@ export interface StudioDataSource {
   publishFlow(slug: string, versionId?: string): Promise<void>;
   listVersions?(slug: string): Promise<StudioFlowVersion[]>;
   listTemplates?(): Promise<FlowTemplateDescriptor[]>;
+  copiedFrom?(slug: string): string | undefined;
   createFlowFromTemplate?(templateSlug: string, newSlug: string, title: string): Promise<StudioFlow>;
   setPinData?(slug: string, nodeId: string, payload: unknown | null): Promise<void>;
   listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
+  loadRunRecord?(id: string): Promise<import('./wave5c-api').ProvenanceView>;
+  stopRun?(id: string): Promise<{ ok: boolean; error?: string }>;
   getRun(id: string): Promise<StudioRun>;
   getRunSteps(id: string): Promise<StudioRunStep[]>;
   subscribeRunStream?(id: string, handlers: StudioRunStreamHandlers): () => void;

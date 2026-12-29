@@ -49,6 +49,7 @@ function makeRun(id: string): StudioRun {
   return {
     id,
     flowSlug: 'orders-flow',
+    flowVersionId: 'pinned',
     status: 'succeeded',
     startedAt: '2026-04-01T12:00:00Z',
     durationMs: 120,
@@ -145,6 +146,10 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
       getFlow: async () => SAMPLE_FLOW,
       saveDraft: async (next: StudioFlow) => next,
       publishFlow: async () => undefined,
+      listVersions: async () => [{
+        id: 'pinned', version: 2, published: true,
+        definition: { ...SAMPLE_FLOW, nodes: [...SAMPLE_FLOW.nodes, { id: 'end', type: 'noop', title: 'Done' }] },
+      }],
       listRuns: async () => runs,
       getRun: async (id: string) => runs.find(r => r.id === id) ?? runs[0]!,
       getRunSteps: async (id: string) => stepsByRun[id] ?? [],
@@ -169,25 +174,48 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
     });
     await settle();
 
+    expect(host.querySelector('.studio-run-facts')?.textContent).toContain('Steps done1 of 1');
+    expect(host.querySelector('.studio-run-facts')?.textContent).toContain('The live one');
+    expect(host.querySelector('.studio-recorded-steps')?.textContent).not.toContain('No recorded result');
+    const tables = host.querySelectorAll('[aria-label="Selected step details"] table');
+    expect(tables[0]?.textContent).toContain('Order number1');
+    expect(tables[1]?.textContent).toContain('Total');
     // No comparison selected yet -> no diff badges on canvas
     expect(host.querySelector('.studio-node-diff-badge')).toBeNull();
     expect(host.querySelector('[data-diff-kind]')).toBeNull();
 
-    const compareSelect = host.querySelector('select[aria-label="Compare with run"]') as HTMLSelectElement | null;
+    const compare = Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Compare with another run');
+    await act(async () => compare!.click());
+    const compareSelect = document.querySelector('button[aria-label="Compare with run"]') as HTMLButtonElement | null;
     expect(compareSelect).not.toBeNull();
 
     await act(async () => {
-      setControlValue(compareSelect!, 'run-2');
+      compareSelect!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find(item => item.textContent?.includes('Succeeded'));
+    expect(option).toBeDefined();
+    await act(async () => {
+      option!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
     await settle();
 
     // RunInspector computes diff and expands side-by-side diff panes
-    const expandBtn = host.querySelector('button[aria-label="Expand diff for step_a"]') as HTMLButtonElement | null;
+    const compared = document.querySelector('table[aria-label="Step comparison"]');
+    expect(compared?.querySelectorAll('thead th')).toHaveLength(4);
+    const expandBtn = document.querySelector('button[aria-label^="Expand diff for Step "]') as HTMLButtonElement | null;
     expect(expandBtn).not.toBeNull();
     await act(async () => {
       expandBtn!.click();
     });
-    expect(host.querySelector('.studio-run-diff-panes')).not.toBeNull();
+    const changes = document.querySelector('table[aria-label="Values that changed"]');
+    expect(changes?.textContent).toContain('Total1020');
+    expect(compared?.contains(changes)).toBe(false);
+    const more = document.querySelector<HTMLButtonElement>('button[aria-controls="comparison-details"]');
+    expect(more?.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => more!.click());
+    expect(more?.getAttribute('aria-expanded')).toBe('true');
+    expect(document.querySelector('.studio-run-diff-panes')).not.toBeNull();
+    await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(b => b.textContent === 'Close')!.click());
 
     // Real FlowsStudioWorkspace -> FlowCanvas -> FlowNodeCard receives diffByNode and renders badge + data attribute
     const canvas = host.querySelector('.studio-canvas');
@@ -204,6 +232,7 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
     );
     expect(canvasTab).toBeDefined();
     await act(async () => {
+      canvasTab!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
       canvasTab!.click();
     });
     await settle();
@@ -260,33 +289,41 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
       await Promise.resolve();
     });
 
-    const replayBtn = host.querySelector('button[aria-label="Replay from here, charge_customer"]') as HTMLButtonElement | null;
+    const replayBtn = host.querySelector('button[aria-label="Run again from here, Charge customer"]') as HTMLButtonElement | null;
     expect(replayBtn).not.toBeNull();
 
-    // First click -> overridePolicy: false -> 409 opens role="dialog" aria-modal="true"
+    async function confirmReplay() {
+      const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(item => item.textContent === 'Run again');
+      expect(button).toBeDefined();
+      await act(async () => button!.click());
+    }
     await act(async () => {
       replayBtn!.click();
     });
+    expect(replayCalls).toHaveLength(0);
+    await confirmReplay();
     expect(replayCalls).toEqual([{ runId: 'run-orig', fromNodeId: 'charge_customer', overridePolicy: false }]);
-    const dialog = host.querySelector('[role="dialog"][aria-modal="true"]');
+    const dialog = document.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('Confirm override and replay');
+    expect(dialog?.textContent).toContain('Run again anyway');
 
     // Escape closes dialog without sending overridePolicy: true
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
-    expect(host.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(replayCalls).toHaveLength(1);
 
     // Trigger again and confirm override -> sends overridePolicy: true
     await act(async () => {
       replayBtn!.click();
     });
-    const confirmBtn = Array.from(host.querySelectorAll('[role="dialog"] button')).find(btn =>
-      btn.textContent?.includes('Confirm override and replay'),
+    await confirmReplay();
+    const confirmBtn = Array.from(document.querySelectorAll('[role="dialog"] button')).find(btn =>
+      btn.textContent?.includes('Run again anyway'),
     ) as HTMLButtonElement | undefined;
     expect(confirmBtn).toBeDefined();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1050)); });
     await act(async () => {
       confirmBtn!.click();
     });
@@ -296,6 +333,60 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
       overridePolicy: true,
     });
     expect(onRunReplayed).toHaveBeenCalledWith('run_replayed_99');
+  });
+
+  it('allows Back while creating and does not submit twice', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    active = { root, host };
+    const createNewFlow = vi.fn(() => new Promise(() => {}));
+    const dataSource = { createNewFlow } as unknown as StudioDataSource;
+    const onStep = vi.fn();
+    await act(async () => {
+      root.render(<NewAutomationDialog step="empty" dataSource={dataSource} onStep={onStep} onReview={vi.fn()} />);
+    });
+    const form = document.querySelector<HTMLFormElement>('#create-automation')!;
+    await act(async () => form.requestSubmit());
+    await act(async () => form.requestSubmit());
+    expect(createNewFlow).toHaveBeenCalledTimes(1);
+    await act(async () => Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Back')!.click());
+    expect(onStep).toHaveBeenCalledWith('choose');
+  });
+
+  it('keeps import counts visible and stops edits during creation', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    active = { root, host };
+    const dataSource = {
+      listFlowSummaries: async () => [],
+      createNewFlow: () => new Promise<StudioFlow>(() => {}),
+    } as unknown as StudioDataSource;
+    await act(async () => root.render(<ImportFlowModal open dataSource={dataSource}
+      loadConnectedAccounts={async () => ({ status: 'ok', accounts: [] })}
+      onClose={vi.fn()} onImportedFlow={vi.fn()} />));
+    await act(async () => setControlValue(host.querySelector('textarea')!, VALID_N8N_JSON));
+    const withAccount = JSON.parse(VALID_N8N_JSON);
+    Object.assign(withAccount.nodes[1], {
+      type: 'n8n-nodes-base.slack',
+      credentials: { slackApi: { id: '2', name: 'Slack' } },
+      parameters: { resource: 'message', operation: 'post', channel: '#orders', text: 'Ready' },
+    });
+    await act(async () => setControlValue(host.querySelector('textarea')!, JSON.stringify(withAccount)));
+    const reference = host.querySelector<HTMLInputElement>('input[placeholder^="connect:"]');
+    expect(reference?.closest('details')?.open).toBe(false);
+    expect(host.querySelector('.w5c-import-credential-head')?.textContent).not.toContain('slackApi');
+    await act(async () => setControlValue(host.querySelector('textarea')!, VALID_N8N_JSON));
+    for (const name of ['Choose file', 'Check again']) {
+      const button = Array.from(host.querySelectorAll('button')).find(el => el.textContent === name);
+      expect(button?.closest('details')).toBeNull();
+    }
+    const submit = Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Import and open');
+    await act(async () => submit!.click());
+    expect(host.textContent).toContain('Importing…');
+    expect(host.textContent).toContain('Steps brought in');
+    expect(host.querySelector('textarea')).toBeNull();
+    expect(host.querySelector('button:enabled')).toBeNull();
   });
 
   it('enforces fail-closed import buttons in ImportFlowModal and renders TriggerTesterModal and NewAutomationDialog actions', async () => {
@@ -344,16 +435,26 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
     expect(host.textContent).toContain('Blocked');
     expect(getImportSubmitBtn()?.disabled).toBe(true);
 
-    // Valid n8n JSON -> shows Ready to import and submit becomes enabled
+    // Valid n8n JSON -> shows mapped steps and submit becomes enabled
     await act(async () => {
       setControlValue(textarea, VALID_N8N_JSON);
     });
-    expect(host.textContent).toContain('Ready to import');
+    expect(host.textContent).toContain('Steps brought in');
+    expect(host.querySelector('.studio-import-steps tbody')?.textContent).toContain('Webhook');
+    expect(host.querySelector('.studio-import-steps tbody')?.textContent).toContain('Brought in');
+    expect(host.querySelector('details svg')).not.toBeNull();
     expect(getImportSubmitBtn()?.disabled).toBe(false);
 
-    // Switch to OpenAPI tab -> paste spec -> renders Copy pack JSON & Download pack JSON
+    const file = host.querySelector('input[type=file]')!;
+    Object.defineProperty(file, 'files', { value: [new File(['x'.repeat(1048577)], 'large.json')] });
+    await act(async () => { file.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(host.textContent).toContain('1 MiB');
+    expect(host.querySelector('.studio-import-steps')).toBeNull();
+    expect(getImportSubmitBtn()?.disabled).toBe(true);
+
+    // Switch to OpenAPI tab -> paste spec -> renders Copy file contents & Download app steps
     const openApiTab = Array.from(host.querySelectorAll('button[role="tab"]')).find(btn =>
-      /OpenAPI/i.test(btn.textContent ?? ''),
+      /API file/i.test(btn.textContent ?? ''),
     ) as HTMLButtonElement | undefined;
     expect(openApiTab).toBeDefined();
     await act(async () => {
@@ -363,10 +464,15 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
     await act(async () => {
       setControlValue(openApiTextarea, VALID_OPENAPI_YAML);
     });
-    expect(host.textContent).toContain('Copy pack JSON');
-    expect(host.textContent).toContain('Download pack JSON');
+    for (const label of ['Copy file contents', 'Download app steps']) {
+      const action = Array.from(host.querySelectorAll('button')).find(button => button.textContent === label)!;
+      expect(action.closest('details:not([open])')).toBeNull();
+      expect(action.disabled).toBe(false);
+    }
+    expect(host.textContent).toContain('Copy file contents');
+    expect(host.textContent).toContain('Download app steps');
 
-    // TriggerTesterModal -> renders Run dry-run with payload & Pin as trigger fixture and invokes callbacks
+    // TriggerTesterModal -> renders Test with this input & Save as test data and invokes callbacks
     const onRunSimulation = vi.fn(async () => ({ ok: true }));
     const onPinFixture = vi.fn(async () => undefined);
     await act(async () => {
@@ -382,10 +488,10 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
       );
     });
     const runBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.includes('Run dry-run with payload'),
+      btn.textContent?.includes('Test with this input'),
     ) as HTMLButtonElement | undefined;
     const pinBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.includes('Pin as trigger fixture'),
+      btn.textContent?.includes('Save as test data'),
     ) as HTMLButtonElement | undefined;
     expect(runBtn).toBeDefined();
     expect(pinBtn).toBeDefined();
@@ -405,10 +511,48 @@ describe('Wave 3A Studio DOM behavioral wiring', () => {
           step="choose"
           dataSource={dataSource}
           onStep={vi.fn()}
-          onOpenApi={vi.fn()}
+          onReview={vi.fn()}
         />,
       );
     });
     expect(document.body.textContent).toContain('Import from n8n or a file');
+    await act(async () => {
+      root.render(<NewAutomationDialog step="import" dataSource={dataSource} onStep={vi.fn()} onReview={vi.fn()} />);
+    });
+    const pasted = document.querySelector('textarea')!;
+    await act(async () => { setControlValue(pasted, VALID_N8N_JSON); });
+    expect(document.querySelector('.studio-auto-summary')).not.toBeNull();
+    const upload = document.querySelector('input[type=file]')!;
+    const unsupported = new File(['{"other":true}'], 'unsupported.json');
+    Object.defineProperty(unsupported, 'text', { value: async () => '{"other":true}' });
+    Object.defineProperty(upload, 'files', { configurable: true, value: [unsupported] });
+    await act(async () => { upload.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(pasted.value).toBe(VALID_N8N_JSON);
+    expect(document.body.textContent).toContain('Use an n8n, Shopify Flow or Archway definition.');
+    expect(document.querySelector('.studio-auto-summary')).toBeNull();
+    Object.defineProperty(upload, 'files', { value: [new File(['x'.repeat(1048577)], 'too-large.json')] });
+    await act(async () => { upload.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(document.querySelector('.studio-auto-summary')).toBeNull();
+    expect(pasted.value).toBe(VALID_N8N_JSON);
+    expect(document.body.textContent).toContain('too-large.json');
   });
+});
+
+it('shows a pending answer only for a run waiting on this approval', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  const run = { ...makeRun('pending'), status: 'running', awaitingApproval: true };
+  const dataSource = {
+    listRuns: async () => [run],
+    getRun: async () => run,
+    getRunSteps: async () => [{ nodeId: 'hold', status: 'waiting_approval', attempt: 1, input: { order_number: 20431 } }],
+  } as unknown as StudioDataSource;
+  await act(async () => root.render(
+    <RunInspector dataSource={dataSource} flowSlug="orders-flow" runId={run.id} selectedNodeId="hold"
+      nodeOrder={['hold']} editable canReplay={false} onRunChange={vi.fn()} onNodeChange={vi.fn()} onRunReplayed={vi.fn()} />,
+  ));
+  const details = host.querySelector('[aria-label="Selected step details"]');
+  expect(details?.textContent).toContain('Not yet');
+  expect(details?.textContent).not.toContain('No output recorded');
 });

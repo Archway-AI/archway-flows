@@ -1,5 +1,9 @@
 'use client';
 
+import { displayField } from '../lib/display-values';
+import { Checkbox, Disclosure } from '@archwayai/ui/ui';
+import { EditorSelect } from './EditorSelect';
+
 import { ChevronDown, Plus, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { filterBlockerMessage } from '../lib/code-input-draft';
@@ -73,6 +77,8 @@ import { previewFilter, type BrowserWasmKernel } from '../lib/wasm-preview';
 import { ExpressionEditor } from './ExpressionEditor';
 
 export interface ConditionBuilderProps {
+  beforeControls?: ReactNode;
+  developerTools?: ReactNode;
   place: ConditionPlace;
   label: string;
   value: unknown;
@@ -157,18 +163,18 @@ function ValueEditor({
     const selected = raw !== null ? 'raw' : leaf.value === null ? 'null' : leaf.value === false ? 'false' : 'true';
     return (
       <span className="studio-condition-value">
-        <select
+        <EditorSelect
           aria-label={`${label} value`}
-          className="studio-input"
           disabled={disabled}
           value={selected}
-          onChange={event => onEdit({ kind: 'boolean', value: event.target.value === 'true' })}
-        >
-          {leaf.value === null && <option value="null">Nothing (null)</option>}
-          {raw !== null && <option value="raw">{raw}</option>}
-          <option value="true">Yes</option>
-          <option value="false">No</option>
-        </select>
+          onValueChange={selected => onEdit({ kind: 'boolean', value: selected === 'true' })}
+          options={[
+            ...(leaf.value === null ? [{ value: "null", label: "Nothing (null)" }] : []),
+            ...(raw !== null ? [{ value: "raw", label: raw }] : []),
+            { value: "true", label: "Yes" },
+            { value: "false", label: "No" },
+          ]}
+        />
       </span>
     );
   }
@@ -368,64 +374,77 @@ function ConditionRow({
   kindOf: KindOf;
   disabled?: boolean;
   onEdit: (edit: RowEdit) => void;
-  onRemove: () => void;
+  onRemove: (() => void) | undefined;
 }) {
   const view = viewRow(stored, draft, kindOf);
   const { leaf } = view;
   const path = String(leaf.path ?? '');
   const kind = kindOf(path);
   const operators = operatorChoicesFor(kind, view.operator);
+  const [pickedSource, setPickedSource] = useState<string>();
+  const sources = [...new Set(fields.map(field => field.source ?? 'Start'))];
+  const original = fields.find(field => field.path === path);
+  const source = pickedSource ?? original?.source ?? sources[0] ?? 'Start';
+  const available = fields.filter(field => (field.source ?? 'Start') === source);
   return (
     <div className="studio-condition-box" data-condition-leaf>
+      {sources.length > 0 && <div className="studio-field">
+        <span>Use a field from</span>
+        <EditorSelect aria-label={label + ' source'} disabled={disabled}
+          options={sources.map(value => ({ value, label: value }))} value={source} onValueChange={setPickedSource} />
+      </div>}
+      <span>Field</span>
       <div className="studio-condition-field-row">
         <FieldPicker
           label={label}
-          path={path}
-          fields={fields}
+          path={original && !available.includes(original) ? '' : path}
+          fields={available.map(field => ({ ...field, label: field.name ? displayField(field.name.replace(/^properties\./, '').replace(/_cents$/, '')) : field.label }))}
           disabled={disabled}
           onTyped={next => onEdit({ kind: 'path', path: next })}
           onPick={next => onEdit({ kind: 'field', path: next })}
           onCommitTyped={next => onEdit({ kind: 'field', path: next })}
         />
-        <button type="button" className="studio-icon-button" aria-label={`Remove ${label}`} disabled={disabled} onClick={onRemove}>
+        {onRemove && <button type="button" className="studio-icon-button" aria-label={`Remove ${label}`} disabled={disabled} onClick={onRemove}>
           <X size={14} aria-hidden="true" />
-        </button>
+        </button>}
       </div>
+      {original && !available.includes(original) && <p role="status">Choose a field to replace {original.label}. Until then the saved field still applies.</p>}
       {view.issue && <p className="studio-help studio-condition-issue" role="alert" data-condition-issue>{view.issue}</p>}
+      <span>Operator</span>
       <div className={`studio-condition-value-row${view.typeMenu ? ' has-type' : ''}`}>
-        <select
+        <EditorSelect
           aria-label={`${label} operator`}
-          className="studio-input"
           disabled={disabled}
           value={view.operator}
-          onChange={event => onEdit({ kind: 'op', op: event.target.value as OperatorKey })}
-        >
-          {operators.map(key => (
-            <option key={key} value={key}>{OPERATOR_LABELS[key]}</option>
-          ))}
-        </select>
+          onValueChange={selected => onEdit({ kind: 'op', op: selected as OperatorKey })}
+          options={[
+            ...operators.map(key => (
+            { value: key, label: key === 'gte' ? 'Is greater than or equal to' : OPERATOR_LABELS[key] }
+          )),
+          ]}
+        />
+        {view.widget !== 'none' && <span className="studio-field-label">{/(_cents|Cents)$/.test(path) ? 'Value in cents' : 'Value'}</span>}
         <ValueEditor label={label} view={view} kind={kind} disabled={disabled} onEdit={onEdit} />
         {view.typeMenu && (
-          <select
+          <EditorSelect
             aria-label={`${label} value type`}
-            className="studio-input"
             disabled={disabled}
             value={view.type}
-            onChange={event => onEdit({ kind: 'type', type: event.target.value as ValueType })}
-          >
-            {view.typeOptions.map(type => (
-              <option key={type} value={type}>{VALUE_TYPE_LABELS[type]}</option>
-            ))}
-          </select>
+            onValueChange={selected => onEdit({ kind: 'type', type: selected as ValueType })}
+            options={[
+              ...view.typeOptions.map(type => (
+              { value: type, label: VALUE_TYPE_LABELS[type] }
+            )),
+            ]}
+          />
         )}
       </div>
       {showsIgnoreCapitals(leaf) && (
         <label className="studio-checkbox-row">
-          <input
-            type="checkbox"
+          <Checkbox
             disabled={disabled}
             checked={leaf.caseInsensitive === true}
-            onChange={event => onEdit({ kind: 'ignoreCapitals', on: event.target.checked })}
+            onCheckedChange={checked => onEdit({ kind: 'ignoreCapitals', on: checked === true })}
           />
           <span>Ignore capitals</span>
         </label>
@@ -448,17 +467,17 @@ function CombinatorSelect({
   onChange: (next: Combinator) => void;
 }) {
   return (
-    <select
+    <EditorSelect
       aria-label={label}
-      className="studio-input studio-condition-combinator"
       disabled={disabled}
       value={value}
-      onChange={event => onChange(event.target.value as Combinator)}
-    >
-      {(['and', 'or'] as const).map(key => (
-        <option key={key} value={key}>{COMBINATOR_LABELS[key]}</option>
-      ))}
-    </select>
+      onValueChange={selected => onChange(selected as Combinator)}
+      options={[
+        ...(['and', 'or'] as const).map(key => (
+        { value: key, label: COMBINATOR_LABELS[key] }
+      )),
+      ]}
+    />
   );
 }
 
@@ -491,6 +510,8 @@ function ModeMenu({
 }
 
 export function ConditionBuilder({
+  beforeControls,
+  developerTools,
   place,
   label,
   value,
@@ -621,7 +642,7 @@ export function ConditionBuilder({
         kindOf={kindOf}
         disabled={disabled}
         onEdit={edit => editLeaf(root, nodePath, edit)}
-        onRemove={() => removeFrom(root, nodePath)}
+        onRemove={place === 'branch' && !nodePath.length ? undefined : () => removeFrom(root, nodePath)}
       />
     );
   };
@@ -691,8 +712,6 @@ export function ConditionBuilder({
     const root = value as ConditionNode;
     const isGroup = kindOfValue.shape === 'group';
     const children = isGroup ? (root.children as ConditionNode[]) : [];
-    const refuseCondition = addRefusal(root, isGroup ? [] : null, 'condition');
-    const refuseGroup = addRefusal(root, isGroup ? [] : null, 'group');
     const notices = conditionLimitNotices(root);
     let groupOrdinal = 0;
     return (
@@ -709,6 +728,7 @@ export function ConditionBuilder({
             <span>of these are true</span>
           </div>
         )}
+        {!isGroup && <span className="studio-sr-only">{leadIn}</span>}
         {!isGroup && renderLeaf(root, [], conditionRowLabel(label, null, 1))}
         {children.map((child, index) => {
           if (isBuilderLeaf(child)) return renderLeaf(root, [index], conditionRowLabel(label, null, index + 1));
@@ -751,7 +771,24 @@ export function ConditionBuilder({
             </div>
           );
         })}
+        {notices.map(note => (
+          <p className="studio-help" role="status" key={note}>{note}</p>
+        ))}
+      </>
+    );
+  };
+
+  const renderActions = () => {
+    if (mode !== 'conditions' || kindOfValue.kind !== 'builder') return null;
+    const root = value as ConditionNode;
+    const isGroup = kindOfValue.shape === 'group';
+    const refuseCondition = addRefusal(root, isGroup ? [] : null, 'condition');
+    const refuseGroup = addRefusal(root, isGroup ? [] : null, 'group');
+    return (
         <div className="studio-condition-actions">
+          {place === 'branch' && !isGroup && <button type="button" className="studio-button"
+            aria-label={`Remove ${conditionRowLabel(label, null, 1)}`} disabled={disabled}
+            onClick={() => removeFrom(root, [])}>Remove condition</button>}
           <button
             type="button"
             className="studio-button"
@@ -770,10 +807,6 @@ export function ConditionBuilder({
             <Plus size={14} aria-hidden="true" /> Add group
           </button>
         </div>
-        {notices.map(note => (
-          <p className="studio-help" role="status" key={note}>{note}</p>
-        ))}
-      </>
     );
   };
 
@@ -818,25 +851,32 @@ export function ConditionBuilder({
     />
   );
 
-  const showLeadIn = mode === 'conditions' && kindOfValue.kind === 'builder' && kindOfValue.shape === 'leaf';
   const showBlocker = blocker !== '' && mode !== 'json' && rowIssues.length === 0;
 
+  const controls = (
+      <Disclosure openOnError summary={place === 'branch' ? 'For developers' : 'Condition settings'} open={mode !== 'conditions' || kindOfValue.kind === 'fallback' ? true : undefined}>
+        <ModeMenu place={place} mode={mode} label={label} onSelect={selectMode} />
+        {mode === 'conditions' && kindOfValue.kind === 'fallback' && renderBody()}
+        {mode === 'json' && renderJson()}
+        {mode === 'formula' && renderFormula()}
+        {developerTools}
+      </Disclosure>
+  );
   return (
     <div className="studio-condition-builder" data-place={place} data-mode={mode} ref={rootRef}>
-      <ModeMenu place={place} mode={mode} label={label} onSelect={selectMode} />
-      {showLeadIn && <p className="studio-condition-leadin">{leadIn}</p>}
-      {mode === 'conditions' && renderBody()}
-      {mode === 'json' && renderJson()}
-      {mode === 'formula' && renderFormula()}
+      {mode === 'conditions' && kindOfValue.kind !== 'fallback' && renderBody()}
       {showBlocker && <p className="studio-help studio-condition-issue" role="alert" data-condition-blocker>{blocker}</p>}
       {preview && (
         <p
           className={`studio-condition-preview${preview.ok ? (preview.matched ? ' is-true' : ' is-false') : ' is-error'}`}
           role="status"
         >
-          {preview.ok ? (preview.matched ? 'True for the test data' : 'False for the test data') : preview.error}
+          {preview.ok ? (place === 'branch' ? (preview.matched ? 'The example takes the Yes path' : 'The example takes the No path') : preview.matched ? 'True for the test data' : 'False for the test data') : preview.error}
         </p>
       )}
+      {renderActions()}
+      {beforeControls}
+      {controls}
     </div>
   );
 }

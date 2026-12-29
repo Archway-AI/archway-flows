@@ -20,7 +20,7 @@ export interface DirectionMetrics {
   readonly split: number;
 }
 
-export const DEFAULT_FLOW_DIRECTION: FlowDirection = 'right';
+export const DEFAULT_FLOW_DIRECTION: FlowDirection = 'down';
 export const FLOW_DIRECTION_STORAGE_KEY = 'archway-flows.direction';
 export const DIRECTION_METRICS: Readonly<Record<FlowDirection, DirectionMetrics>> = {
   right: { lane: 184, plainGap: 98, split: 48 },
@@ -45,7 +45,7 @@ export const END_MARK_REACH = 92;
 export const SNAP_GRID: [number, number] = [8, 8];
 
 export function normalizeFlowDirection(value: unknown): FlowDirection {
-  return value === 'down' ? 'down' : 'right';
+  return value === 'right' ? 'right' : DEFAULT_FLOW_DIRECTION;
 }
 
 export function hasSavedPositions(flow: StudioFlow): boolean {
@@ -55,6 +55,24 @@ export function hasSavedPositions(flow: StudioFlow): boolean {
 
 export function resolveFlowDirection(flow: StudioFlow): FlowDirection {
   return normalizeFlowDirection(flow.ui?.direction);
+}
+
+// Legacy layouts have coordinates but no direction. Vote by connected pairs so
+// a distant branch or disconnected note cannot outweigh the rest of the flow.
+export function canvasDirection(flow: StudioFlow): FlowDirection {
+  const positions = flow.ui?.positions;
+  if (!positions || flow.ui?.direction != null) return resolveFlowDirection(flow);
+  let balance = 0;
+  for (const { from, to } of flow.edges) {
+    const a = positions[from];
+    const b = positions[to];
+    if (!a || !b) continue;
+    const horizontal = Math.abs(b.x - a.x);
+    const vertical = Math.abs(b.y - a.y);
+    if (horizontal > vertical) balance++;
+    if (vertical > horizontal) balance--;
+  }
+  return balance > 0 ? 'right' : 'down';
 }
 
 export function readPreferredFlowDirection(): FlowDirection {

@@ -1,17 +1,29 @@
 'use client';
 
+import { SlowRetry } from './SlowRetry';
+import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
+import { flattenResultRows } from '../lib/test-results';
+import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
+import { ProvenanceDrawer } from './ProvenanceDrawer';
+import { ResultView } from './TestResultsPanel';
+import { StopRun } from './StopRun';
+import { EditorSelect } from './EditorSelect';
+
+import { ReplayDialog, canRepeat, useReplayVersion } from './ReplayDialog';
+import { Disclosure, Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@archwayai/ui/ui';
+import { createPortal } from 'react-dom';
+import { StatusMark } from './list-parts';
+import { startsWhen } from '../lib/automations';
+import { durationText, stepName, stoppedBecause, whenText, runState, stepState } from '../lib/run-words';
 import {
-  AlertTriangle,
+  TriangleAlert,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Clock3,
   ExternalLink,
-  GitCompare,
   Pin,
   Play,
   RotateCcw,
-  X,
+
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -25,6 +37,7 @@ import {
   type RunStepDiffKind,
 } from '../lib/run-diff';
 import {
+  UNCERTAIN_REPLAY,
   confirmOverrideReplay,
   requestNodeReplay,
   type PendingReplayOverride,
@@ -32,6 +45,9 @@ import {
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
 interface RunInspectorProps {
+  badgeTarget?: HTMLElement | null;
+  actionsTarget?: HTMLElement | null;
+  onRunTime?: (time: string) => void;
   dataSource: StudioDataSource;
   flowSlug: string;
   runId?: string;
@@ -39,6 +55,7 @@ interface RunInspectorProps {
   nodeOrder?: readonly string[];
   refreshToken?: number;
   editable?: boolean;
+  canStop?: boolean;
   canReplay?: boolean;
   onRunChange: (runId: string) => void;
   onNodeChange: (nodeId: string) => void;
@@ -136,7 +153,37 @@ function buildJsonDiff(input: unknown, output: unknown): DiffLine[] {
   return lines;
 }
 
+function runLabel(run: StudioRun) {
+  return [run.startedAt ? whenText(run.startedAt) : 'No start time', runState(run).word].join(' · ');
+}
+
+function ChangedValues({ steps, labels }: { labels: string[]; steps: (StudioRunStep | undefined)[] }) {
+  const [left, right] = steps;
+  if (!left || !right || left.outputCleared || right.outputCleared ||
+    left.output === undefined || right.output === undefined) return null;
+  const before = flattenResultRows(left.output);
+  const after = flattenResultRows(right.output);
+  const first = new Map(before.rows.map(row => [row.name, row.value]));
+  const last = new Map(after.rows.map(row => [row.name, row.value]));
+  const changed = [...new Set([...first.keys(), ...last.keys()])].filter(key => first.get(key) !== last.get(key));
+  if (!changed.length) return null;
+  return <Disclosure className="studio-changed-values" open summary="Values that changed">
+    <table className="studio-result-table" aria-label="Values that changed">
+      <thead><tr><th>Value</th><th>{labels[0]}</th><th>{labels[1]}</th></tr></thead>
+      <tbody>{changed.map(key => <tr key={key}>
+        <th scope="row">{displayField(key, first.get(key) ?? last.get(key))}</th>
+        {[first, last].map((fields, index) => <td key={index}>{fields.has(key)
+          ? displayValue(key, fields.get(key), fields.get(key.replace(/[^.]+$/, 'currency'))) : '—'}</td>)}
+      </tr>)}</tbody>
+    </table>
+    {(before.truncated || after.truncated || left.outputTruncated || right.outputTruncated) && <p>Only part of the output is available.</p>}
+  </Disclosure>;
+}
+
 export function RunInspector({
+  badgeTarget,
+  actionsTarget,
+  onRunTime,
   dataSource,
   flowSlug,
   runId,
@@ -144,6 +191,7 @@ export function RunInspector({
   nodeOrder,
   refreshToken = 0,
   editable,
+  canStop = false,
   canReplay = true,
   onRunChange,
   onNodeChange,
@@ -155,9 +203,13 @@ export function RunInspector({
   onPinOutput,
   actionLedgerUrl,
 }: RunInspectorProps) {
+  const [proof, setProof] = useState('');
+  const [besideCanvas, setBesideCanvas] = useState(false);
   const [runs, setRuns] = useState<StudioRun[]>([]);
   const [steps, setSteps] = useState<StudioRunStep[]>([]);
   const [verifiedRunId, setVerifiedRunId] = useState('');
+  const [showComparisonDetails, setShowComparisonDetails] = useState(false);
+  const [comparing, setComparing] = useState(false);
   const [compareRunId, setCompareRunId] = useState('');
   const [compareStepsRunId, setCompareStepsRunId] = useState('');
   const [compareSteps, setCompareSteps] = useState<StudioRunStep[]>([]);
@@ -173,11 +225,11 @@ export function RunInspector({
   const [pinNotice, setPinNotice] = useState('');
   const [replayingStepKey, setReplayingStepKey] = useState<string | null>(null);
   const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string } | null>(null);
+  const [stepsFailed, setStepsFailed] = useState(false);
   const [error, setError] = useState('');
   const [pendingOverride, setPendingOverride] = useState<PendingReplayOverride | null>(null);
   const [revision, setRevision] = useState(0);
-  const cancelButtonRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
+
   const replayingRef = useRef(false);
   replayingRef.current = replayingStepKey !== null;
   const activeRunIdRef = useRef(runId);
@@ -225,6 +277,7 @@ export function RunInspector({
     const seqAtStart = liveStepSeqRef.current;
     const runSeqAtStart = liveRunSeqRef.current;
     setLoading(true);
+    setStepsFailed(false);
     setError('');
     setPendingOverride(null);
     setVerifiedRunId('');
@@ -236,7 +289,10 @@ export function RunInspector({
     setSelectedStepKey('');
     Promise.all([
       dataSource.listRuns({ flow: flowSlug }),
-      runId ? dataSource.getRunSteps(runId) : Promise.resolve([]),
+      runId ? dataSource.getRunSteps(runId).catch(() => {
+        if (live) setStepsFailed(true);
+        return [];
+      }) : Promise.resolve([]),
     ])
       .then(async ([list, detail]) => {
         if (!live) return;
@@ -283,7 +339,7 @@ export function RunInspector({
           const liveRun = prev.find(item => item.id === canonicalRunId || item.id === runId);
           const inList = list.some(item => item.id === canonicalRunId);
           if (!inList) {
-            const seed = liveRun ?? fetchedMissingRun;
+            const seed = liveRunSeqRef.current === runSeqAtStart ? fetchedMissingRun : liveRun ?? fetchedMissingRun;
             return seed ? [seed, ...list] : list;
           }
           if (!liveRun || liveRunSeqRef.current === runSeqAtStart) return list;
@@ -378,36 +434,13 @@ export function RunInspector({
     });
   }, [selectedNodeId, steps]);
 
-  useEffect(() => {
-    if (!pendingOverride) return;
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    cancelButtonRef.current?.focus();
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Tab') {
-        const buttons = [...(dialogRef.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? [])];
-        if (!buttons.length) { event.preventDefault(); return; }
-        const first = buttons[0]!; const last = buttons[buttons.length - 1]!;
-        if (event.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
-        else if (!event.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
-      }
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        if (!replayingRef.current) setPendingOverride(null);
-      }
-    }
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      previouslyFocused?.focus();
-    };
-  }, [pendingOverride]);
-
   const activeRun = runs.find(item => item.id === runId);
   const compareRun = compareRunId ? runs.find(item => item.id === compareRunId) : undefined;
   const runVerified = Boolean(runId && verifiedRunId === runId);
   const isRecordedRun = Boolean(
-    runVerified && activeRun && !activeRun.dryRun && !activeRun.isEmbeddedChild,
+    runVerified && activeRun && canRepeat(activeRun),
   );
+  const snapshot = useReplayVersion(dataSource, activeRun);
   const comparableRuns = useMemo(
     () => runs.filter(item => item.id !== runId),
     [runs, runId],
@@ -556,7 +589,14 @@ export function RunInspector({
       ? buildActionLedgerUrl(actionLedgerUrl, step.actionId)
       : null;
 
+  const [confirmation, setConfirmation] = useState<{ run: string; node: string; key: string }>();
+  const failedStep = steps.findLast(item => item.status === 'failed' || item.status === 'timed_out');
   const replaying = replayingStepKey !== null;
+
+  function refreshAfterLostReply() {
+    setReplayNotice({ message: UNCERTAIN_REPLAY });
+    setRevision(value => value + 1);
+  }
 
   async function initiateReplay(fromNodeId: string, rowKey: string) {
     if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replayingRef.current) return;
@@ -572,9 +612,7 @@ export function RunInspector({
       if (outcome.kind === 'replayed') {
         setPendingOverride(null);
         setReplayNotice({
-          message: outcome.newRunId
-            ? `Replay queued from ${fromNodeId} on ${targetRunId} (${outcome.newRunId}).`
-            : `Replay queued from ${fromNodeId} on ${targetRunId}.`,
+          message: `Replay queued from ${snapshot.name(fromNodeId)}.`,
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
@@ -583,6 +621,8 @@ export function RunInspector({
         if (activeRunIdRef.current === targetRunId) {
           setPendingOverride(outcome.pending);
         }
+      } else if (outcome.kind === 'uncertain') {
+        refreshAfterLostReply();
       } else {
         setError(outcome.message);
       }
@@ -606,13 +646,13 @@ export function RunInspector({
       if (activeFlowSlugRef.current !== targetFlowSlug) return;
       if (outcome.kind === 'replayed') {
         setReplayNotice({
-          message: outcome.newRunId
-            ? `Override replay queued from ${override.fromNodeId} on ${override.runId} (${outcome.newRunId}).`
-            : `Override replay queued from ${override.fromNodeId} on ${override.runId}.`,
+          message: `Override replay queued from ${snapshot.name(override.fromNodeId)}.`,
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
         onRunReplayedRef.current?.(outcome.newRunId);
+      } else if (outcome.kind === 'uncertain') {
+        refreshAfterLostReply();
       } else if (outcome.kind === 'error') {
         setError(outcome.message);
       }
@@ -628,7 +668,7 @@ export function RunInspector({
     setPinNotice('');
     try {
       await onPinOutput(step.nodeId, step.output);
-      setPinNotice(`Pinned output for ${step.nodeId}.`);
+      setPinNotice(`Pinned output for ${snapshot.name(step.nodeId)}.`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to pin output');
     } finally {
@@ -645,6 +685,11 @@ export function RunInspector({
     });
   }
 
+  const startedAt = runVerified ? activeRun?.startedAt : undefined;
+  useEffect(() => {
+    onRunTime?.(startedAt ? whenText(startedAt) : '');
+    return () => onRunTime?.('');
+  }, [onRunTime, startedAt]);
   if (loading) {
     return (
       <aside className="studio-inspector studio-panel nokey" aria-busy="true" aria-label="Loading run trace">
@@ -652,6 +697,7 @@ export function RunInspector({
           <h2>Run trace</h2>
         </div>
         <div className="studio-inspector-section">
+          <SlowRetry retry={() => setRevision(value => value + 1)} />
           <div className="studio-skeleton" />
           <div className="studio-skeleton" />
           <div className="studio-skeleton" />
@@ -694,15 +740,15 @@ export function RunInspector({
               No runs recorded for this automation yet. Run a dry-run simulation to inspect step inputs and outputs.
             </p>
             {onRunDrySimulation && (
-              <button
+              <Button
                 type="button"
-                className="studio-button"
+                variant="primary"
                 disabled={simulationDisabled}
                 onClick={onRunDrySimulation}
               >
                 <Play size={14} aria-hidden="true" />
                 <span>Run dry simulation</span>
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -710,93 +756,97 @@ export function RunInspector({
     );
   }
 
+  const approval = activeRun?.pendingActionId && actionLedgerUrl && runState(activeRun).filter === 'waiting_approval'
+    ? buildActionLedgerUrl(actionLedgerUrl, activeRun.pendingActionId) : null;
+  const order = !loading && !stepsFailed ? recordedOrder(steps) : undefined;
+  const total = order ? recordedOrderTotal(steps) : undefined;
+  const completed = [...new Set(steps.filter(entry => entry.status === 'succeeded').map(entry => entry.nodeId))];
+  const pinned = snapshot.version?.definition;
+  const missingSteps = pinned?.nodes.filter(node =>
+    !steps.some(entry => entry.nodeId === node.id) &&
+    !(node.type === 'noop' && !pinned.edges.some(edge => edge.from === node.id)));
+  const stepTotal = missingSteps && new Set([...steps.map(entry => entry.nodeId), ...missingSteps.map(node => node.id)]).size;
+  const badge = runVerified && activeRun && <span className="studio-run-state"><StatusMark tone={runState(activeRun).tone}>{runState(activeRun).word}</StatusMark></span>;
+  const actions = <>
+    {badgeTarget ? createPortal(badge, badgeTarget) : badge}
+        {canStop && runVerified && activeRun?.flowSlug === flowSlug && (
+          <StopRun key={activeRun.id} completed={completed.map(snapshot.name)} source={dataSource} run={activeRun}
+            onRefresh={updated => setRuns(current => current.map(item => item.id === updated.id ? updated : item))} />
+        )}
+    {approval && <a className="studio-button studio-approval-link" href={approval} target="_blank" rel="noopener noreferrer">Open approval<ExternalLink size={13} aria-hidden="true" /><span className="studio-sr-only"> (opens in a new tab)</span></a>}
+  </>;
   const totalDeltaLabel = formatDurationDelta(runDiff?.summary.totalDurationDeltaMs);
 
   return (
     <aside className="studio-inspector studio-panel nokey" aria-label="Run trace inspector">
-      <div className="studio-panel-header">
-        <h2>Run trace</h2>
+      {actionsTarget && createPortal(actions, actionsTarget)}
+      {(!actionsTarget || streamState === 'live' || streamState === 'reconnecting') && <div className="studio-panel-header">
+        {!actionsTarget && actions}
         <div className="studio-toolbar-group">
           {streamState === 'live' && (
-            <span className="studio-live-badge mono" role="status">
+            <span className="studio-muted" role="status">
               Live
             </span>
           )}
           {streamState === 'reconnecting' && (
-            <span className="studio-live-badge mono" role="status">
+            <span className="studio-muted" role="status">
               Reconnecting
             </span>
           )}
-          <span className="studio-count tabular-nums">{runs.length}</span>
-        </div>
-      </div>
 
-      <div className="studio-inspector-section">
+        </div>
+      </div>}
+
+      <div className="studio-inspector-section" data-run-layout={besideCanvas ? 'panel' : 'full'}>
+        {runVerified && activeRun && <div className="studio-run-summary">
+          <dl className="studio-run-facts">
+
+            <div><dt>Started</dt><dd>{activeRun.startedAt ? whenText(activeRun.startedAt) : '—'}</dd>{order && <span>By {order.replace('Order #', 'order ')}</span>}</div>
+            <div><dt>{total ? 'Order total' : order ? 'About' : activeRun.trigger ? 'Started by' : 'Duration'}</dt>
+              <dd>{total ?? order ?? (activeRun.trigger ? startsWhen(activeRun.trigger).words : activeRun.durationMs !== undefined ? durationText(activeRun.durationMs) : 'Unavailable')}</dd>
+              {(order || activeRun.trigger) && activeRun.durationMs !== undefined && <span>{durationText(activeRun.durationMs)}</span>}
+            </div>
+            {!stepsFailed && !loading && <div><dt>Steps done</dt><dd>{completed.length}{stepTotal !== undefined && ` of ${stepTotal}`}</dd></div>}
+            <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}</div>
+          </dl>
+
+        </div>}
+        <Disclosure open={!runId || !runVerified} summary={runId && runVerified ? 'More' : 'Choose another run'}>
         <label className="studio-field">
           <span className="studio-field-label">Selected run</span>
-          <select
-            className="studio-input mono"
+          <EditorSelect
             value={runId ?? ''}
-            onChange={event => onRunChange(event.target.value)}
-          >
-            <option value="">Select a run</option>
-            {runs.map(run => (
-              <option value={run.id} key={run.id}>
-                {run.id} ({run.status.replaceAll('_', ' ')})
-              </option>
-            ))}
-          </select>
+            onValueChange={selected => onRunChange(selected)}
+            options={[
+              { value: "", label: "Select a run" },
+              ...runs.map(run => (
+              { value: run.id, label: runLabel(run) }
+            )),
+            ]}
+          />
         </label>
 
-        {comparableRuns.length > 0 && runId && (
-          <label className="studio-field">
-            <span className="studio-field-label">Compare with run</span>
-            <select
-              className="studio-input mono"
-              aria-label="Compare with run"
-              value={compareRunId}
-              onChange={event => {
-                setCompareRunId(event.target.value);
-                setExpandedDiffNodes(new Set());
-              }}
-            >
-              <option value="">None (single run)</option>
-              {comparableRuns.map(run => (
-                <option value={run.id} key={run.id}>
-                  {run.id} ({run.status.replaceAll('_', ' ')})
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+    <Button aria-pressed={besideCanvas} onClick={() => setBesideCanvas(value => !value)}>
+      {besideCanvas ? 'Full run' : 'Show canvas'}
+    </Button>
 
-        {activeRun && !runDiff && (
-          <dl className="studio-run-facts">
-            <div>
-              <dt>Status</dt>
-              <dd>{activeRun.status.replaceAll('_', ' ')}</dd>
-            </div>
-            <div>
-              <dt>Duration</dt>
-              <dd className="tabular-nums">
-                {activeRun.durationMs !== undefined ? `${activeRun.durationMs} ms` : 'Pending'}
-              </dd>
-            </div>
-          </dl>
-        )}
-
-        {compareLoading && (
-          <p className="studio-muted" role="status">
-            Loading comparison run steps…
-          </p>
-        )}
-
-        {compareError && (
-          <p className="studio-error" role="alert">
-            {compareError}
-          </p>
-        )}
-
+        </Disclosure>
+        {stepsFailed && <div role="alert" className="studio-error">
+          The steps for this run could not be loaded.
+          <Button onClick={() => setRevision(value => value + 1)}>Try again</Button>
+        </div>}
+        {runVerified && failedStep && <div className="aui-frame__notice runs-stopped" role="alert">
+          <TriangleAlert size={18} aria-hidden="true" /><span>
+          Stopped at {snapshot.name(failedStep.nodeId)}. {stoppedBecause(failedStep.error ?? activeRun?.errorSummary, activeRun?.status)}</span>
+        </div>}
+        {activeRun && isRecordedRun && canReplay && confirmation?.run === runId && confirmation &&
+          <ReplayDialog run={activeRun} node={confirmation.node} snapshot={snapshot} uncertain={replayNotice?.message === UNCERTAIN_REPLAY} busy={replaying}
+            onCancel={() => setConfirmation(undefined)}
+            onConfirm={() => { setConfirmation(undefined); void initiateReplay(confirmation.node, confirmation.key); }} />}
+        {activeRun && isRecordedRun && canReplay && pendingOverride && pendingOverride.runId === runId &&
+          <ReplayDialog run={activeRun} node={pendingOverride.fromNodeId} snapshot={snapshot} uncertain={replayNotice?.message === UNCERTAIN_REPLAY} busy={replaying}
+            blocked={pendingOverride.blockedNodes} reason={pendingOverride.reason}
+            onCancel={() => setPendingOverride(null)} onConfirm={() => void handleConfirmOverrideReplay()} />}
         {replayNotice && (
           <div className="studio-notice studio-notice-row" role="status">
             <span>{replayNotice.message}</span>
@@ -819,199 +869,244 @@ export function RunInspector({
         )}
       </div>
 
-      {runDiff && (
-        <section className="studio-inspector-section" aria-label="Side-by-side run comparison">
+      {runId && !stepsFailed && runVerified && (
+        <div className="studio-inspector-section studio-recorded-steps">
           <div className="studio-field-heading">
-            <h3 className="studio-inline-heading">
-              <GitCompare size={14} aria-hidden="true" />
-              <span>Run comparison</span>
-            </h3>
-            <button
-              type="button"
-              className="studio-button"
-              onClick={() => {
-                setCompareRunId('');
-                setExpandedDiffNodes(new Set());
-              }}
-            >
-              Clear compare
-            </button>
-          </div>
+            <h3>Steps</h3>
+            {comparableRuns.length > 0 && (
+              <Dialog open={comparing} onOpenChange={setComparing}>
+                <DialogTrigger asChild><Button>Compare with another run</Button></DialogTrigger>
+                <DialogContent className="studio-run-dialog max-h-[85dvh] overflow-auto sm:max-w-3xl">
+                  <div className="flex items-center justify-between pr-8">
+                    <DialogTitle>Compare runs</DialogTitle>
 
-          <div className="studio-run-diff-summary">
-            <div className="studio-run-diff-cols">
-              <div className="studio-run-diff-col">
-                <span className="studio-field-label">Base run</span>
-                <code className="mono">{runDiff.baseRun.id}</code>
-                <span className="studio-muted tabular-nums">
-                  {runDiff.baseRun.status.replaceAll('_', ' ')}
-                  {runDiff.baseRun.durationMs !== undefined ? `, ${runDiff.baseRun.durationMs} ms` : ''}
-                </span>
-              </div>
-              <div className="studio-run-diff-col">
-                <span className="studio-field-label">Compare run</span>
-                <code className="mono">{runDiff.compareRun.id}</code>
-                <span className="studio-muted tabular-nums">
-                  {runDiff.compareRun.status.replaceAll('_', ' ')}
-                  {runDiff.compareRun.durationMs !== undefined ? `, ${runDiff.compareRun.durationMs} ms` : ''}
-                </span>
-              </div>
-            </div>
-
-            <div className="studio-test-meta">
-              <span className="studio-test-chip tabular-nums">
-                {runDiff.summary.changedCount} diverged
-              </span>
-              {runDiff.summary.statusChangedCount > 0 && (
-                <span className="studio-test-chip tabular-nums">
-                  {runDiff.summary.statusChangedCount} status
-                </span>
-              )}
-              {runDiff.summary.outputChangedCount > 0 && (
-                <span className="studio-test-chip tabular-nums">
-                  {runDiff.summary.outputChangedCount} output
-                </span>
-              )}
-              {runDiff.summary.errorChangedCount > 0 && (
-                <span className="studio-test-chip tabular-nums">
-                  {runDiff.summary.errorChangedCount} error
-                </span>
-              )}
-              {runDiff.summary.onlyInBaseCount > 0 && (
-                <span className="studio-test-chip tabular-nums">
-                  {runDiff.summary.onlyInBaseCount} base only
-                </span>
-              )}
-              {runDiff.summary.onlyInCompareCount > 0 && (
-                <span className="studio-test-chip tabular-nums">
-                  {runDiff.summary.onlyInCompareCount} compare only
-                </span>
-              )}
-              {totalDeltaLabel && (
-                <span
-                  className={`studio-duration-delta tabular-nums${
-                    (runDiff.summary.totalDurationDeltaMs ?? 0) > 0
-                      ? ' is-slower'
-                      : (runDiff.summary.totalDurationDeltaMs ?? 0) < 0
-                        ? ' is-faster'
-                        : ''
-                  }`}
-                >
-                  {totalDeltaLabel}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <ol className="studio-run-diff-list">
-            {runDiff.entries.map(entry => {
-              const deltaLabel = formatDurationDelta(entry.durationDeltaMs);
-              const diverged = entry.kind !== 'unchanged';
-              const expanded = diverged && expandedDiffNodes.has(entry.nodeId);
-              return (
-                <li
-                  key={entry.nodeId}
-                  className={`studio-run-diff-row is-${entry.kind}`}
-                >
-                  <div className="studio-run-diff-row-head">
-                    <button
-                      type="button"
-                      className="studio-run-diff-node-btn mono"
-                      onClick={() => onNodeChange(entry.nodeId)}
-                    >
-                      {entry.nodeId}
-                    </button>
-                    <div className="studio-toolbar-group">
-                      <span className={`studio-diff-badge is-${entry.kind} mono`}>
-                        {formatDiffKindLabel(entry.kind)}
-                      </span>
-                      {deltaLabel && (
-                        <span
-                          className={`studio-duration-delta tabular-nums${
-                            (entry.durationDeltaMs ?? 0) > 0
-                              ? ' is-slower'
-                              : (entry.durationDeltaMs ?? 0) < 0
-                                ? ' is-faster'
-                                : ''
-                          }`}
-                        >
-                          {deltaLabel}
-                        </span>
-                      )}
-                      {diverged && (
-                        <button
-                          type="button"
-                          className="studio-icon-button studio-compact-btn"
-                          aria-expanded={expanded}
-                          aria-label={expanded ? `Collapse diff for ${entry.nodeId}` : `Expand diff for ${entry.nodeId}`}
-                          onClick={() => toggleDiffNode(entry.nodeId)}
-                        >
-                          {expanded ? (
-                            <ChevronDown size={13} aria-hidden="true" />
-                          ) : (
-                            <ChevronRight size={13} aria-hidden="true" />
-                          )}
-                        </button>
-                      )}
-                    </div>
                   </div>
+                  <DialogDescription>{activeRun?.flowTitle ?? stepName(flowSlug)}</DialogDescription>
+                    <label className="studio-field">
+                      <span className="studio-field-label">Compare with</span>
+                      <EditorSelect
+                        aria-label="Compare with run"
+                        value={compareRunId}
+                        onValueChange={selected => {
+                          setShowComparisonDetails(false);
+                          setCompareRunId(selected);
+                          setExpandedDiffNodes(new Set());
+                        }}
+                        options={[
+                          { value: "", label: "None (single run)" },
+                          ...comparableRuns.map(run => (
+                          { value: run.id, label: runLabel(run) }
+                        )),
+                        ]}
+                      />
+                    </label>
 
-                  <div className="studio-run-diff-cols studio-run-diff-statuses tabular-nums">
-                    <span>
-                      Base: {entry.baseStep ? entry.baseStep.status.replaceAll('_', ' ') : '—'}
-                      {entry.baseStep?.durationMs !== undefined ? ` (${entry.baseStep.durationMs} ms)` : ''}
-                    </span>
-                    <span>
-                      Compare: {entry.compareStep ? entry.compareStep.status.replaceAll('_', ' ') : '—'}
-                      {entry.compareStep?.durationMs !== undefined ? ` (${entry.compareStep.durationMs} ms)` : ''}
-                    </span>
-                  </div>
-
-                  {expanded && (
-                    <div className="studio-run-diff-panes">
-                      <div className="studio-run-diff-pane">
-                        <span className="studio-field-label">Base output</span>
-                        {entry.baseStep?.error && (
-                          <p className="studio-test-error mono">{entry.baseStep.error}</p>
-                        )}
-                        <pre className="studio-pre mono">
-                          {formatRunStepDiffOutput(entry.baseStep)}
-                        </pre>
-                      </div>
-                      <div className="studio-run-diff-pane">
-                        <span className="studio-field-label">Compare output</span>
-                        {entry.compareStep?.error && (
-                          <p className="studio-test-error mono">{entry.compareStep.error}</p>
-                        )}
-                        <pre className="studio-pre mono">
-                          {formatRunStepDiffOutput(entry.compareStep)}
-                        </pre>
-                      </div>
-                    </div>
+                  {compareLoading && (
+                    <p className="studio-muted" role="status">
+                      Loading comparison run steps…
+                    </p>
                   )}
-                </li>
-              );
-            })}
-          </ol>
-        </section>
-      )}
 
-      {runId && (
-        <div className="studio-inspector-section">
-          <h3>Step timeline</h3>
+                  {compareError && (
+                    <p className="studio-error" role="alert">
+                      {compareError}
+                    </p>
+                  )}
+
+                {runDiff && (
+                  <section className="grid gap-3 min-w-0" aria-label="Side-by-side run comparison">
+                    <table className="studio-result-table" aria-label="Step comparison">
+                      <thead><tr>
+                        <th scope="col">Step</th>
+                        <th scope="col">{runDiff.baseRun.startedAt ? whenText(runDiff.baseRun.startedAt) : 'This run'}</th>
+                        <th scope="col">{runDiff.compareRun.startedAt ? whenText(runDiff.compareRun.startedAt) : 'Other run'}</th>
+                        <th scope="col">Change</th>
+                      </tr></thead>
+                      {runDiff.entries.map(entry => {
+                        const deltaLabel = formatDurationDelta(entry.durationDeltaMs);
+                        const diverged = entry.kind !== 'unchanged';
+                        const expanded = diverged && expandedDiffNodes.has(entry.nodeId);
+                        const pair = [entry.baseStep, entry.compareStep];
+                        return (
+                          <tbody key={entry.nodeId}>
+                            <tr>
+                              <th scope="row">
+                                <button
+                                  type="button"
+                                  className="studio-run-diff-node-btn"
+                                  onClick={() => onNodeChange(entry.nodeId)}
+                                >
+                                  {snapshot.name(entry.nodeId)}
+                                </button>
+                              </th>
+                              {pair.map((item, side) => (
+                                <td key={side}>
+                                  {item ? stepState(item.status) : '—'}
+                                  {item?.durationMs !== undefined && ` · ${durationText(item.durationMs)}`}
+                                </td>
+                              ))}
+                              <td>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {diverged ? (
+                                    <button type="button" className="text-left font-normal"
+                                      aria-expanded={expanded}
+                                      aria-label={expanded ? `Collapse diff for ${snapshot.name(entry.nodeId)}` : `Expand diff for ${snapshot.name(entry.nodeId)}`}
+                                      onClick={() => toggleDiffNode(entry.nodeId)}>
+                                      {entry.kind === 'output_changed' ? 'Values changed' : formatDiffKindLabel(entry.kind)}
+                                    </button>
+                                  ) : '—'}
+                                  {deltaLabel && entry.durationDeltaMs !== 0 && (
+                                    <span
+                                      className={`studio-duration-delta mono${
+                                        (entry.durationDeltaMs ?? 0) > 0
+                                          ? ' is-slower'
+                                          : (entry.durationDeltaMs ?? 0) < 0
+                                            ? ' is-faster'
+                                            : ''
+                                      }`}
+                                    >
+                                      {deltaLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          </tbody>
+                        );
+                      })}
+                    </table>
+                    <div className="flow-root">
+                      <Button className="float-right bg-transparent" onClick={() => {
+                        setCompareRunId('');
+                        setExpandedDiffNodes(new Set());
+                        setShowComparisonDetails(false);
+                      }}>Clear compare</Button>
+                      {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
+                        const pair = [entry.baseStep, entry.compareStep];
+                        return <div key={entry.nodeId}>
+                          {expandedDiffNodes.size > 1 && <h3>{snapshot.name(entry.nodeId)}</h3>}
+                                  <ChangedValues steps={pair} labels={[runDiff.baseRun, runDiff.compareRun].map((run, i) => run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run')} />
+                                  {pair.map((item, side) => (item?.error || item?.outputTruncated) && (
+                                    <div key={side}>
+                                      <strong>{side ? 'Other run' : 'This run'}</strong>
+                                      {item.error && <p className="studio-test-error">{stoppedBecause(item.error, item.status)}</p>}
+                                      {item.outputTruncated && <p>Only part of the output is available.</p>}
+                                    </div>
+                                  ))}
+                        </div>;
+                      })}
+                    </div>
+                    <Button aria-controls="comparison-details" aria-expanded={showComparisonDetails}
+                      onClick={() => setShowComparisonDetails(open => !open)}>More</Button>
+                    <div id="comparison-details" hidden={!showComparisonDetails}>
+                    {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
+                      const pair = [entry.baseStep, entry.compareStep];
+                      return <div key={entry.nodeId}>
+                        <h3>{snapshot.name(entry.nodeId)}</h3>
+                        <div className="studio-run-diff-panes">
+                                  {pair.map((item, side) => (
+                                    <div key={side} className="studio-run-diff-pane">
+                                      <span className="studio-sr-only">{side ? 'Other run' : 'This run'}</span>
+                                      {item?.error && <Disclosure summary="Error details">{item.error}</Disclosure>}
+                                      {item?.output !== undefined && !item.outputCleared
+                                        ? <ResultView value={item.output} raw={false} />
+                                        : <p>{formatRunStepDiffOutput(item)}</p>}
+                                    </div>
+                                  ))}
+                                </div>
+                      </div>;
+                    })}
+                    <div className="studio-run-diff-summary">
+                      <div className="studio-run-diff-cols">
+                        <div className="studio-run-diff-col">
+                          <span className="studio-field-label">Base run</span>
+                          <Disclosure summary="Run ID">{runDiff.baseRun.id}</Disclosure>
+                          <span className="studio-muted">
+                            {runState(runDiff.baseRun).word}
+                            {runDiff.baseRun.durationMs !== undefined ? ` · ${durationText(runDiff.baseRun.durationMs)}` : ''}
+                          </span>
+                        </div>
+                        <div className="studio-run-diff-col">
+                          <span className="studio-field-label">Compare run</span>
+                          <Disclosure summary="Run ID">{runDiff.compareRun.id}</Disclosure>
+                          <span className="studio-muted">
+                            {runState(runDiff.compareRun).word}
+                            {runDiff.compareRun.durationMs !== undefined ? ` · ${durationText(runDiff.compareRun.durationMs)}` : ''}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="studio-test-meta">
+                        <span className="studio-test-chip mono">
+                          {runDiff.summary.changedCount} diverged
+                        </span>
+                        {runDiff.summary.statusChangedCount > 0 && (
+                          <span className="studio-test-chip mono">
+                            {runDiff.summary.statusChangedCount} status
+                          </span>
+                        )}
+                        {runDiff.summary.outputChangedCount > 0 && (
+                          <span className="studio-test-chip mono">
+                            {runDiff.summary.outputChangedCount} output
+                          </span>
+                        )}
+                        {runDiff.summary.errorChangedCount > 0 && (
+                          <span className="studio-test-chip mono">
+                            {runDiff.summary.errorChangedCount} error
+                          </span>
+                        )}
+                        {runDiff.summary.onlyInBaseCount > 0 && (
+                          <span className="studio-test-chip mono">
+                            {runDiff.summary.onlyInBaseCount} base only
+                          </span>
+                        )}
+                        {runDiff.summary.onlyInCompareCount > 0 && (
+                          <span className="studio-test-chip mono">
+                            {runDiff.summary.onlyInCompareCount} compare only
+                          </span>
+                        )}
+                        {totalDeltaLabel && (
+                          <span
+                            className={`studio-duration-delta mono${
+                              (runDiff.summary.totalDurationDeltaMs ?? 0) > 0
+                                ? ' is-slower'
+                                : (runDiff.summary.totalDurationDeltaMs ?? 0) < 0
+                                  ? ' is-faster'
+                                  : ''
+                            }`}
+                          >
+                            {totalDeltaLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    </div>
+                  </section>
+                )}
+
+                  <DialogFooter><Button onClick={() => setComparing(false)}>Close</Button></DialogFooter>
+                </DialogContent>
+              </Dialog>
+            )}
+          </div>
           {steps.length ? (
             <ol className="studio-timeline">
               {steps.map((entry, index) => {
-                const icon =
-                  entry.status === 'succeeded' ? (
-                    <CheckCircle2 size={14} aria-hidden="true" />
-                  ) : entry.status === 'failed' ? (
-                    <XCircle size={14} aria-hidden="true" />
-                  ) : (
-                    <Clock3 size={14} aria-hidden="true" />
-                  );
+                const definition = snapshot.version?.definition;
+                const trigger = definition?.trigger.id === entry.nodeId;
+                const node = trigger ? definition.trigger : definition?.nodes.find(item => item.id === entry.nodeId);
+                const kind = trigger ? 'trigger' : 'node';
+                const next = steps[index + 1];
+                const incoming = node?.type === 'branch' && next && entry.status === 'succeeded'
+                  ? definition?.edges.filter(edge => edge.to === next.nodeId) : undefined;
+                const port = incoming?.length === 1 && incoming[0]?.from === entry.nodeId ? incoming[0].port : undefined;
+                const outcome = entry.status === 'waiting_approval' ? 'Waiting for a person to approve'
+                  : port === 'true' ? 'Yes' : port === 'false' ? 'No' : undefined;
+                const icon = node ? <span className="studio-small-icon">
+                  <StepIcon visual={classifyFlowStep(kind, node, false)} nodeType={node.type} />
+                </span> : <Clock3 size={14} aria-hidden />;
                 const key = stepSelectionKey(entry, index);
-                const rowReplaying = replayingStepKey === key;
                 return (
                   <li key={key} className="studio-step-row">
                     <button
@@ -1024,30 +1119,21 @@ export function RunInspector({
                       }}
                     >
                       <span className="studio-step-name">
+                        <span>{index + 1}</span>
                         {icon}
-                        <strong className="mono">
-                          {entry.nodeId}
+                        <strong>
+                          {snapshot.name(entry.nodeId)}
                           {entry.attempt && entry.attempt > 1 ? ` #${entry.attempt}` : ''}
+                          {node && <span className="block font-normal studio-muted">{outcome ?? (node.type === 'noop' ? 'No action' : describeFlowStep(kind, node).subtitle || classifyFlowStep(kind, node, false).subtitle || stepName(node.type))}</span>}
                         </strong>
                       </span>
-                      <span className="studio-step-meta tabular-nums">
-                        {entry.status.replaceAll('_', ' ')}
-                        {entry.durationMs != null ? ` ${entry.durationMs} ms` : ''}
+                      <span className="studio-step-meta">
+                        <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
+                      </span>
+                      <span className="studio-step-meta">
+                        {entry.durationMs != null ? durationText(entry.durationMs) : '—'}
                       </span>
                     </button>
-                    {canReplay && isRecordedRun && (
-                      <button
-                        type="button"
-                        className="studio-button studio-step-replay-btn"
-                        aria-label={`Replay from here, ${entry.nodeId}`}
-                        title={`Replay from ${entry.nodeId}`}
-                        disabled={replaying}
-                        onClick={() => void initiateReplay(entry.nodeId, key)}
-                      >
-                        <RotateCcw size={13} aria-hidden="true" />
-                        <span>{rowReplaying ? 'Replaying…' : 'Replay from here'}</span>
-                      </button>
-                    )}
                   </li>
                 );
               })}
@@ -1055,36 +1141,51 @@ export function RunInspector({
           ) : (
             <p className="studio-muted">No steps recorded for this run yet.</p>
           )}
+          {missingSteps?.map((node, index) => (
+            <div className="studio-step-row" key={node.id}>
+              <div className="studio-step-btn">
+                <span className="studio-step-name">
+                  <span>{steps.length + index + 1}</span>
+                  <span className="studio-small-icon"><StepIcon visual={classifyFlowStep('node', node, false)} nodeType={node.type} /></span>
+                  <strong>{snapshot.name(node.id)}
+                    <span className="block font-normal studio-muted">{describeFlowStep('node', node).subtitle || classifyFlowStep('node', node, false).subtitle}</span>
+                  </strong>
+                </span>
+                <span className="studio-step-meta"><StatusMark tone="neutral">
+                  {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
+                </StatusMark></span>
+                <span className="studio-step-meta">—</span>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
       {step && (
         <section className="studio-inspector-section" aria-label="Selected step details">
           <div className="studio-field-heading">
-            <h3 className="mono">{step.nodeId}</h3>
-            <div className="studio-segmented" role="group" aria-label="Step payload view">
-              <button
+            <h3>{snapshot.name(step.nodeId)}</h3>
+            {canReplay && runVerified && activeRun?.awaitingApproval && !isRecordedRun && (
+              <Button disabled title="This run is waiting for approval.">Run again from here</Button>
+            )}
+            {canReplay && isRecordedRun && (
+              <Button
                 type="button"
-                className="studio-segment-btn"
-                aria-pressed={viewMode === 'io'}
-                onClick={() => setViewMode('io')}
+
+                aria-label={`Run again from here, ${snapshot.name(step.nodeId)}`}
+                disabled={replaying}
+                onClick={() => runId && setConfirmation({ run: runId, node: step.nodeId, key: `detail:${selectedStepKey}` })}
               >
-                Input / Output
-              </button>
-              <button
-                type="button"
-                className="studio-segment-btn"
-                aria-pressed={viewMode === 'diff'}
-                onClick={() => setViewMode('diff')}
-              >
-                Diff
-              </button>
-            </div>
+                <RotateCcw size={14} aria-hidden="true" />
+                <span>{replayingStepKey === `detail:${selectedStepKey}` ? 'Replaying…' : 'Run again from here'}</span>
+              </Button>
+            )}
           </div>
+
 
           {step.error && (
             <p className="studio-error" role="alert">
-              {step.error}
+              {stoppedBecause(step.error, step.status)}
             </p>
           )}
 
@@ -1099,24 +1200,17 @@ export function RunInspector({
                 <span>Open in Action Ledger</span>
                 <ExternalLink size={13} aria-hidden="true" />
               </a>
-              {step.receiptId && (
-                <span className="studio-receipt-badge mono">Receipt {step.receiptId}</span>
-              )}
             </div>
-          )}
-
-          {!ledgerHref && step.receiptId && (
-            <p className="studio-receipt-badge mono">Receipt {step.receiptId}</p>
           )}
 
           {viewMode === 'io' ? (
             <>
               <div className="studio-json-block">
-                <span className="studio-field-label">Input</span>
-                <pre className="studio-pre mono">{JSON.stringify(step.input ?? null, null, 2)}</pre>
+                <span className="studio-field-label">Went in</span>
+                {step.input === undefined ? 'No input recorded' : <ResultView value={step.input} raw={false} />}
               </div>
               <div className="studio-json-block">
-                <span className="studio-field-label">Output</span>
+                <span className="studio-field-label">Came out</span>
                 {(() => {
                   const blobDigest =
                     step.output &&
@@ -1134,7 +1228,7 @@ export function RunInspector({
                   return (
                     <div className="studio-blob-pill">
                       <span className="mono">
-                        $blobRef {validDigest.sha256.slice(0, 12)}…
+                        Attachment
                         {typeof validDigest.bytes === 'number' && Number.isFinite(validDigest.bytes)
                           ? ` (${validDigest.bytes} B)`
                           : ''}
@@ -1154,7 +1248,10 @@ export function RunInspector({
                 {step.outputTruncated && step.output === undefined ? (
                   <p className="studio-muted">Output omitted (exceeds size limit).</p>
                 ) : (
-                  <pre className="studio-pre mono">{JSON.stringify(step.output ?? null, null, 2)}</pre>
+                  step.output !== undefined ? <ResultView value={step.output} raw={false} /> :
+                  activeRun?.awaitingApproval && step.status === 'waiting_approval' && !step.outputCleared
+                    ? <dl className="flex justify-between text-[13px]"><dt className="studio-muted">Answer</dt><dd>Not yet</dd></dl>
+                    : 'No output recorded'
                 )}
               </div>
             </>
@@ -1196,95 +1293,41 @@ export function RunInspector({
                 <span>{pinning ? 'Pinning' : 'Pin this output'}</span>
               </button>
             )}
-            {canReplay && isRecordedRun && (
-              <button
-                type="button"
-                className="studio-button"
-                disabled={replaying}
-                onClick={() => void initiateReplay(step.nodeId, `detail:${selectedStepKey}`)}
-              >
-                <RotateCcw size={14} aria-hidden="true" />
-                <span>{replayingStepKey === `detail:${selectedStepKey}` ? 'Replaying…' : 'Replay from here'}</span>
-              </button>
-            )}
           </div>
         </section>
       )}
 
-      {pendingOverride && (
-        <div
-          className="studio-modal-backdrop nokey"
-          onMouseDown={event => {
-            if (event.target === event.currentTarget && !replaying) setPendingOverride(null);
-          }}
-        >
-          <div
-            ref={dialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="studio-replay-override-title"
-            className="studio-modal"
-          >
-            <div className="studio-modal-header">
-              <div className="studio-alert-head">
-                <AlertTriangle size={16} aria-hidden="true" />
-                <h2 id="studio-replay-override-title">This replay may repeat real actions</h2>
-              </div>
+      {runVerified && activeRun && dataSource.loadRunRecord && !activeRun.dryRun && !activeRun.isEmbeddedChild && (
+        <section className="studio-inspector-section studio-run-proof">
+          <h3>Proof</h3>
+          <p className="flex justify-between">Request <span className="studio-proof-state" data-recorded={Boolean(activeRun.pendingActionId || step?.actionId)}>{activeRun.pendingActionId || step?.actionId ? 'In Action Ledger' : 'Not known'}</span></p>
+          <ProvenanceDrawer inline open key={activeRun.id} runId={activeRun.id} loadProvenance={dataSource.loadRunRecord}
+            onClose={() => setProof(activeRun.id)}>
+          <p className="break-all">Run ID · {activeRun.id}</p>
+          {step && <p className="break-all">Step ID · {step.nodeId}</p>}
+          {step?.error && <p>{step.error}</p>}
+          {step?.receiptId && <p>Receipt · {step.receiptId}</p>}
+            <div className="studio-segmented" role="group" aria-label="Step payload view">
               <button
                 type="button"
-                className="studio-icon-button"
-                aria-label="Cancel replay override"
-                disabled={replaying}
-                onClick={() => setPendingOverride(null)}
+                className="studio-segment-btn"
+                aria-pressed={viewMode === 'io'}
+                onClick={() => setViewMode('io')}
               >
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-            <div className="studio-modal-body">
-              <p>
-                Replaying run <code className="mono">{pendingOverride.runId}</code> from step{' '}
-                <code className="mono">{pendingOverride.fromNodeId}</code> was refused (HTTP 409) because the following downstream nodes are non-idempotent:
-              </p>
-              {pendingOverride.blockedNodes.length > 0 ? (
-                <ul className="studio-blocked-nodes-list">
-                  {pendingOverride.blockedNodes.map(nodeId => (
-                    <li key={nodeId}>
-                      <code className="mono">{nodeId}</code>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="studio-muted">Non-idempotent downstream steps detected by policy.</p>
-              )}
-              {pendingOverride.reason && (
-                <p className="studio-muted">{pendingOverride.reason}</p>
-              )}
-              <p>
-                Confirming sends <code className="mono">overridePolicy: true</code> and may re-execute external writes. Verify downstream state before continuing.
-              </p>
-            </div>
-            <div className="studio-modal-footer">
-              <button
-                type="button"
-                className="studio-button studio-primary"
-                ref={cancelButtonRef}
-                disabled={replaying}
-                onClick={() => setPendingOverride(null)}
-              >
-                Cancel
+                Input / Output
               </button>
               <button
                 type="button"
-                className="studio-button studio-danger-btn"
-                disabled={replaying}
-                onClick={() => void handleConfirmOverrideReplay()}
+                className="studio-segment-btn"
+                aria-pressed={viewMode === 'diff'}
+                onClick={() => setViewMode('diff')}
               >
-                <RotateCcw size={14} aria-hidden="true" />
-                <span>{replaying ? 'Replaying…' : 'Confirm override and replay'}</span>
+                Diff
               </button>
             </div>
-          </div>
-        </div>
+            </ProvenanceDrawer>
+            {proof === activeRun.id && <ProvenanceDrawer stepTitle={snapshot.name} awaitingApproval={activeRun.awaitingApproval} loadProvenance={dataSource.loadRunRecord} key={proof} open runId={proof} onClose={() => setProof('')} />}
+        </section>
       )}
     </aside>
   );

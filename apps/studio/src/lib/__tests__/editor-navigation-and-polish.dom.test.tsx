@@ -1,3 +1,4 @@
+import { STANDALONE_FLOWS } from '../standalone-catalog';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -136,6 +137,7 @@ async function mount(
 async function click(element: Element | null | undefined) {
   if (!element) throw new Error('Nothing to click');
   await act(async () => {
+    if (element.matches('[role="tab"]')) element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
     (element as HTMLElement).click();
   });
 }
@@ -176,7 +178,7 @@ async function pressBack() {
 }
 
 async function editSomething(host: ParentNode) {
-  await click(goesTo(host)?.querySelector('button'));
+  await click(host.querySelector('button.studio-goes-to-remove'));
 }
 
 function stubNavigation() {
@@ -264,26 +266,29 @@ describe('item 4: Goes to and Undo', () => {
   it('removes only the exit that was chosen when two exits reach the same step', async () => {
     const { host } = await mount(sameTargetFlow(), { mode: 'edit', node: 'route' });
     expect(goesToRows(host)).toHaveLength(2);
-    expect(goesTo(host)?.querySelectorAll('button')).toHaveLength(2);
-    await click(goesTo(host)?.querySelector('button'));
+    expect(host.querySelectorAll('button.studio-goes-to-remove')).toHaveLength(2);
+    await click(host.querySelector('button.studio-goes-to-remove'));
     const rows = goesToRows(host);
     expect(rows).toHaveLength(2);
-    expect(goesTo(host)?.querySelectorAll('button')).toHaveLength(1);
+    expect(host.querySelectorAll('button.studio-goes-to-remove')).toHaveLength(1);
     expect(rows.filter(text => text.includes('Tag order'))).toHaveLength(1);
   });
 
   it('keeps the two loop rows in place after Remove line', async () => {
     const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
+    const exits = () => Array.from(goesTo(host)?.querySelectorAll('.studio-goes-to-exit') ?? [], item => item.textContent);
+    const originalExits = exits();
+    expect(originalExits).toEqual(['Each item', 'Done']);
     const before = goesToRows(host);
     expect(before).toHaveLength(2);
-    const buttons = Array.from(goesTo(host)?.querySelectorAll('button') ?? []);
-    await click(buttons[0]);
+    const buttons = Array.from(host.querySelectorAll('button.studio-goes-to-remove') ?? []);
+    await click(buttons[1]);
     const after = goesToRows(host);
     expect(after).toHaveLength(2);
-    expect(after[1]).toBe(before[1]);
-    expect(after[0]?.startsWith(before[0]!.split(' ')[0]!)).toBe(true);
-    expect(after[0]).not.toContain('Beta step');
-    expect(after[0]).not.toContain('Alpha step');
+    expect(after[0]).toBe(before[0]);
+    expect(exits()).toEqual(originalExits);
+    expect(after[1]).not.toContain('Beta step');
+    expect(after[1]).not.toContain('Alpha step');
   });
 
   it('moves focus to a live control after the last Undo is pressed', async () => {
@@ -320,13 +325,23 @@ describe('item 4: Goes to and Undo', () => {
 });
 
 describe('item 5: step times', () => {
-  it('shows every step with a time column of tabular numerals', async () => {
+  it('keeps each recorded time in the selected step details', async () => {
     const { host } = await mount(loopFlow(), { mode: 'edit', node: 'each' });
     await click(button(host, 'Test'));
     await settle();
     const panelRoot = Array.from(host.querySelectorAll<HTMLElement>('.studio-inspector')).find(item => !item.hidden)!;
-    await click(button(panelRoot, 'Test results'));
-    const times = Array.from(panelRoot.querySelectorAll('.studio-test-step-duration')).map(item => item.textContent);
+    await click(button(panelRoot, 'Output'));
+    const rows = () => host.querySelectorAll<HTMLButtonElement>('.studio-test-steps button.studio-test-step');
+    expect(rows()).toHaveLength(3);
+    const times = [];
+    for (let index = 0; index < 3; index++) {
+      const row = rows()[index]!;
+      expect(row.textContent).not.toMatch(/8 ms|1\.2 s/);
+      await click(row);
+      const timing = Array.from(host.querySelectorAll('.studio-test-step-detail details')).find(item =>
+        item.querySelector('summary')?.textContent === 'Timing');
+      times.push(timing?.textContent?.replace('Timing', '').trim() ?? '');
+    }
     expect(times).toEqual(['8 ms', '1.2 s', '']);
   });
 });
@@ -505,6 +520,9 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
     const { host } = await mount(multiBranch, { mode: 'edit', node: 'sw' });
     const buttonsBefore = Array.from(goesTo(host)!.querySelectorAll<HTMLButtonElement>('button'));
     expect(buttonsBefore).toHaveLength(3);
+    const remove = goesTo(host)?.querySelector('summary');
+    expect(remove?.textContent).toBe('Remove line');
+    await click(remove!);
     await click(buttonsBefore[0]);
     await settle(20);
     const focused = document.activeElement as HTMLElement | null;
@@ -742,7 +760,7 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
 
     expect(document.activeElement).toBe(titleInput);
     const setupTab = host.querySelector<HTMLButtonElement>('.studio-inspector [role="tab"][aria-selected="true"]');
-    expect(setupTab?.textContent?.trim()).toBe('Setup');
+    expect(setupTab?.textContent?.trim()).toBe('Settings');
   });
 
   it('scrolls the opened step panel into view on initial mount at 390 px when a step is in the address', async () => {
@@ -770,4 +788,45 @@ describe('leftover exits, phone scroll, repeat publish, and save-and-leave', () 
       window.matchMedia = origMatchMedia;
     }
   });
+});
+
+it('saves an untouched definition byte for byte, including expressions and nested test data', async () => {
+  const original = {
+    ...publishableFlow(),
+    description: 'Keep whitespace  and punctuation.',
+    pinData: { start: { values: [null, false, 0, '', { expression: '{{ trigger.order.id }}' }] } },
+  };
+  const bytes = JSON.stringify(original);
+  const { host, saveDraft } = await mount(original);
+  await click(button(host, 'Save draft'));
+  await settle();
+  expect(saveDraft).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(saveDraft.mock.calls[0]![0])).toBe(bytes);
+});
+
+it.each(STANDALONE_FLOWS)('preserves the bytes of an untouched $slug draft', async definition => {
+  const original = structuredClone(definition);
+  const bytes = JSON.stringify(original);
+  const { host, saveDraft } = await mount(original, { mode: 'edit', node: original.nodes[0]?.id ?? original.trigger.id });
+  const inspector = host.querySelector('[aria-label="Node inspector"]')!;
+  for (const label of ['Input', 'Output', 'Settings']) await click(button(inspector, label));
+  await click(button(host, 'Save draft'));
+  await settle();
+  expect(saveDraft).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(saveDraft.mock.calls[0]![0])).toBe(bytes);
+});
+
+it.each([
+  ['legacy branch values', sameTargetFlow(), 'route'],
+  ['legacy loop body and interpolation', loopFlow(), 'each'],
+  ['legacy pagination', flowOf([{ id: 'fetch', type: 'http_request', method: 'GET', url: 'https://example.test/items', paginate: true }],
+    [{ from: 'start', port: 'out', to: 'fetch' }]), 'fetch'],
+] as const)('keeps %s byte for byte after inspecting the step', async (_, definition, node) => {
+  const bytes = JSON.stringify(definition);
+  const { host, saveDraft } = await mount(definition, { node, mode: 'edit' });
+  const inspector = host.querySelector('[aria-label="Node inspector"]')!;
+  for (const label of ['Input', 'Output', 'Settings']) await click(button(inspector, label));
+  await click(button(host, 'Save draft'));
+  await settle();
+  expect(JSON.stringify(saveDraft.mock.calls[0]?.[0])).toBe(bytes);
 });

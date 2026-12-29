@@ -1,13 +1,18 @@
 'use client';
 
+import { stepName } from '../lib/run-words';
+import { EditorSelect } from './EditorSelect';
+import { Disclosure, Button, DataTable, Badge, Card, CardHeader, CardTitle, CardContent } from '@archwayai/ui/ui';
+
 import type { N8nCredentialMapping } from '@archwayai/flows-config';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
-import { AlertCircle, CheckCircle2, Copy, Download, ExternalLink, FileUp, RefreshCw, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ExternalLink, RefreshCw, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   applyImportAccounts,
   chooseImportAccount,
   describeImportIssue,
+  importNotices,
   commitImportedStudioFlow,
   formatConnectPackJson,
   IMPORT_GRAPH_LIMITS,
@@ -19,6 +24,7 @@ import {
   summarizeImportReach,
   importNodeTypes,
   syncCredentialRefProfile,
+  serviceLabelFor,
   type CredentialMappingDraft,
   type CredentialMappingRowState,
   type ImportAccountNeed,
@@ -100,32 +106,29 @@ function AccountRow({
   return (
     <li className={`w5c-import-credential${rowReady ? ' is-ready' : ' is-attention'}`}>
       <div className="w5c-import-credential-head">
-        <span className="w5c-import-status">
+        <span className={row.needsSignIn || row.chosen ? 'w5c-import-status' : 'studio-sr-only'}>
           {rowReady ? <CheckCircle2 size={14} aria-hidden="true" /> : <AlertCircle size={14} aria-hidden="true" />}
           <span>{statusLabel}</span>
         </span>
-        <strong>{need.serviceLabel}</strong>
-        <span className="studio-muted">{`Used by ${stepList(need.steps)}`}</span>
+        <span>{need.serviceLabel}</span>
+        <span className="studio-sr-only">{`Used by ${stepList(need.steps)}`}</span>
       </div>
-      {accountsState.phase === 'ok' && options.length > 0 && (
-        <label className="studio-field" htmlFor={selectId}>
-          <span className="studio-field-label">
+      {accountsState.phase === 'ok' && (
+        <label className="studio-field" data-unassigned={!row.chosen} htmlFor={selectId}>
+          <span className="studio-sr-only">
             {row.fits.length > 0 ? 'Account' : 'Or choose another connected account'}
           </span>
-          <select
+          <EditorSelect
             id={selectId}
-            className="studio-input"
-            disabled={disabled}
+            disabled={disabled || !options.length}
             value={row.chosen}
-            onChange={event => onChooseAccount(row, event.target.value)}
-          >
-            <option value="">Choose later</option>
-            {options.map(account => (
-              <option key={account.profileSlug} value={account.profileSlug}>
-                {account.displayName}
-              </option>
-            ))}
-          </select>
+            onValueChange={value => onChooseAccount(row, value)}
+            options={[{ value: '', label: 'Choose later' }, ...options.map(account => ({
+              value: account.profileSlug,
+              label: options.some(other => other !== account && other.displayName === account.displayName)
+                ? `${account.displayName} (${account.profileSlug})` : account.displayName,
+            }))]}
+          />
         </label>
       )}
       {accountsState.phase === 'ok' && ((row.chosen === '' && row.fits.length === 0) || row.needsSignIn) && (
@@ -138,6 +141,14 @@ function AccountRow({
   );
 }
 
+function importedStepName(type: string) {
+  const names: Record<string, string> = {
+    manual: 'Manual', http_request: 'Web request', branch: 'Check', noop: 'No action',
+    approval: 'Ask for approval', connect_tool: 'Outside tool', hold_until: 'Wait for an event',
+  };
+  return names[type] ?? stepName(type);
+}
+
 function OtherNeedRow({ need }: { need: ImportAccountNeed }) {
   return (
     <li className="w5c-import-credential">
@@ -145,10 +156,71 @@ function OtherNeedRow({ need }: { need: ImportAccountNeed }) {
         <span className="w5c-import-status">
           <span>Not used</span>
         </span>
-        <strong>{need.serviceLabel}</strong>
+        <span>{need.serviceLabel}</span>
         <span className="studio-muted">{`On ${stepList(need.steps)}`}</span>
       </div>
     </li>
+  );
+}
+
+function CredentialFields({ developerRows, onDeveloperChange, disabled }: {
+  developerRows: readonly CredentialMappingRowState[];
+  onDeveloperChange: (draft: CredentialMappingDraft) => void;
+  disabled: boolean;
+}) {
+  const baseId = useId();
+  return (
+        <ul className="w5c-import-credentials">
+          {developerRows.map((row, index) => {
+            const errorId = `${baseId}-error-${index}`;
+            return (
+              <li key={row.mapping.id} className="w5c-import-credential">
+                <div className="w5c-import-credential-head">
+                  <strong>{row.mapping.n8nNodeName}</strong>
+                  <span className="studio-muted">{serviceLabelFor(row.mapping)}</span>
+                  {row.mapping.targetFlowNodeId === '' && <span className="studio-muted">Step not imported</span>}
+                </div>
+                <div className="studio-two-col">
+                  <label className="studio-field">
+                    <span className="studio-field-label">Connect profile</span>
+                    <input
+                      className="studio-input"
+                      spellCheck={false}
+                      autoComplete="off"
+                      disabled={disabled}
+                      aria-invalid={!row.ready}
+                      aria-describedby={row.error ? errorId : undefined}
+                      value={row.draft.connectProfile}
+                      onChange={event => onDeveloperChange(syncCredentialRefProfile(row.draft, event.target.value))}
+                    />
+                  </label>
+                  <div>
+                    <code>{row.mapping.credentialType}</code>
+                    <label className="studio-field">
+                    <span className="studio-field-label">Reference</span>
+                    <input
+                      className="studio-input"
+                      spellCheck={false}
+                      autoComplete="off"
+                      disabled={disabled}
+                      aria-invalid={!row.ready}
+                      aria-describedby={row.error ? errorId : undefined}
+                      placeholder={`connect:${row.draft.connectProfile || 'profile'}/key`}
+                      value={row.draft.credentialRef}
+                      onChange={event => onDeveloperChange({ ...row.draft, credentialRef: event.target.value })}
+                    />
+                    </label>
+                  </div>
+                </div>
+                {row.error && (
+                  <p id={errorId} className="w5c-import-inline-error" role="alert">
+                    {row.error}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
   );
 }
 
@@ -191,7 +263,7 @@ export function CredentialMappingChecklist({
           Accounts
         </span>
         {rows.length > 0 && (
-          <span className="studio-test-chip">
+          <span className="studio-sr-only">
             {chosenCount} of {rows.length} chosen
             {signInCount > 0 && `, ${signInCount} ${signInCount === 1 ? 'needs' : 'need'} a new sign-in`}
           </span>
@@ -267,57 +339,9 @@ export function CredentialMappingChecklist({
         </p>
       )}
       {developerRows.length > 0 && (
-        <details className="w5c-import-developers">
-        <summary>For developers</summary>
-        <ul className="w5c-import-credentials">
-          {developerRows.map((row, index) => {
-            const errorId = `${baseId}-error-${index}`;
-            return (
-              <li key={row.mapping.id} className="w5c-import-credential">
-                <div className="w5c-import-credential-head">
-                  <strong>{row.mapping.n8nNodeName}</strong>
-                  <span className="studio-muted mono">{row.mapping.credentialType}</span>
-                  {row.mapping.targetFlowNodeId === '' && <span className="studio-muted">Step not imported</span>}
-                </div>
-                <div className="studio-two-col">
-                  <label className="studio-field">
-                    <span className="studio-field-label">Connect profile</span>
-                    <input
-                      className="studio-input mono"
-                      spellCheck={false}
-                      autoComplete="off"
-                      disabled={disabled}
-                      aria-invalid={!row.ready}
-                      aria-describedby={row.error ? errorId : undefined}
-                      value={row.draft.connectProfile}
-                      onChange={event => onDeveloperChange(syncCredentialRefProfile(row.draft, event.target.value))}
-                    />
-                  </label>
-                  <label className="studio-field">
-                    <span className="studio-field-label">Reference</span>
-                    <input
-                      className="studio-input mono"
-                      spellCheck={false}
-                      autoComplete="off"
-                      disabled={disabled}
-                      aria-invalid={!row.ready}
-                      aria-describedby={row.error ? errorId : undefined}
-                      placeholder={`connect:${row.draft.connectProfile || 'profile'}/key`}
-                      value={row.draft.credentialRef}
-                      onChange={event => onDeveloperChange({ ...row.draft, credentialRef: event.target.value })}
-                    />
-                  </label>
-                </div>
-                {row.error && (
-                  <p id={errorId} className="w5c-import-inline-error" role="alert">
-                    {row.error}
-                  </p>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </details>
+        <Disclosure className="w5c-import-developers" open={Boolean(blockingError)} summary="For developers">
+          <CredentialFields {...{ developerRows, onDeveloperChange, disabled }} />
+      </Disclosure>
       )}
     </section>
   );
@@ -486,9 +510,9 @@ export function ImportGraphPreviewSvg({ graph }: { graph: ImportGraphPreview }) 
 }
 
 const TAB_LABELS: Readonly<Record<StudioImportTab, string>> = {
-  n8n: 'n8n (v1/v2)',
+  n8n: 'n8n',
   shopify: 'Shopify Flow',
-  openapi: 'OpenAPI Connect Pack',
+  openapi: 'API file',
 };
 
 const TAB_PLACEHOLDERS: Readonly<Record<StudioImportTab, string>> = {
@@ -501,6 +525,9 @@ export interface ImportFlowModalProps {
   open: boolean;
   dataSource: StudioDataSource;
   initialTab?: StudioImportTab;
+  initialText?: string;
+  initialFileName?: string;
+  initialAddress?: string;
   onClose: () => void;
   onImportedFlow: (flow: StudioFlow, details?: ImportedFlowDetails) => void;
   loadConnectedAccounts?: () => Promise<ConnectedAccountsResult>;
@@ -523,6 +550,9 @@ export function ImportFlowModal({
   open,
   dataSource,
   initialTab = 'n8n',
+  initialText = '',
+  initialFileName = '',
+  initialAddress = '',
   onClose,
   onImportedFlow,
   loadConnectedAccounts = defaultLoadConnectedAccounts,
@@ -578,16 +608,16 @@ export function ImportFlowModal({
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    setRawText('');
+    setRawText(initialText);
     setRawBytes(undefined);
-    setFileName('');
+    setFileName(initialFileName);
     setFileError('');
-    setSlugOverride('');
+    setSlugOverride(initialAddress);
     setPrefixOverride('');
     setAuthKindOverride('');
     setCommitError('');
     setCopyNotice('');
-  }, [open, initialTab]);
+  }, [open, initialTab, initialText, initialAddress, initialFileName]);
 
   useEffect(() => {
     if (!open) return;
@@ -671,6 +701,11 @@ export function ImportFlowModal({
     [credentialMappings, connectedAccounts, credentialDrafts, previewTriggerId, previewNodeTypes],
   );
 
+  const showsSteps = preview?.kind === 'flow' && preview.ok && preview.graph && !preview.graph.truncated;
+  const notices = importNotices(preview?.warnings ?? [], {
+    replacements: Boolean(showsSteps && preview.fallbackNodes > 0),
+    accounts: Boolean(showsSteps && preview.credentialMappings.length && accountState.triggerSignInExcluded && accountState.rows.length),
+  });
   const reach = useMemo(
     () => summarizeImportReach(preview && preview.kind === 'flow' ? preview.definition : null),
     [preview],
@@ -684,17 +719,16 @@ export function ImportFlowModal({
     setFileError('');
     setCommitError('');
     setCopyNotice('');
+    setRawText('');
+    setRawBytes(undefined);
+    setFileName(file.name);
     if (file.size > MAX_IMPORT_FILE_BYTES) {
-      setFileName(file.name);
-      setRawText('');
-      setRawBytes(undefined);
       setFileError(`File "${file.name}" exceeds the 1 MiB import limit.`);
       return;
     }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (fileLoadSeqRef.current !== seq) return;
-      setFileName(file.name);
       setRawBytes(bytes);
       setRawText(new TextDecoder().decode(bytes));
     } catch {
@@ -705,7 +739,7 @@ export function ImportFlowModal({
 
   async function handleCreateWorkflow() {
     if (
-      busy ||
+      busyRef.current ||
       fileError ||
       !preview ||
       preview.kind !== 'flow' ||
@@ -727,6 +761,7 @@ export function ImportFlowModal({
         return;
       }
     }
+    busyRef.current = true;
     setBusy(true);
     setCommitError('');
     const explicitSlug = slugOverride.trim();
@@ -741,12 +776,13 @@ export function ImportFlowModal({
     } catch (reason) {
       setCommitError(
         isSlugConflictError(reason) && explicitSlug
-          ? `Automation slug "${explicitSlug}" already exists.`
+          ? `An automation already uses the address "${explicitSlug}".`
           : reason instanceof Error
             ? reason.message
             : 'Unable to import automation.',
       );
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -791,6 +827,105 @@ export function ImportFlowModal({
     !fileError && preview && preview.kind === 'openapi' && preview.ok && preview.pack,
   );
 
+  function changeCredential(draft: CredentialMappingDraft) {
+    setCommitError('');
+    setCredentialDrafts(prev => ({ ...prev, [draft.id]: draft }));
+  }
+  const fileChoice = (<div
+              data-api={tab === 'openapi'} className={`studio-dropzone${dragActive ? ' is-dragging' : ''}`}
+              onDragOver={event => {
+                event.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={event => {
+                event.preventDefault();
+                setDragActive(false);
+                void loadFile(event.dataTransfer.files?.[0]);
+              }}
+            >
+              <span>
+                {fileName
+                  ? fileName
+                  : 'Drop a .json, .yaml, .yml, or .flow file (max 1 MiB)'}
+              </span>
+              <button
+                type="button"
+                className="studio-button"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                Choose file
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="studio-sr-only"
+                accept=".json,.yaml,.yml,.flow,application/json,text/yaml,application/x-yaml"
+                aria-label="Choose workflow or OpenAPI file"
+                onChange={event => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  void loadFile(file);
+                }}
+              />
+            </div>);
+  const documentField = (<label className="studio-field">
+                <span className={tab === 'openapi' ? 'studio-sr-only' : 'studio-field-label'}>
+                  {tab === 'openapi' ? 'OpenAPI 3.0 / 3.1 JSON or YAML' : 'Imported definition'}
+                </span>
+                <textarea
+                  className={tab === 'openapi' ? 'studio-textarea mono' : 'studio-textarea'}
+                  rows={tab === 'openapi' ? 9 : 1}
+                  aria-label={`${TAB_LABELS[tab]} document`}
+                  placeholder={TAB_PLACEHOLDERS[tab]}
+                  value={rawText}
+                  onChange={event => {
+                    fileLoadSeqRef.current += 1;
+                    setFileError('');
+                    setCommitError('');
+                    setCopyNotice('');
+                    setRawBytes(undefined);
+                    setFileName('');
+                    setRawText(event.target.value);
+                  }}
+                />
+              </label>);
+  const overrides = (<div className="grid gap-3">
+                <label className="studio-field">Address name
+                <input
+                  className="studio-input"
+                  aria-label="Optional slug override"
+                  placeholder={preview?.kind === 'flow' ? preview.definition?.slug : 'Optional pack slug'}
+                  value={slugOverride}
+                  onChange={event => setSlugOverride(event.target.value)}
+                />
+                </label>
+                {tab === 'openapi' && (
+                  <>
+                    <label className="studio-field">Tool prefix
+                    <input
+                      className="studio-input"
+                      aria-label="Optional tool prefix"
+                      placeholder="Optional tool prefix"
+                      value={prefixOverride}
+                      onChange={event => setPrefixOverride(event.target.value)}
+                    />
+                    </label>
+                    <div className="studio-field"><span>Sign-in method</span>
+                    <EditorSelect aria-label="Auth kind override" value={authKindOverride}
+                      onValueChange={value => setAuthKindOverride(value as OpenApiAuthKind | '')}
+                      options={[
+                        { value: '', label: 'Use the file settings' },
+                        { value: 'oauth2', label: 'OAuth 2.0' },
+                        { value: 'api_key', label: 'API key' },
+                        { value: 'connection_string', label: 'Connection string' },
+                        { value: 'signed_webhook', label: 'Signed webhook' },
+                      ]} />
+                    </div>
+                  </>
+                )}
+              </div>);
+
   return (
     <div
       className="studio-modal-backdrop nokey"
@@ -803,28 +938,54 @@ export function ImportFlowModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="studio-import-modal-title"
-        className="studio-modal is-wide"
+        className="studio-modal is-wide studio-import-review" data-importing={busy} data-preview={!busy && Boolean(preview?.ok || initialText || tab === 'openapi')}
       >
+        {busy && preview?.kind === 'flow' ? <div className="studio-import-progress" role="status">
+          <h2 id="studio-import-modal-title">{preview.sourceName || 'Import from a file'}</h2>
+          <p>{[TAB_LABELS[tab], fileName].filter(Boolean).join(' · ')}</p>
+          <dl>
+            <div><dt>Steps brought in</dt><dd>{preview.mappedNodes} of {preview.mappedNodes + preview.fallbackNodes}</dd></div>
+            <div><dt>Accounts chosen</dt><dd>{accountState.rows.filter(row => row.chosen).length} of {accountState.rows.length}</dd></div>
+            <div><dt>Saved passwords</dt><dd>0</dd></div>
+          </dl>
+          <div className="flex gap-2"><Button disabled>Cancel</Button><Button disabled>Importing…</Button></div>
+        </div> : <>
         <div className="studio-modal-header">
-          <div>
-            <h2 id="studio-import-modal-title">Import an automation or OpenAPI file</h2>
-            <p className="studio-muted">
-              Passwords and keys are removed, or the file is refused.
+          <div className="flex items-center gap-2 min-w-0">
+          <button type="button" className="studio-import-back" disabled={busy} onClick={onClose}>Automations</button>
+          <h2 id="studio-import-modal-title">
+            {tab === 'openapi' ? 'Make app steps from an API file' : preview?.kind === 'flow' && preview.sourceName || 'Import from a file'}
+          </h2></div>
+        <div className="studio-import-actions">
+          {(commitError || (tab !== 'openapi' && accountState.blockingError)) && (
+            <p className="w5c-import-inline-error" role="alert">
+              {commitError || (tab !== 'openapi' ? accountState.blockingError : '')}
             </p>
-          </div>
-          <button
-            ref={closeButtonRef}
-            type="button"
-            className="studio-icon-button"
-            aria-label="Close import modal"
-            disabled={busy}
-            onClick={onClose}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
+          )}
+          <div className="studio-modal-footer-actions">
+            <button type="button" ref={closeButtonRef} className={tab === 'openapi' ? 'sr-only focus:not-sr-only' : 'studio-button'} disabled={busy} onClick={onClose}>
+              Cancel
+            </button>
+            <div className="studio-toolbar-group">
+              {tab === 'openapi' ? (
+                null
+              ) : (
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={!canCreateWorkflow}
+                  onClick={() => void handleCreateWorkflow()}
+                >
 
+                  <span>{busy ? 'Importing…' : 'Import and open'}</span>
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+        </div>
         <div className="studio-modal-body">
+          <p className="studio-muted">Passwords and keys are removed, or the file is refused.</p>
           <div
             className="studio-segmented"
             role="tablist"
@@ -862,104 +1023,31 @@ export function ImportFlowModal({
             role="tabpanel"
             id={`studio-import-panel-${tab}`}
             aria-labelledby={`studio-import-tab-${tab}`}
-            className="studio-modal-fields"
+            className="studio-modal-fields" data-source={tab}
           >
-            <div
-              className={`studio-dropzone${dragActive ? ' is-dragging' : ''}`}
-              onDragOver={event => {
-                event.preventDefault();
-                setDragActive(true);
-              }}
-              onDragLeave={() => setDragActive(false)}
-              onDrop={event => {
-                event.preventDefault();
-                setDragActive(false);
-                void loadFile(event.dataTransfer.files?.[0]);
-              }}
-            >
-              <FileUp size={16} aria-hidden="true" />
-              <span>
-                {fileName
-                  ? `Loaded ${fileName}`
-                  : 'Drop a .json, .yaml, .yml, or .flow file (max 1 MiB)'}
-              </span>
-              <button
-                type="button"
-                className="studio-button"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                Choose file
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                className="studio-sr-only"
-                accept=".json,.yaml,.yml,.flow,application/json,text/yaml,application/x-yaml"
-                aria-label="Choose workflow or OpenAPI file"
-                onChange={event => {
-                  const file = event.target.files?.[0];
-                  event.target.value = '';
-                  void loadFile(file);
-                }}
-              />
+            <div className="studio-import-source">
+              {tab === 'openapi' && <Card>
+                <CardHeader><CardTitle>API file</CardTitle></CardHeader>
+                <CardContent>{fileChoice}<Disclosure summary="For developers" open>{documentField}</Disclosure></CardContent>
+              </Card>}
+              {tab === 'openapi' ? <Card>
+                <CardHeader><CardTitle>For developers</CardTitle></CardHeader>
+                <CardContent>{overrides}</CardContent>
+              </Card> : <>
+                {fileChoice}
+                {preview?.kind === 'flow' && preview.ok && <>
+                  <Button onClick={refreshAccounts} disabled={busy || accountsState.phase === 'loading'}>Check again</Button>
+                </>}
+                <Disclosure summary="For developers" openOnError open={(!initialText && !accountState.developerRows.length) || accountState.developerRows.some(row => row.error || !row.ready) ? true : undefined}>
+                  {preview?.kind === 'flow' && preview.ok && accountState.developerRows.length > 0 && <CredentialFields developerRows={accountState.developerRows} onDeveloperChange={changeCredential} disabled={busy} />}
+                  {overrides}
+                  {documentField}
+                  {preview?.kind === 'flow' && preview.graph && <Disclosure summary="Show connections">
+                    <ImportGraphPreviewSvg graph={preview.graph} />
+                  </Disclosure>}
+                </Disclosure>
+              </>}
             </div>
-
-            <div className="studio-filters">
-              <input
-                className="studio-input mono"
-                aria-label="Optional slug override"
-                placeholder={tab === 'openapi' ? 'Optional pack slug' : 'Optional slug'}
-                value={slugOverride}
-                onChange={event => setSlugOverride(event.target.value)}
-              />
-              {tab === 'openapi' && (
-                <>
-                  <input
-                    className="studio-input mono"
-                    aria-label="Optional tool prefix"
-                    placeholder="Optional tool prefix"
-                    value={prefixOverride}
-                    onChange={event => setPrefixOverride(event.target.value)}
-                  />
-                  <select
-                    className="studio-input"
-                    aria-label="Auth kind override"
-                    value={authKindOverride}
-                    onChange={event =>
-                      setAuthKindOverride(event.target.value as OpenApiAuthKind | '')
-                    }
-                  >
-                    <option value="">Auto-detect auth</option>
-                    <option value="oauth2">OAuth 2.0</option>
-                    <option value="api_key">API key</option>
-                    <option value="connection_string">Connection string</option>
-                    <option value="signed_webhook">Signed webhook</option>
-                  </select>
-                </>
-              )}
-            </div>
-
-            <label className="studio-field">
-              <span className="studio-field-label">
-                {tab === 'openapi' ? 'OpenAPI 3.0 / 3.1 JSON or YAML' : `${TAB_LABELS[tab]} JSON`}
-              </span>
-              <textarea
-                className="studio-textarea mono"
-                rows={7}
-                aria-label={`${TAB_LABELS[tab]} document`}
-                placeholder={TAB_PLACEHOLDERS[tab]}
-                value={rawText}
-                onChange={event => {
-                  fileLoadSeqRef.current += 1;
-                  setFileError('');
-                  setCommitError('');
-                  setCopyNotice('');
-                  setRawBytes(undefined);
-                  setRawText(event.target.value);
-                }}
-              />
-            </label>
-
             {fileError && (
               <p className="studio-error" role="alert">
                 {fileError}
@@ -968,81 +1056,80 @@ export function ImportFlowModal({
 
             {preview && (
               <div className="studio-import-preview">
-                <div className="studio-field-heading">
+                {(!preview.ok || preview.kind === 'openapi') && <div className="studio-field-heading">
                   <span
-                    className={`studio-validation-pill${preview.ok ? ' is-ok' : ' is-error'}`}
+                    className={preview.ok ? "studio-import-ready" : "studio-validation-pill is-error"}
                   >
                     {preview.ok ? (
-                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span className="size-1.5 rounded-full bg-ds-success" aria-hidden="true" />
                     ) : (
                       <AlertCircle size={14} aria-hidden="true" />
                     )}
                     <span>{preview.ok ? 'Ready to import' : 'Blocked'}</span>
                   </span>
                   {preview.kind === 'flow' && preview.sourceName && (
-                    <strong className="mono">{preview.sourceName}</strong>
+                    <strong>{preview.sourceName}</strong>
                   )}
                   {preview.kind === 'openapi' && preview.title && (
-                    <strong className="mono">
+                    <strong>
                       {preview.title} (OpenAPI {preview.specVersion})
                     </strong>
                   )}
-                </div>
+                </div>}
 
-                {preview.kind === 'flow' && (
-                  <div className="studio-test-meta">
-                    <span className="studio-test-chip">{preview.nodeCount === 1 ? '1 step' : `${preview.nodeCount} steps`}</span>
-                    {preview.fallbackNodes > 0 && (
-                      <span className="studio-test-chip">{preview.fallbackNodes === 1 ? '1 step to replace' : `${preview.fallbackNodes} steps to replace`}</span>
-                    )}
-                    {preview.strippedCredentials > 0 && (
-                      <span className="studio-test-chip">
-                        {preview.strippedCredentials === 1 ? '1 sign-in detail left out' : `${preview.strippedCredentials} sign-in details left out`}
-                      </span>
-                    )}
-                  </div>
+                {preview.kind === 'flow' && preview.ok && preview.graph && (
+                  <dl className="studio-run-facts">
+                    <div><dt>From</dt><dd>{TAB_LABELS[tab]}</dd>{fileName && <span>{fileName}</span>}</div>
+                    <div><dt>Steps brought in</dt><dd>{`${preview.mappedNodes} of ${preview.mappedNodes + preview.fallbackNodes}`}</dd>
+                      {preview.fallbackNodes > 0 && <span>{preview.fallbackNodes} not translated</span>}
+                    </div>
+                    <div><dt>Accounts chosen</dt><dd>{`${accountState.rows.filter(row => row.chosen).length} of ${accountState.rows.length}`}</dd></div>
+                    <div><dt>Saved passwords</dt><dd>0</dd><span>{preview.strippedCredentials} left out</span></div>
+                  </dl>
                 )}
 
                 {preview.kind === 'openapi' && preview.ok && (
                   <>
-                    <div className="studio-test-meta">
-                      <span className="studio-test-chip tabular-nums">{preview.generatedTools} tools</span>
-                      <span className="studio-test-chip tabular-nums">{preview.readToolCount} read</span>
-                      <span className="studio-test-chip tabular-nums">{preview.writeToolCount} write</span>
-                      {preview.skippedCount > 0 && (
-                        <span className="studio-test-chip tabular-nums">{preview.skippedCount} skipped</span>
-                      )}
-                      {preview.authKind && (
-                        <span className="studio-test-chip tabular-nums">auth: {preview.authKind}</span>
-                      )}
+                    <dl className="studio-run-facts">
+                      <div><dt>Read</dt><dd>{preview.readToolCount}</dd></div>
+                      <div><dt>Write</dt><dd>{preview.writeToolCount}</dd></div>
+                      <div><dt>Skipped</dt><dd>{preview.skippedCount}</dd></div>
+                    </dl>
+                    <div className="studio-import-tools">
+                    <div className="flex justify-between"><span>Tool</span><span>Use</span></div>
+                    {preview.tools.map(tool => (
+                      <div className="flex justify-between gap-3" key={tool.name}>
+                        <span>{stepName(tool.name)}</span>
+                        <span>{tool.access === 'read' ? 'Read' : 'Write'}</span>
+                      </div>
+                    ))}
                     </div>
-                    {preview.packDigest && (
-                      <p className="studio-hash mono">Pack digest: {preview.packDigest}</p>
-                    )}
-                    <div className="studio-openapi-tools">
-                      {preview.tools.slice(0, 24).map(tool => (
-                        <div key={tool.name} className="studio-openapi-tool-row">
-                          <span className="mono">
-                            <strong>{tool.name}</strong>
-                          </span>
-                          <span className="studio-muted mono">
-                            {tool.method} {tool.path}
-                          </span>
-                          <span
-                            className={`studio-diff-badge${tool.access === 'read' ? ' is-unchanged' : ' is-output_changed'}`}
-                          >
-                            {tool.access === 'read' ? 'Read' : 'Write'}
-                          </span>
-                          <span className="studio-hash mono" title={tool.schemaHash}>
-                            {tool.schemaHash.slice(0, 12)}
-                          </span>
-                        </div>
+                    <Disclosure summary="Generated tool details">
+                      <p>{preview.generatedTools} tools</p>
+                      {preview.authKind && <p>Authentication · {preview.authKind}</p>}
+                      {preview.packDigest && <p className="studio-hash mono">Pack digest: {preview.packDigest}</p>}
+                      {preview.tools.map(tool => (
+                        <p key={tool.name} className="mono break-all">{tool.name} · {tool.method} {tool.path} · {tool.schemaHash}</p>
                       ))}
-                      {preview.tools.length > 24 && (
-                        <p className="studio-muted">
-                          Showing 24 of {preview.tools.length} generated tools.
-                        </p>
-                      )}
+                    </Disclosure>
+                    <p>Download the app steps file to install it.</p>
+                    <div className="studio-toolbar-group">
+                      <button
+                        type="button"
+                        className="studio-button"
+                        disabled={!canExportPack}
+                        onClick={() => void handleCopyPack()}
+                      >
+                        <span>Copy file contents</span>
+                      </button>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        disabled={!canExportPack}
+                        onClick={handleDownloadPack}
+                      >
+                        <span>Download app steps</span>
+                      </Button>
                     </div>
                   </>
                 )}
@@ -1051,7 +1138,7 @@ export function ImportFlowModal({
                   <div className="studio-error" role="alert">
                     <strong>Blocking issues ({preview.errors.length})</strong>
                     <ul className="studio-issue-list">
-                      {preview.errors.slice(0, 10).map((issue, idx) => (
+                      {preview.errors.map((issue, idx) => (
                         <li key={`${issue.code}-${idx}`}>
                           {describeImportIssue(issue, 'error')}
                         </li>
@@ -1061,14 +1148,31 @@ export function ImportFlowModal({
                 )}
 
                 {preview.kind === 'flow' && preview.definition && preview.graph && (
-                  <ImportGraphPreviewSvg graph={preview.graph} />
+                  <div className="studio-import-steps">
+                    <DataTable label="Imported steps" rows={[...preview.graph.nodes]} rowId={node => node.id}
+                      columns={[
+                        { id: 'name', label: `In ${TAB_LABELS[tab]}`, phone: 'primary', cell: node => <div className="studio-import-step-name">{node.type === 'noop' ? 'No action' : importedStepName(node.type)}
+                          <p className="studio-muted">{node.label === node.type ? stepName(node.label) : node.label}</p></div> },
+                        { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
+                          node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
+                        { id: 'role', label: 'State', phone: 'state', cell: node =>
+                          node.role === 'placeholder' ? <Badge tone="idle">Not translated</Badge>
+                            : accountState.rows.some(row => (!row.chosen || row.needsSignIn) && row.need.steps.some(step => step.nodeId === node.id))
+                              ? <Badge tone="warn">Needs an account</Badge> : <Badge tone="ok">Brought in</Badge> },
+                      ]} />
+                    {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
+                    {preview.fallbackNodes > 0 && <p className="studio-muted import-placeholder-note">
+                      {preview.fallbackNodes === 1 ? 'One step stays as a placeholder. Replace it or remove it before publishing.' :
+                        'Some steps stay as placeholders. Replace or remove them before publishing.'}
+                    </p>}
+                  </div>
                 )}
 
                 {preview.kind === 'flow' && preview.ok && preview.credentialMappings.length > 0 && (
                   <CredentialMappingChecklist
                     rows={accountState.rows}
                     otherNeeds={accountState.otherNeeds}
-                    developerRows={accountState.developerRows}
+                    developerRows={[]}
                     accountsState={accountsState}
                     connectionsHref={buildConnectionsHref(connectConsoleUrl)}
                     blockingError={accountState.blockingError}
@@ -1085,11 +1189,8 @@ export function ImportFlowModal({
                         ),
                       );
                     }}
-                    onDeveloperChange={draft => {
-                      setCommitError('');
-                      setCredentialDrafts(prev => ({ ...prev, [draft.id]: draft }));
-                    }}
-                    onCheckAgain={refreshAccounts}
+                    onDeveloperChange={changeCredential}
+                    onCheckAgain={accountsState.phase === 'unavailable' ? refreshAccounts : undefined}
                   />
                 )}
 
@@ -1099,17 +1200,17 @@ export function ImportFlowModal({
                   <LiquidTranslationTable rows={preview.liquidTranslations} />
                 )}
 
-                {preview.kind === 'flow' && preview.placeholderWarnings.length > 0 && (
+                {preview.kind === 'flow' && !showsSteps && preview.placeholderWarnings.length > 0 && (
                   <PlaceholderStepList warnings={preview.placeholderWarnings} />
                 )}
 
-                {preview.warnings.length > 0 && (
+                {notices.length > 0 && (
                   <div className="studio-import-warnings">
                     <span className="studio-field-label">
-                      Warnings ({preview.warnings.length})
+                      Warnings ({notices.length})
                     </span>
                     <ul className="studio-issue-list">
-                      {preview.warnings.slice(0, 10).map((warning, idx) => (
+                      {notices.map((warning, idx) => (
                         <li key={`${warning.code}-${idx}`} className="studio-muted">
                           {describeImportIssue(warning, 'warning')}
                         </li>
@@ -1133,53 +1234,9 @@ export function ImportFlowModal({
             )}
           </div>
         </div>
+        </>}
 
-        <div className="studio-modal-footer">
-          {(commitError || (tab !== 'openapi' && accountState.blockingError)) && (
-            <p className="w5c-import-inline-error" role="alert">
-              {commitError || (tab !== 'openapi' ? accountState.blockingError : '')}
-            </p>
-          )}
-          <div className="studio-modal-footer-actions">
-            <button type="button" className="studio-button" disabled={busy} onClick={onClose}>
-              Cancel
-            </button>
-            <div className="studio-toolbar-group">
-              {tab === 'openapi' ? (
-                <>
-                  <button
-                    type="button"
-                    className="studio-button"
-                    disabled={!canExportPack}
-                    onClick={() => void handleCopyPack()}
-                  >
-                    <Copy size={14} aria-hidden="true" />
-                    <span>Copy pack JSON</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="studio-button studio-primary"
-                    disabled={!canExportPack}
-                    onClick={handleDownloadPack}
-                  >
-                    <Download size={14} aria-hidden="true" />
-                    <span>Download pack JSON</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="studio-button studio-primary"
-                  disabled={!canCreateWorkflow}
-                  onClick={() => void handleCreateWorkflow()}
-                >
-                  <FileUp size={14} aria-hidden="true" />
-                  <span>{busy ? 'Creating…' : 'Create draft'}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+
       </div>
     </div>
   );

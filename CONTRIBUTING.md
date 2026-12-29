@@ -27,6 +27,12 @@ To run the full verification suite (including ephemeral Postgres 18 `FORCE ROW L
 bash scripts/verify-phase4.sh
 ```
 
+The editor's browser checks (row bounds and covered menus at 390 and 1440 px) run by hand against a local Studio with its API. They need Playwright with Chromium:
+
+```sh
+STUDIO_URL=http://127.0.0.1:4102 node --test tests/browser/editor.mjs
+```
+
 ## Licensing and Engineering Invariants
 
 All contributions are licensed under the [Apache License 2.0](./LICENSE). Runtime and build dependencies must remain Apache-2.0 compatible (verified by `scripts/check-invariants.mjs` and `cargo deny`). Do not introduce AGPL, GPL, SSPL, or Sustainable Use License dependencies, and do not add `ee/` or `enterprise/` directories.

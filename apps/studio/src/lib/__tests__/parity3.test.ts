@@ -4,7 +4,7 @@ import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { flowToReactFlow, validateStudioUiMetadata } from '../graph';
 import { buildNodePalette } from '../palette';
 import { createStandaloneDataSource } from '../standalone-catalog';
-import { diffStudioFlowVersions } from '../version-diff';
+import { changedStepIds, diffStudioFlowVersions } from '../version-diff';
 import type { StudioFlow } from '../types';
 
 function makeFlow(overrides: Partial<StudioFlow> = {}): StudioFlow {
@@ -37,6 +37,8 @@ describe('Parity #3 Studio capabilities', () => {
   it('computes accurate structural version diffs between saved versions and current draft', () => {
     const base = makeFlow();
     const identical = diffStudioFlowVersions(base, structuredClone(base));
+    expect(changedStepIds(undefined, base).size).toBe(0);
+    expect(changedStepIds(base, structuredClone(base)).size).toBe(0);
     expect(identical.hasChanges).toBe(false);
 
     const modified = makeFlow({
@@ -52,6 +54,7 @@ describe('Parity #3 Studio capabilities', () => {
     });
     const diff = diffStudioFlowVersions(base, modified);
     expect(diff.hasChanges).toBe(true);
+    expect(changedStepIds(base, modified)).toEqual(new Set(['start', 'shape', 'done']));
     expect(diff.triggerChanged).toBe(true);
     expect(diff.triggerFrom).toBe('manual');
     expect(diff.triggerTo).toBe('webhook (stripe)');

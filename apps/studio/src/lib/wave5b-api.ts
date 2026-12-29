@@ -95,6 +95,7 @@ export function parseBinding(raw: unknown): ConnectBinding | null {
   if (!profileSlug || !url || !authKind) return null;
   const credentialRef = str(raw.credentialRef);
   const lastTestedAt = str(raw.lastTestedAt);
+  const latencyMs = num(raw.latencyMs);
   const lastError = sanitizeBindingMessage(str(raw.lastError));
   const toolCount = num(raw.toolCount);
   return {
@@ -106,6 +107,7 @@ export function parseBinding(raw: unknown): ConnectBinding | null {
     status: STATUSES.find(s => s === raw.status) ?? 'unknown',
     ...(credentialRef ? { credentialRef } : {}),
     ...(lastTestedAt ? { lastTestedAt } : {}),
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
     ...(lastError ? { lastError } : {}),
     ...(toolCount !== undefined ? { toolCount } : {}),
   };
@@ -118,7 +120,7 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAVE5B_TIMEOUT_MS;
   const seg = (value: string): string => encodeURIComponent(value);
 
-  async function call(url: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> {
+  async function call(url: string, method: string, body?: unknown, extra?: Record<string, string>, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = { Accept: 'application/json', ...(extra ?? {}) };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const controller = new AbortController();
@@ -130,7 +132,10 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         { once: true },
       );
     });
-    if (timeoutMs > 0) {
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    if (timeoutMs > 0 && (method !== 'GET' || options.timeoutMs !== undefined)) {
       timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     }
     try {
@@ -159,6 +164,7 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
         return null;
       }
     } finally {
+      signal?.removeEventListener('abort', cancel);
       if (timer !== null) globalThis.clearTimeout(timer);
     }
   }
@@ -195,9 +201,9 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
       const raw = await authed(`/v1/connect/bindings/${seg(profileSlug)}/test`, 'POST', {});
       return parseTestResult(raw) ?? { status: 'unreachable', message: 'Test returned no result.' };
     },
-    async loadPublicForm(token: string): Promise<PublicLoad<PublicFormMeta>> {
+    async loadPublicForm(token: string, signal?: AbortSignal): Promise<PublicLoad<PublicFormMeta>> {
       try {
-        const meta = normalizeFormMeta(await call(`${publicBase}/forms/${seg(token)}`, 'GET'));
+        const meta = normalizeFormMeta(await call(`${publicBase}/forms/${seg(token)}`, 'GET', undefined, undefined, signal));
         return meta ? { status: 'ready', meta } : { status: 'unavailable' };
       } catch (error) {
         return failedLoad(error);
@@ -214,9 +220,9 @@ export function createWave5bClient(options: Wave5bClientOptions = {}) {
       );
       return { duplicate: isRow(raw) && raw.duplicate === true };
     },
-    async loadPublicChat(token: string): Promise<PublicLoad<PublicChatMeta>> {
+    async loadPublicChat(token: string, signal?: AbortSignal): Promise<PublicLoad<PublicChatMeta>> {
       try {
-        const meta = normalizeChatMeta(await call(`${publicBase}/chats/${seg(token)}`, 'GET'));
+        const meta = normalizeChatMeta(await call(`${publicBase}/chats/${seg(token)}`, 'GET', undefined, undefined, signal));
         return meta ? { status: 'ready', meta } : { status: 'unavailable' };
       } catch (error) {
         return failedLoad(error);

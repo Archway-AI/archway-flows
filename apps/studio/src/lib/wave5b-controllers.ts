@@ -18,7 +18,8 @@ export async function submitFormFlow(
     return { ok: true, duplicate: result.duplicate };
   } catch (error) {
     if (error instanceof Wave5bApiError && error.status === 404) return { ok: false, fieldErrors: {}, message: FORM_EXPIRED_MESSAGE };
-    const message = error instanceof Wave5bApiError ? error.message : 'Something went wrong. Please try again.';
+    const message = error instanceof Wave5bApiError && error.message !== 'Something went wrong. Please try again.'
+      ? error.message : 'We could not send your response. Try again.';
     return { ok: false, fieldErrors: {}, message };
   }
 }

@@ -1,5 +1,6 @@
 'use client';
 
+import { Disclosure } from '@archwayai/ui/ui';
 import { Play } from 'lucide-react';
 import { useId, useMemo, useRef, useState } from 'react';
 import {
@@ -193,8 +194,7 @@ export function CodeNodeEditor({
           }}
         />
       </div>
-      <details className="w5c-code-picker">
-        <summary>Input fields ({suggestions.length})</summary>
+      <Disclosure className="w5c-code-picker" summary={<>Input fields ({suggestions.length})</>}>
         {suggestions.length === 0 ? (
           <p className="studio-muted">Pin sample data upstream so this node's input has fields you can insert.</p>
         ) : (
@@ -223,7 +223,7 @@ export function CodeNodeEditor({
             </ul>
           </>
         )}
-      </details>
+      </Disclosure>
       {result && <CodePreviewOutput result={result} />}
     </div>
   );

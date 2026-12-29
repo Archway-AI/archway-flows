@@ -945,10 +945,11 @@ export function computeUpstreamPaths(
     }
   }
 
-  for (const node of flow.nodes) {
+  for (const [index, node] of flow.nodes.entries()) {
     if (!ancestors.has(node.id) || !safeStepKey(node.id)) continue;
     const prefix = `steps.${node.id}.output`;
-    const sourceLabel = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : node.id;
+    const sourceLabel = [node.title, node.name].find((value): value is string =>
+      typeof value === 'string' && !!value.trim())?.trim() ?? `Step ${index + 1}`;
     const pinned = isNodePinEligible(node, flow, {
       suppressedPinNodeIds: observedSchemas?.suppressedPinNodeIds,
     });

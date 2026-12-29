@@ -1,14 +1,15 @@
+import { LonePage } from '@archwayai/ui/ui';
 import { readServerFrameContext } from '../../../lib/server-frame';
 
 export const dynamic = 'force-dynamic';
 
 const ERROR_COPY: Record<string, string> = {
   console_denied: 'Archway Console declined the sign-in request.',
-  invalid_callback: 'The sign-in callback was incomplete. Try signing in again.',
-  expired_sign_in: 'That sign-in attempt expired. Start a fresh sign-in below.',
-  console_unavailable: 'Archway Console could not be reached. Try again in a moment.',
-  token_exchange_failed: 'Archway Console rejected the authorization code.',
-  token_refused: 'Your session token did not grant access to this organization.',
+  invalid_callback: 'We could not finish signing you in. Start again.',
+  expired_sign_in: 'That sign-in took too long. Start again.',
+  console_unavailable: 'Archway Console could not verify your session. Try again.',
+  token_exchange_failed: 'Archway Console did not accept this sign-in.',
+  token_refused: 'Your account does not have access to this organization.',
 };
 
 export default async function SignInPage({
@@ -32,37 +33,36 @@ export default async function SignInPage({
       : '/';
 
   return (
-    <section className="studio-sign-in-card" aria-label="Sign in">
-      <h2>Sign in to {ctx.appName}</h2>
+    <LonePage><section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-[0.8125rem] leading-[1.125rem]" aria-label="Sign in">
+      <h1 className="text-center text-2xl font-semibold tracking-tight">Sign in to {ctx.appName}</h1>
       {errorMessage && (
-        <p className="studio-error" role="alert">
-          {errorMessage}
+        <p className="text-ds-danger" role="alert">
+          {params.error === 'token_refused' && ctx.organizationName
+            ? `Your account does not have access to ${ctx.organizationName}.` : errorMessage}
         </p>
       )}
       {ctx.consoleConfigured ? (
         <>
-          <p className="studio-muted">
-            Use your Archway Console account to manage automations for your organization.
-          </p>
-          <div className="studio-sign-in-actions">
+          <div className="grid gap-5">
             <a
-              className="studio-button studio-primary whitespace-nowrap"
+              className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 text-center font-medium"
               href={`/api/auth/sign-in?returnTo=${encodeURIComponent(returnTo)}`}
             >
-              Sign in with Console
+              Continue with Archway
             </a>
             {ctx.consoleUrl && (
-              <a className="studio-button" href={ctx.consoleUrl}>
+              <a className="text-center font-medium text-ds-muted hover:underline" href={ctx.consoleUrl}>
                 Open Archway Console
               </a>
             )}
           </div>
         </>
       ) : (
-        <p className="studio-muted">
-          Console sign-in is not enabled on this server. This instance is running in standalone mode.
-        </p>
+        <>
+          <p className="text-left text-ds-dim">This installation runs without Console.</p>
+          <a className="rounded-ds-sm bg-ds-foreground px-4 py-2 text-center font-medium text-ds-card" href="/">Open automations</a>
+        </>
       )}
-    </section>
+    </section></LonePage>
   );
 }

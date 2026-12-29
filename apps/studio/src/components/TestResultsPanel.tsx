@@ -1,6 +1,9 @@
 'use client';
 
-import { AlertCircle, ChevronDown, Pin } from 'lucide-react';
+import { displayField, displayValue, testFields } from '../lib/display-values';
+
+import { Disclosure, Button } from '@archwayai/ui/ui';
+import { AlertCircle, Check, ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   externalEffectMessage,
@@ -17,17 +20,19 @@ import {
 } from '../lib/test-results';
 import { focusFirstMenuItem, handleMenuKeyDown } from '../lib/menu-keys';
 import { pinConfirmationVisible, pinValueKey } from '../lib/test-path';
-import type { StudioRun } from '../lib/types';
+import type { StudioRun, StudioRunStep } from '../lib/types';
 
 type RecentChoice = Extract<TestDataChoice, { kind: 'recent' }>;
 
 export function TestDataMenu({
+  alternate,
   choice,
   recent,
   disabled,
   onChoose,
   onOpenCustomData,
 }: {
+  alternate?: boolean;
   choice: TestDataChoice;
   recent: readonly RecentChoice[];
   disabled?: boolean;
@@ -66,20 +71,23 @@ export function TestDataMenu({
       <button
         ref={buttonRef}
         type="button"
-        className="studio-button"
+        className={alternate ? "studio-plain-choice" : "studio-button"}
+        aria-label={testDataLabel(choice)}
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
         onClick={() => setOpen(value => !value)}
       >
-        <span>{testDataLabel(choice)}</span>
-        <ChevronDown size={14} aria-hidden="true" />
+        <span>{alternate ? 'Use another order' : 'Test data'}</span>
+        {!alternate && <ChevronDown size={14} aria-hidden="true" />}
       </button>
+      {(!alternate || choice.kind !== 'sample') && <span className="studio-muted">{choice.kind === 'sample' ? 'Example event' : choice.label}</span>}
       {open && (
         <ul className="studio-menu" role="menu" aria-label="Test data">
+          <li role="presentation" className="p-2 font-medium">Test data</li>
           <li role="none">
             <button type="button" role="menuitemradio" aria-checked={choice.kind === 'sample'} onClick={() => pick({ kind: 'sample' })}>
-              Sample event
+              Example event {choice.kind === 'sample' && <Check className="ml-auto" size={14} aria-hidden />}
             </button>
           </li>
           {recent.map(entry => (
@@ -90,7 +98,7 @@ export function TestDataMenu({
                 aria-checked={choice.kind === 'recent' && choice.id === entry.id}
                 onClick={() => pick(entry)}
               >
-                {entry.label}
+                {entry.label}{choice.kind === 'recent' && choice.id === entry.id && <Check className="ml-auto" size={14} aria-hidden />}
               </button>
             </li>
           ))}
@@ -103,32 +111,25 @@ export function TestDataMenu({
                 onOpenCustomData();
               }}
             >
-              Your own data…
+              Use custom data
             </button>
           </li>
+          <li className="studio-muted" role="none">Up to 5 recent custom events from this session.</li>
+          <li className="studio-muted" role="none">Saved test data applies to the steps where it is pinned.</li>
         </ul>
       )}
     </div>
   );
 }
 
-function ResultView({ value }: { value: unknown }) {
-  const [view, setView] = useState<'table' | 'json'>('table');
-  const flattened = flattenResultRows(value);
+export function ResultView({ value, timing, skippedWrite = false, raw = true }: { value: unknown; timing?: number; skippedWrite?: boolean; raw?: boolean }) {
+  const flattened = flattenResultRows(testFields(value, skippedWrite));
   const rows = flattened.rows;
+  const fields = new Map(rows.map(row => [row.name, row.value]));
   const notice = truncationNotice(flattened);
   return (
     <div className="studio-test-result">
-      <div className="studio-segmented" role="group" aria-label="Result view">
-        <button type="button" className="studio-segment-btn" aria-pressed={view === 'table'} onClick={() => setView('table')}>
-          Table
-        </button>
-        <button type="button" className="studio-segment-btn" aria-pressed={view === 'json'} onClick={() => setView('json')}>
-          JSON
-        </button>
-      </div>
-      {view === 'table' ? (
-        <>
+      <div>
         <table className="studio-result-table">
           <thead>
             <tr>
@@ -139,28 +140,48 @@ function ResultView({ value }: { value: unknown }) {
           <tbody>
             {rows.map(row => (
               <tr key={row.name}>
-                <th scope="row" className="mono">{row.name}</th>
-                <td>{row.value}</td>
+                <th scope="row">{displayField(row.name, row.value)}</th>
+                <td>{displayValue(row.name, row.value, fields.get(row.name.replace(/[^.]+$/, 'currency')))}</td>
               </tr>
             ))}
           </tbody>
         </table>
         {notice && <p className="studio-muted" role="status">{notice}</p>}
-        </>
-      ) : (
+      </div>
+      {raw && <Disclosure summary="For developers">
+        {timing !== undefined && <Disclosure summary="Timing">{stepDurationLabel(timing)}</Disclosure>}
         <pre className="studio-test-output mono">{JSON.stringify(value ?? null, null, 2)}</pre>
-      )}
+      </Disclosure>}
     </div>
   );
 }
 
+function testOutcome(step: StudioRunStep) {
+  if (step.status !== 'succeeded') return stepStateWord(step.status);
+  if (step.usedPinData) return 'Pinned data';
+  if (step.skippedWrite) return 'Would run';
+  const output = step.output;
+  if (output && typeof output === 'object') {
+    if (step.type === 'branch' && 'result' in output && typeof output.result === 'boolean') return output.result ? 'Yes' : 'No';
+    if (step.type === 'approval' && 'decision' in output) {
+      if (output.decision === 'approved') return 'Approved in test';
+      if (output.decision === 'declined') return 'Declined in test';
+    }
+  }
+  if (step.type === 'wait') return 'Would wait';
+  return stepStateWord(step.status);
+}
+
 export function TestResultsPanel({
+  trigger,
   run,
   stale,
   busy,
   selectedNodeId,
   selectedIndex,
   stepName,
+  stepIcon,
+  onTest,
   onSelectStep,
   stepOwner,
   notReached = [],
@@ -172,11 +193,14 @@ export function TestResultsPanel({
   pinnedData,
   onPinOutput,
 }: {
+  trigger?: { id: string; eventName?: unknown };
   run: StudioRun | null;
   stale: boolean;
   busy: boolean;
   selectedNodeId: string;
   selectedIndex: number | null;
+  stepIcon?: (id: string) => React.ReactNode;
+  onTest?: () => void;
   stepName: (nodeId: string) => string;
   onSelectStep: (nodeId: string, index: number) => void;
   stepOwner?: StepOwner;
@@ -212,15 +236,9 @@ export function TestResultsPanel({
 
   return (
     <section className="studio-test-panel" aria-label="Test results">
-      <div className="studio-test-data-bar">
-        <TestDataMenu
-          choice={testData}
-          recent={recentEvents}
-          disabled={busy}
-          onChoose={onChooseTestData}
-          onOpenCustomData={onOpenCustomData}
-        />
-      </div>
+      {run && !busy && !stale && <p className="studio-muted" role="status">
+        {run.status !== 'succeeded' || run.executedExternalWrites !== 0 ? 'Test finished: ' + run.status.replaceAll('_', ' ') + '.' : null}
+        {run.executedExternalWrites === 0 && ' Nothing outside Archway was changed.'}</p>}
       {run && !stale && effect && (
         <p className="studio-test-warning" role="alert">
           <AlertCircle size={14} aria-hidden="true" />
@@ -246,11 +264,19 @@ export function TestResultsPanel({
           <span>Test run failed before any step ran. {run.errorSummary}</span>
         </p>
       )}
-      {steps.length > 0 && (
+      {(steps.length > 0 || notReached.length > 0) && (
         <ol className="studio-test-steps" aria-label="Steps in the order they ran">
+          {trigger && steps.length > 0 && !steps.some(step => step.nodeId === trigger.id) && (
+            <li className="studio-test-step">
+              {stepIcon?.(trigger.id)}
+              <span className="studio-test-step-name">{stepName(trigger.id)}</span>
+              <span className="studio-muted">{testData.kind === 'recent' ? testData.label :
+                String(trigger.eventName).startsWith('order') ? 'Example order' : 'Example event'}</span>
+            </li>
+          )}
           {steps.map((step, index) => {
             const selected = index === activeIndex;
-            const canPin = editable && Boolean(onPinOutput) && step.output !== undefined && step.output !== null;
+
             return (
               <li key={`${step.nodeId}-${step.attempt ?? 1}-${index}`} className={selected ? 'is-selected' : undefined}>
                 <button
@@ -259,67 +285,74 @@ export function TestResultsPanel({
                   aria-pressed={selected}
                   onClick={() => onSelectStep(step.nodeId, index)}
                 >
+                  {stepIcon?.(step.nodeId)}
                   <span className="studio-test-step-name">{stepName(step.nodeId)}</span>
                   {loopPassLabel(steps, index, stepOwner) && (
                     <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
                   )}
-                  {step.usedPinData && <span className="studio-test-step-note">Pinned data</span>}
-                  <span className="studio-test-step-note studio-test-step-duration">{stepDurationLabel(step.durationMs) ?? ''}</span>
-                  <span className={`studio-node-status is-${step.status}`}>{stepStateWord(step.status)}</span>
+                  <span className={`studio-node-status is-${step.status}`}>{testOutcome(step)}</span>
                 </button>
-                {selected && (
-                  <div className="studio-test-step-detail">
+              </li>
+            );
+          })}
+          {notReached.map(nodeId => (
+            <li key={nodeId}>
+              <button type="button" className="studio-test-step" onClick={() => onSelectStep(nodeId, -1)}>
+                {stepIcon?.(nodeId)}
+                <span className="studio-test-step-name">{stepName(nodeId)}</span>
+                <span className="studio-node-status is-not-reached">Not reached</span>
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+      {steps.map((step, index) => {
+        if (index !== activeIndex) return null;
+        const canPin = editable && Boolean(onPinOutput) && step.output !== undefined && step.output !== null;
+        return <div key={index} className="studio-test-step-detail">
+          <h3>{stepName(step.nodeId)}</h3>
                     {step.error && (
                       <p className="studio-test-error" role="alert">
                         <AlertCircle size={14} aria-hidden="true" />
                         <span>{step.error}</span>
                       </p>
                     )}
-                    {step.skippedWrite && <p className="studio-muted">The action was not carried out in the test.</p>}
+                    {step.skippedWrite && run?.executedExternalWrites !== 0 && <p className="studio-muted">The action was not carried out in the test.</p>}
                     {step.output === undefined ? (
-                      <p className="studio-muted">This step returned no result.</p>
+                      <><p className="studio-muted">This step returned no result.</p>
+                        {step.durationMs !== undefined && <Disclosure summary="For developers"><Disclosure summary="Timing">{stepDurationLabel(step.durationMs)}</Disclosure></Disclosure>}</>
                     ) : (
-                      <ResultView key={`${run?.id}:${index}`} value={step.output} />
+                      <ResultView key={`${run?.id}:${index}`} value={step.output} timing={step.durationMs} skippedWrite={Boolean(step.skippedWrite)} />
                     )}
                     {step.outputTruncated && <p className="studio-muted">The result was cut short for display.</p>}
                     {canPin && (
                       <button type="button" className="studio-button" onClick={() => void pin(step.nodeId, step.output)}>
-                        <Pin size={13} aria-hidden="true" />
-                        <span>Pin this output</span>
+                        <span>Save output as test data</span>
                       </button>
                     )}
                     {pinConfirmationVisible(visiblePinState, pinnedValueKey(step.nodeId)) && (
                       <p className="studio-help" role="status">Pinned as test data.</p>
                     )}
                     {visiblePinState?.status === 'error' && <p className="studio-test-error">{visiblePinState.message}</p>}
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ol>
-      )}
-      {notReached.length > 0 && (
-        <ul className="studio-test-steps studio-test-not-reached" aria-label="Steps that did not run">
-          {notReached.map(nodeId => (
-            <li key={nodeId}>
-              <button type="button" className="studio-test-step" onClick={() => onSelectStep(nodeId, -1)}>
-                <span className="studio-test-step-name">{stepName(nodeId)}</span>
-                <span className="studio-node-status is-not-reached">Not reached</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {run && !stale && run.executedExternalWrites === 0 && (
-        <p className="studio-muted">No action outside Archway was carried out.</p>
-      )}
+                          </div>;
+      })}
       {run && !stale && run.webhookResponse && (
         <div className="studio-field">
           <span className="studio-field-label">Webhook reply</span>
           <ResultView value={run.webhookResponse} />
         </div>
       )}
+      <div className="studio-test-data-bar">
+        {onTest && <Button disabled={busy} onClick={onTest}>Test again</Button>}
+        <TestDataMenu
+          alternate={Boolean(run && steps.some(step => /order/i.test(stepName(step.nodeId))))}
+          choice={testData}
+          recent={recentEvents}
+          disabled={busy}
+          onChoose={onChooseTestData}
+          onOpenCustomData={onOpenCustomData}
+        />
+      </div>
     </section>
   );
 }

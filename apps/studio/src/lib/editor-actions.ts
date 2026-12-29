@@ -103,14 +103,14 @@ export function guardBusy(isBusy: () => boolean, run: () => void): () => void {
 
 export type EditorView = 'editor' | 'runs' | 'json' | 'gitops';
 
-export const EDITOR_VIEWS: readonly { readonly id: Exclude<EditorView, 'gitops'>; readonly label: string }[] = [
+export const EDITOR_VIEWS: readonly { readonly id: Exclude<EditorView, 'json'>; readonly label: string }[] = [
   { id: 'editor', label: 'Canvas' },
   { id: 'runs', label: 'Runs' },
-  { id: 'json', label: 'JSON' },
+  { id: 'gitops', label: 'Versions' },
 ];
 
 export function editorViewLabel(view: EditorView): string {
-  return view === 'gitops' ? 'GitOps' : EDITOR_VIEWS.find(entry => entry.id === view)?.label ?? 'Canvas';
+  return view === 'json' ? 'For developers' : EDITOR_VIEWS.find(entry => entry.id === view)?.label ?? 'Canvas';
 }
 
 export function statusWord(status: string): 'On' | 'Paused' | 'Draft' {

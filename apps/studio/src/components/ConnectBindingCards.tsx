@@ -1,5 +1,9 @@
 'use client';
 
+import { TriangleAlert } from 'lucide-react';
+import { SlowRetry } from './SlowRetry';
+import { EditorSelect } from './EditorSelect';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BINDING_AUTH_KINDS,
@@ -16,9 +20,10 @@ import {
 import { createWave5bClient, Wave5bApiError } from '../lib/wave5b-api';
 import { saveBindingFlow, testBindingFlow } from '../lib/wave5b-controllers';
 import '../wave5b.css';
-import { useDialogFocus } from './useDialogFocus';
+import { Badge, Button, CardHeader, CardTitle, CardDescription, DialogFooter, Disclosure, SidePanel } from '@archwayai/ui/ui';
 
 export interface ConnectBindingCardsProps {
+  beforeTools?: (bindings: readonly ConnectBinding[], loading: boolean, error: string | null) => React.ReactNode;
   client?: ReturnType<typeof createWave5bClient>;
   initialBindings?: ConnectBinding[];
   initialEditor?: { mode: 'add' | 'edit'; draft: BindingDraft; errors?: Record<string, string> };
@@ -29,21 +34,23 @@ type PendingFocusTarget =
   | { readonly kind: 'delete'; readonly slug: string }
   | { readonly kind: 'add' };
 
-function StatusPill({ binding }: { binding: ConnectBinding }) {
-  const tone = binding.status === 'unknown' ? 'neutral' : binding.status;
-  return <span className={`w5b-pill w5b-pill-${tone}`}>{BINDING_STATUS_LABELS[binding.status]}</span>;
+export function BindingStatus({ binding }: { binding: ConnectBinding }) {
+  const tone = binding.status === 'connected' ? 'ok' : binding.status === 'unknown' ? 'idle'
+    : binding.status === 'degraded' ? 'warn' : 'bad';
+  return <Badge tone={tone}>{BINDING_STATUS_LABELS[binding.status]}</Badge>;
 }
 
 function formatTested(iso: string | undefined): string | null {
   if (!iso) return null;
   const parsed = new Date(iso);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 }
 
-export function ConnectBindingCards({ client, initialBindings, initialEditor }: ConnectBindingCardsProps) {
+export function ConnectBindingCards({ beforeTools, client, initialBindings, initialEditor }: ConnectBindingCardsProps) {
   const api = useMemo(() => client ?? createWave5bClient(), [client]);
   const [bindings, setBindings] = useState<ConnectBinding[]>(initialBindings ?? []);
   const [loading, setLoading] = useState(!initialBindings);
+  const [saveFailure, setSaveFailure] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState(initialEditor ?? null);
@@ -57,7 +64,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   const editorSessionRef = useRef(0);
   const busySlugsRef = useRef<Set<string>>(new Set());
   const addButtonRef = useRef<HTMLButtonElement | null>(null);
-  const confirmDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
   const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const pendingFocusRef = useRef<PendingFocusTarget | null>(null);
   const isCardBusy = (slug: string): boolean =>
@@ -66,15 +73,16 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     editorSessionRef.current += 1;
     setEditor(null);
   }, []);
-  const editorRef = useDialogFocus<HTMLFormElement>(editor !== null, closeEditor);
+
 
   useEffect(() => {
     const target = pendingFocusRef.current;
     if (!target) return;
     if (target.kind === 'confirm') {
-      if (confirmDelete === target.slug && confirmDeleteButtonRef.current?.isConnected) {
+      if (confirmDelete === target.slug && cancelDeleteButtonRef.current?.isConnected) {
         pendingFocusRef.current = null;
-        confirmDeleteButtonRef.current.focus();
+        cancelDeleteButtonRef.current.closest('dialog')?.showModal?.();
+        cancelDeleteButtonRef.current.focus();
       }
       return;
     }
@@ -82,6 +90,8 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       const button = deleteButtonRefs.current.get(target.slug);
       if (button?.isConnected) {
         pendingFocusRef.current = null;
+        const menu = button.closest('details');
+        if (menu) menu.open = true;
         button.focus();
         return;
       }
@@ -109,25 +119,32 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
     });
   };
 
+  const request = useRef(0);
   const refresh = useCallback(async (): Promise<void> => {
+    const id = ++request.current;
     setLoading(true);
+    setError(null);
     try {
-      setBindings(await api.listBindings());
-      setError(null);
+      const fresh = await api.listBindings();
+      if (id === request.current) setBindings(fresh);
     } catch (caught) {
-      setError(caught instanceof Wave5bApiError ? caught.message : 'Could not load connections.');
+      if (id === request.current) setError(caught instanceof Wave5bApiError ? caught.message : 'Could not load connections.');
     } finally {
-      setLoading(false);
+      if (id === request.current) setLoading(false);
     }
   }, [api]);
 
   const reloadBindings = useCallback(async (): Promise<void> => {
+    const id = ++request.current;
     try {
       const fresh = await api.listBindings();
+      if (id !== request.current) return;
       setBindings(fresh);
       setConfirmDelete(current => (current && !fresh.some(b => b.profileSlug === current) ? null : current));
     } catch {
       return;
+    } finally {
+      if (id === request.current) setLoading(false);
     }
   }, [api]);
 
@@ -154,7 +171,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       if (outcome.ok) {
         setBindings(current => upsertBinding(current, outcome.binding));
         clearCardError(outcome.binding.profileSlug);
-        if (mode === 'add') setError(null);
+        if (mode === 'add') setSaveFailure('');
         if (editorSessionRef.current === session) {
           setEditor(null);
           setEditorErrors({});
@@ -167,7 +184,7 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       } else if (mode === 'edit' && slug) {
         setCardError(slug, message);
       } else {
-        setError(message);
+        setSaveFailure(message);
       }
       if (outcome.status === 408) {
         await reloadBindings();
@@ -247,7 +264,9 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       setConfirmDelete(current => (current === profileSlug ? null : current));
       clearCardError(profileSlug);
     } catch (caught) {
-      setCardError(profileSlug, caught instanceof Wave5bApiError ? caught.message : 'Could not delete the connection.');
+      const name = bindings.find(item => item.profileSlug === profileSlug)?.displayName ?? 'The tool';
+      setCardError(profileSlug, `${name} could not be deleted.${caught instanceof Wave5bApiError && caught.message !== 'Something went wrong. Please try again.' ? ' ' + caught.message : ''}`);
+      setConfirmDelete(current => current === profileSlug ? null : current);
       if (caught instanceof Wave5bApiError && caught.status === 408) {
         await reloadBindings();
       }
@@ -266,108 +285,121 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
   };
 
   return (
+    <>
+    {beforeTools?.(bindings, loading, error)}
     <section className="w5b-card" aria-label="Tool connections">
-      <div className="w5b-row-between">
-        <div>
-          <h2 className="w5b-card-title">Tool connections</h2>
-          <p className="w5b-muted">Changes apply immediately.</p>
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
+        <div className="flex-auto basis-48">
+          <CardTitle>Outside tools</CardTitle>
+          <CardDescription>Changes apply immediately without restarting the service.</CardDescription>
         </div>
-        <button ref={addButtonRef} type="button" className="w5b-button w5b-button-primary" onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
-          Add connection
-        </button>
-      </div>
+        <Button ref={addButtonRef} type="button" variant={loading || error ? "secondary" : "primary"} onClick={() => { setEditor({ mode: 'add', draft: emptyBindingDraft() }); setEditorErrors({}); }}>
+          Add outside tool
+        </Button>
+      </CardHeader>
 
-      {error && (
-        <p className="w5b-error" role="alert">
-          {error}
-        </p>
+      {saveFailure && <p className="w5b-error" role="alert">{saveFailure}</p>}
+      {(loading || error || !bindings.length) && (
+        <div className={error ? 'w5b-row-between tools-error font-medium rounded border border-ds-line bg-ds-subtle p-3' : 'w5b-row-between px-4 py-3 text-ds-muted'} role={error ? 'alert' : 'status'}>
+          <span className="flex items-center gap-2">
+            {error && <TriangleAlert size={16} aria-hidden="true" className="text-ds-danger" />}
+            {error ? error === 'Something went wrong. Please try again.' ? 'Outside tools could not load.' : `Outside tools could not load. ${error}` : loading ? 'Loading outside tools…' : 'No outside tools added yet.'}
+          </span>
+          {error && <button type="button" className="w5b-button" onClick={() => void refresh()}>Try again</button>}
+          {loading && <SlowRetry retry={refresh} />}
+        </div>
       )}
-      {loading && (
-        <p className="w5b-muted" role="status">
-          Loading connections
-        </p>
-      )}
-      {!loading && bindings.length === 0 && !error && <p className="w5b-muted">No connections yet. Add one to expose Connect tools to your automations.</p>}
 
-      <ul className="w5b-binding-list">
+      {bindings.map(binding => cardErrors[binding.profileSlug]?.startsWith(binding.displayName + ' could not be deleted.') && <div key={binding.profileSlug} className="runs-notice service-delete-error" role="alert">
+        <TriangleAlert size={15} className="text-ds-danger" />{cardErrors[binding.profileSlug]}
+      </div>)}
+      <ul className="w5b-binding-list" role="table" aria-label="Outside tools">
+        {bindings.length > 0 && <li role="row" className="service-columns w5b-muted">
+          {['Outside tool', 'State', 'Last test', ''].map(label => <span role="columnheader" key={label}>{label}</span>)}
+        </li>}
         {bindings.map(binding => {
           const tested = formatTested(binding.lastTestedAt);
           const busy = isCardBusy(binding.profileSlug);
+          const cancelDelete = () => {
+            if (busy) return;
+            pendingFocusRef.current = { kind: 'delete', slug: binding.profileSlug };
+            setConfirmDelete(null);
+          };
           return (
-            <li key={binding.profileSlug} className="w5b-binding" data-enabled={binding.enabled}>
-              <div className="w5b-row-between">
-                <div>
-                  <h3 className="w5b-binding-name">{binding.displayName}</h3>
-                  <p className="w5b-muted w5b-mono">{binding.profileSlug}</p>
-                </div>
-                <StatusPill binding={binding} />
+            <li key={binding.profileSlug} role="row" className="w5b-binding service-columns" data-profile={binding.profileSlug} data-enabled={binding.enabled}>
+              <div role="cell">
+                <h3 className="w5b-binding-name">{binding.displayName}</h3>
+                <p className="w5b-muted">{BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}</p>
               </div>
-              <p className="w5b-mono w5b-break">{binding.url}</p>
-              <p className="w5b-muted">
-                {BINDING_AUTH_KINDS.find(kind => kind.id === binding.authKind)?.label}
-                {binding.credentialRef ? `, ${binding.credentialRef}` : ''}
-              </p>
-              {binding.status !== 'unknown' && (
-                <p className="w5b-muted">
-                  {binding.toolCount !== undefined ? `${binding.toolCount} tools` : 'Tools unknown'}
-                  {binding.latencyMs !== undefined ? `, ${binding.latencyMs} ms` : ''}
-                  {tested ? `, tested ${tested}` : ''}
-                </p>
-              )}
-              {binding.lastError && (
-                <p className="w5b-error" role="status">
-                  {binding.lastError}
-                </p>
-              )}
-              {cardErrors[binding.profileSlug] && (
-                <p className="w5b-error" role="alert">
-                  {cardErrors[binding.profileSlug]}
-                </p>
-              )}
-              <div className="w5b-actions">
+              <span role="cell"><Badge tone={binding.enabled ? 'ok' : 'idle'}>{binding.enabled ? 'Enabled' : 'Disabled'}</Badge></span>
+              <div role="cell">
+                <p>{binding.status === 'connected' ? 'Reachable' : BINDING_STATUS_LABELS[binding.status]}
+                  {binding.status === 'connected' && binding.toolCount !== undefined && `, ${binding.toolCount} ${binding.toolCount === 1 ? 'tool' : 'tools'}`}</p>
+                <p className="w5b-muted">{tested ?? '—'}{binding.latencyMs !== undefined && ` · ${binding.latencyMs} ms`}</p>
+                {binding.lastError && binding.lastError !== 'Something went wrong. Please try again.' && <p className="w5b-error" role="status">
+                  {/^[a-zA-Z0-9_-]+$/.test(binding.lastError) ? 'The connection test failed.' : binding.lastError}
+                </p>}
+                {cardErrors[binding.profileSlug] && !cardErrors[binding.profileSlug]?.startsWith(binding.displayName + ' could not be deleted.') &&
+                  <p className="w5b-error" role="alert">{cardErrors[binding.profileSlug]}</p>}
+              </div>
+              <div role="cell" className="w5b-actions">
                 <button type="button" className="w5b-button" disabled={busy} onClick={() => void runTest(binding)}>
-                  {testing.has(binding.profileSlug) ? 'Testing' : 'Test connection'}
+                  {testing.has(binding.profileSlug) ? 'Testing…' : 'Test connection'}
                 </button>
-                <button type="button" className="w5b-button" aria-disabled={busy || undefined} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
-                  {binding.enabled ? 'Disable' : 'Enable'}
-                </button>
-                <button type="button" className="w5b-button" disabled={busy} onClick={() => { if (busy || busySlugsRef.current.has(binding.profileSlug)) return; setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
-                  Edit
-                </button>
-                {confirmDelete === binding.profileSlug ? (
-                  <>
-                    <button ref={confirmDeleteButtonRef} type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => void remove(binding.profileSlug)}>
-                      {deleting.has(binding.profileSlug) ? 'Deleting…' : 'Confirm delete'}
+                <details className="studio-tool-actions" onKeyDown={event => {
+                  if (event.key === 'Escape') {
+                    event.currentTarget.open = false;
+                    event.currentTarget.querySelector('summary')?.focus();
+                  }
+                }}>
+                  <summary className="w5b-button">More</summary>
+                  <div className="studio-tool-menu">
+                  <span>{binding.displayName}</span>
+                  <div className="w5b-actions">
+                    <button type="button" className="w5b-button" disabled={busy} onClick={event => { if (busy || busySlugsRef.current.has(binding.profileSlug)) return; event.currentTarget.closest('details')?.removeAttribute('open'); setEditor({ mode: 'edit', draft: draftFromBinding(binding) }); setEditorErrors({}); }}>
+                      Edit
                     </button>
-                    <button
-                      type="button"
-                      className="w5b-button"
-                      disabled={busy}
-                      onClick={() => {
-                        pendingFocusRef.current = { kind: 'delete', slug: binding.profileSlug };
-                        setConfirmDelete(current => (current === binding.profileSlug ? null : current));
-                      }}
-                    >
-                      Cancel
+                    <button type="button" className="w5b-button" aria-disabled={busy || undefined} onClick={() => void toggle(binding)} aria-pressed={binding.enabled}>
+                      {binding.enabled ? 'Disable' : 'Enable'}
                     </button>
-                  </>
-                ) : (
-                  <button
-                    ref={el => {
-                      if (el) deleteButtonRefs.current.set(binding.profileSlug, el);
-                      else deleteButtonRefs.current.delete(binding.profileSlug);
-                    }}
-                    type="button"
-                    className="w5b-button w5b-button-danger"
-                    disabled={busy}
-                    onClick={() => {
-                      if (busy || busySlugsRef.current.has(binding.profileSlug)) return;
-                      pendingFocusRef.current = { kind: 'confirm', slug: binding.profileSlug };
-                      setConfirmDelete(binding.profileSlug);
-                    }}
-                  >
-                    Delete
-                  </button>
+                    {confirmDelete !== binding.profileSlug && (
+                      <button
+                        ref={el => {
+                          if (el) deleteButtonRefs.current.set(binding.profileSlug, el);
+                          else deleteButtonRefs.current.delete(binding.profileSlug);
+                        }}
+                        type="button"
+                        className="w5b-button"
+                        disabled={busy}
+                        onClick={event => {
+                          if (busy || busySlugsRef.current.has(binding.profileSlug)) return;
+                          event.currentTarget.closest('details')?.removeAttribute('open');
+                          pendingFocusRef.current = { kind: 'confirm', slug: binding.profileSlug };
+                          setConfirmDelete(binding.profileSlug);
+                        }}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+
+                  </div>
+                </details>
+
+                {confirmDelete === binding.profileSlug && (
+                  <dialog className="w5b-delete" aria-labelledby="delete-tool-title"
+                    onCancel={event => { event.preventDefault(); cancelDelete(); }}>
+                    <h3 id="delete-tool-title">Delete {binding.displayName}?</h3>
+                    <p>Automations that use these tools will lose access. Steps that use this tool may fail.</p>
+                    <DialogFooter>
+                      <button ref={cancelDeleteButtonRef} type="button" className="w5b-button" disabled={busy} onClick={cancelDelete}>
+                        Cancel
+                      </button>
+                      <button type="button" className="w5b-button w5b-button-danger" disabled={busy} onClick={() => void remove(binding.profileSlug)}>
+                        {deleting.has(binding.profileSlug) ? 'Deleting…' : 'Delete'}
+                      </button>
+                    </DialogFooter>
+                  </dialog>
                 )}
               </div>
             </li>
@@ -376,62 +408,56 @@ export function ConnectBindingCards({ client, initialBindings, initialEditor }: 
       </ul>
 
       {editor && (
-        <div className="w5b-modal-backdrop">
-          <form
-            ref={editorRef}
-            className="w5b-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={editor.mode === 'add' ? 'Add connection' : 'Edit connection'}
+        <SidePanel title={editor.mode === 'add' ? 'Add outside tool' : 'Edit outside tool'} onClose={closeEditor}>
+          <form className="w5b-modal"
             noValidate
             onSubmit={event => {
               event.preventDefault();
               void save();
             }}
           >
-            <h3 className="w5b-card-title">{editor.mode === 'add' ? 'Add connection' : 'Edit connection'}</h3>
             <div className="w5b-field">
-              <label htmlFor="w5b-binding-slug">Profile slug</label>
-              <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} aria-describedby={editorErrors.profileSlug ? 'w5b-binding-slug-error' : undefined} />
-              {editorErrors.profileSlug && <p id="w5b-binding-slug-error" className="w5b-error" role="alert">{editorErrors.profileSlug}</p>}
-            </div>
-            <div className="w5b-field">
-              <label htmlFor="w5b-binding-name">Display name</label>
+              <label htmlFor="w5b-binding-name">Name</label>
               <input id="w5b-binding-name" className="w5b-input" value={editor.draft.displayName} onChange={event => setDraft({ displayName: event.target.value })} aria-invalid={Boolean(editorErrors.displayName)} aria-describedby={editorErrors.displayName ? 'w5b-binding-name-error' : undefined} />
               {editorErrors.displayName && <p id="w5b-binding-name-error" className="w5b-error" role="alert">{editorErrors.displayName}</p>}
             </div>
             <div className="w5b-field">
-              <label htmlFor="w5b-binding-url">MCP server URL</label>
+              <label htmlFor="w5b-binding-url">Server address</label>
               <input id="w5b-binding-url" className="w5b-input" type="url" placeholder="https://mcp.example.com/mcp" value={editor.draft.url} onChange={event => setDraft({ url: event.target.value })} aria-invalid={Boolean(editorErrors.url)} aria-describedby={editorErrors.url ? 'w5b-binding-url-error' : undefined} />
               {editorErrors.url && <p id="w5b-binding-url-error" className="w5b-error" role="alert">{editorErrors.url}</p>}
             </div>
             <div className="w5b-field">
-              <label htmlFor="w5b-binding-auth">Auth kind</label>
-              <select id="w5b-binding-auth" className="w5b-input" value={editor.draft.authKind} onChange={event => setDraft({ authKind: event.target.value as BindingDraft['authKind'] })}>
-                {BINDING_AUTH_KINDS.map(kind => (
-                  <option key={kind.id} value={kind.id}>
-                    {kind.label}
-                  </option>
-                ))}
-              </select>
+              <label htmlFor="w5b-binding-auth">Sign-in method</label>
+              <EditorSelect id="w5b-binding-auth" value={editor.draft.authKind} onValueChange={selected => setDraft({ authKind: selected as BindingDraft['authKind'] })}
+                options={[
+                  ...BINDING_AUTH_KINDS.map(kind => (
+                  { value: kind.id, label: kind.label }
+                )),
+                ]}
+              />
             </div>
-            <div className="w5b-field">
+            <p className="text-[0.8125rem] leading-[1.125rem] text-ds-dim">You can also use Console sign-in or a saved credential.</p>
+            <Disclosure openOnError open={editor.mode === 'add' || editor.draft.authKind === 'header_ref' || !!editorErrors.profileSlug || !!editorErrors.credentialRef || !!editor.draft.credentialRef} summary="For developers">
+              <div className="w5b-field">
+                {editor.mode === 'edit' && bindings.find(item => item.profileSlug === editor.draft.profileSlug)?.lastError && <p className="w5b-break">{bindings.find(item => item.profileSlug === editor.draft.profileSlug)?.lastError}</p>}
+              <label htmlFor="w5b-binding-slug">Address name</label>
+                <input id="w5b-binding-slug" className="w5b-input" value={editor.draft.profileSlug} disabled={editor.mode === 'edit'} onChange={event => setDraft({ profileSlug: event.target.value })} aria-invalid={Boolean(editorErrors.profileSlug)} aria-describedby={editorErrors.profileSlug ? 'w5b-binding-slug-error' : undefined} />
+                {editor.mode === 'edit' && <p className="w5b-muted">This name cannot be changed.</p>}
+                {editorErrors.profileSlug && <p id="w5b-binding-slug-error" className="w5b-error" role="alert">{editorErrors.profileSlug}</p>}
+              </div>
               <label htmlFor="w5b-binding-ref">Credential reference</label>
               <input id="w5b-binding-ref" className="w5b-input w5b-mono" placeholder="connect:profile/key" autoComplete="off" spellCheck={false} value={editor.draft.credentialRef} onChange={event => setDraft({ credentialRef: event.target.value })} aria-invalid={Boolean(editorErrors.credentialRef)} aria-describedby={editorErrors.credentialRef ? 'w5b-binding-ref-error' : undefined} />
               {editorErrors.credentialRef && <p id="w5b-binding-ref-error" className="w5b-error" role="alert">{editorErrors.credentialRef}</p>}
-            </div>
+            </Disclosure>
             {editorErrors.form && <p className="w5b-error" role="alert">{editorErrors.form}</p>}
             <div className="w5b-actions">
-              <button type="submit" className="w5b-button w5b-button-primary" disabled={saving}>
-                {saving ? 'Saving' : 'Save connection'}
-              </button>
-              <button type="button" className="w5b-button" onClick={closeEditor}>
-                Cancel
-              </button>
+              <Button type="button" onClick={closeEditor}>Cancel</Button>
+              <Button type="submit" variant="primary" disabled={saving}>{saving ? 'Saving' : 'Save'}</Button>
             </div>
           </form>
-        </div>
+        </SidePanel>
       )}
     </section>
+    </>
   );
 }

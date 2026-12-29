@@ -896,7 +896,7 @@ function resolveApprovalGovernedArgs(
     return {
       ok: false,
       rule: 'COPILOT_APPROVAL_UNPINNED',
-      message: 'Approval nodes in schema-locked Copilot drafts must bind governedArgs',
+      message: 'Approval nodes in schema-locked Assistant drafts must bind governedArgs',
     };
   }
   const first = candidates[0]!;
@@ -1142,7 +1142,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: 'Copilot draft must be a JSON object',
+      error: 'Assistant draft must be a JSON object',
       findings: [{ rule: 'COPILOT_SCHEMA', severity: 'error', path: '$', message: 'Flow definition must be an object' }],
     };
   }
@@ -1153,7 +1153,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: 'Copilot draft is not valid canonical JSON',
+      error: 'Assistant draft is not valid canonical JSON',
       findings: [{ rule: 'COPILOT_SCHEMA', severity: 'error', path: '$', message: 'Flow definition must be valid JSON' }],
     };
   }
@@ -1161,7 +1161,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: `Copilot draft exceeds ${MAX_COPILOT_CANDIDATE_BYTES} byte limit`,
+      error: `Assistant draft exceeds ${MAX_COPILOT_CANDIDATE_BYTES} byte limit`,
       findings: [{ rule: 'COPILOT_PAYLOAD_TOO_LARGE', severity: 'error', path: '$', message: 'Draft exceeds 256 KiB cap' }],
     };
   }
@@ -1170,7 +1170,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'raw_secrets_forbidden',
-      error: 'Copilot draft contained raw secret material and was rejected',
+      error: 'Assistant draft contained raw secret material and was rejected',
       findings: secretFindings.map(item => ({
         rule: 'R09_NO_RAW_SECRETS',
         severity: 'error',
@@ -1228,7 +1228,7 @@ export async function verifySchemaLockedCandidate(
         rule: 'COPILOT_CONSENT_POLICY_MODIFIED',
         severity: 'error',
         path: '$.tenant.consentPolicy',
-        message: 'Copilot draft must preserve the existing tenant consentPolicy unless explicitly instructed to change consent handling',
+        message: 'Assistant draft must preserve the existing tenant consentPolicy unless explicitly instructed to change consent handling',
       });
     }
   }
@@ -1240,7 +1240,7 @@ export async function verifySchemaLockedCandidate(
         rule: 'COPILOT_DEPTH_EXCEEDED',
         severity: 'error',
         path: exprPath,
-        message: 'Copilot draft exceeds maximum structural nesting depth (64)',
+        message: 'Assistant draft exceeds maximum structural nesting depth (64)',
       });
       return;
     }
@@ -1477,7 +1477,7 @@ export async function verifySchemaLockedCandidate(
             rule: 'COPILOT_APPROVAL_UNPINNED',
             severity: 'error',
             path,
-            message: 'Approval nodes in schema-locked Copilot drafts must pin governedTool and governedSchemaHash to a catalog tool',
+            message: 'Approval nodes in schema-locked Assistant drafts must pin governedTool and governedSchemaHash to a catalog tool',
           });
         } else {
           const entry = verifyCatalogPin(toolRes.value, hashRes.value, path);
@@ -1517,7 +1517,7 @@ export async function verifySchemaLockedCandidate(
           rule: 'COPILOT_EXTERNAL_SUBFLOW_BLOCKED',
           severity: 'error',
           path,
-          message: 'Copilot drafts may only embed inline subflow definitions so every inner node is schema-locked',
+          message: 'Assistant drafts may only embed inline subflow definitions so every inner node is schema-locked',
         });
       } else {
         if (typeof node.flowVersionId !== 'string' || !node.flowVersionId.trim()) {
@@ -1550,7 +1550,7 @@ export async function verifySchemaLockedCandidate(
         rule: 'COPILOT_DISALLOWED_NODE_TYPE',
         severity: 'error',
         path,
-        message: `Node type "${type}" is outside the schema-locked Copilot catalog allowlist`,
+        message: `Node type "${type}" is outside the schema-locked Assistant catalog allowlist`,
       });
     }
   }
@@ -1874,7 +1874,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: 'Copilot draft violated schema-locked tool catalog pinning',
+      error: 'Assistant draft violated schema-locked tool catalog pinning',
       findings: lockFindings,
     };
   }
@@ -1883,7 +1883,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: `Copilot draft failed flow validation: ${validation.findings.map(f => f.message).join('; ')}`,
+      error: `Assistant draft failed flow validation: ${validation.findings.map(f => f.message).join('; ')}`,
       findings: validation.findings,
     };
   }
@@ -1892,7 +1892,7 @@ export async function verifySchemaLockedCandidate(
     return {
       ok: false,
       code: 'copilot_validation_failed',
-      error: simulation.error ?? 'Copilot draft failed dry-run simulation',
+      error: simulation.error ?? 'Assistant draft failed dry-run simulation',
       findings: [
         ...(simulation.validation?.findings ?? []),
         {
@@ -2751,7 +2751,7 @@ function synthesizeDeterministicFlow(
     schema: 'archway.flows.definition.v1',
     slug,
     title,
-    description: `Drafted via schema-locked Copilot: ${titleFromPrompt(prompt)}`,
+    description: `Drafted via schema-locked Assistant: ${titleFromPrompt(prompt)}`,
     tenant: tenantBlock,
     ...(preservedErrorFlowSlug ? { errorFlowSlug: preservedErrorFlowSlug } : {}),
     trigger: triggerNode,
@@ -2808,7 +2808,7 @@ export async function generateSchemaLockedFlowDraft(
     return {
       ok: false,
       code: 'raw_secrets_forbidden',
-      error: 'Raw secrets are forbidden in Copilot prompts and flow context',
+      error: 'Raw secrets are forbidden in Assistant prompts and flow context',
     };
   }
 
@@ -2927,7 +2927,7 @@ export async function generateSchemaLockedFlowDraft(
       return { ok: false, code: 'copilot_provider_failed', error: provided.error };
     }
     candidate = provided.definition;
-    summary = provided.summary?.trim() || 'Generated schema-locked flow draft via Copilot provider.';
+    summary = provided.summary?.trim() || 'Generated schema-locked flow draft via Assistant provider.';
     mode = 'llm';
   } else {
     const generated = synthesizeDeterministicFlow(

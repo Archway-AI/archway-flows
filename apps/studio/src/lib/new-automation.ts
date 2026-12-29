@@ -33,11 +33,11 @@ export function blankAutomation(name: string, address: string, choice: string): 
 export type ImportPreview =
   | StudioFlowImportSuccessOrBlocked
   | { kind: 'native'; definition: StudioFlow }
-  /** `message` is for anyone. `detail` is what a developer needs to fix the file. */
+  /** Both the problem and its location are visible beside the input. */
   | { kind: 'error'; message: string; detail?: string };
 
-export const TOO_LARGE = 'This file is larger than 1 MB.';
-const NOT_AN_EXPORT = 'This is not an export from n8n or an Archway automation file.';
+export const TOO_LARGE = 'Choose a readable file no larger than 1 MiB.';
+export const NOT_AN_EXPORT = 'Use an n8n, Shopify Flow or Archway definition.';
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -52,7 +52,7 @@ function readExport(tab: 'n8n' | 'shopify', rawText: string, slug: string): Impo
     }
     const [first] = preview.errors;
     if (first?.code === 'INVALID_SLUG') return { kind: 'error', message: 'This address name cannot be used.', detail: first.message };
-    return { kind: 'error', message: NOT_AN_EXPORT, detail: first?.message };
+    return { kind: 'error', message: NOT_AN_EXPORT, detail: first?.message ?? 'No workflow was found in the file.' };
   }
   return { kind: 'error', message: NOT_AN_EXPORT };
 }
@@ -67,7 +67,7 @@ export function readImport(text: string, address: string): ImportPreview | null 
     // Steps under `nodes` are not enough. Only an n8n export says how they connect in an object.
     if (isN8nWorkflowDocument(parsed) && isObject(file?.connections)) return readExport('n8n', text, slug);
     if (file?.schema !== 'archway.flows.definition.v1') {
-      return file ? readExport('shopify', text, slug) : { kind: 'error', message: NOT_AN_EXPORT };
+      return file ? readExport('shopify', text, slug) : { kind: 'error', message: NOT_AN_EXPORT, detail: 'The file must contain a workflow object.' };
     }
     if (hasForbiddenKeys(parsed)) {
       return { kind: 'error', message: 'This file cannot be used.', detail: 'It contains a forbidden property key.' };
@@ -99,6 +99,13 @@ export function readImport(text: string, address: string): ImportPreview | null 
     }
     return { kind: 'native', definition };
   } catch (reason) {
-    return { kind: 'error', message: NOT_AN_EXPORT, detail: reason instanceof Error ? reason.message : undefined };
+    if (!(reason instanceof SyntaxError)) return { kind: 'error', message: NOT_AN_EXPORT };
+    // Never echo parser excerpts, which can contain credentials.
+    const position = /position (\d+)/i.exec(reason.message)?.[1];
+    const offset = position ? Number(position) : /end of JSON/i.test(reason.message) ? text.length : undefined;
+    const lines = offset === undefined ? null : text.slice(0, offset).split(/\r\n?|\n/);
+    const at = lines ? ` at line ${lines.length}, column ${lines.at(-1)!.length + 1}` : '';
+    const problem = offset === text.length ? 'The file ends before the JSON is complete' : 'Check the punctuation and quotes';
+    return { kind: 'error', message: 'Finish the JSON before importing.', detail: problem + at + '.' };
   }
 }

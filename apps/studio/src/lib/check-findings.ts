@@ -1,5 +1,7 @@
+import { controlIssues, pathsBlockedBySkip } from './control-issues';
 import type { FlowAuditFinding, FlowOverlapFinding, FlowValidationFinding } from '@archwayai/flows-config';
-import { findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
+import { isStepDisabled } from '../components/FlowNodeCard';
+import { canSkipStep, MARKED_OFF_WARNING, ROUTING_ADVICE, findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 import type { OverlapsResult, ServerAuditResult } from './insights-api';
 import { friendlyStepText } from './friendly-text';
@@ -291,6 +293,7 @@ function fromAudit(
       section: finding.severity === 'error' ? 'must-fix' : finding.severity === 'warning' ? 'worth-a-look' : 'suggestion',
       code: finding.code,
       ...(finding.nodeId ? { nodeId: finding.nodeId } : {}),
+      ...(!finding.nodeId ? { action: 'flow-settings' as const } : {}),
       message: finding.message,
       suggestion: finding.suggestion,
     });
@@ -354,6 +357,53 @@ export function sharedStartOverlaps(result: OverlapsResult | null, flowSlug: str
   return result ? result.overlaps.filter(overlap => overlap.flows.includes(flowSlug)) : [];
 }
 
+function declinedPaths(flow: StudioFlow): CheckFinding[] {
+  const findings: CheckFinding[] = [];
+  for (const approval of flow.nodes) {
+    if (approval.type !== 'approval') continue;
+    const paths = flow.edges.filter(edge => edge.from === approval.id && edge.port === 'rejected');
+    if (!paths.length) {
+      findings.push({
+        id: 'declined:' + approval.id, nodeId: approval.id, code: 'DECLINED_END', section: 'worth-a-look',
+        message: 'This path ends when the request is declined.',
+        suggestion: 'Add a step if the team needs to follow up.',
+      });
+    }
+    for (const path of paths) {
+      const target = flow.nodes.find(node => node.id === path.to);
+      if (!target || target.title || target.name || findings.some(item => item.nodeId === target.id)) continue;
+      findings.push({
+        id: 'name:' + target.id, nodeId: target.id, code: 'NAME_STEP', section: 'suggestion',
+        message: 'Name the step that follows a decline.',
+        suggestion: 'Runs are easier to read',
+      });
+    }
+  }
+  return findings;
+}
+
+function controlFindings(flow: StudioFlow): CheckFinding[] {
+  const blocked = pathsBlockedBySkip(flow);
+  const findings: CheckFinding[] = [];
+  function visit(node: StudioNode, topId: string, parentSkipped: boolean, depth: number) {
+    if (depth > 8) return;
+    const skipped = parentSkipped || readRunMode(node) === 'draft';
+    for (const issue of controlIssues(node, blocked.has(topId), skipped)) {
+      findings.push({
+        id: `control:${findings.length}:${issue.code}`, nodeId: topId,
+        code: issue.code, message: issue.message,
+        section: issue.advisory ? 'worth-a-look' : 'must-fix',
+        suggestion: issue.advisory ? 'Correct the settings before enabling this path.' : 'Correct the step settings before publishing.',
+      });
+    }
+    for (const list of childNodeLists(node)) {
+      for (const child of list) visit(child, topId, skipped, depth + 1);
+    }
+  }
+  for (const node of flow.nodes) visit(node, node.id, false, 0);
+  return findings;
+}
+
 export function buildCheckReport(input: CheckInput): CheckReport {
   const auditList = input.audit && input.audit !== 'unavailable' ? input.audit.findings : [];
   const sameStart = fromOverlaps(input.overlaps ?? [], input.flow.slug);
@@ -363,12 +413,22 @@ export function buildCheckReport(input: CheckInput): CheckReport {
   const unfinished = new Set(Object.keys(pendingErrors).map(nodeId => selectableStepId(input.flow, nodeId)));
   const local = state === 'ready' && input.validation ? fromValidation(input.flow, input.validation, unfinished) : [];
   const pending = fromPendingInspectorErrors(input.flow, pendingErrors);
-  const flowWarnings = [...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow)];
+  const markedOff: CheckFinding[] = input.flow.nodes.filter(isStepDisabled).map(node => ({
+    id: `marked-off:${node.id}`,
+    section: 'worth-a-look',
+    code: 'MARKED_OFF',
+    nodeId: node.id,
+    message: MARKED_OFF_WARNING,
+    suggestion: canSkipStep(input.flow, node) ? 'Open the step and choose “Skip this step”.' : ROUTING_ADVICE,
+  }));
+  const flowWarnings = [...markedOff, ...directMessageWarnings(input.flow), ...skippedStepWarnings(input.flow)];
   const all = [
+    ...controlFindings(input.flow),
     ...pending,
     ...local,
     ...rawSecretFindings(input.rawSecretPaths ?? []),
     ...flowWarnings,
+    ...(state === 'ready' ? declinedPaths(input.flow) : []),
     ...fromAudit(auditList, localKeys(input.validation), unfinished),
   ];
   const friendly = all.map(finding => ({
@@ -398,6 +458,7 @@ export function checkButtonView(report: CheckReport): { readonly label: string; 
   if (report.state === 'failed') return { label: 'Check did not run', tone: 'unknown' };
   if (report.state === 'not-run') return { label: 'Check', tone: 'unknown' };
   if (report.problemCount === 0) return { label: 'No problems', tone: 'ok' };
+  if (!report.mustFix.length) return { label: `${report.problemCount} thing${report.problemCount === 1 ? '' : 's'} to look at`, tone: 'warn' };
   const label = `${report.problemCount} problem${report.problemCount === 1 ? '' : 's'}`;
   return { label, tone: report.mustFix.length > 0 ? 'error' : 'warn' };
 }

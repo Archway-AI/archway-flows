@@ -4,15 +4,15 @@ export type BindingAuthKind = 'console_oauth' | 'connect_managed' | 'header_ref'
 export type BindingStatus = 'connected' | 'degraded' | 'unreachable' | 'unauthorized' | 'unknown';
 
 export const BINDING_AUTH_KINDS: ReadonlyArray<{ id: BindingAuthKind; label: string }> = [
-  { id: 'console_oauth', label: 'Console OAuth' },
-  { id: 'connect_managed', label: 'Connect managed' },
-  { id: 'header_ref', label: 'Header reference' },
+  { id: 'console_oauth', label: 'Console sign-in' },
+  { id: 'connect_managed', label: 'Managed in Connected accounts' },
+  { id: 'header_ref', label: 'Saved credential' },
 ];
 
 export const BINDING_STATUS_LABELS: Record<BindingStatus, string> = {
   connected: 'Connected',
-  degraded: 'Degraded',
-  unreachable: 'Unreachable',
+  degraded: 'Limited access',
+  unreachable: 'Server unreachable',
   unauthorized: 'Unauthorized',
   unknown: 'Not tested',
 };
@@ -59,7 +59,7 @@ export function applyTestResult(binding: ConnectBinding, result: BindingTestResu
   };
 }
 
-export const emptyBindingDraft = (): BindingDraft => ({ profileSlug: '', displayName: '', url: '', authKind: 'console_oauth', credentialRef: '' });
+export const emptyBindingDraft = (): BindingDraft => ({ profileSlug: '', displayName: '', url: '', authKind: 'connect_managed', credentialRef: '' });
 
 export const draftFromBinding = (binding: ConnectBinding): BindingDraft => ({
   profileSlug: binding.profileSlug,
@@ -84,7 +84,7 @@ export function validateBindingDraft(draft: BindingDraft): Record<string, string
     if (url.protocol !== 'https:') errors.url = 'URL must use HTTPS';
     else if (url.username || url.password || url.search || url.hash) errors.url = 'URL must not contain credentials, query or fragment';
   } catch {
-    errors.url = 'Enter a valid HTTPS URL';
+    errors.url = 'Enter an address starting with https://.';
   }
   if (!BINDING_AUTH_KINDS.some(kind => kind.id === draft.authKind)) errors.authKind = 'Choose an auth kind';
   const ref = draft.credentialRef.trim();

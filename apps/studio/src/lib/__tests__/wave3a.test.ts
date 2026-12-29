@@ -808,3 +808,31 @@ describe('Wave 3A Studio: unified import helper (n8n v2, Shopify Flow, OpenAPI C
     expect(deepImport.ok).toBe(false);
   });
 });
+
+it('shows an unsupported imported step as a placeholder even when the importer emits a plain noop', () => {
+  const preview = previewStudioImport({ tab: 'n8n', rawText: JSON.stringify({
+    name: 'Inventory review',
+    nodes: [
+      { id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+      { id: '2', name: 'Check availability', type: 'n8n-nodes-base.unknownExample', typeVersion: 1, position: [300, 0], parameters: {} },
+    ],
+    connections: { Start: { main: [[{ node: 'Check availability', type: 'main', index: 0 }]] } },
+  }) });
+  if (preview.kind !== 'flow' || !preview.ok) throw new Error('Expected an importable draft');
+  expect(preview.graph?.nodes.find(node => node.label === 'Check availability')?.role).toBe('placeholder');
+  expect(preview.placeholderWarnings.map(item => item.title)).toEqual(['Check availability']);
+});
+
+it('keeps the configured choices when testing a select field', () => {
+  const fields = extractFormFieldSpecs({ id: 'start', type: 'form', fields: [
+    { type: 'select', name: 'issue', options: ['Broken', 'Other'] },
+  ] });
+  expect(fields[0]).toMatchObject({ options: ['Broken', 'Other'] });
+});
+
+it('keeps multiline fields when preparing a form test', () => {
+  const fields = extractFormFieldSpecs({ id: 'start', type: 'form', fields: [
+    { type: 'textarea', name: 'details' },
+  ] });
+  expect(fields[0]).toMatchObject({ type: 'string', multiline: true });
+});

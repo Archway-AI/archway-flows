@@ -223,6 +223,7 @@ test('schema-lock red-team: blocks approval governedTool bypass, container smugg
   });
   assert.equal(secretPrompt.ok, false);
   if (!secretPrompt.ok) assert.equal(secretPrompt.code, 'raw_secrets_forbidden');
+  if (!secretPrompt.ok) assert.match(secretPrompt.error, /Assistant prompts/);
 
   const approvalBypass = await generateSchemaLockedFlowDraft(
     { prompt: 'Require approval before calling unlisted tool' },

@@ -1,5 +1,8 @@
 'use client';
 
+import { ConnectConnectorIcon } from '@archwayai/ui/connect';
+import { currencyPlaces, decimalAmount } from '../lib/money';
+
 import { AppIcon, type AppSlug } from '@archwayai/ui/frame';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import type { FlowDirection } from '../lib/edge-layout';
@@ -15,7 +18,7 @@ import {
   CopyMinus,
   Filter,
   Gauge,
-  GitBranch,
+  ShoppingBag,
   GitCompare,
   Globe,
   Mail,
@@ -41,6 +44,7 @@ type FlowNodeViewData = Record<string, unknown> & {
   kind: string;
   ports: string[];
   isTerminal?: boolean;
+  pendingChannel?: boolean;
   errorCount?: number;
   warningCount?: number;
   runStatus?: string;
@@ -322,8 +326,9 @@ const OPERATOR_WORDS: Record<string, string> = {
   contains: 'contains',
 };
 
-function formatConditionValue(value: unknown, cents = false): string | undefined {
-  if (typeof value === 'number') return cents ? (value / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) : String(value);
+function formatConditionValue(value: unknown, places?: number): string | undefined {
+  if (typeof value === 'number') return places !== undefined && Number.isSafeInteger(value)
+    ? Number(decimalAmount(value, places)).toLocaleString('en-US', { maximumFractionDigits: places }) : String(value);
   if (typeof value === 'boolean') return String(value);
   if (typeof value === 'string' && value.trim()) return /^[a-z0-9_]+$/.test(value) ? value.replaceAll('_', ' ') : value.trim();
   return undefined;
@@ -346,14 +351,15 @@ export function describeCondition(condition: unknown): string | undefined {
   const rawField = lastPathSegment(rec.path);
   if (!rawField) return undefined;
   const cents = / cents$/.test(rawField);
-  const field = cents ? rawField.replace(/ cents$/, '') : rawField;
+  const places = cents ? currencyPlaces(rec.currency ?? 'USD') : undefined;
+  const field = places !== undefined ? rawField.replace(/ cents$/, '') : rawField;
   if (op === 'exists') return rec.value === false ? `${field} is not set` : `${field} is set`;
   const words = OPERATOR_WORDS[op];
   if (!words) return undefined;
   const value =
     op === 'in' && Array.isArray(rec.values)
-      ? rec.values.map(entry => formatConditionValue(entry, cents)).filter(Boolean).join(', ') || undefined
-      : formatConditionValue(rec.value, cents);
+      ? rec.values.map(entry => formatConditionValue(entry, places)).filter(Boolean).join(', ') || undefined
+      : formatConditionValue(rec.value, places);
   if (!value) return undefined;
   if (op === 'in' && Array.isArray(rec.values) && rec.values.length === 1) return `${field} is ${value}`;
   return `${field} ${words} ${value}`;
@@ -433,10 +439,17 @@ export interface StepWords {
   readonly subtitle: string;
 }
 
-export function describeFlowStep(kind: string, def: Record<string, unknown>, isTerminal = true): StepWords {
+export function describeFlowStep(kind: string, def: Record<string, unknown>, isTerminal = true, pendingChannel = false): StepWords {
   const visual = classifyFlowStep(kind, def, isTerminal);
   const explicit = [def.title, def.name].find(value => typeof value === 'string' && value.trim()) as string | undefined;
   const title = explicit ? explicit.trim() : buildFallbackTitle(kind, def, visual);
+  if (pendingChannel && visual.subtitle === 'Slack') {
+    const channel = def.args && typeof def.args === 'object' && 'channel' in def.args ? def.args.channel : undefined;
+    return {
+      title: !explicit && title === 'Post message' ? 'Post to the team' : title,
+      subtitle: typeof channel === 'string' && channel.trim() ? 'Slack, confirm channel' : 'Slack, no channel yet',
+    };
+  }
   return { title, subtitle: visual.subtitle };
 }
 
@@ -479,6 +492,10 @@ const CANCELED_STATUSES = new Set(['cancelled', 'canceled']);
 const KNOWN_STATUSES = new Set(['failed', 'running', 'succeeded', 'skipped', ...WAITING_STATUSES, ...CANCELED_STATUSES]);
 
 function resolveRunModeState(runMode: unknown, nodeType: string | undefined): StepState | undefined {
+  if (nodeType === 'parallel') return undefined;
+  if (nodeType === 'merge' && (runMode === 'draft' || runMode === 'manual')) {
+    return { kind: 'run-mode', label: 'Runs at parallel joins', tone: 'warning' };
+  }
   if (runMode === 'manual') return { kind: 'run-mode', label: 'Asks first', tone: 'warning' };
   if (runMode === 'draft' && !(nodeType !== undefined && CHECK_TYPES.has(nodeType))) return { kind: 'run-mode', label: 'Skipped', tone: 'subtle' };
   return undefined;
@@ -493,11 +510,12 @@ export function resolveStepState(input: StepStateInput): StepState | undefined {
   if (input.runStatus === 'running') return { kind: 'running', label: 'Running', tone: 'brand' };
   const errors = input.errorCount ?? 0;
   const problems = errors + (input.warningCount ?? 0);
+  if (problems && !errors) return { kind: 'problem', label: `${problems} to check`, tone: 'warning' };
   if (problems > 0) {
     return { kind: 'problem', label: `${problems} ${problems === 1 ? 'problem' : 'problems'}`, tone: errors > 0 ? 'danger' : 'warning' };
   }
   if (input.versionChanged) return { kind: 'changed', label: 'Changed', tone: 'accent' };
-  if (input.disabled) return { kind: 'off', label: 'Off', tone: 'neutral' };
+  if (input.disabled) return { kind: 'off', label: 'Still runs', tone: 'warning' };
   if (input.diffKind && input.diffKind !== 'unchanged') {
     return { kind: 'diff', label: formatDiffKindLabel(input.diffKind), tone: input.diffKind === 'status_changed' || input.diffKind === 'error_changed' ? 'danger' : 'warning' };
   }
@@ -586,10 +604,10 @@ function ChannelIcon({ channel }: { channel: MessageChannel }) {
   return <Mail {...props} />;
 }
 
-function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: string }) {
+export function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: string }) {
   switch (visual.shape) {
     case 'start':
-      return <Play size={30} aria-hidden="true" />;
+      return visual.subtitle === 'Commerce' ? <ShoppingBag size={30} aria-hidden /> : <Play size={30} aria-hidden="true" />;
     case 'check':
       return (
         <>
@@ -597,7 +615,10 @@ function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: 
             <polygon className="studio-check-ring" points={HEXAGON_RING_POINTS} />
             <polygon className="studio-check-shape" points={HEXAGON_POINTS} />
           </svg>
-          <GitBranch className="studio-step-glyph" size={28} aria-hidden="true" />
+          <svg className="studio-step-glyph" width="28" height="28" viewBox="0 0 28 28" fill="currentColor" aria-hidden="true">
+            <path d="M6 14 21 6M6 14l15 8" stroke="currentColor" strokeWidth="2" />
+            <circle cx="6" cy="14" r="3" /><circle cx="21" cy="6" r="3" /><circle cx="21" cy="22" r="3" />
+          </svg>
         </>
       );
     case 'wait':
@@ -626,6 +647,9 @@ function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: 
           </span>
         );
       }
+      if (visual.serviceMark === 'Sl' && visual.subtitle === 'Slack') {
+        return <ConnectConnectorIcon slug="slack" category="external_mcp" />;
+      }
       if (visual.serviceMark) {
         return (
           <span className="studio-step-service-mark" aria-hidden="true">
@@ -635,6 +659,18 @@ function StepIcon({ visual, nodeType }: { visual: ResolvedStepVisual; nodeType: 
       }
       return <BuiltInIcon nodeType={nodeType} />;
   }
+}
+
+export function StepStatePill({ state, detail = [], diffKind }: { state: StepState; detail?: string[]; diffKind?: string | undefined }) {
+  return (
+    <span
+      className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
+      title={detail.length ? `${state.label}, ${detail.join(', ')}` : state.label}
+    >
+      <StatePillIcon state={state} />
+      <span>{state.label}</span>
+    </span>
+  );
 }
 
 function StatePillIcon({ state }: { state: StepState }) {
@@ -656,7 +692,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const isDisabled = isStepDisabled(def);
   const nodeType = String(def.type ?? data.kind);
   const visual = classifyFlowStep(data.kind, def, data.isTerminal ?? true);
-  const words = describeFlowStep(data.kind, def, data.isTerminal ?? true);
+  const words = describeFlowStep(data.kind, def, data.isTerminal ?? true, data.pendingChannel);
 
   const diffKind = data.diffKind && data.diffKind !== 'unchanged' ? data.diffKind : undefined;
   const diffClass = diffKind ? ` is-diff-diverged is-diff-${diffKind}` : '';
@@ -691,16 +727,7 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
   const serviceClass = visual.serviceMark ? ' has-service-mark' : '';
   const appClass = visual.appSlug && !visual.channel ? ' has-app-icon' : '';
   const detail = buildStepDetail({ durationMs: data.durationMs, pinned: data.pinned && state?.kind !== 'pinned', receiptId: data.receiptId });
-  const pillAfterWord = down && visual.shape === 'end';
-  const pill = state ? (
-    <span
-      className={`studio-step-state-pill is-${state.kind} is-tone-${state.tone}${state.kind === 'diff' ? ` studio-node-diff-badge is-${diffKind}` : ''}`}
-      title={detail.length ? `${state.label}, ${detail.join(', ')}` : state.label}
-    >
-      <StatePillIcon state={state} />
-      <span>{state.label}</span>
-    </span>
-  ) : null;
+  const pill = state ? <StepStatePill state={state} detail={detail} diffKind={diffKind} /> : null;
   const nodeTitle = [words.title, words.subtitle, state?.label, ...detail].filter(Boolean).join(', ');
 
   return (
@@ -723,11 +750,11 @@ export function FlowNodeCard({ id, data, selected }: NodeProps<Node<FlowNodeView
         <StepIcon visual={visual} nodeType={nodeType} />
       </div>
 
-      {!pillAfterWord && pill}
+      {!down && pill}
 
       <div className={`studio-step-words ${down ? 'is-ttb' : 'is-ltr'}`} title={words.title}>
         <div className="studio-step-title">{words.title}</div>
-        {pillAfterWord && pill}
+        {down && pill}
         {words.subtitle && <div className="studio-step-subtitle">{words.subtitle}</div>}
         <StepWordLines
           shape={visual.shape}

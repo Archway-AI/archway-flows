@@ -13,7 +13,7 @@ export default async function Page() {
   }
   const runtime = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page">Loading runs</div>}>
+    <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading runs</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
       <RunsPage apiEnabled={runtime.apiEnabled} actionLedgerUrl={runtime.actionLedgerUrl} />
     </Suspense>
   );

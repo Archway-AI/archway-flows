@@ -1,13 +1,17 @@
 'use client';
 
+import { Button } from '@archwayai/ui/ui';
+
 import { useEffect, useRef } from 'react';
 import { LEAVE_CHOICES, type LeaveChoice, type LeaveGuardState } from '../lib/workspace-guards';
 
 export function LeaveDialog({
   state,
+  draftLabel,
   onChoose,
 }: {
   state: LeaveGuardState;
+  draftLabel?: string;
   onChoose: (choice: LeaveChoice) => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -53,7 +57,7 @@ export function LeaveDialog({
           <h2 id="studio-leave-title">You have unsaved changes</h2>
         </div>
         <div className="studio-modal-body">
-          <p id="studio-leave-text">Leaving this page now would lose them. Save a draft first, or choose what to do.</p>
+          <p id="studio-leave-text">Your {draftLabel?.split(' · ')[0]?.toLowerCase() || 'draft'} is not saved. Leaving this page now would lose your changes.</p>
           {state.error && (
             <p className="studio-test-error" role="alert">
               {state.error}
@@ -62,16 +66,16 @@ export function LeaveDialog({
         </div>
         <div className="studio-modal-footer studio-leave-actions">
           {LEAVE_CHOICES.map(choice => (
-            <button
+            <Button
               key={choice.id}
               ref={choice.id === 'stay' ? stayRef : undefined}
               type="button"
-              className={choice.id === 'save' ? 'studio-button studio-primary' : 'studio-button'}
+              variant={choice.id === 'save' ? 'primary' : choice.id === 'leave' ? 'danger' : 'secondary'}
               disabled={state.saving}
               onClick={() => onChoose(choice.id)}
             >
               {choice.id === 'save' && state.saving ? 'Saving…' : choice.label}
-            </button>
+            </Button>
           ))}
         </div>
       </div>
