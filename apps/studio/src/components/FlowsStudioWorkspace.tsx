@@ -604,7 +604,6 @@ export function FlowsStudioWorkspace({
     );
     serverPinsRef.current = adopted.serverPins;
     pinIdentityLedgerRef.current = adopted.ledger;
-    // Only a confirmed save supersedes an earlier publication that failed to reload.
     setPendingVersion(null);
   }, [dataSource]);
   const syncBaselinePinsToServer = useCallback(() => {
