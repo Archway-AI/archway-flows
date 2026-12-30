@@ -4,7 +4,8 @@ import { TriangleAlert } from 'lucide-react';
 import { SlowRetry } from './SlowRetry';
 import { EditorSelect } from './EditorSelect';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { StudioSessionContext } from '../lib/studio-session';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BINDING_AUTH_KINDS,
   BINDING_STATUS_LABELS,
@@ -47,7 +48,8 @@ function formatTested(iso: string | undefined): string | null {
 }
 
 export function ConnectBindingCards({ beforeTools, client, initialBindings, initialEditor }: ConnectBindingCardsProps) {
-  const api = useMemo(() => client ?? createWave5bClient(), [client]);
+  const session = useContext(StudioSessionContext);
+  const api = useMemo(() => client ?? session?.bindings ?? createWave5bClient(), [client, session]);
   const [bindings, setBindings] = useState<ConnectBinding[]>(initialBindings ?? []);
   const [loading, setLoading] = useState(!initialBindings);
   const [saveFailure, setSaveFailure] = useState('');

@@ -174,10 +174,11 @@ export class LocalDiskBlobStore implements BlobStorePort {
     const handle = await open(
       tmpPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      0o640,
+      0o600,
     );
     try {
       await handle.writeFile(bytes);
+      if (process.platform !== 'win32') await handle.chmod(0o640);
       await handle.sync();
     } catch (error) {
       await handle.close().catch(() => {});

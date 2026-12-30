@@ -37,9 +37,9 @@ export function useReplayVersion(source: StudioDataSource, run?: StudioRun) {
   return { ...current, name, loading: Boolean(id && slug && source.listVersions && !current) };
 }
 
-export function ReplayDialog({ run, node, snapshot, blocked, reason, busy, uncertain, problem, onCancel, onConfirm, returnTo }: {
+export function ReplayDialog({ run, node, snapshot, blocked, reason, busy, uncertain, retrying, problem, onCancel, onConfirm, returnTo }: {
   run: StudioRun; node: string; snapshot: ReturnType<typeof useReplayVersion>;
-  blocked?: readonly string[]; reason?: string; busy: boolean; uncertain?: boolean; problem?: string;
+  blocked?: readonly string[]; reason?: string; busy: boolean; uncertain?: boolean; retrying?: boolean; problem?: string;
   onCancel: () => void; onConfirm: () => void; returnTo?: () => HTMLElement | null;
 }) {
   const { version, live, name, loading } = snapshot;
@@ -99,6 +99,7 @@ export function ReplayDialog({ run, node, snapshot, blocked, reason, busy, uncer
           version ? `This uses version ${version.version}, the one this run started on.${live && live !== version.version ? ` Version ${live} is live now.` : ''}`
           : 'This uses the version this run started on. Its number and full step list are unavailable. Check what already happened.'}</DialogDescription>
       </DialogHeader>
+      {retrying && !blocked && !refused && <p>If the earlier request went through, you’ll see its result. Otherwise, the run will start now.</p>}
       {uncertain && <p role="alert">{UNCERTAIN_REPLAY}</p>}
       {blocked ? <>
         <p className="text-ds-danger" role="alert">{blocked.length ? blocked.map(name).join(', ') : 'These steps'} could repeat an email, a refund or another real action. Check what already happened before you go on.</p>
@@ -118,7 +119,7 @@ export function ReplayDialog({ run, node, snapshot, blocked, reason, busy, uncer
       <DialogFooter>
         <Button ref={cancel} disabled={busy} onClick={onCancel}>Cancel</Button>
         <Button variant={refused ? 'secondary' : blocked ? 'danger' : 'primary'} disabled={loading || refused} aria-disabled={held}
-          onClick={() => { if (!held) onConfirm(); }}>{blocked ? 'Run again anyway' : 'Run again'}</Button>
+          onClick={() => { if (!held) onConfirm(); }}>{blocked ? 'Run again anyway' : retrying ? 'Retry this request' : 'Run again'}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;

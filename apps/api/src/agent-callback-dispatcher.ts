@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import { sha256Hex } from '@archwayai/flows-config';
+import { scanRawSecrets, sha256Hex } from '@archwayai/flows-config';
 import { withOrgTx } from '@archwayai/flows-db';
 import { recordAuditEvent } from './governance.js';
 import {
@@ -355,6 +355,21 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
   const dedupeTtlInterval = (event: AgentCallbackEvent): string =>
     event === 'run.waiting_approval' ? '30 days' : '48 hours';
 
+  type CallbackFailure = Pick<AgentCallbackOutboxItem, 'run_record_id' | 'delivery_id' | 'event' | 'attempts'>;
+  const recordFailuresInTx = async (client: PoolClient, orgId: string, failures: readonly CallbackFailure[]) => {
+    if (failures.length === 0) return;
+    const metadata = failures.map(({ delivery_id, event, attempts }) => {
+      const entry = { delivery_id, event, attempts };
+      return JSON.stringify(scanRawSecrets(entry).length === 0 ? entry : {});
+    });
+    await client.query(
+      `INSERT INTO fl_audit_log (id,org_id,actor_id,actor_role,action,resource_type,resource_id,summary,metadata_json)
+       SELECT gen_random_uuid()::text,$1,'agent-callback-dispatcher','system','agent_callback.failed','run',
+              item.run_id,'Agent callback delivery failed',item.metadata
+         FROM UNNEST($2::text[],$3::jsonb[]) AS item(run_id,metadata)`,
+      [orgId, failures.map(item => item.run_record_id), metadata],
+    );
+  };
   const purgeExpiredOutboxInTx = async (client: PoolClient, orgId: string, atSec: number): Promise<void> => {
     const expired = await client.query<{ key: string; value_json: unknown }>(
       `DELETE FROM fl_state_kv
@@ -390,14 +405,16 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
       ttls.push(dedupeTtlInterval(parsed.event));
     }
     if (dedupeKeys.length > 0) {
-      await client.query(
+      const inserted = await client.query<{ metadata_json: CallbackFailure }>(
         `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)
          SELECT $1,$2,u.dedupe_key,u.metadata_json,to_timestamp($3::double precision),clock_timestamp() + u.ttl::interval
          FROM UNNEST($4::text[],$5::jsonb[],$6::text[]) WITH ORDINALITY AS u(dedupe_key,metadata_json,ttl,ord)
          ORDER BY u.ord
-         ON CONFLICT (org_id,scope,dedupe_key) DO NOTHING`,
+         ON CONFLICT (org_id,scope,dedupe_key) DO NOTHING
+         RETURNING metadata_json`,
         [orgId, AGENT_CALLBACK_DEDUPE_SCOPE, atSec, dedupeKeys, metadataJsons, ttls],
       );
+      await recordFailuresInTx(client, orgId, inserted.rows.map(row => row.metadata_json));
     }
     lastOutboxPurgeSec.set(orgId, atSec);
   };
@@ -510,7 +527,9 @@ export function createAgentCallbackDispatcher(opts: AgentCallbackDispatcherOptio
        ON CONFLICT (org_id,scope,dedupe_key) DO NOTHING`,
       [orgId, AGENT_CALLBACK_DEDUPE_SCOPE, item.dedupe_key, JSON.stringify({ ...dedupeMeta, run_record_id: item.run_record_id, delivery_id: item.delivery_id }), atSec, dedupeTtlInterval(item.event)],
     );
-    if (insertedDedupe.rowCount === 1 && typeof dedupeMeta.payload_sha256 === 'string') {
+    if (insertedDedupe.rowCount === 1 && dedupeMeta.failed === true) {
+      await recordFailuresInTx(client, orgId, [item]);
+    } else if (insertedDedupe.rowCount === 1 && typeof dedupeMeta.payload_sha256 === 'string') {
       await recordAuditEvent(client, {
         orgId,
         actorId: 'agent-callback-dispatcher',

@@ -134,6 +134,23 @@ else
 fi
 
 if [ -n "$BLOB_DIR" ]; then
+  tar_blobs() {
+    # Both writers stage .<pid>-<suffix>.tmp. The API uses 16 hex digits,
+    # the worker a decimal u64. Tar globs cannot match just those names.
+    staging='\./[^/]+/\.[1-9][0-9]*-([0-9a-f]{16}|0|[1-9][0-9]{0,19})\.tmp'
+    archive_rc=0
+    (
+      (cd "$BLOB_DIR" && LC_ALL=C find . -regextype posix-extended \
+        ! \( -regex "$staging" -type f \) -print0) && : > "$STAGE_DIR/.blobs-listed"
+    ) | tar -czf "$1" -C "$BLOB_DIR" --no-recursion --null -T - || archive_rc=$?
+    if [ ! -f "$STAGE_DIR/.blobs-listed" ]; then
+      echo "backup: failed to list the blob directory" >&2
+      return 2
+    fi
+    rm -f "$STAGE_DIR/.blobs-listed" || return 2
+    return "$archive_rc"
+  }
+
   archive_blobs() {
     attempt="$1"
     if [ -n "$AGE_RECIPIENT" ]; then
@@ -142,7 +159,7 @@ if [ -n "$BLOB_DIR" ]; then
       age_rc=0
       (
         tar_rc=0
-        tar -czf - -C "$BLOB_DIR" . || tar_rc=$?
+        tar_blobs - || tar_rc=$?
         printf '%s' "$tar_rc" > "$TAR_RC_FILE"
       ) | age -r "$AGE_RECIPIENT" -o "$BLOB_OUT" || age_rc=$?
       tar_rc="$(cat "$TAR_RC_FILE" 2>/dev/null || echo 2)"
@@ -158,7 +175,7 @@ if [ -n "$BLOB_DIR" ]; then
     else
       BLOB_OUT="$STAGE_DIR/blobs-$STAMP.tar.gz"
       tar_rc=0
-      tar -czf "$BLOB_OUT" -C "$BLOB_DIR" . || tar_rc=$?
+      tar_blobs "$BLOB_OUT" || tar_rc=$?
       case "$tar_rc" in
         0|1) ;;
         *) return 2 ;;

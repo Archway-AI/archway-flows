@@ -27,6 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useFlowsFrame } from './FlowsAppFrame';
 import { buildActionLedgerUrl, FlowsApiError } from '../lib/api-client';
 import {
   computeRunDiff,
@@ -39,8 +40,11 @@ import {
 import {
   UNCERTAIN_REPLAY,
   confirmOverrideReplay,
+  createReplayAttempt,
+  replayMessage,
   requestNodeReplay,
   type PendingReplayOverride,
+  type ReplayAttemptOutcome,
 } from '../lib/run-replay';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
@@ -223,19 +227,19 @@ export function RunInspector({
   const [streamEpoch, setStreamEpoch] = useState(0);
   const [pinning, setPinning] = useState(false);
   const [pinNotice, setPinNotice] = useState('');
+  const scope = useFlowsFrame()?.replayScope;
+  const replay = useMemo(() => createReplayAttempt(dataSource, scope), [dataSource, flowSlug, runId, scope]);
   const [replayingStepKey, setReplayingStepKey] = useState<string | null>(null);
-  const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string } | null>(null);
+  const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string; uncertainNode?: string } | null>(null);
   const [stepsFailed, setStepsFailed] = useState(false);
   const [error, setError] = useState('');
+  const [confirmation, setConfirmation] = useState<{ run: string; node: string; key: string; retryKey?: string }>();
   const [pendingOverride, setPendingOverride] = useState<PendingReplayOverride | null>(null);
   const [revision, setRevision] = useState(0);
 
   const replayingRef = useRef(false);
   replayingRef.current = replayingStepKey !== null;
-  const activeRunIdRef = useRef(runId);
-  activeRunIdRef.current = runId;
-  const activeFlowSlugRef = useRef(flowSlug);
-  activeFlowSlugRef.current = flowSlug;
+  const activeReplayRef = useRef<typeof replay | null>(replay);
   const onRunChangeRef = useRef(onRunChange);
   const onStepsLoadedRef = useRef(onStepsLoaded);
   const onDiffChangeRef = useRef(onDiffChange);
@@ -259,8 +263,21 @@ export function RunInspector({
     setCompareSteps([]);
     setCompareError('');
     setExpandedDiffNodes(new Set());
-    setReplayNotice(null);
   }, [flowSlug]);
+
+  useEffect(() => { setReplayNotice(null); }, [dataSource, flowSlug, scope]);
+
+  useEffect(() => {
+    activeReplayRef.current = replay;
+    setConfirmation(undefined);
+    setPendingOverride(null);
+    // The workspace selects the replayed run immediately. Show its receipt there,
+    // without a link to itself, and clear it on any other selection.
+    setReplayNotice(previous => previous?.newRunId && previous.newRunId === runId
+      ? { message: previous.message } : null);
+    setReplayingStepKey(null);
+    return () => { activeReplayRef.current = null; };
+  }, [replay, runId]);
 
   useEffect(() => {
     if (compareRunId && compareRunId === runId) {
@@ -589,77 +606,54 @@ export function RunInspector({
       ? buildActionLedgerUrl(actionLedgerUrl, step.actionId)
       : null;
 
-  const [confirmation, setConfirmation] = useState<{ run: string; node: string; key: string }>();
   const failedStep = steps.findLast(item => item.status === 'failed' || item.status === 'timed_out');
   const replaying = replayingStepKey !== null;
+  // Keep the key shown to the operator through the confirmation dialog,
+  // even if a late reply in the previous view clears tab storage.
+  const retryKey = useMemo(() => canReplay && isRecordedRun && runId && step && !replaying
+    ? replay.pendingKey(runId, step.nodeId)
+    : undefined, [canReplay, isRecordedRun, runId, step, replay, replaying]);
+  const replayLabel = retryKey ? 'Retry this request' : 'Run again from here';
 
-  function refreshAfterLostReply() {
-    setReplayNotice({ message: UNCERTAIN_REPLAY });
-    setRevision(value => value + 1);
-  }
-
-  async function initiateReplay(fromNodeId: string, rowKey: string) {
-    if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replayingRef.current) return;
-    const targetRunId = runId;
-    const targetFlowSlug = flowSlug;
+  async function submitReplay(rowKey: string, node: string, submit: () => Promise<ReplayAttemptOutcome>) {
     replayingRef.current = true;
     setError('');
     setReplayNotice(null);
     setReplayingStepKey(rowKey);
     try {
-      const outcome = await requestNodeReplay(dataSource, targetRunId, fromNodeId);
-      if (activeFlowSlugRef.current !== targetFlowSlug) return;
-      if (outcome.kind === 'replayed') {
-        setPendingOverride(null);
-        setReplayNotice({
-          message: `Replay queued from ${snapshot.name(fromNodeId)}.`,
-          ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
-        });
-        setRevision(value => value + 1);
-        onRunReplayedRef.current?.(outcome.newRunId);
-      } else if (outcome.kind === 'override_required') {
-        if (activeRunIdRef.current === targetRunId) {
-          setPendingOverride(outcome.pending);
-        }
-      } else if (outcome.kind === 'uncertain') {
-        refreshAfterLostReply();
-      } else {
-        setError(outcome.message);
-      }
-    } finally {
-      replayingRef.current = false;
-      setReplayingStepKey(null);
-    }
-  }
-
-  async function handleConfirmOverrideReplay() {
-    if (!pendingOverride || replayingRef.current) return;
-    const override = pendingOverride;
-    const targetFlowSlug = flowSlug;
-    replayingRef.current = true;
-    setError('');
-    setReplayNotice(null);
-    setReplayingStepKey(`override:${override.fromNodeId}`);
-    try {
-      const outcome = await confirmOverrideReplay(dataSource, override);
-      setPendingOverride(null);
-      if (activeFlowSlugRef.current !== targetFlowSlug) return;
+      const outcome = await submit();
+      if (activeReplayRef.current !== replay) return;
+      setPendingOverride(outcome.kind === 'override_required' ? outcome.pending : null);
       if (outcome.kind === 'replayed') {
         setReplayNotice({
-          message: `Override replay queued from ${snapshot.name(override.fromNodeId)}.`,
+          message: replayMessage(outcome.response),
           ...(outcome.newRunId ? { newRunId: outcome.newRunId } : {}),
         });
         setRevision(value => value + 1);
         onRunReplayedRef.current?.(outcome.newRunId);
       } else if (outcome.kind === 'uncertain') {
-        refreshAfterLostReply();
+        setReplayNotice({ message: outcome.message ?? UNCERTAIN_REPLAY, uncertainNode: node });
+        setRevision(value => value + 1);
       } else if (outcome.kind === 'error') {
         setError(outcome.message);
       }
     } finally {
-      replayingRef.current = false;
-      setReplayingStepKey(null);
+      if (activeReplayRef.current === replay) {
+        replayingRef.current = false;
+        setReplayingStepKey(null);
+      }
     }
+  }
+
+  function initiateReplay(fromNodeId: string, rowKey: string, requestKey?: string) {
+    if (!canReplay || !isRecordedRun || !runId || !fromNodeId || replayingRef.current) return;
+    replay.resume(runId, fromNodeId, requestKey);
+    return submitReplay(rowKey, fromNodeId, () => requestNodeReplay(replay, runId, fromNodeId));
+  }
+
+  function handleConfirmOverrideReplay() {
+    if (!canReplay || !isRecordedRun || !pendingOverride || pendingOverride.runId !== runId || replayingRef.current) return;
+    return submitReplay(`override:${pendingOverride.fromNodeId}`, pendingOverride.fromNodeId, () => confirmOverrideReplay(replay, pendingOverride));
   }
 
   async function handlePinOutput() {
@@ -840,13 +834,13 @@ export function RunInspector({
           Stopped at {snapshot.name(failedStep.nodeId)}. {stoppedBecause(failedStep.error ?? activeRun?.errorSummary, activeRun?.status)}</span>
         </div>}
         {activeRun && isRecordedRun && canReplay && confirmation?.run === runId && confirmation &&
-          <ReplayDialog run={activeRun} node={confirmation.node} snapshot={snapshot} uncertain={replayNotice?.message === UNCERTAIN_REPLAY} busy={replaying}
+          <ReplayDialog run={activeRun} node={confirmation.node} snapshot={snapshot} retrying={Boolean(confirmation.retryKey)} uncertain={Boolean(confirmation.retryKey) || replayNotice?.uncertainNode === confirmation.node} busy={replaying}
             onCancel={() => setConfirmation(undefined)}
-            onConfirm={() => { setConfirmation(undefined); void initiateReplay(confirmation.node, confirmation.key); }} />}
+            onConfirm={() => { setConfirmation(undefined); void initiateReplay(confirmation.node, confirmation.key, confirmation.retryKey); }} />}
         {activeRun && isRecordedRun && canReplay && pendingOverride && pendingOverride.runId === runId &&
-          <ReplayDialog run={activeRun} node={pendingOverride.fromNodeId} snapshot={snapshot} uncertain={replayNotice?.message === UNCERTAIN_REPLAY} busy={replaying}
+          <ReplayDialog run={activeRun} node={pendingOverride.fromNodeId} snapshot={snapshot} uncertain={Boolean(replay.pendingKey(pendingOverride.runId, pendingOverride.fromNodeId))} busy={replaying}
             blocked={pendingOverride.blockedNodes} reason={pendingOverride.reason}
-            onCancel={() => setPendingOverride(null)} onConfirm={() => void handleConfirmOverrideReplay()} />}
+            onCancel={() => { replay.cancel(); setPendingOverride(null); }} onConfirm={() => void handleConfirmOverrideReplay()} />}
         {replayNotice && (
           <div className="studio-notice studio-notice-row" role="status">
             <span>{replayNotice.message}</span>
@@ -1172,12 +1166,12 @@ export function RunInspector({
               <Button
                 type="button"
 
-                aria-label={`Run again from here, ${snapshot.name(step.nodeId)}`}
+                aria-label={`${replayLabel}, ${snapshot.name(step.nodeId)}`}
                 disabled={replaying}
-                onClick={() => runId && setConfirmation({ run: runId, node: step.nodeId, key: `detail:${selectedStepKey}` })}
+                onClick={() => runId && setConfirmation({ run: runId, node: step.nodeId, key: `detail:${selectedStepKey}`, retryKey })}
               >
                 <RotateCcw size={14} aria-hidden="true" />
-                <span>{replayingStepKey === `detail:${selectedStepKey}` ? 'Replaying…' : 'Run again from here'}</span>
+                <span>{replayingStepKey === `detail:${selectedStepKey}` ? 'Replaying…' : replayLabel}</span>
               </Button>
             )}
           </div>

@@ -299,12 +299,15 @@ function collectAccountFindings(flow: StudioFlow, accounts: readonly StudioAccou
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
-  options?: { readonly liveOnly?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null; readonly connectedAccountsUnavailable?: boolean },
+  options?: { readonly liveOnly?: boolean; readonly partialDiscovery?: boolean; readonly connectedAccounts?: readonly StudioAccountStatus[] | null; readonly connectedAccountsUnavailable?: boolean },
 ): ValidationSummary {
   const result = validateFlowDefinition(flow, {
     strict: true,
     toolSchemas: buildStudioToolSchemas(connectTools, options),
     ...(options?.liveOnly ? { requireLiveReadOnlyVerification: true } : {}),
+    ...(options?.partialDiscovery && flow.tenant?.connectProfileSlug
+      ? { incompleteDiscoveryProfiles: new Set([flow.tenant.connectProfileSlug]) }
+      : {}),
   });
   const seen = new Set(result.findings.map(f => `${f.rule}:${f.path}:${f.message}`));
   const merged: FlowValidationFinding[] = [...result.findings];

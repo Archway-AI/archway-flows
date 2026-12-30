@@ -4,7 +4,7 @@ This directory ships hardened systemd unit files and an atomic nightly backup sc
 
 ## Prerequisites
 
-- Postgres 18 with the control plane migrations applied according to the unified manifest `sql/migrations.json` (transactional `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/0009_enc_kv_webhook_secret_ref.sql`, `sql/0010_harden_definer_search_path_and_temp.sql`, `sql/0011_table_comments.sql`, `sql/0012_rls_org_helper.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql` and `sql/0008_run_list_indexes.sql`).
+- Postgres 18 with the control plane migrations applied according to the unified manifest `sql/migrations.json` (transactional `sql/0001_init.sql`, `sql/0002_phase1_runtime.sql`, `sql/0003_phase4_quotas_audit.sql`, `sql/0004_perf_quota_rpcs.sql`, `sql/0005_agent_ops_quota_reap_ids.sql`, `sql/0009_enc_kv_webhook_secret_ref.sql`, `sql/0010_harden_definer_search_path_and_temp.sql`, `sql/0011_table_comments.sql`, `sql/0012_rls_org_helper.sql`, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and concurrent `sql/0006_agent_callback_indexes.sql`, `sql/0007_replay_audit_index.sql`, `sql/0008_run_list_indexes.sql`, and `sql/0013_callback_provenance_audit_index.sql`).
 - A Temporal namespace (Temporal Cloud or a local Temporal server).
 - Node.js 24 LTS (`>=24.0.0`) and the compiled `flows-worker` and `flows-js-runner` release binaries installed in `/usr/local/bin/`.
 - Optional: `age` installed on `PATH` if enabling at-rest backup encryption via `BACKUP_AGE_RECIPIENT`.
@@ -21,8 +21,6 @@ for svc in flows-api flows-worker flows-studio flows-backup; do
 done
 sudo install -d -o flows-worker -g flows-blobs -m 2750 /var/lib/archway-flows
 sudo install -d -o flows-worker -g flows-blobs -m 2770 /var/lib/archway-flows/blobs
-# Upgrading an existing host from 2750 tenant directories:
-# sudo chgrp -R flows-blobs /var/lib/archway-flows/blobs && sudo find /var/lib/archway-flows/blobs -type d -exec chmod 2770 {} +
 sudo install -d -o flows-backup -g flows-backup -m 0700 /var/backups/archway-flows
 sudo install -d -o root -g root -m 0755 /etc/archway-flows
 ```
@@ -70,7 +68,7 @@ SELECT set_config('flows.backup_role', 'flows_backup', true) IS NOT NULL AS back
 \i /opt/archway-flows/sql/setup-backup-role.sql
 COMMIT;
 SQL
-for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_audit_log_replay_org_resource_idx fl_audit_log_agent_trigger_org_resource_idx fl_audit_log_callback_delivered_idx fl_dedupe_keys_agent_cb_sent_run_idx fl_state_kv_agent_cb_outbox_run_idx fl_runs_org_started_idx; do
+for idx in fl_state_kv_agent_cb_outbox_due_idx fl_state_kv_agent_cb_outbox_lease_idx fl_runs_org_terminal_finished_idx fl_dedupe_keys_agent_cb_expires_idx fl_state_kv_agent_cb_approval_ts_expires_idx fl_audit_log_replay_org_resource_idx fl_audit_log_agent_trigger_org_resource_idx fl_audit_log_callback_delivered_idx fl_dedupe_keys_agent_cb_sent_run_idx fl_state_kv_agent_cb_outbox_run_idx fl_runs_org_started_idx fl_audit_log_callback_provenance_idx; do
   invalid=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname = '${idx}' AND NOT i.indisvalid;")
   if [ "$invalid" = "1" ]; then
     psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
@@ -79,8 +77,9 @@ done
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0006_agent_callback_indexes.sql
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0007_replay_audit_index.sql
 psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0008_run_list_indexes.sql
-valid_count=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_audit_log_replay_org_resource_idx','fl_audit_log_agent_trigger_org_resource_idx','fl_audit_log_callback_delivered_idx','fl_dedupe_keys_agent_cb_sent_run_idx','fl_state_kv_agent_cb_outbox_run_idx','fl_runs_org_started_idx') AND i.indisvalid;")
-[ "$valid_count" = "11" ]
+psql "$ADMIN_DATABASE_URL" -q -v ON_ERROR_STOP=1 -f /opt/archway-flows/sql/0013_callback_provenance_audit_index.sql
+valid_count=$(psql "$ADMIN_DATABASE_URL" -tAq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid WHERE n.nspname = 'public' AND c.relname IN ('fl_state_kv_agent_cb_outbox_due_idx','fl_state_kv_agent_cb_outbox_lease_idx','fl_runs_org_terminal_finished_idx','fl_dedupe_keys_agent_cb_expires_idx','fl_state_kv_agent_cb_approval_ts_expires_idx','fl_audit_log_replay_org_resource_idx','fl_audit_log_agent_trigger_org_resource_idx','fl_audit_log_callback_delivered_idx','fl_dedupe_keys_agent_cb_sent_run_idx','fl_state_kv_agent_cb_outbox_run_idx','fl_runs_org_started_idx','fl_audit_log_callback_provenance_idx') AND i.indisvalid;")
+[ "$valid_count" = "12" ]
 ```
 
 4. Provision the four least-privilege environment files (see `deploy/single-host/flows.env.example` for every key):
@@ -93,6 +92,8 @@ sudo install -o flows-backup -g flows-backup -m 0600 /dev/null /etc/archway-flow
 ```
 
 Write `DATABASE_URL=postgresql://flows_app:${FLOWS_APP_PASSWORD}@127.0.0.1:5432/archway_flows` into `/etc/archway-flows/api.env` and `BACKUP_DATABASE_URL=postgresql://flows_backup:${FLOWS_BACKUP_PASSWORD}@127.0.0.1:5432/archway_flows` into `/etc/archway-flows/backup.env`, then `unset FLOWS_APP_PASSWORD FLOWS_BACKUP_PASSWORD`. Never share `api.env`, `worker.env`, or `backup.env` with `flows-studio.service`.
+
+Set `ARCHWAY_FLOWS_BLOB_DIR=/var/lib/archway-flows/blobs` in `api.env`, `worker.env` and `backup.env`. Omitting it from `backup.env` silently produces a database-only backup. On upgrades, check the [blob directory and file modes](#backups-and-restore) before enabling the services. Existing files retain their original permissions.
 
 5. Install and enable the systemd units:
 
@@ -162,10 +163,76 @@ Start additional worker instances with `systemctl enable --now flows-worker@{1..
 
 ## Backups and Restore
 
-`flows-backup.timer` runs `/opt/archway-flows/deploy/single-host/backup.sh` nightly at `03:30 UTC` (plus up to 10 minutes of jitter). Each run stages the Postgres dump and blob archive in a temporary directory, validates both archives (`pg_restore --list` and `tar -tzf`), optionally encrypts them with `age` when `BACKUP_AGE_RECIPIENT` is set, writes `SHA256SUMS`, atomically moves the verified backup set to `/var/backups/archway-flows/backup-<timestamp>`, and prunes sets older than `BACKUP_RETENTION_DAYS` (14 days) only after publication succeeds.
+`flows-backup.timer` runs `backup.sh` nightly at 03:30 UTC with up to ten minutes of jitter. It stages a PostgreSQL dump and, when configured, a blob archive. Plain backups use `pg_restore --list` and `tar -tzf`. With `BACKUP_AGE_RECIPIENT` set, the script streams both outputs through `age` and checks the producer and encryption exit codes. It writes `SHA256SUMS` over the stored files, publishes the set by rename and then prunes sets older than `BACKUP_RETENTION_DAYS` (default 14).
 
-Verify backups periodically by restoring into an isolated Postgres 18 database and checking row counts across multiple organizations:
+### Rehearse recovery on an isolated host
 
-```sh
-pg_restore --clean --if-exists --dbname="$RESTORE_DATABASE_URL" /var/backups/archway-flows/backup-<timestamp>/postgres-<timestamp>.dump
+Use a trusted backup set. Keep the test host disconnected from live workers and external destinations. Prepare an empty PostgreSQL 18 database on a disposable cluster with the original owner roles. Use a restore administrator with permission to restore ownership. Keep passwords out of command arguments.
+
+Set `BACKUP_SET` to one absolute `backup-YYYYMMDDTHHMMSSZ` directory and `RESTORE_PARENT` to a private, absolute scratch directory on encrypted storage. Set `RESTORE_DATABASE_URL` to the empty test database. For encrypted sets, set `AGE_IDENTITY` to the local identity file path. Only set `BLOBS_CONFIGURED=no` for a source that never used externalized blobs. Run the following in a fresh Bash shell as the restore operator.
+
+```bash
+set -euo pipefail
+umask 077
+: "${BACKUP_SET:?}" "${RESTORE_PARENT:?}" "${RESTORE_DATABASE_URL:?}"
+[[ "$BACKUP_SET" == /* && "$RESTORE_PARENT" == /* ]] || exit 1
+cd "$BACKUP_SET"
+[[ "${PWD##*/}" =~ ^backup-([0-9]{8}T[0-9]{6}Z)$ ]] || exit 1
+stamp=${BASH_REMATCH[1]}
+dump="postgres-$stamp.dump"
+blobs="blobs-$stamp.tar.gz"
+suffix=
+if [[ -f "$dump.age" ]]; then
+  : "${AGE_IDENTITY:?}"
+  suffix=.age
+  [[ ! -e "$dump" && ! -e "$blobs" ]] || exit 1
+else
+  [[ ! -e "$blobs.age" ]] || exit 1
+fi
+
+files=("$dump$suffix")
+case "${BLOBS_CONFIGURED:-yes}" in
+  yes) files+=("$blobs$suffix") ;;
+  no) [[ ! -e "$blobs$suffix" ]] || exit 1 ;;
+  *) exit 1 ;;
+esac
+sha256sum --check --strict SHA256SUMS
+for file in "${files[@]}"; do
+  [[ -s "$file" ]] || exit 1
+  awk -v name="$file" '$2 == name {found++} END {exit (found != 1)}' SHA256SUMS
+done
+
+read_archive() {
+  if [[ "$suffix" == .age ]]; then
+    age -d -i "$AGE_IDENTITY" "$1.age"
+  else
+    cat "$1"
+  fi
+}
+
+stage=$(mktemp -d "$RESTORE_PARENT/flows-restore.XXXXXXXX")
+printf 'Private recovery directory: %s\n' "$stage"
+if [[ "${BLOBS_CONFIGURED:-yes}" == yes ]]; then
+  mkdir "$stage/blobs"
+  read_archive "$blobs" | tar -xpzf - --no-same-owner -C "$stage/blobs"
+fi
+read_archive "$dump" | pg_restore --exit-on-error --single-transaction --no-acl --dbname="$RESTORE_DATABASE_URL"
 ```
+
+Stop on any error. Start a new drill with fresh destinations if a restore fails. Reapply the `sql/setup-app-role.sql` and `sql/setup-backup-role.sql` portions of setup step 3 on the isolated cluster using fresh test credentials. The restore skips archived grants. Do not rerun the schema migrations on the restored schema.
+
+### Check the restored files and roles
+
+The `-p` flag preserves archived modes under umask 077. It also preserves old 0600 files. Have the test host administrator set ownership and modes **only on the staged blob tree** before exposing it to the test services. For a database-only source skip these commands and confirm that the database has no external blob references.
+
+```bash
+root="${stage:?}/blobs"
+sudo find "$root" -type d -exec chown flows-worker:flows-blobs {} + -exec chmod 2770 {} +
+sudo find "$root" -type f -name '*.blob' -exec chown flows-worker:flows-blobs {} + -exec chmod 0640 {} +
+```
+
+Keep the private scratch parent closed. Mount the staged tree in the isolated test services at the configured blob path. The parent `/var/lib/archway-flows` stays 2750. The blob root and tenant directories need 2770 for group writes and group inheritance.
+
+1. Compare row counts and stored references across at least two organizations. As `flows_app`, confirm that an unscoped read returns no tenant rows.
+2. With the test services' actual users and supplementary groups, read restored payloads through the API and worker. Check each reference's byte count and digest. Write one synthetic payload with each service and read it with the other.
+3. Check that `flows-backup` can archive those payloads through its read-only mount. Verify that the new set contains both artifacts. A database restore alone cannot recover missing payloads.

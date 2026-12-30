@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { cache } from 'react';
 import { cookies } from 'next/headers';
 import type { FrameConsole } from '@archwayai/ui/frame';
 import {
+  consoleSessionScope,
   fetchConsoleFrameData,
   getConsoleSessionCookieName,
   readConsoleSessionFromCookieValueDetailed,
@@ -17,7 +19,9 @@ export interface ServerFrameContext {
   readonly accountEmail?: string;
   readonly accountName?: string;
   readonly organizationName?: string;
+  readonly orgId?: string;
   readonly orgRole?: string;
+  readonly replayScope?: string;
   readonly storeId?: string;
   readonly consoleUrl?: string;
 }
@@ -40,6 +44,9 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
     return {
       consoleConfigured: false,
       organizationName: process.env.ARCHWAY_FLOWS_ORGANIZATION_NAME?.trim() || undefined,
+      ...(process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1' && process.env.ARCHWAY_FLOWS_API_URL
+        ? { replayScope: createHash('sha256').update('single-tenant:' + process.env.ARCHWAY_FLOWS_API_URL).digest('hex') }
+        : {}),
       consoleState: 'none',
       appName: 'Automations',
       signedIn: false,
@@ -84,6 +91,8 @@ export const readServerFrameContext = cache(async (): Promise<ServerFrameContext
     accountEmail: session.auth.email,
     accountName: session.auth.name ?? 'Your account',
     orgRole: session.auth.orgRole,
+    orgId: session.auth.orgId,
+    replayScope: consoleSessionScope(config, session.auth),
     storeId: session.auth.storeId,
     consoleUrl: config.consoleUrl,
   };

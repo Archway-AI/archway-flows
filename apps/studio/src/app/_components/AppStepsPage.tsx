@@ -1,6 +1,6 @@
 'use client';
 
-import { Button, EmptyState } from '@archwayai/ui/ui';
+import { Badge, Button, EmptyState } from '@archwayai/ui/ui';
 import { ChevronDown, LayoutGrid, Search } from 'lucide-react';
 import Link from 'next/link';
 import { useCallback, useId, useMemo, useState } from 'react';
@@ -21,15 +21,16 @@ import {
   type AppStep,
 } from '../../lib/app-steps';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
+import { inspectTemplateCapabilities } from '../../lib/capabilities';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import type { ExtensionManifest } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
 
 ensureBrowserBuffer();
 
 export function AppStepsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const [resource, retry] = useResource(
     useCallback(() => dataSource.listExtensions(), [dataSource]),
   );
@@ -58,6 +59,7 @@ function AppList({ manifests, retry, loading }: { manifests: ExtensionManifest[]
   const shown = findAppSteps(selected ? [selected] : apps, query, kind);
   const filtering = Boolean(query || kind || selected);
   const matches = shown.reduce((sum, app) => sum + app.hits.length, 0);
+  const optionalMatches = shown.reduce((sum, app) => sum + app.optionalHits.length, 0);
 
   return (
     <>
@@ -80,28 +82,36 @@ function AppList({ manifests, retry, loading }: { manifests: ExtensionManifest[]
           ]}
         />
       </FilterBar>
-      {loading ? null : !steps.length ? (
+      {loading ? null : !steps.length && !apps.some(app => app.unavailableOptionalSteps.length) ? (
         <EmptyState icon={<LayoutGrid />} title="No app steps yet" description="Refresh to check for registered app steps." primaryLabel="Refresh" onPrimary={retry} />
       ) : shown.length ? (
         <>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="studio-muted text-sm" role="status">
             {plural(shown.length, 'app')}, {filtering ? `${matches} of ${plural(steps.length, 'step')}` : plural(matches, 'step')}
+            {optionalMatches > 0 && `, ${plural(optionalMatches, 'unavailable optional step')}`}
           </span>
           <Button size="sm" aria-pressed={developers} onClick={() => setDevelopers(!developers)}>For developers</Button>
         </div>
         <ul className="studio-steps-list">
-          {shown.map(app => (
-            <AppRow
-              key={app.slug}
-              app={app}
-              developers={developers}
-              filtering={filtering}
-              view={`${kind} ${query}`}
-              startsOpen={filtering || app.slug === apps[0]?.slug}
-              templateCount={templates.filter(template => template.apps.includes(app.slug)).length}
-            />
-          ))}
+          {shown.map(app => {
+            const appTemplates = templates.filter(template => template.apps.includes(app.slug));
+            const optionalTemplateCount = appTemplates.filter(
+              template => inspectTemplateCapabilities(template, manifests).hasUnavailableOptionalSteps,
+            ).length;
+            return (
+              <AppRow
+                key={app.slug}
+                app={app}
+                developers={developers}
+                filtering={filtering}
+                view={`${selected?.slug ?? ''} ${kind} ${query}`}
+                startsOpen={filtering || app.slug === apps[0]?.slug}
+                templateCount={appTemplates.length}
+                optionalTemplateCount={optionalTemplateCount}
+              />
+            );
+          })}
         </ul>
         </>
       ) : (
@@ -124,24 +134,31 @@ function AppRow({
   developers,
   filtering,
   templateCount,
+  optionalTemplateCount,
 }: {
   app: ReturnType<typeof findAppSteps>[number];
-  /** The search and filter on screen. A row opened or closed by hand stays so until they change. */
   view: string;
   startsOpen: boolean;
   developers: boolean;
   filtering: boolean;
   templateCount: number;
+  optionalTemplateCount: number;
 }) {
   const frame = useFlowsFrame();
   const [chosen, setChosen] = useState<{ view: string; open: boolean }>();
   const [expanded, setExpanded] = useState(false);
   const [operation, setOperation] = useState('');
-  const selected = app.hits.find(step => step.id === operation) ?? app.hits[0];
-  const canExpand = !filtering && STEP_KINDS.some(({ kind }) => app.hits.filter(step => step.kind === kind).length > 3);
+  const developerSteps = [...app.hits, ...app.optionalHits];
+  const selected = developerSteps.find(step => step.id === operation) ?? developerSteps[0];
+  const canExpand = !filtering && (app.optionalHits.length > 3 ||
+    STEP_KINDS.some(({ kind }) => app.hits.filter(step => step.kind === kind).length > 3));
+  const preview = (steps: readonly AppStep[]) => canExpand && !expanded ? steps.slice(0, 3) : steps;
   const open = chosen?.view === view ? chosen.open : startsOpen;
   const status = appStatus(app.slug, frame?.consoleState);
   const bodyId = useId();
+  const counts = app.unavailableOptionalSteps.length > 0
+    ? `${stepSummary(app.steps)}, ${plural(app.unavailableOptionalSteps.length, 'unavailable optional step')}`
+    : stepSummary(app.steps);
 
   return (
     <li className="studio-steps-app">
@@ -157,7 +174,7 @@ function AppRow({
             <ServiceIcon slug={app.slug} />
             <span className="studio-steps-title">
               <span className="studio-steps-name">{app.name}</span>
-              <span className="studio-steps-counts">{stepSummary(app.steps)}</span>
+              <span className="studio-steps-counts">{counts}</span>
             </span>
             {status && (
               <span className="studio-steps-state">
@@ -169,7 +186,7 @@ function AppRow({
         </h2>
         {open && canExpand && (
           <button type="button" className="studio-steps-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-            {expanded ? 'Show fewer steps' : `Show all ${app.hits.length} steps`}
+            {expanded ? 'Show fewer steps' : app.optionalHits.length ? 'Show all steps' : `Show all ${app.hits.length} steps`}
             <ChevronDown size={14} aria-hidden />
           </button>
         )}
@@ -181,6 +198,11 @@ function AppRow({
               <Link className="studio-steps-link" href={`/templates?app=${encodeURIComponent(app.slug)}`}>
                 See {plural(templateCount, `${app.name} template`)} →
               </Link>
+            )}
+            {optionalTemplateCount > 0 && (
+              <span className="studio-steps-optional-count">
+                {optionalTemplateCount} {optionalTemplateCount === 1 ? 'uses' : 'use'} unavailable optional steps
+              </span>
             )}
             {status?.on === false && frame?.consoleUrl && (
               <a className="studio-steps-link" href={`${frame.consoleUrl}/apps`}>
@@ -196,7 +218,7 @@ function AppRow({
                   {heading} <span>{steps.length}</span>
                 </h3>
                 <ul>
-                  {(canExpand && !expanded ? steps.slice(0, 3) : steps).map(step => (
+                  {preview(steps).map(step => (
                     <li key={step.id}>
                       <span>{step.name}</span>
                       {step.text && <p>{step.text}</p>}
@@ -206,13 +228,39 @@ function AppRow({
               </section>
             ) : null;
           })}
+          {app.optionalHits.length > 0 && (
+            <section
+              className="studio-steps-group is-optional"
+              aria-label={`Optional steps not available for ${app.name}`}
+            >
+              <h3>
+                Optional steps not available here <span>{app.optionalHits.length}</span>
+              </h3>
+              <p className="studio-steps-optional-note">
+                These steps need a supporting provider. You may need to replace them before saving or publishing a template copy.
+              </p>
+              <ul>
+                {preview(app.optionalHits).map(step => (
+                  <li key={step.id}>
+                    <div className="studio-steps-optional-head">
+                      <strong>{step.name}</strong>
+                      <Badge tone="neutral">Not available</Badge>
+                    </div>
+                    {step.text && <p>{step.text}</p>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {developers && selected && (
             <details>
               <summary>For developers</summary>
               <label className="studio-field">
                 <span>Step</span>
                 <select className="studio-input" value={selected.id} onChange={event => setOperation(event.target.value)}>
-                  {app.hits.map(step => <option key={step.id} value={step.id}>{step.name}</option>)}
+                  {developerSteps.map(step => (
+                    <option key={step.id} value={step.id}>{step.name}{app.optionalHits.includes(step) && ' (not available)'}</option>
+                  ))}
                 </select>
               </label>
               <DeveloperFacts key={selected.id} step={selected} />

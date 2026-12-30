@@ -4,7 +4,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import { canonicalizeJson, sha256Hex } from '@archwayai/flows-config';
-import { SHOPIFY_RECIPE_CATALOG, getShopifyRecipe } from '@archwayai/flows-extensions';
+import { SHOPIFY_RECIPE_CATALOG, getShopifyRecipe, createEstateExtensionRegistry } from '@archwayai/flows-extensions';
 import { createApp, createStaticTokenAuthResolver, TenantRateLimiter } from '../dist/index.js';
 
 const bridgeSecret = 'shopify-flows-bridge-secret-material-0001';
@@ -141,12 +141,87 @@ test('Shopify recipe routes fail closed on auth, bridge configuration, roles and
   assert.equal(secondInvalid.status, 429);
 
   const discovery = (await (await configured.request('/v1/openapi.json')).json()) as any;
-  assert.ok(discovery.paths['/v1/recipes/shopify'].get);
-  assert.ok(discovery.paths['/v1/recipes/shopify/{slug}/install'].post);
+  const catalog = discovery.paths['/v1/recipes/shopify'].get.responses;
+  const install = discovery.paths['/v1/recipes/shopify/{slug}/install'].post.responses;
+  const errors = (responses: typeof catalog, status: number): string[] => {
+    const examples = responses[status]?.content['application/json'].schema.properties?.error.examples;
+    assert.ok(Array.isArray(examples), `Missing error examples for HTTP ${status}`);
+    return examples;
+  };
+  for (const responses of [catalog, install]) {
+    assert.ok(errors(responses, 400).includes('invalid_connect_profile'));
+    assert.ok(errors(responses, 422).includes('recipe_tools_unavailable'));
+    assert.ok(errors(responses, 503).includes('shopify_bridge_unconfigured'));
+    assert.ok(errors(responses, 503).includes('connect_discovery_unavailable'));
+  }
+  assert.match(catalog[400].description, /bridge/i);
+  assert.ok(errors(install, 422).includes('missing_required_modules'));
+  const success = catalog[200].content['application/json'].schema;
+  assert.ok(success.required.includes('recipes'));
+  assert.ok(!success.required.includes('discoveryUnavailable'));
+  assert.equal(success.properties.recipes.type, 'array');
+  assert.equal(success.properties.discoveryUnavailable.const, true);
+  assert.match(catalog[200].description, /only installed recipes/i);
   assert.equal(discovery.components.securitySchemes.shopifyBridgeSignature.name, 'x-archway-signature');
   const llms = await (await configured.request('/llms.txt')).text();
   assert.ok(llms.includes('/v1/recipes/shopify/{slug}/install'));
   assert.ok(llms.includes('shopify-flows-bridge-v1'));
+  assert.ok(llms.includes('discoveryUnavailable: true'));
+});
+
+test('Shopify catalog and install distinguish unsupported profiles, incompatible tools and a Connect outage', async () => {
+  const slug = 'shopify-vip-churn-rescue';
+  const installed: { slug: string; status: string }[] = [];
+  const client = {
+    async query(sql: string) {
+      if (sql.includes('INSERT INTO fl_dedupe_keys')) return { rows: [{}] };
+      if (sql.includes('FROM fl_flows')) return { rows: installed };
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const common = {
+    pool: { connect: async () => client } as unknown as Pool,
+    internalAuthSecret: randomUUID(),
+    shopifyBridgeSecret: bridgeSecret,
+    ingressResolver: () => null,
+    authResolver: createStaticTokenAuthResolver({ editor: { orgId: 'org_recipes', actorId: 'editor' } }),
+  };
+  const headers = { authorization: 'Bearer editor' };
+  const path = '/v1/recipes/shopify';
+  const offline = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() { throw new Error('Connect offline'); },
+  } });
+  const noTools = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() { return { liveAvailable: true, skippedCount: 0, truncated: false, tools: [] }; },
+  } });
+  const invalid = await offline.request(`${path}?connectProfileSlug=Bad`, { headers });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { ok: false, error: 'invalid_connect_profile' });
+  const unsupported = await signedRequest(offline, { path: `${path}?connectProfileSlug=custom`, signedPath: path });
+  assert.equal(unsupported.status, 400);
+  assert.deepEqual(unsupported.body, { ok: false, error: 'invalid_connect_profile' });
+  for (const [app, status, error] of [
+    [noTools, 422, 'recipe_tools_unavailable'],
+    [offline, 503, 'connect_discovery_unavailable'],
+  ] as const) {
+    for (const response of [
+      await app.request(path, { headers }),
+      await app.request(installPath(slug), { method: 'POST', headers, body: '{}' }),
+    ]) {
+      assert.equal(response.status, status);
+      assert.equal((await response.json() as { error: string }).error, error);
+    }
+  }
+  installed.push({ slug, status: 'draft' });
+  const partial = await offline.request(path, { headers });
+  assert.equal(partial.status, 200);
+  assert.equal(partial.headers.get('cache-control'), 'private, no-store');
+  const body = await partial.json() as { discoveryUnavailable: boolean; recipes: { slug: string; installed: boolean }[] };
+  assert.equal(body.discoveryUnavailable, true);
+  assert.deepEqual(body.recipes.map(r => [r.slug, r.installed]), [[slug, true]]);
 });
 
 test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer auth and the signed shopify-flows-bridge-v1', async (t) => {
@@ -162,7 +237,7 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
     parsedAppUrl.username = 'flows_app';
     parsedAppUrl.password = appPassword;
   }
-  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: 1000 });
+  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: process.env.FLOWS_TEST_DATABASE_URL ? 15_000 : 1000 });
   try {
     await adminPool.query('SELECT 1');
   } catch (error) {
@@ -190,7 +265,18 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
     pool,
     internalAuthSecret: 'internal_test_secret_shopify_recipes_pg_1',
     ingressResolver: async () => null,
-    workflowStarter,
+    workflowStarter: {
+      ...workflowStarter,
+      async listConnectTools() {
+        return { liveAvailable: true, skippedCount: 0, truncated: false,
+          tools: [...Object.values(createEstateExtensionRegistry().exportConnectToolDescriptors()), {
+            name: 'slack_postMessage',
+            schemaHash: 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb',
+            inputSchema: { type: 'object' },
+            annotations: { readOnlyHint: false, idempotentHint: true },
+          }] };
+      },
+    },
     shopifyBridgeSecret: bridgeSecret,
     authResolver: createStaticTokenAuthResolver({
       [tokEditorA]: { orgId: orgA, actorId: 'editor-a', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
@@ -242,6 +328,48 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.deepEqual(missingModules.body, { ok: false, error: 'missing_required_modules', missingModules: ['helpdesk', 'campaigns'] });
   assert.equal((await bearerInstall(tokViewerA, 'shopify-vip-churn-rescue')).status, 403);
 
+  const baseline = Object.values(createEstateExtensionRegistry('providers').exportConnectToolDescriptors());
+  const limited = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools({ connectProfileSlug }) {
+      if (connectProfileSlug === 'acme-store') return common.workflowStarter.listConnectTools();
+      return { liveAvailable: true, skippedCount: 0, truncated: false, tools: baseline };
+    },
+  } });
+  const headers = { authorization: `Bearer ${tokEditorA}` };
+  const visible = await (await limited.request('/v1/recipes/shopify', { headers })).json() as { recipes: { slug: string }[] };
+  assert.deepEqual(visible.recipes.map(r => r.slug), ['shopify-high-value-order-hold', 'shopify-vip-spend-tier-tagging', 'shopify-low-inventory-restock-alert']);
+  const custom = await limited.request('/v1/recipes/shopify?connectProfileSlug=acme-store', { headers });
+  assert.equal((await custom.json() as { recipes: unknown[] }).recipes.length, 6);
+  assert.equal((await limited.request('/v1/recipes/shopify?connectProfileSlug=Bad', { headers })).status, 400);
+  for (const recipe of SHOPIFY_RECIPE_CATALOG.filter(r => r.requiredModules.length)) {
+    const response = await limited.request(installPath(recipe.slug), { method: 'POST', headers, body: '{}' });
+    assert.equal(response.status, 422, recipe.slug);
+    assert.equal((await response.json() as { error: string }).error, 'recipe_tools_unavailable');
+  }
+  const allTools = await common.workflowStarter.listConnectTools();
+  const mismatched = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() {
+      return { ...allTools, tools: allTools.tools.map(t => t.name === 'helpdesk_create_ticket'
+        ? { ...t, schemaHash: 'sha256:' + '0'.repeat(64) } : t) };
+    },
+  } });
+  const vipPath = installPath('shopify-vip-churn-rescue');
+  assert.equal((await mismatched.request(vipPath, { method: 'POST', headers, body: '{}' })).status, 422);
+  const offline = createApp({ ...common, workflowStarter });
+  const offlineList = await offline.request('/v1/recipes/shopify', { headers });
+  assert.equal(offlineList.status, 503);
+  assert.equal((await offlineList.json() as { error: string }).error, 'connect_discovery_unavailable');
+  const empty = createApp({ ...common, workflowStarter: {
+    ...workflowStarter,
+    async listConnectTools() { return { liveAvailable: true, skippedCount: 0, truncated: false, tools: [] }; },
+  } });
+  const noTools = await empty.request('/v1/recipes/shopify', { headers });
+  assert.equal(noTools.status, 422);
+  assert.equal((await noTools.json() as { error: string }).error, 'recipe_tools_unavailable');
+  assert.equal((await offline.request(vipPath, { method: 'POST', headers, body: '{}' })).status, 503);
+
   const first = await bearerInstall(tokEditorA, 'shopify-vip-churn-rescue', { enabledModules: ['subscriptions', 'crm', 'helpdesk', 'campaigns', 'reviews'], connectProfileSlug: 'acme-store' });
   assert.equal(first.status, 201);
   assert.equal(first.body.ok, true);
@@ -254,6 +382,14 @@ test('Postgres 18 API: Shopify recipes list and install idempotently over Bearer
   assert.equal(again.status, 200);
   assert.deepEqual(again.body, { ...first.body, status: 'already_installed' });
 
+  const duringOutage = await offline.request('/v1/recipes/shopify', { headers });
+  assert.equal(duringOutage.status, 200);
+  const partial = await duringOutage.json() as { discoveryUnavailable: boolean; recipes: { slug: string }[] };
+  assert.equal(partial.discoveryUnavailable, true);
+  assert.deepEqual(partial.recipes.map(r => r.slug), ['shopify-vip-churn-rescue']);
+  const retry = await offline.request(vipPath, { method: 'POST', headers, body: '{}' });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), again.body);
   const stored = await withOrgTx(pool, orgA, async client => ({
     flows: (await client.query<{ slug: string; status: string; title: string; active_version_id: string | null }>('SELECT slug,status,title,active_version_id FROM fl_flows WHERE org_id=$1', [orgA])).rows,
     versions: (await client.query<{ id: string; version_num: number; content_sha256: string; definition_json: any; published_by: string }>('SELECT id,version_num,content_sha256,definition_json,published_by FROM fl_flow_versions WHERE org_id=$1', [orgA])).rows,

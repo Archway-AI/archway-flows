@@ -32,6 +32,20 @@ function fromTemplate(templateSlug: string): () => FlowDefinition {
   };
 }
 
+function shopifyOrderHold(): FlowDefinition {
+  const template = fromTemplate('commerce-high-value-order-hold')();
+  const positions = template.ui?.positions;
+  return {
+    ...template,
+    description: 'Ask for approval before holding fulfillment on orders of $500 or more. Tag orders if approval is declined or expires.',
+    nodes: template.nodes.filter(node => node.id !== 'notify_hold'),
+    edges: template.edges.filter(edge => edge.to !== 'notify_hold' && edge.from !== 'notify_hold'),
+    ...(positions && typeof positions === 'object' ? {
+      ui: { ...template.ui, positions: Object.fromEntries(Object.entries(positions).filter(([id]) => id !== 'notify_hold')) },
+    } : {}),
+  };
+}
+
 interface RecipeSource extends ShopifyRecipeSummary {
   readonly source: () => FlowDefinition;
 }
@@ -70,12 +84,12 @@ const RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-high-value-order-hold',
     title: 'Hold high-value orders for review',
-    summary: 'Holds fulfillment on orders of $500 or more until a teammate approves, then posts the decision to Slack.',
+    summary: 'Asks a teammate to approve a fulfillment hold on orders of $500 or more.',
     category: 'orders',
     triggerLabel: 'Order created',
     estimatedMinutesSaved: 20,
     requiredModules: [],
-    source: fromTemplate('commerce-high-value-order-hold'),
+    source: shopifyOrderHold,
   },
   {
     slug: 'shopify-vip-spend-tier-tagging',

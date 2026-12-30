@@ -1,6 +1,7 @@
-import { BUILTIN_ESTATE_MANIFESTS, ExtensionRegistry, type ConnectToolDescriptor, type ExtensionManifest } from '@archwayai/flows-extensions';
+import { ExtensionRegistry, type ConnectToolDescriptor, type ExtensionManifest } from '@archwayai/flows-extensions';
 import type { FrameConsole } from '@archwayai/ui/frame';
 import { appName } from './app-names';
+import { DEFAULT_STUDIO_MANIFESTS, listUnavailableOptionalStepsForManifest } from './capabilities';
 import { PLAIN_STEPS } from './plain-steps';
 
 /** Pickers are left out on purpose: they only fill a choice in a form. */
@@ -29,6 +30,7 @@ export interface AppSteps {
   readonly slug: string;
   readonly name: string;
   readonly steps: readonly AppStep[];
+  readonly unavailableOptionalSteps: readonly AppStep[];
 }
 
 export function listAppSteps(manifests: readonly ExtensionManifest[]): AppSteps[] {
@@ -56,6 +58,15 @@ export function listAppSteps(manifests: readonly ExtensionManifest[]): AppSteps[
         searchable: [name, text, item.title, item.id, operation].join('\n').toLowerCase(),
       };
     };
+    const unavailableOptionalSteps: AppStep[] = listUnavailableOptionalStepsForManifest(manifest).map(entry => ({
+      id: entry.id,
+      kind: entry.kind,
+      name: entry.name,
+      text: entry.text,
+      operation: entry.operation,
+      schemaHash: entry.schemaHash,
+      searchable: [entry.name, entry.text, entry.id, entry.operation].join('\n').toLowerCase(),
+    }));
     const known = appName(manifest.appSlug);
     return {
       slug: manifest.appSlug,
@@ -65,11 +76,11 @@ export function listAppSteps(manifests: readonly ExtensionManifest[]): AppSteps[
         ...manifest.queries.map(item => step('lookup', item, item.connectToolName ?? item.toolOrOperation)),
         ...manifest.actions.map(item => step('action', item, item.connectToolName ?? item.toolOrOperation)),
       ],
+      unavailableOptionalSteps,
     };
   });
 }
 
-/** The apps with a step that matches, each with only those steps in `hits`. */
 export function findAppSteps(apps: readonly AppSteps[], query: string, kind: StepKind | '') {
   const needle = query.trim().toLowerCase();
   return apps.flatMap(app => {
@@ -77,7 +88,10 @@ export function findAppSteps(apps: readonly AppSteps[], query: string, kind: Ste
     const hits = app.steps.filter(
       step => (!kind || step.kind === kind) && (wholeApp || step.searchable.includes(needle)),
     );
-    return hits.length ? [{ ...app, hits }] : [];
+    const optionalHits = app.unavailableOptionalSteps.filter(
+      step => (!kind || step.kind === kind) && (wholeApp || step.searchable.includes(needle)),
+    );
+    return hits.length || optionalHits.length ? [{ ...app, hits, optionalHits }] : [];
   });
 }
 
@@ -89,7 +103,7 @@ export function stepSummary(steps: readonly AppStep[]): string {
   return STEP_KINDS.map(({ kind }) => plural(steps.filter(step => step.kind === kind).length, kind)).join(', ');
 }
 
-const ARCHWAY_APPS = new Set<string>(BUILTIN_ESTATE_MANIFESTS.map(manifest => manifest.appSlug));
+const ARCHWAY_APPS = new Set<string>(DEFAULT_STUDIO_MANIFESTS.map(manifest => manifest.appSlug));
 
 /**
  * Whether the organization has the app, as far as Console's answer can tell. Console lists an app

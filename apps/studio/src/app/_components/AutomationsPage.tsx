@@ -11,7 +11,7 @@ import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { FilterBar, FilterPills, ServiceIcon, StatusMark } from '../../components/list-parts';
 import { FLOW_STATES, flowState, loadAutomations, startsWhen } from '../../lib/automations';
 import { runState, whenText } from '../../lib/run-words';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioFlowSummary } from '../../lib/types';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
 import { NewAutomationDialog, type BackgroundCreation, type ImportSource, type NewStep } from './NewAutomationDialog';
@@ -151,7 +151,7 @@ function NoAutomations({ canCreate, onStart }: { canCreate: boolean; onStart: ()
 
 export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
   const canCreate = useCanCreate();
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const [resource, retry] = useResource(useCallback(() => loadAutomations(dataSource), [dataSource]));
   const [background, setBackground] = useState<BackgroundCreation>();
   const [step, setStep] = useState<NewStep | null>(null);

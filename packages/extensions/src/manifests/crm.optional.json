@@ -1,0 +1,956 @@
+{
+  "version": "1.1.0",
+  "triggers": [
+    {
+      "id": "crm.account_health_changed",
+      "eventName": "crm_account_health_changed",
+      "title": "Account Health Changed",
+      "description": "Emitted when the health status of a company account moves between bands.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "account_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "previous_status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "watch",
+              "at_risk",
+              "critical"
+            ]
+          },
+          "health_status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "watch",
+              "at_risk",
+              "critical"
+            ]
+          },
+          "health_score": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "account_ref",
+          "company_id",
+          "previous_status",
+          "health_status",
+          "health_score",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "account_ref": "01944444-1111-7222-8333-555555555555",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "previous_status": "watch",
+        "health_status": "at_risk",
+        "health_score": 38,
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_account_health"
+    },
+    {
+      "id": "crm.deal_lost",
+      "eventName": "crm_deal_lost",
+      "title": "Deal Lost",
+      "description": "Emitted when a deal is closed as lost.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "deal_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "maxLength": 3
+          },
+          "loss_reason_code": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "deal_id",
+          "amount_cents",
+          "currency",
+          "loss_reason_code",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "deal_id": "01944444-1111-7222-8333-444444444444",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "amount_cents": 4800000,
+        "currency": "USD",
+        "loss_reason_code": "price",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_deal"
+    },
+    {
+      "id": "crm.contact_lifecycle_changed",
+      "eventName": "crm_contact_lifecycle_changed",
+      "title": "Contact Lifecycle Changed",
+      "description": "Emitted when a contact moves to a different lifecycle stage.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "contact_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "from_stage": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "to_stage": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "contact_id",
+          "from_stage",
+          "to_stage",
+          "occurred_at"
+        ],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "contact_id": "01944444-1111-7222-8333-777777777777",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "from_stage": "lead",
+        "to_stage": "qualified",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      },
+      "refreshQueryId": "crm.get_contact"
+    }
+  ],
+  "queries": [
+    {
+      "id": "crm.search_contacts",
+      "title": "Search Contacts",
+      "description": "Search CRM contacts by query, email, company, or owner with cursor pagination.",
+      "toolOrOperation": "crm_search_contacts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "email": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "first_name": {
+                  "type": "string"
+                },
+                "last_name": {
+                  "type": "string"
+                },
+                "email": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "company_id": {
+                  "type": "string"
+                },
+                "owner_id": {
+                  "type": "string"
+                },
+                "lifecycle_stage": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "email"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.list_deals",
+      "title": "List Deals",
+      "description": "List CRM deals filtered by pipeline, stage, status, company, or owner.",
+      "toolOrOperation": "crm_list_deals",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pipeline_slug": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "stage_slug": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "won",
+              "lost"
+            ]
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "pipeline_slug": {
+                  "type": "string"
+                },
+                "stage_slug": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "amount_cents": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "currency": {
+                  "type": "string"
+                },
+                "company_id": {
+                  "type": "string"
+                },
+                "owner_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "pipeline_slug",
+                "stage_slug",
+                "status",
+                "amount_cents",
+                "currency"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.list_activities",
+      "title": "List Activities",
+      "description": "List notes, calls, emails, and meetings logged against a CRM record.",
+      "toolOrOperation": "crm_list_activities",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "object_slug": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "company",
+              "deal"
+            ]
+          },
+          "record_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "activity_type": {
+            "type": "string",
+            "enum": [
+              "note",
+              "call",
+              "email",
+              "meeting"
+            ]
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "object_slug",
+          "record_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "object_slug": {
+                  "type": "string"
+                },
+                "record_id": {
+                  "type": "string"
+                },
+                "activity_type": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "actor_id": {
+                  "type": "string"
+                },
+                "occurred_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "id",
+                "object_slug",
+                "record_id",
+                "activity_type",
+                "occurred_at"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.get_contact",
+      "title": "Get Contact",
+      "description": "Fetch the current owner, company link and lifecycle stage for a contact.",
+      "toolOrOperation": "crm_get_contact",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "contact_id": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "contact_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "lifecycle_stage": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "lifecycle_stage",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.get_company",
+      "title": "Get Company",
+      "description": "Fetch the current owner, domain and industry for a company.",
+      "toolOrOperation": "crm_get_company",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "company_id"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "domain": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "industry": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "domain",
+          "owner_id",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    },
+    {
+      "id": "crm.get_account_health",
+      "title": "Get Account Health",
+      "description": "Fetch live account health, value tier, lifetime value and open work for a company.",
+      "toolOrOperation": "crm_get_account_health",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_ref": {
+            "type": "string",
+            "description": "CRM company ID or linked external reference such as customer:<id>, contract:<id> or visitor:<id>.",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "account_ref"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "company_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "health_status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "watch",
+              "at_risk",
+              "critical"
+            ]
+          },
+          "health_score": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "growth",
+              "strategic"
+            ]
+          },
+          "lifetime_value_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_deal_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_task_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "renewal_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "company_id",
+          "owner_id",
+          "health_status",
+          "health_score",
+          "tier",
+          "lifetime_value_cents",
+          "open_deal_count",
+          "open_task_count",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "none"
+    }
+  ],
+  "actions": [
+    {
+      "id": "crm.upsert_contact",
+      "title": "Upsert Contact",
+      "description": "Idempotently create or update a CRM contact matched by normalized email address.",
+      "toolOrOperation": "crm_upsert_contact",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "first_name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "last_name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "company_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "lifecycle_stage": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "company_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.log_activity",
+      "title": "Log Activity",
+      "description": "Idempotently log a note, call, email, or meeting on a CRM record.",
+      "toolOrOperation": "crm_log_activity",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "object_slug": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "company",
+              "deal"
+            ]
+          },
+          "record_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "activity_type": {
+            "type": "string",
+            "enum": [
+              "note",
+              "call",
+              "email",
+              "meeting"
+            ]
+          },
+          "subject": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "external_id",
+          "object_slug",
+          "record_id",
+          "activity_type",
+          "body"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "activity_type": {
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "activity_type",
+          "recorded_at"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.associate_records",
+      "title": "Associate Records",
+      "description": "Idempotently associate two CRM records such as a contact, company, or deal.",
+      "toolOrOperation": "crm_associate_records",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from_object": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "company",
+              "deal"
+            ]
+          },
+          "from_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "to_object": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "company",
+              "deal"
+            ]
+          },
+          "to_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "relation_type": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "from_object",
+          "from_id",
+          "to_object",
+          "to_id",
+          "relation_type"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "associated": {
+            "type": "boolean"
+          },
+          "from_id": {
+            "type": "string"
+          },
+          "to_id": {
+            "type": "string"
+          },
+          "relation_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "associated",
+          "from_id",
+          "to_id",
+          "relation_type"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.upsert_deal",
+      "title": "Upsert Deal",
+      "description": "Create or update a deal keyed by an external ID.",
+      "toolOrOperation": "crm_upsert_deal",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "pipeline_slug": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "stage_slug": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "maxLength": 3
+          },
+          "company_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "owner_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "external_id",
+          "title",
+          "pipeline_slug",
+          "stage_slug",
+          "amount_cents",
+          "currency"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "standard"
+    }
+  ]
+}

@@ -1,10 +1,7 @@
 name: Publish Container Images
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*.*.*']
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,7 +12,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tags:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      names: ${{ steps.plan.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          names=$(bash scripts/image-tags.sh)
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: tags
     name: Build flows-${{ matrix.target }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -23,6 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [api, studio, worker]
+        arch: [amd64, arm64]
         include:
           - arch: amd64
             platform: linux/amd64
@@ -46,6 +58,8 @@ jobs:
           file: ./Dockerfile
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platform }}
+          sbom: true
+          provenance: mode=max
           outputs: type=image,name=ghcr.io/archway-ai/flows-${{ matrix.target }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=https://github.com/Archway-AI/archway-flows
@@ -67,7 +81,7 @@ jobs:
 
   merge:
     name: Publish multi-arch manifest for flows-${{ matrix.target }}
-    needs: build
+    needs: [tags, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -86,25 +100,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create multi-arch manifest and tags
+        env:
+          IMAGE_TAGS: ${{ needs.tags.outputs.names }}
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/archway-ai/flows-${{ matrix.target }}"
-          SHORT_SHA="${GITHUB_SHA::7}"
-          TAGS=(-t "${IMAGE}:sha-${SHORT_SHA}")
-          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            TAGS+=(-t "${IMAGE}:latest")
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RAW_TAG="${GITHUB_REF#refs/tags/}"
-            SEMVER="${RAW_TAG#v}"
-            TAGS+=(-t "${IMAGE}:${RAW_TAG}" -t "${IMAGE}:${SEMVER}")
-            if [[ "${SEMVER}" != *-* ]]; then
-              MINOR="${SEMVER%.*}"
-              TAGS+=(-t "${IMAGE}:${MINOR}" -t "${IMAGE}:latest")
-            fi
-          fi
+          read -ra names <<< "${IMAGE_TAGS:?}"
+          TAGS=()
+          for name in "${names[@]}"; do
+            TAGS+=(-t "${IMAGE}:$name")
+          done
           SOURCES=()
           for f in /tmp/digests/*; do
             digest="$(basename "$f")"
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
             SOURCES+=("${IMAGE}@sha256:${digest}")
           done
+          [[ ${#SOURCES[@]} -eq 2 ]] || { echo "Expected an image digest for each architecture"; exit 1; }
           docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"

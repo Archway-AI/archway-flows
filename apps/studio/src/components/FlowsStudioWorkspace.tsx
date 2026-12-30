@@ -15,7 +15,8 @@ import {
 } from '@archwayai/flows-extensions';
 import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
+import type { ConnectedAccount } from '../lib/wave5c-api';
+import { useStudioOperations } from '../lib/studio-session';
 import { pruneStaleCredentialMappings } from '../lib/import-flow';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
@@ -97,6 +98,7 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
+import { DEFAULT_STUDIO_MANIFESTS } from '../lib/capabilities';
 import { prepareAuditDraft } from '../lib/audit-draft';
 import { createBackGuard, type BackGuard } from '../lib/back-guard';
 import { friendlyStepText } from '../lib/friendly-text';
@@ -106,6 +108,7 @@ import {
   publishBlocked,
   selectableStepId,
   sharedStartOverlaps,
+  setupFindings,
   type ServerCheckState,
   withoutUnfinishedRuleFindings,
 } from '../lib/check-findings';
@@ -401,7 +404,10 @@ export function FlowsStudioWorkspace({
   connectTools,
 }: FlowsStudioWorkspaceProps) {
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
-  const [liveConnectAvailable, setLiveConnectAvailable] = useState(false);
+  const [discovery, setDiscovery] = useState<'unknown' | 'partial' | 'complete'>('unknown');
+  const liveConnectAvailable = discovery !== 'unknown';
+  const partialDiscovery = discovery === 'partial';
+  const connectDiscoveryIncomplete = Boolean(dataSource.listConnectTools) && discovery !== 'complete';
   const manualRefreshRequestedRef = useRef(false);
   const [liveConnectRefreshToken, setLiveConnectRefreshToken] = useState(0);
   const [observedRefreshToken, setObservedRefreshToken] = useState(0);
@@ -472,6 +478,13 @@ export function FlowsStudioWorkspace({
   );
   const [runRefreshToken, setRunRefreshToken] = useState(0);
   const [replaceStart, setReplaceStart] = useState(false);
+  const [editorSaveToken, setEditorSaveToken] = useState(0);
+  const [pendingVersion, setPendingVersion] = useState<{ version: number; startRev: number | undefined } | null>(null);
+  const versionContext = useRef({ initialFlow, dataSource });
+  useEffect(() => {
+    versionContext.current = { initialFlow, dataSource };
+    setPendingVersion(null);
+  }, [initialFlow, dataSource]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFocusToken, setPickerFocusToken] = useState(0);
   const [pendingSource, setPendingSource] = useState<PendingNodeSource | null>(null);
@@ -491,6 +504,8 @@ export function FlowsStudioWorkspace({
     heldRuns: number;
     failedRuns: number;
   } | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string>('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const busyActionRef = useRef<string | null>(null);
   busyActionRef.current = busyAction;
@@ -501,16 +516,19 @@ export function FlowsStudioWorkspace({
     mutationLockTokenRef.current = token;
     busyActionRef.current = action;
     setBusyAction(action);
+    setErrorMessage('');
+    setStatusMessage('');
     return token;
   }, []);
   const releaseMutationLock = useCallback((token: symbol) => {
     if (mutationLockTokenRef.current !== token) return;
+    if (busyActionRef.current === 'save' || busyActionRef.current === 'publish') {
+      setEditorSaveToken(value => value + 1);
+    }
     mutationLockTokenRef.current = null;
     busyActionRef.current = null;
     setBusyAction(null);
   }, []);
-  const [statusMessage, setStatusMessage] = useState<string>('');
-  const [errorMessage, setErrorMessage] = useState<string>('');
   const [codeDrafts, setCodeDrafts] = useState<Record<string, CodeSourceDraft>>({});
   const [codeInputDrafts, setCodeInputDrafts] = useState<Record<string, CodeInputDraftEntry>>({});
   const [codeInputModes, setCodeInputModes] = useState<Record<string, CodeInputModeCache>>({});
@@ -530,6 +548,7 @@ export function FlowsStudioWorkspace({
   );
 
   const frame = useFlowsFrame();
+  const operations = useStudioOperations();
   const hostColorMode = useHostColorMode(!frame, rootRef);
   const canEditFlow =
     !frame?.consoleConfigured ||
@@ -587,6 +606,7 @@ export function FlowsStudioWorkspace({
     );
     serverPinsRef.current = adopted.serverPins;
     pinIdentityLedgerRef.current = adopted.ledger;
+    setPendingVersion(null);
   }, [dataSource]);
   const syncBaselinePinsToServer = useCallback(() => {
     if (serverPinsRef.current === null) return;
@@ -647,7 +667,7 @@ export function FlowsStudioWorkspace({
     const forceRefresh = manualRefreshRequestedRef.current;
     manualRefreshRequestedRef.current = false;
     setLiveConnectTools([]);
-    setLiveConnectAvailable(false);
+    setDiscovery('unknown');
     if (!dataSource.listConnectTools || !profile) {
       return;
     }
@@ -655,13 +675,14 @@ export function FlowsStudioWorkspace({
       .listConnectTools(profile, forceRefresh ? { refresh: true } : undefined)
       .then(result => {
         if (active) {
-          setLiveConnectAvailable(result.liveAvailable === true);
+          const partial = result.truncated || result.skippedCount > 0;
+          setDiscovery(result.liveAvailable ? (partial ? 'partial' : 'complete') : 'unknown');
           setLiveConnectTools(result.liveAvailable ? result.tools : []);
         }
       })
       .catch(() => {
         if (active) {
-          setLiveConnectAvailable(false);
+          setDiscovery('unknown');
           setLiveConnectTools([]);
         }
       });
@@ -763,8 +784,7 @@ export function FlowsStudioWorkspace({
     cancelAccountRefreshRef.current?.();
     let active = true;
     cancelAccountRefreshRef.current = () => { active = false; };
-    getDefaultWave5cClient()
-      .fetchConnectedAccounts()
+    operations.fetchConnectedAccounts()
       .then(result => {
         if (!active) return;
         setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
@@ -778,7 +798,7 @@ export function FlowsStudioWorkspace({
     return () => {
       active = false;
     };
-  }, []);
+  }, [operations]);
   useEffect(() => {
     if (importModalOpen) return;
     return refreshConnectedAccounts();
@@ -796,14 +816,14 @@ export function FlowsStudioWorkspace({
     try {
       return {
         summary: liveConnectAvailable
-          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, connectedAccounts, connectedAccountsUnavailable })
+          ? validateStudioFlow(flow, liveConnectTools, { liveOnly: true, partialDiscovery, connectedAccounts, connectedAccountsUnavailable })
           : validateStudioFlow(flow, effectiveConnectTools, { connectedAccounts, connectedAccountsUnavailable }),
         failed: false,
       };
     } catch {
       return { summary: null, failed: true };
     }
-  }, [flow, liveConnectAvailable, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable, checkRevision]);
+  }, [flow, liveConnectAvailable, partialDiscovery, liveConnectTools, effectiveConnectTools, connectedAccounts, connectedAccountsUnavailable, checkRevision]);
   const validation = useMemo(
     () =>
       validationResult.summary ?? {
@@ -881,8 +901,12 @@ export function FlowsStudioWorkspace({
         audit: serverCheck.status === 'ready' ? serverCheck.result : serverCheck.status === 'error' ? 'unavailable' : null,
         overlaps: [...(serverCheck.status === 'ready' ? serverCheck.result.overlaps : []), ...sharedStartOverlaps(overlapsResult, flow.slug)],
         rawSecretPaths: serverCheck.status === 'blocked' ? serverCheck.secretPaths : [],
+        availableManifests: manifests ?? (dataSource.blocksUnavailableOptionalSteps ? DEFAULT_STUDIO_MANIFESTS : null),
+        blocksUnavailableOptionalSteps: dataSource.blocksUnavailableOptionalSteps,
+        connectDiscoveryIncomplete,
+        liveConnectTools: liveConnectAvailable ? liveConnectTools : undefined,
       }),
-    [flow, validationResult, pendingInspectorErrors, serverCheck, overlapsResult],
+    [flow, validationResult, pendingInspectorErrors, serverCheck, overlapsResult, manifests, dataSource.blocksUnavailableOptionalSteps, connectDiscoveryIncomplete, liveConnectAvailable, liveConnectTools],
   );
   const hasPendingInspectorErrors = Object.keys(pendingInspectorErrors).length > 0;
   const [firstBlockedStep] = Object.keys(pendingInspectorErrors);
@@ -1408,6 +1432,53 @@ export function FlowsStudioWorkspace({
     setStatusMessage('Added sticky note.');
   }
 
+  function currentVersionContext() {
+    return mountedRef.current && versionContext.current.initialFlow === initialFlow &&
+      versionContext.current.dataSource === dataSource && latestFlowRef.current.slug === flow.slug;
+  }
+
+  function replaceFromVersions(next: StudioFlow, expectedRevision: number | undefined, replaceOptions: { pinsAuthoritative: boolean }) {
+    if (!currentVersionContext()) return;
+    adoptPersistedFlow(next, replaceOptions);
+    setPendingVersion(null);
+    syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined);
+    setObservedRefreshToken(count => count + 1);
+    const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors;
+    if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) {
+      setStatusMessage('Applied draft; newer local edits were preserved.');
+      return;
+    }
+    latestFlowRef.current = next;
+    flowRevision.current += 1;
+    setHistory(createHistory(next));
+    setDryRun(null);
+    setJsonDirty(false);
+    setCodeDrafts({});
+    setCodeInputDrafts({});
+    setCodeInputModes({});
+    setFilterDrafts({});
+    setReentryDrafts({});
+    setErrorMessage('');
+  }
+
+  async function reloadPublished(version: number, startRev: number | undefined) {
+    if (!currentVersionContext()) return;
+    try {
+      const reloaded = await dataSource.getFlow(flow.slug);
+      replaceFromVersions(reloaded, startRev, { pinsAuthoritative: true });
+    } catch {
+      if (currentVersionContext()) setPendingVersion({ version, startRev });
+    }
+  }
+
+  async function retryVersionRead() {
+    if (!pendingVersion || hasPendingInspectorErrors || jsonDirty) return;
+    const lockToken = acquireMutationLock('reload-version');
+    if (!lockToken) return;
+    try { await reloadPublished(pendingVersion.version, pendingVersion.startRev); }
+    finally { releaseMutationLock(lockToken); }
+  }
+
   async function handleSaveDraft(): Promise<boolean> {
     if (hasPendingInspectorErrors) {
       setErrorMessage(saveBlockedMessage);
@@ -1421,8 +1492,6 @@ export function FlowsStudioWorkspace({
     if (!lockToken) return false;
     let saveCurrent = false;
     const initiatingSlug = latestFlowRef.current.slug;
-    setErrorMessage('');
-    setStatusMessage('');
     try {
       await ensureServerPinsKnown(initiatingSlug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return false;
@@ -1480,8 +1549,6 @@ export function FlowsStudioWorkspace({
     const lockToken = acquireMutationLock('publish');
     if (!lockToken) return;
     const initiatingSlug = latestFlowRef.current.slug;
-    setErrorMessage('');
-    setStatusMessage('');
     try {
       await ensureServerPinsKnown(initiatingSlug);
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
@@ -1589,7 +1656,7 @@ export function FlowsStudioWorkspace({
       return;
     }
     const checked = liveConnectAvailable
-      ? validateStudioFlow(nextFlow, liveConnectTools, { liveOnly: true })
+      ? validateStudioFlow(nextFlow, liveConnectTools, { liveOnly: true, partialDiscovery })
       : validateStudioFlow(nextFlow, effectiveConnectTools);
     if (!checked.ok) {
       setErrorMessage('Refused Assistant draft that failed Studio validation.');
@@ -1626,8 +1693,6 @@ export function FlowsStudioWorkspace({
       return { ok: false, error: 'Another automation action is currently in progress. Wait for it to finish and try again.' };
     }
     const initiatingSlug = latestFlowRef.current.slug;
-    setErrorMessage('');
-    setStatusMessage('');
     try {
       const revision = flowRevision.current;
       const { flow: flowForDryRun, suppressedNodeIds } = sanitizeFlowPinsForPersistence(latestFlowRef.current);
@@ -1657,6 +1722,7 @@ export function FlowsStudioWorkspace({
         if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) {
           return { ok: false, error: 'Automation changed before simulation started.' };
         }
+        setEditorSaveToken(value => value + 1);
         const cleanSavedForDryRun = pruneSuppressedFlowPins(savedForDryRun, [...suppressedNodeIds]);
         adoptSavedPins(cleanSavedForDryRun);
         setBaselineFlow(cleanSavedForDryRun);
@@ -1813,7 +1879,7 @@ export function FlowsStudioWorkspace({
     : flow.nodes.find(node => node.id === selectedNodeId);
 
   const selectedNodeFindings = selectedNodeId
-    ? (stepValidation.findingsByNode.get(selectedNodeId) ?? [])
+    ? setupFindings(stepValidation, checkReport, selectedNodeId)
     : [];
 
   function handleUpdateNode(updated: StudioNode) {
@@ -2414,7 +2480,7 @@ export function FlowsStudioWorkspace({
 
       {extensionsUnavailable && (
         <div className="studio-banner nokey" role="status">
-          Extensions are unavailable. Showing built-in extensions.
+          Extensions are unavailable. Showing built-in provider extensions.
         </div>
       )}
 
@@ -2461,9 +2527,18 @@ export function FlowsStudioWorkspace({
         </div>
       )}
 
+      {pendingVersion && (
+        <div role="alert" className="studio-banner is-error nokey">
+          <span>Version {pendingVersion.version} was published. The editor could not reload the automation. Your draft may be out of date.</span>
+          <Button disabled={Boolean(busyAction) || hasPendingInspectorErrors || jsonDirty} onClick={() => void retryVersionRead()}>
+            {busyAction === 'reload-version' ? 'Reloading…' : 'Reload automation'}
+          </Button>
+        </div>
+      )}
+
       <div className={`studio-workbench${showSidePanel && (!showPicker || inlineStart) ? ' has-side-panel' : ''}`}>
         <div className={`studio-stage${showPicker && !inlineStart ? ' has-drawer' : ''}`}>
-          {tab === 'gitops' ? <GitOpsPanel onImportView={setVersionImport} actionsTarget={versionActions} flow={flow} baseline={baselineFlow} status={flowMeta?.status} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={(next, expectedRevision, replaceOptions) => { adoptPersistedFlow(next, replaceOptions); syncCurrentFlowVersionId(dataSource.getLoadedVersionId?.(next.slug) ?? undefined); setObservedRefreshToken(count => count + 1); const hasLocalDrafts = jsonDirty || hasPendingInspectorErrors; if ((expectedRevision !== undefined && flowRevision.current !== expectedRevision) || hasLocalDrafts) { setStatusMessage('Applied draft; newer local edits were preserved.'); return; } latestFlowRef.current = next; flowRevision.current += 1; setHistory(createHistory(next)); setDryRun(null); setJsonDirty(false); setCodeDrafts({}); setCodeInputDrafts({}); setCodeInputModes({}); setFilterDrafts({}); setReentryDrafts({}); setErrorMessage(''); }} /> : tab === 'json' ? (
+          {tab === 'gitops' ? <GitOpsPanel onImportView={setVersionImport} actionsTarget={versionActions} flow={flow} editorSaveToken={editorSaveToken} baseline={baselineFlow} status={flowMeta?.status} editable={editable} canPublish={canPublishFlow} mutationBusy={Boolean(busyAction)} hasUnappliedDrafts={jsonDirty || hasPendingInspectorErrors} acquireMutationLock={() => acquireMutationLock('gitops')} releaseMutationLock={releaseMutationLock} dataSource={dataSource} onChange={commitFlow} getFlowRevision={() => flowRevision.current} onPublished={() => setRunRefreshToken(count => count + 1)} onServerMutated={() => invalidatePersistedSync({ definitionSignature: persistedDefinitionSigRef, versionId: persistedVersionIdRef, serverPins: serverPinsRef })} onReplaceFlow={replaceFromVersions} onReloadPublished={reloadPublished} /> : tab === 'json' ? (
             <div className="studio-json-pane">
               <h2>For developers</h2>
               <Disclosure open summary="Automation JSON">

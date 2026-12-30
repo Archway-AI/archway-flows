@@ -244,13 +244,17 @@ fn write_atomic(directory: &Path, storage_key: &str, bytes: &[u8]) -> io::Result
     let mut file = File::options()
         .write(true)
         .create_new(true)
-        .mode(0o640)
+        .mode(0o600)
         .open(&temporary)?;
     #[cfg(not(unix))]
     let mut file = File::create_new(&temporary)?;
     if let Err(error) = file
         .write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o640))?;
+            file.sync_all()
+        })
         .and_then(|()| fs::rename(&temporary, directory.join(storage_key)))
     {
         drop(file);

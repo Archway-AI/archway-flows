@@ -61,7 +61,16 @@ function changes(before: StudioFlow, after: StudioFlow, includeSteps = true) {
   return items.join(' · ');
 }
 
-export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow, status, editable, canPublish = editable, mutationBusy = false, hasUnappliedDrafts = false, acquireMutationLock, releaseMutationLock, dataSource, onChange, onReplaceFlow, onServerMutated, getFlowRevision, onPublished }: { onImportView?: (open: boolean) => void; actionsTarget?: HTMLElement | null; flow: StudioFlow; baseline?: StudioFlow; status?: string; editable: boolean; canPublish?: boolean; mutationBusy?: boolean; hasUnappliedDrafts?: boolean; acquireMutationLock?: () => symbol | null; releaseMutationLock?: (token: symbol) => void; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow, expectedRevision: number | undefined, options: { pinsAuthoritative: boolean }) => void; onServerMutated?: () => void; getFlowRevision?: () => number; onPublished?: () => void }) {
+type VersionReload = { startRev: number | undefined; generation: number };
+
+export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow, status, editable, canPublish = editable, mutationBusy = false, editorSaveToken = 0, hasUnappliedDrafts = false, acquireMutationLock, releaseMutationLock, dataSource, onChange, onReplaceFlow, onServerMutated, getFlowRevision, onPublished, onReloadPublished }: { onImportView?: (open: boolean) => void; actionsTarget?: HTMLElement | null; flow: StudioFlow; baseline?: StudioFlow; status?: string; editable: boolean; canPublish?: boolean; mutationBusy?: boolean; editorSaveToken?: number; hasUnappliedDrafts?: boolean; acquireMutationLock?: () => symbol | null; releaseMutationLock?: (token: symbol) => void; dataSource: StudioDataSource; onChange: (flow: StudioFlow) => void; onReplaceFlow: (flow: StudioFlow, expectedRevision: number | undefined, options: { pinsAuthoritative: boolean }) => void; onServerMutated?: () => void; getFlowRevision?: () => number; onPublished?: () => void; onReloadPublished?: (version: number, startRev: number | undefined) => Promise<void> }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const feedback = useRef<HTMLParagraphElement>(null);
+  const focusAfterPublish = useRef(false);
+  const generation = useRef(0);
+  const [pendingReload, setPendingReload] = useState<VersionReload | null>(null);
+  const [versionBusy, setVersionBusy] = useState(false);
+  const busy = versionBusy || mutationBusy;
   const [versionFailure, setVersionFailure] = useState('');
   const [workspaceFailure, setWorkspaceFailure] = useState('');
   const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
@@ -85,27 +94,75 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   const { plan } = result;
   const hasDeletes = !!plan?.ok && plan.operations.some(operation => operation.action === 'delete');
   useEffect(() => {
+    setNotice('');
+    setError('');
+    setPendingReload(null);
+    return () => { generation.current++; };
+  }, [dataSource, flow.slug, editorSaveToken]);
+  useEffect(() => {
     let live = true;
     setVersions([]); setRollbackId(null); setVersionFailure('');
     setLoadingVersions(Boolean(dataSource.listVersions));
     dataSource.listVersions?.(flow.slug).then(items => { if (live) setVersions(items); }).catch(reason => { if (live) setVersionFailure(reason instanceof Error && reason.message || 'Unable to load versions'); }).finally(() => { if (live) setLoadingVersions(false); });
     return () => { live = false; };
-  }, [dataSource, flow.slug, versionRefresh]);
+  }, [dataSource, flow.slug, versionRefresh, editorSaveToken]);
   useEffect(() => {
     let live = true; setWorkspaceReady(false); setWorkspaceFailure('');
     dataSource.listFlows().then(flows => { if (live) { setWorkspaceFlows(flows); setWorkspaceReady(true); } }).catch(reason => { if (live) setWorkspaceFailure(reason instanceof Error && reason.message || 'Unable to load organization flows'); });
     return () => { live = false; };
   }, [dataSource, flow.slug, workspaceAttempt]);
-  async function rollback(id: string) {
-    if (!editable || !canPublish || mutationBusy) return;
-    if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before rolling back.'); return; }
+  async function withVersionLock(action: () => Promise<void>) {
+    if (busy) return;
     const lockToken = acquireMutationLock ? acquireMutationLock() : Symbol('gitops');
     if (!lockToken) return;
-    const startRev = getFlowRevision?.();
-    try { const reloaded = await mutateServerThenReload({ mutate: () => dataSource.publishFlow(flow.slug, id), invalidate: () => onServerMutated?.(), reload: () => dataSource.getFlow(flow.slug) }); onReplaceFlow(reloaded, startRev, { pinsAuthoritative: true }); onPublished?.(); setVersionRefresh(value => value + 1); setRollbackId(null); setError(''); setNotice('Version published.'); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to publish version'); }
-    finally { releaseMutationLock?.(lockToken); }
+    setVersionBusy(true);
+    try { await action(); }
+    finally { setVersionBusy(false); releaseMutationLock?.(lockToken); }
   }
+
+  async function reloadPublished(request: VersionReload) {
+    if (request.generation !== generation.current) return;
+    // A retry must preserve edits made since the original publication.
+    const { startRev } = request;
+    try {
+      const reloaded = await dataSource.getFlow(flow.slug);
+      if (request.generation !== generation.current) return;
+      onReplaceFlow(reloaded, startRev, { pinsAuthoritative: true });
+      setPendingReload(null);
+    } catch {
+      if (request.generation === generation.current) setPendingReload(request);
+    }
+  }
+
+  async function rollback({ id, version }: StudioFlowVersion, confirm: HTMLButtonElement) {
+    if (!editable || !canPublish || busy) return;
+    setNotice('');
+    setError('');
+    if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before rolling back.'); return; }
+    const request = { startRev: getFlowRevision?.(), generation: generation.current };
+    await withVersionLock(async () => {
+      try {
+        await mutateServerThenReload({
+          mutate: () => dataSource.publishFlow(flow.slug, id),
+          invalidate: () => {
+            onServerMutated?.();
+            onPublished?.();
+            if (request.generation !== generation.current) return;
+            setVersionRefresh(value => value + 1);
+            setRollbackId(null);
+            setPendingReload(null);
+            setNotice(`Published version ${version}.`);
+            focusAfterPublish.current = document.activeElement === confirm;
+          },
+          // The workspace outlives this tab, including an in-flight reload.
+          reload: () => onReloadPublished ? onReloadPublished(version, request.startRev) : reloadPublished(request),
+        });
+      } catch (reason) {
+        if (request.generation === generation.current) setError(reason instanceof Error ? reason.message : 'Unable to publish version');
+      }
+    });
+  }
+
   async function apply() {
     if (!editable || mutationBusy || !plan?.ok || hasDeletes) return;
     if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before applying a GitOps plan.'); return; }
@@ -119,7 +176,10 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     try {
       for (const candidate of candidates) if (changes.has(candidate.slug)) {
         const saved = await dataSource.saveDraft(candidate); completed.push(saved.slug);
-        if (saved.slug === flow.slug) onReplaceFlow(saved, startRev, { pinsAuthoritative: false });
+        if (saved.slug === flow.slug) {
+          setPendingReload(null);
+          onReplaceFlow(saved, startRev, { pinsAuthoritative: false });
+        }
       }
       setWorkspaceFlows(await dataSource.listFlows()); setError(''); setNotice('Plan applied as drafts.'); setImportOpen(false); setSource(''); setVersionRefresh(value => value + 1);
     } catch (reason) { setError(`${reason instanceof Error ? reason.message : 'Unable to apply plan'}${completed.length ? `. Saved before the error: ${completed.join(', ')}` : ''}`); }
@@ -161,11 +221,17 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   </>;
   return <div className="studio-json-pane">
     {actionsTarget ? createPortal(actions, actionsTarget) : <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2>{importOpen ? 'Import a file' : 'Versions'}</h2>
+      <h2 ref={heading} tabIndex={-1}>{importOpen ? 'Import a file' : 'Versions'}</h2>
       {actions}
     </div>}
     {error && <p className="studio-error" role="alert">{error}</p>}
-    {notice && <p role="status">{notice}</p>}
+    <p role="status" tabIndex={-1} ref={feedback} className={notice ? undefined : 'studio-sr-only'}>{notice}</p>
+    {pendingReload && <div role="alert" className="runs-notice">
+      The editor could not reload the automation. Your draft may be out of date.
+      <Button disabled={busy || hasUnappliedDrafts} onClick={() => void withVersionLock(() => reloadPublished(pendingReload))}>
+        {versionBusy ? 'Reloading…' : 'Reload automation'}
+      </Button>
+    </div>}
     {workspaceFailure && <div role="alert" className="runs-notice">
       {workspaceFailure}<Button onClick={retryWorkspace}>Try again</Button>
     </div>}
@@ -194,7 +260,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         <Button aria-pressed={comparison?.id === version.id} onClick={() => setDiffVersionId(comparison?.id === version.id ? null : version.id)}>
           {comparison?.id === version.id ? 'Hide changes' : 'Compare with draft'}
         </Button>
-        {canPublish && !version.published && <Button disabled={!editable || mutationBusy} onClick={() => setRollbackId(version.id)}>Go back to it</Button>}
+        {canPublish && !version.published && <Button disabled={!editable || busy} onClick={() => { setError(''); setRollbackId(version.id); }}>Go back to it</Button>}
       </div>}
     /> : <p>{dataSource.listVersions ? 'No saved versions.' : 'Version history is unavailable from this data source.'}</p>)}
     {comparison && diff && <SidePanel title={`Version ${comparison.version} and your draft`} onClose={() => setDiffVersionId(null)}
@@ -227,8 +293,13 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         {!diff.triggerChanged && diff.hasChanges && <p className="studio-muted">The start stays the same.</p>}
       </div>
     </SidePanel>}
-    <Dialog open={Boolean(target)} onOpenChange={open => { if (!open) setRollbackId(null); }}>
-      {target && <DialogContent>
+    <Dialog open={Boolean(target)} onOpenChange={open => { if (!open && !busy) setRollbackId(null); }}>
+      {target && <DialogContent onCloseAutoFocus={event => {
+        if (!focusAfterPublish.current) return;
+        focusAfterPublish.current = false;
+        event.preventDefault();
+        (heading.current ?? feedback.current)?.focus();
+      }}>
         <DialogHeader>
           <DialogTitle>Go back to version {target.version}?</DialogTitle>
           <DialogDescription>This publishes version {target.version} for new runs. Runs already under way keep the version they started on.{' '}
@@ -238,9 +309,9 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         {hasUnappliedDrafts && <p role="alert">Apply or discard pending edits first.</p>}
         {error && <p role="alert">{error}</p>}
         <DialogFooter>
-          <Button onClick={() => setRollbackId(null)}>{loaded && draft ? `Keep draft version ${loaded.version}` : 'Cancel'}</Button>
-          <Button variant="primary" disabled={mutationBusy || hasUnappliedDrafts || !editable || !canPublish}
-            onClick={() => void rollback(target.id)}>Publish version {target.version}</Button>
+          <Button disabled={busy} onClick={() => setRollbackId(null)}>{loaded && draft ? `Keep draft version ${loaded.version}` : 'Cancel'}</Button>
+          <Button variant="primary" disabled={busy || hasUnappliedDrafts || !editable || !canPublish}
+            onClick={event => void rollback(target, event.currentTarget)}>Publish version {target.version}</Button>
         </DialogFooter>
       </DialogContent>}
     </Dialog>

@@ -23,6 +23,9 @@ import {
   startConsoleSignIn,
 } from '../console-session';
 import { readServerFrameContext } from '../server-frame';
+import { NextRequest } from 'next/server';
+import * as proxy from '../../app/api/flows/[...path]/route';
+import { createStudioSession } from '../studio-data-source';
 
 const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const publicJwk: JsonWebKey = {
@@ -51,7 +54,7 @@ function parseSetCookies(res: Response): Map<string, string> {
   return out;
 }
 
-async function mintSealedSessionCookie(): Promise<{ name: string; value: string }> {
+async function mintSealedSessionCookie(subject = 'usr_sf_1', orgId = 'org_sf'): Promise<{ name: string; value: string }> {
   const config = readConsoleSignInEnvConfig()!;
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
@@ -65,11 +68,11 @@ async function mintSealedSessionCookie(): Promise<{ name: string; value: string 
   const accessToken = signJwt({
     iss: config.consoleUrl,
     aud: config.resourceUri,
-    sub: 'usr_sf_1',
+    sub: subject,
     client_id: config.clientId,
     actor_kind: 'person',
     scope: 'profile',
-    org_id: 'org_sf',
+    org_id: orgId,
     org_role: 'admin',
     name: 'Alex',
     iat: nowSec,
@@ -176,10 +179,135 @@ describe('readServerFrameContext', () => {
       appName: 'Automations',
       signedIn: true,
       accountName: 'Alex',
+      replayScope: expect.stringMatching(/^[a-f0-9]{64}$/),
+      orgId: 'org_sf',
       orgRole: 'admin',
       storeId: undefined,
       consoleUrl: 'https://console.archwayai.com',
     });
+  });
+
+  it('keeps retries scoped to the same signed-in person and organization across sign-ins', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('down', { status: 503 })) as unknown as typeof fetch;
+    async function scopeFor(person: string, org: string) {
+      const cookie = await mintSealedSessionCookie(person, org);
+      cookieJar.set(cookie.name, cookie.value);
+      return (await readServerFrameContext()).replayScope;
+    }
+    const original = await scopeFor('usr_sf_1', 'org_sf');
+    expect(original).toBeTruthy();
+    expect(await scopeFor('usr_sf_2', 'org_sf')).not.toBe(original);
+    expect(await scopeFor('usr_sf_1', 'org_other')).not.toBe(original);
+    expect(await scopeFor('usr_sf_1', 'org_sf')).toBe(original);
+  });
+
+  it('rejects a stale save across tabs with the same slug, even if the cookie changes after the flow list loads', async () => {
+    const origin = 'https://flows.archwayai.com';
+    const api = 'http://127.0.0.1:4101';
+    process.env.ARCHWAY_FLOWS_STUDIO_ALLOWED_HOSTS = 'flows.archwayai.com';
+    process.env.ARCHWAY_FLOWS_API_URL = api;
+    const slug = 'orders';
+    const a = await mintSealedSessionCookie('operator', 'org_a');
+    const b = await mintSealedSessionCookie('operator', 'org_b');
+    const other = await mintSealedSessionCookie('another', 'org_b');
+    let current = a;
+    let switchAfterList = false;
+    const forwarded: string[] = [];
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/jwks')) return Response.json({ keys: [publicJwk] });
+      if (url.startsWith('/api/flows/')) {
+        const headers = new Headers(init?.headers);
+        headers.set('host', 'flows.archwayai.com');
+        headers.set('sec-fetch-site', 'same-origin');
+        headers.set('cookie', `${current.name}=${current.value}`);
+        const request = new NextRequest(origin + url, { method: init?.method, body: init?.body, headers });
+        const method = request.method as 'GET' | 'POST' | 'PUT' | 'DELETE';
+        const path = url.slice('/api/flows/'.length).split('/');
+        return proxy[method](request, { params: Promise.resolve({ path }) });
+      }
+      if (!url.startsWith(api)) return new Response(null, { status: 503 });
+      const path = new URL(url).pathname;
+      forwarded.push(`${init?.method} ${path}`);
+      if (path === '/v1/flows') {
+        if (switchAfterList) current = b;
+        return Response.json({ flows: [{ slug }] });
+      }
+      if (path === '/v1/flows/orders') {
+        const tenant = current === a ? 'A' : 'B';
+        return Response.json({ definition: { slug, title: tenant, pinData: { start: tenant } }, loaded_version_id: tenant });
+      }
+      if (path.endsWith('/versions')) return Response.json({ id: 'saved' });
+      if (path.endsWith('/shadow-replay')) return Response.json({ results: [] });
+      if (path.endsWith('/simulate')) return Response.json({ finalStatus: 'succeeded', steps: [] });
+      if (path === '/v1/runs') return Response.json({ runs: [] });
+      return Response.json({});
+    };
+    async function openTab(cookie: typeof a) {
+      current = cookie;
+      cookieJar.set(cookie.name, cookie.value);
+      const frame = await readServerFrameContext();
+      expect(frame.orgRole).toBe('admin');
+      return createStudioSession(true, frame, vi.fn());
+    }
+
+    const { dataSource: first, operations, bindings } = await openTab(a);
+    const draft = { ...await first.getFlow(slug), title: 'Private edits in A' };
+    await first.saveDraft(draft);
+    await first.setPinData!(slug, 'start', 'private');
+    await first.simulateFlow(slug);
+    await bindings.deleteBinding('store-primary');
+    expect((await operations.runShadowReplay(slug, { definition: draft })).runs).toEqual([]);
+    expect(forwarded).toContain('DELETE /v1/connect/bindings/store-primary');
+    expect(forwarded).toContain('POST /v1/flows/orders/shadow-replay');
+    expect((await first.getFlow(slug)).pinData).toEqual({ start: 'private' });
+    expect(await first.listRuns()).toHaveLength(1);
+
+    const { dataSource: second } = await openTab(b);
+    forwarded.length = 0;
+    const conflict = { status: 409, body: { error: 'org_context_changed' } };
+    await expect(first.saveDraft(draft)).rejects.toMatchObject(conflict);
+    await expect(first.setPinData!(slug, 'start', {})).rejects.toMatchObject(conflict);
+    await expect(first.setPinData!(slug, 'start', null)).rejects.toMatchObject(conflict);
+    await expect(operations.runShadowReplay(slug, { definition: draft })).rejects.toMatchObject({ status: 409 });
+    await expect(bindings.deleteBinding('store-primary')).rejects.toMatchObject({ status: 409 });
+    const unbound = await fetch('/api/flows/v1/flows', {
+      method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' },
+    });
+    expect(unbound.status).toBe(409);
+    expect(forwarded).toEqual([]);
+
+    current = a;
+    switchAfterList = true;
+    await expect(first.saveDraft(draft)).rejects.toMatchObject(conflict);
+    expect(forwarded).toEqual(['GET /v1/flows']);
+    switchAfterList = false;
+    expect(second.getLoadedVersionId!(slug)).toBeUndefined();
+    const bFlow = await second.getFlow(slug);
+    expect(bFlow).toMatchObject({ title: 'B', pinData: { start: 'B' } });
+    expect(second.getLoadedVersionId!(slug)).toBe('B');
+    expect(second.getLoadedVersionPinData!(slug)).toEqual({ start: 'B' });
+    expect(await second.listRuns()).toEqual([]);
+    await second.saveDraft({ ...bFlow, title: 'B edits' });
+    expect(forwarded.filter(call => call.startsWith('POST'))).toEqual(['POST /v1/flows/orders/versions']);
+
+    const { dataSource: third } = await openTab(other);
+    forwarded.length = 0;
+    await expect(second.publishFlow(slug)).rejects.toMatchObject(conflict);
+    expect(forwarded).toEqual([]);
+    expect((await third.getFlow(slug)).title).toBe('B');
+  });
+
+  it('enables standalone recovery only for an explicitly configured single-tenant proxy', async () => {
+    delete process.env.ARCHWAY_CONSOLE_URL;
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4101';
+    process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '0';
+    expect((await readServerFrameContext()).replayScope).toBeUndefined();
+    process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY = '1';
+    const first = (await readServerFrameContext()).replayScope;
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    process.env.ARCHWAY_FLOWS_API_URL = 'http://127.0.0.1:4201';
+    expect((await readServerFrameContext()).replayScope).not.toBe(first);
   });
 
   it('ships non-empty favicon.ico and icon.svg assets', () => {

@@ -27,6 +27,7 @@ for required_file in \
   sql/0010_harden_definer_search_path_and_temp.sql \
   sql/0011_table_comments.sql \
   sql/0012_rls_org_helper.sql \
+  sql/0013_callback_provenance_audit_index.sql \
   sql/migrations.json \
   sql/schema.sql \
   sql/setup-backup-role.sql \
@@ -85,8 +86,8 @@ const diskSqlMigrations = fs.readdirSync("sql").filter((f) => /^\d{4}_.*\.sql$/.
 const manifestFiles = dbManifest.migrations.map((m) => m.file);
 assert.deepEqual([...manifestFiles].sort(), diskSqlMigrations, "sql/migrations.json must cover every sql/NNNN_*.sql file");
 assert.ok(getTransactionalMigrations(dbManifest).some((m) => m.file === "0012_rls_org_helper.sql"));
-assert.equal(getConcurrentMigrations(dbManifest).length, 3);
-assert.equal(getConcurrentIndexNames(dbManifest).length, 11);
+assert.equal(getConcurrentMigrations(dbManifest).length, 4);
+assert.equal(getConcurrentIndexNames(dbManifest).length, 12);
 const composeManifestCheck = fs.readFileSync("compose.quickstart.yml", "utf8");
 assert.ok(composeManifestCheck.includes("/sql/migrations.json"), "compose.quickstart.yml must load /sql/migrations.json");
 

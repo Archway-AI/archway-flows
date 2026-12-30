@@ -6,7 +6,7 @@ import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows
 import { canonicalDigest, canonicalizeJson, sha256Hex } from '@archwayai/flows-config';
 import { verifyRunProvenanceBundle } from '@archwayai/flows-extensions';
 import { createApp, createStaticTokenAuthResolver } from '../dist/index.js';
-import { AGENT_CALLBACKS_NAMESPACE, buildCallbackKeyring, callbackPayloadSha256 } from '../dist/agent-callbacks.js';
+import { AGENT_CALLBACKS_NAMESPACE, AGENT_CALLBACK_OUTBOX_NAMESPACE, MAX_CALLBACK_ATTEMPTS, buildCallbackKeyring, callbackPayloadSha256, encryptCallbackSecret } from '../dist/agent-callbacks.js';
 import { createAgentCallbackDispatcher } from '../dist/agent-callback-dispatcher.js';
 
 type Row = Record<string, any>;
@@ -524,6 +524,7 @@ test('Postgres provenance bundle and shadow replay enforce byte budgets, windows
         'fl_audit_log_replay_org_resource_idx',
         'fl_audit_log_agent_trigger_org_resource_idx',
         'fl_audit_log_callback_delivered_idx',
+        'fl_audit_log_callback_provenance_idx',
         'fl_dedupe_keys_agent_cb_sent_run_idx',
         'fl_state_kv_agent_cb_outbox_run_idx',
       ]],
@@ -531,6 +532,7 @@ test('Postgres provenance bundle and shadow replay enforce byte budgets, windows
     assert.deepEqual(idxCheck.rows, [
       { name: 'fl_audit_log_agent_trigger_org_resource_idx', valid: true },
       { name: 'fl_audit_log_callback_delivered_idx', valid: true },
+      { name: 'fl_audit_log_callback_provenance_idx', valid: true },
       { name: 'fl_audit_log_replay_org_resource_idx', valid: true },
       { name: 'fl_dedupe_keys_agent_cb_sent_run_idx', valid: true },
       { name: 'fl_state_kv_agent_cb_outbox_run_idx', valid: true },
@@ -1049,6 +1051,102 @@ test('Postgres provenance bundle and shadow replay enforce byte budgets, windows
     assert.deepEqual(mvBundle.replayAudit.capturedStepAttempts, { s1: 1, s2: 1, s3: 1, s4: 1, s5: 1 });
     assert.equal(verifyRunProvenanceBundle(JSON.parse(JSON.stringify(mvBundle))).ok, true);
   } finally {
+    await close();
+  }
+});
+
+test('Postgres run bundles retain terminal callback failures after dedupe expiry without resending', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+  const org = 'callback_history';
+  const slug = 'history';
+  const runs = ['final_attempt', 'lease_exhausted', 'outbox_expired', 'successful'];
+  const secret = randomUUID();
+  const keyring = buildCallbackKeyring(secret);
+  const sent: string[] = [];
+  const controller = new AbortController();
+  try {
+    const dispatcher = createAgentCallbackDispatcher({
+      pool, keyring, isTenantOrgId: id => id === org, syncValidationNamespace: '_sync_output_validation',
+      markValidationIncomplete: async () => undefined, callbackRetryBaseMs: 1000, callbackSweepIntervalMs: 0,
+      shutdownSignal: controller.signal,
+      callbackSender: async delivery => {
+        const run = String(delivery.payload.run_record_id);
+        sent.push(run);
+        if (run === 'final_attempt') throw new Error('synthetic delivery failure with private details');
+      },
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const created = new Date((now - 120) * 1000);
+    const flow = definition(slug);
+    await withOrgTx(pool, org, async client => {
+      await client.query("INSERT INTO fl_flows (id,org_id,slug,title,status) VALUES ('f',$1,$2,'History','active')", [org, slug]);
+      await client.query(
+        "INSERT INTO fl_flow_versions (id,org_id,flow_id,version_num,definition_json,content_sha256,published_by) VALUES ('v',$1,'f',1,$2,$3,'tester')",
+        [org, flow, sha256Hex(canonicalizeJson(flow))],
+      );
+      await client.query('INSERT INTO fl_state_kv (org_id,namespace,key,value_json) VALUES ($1,$2,$3,$4)', [
+        org, AGENT_CALLBACKS_NAMESPACE, 'cb_history', {
+          id: 'cb_history', version: 'v1', url: 'https://callbacks.example.test/receive', events: ['run.completed'],
+          flow_slug: slug, created_at: created.toISOString(), created_at_ms: created.getTime(), created_by: 'tester',
+          ...encryptCallbackSecret(randomUUID(), keyring, org, 'cb_history'),
+        },
+      ]);
+      for (const id of runs) {
+        await client.query(
+          `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_payload_json,started_at,finished_at)
+           VALUES ($1,$2,'f','v',$3,$4,'succeeded','{}',now(),now())`,
+          [id, org, 'workflow_' + id, 'run_' + id],
+        );
+      }
+      assert.equal(await dispatcher.safeEnqueueInTx(client, org, runs, now), runs.length);
+      await client.query(
+        `UPDATE fl_state_kv SET value_json = jsonb_set(value_json, '{attempts}', to_jsonb(
+           CASE value_json->>'run_record_id' WHEN 'final_attempt' THEN $2::int - 1 WHEN 'lease_exhausted' THEN $2::int ELSE 0 END)),
+           expires_at = CASE WHEN value_json->>'run_record_id' = 'outbox_expired' THEN now() - interval '1 second' ELSE expires_at END
+         WHERE namespace = $1`,
+        [AGENT_CALLBACK_OUTBOX_NAMESPACE, MAX_CALLBACK_ATTEMPTS],
+      );
+    });
+    dispatcher.triggerDrain(org);
+    assert.equal(await dispatcher.drainInFlight(), true);
+    assert.deepEqual(sent.sort(), ['final_attempt', 'successful']);
+    const app = createApp({
+      pool, internalAuthSecret: secret,
+      authResolver: createStaticTokenAuthResolver({ owner: { orgId: org, actorId: 'tester' } }),
+      ingressResolver: () => null, callbackSweepIntervalMs: 0, shutdownSignal: controller.signal,
+      workflowStarter: { async startWorkflow() { throw new Error('unexpected dispatch'); } },
+    });
+    const callbacks = async (id: string) => {
+      const res = await app.request('/v1/runs/' + id + '/bundle', { headers: { authorization: 'Bearer owner' } });
+      assert.equal(res.status, 200);
+      const { bundle } = await res.json() as { bundle: { callbacks: Row[] } };
+      assert.equal(verifyRunProvenanceBundle(bundle).ok, true);
+      return bundle.callbacks;
+    };
+    const before = await Promise.all(runs.map(callbacks));
+    assert.deepEqual(before.map(items => items.map(item => item.status)), [['failed'], ['failed'], ['failed'], ['delivered']]);
+    await withOrgTx(pool, org, async client => {
+      const expired = await client.query("DELETE FROM fl_dedupe_keys WHERE scope='_agent_cb_sent'");
+      assert.equal(expired.rowCount, runs.length);
+    });
+    assert.deepEqual(await Promise.all(runs.map(callbacks)), before);
+    const failures = (tenant: string) => withOrgTx(pool, tenant, client => client.query(
+      "SELECT resource_id,metadata_json FROM fl_audit_log WHERE action='agent_callback.failed' ORDER BY resource_id",
+    ));
+    assert.equal((await failures('other_org')).rowCount, 0);
+    const audit = (await failures(org)).rows;
+    assert.deepEqual(audit.map(row => row.resource_id), runs.slice(0, 3));
+    for (const [i, row] of audit.entries()) {
+      assert.deepEqual(row.metadata_json, {
+        event: 'run.completed', delivery_id: before[i]![0]!.deliveryId,
+        attempts: i === 2 ? 0 : MAX_CALLBACK_ATTEMPTS,
+      });
+    }
+    assert.deepEqual(sent.sort(), ['final_attempt', 'successful']);
+  } finally {
+    controller.abort();
     await close();
   }
 });
