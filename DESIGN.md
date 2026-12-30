@@ -11,7 +11,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Empty search shows recent automations from the current frame and actions the user can take. Search results use the shared frame and group matches by kind.
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
 - “Sign in with Archway Console” returns to the requested page. A link for a different organization starts sign-in once. If the organization still differs, the app asks the person to choose it in Console.
-- When Console cannot check the session, offer Reload page first. Keep sign-in and Console links when configured. A missing session still needs sign-in.
+- When Console cannot check the session, offer Reload page first. Keep sign-in and Console links when configured. If the connection settings cannot be read, ask an administrator to repair the connection before reloading. A missing session still needs sign-in.
 - An incomplete sign-in does not establish that someone lacks access. Keep the retry and Console links and explain whom to ask if access is needed.
 - Each signed-in frame keeps its drafts, pins, versions, and test runs for the verified organization, person, and store. If another tab changes the account or organization, the page asks the operator to switch back or reload. Reloading discards unsaved changes.
 - When the browser blocks tab storage, theme changes still apply in the open frame.

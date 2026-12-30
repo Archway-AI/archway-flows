@@ -54,6 +54,7 @@ describe('Automations entry', () => {
 
   it('offers to reload the current page before asking for another sign-in during an outage', () => {
     const html = gate(true, 'https://console.example.test');
+    expect(html).toContain('Console temporarily unavailable');
     expect(html).toContain('Try reloading in a moment.');
     expect(html).toContain('href="">Reload page</a>');
     expect(html).not.toContain('Sign in required');
@@ -68,6 +69,8 @@ describe('Automations entry', () => {
     expect(signedOut).toContain('href="/api/auth/sign-in?returnTo=%2Fruns"');
     expect(signedOut).not.toContain('Reload page');
     const unavailable = gate(true);
+    expect(unavailable).toContain('Console connection needs attention');
+    expect(unavailable).not.toContain('temporarily unavailable');
     expect(unavailable).toContain('Ask your administrator to check the Console connection');
     expect(unavailable).not.toContain('Try reloading in a moment.');
     expect(unavailable).toContain('Reload page');

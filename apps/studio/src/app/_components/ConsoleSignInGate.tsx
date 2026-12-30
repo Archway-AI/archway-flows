@@ -11,13 +11,14 @@ export function ConsoleSignInGate({
   returnTo: string;
 }) {
   const safeReturnTo = returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/';
+  const unavailableTitle = frame.consoleUrl ? 'Console temporarily unavailable' : 'Console connection needs attention';
   const unavailableMessage = frame.consoleUrl
     ? 'Archway Console could not verify your session right now. Try reloading in a moment.'
     : 'Ask your administrator to check the Console connection for Automations. Reload this page after it is fixed.';
   return (
-    <LonePage><section className="grid gap-4" aria-label={frame.authUnavailable ? 'Console unavailable' : 'Sign in required'}>
+    <LonePage><section className="grid gap-4" aria-label={frame.authUnavailable ? unavailableTitle : 'Sign in required'}>
       <h1 className="text-center text-xl font-semibold">
-        {frame.authUnavailable ? 'Console temporarily unavailable' : `Sign in to ${frame.appName}`}
+        {frame.authUnavailable ? unavailableTitle : `Sign in to ${frame.appName}`}
       </h1>
       <p className="text-ds-muted">
         {frame.authUnavailable
