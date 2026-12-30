@@ -751,6 +751,12 @@ CREATE INDEX fl_audit_log_agent_trigger_org_resource_idx ON public.fl_audit_log 
 CREATE INDEX fl_audit_log_callback_delivered_idx ON public.fl_audit_log USING btree (org_id, resource_id) WHERE (action = 'agent_callback.delivered'::text);
 
 --
+-- Name: fl_audit_log_callback_provenance_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX fl_audit_log_callback_provenance_idx ON public.fl_audit_log USING btree (org_id, resource_id) WHERE ((resource_type = 'run'::text) AND (action = ANY (ARRAY['agent_callback.delivered'::text, 'agent_callback.failed'::text])));
+
+--
 -- Name: fl_audit_log_org_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 

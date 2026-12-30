@@ -122,8 +122,10 @@ test('unified migration manifest separates transactional and concurrent phases c
     '0006_agent_callback_indexes.sql',
     '0007_replay_audit_index.sql',
     '0008_run_list_indexes.sql',
+    '0013_callback_provenance_audit_index.sql',
   ]);
-  assert.equal(concIndexes.length, 11);
+  assert.equal(concIndexes.length, 12);
+  assert.ok(concIndexes.includes('fl_audit_log_callback_provenance_idx'));
 
   assert.throws(
     () =>
