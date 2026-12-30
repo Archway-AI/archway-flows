@@ -11,6 +11,9 @@ export function ConsoleSignInGate({
   returnTo: string;
 }) {
   const safeReturnTo = returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/';
+  const unavailableMessage = frame.consoleUrl
+    ? 'Archway Console could not verify your session right now. Try reloading in a moment.'
+    : 'Ask your administrator to check the Console connection for Automations. Reload this page after it is fixed.';
   return (
     <LonePage><section className="grid gap-4" aria-label={frame.authUnavailable ? 'Console unavailable' : 'Sign in required'}>
       <h1 className="text-center text-xl font-semibold">
@@ -18,7 +21,7 @@ export function ConsoleSignInGate({
       </h1>
       <p className="text-ds-muted">
         {frame.authUnavailable
-          ? 'Archway Console could not verify your session right now. Try reloading in a moment.'
+          ? unavailableMessage
           : 'Connect your Archway Console session to view and edit automations for your organization.'}
       </p>
       <div className="grid gap-3">
