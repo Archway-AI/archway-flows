@@ -1,4 +1,5 @@
 import { LonePage } from '@archwayai/ui/ui';
+import { isStudioSelection } from '../../../lib/studio-return';
 import { readServerFrameContext } from '../../../lib/server-frame';
 
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,7 @@ const ERROR_COPY: Record<string, string> = {
 export default async function SignInPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; returnTo?: string }>;
+  searchParams: Promise<{ error?: string; returnTo?: string; retryOrg?: string; retryStore?: string }>;
 }) {
   const params = await searchParams;
   const ctx = await readServerFrameContext();
@@ -33,6 +34,12 @@ export default async function SignInPage({
       ? params.returnTo
       : '/';
 
+  const signIn = new URLSearchParams({ returnTo });
+  if (params.error === 'console_unavailable' || params.error === 'token_exchange_failed' || params.error === 'token_refused') {
+    if (isStudioSelection(params.retryOrg)) signIn.set('org_id', params.retryOrg);
+    if (isStudioSelection(params.retryStore)) signIn.set('store_id', params.retryStore);
+  }
+
   return (
     <LonePage><section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-[0.8125rem] leading-[1.125rem]" aria-label="Sign in">
       <h1 className="text-center text-2xl font-semibold tracking-tight">Sign in to {ctx.appName}</h1>
@@ -46,7 +53,7 @@ export default async function SignInPage({
           <div className="grid gap-5">
             <a
               className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 text-center font-medium"
-              href={`/api/auth/sign-in?returnTo=${encodeURIComponent(returnTo)}`}
+              href={`/api/auth/sign-in?${signIn}`}
             >
               Sign in with Archway Console
             </a>

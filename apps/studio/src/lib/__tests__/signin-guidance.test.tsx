@@ -1,6 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { ConsoleSignInGate } from '../../app/_components/ConsoleSignInGate';
+import { studioRetryPath } from '../studio-return';
+import HomePage from '../../app/(studio)/page';
+import FlowPage from '../../app/(studio)/flows/[slug]/page';
+import RunsPage from '../../app/(studio)/runs/page';
 import SignInPage from '../../app/(studio)/sign-in/page';
 
 vi.mock('../server-frame', () => ({
@@ -27,6 +31,17 @@ describe('Automations sign-in guidance', () => {
     expect(html).not.toContain('does not have access');
     expect(html).toContain('href="/api/auth/sign-in?returnTo=%2Fruns"');
     expect(html).toContain('href="https://console.example.test"');
+  });
+
+  it('keeps the requested workspace and store on the manual retry button', async () => {
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({
+      error: 'console_unavailable',
+      returnTo: '/runs?run=24',
+      retryOrg: 'org_fieldwork',
+      retryStore: 'store_1',
+    }) }));
+    expect(html).toContain('href="/api/auth/sign-in?returnTo=%2Fruns%3Frun%3D24&amp;org_id=org_fieldwork&amp;store_id=store_1"');
+    expect(html).toContain('role="alert"');
   });
 
   it('keeps explicit sign-in and organization mismatch separate', async () => {
@@ -76,5 +91,35 @@ describe('Automations entry', () => {
     expect(unavailable).toContain('Reload page');
     expect(unavailable).not.toContain('/api/auth/sign-in');
     expect(unavailable).not.toContain('Open Console');
+  });
+});
+
+describe('Studio entry destinations', () => {
+  it('keeps the active status filter on the opening list', async () => {
+    const page = await HomePage({ searchParams: Promise.resolve({ status: 'active', q: 'example' }) });
+    expect(renderToStaticMarkup(page)).toContain('returnTo=%2F%3Fstatus%3Dactive"');
+  });
+
+  it('shows only Studio routes and supported, unambiguous selections on the error page', () => {
+    const studio = 'https://flows.example.test';
+    const editor = new URL('/flows/welcome?run=24&node=a&node=b&tab=runs&q=example#editor', studio);
+    expect(studioRetryPath(editor)).toBe('/flows/welcome?tab=runs&run=24');
+    expect(studioRetryPath(new URL('/settings/services', studio))).toBe('/settings/services');
+    expect(studioRetryPath(new URL('/sign-in', studio))).toBe('/');
+  });
+
+  it('keeps run selection without forwarding free text or framework parameters', async () => {
+    const page = await RunsPage({
+      searchParams: Promise.resolve({ flow: 'welcome', run: '24', status: 'failed', q: 'test', _rsc: 'internal' }),
+    });
+    expect(renderToStaticMarkup(page)).toContain('returnTo=%2Fruns%3Fflow%3Dwelcome%26run%3D24%26status%3Dfailed"');
+  });
+
+  it('keeps the selected step and drops ambiguous parameters', async () => {
+    const page = await FlowPage({
+      params: Promise.resolve({ slug: 'welcome' }),
+      searchParams: Promise.resolve({ tab: 'runs', mode: ['view', 'edit'], run: 'r2', node: 'n3' }),
+    });
+    expect(renderToStaticMarkup(page)).toContain('returnTo=%2Fflows%2Fwelcome%3Ftab%3Druns%26run%3Dr2%26node%3Dn3"');
   });
 });
