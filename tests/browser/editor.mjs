@@ -63,7 +63,7 @@ test('editor layout and actions', async t => {
         await page.getByRole('tab', { name: 'Output', exact: true }).click();
         const button = page.locator('.studio-test-data button[aria-haspopup=menu]:visible').first();
         await button.click();
-        const sample = page.getByRole('menuitemradio', { name: 'Sample event' });
+        const sample = page.getByRole('menuitemradio', { name: 'Example event' });
         const custom = page.getByRole('menuitem', { name: 'Use custom data' });
         for (const item of [sample, custom]) {
           assert.ok(await item.evaluate(el => {
