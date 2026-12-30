@@ -20,7 +20,9 @@ import {
   SLUG_RE,
   isObject,
   readJsonObject,
+  type BackfillPreview,
   type JsonObject,
+  type PreviewReservation,
   type Wave4Context,
 } from './wave4-context.js';
 
@@ -140,7 +142,7 @@ export function reentryKeysForEntity(entity: keyof typeof REENTRY_KEY_KINDS, val
 }
 
 export type ReentryDecision =
-  | { readonly allowed: true }
+  | { readonly allowed: true; readonly reservation?: PreviewReservation }
   | { readonly allowed: false; readonly entityKey: string; readonly policy: Exclude<ReentryPolicy, 'always'> };
 
 export interface ReentryClaimInput {
@@ -151,7 +153,7 @@ export interface ReentryClaimInput {
   readonly personKey: string | undefined;
   readonly workflowId: string;
   readonly nowSec: number;
-  readonly dryRun?: boolean;
+  readonly dryRun?: boolean | BackfillPreview;
 }
 
 export async function claimReentry(client: PoolClient, input: ReentryClaimInput): Promise<ReentryDecision> {
@@ -169,7 +171,12 @@ export async function claimReentry(client: PoolClient, input: ReentryClaimInput)
          AND metadata_json->>'workflow_id' IS DISTINCT FROM $4`,
       [scope, entityKey, input.nowSec, input.workflowId],
     );
-    return held.rows.length === 0 ? { allowed: true } : { allowed: false, entityKey, policy };
+    if (held.rows.length > 0) return { allowed: false, entityKey, policy };
+    if (input.dryRun === true) return { allowed: true };
+    const key = `${scope}:${entityKey}`;
+    const until = input.dryRun.reentryUntilSec.get(key);
+    if (until === null || (until !== undefined && until > input.nowSec)) return { allowed: false, entityKey, policy };
+    return { allowed: true, reservation: { key, expiresAtSec: ttlSec === null ? null : input.nowSec + ttlSec } };
   }
   const claimed = await client.query(
     `INSERT INTO fl_dedupe_keys (org_id,scope,dedupe_key,metadata_json,created_at,expires_at)

@@ -98,6 +98,16 @@ export interface RunStartPrimitives {
   readonly cancelOnWithdrawal: (definition: JsonObject) => boolean;
 }
 
+export interface BackfillPreview {
+  readonly workflowIds: ReadonlySet<string>;
+  readonly reentryUntilSec: ReadonlyMap<string, number | null>;
+}
+
+export interface PreviewReservation {
+  readonly key: string;
+  readonly expiresAtSec: number | null;
+}
+
 export interface StartFlowRunInput {
   readonly orgId: string;
   readonly flowSlug: string;
@@ -105,12 +115,12 @@ export interface StartFlowRunInput {
   readonly triggerEventId: string;
   readonly event: JsonObject;
   readonly expectedTriggerKind?: string;
-  readonly dryRun?: boolean;
+  readonly preview?: BackfillPreview;
 }
 
 export type StartFlowRunOutcome =
   | { readonly kind: 'started'; readonly runRecordId: string; readonly workflowId: string; readonly runId: string }
-  | { readonly kind: 'would_start'; readonly workflowId: string }
+  | { readonly kind: 'would_start'; readonly workflowId: string; readonly reservation?: PreviewReservation }
   | { readonly kind: 'duplicate'; readonly workflowId: string }
   | { readonly kind: 'reentry_blocked'; readonly entityKey: string }
   | { readonly kind: 'filtered' }
