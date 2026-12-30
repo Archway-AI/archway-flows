@@ -10,7 +10,7 @@ const ERROR_COPY: Record<string, string> = {
   expired_sign_in: 'That sign-in took too long. Start again.',
   console_unavailable: 'Archway Console could not verify your session. Try again.',
   token_exchange_failed: 'Archway Console did not accept this sign-in.',
-  token_refused: 'Your account does not have access to this organization.',
+  token_refused: 'We could not complete sign-in. Try signing in again. If you need access, ask an owner or admin of your organization.',
 };
 
 export default async function SignInPage({
@@ -38,8 +38,7 @@ export default async function SignInPage({
       <h1 className="text-center text-2xl font-semibold tracking-tight">Sign in to {ctx.appName}</h1>
       {errorMessage && (
         <p className="text-ds-danger" role="alert">
-          {params.error === 'token_refused' && ctx.organizationName
-            ? `Your account does not have access to ${ctx.organizationName}.` : errorMessage}
+          {errorMessage}
         </p>
       )}
       {ctx.consoleConfigured ? (
