@@ -1,3 +1,4 @@
+import { StandaloneWorkspace } from '../../app/_components/StandaloneWorkspace';
 import { TemplatesPage } from '../../app/_components/TemplatesPage';
 import { GitOpsPanel } from '../../components/GitOpsPanel';
 import { SettingsPanel } from '../../app/_components/SettingsPanel';
@@ -8,13 +9,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CopilotPanel } from '../../components/CopilotPanel';
 import { FlowsAppFrame } from '../../components/FlowsAppFrame';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
+import { RunInspector } from '../../components/RunInspector';
 import type { ServerFrameContext } from '../server-frame';
 import type { StudioDataSource, StudioFlow } from '../types';
 
+const query = vi.hoisted(() => ({ value: '' }));
 vi.mock('next/navigation', () => ({
   usePathname: () => '/flows/frame-test-flow',
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(query.value),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,6 +35,8 @@ afterEach(async () => {
     await act(async () => current.root.unmount());
     current.host.remove();
   }
+  delete document.documentElement.dataset.dsMode;
+  query.value = '';
   vi.unstubAllGlobals();
 });
 
@@ -430,6 +435,101 @@ it('keeps version history retryable through a slow read and a refusal', async ()
 it('groups available actions under Do before typing', async () => {
   const actions = await studioSearch(makeDataSource(), true, vi.fn())('');
   expect(actions.find(action => action.label === 'New automation')?.group).toBe('Do');
+});
+
+it('keeps stale edits visible for recovery and resets the real editor when the verified scope changes', async () => {
+  query.value = 'mode=edit&node=step_1';
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  let currentScope = 'person-a';
+  const writes: string[] = [];
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    const scope = headers.get('X-Archway-Expected-Scope');
+    if (scope !== currentScope) {
+      return Response.json({ error: 'org_context_changed' }, { status: 409 });
+    }
+    if (init?.method !== 'GET') writes.push(input);
+    if (input.endsWith('/v1/flows/frame-test-flow')) {
+      return Response.json({ definition: {
+        ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' },
+        title: 'Orders for ' + scope, nodes: [{ id: 'step_1', type: 'noop', title: scope }],
+      } });
+    }
+    return Response.json({ flows: [{ slug: SAMPLE_FLOW.slug }], runs: [], extensions: [], versions: [] });
+  });
+  const render = (orgId: string) => act(async () => root.render(
+    <FlowsAppFrame apiEnabled initialContext={{
+      ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId, orgRole: 'admin', replayScope: currentScope,
+    }}>
+      <StandaloneWorkspace apiEnabled slug={SAMPLE_FLOW.slug} />
+    </FlowsAppFrame>,
+  ));
+  const stepTitle = () => host.querySelector<HTMLInputElement>('.studio-inspector input[placeholder]')!;
+  await render('org_a');
+  expect(stepTitle().value).toBe('person-a');
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(stepTitle(), 'Private edit');
+    stepTitle().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  currentScope = 'person-b';
+  await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'Save draft')!.click());
+  expect(writes).toEqual([]);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Switch back');
+  expect(host.querySelector('[role="alert"] button')?.textContent).toBe('Reload');
+  expect(stepTitle().value).toBe('Private edit');
+  await render('org_b');
+  expect(stepTitle().value).toBe('person-b');
+  expect(host.textContent).not.toContain('Switch back');
+  currentScope = 'another-person-b';
+  await render('org_b');
+  expect(stepTitle().value).toBe('another-person-b');
+});
+
+it('keeps the theme and retries an uncertain replay in the open frame when tab storage is denied', async () => {
+  const denied = () => { throw new DOMException('Storage denied', 'SecurityError'); };
+  vi.stubGlobal('sessionStorage', { getItem: denied, setItem: denied, removeItem: denied });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { host, root };
+  const ds = makeDataSource();
+  ds.listRuns = async () => [{ id: 'failed_run', flowSlug: SAMPLE_FLOW.slug, status: 'failed' }];
+  ds.getRunSteps = async () => [{ nodeId: 'step_1', status: 'failed' }];
+  const replay = vi.fn<StudioDataSource['replayRun']>()
+    .mockRejectedValueOnce(new TypeError('Response lost'))
+    .mockResolvedValueOnce({
+      ok: true, status: 'running', deduplicated: true, run_record_id: 'new', run_id: 'run', workflow_id: 'wf',
+    });
+  ds.replayRun = replay;
+  await act(async () => root.render(
+    <FlowsAppFrame initialContext={{ ...FRAME_CONTEXT, replayScope: 'owner' }}>
+      <RunInspector dataSource={ds} flowSlug={SAMPLE_FLOW.slug} runId="failed_run"
+        onRunChange={vi.fn()} onNodeChange={vi.fn()} />
+    </FlowsAppFrame>,
+  ));
+  const click = async (label: string) => {
+    const container = document.querySelector('[role="dialog"]') ?? document;
+    const button = [...container.querySelectorAll('button')].find(item => item.textContent?.trim() === label);
+    await act(async () => button!.click());
+  };
+  await click('Run again from here');
+  await click('Run again');
+  expect(host.textContent).toContain('This tab could not save the request');
+
+  const account = host.querySelector('button[aria-label^="Account,"]')!;
+  await act(async () => { account.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  const dark = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(item => item.textContent === 'Dark')!;
+  await act(async () => dark.click());
+  expect(document.documentElement.dataset.dsMode).toBe('dark');
+  await act(async () => { dark.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+
+  await click('Retry this request');
+  await click('Retry this request');
+  expect(replay).toHaveBeenCalledTimes(2);
+  expect(replay.mock.calls[0]?.[3]).toBeTruthy();
+  expect(replay.mock.calls[1]).toEqual(replay.mock.calls[0]);
+  expect(host.textContent).toContain('This run had already started.');
 });
 
 it('follows system appearance while Auto is selected', async () => {

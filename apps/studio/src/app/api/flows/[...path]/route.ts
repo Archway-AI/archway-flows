@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import {
+  consoleSessionScope,
   readConsoleSessionDetailed,
   readConsoleSignInEnvConfig,
 } from '../../../../lib/console-session';
@@ -63,7 +64,7 @@ async function proxyRequest(
   const incomingAuth = request.headers.get('authorization')?.trim();
   const hasCallerBearer = Boolean(incomingAuth?.toLowerCase().startsWith('bearer '));
   const singleTenantFallback = process.env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY === '1';
-  const isStateChanging = request.method === 'POST' || request.method === 'PUT' || request.method === 'DELETE';
+  const isStateChanging = request.method !== 'GET' && request.method !== 'HEAD';
   const requireSameOriginHeader = isStateChanging || !hasCallerBearer;
 
   let consoleConfig;
@@ -117,7 +118,18 @@ async function proxyRequest(
     if (sessionRes.status !== 'authenticated') {
       return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
     }
-    effectiveAuth = `Bearer ${sessionRes.session.accessToken}`;
+    const { auth, accessToken } = sessionRes.session;
+    const expectedOrg = request.headers.get('X-Archway-Expected-Org-Id');
+    const expectedScope = request.headers.get('X-Archway-Expected-Scope');
+    if ((isStateChanging || expectedOrg !== null || expectedScope !== null) &&
+        (expectedOrg !== auth.orgId || expectedScope !== consoleSessionScope(consoleConfig, auth))) {
+      return Response.json({
+        ok: false,
+        error: 'org_context_changed',
+        message: 'Your organization or account changed. Switch back or reload this page before trying again.',
+      }, { status: 409 });
+    }
+    effectiveAuth = `Bearer ${accessToken}`;
   } else if (singleTenantFallback) {
     const serverToken = process.env.ARCHWAY_FLOWS_TOKEN?.trim();
     effectiveAuth = serverToken ? `Bearer ${serverToken}` : null;
@@ -156,8 +168,7 @@ async function proxyRequest(
   if (cancel) headers.set('Content-Type', 'application/json');
   else if (contentType) headers.set('Content-Type', contentType);
 
-  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-  const body = cancel ? JSON.stringify({ runIds: [path[2]] }) : hasBody ? await request.arrayBuffer() : undefined;
+  const body = cancel ? JSON.stringify({ runIds: [path[2]] }) : isStateChanging ? await request.arrayBuffer() : undefined;
   try {
     const upstream = await fetch(target, {
       method: request.method,

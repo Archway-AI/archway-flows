@@ -10,7 +10,7 @@ import { FlowsApiError } from '../../lib/api-client';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlowsStudioWorkspace, type StudioQueryState } from '../../components/FlowsStudioWorkspace';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import { applyQueryChange } from '../../lib/workspace-guards';
 import type { StudioFlow } from '../../lib/types';
 
@@ -30,7 +30,7 @@ export function StandaloneWorkspace({
   actionLedgerUrl?: string;
   connectConsoleUrl?: string;
 }) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const [flow, setFlow] = useState<StudioFlow>();
   const [error, setError] = useState<{ message: string; missing: boolean }>();
   const [attempt, setAttempt] = useState(0);

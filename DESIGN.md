@@ -11,6 +11,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Empty search shows recent automations from the current frame and actions the user can take. Search results use the shared frame and group matches by kind.
 - Signs in through Archway Console's OAuth 2.1 PKCE flow (`/api/auth/sign-in`, `/api/auth/callback`, `/api/auth/sign-out`) when `ARCHWAY_CONSOLE_URL` is configured, keeping the access token sealed in an `HttpOnly` server cookie.
 - “Sign in with Archway Console” returns to the requested page. A link for a different organization starts sign-in once. If the organization still differs, the app asks the person to choose it in Console.
+- Each signed-in frame keeps its drafts, pins, versions, and test runs for the verified organization, person, and store. If another tab changes the account or organization, the page asks the operator to switch back or reload. Reloading discards unsaved changes.
+- When the browser blocks tab storage, theme changes still apply in the open frame.
 - Reads Console frame data from `GET /api/apps/v1/frame` on the server and derives the on-screen app name from Console's data (`Automations` when Console says nothing, and when running standalone with `console="none"`).
 - Renders flow steps with distinct shapes by role (dark Start, hexagonal Check, round Wait or rule, Action Ledger Approval, purple Campaigns Message, neutral Action tile with `AppIcon` or service badge, and terminal Done/Exit markers).
 - Renders Automations steps as 72 × 72 px icon steps with their words outside the icon (see "Icon steps" below).

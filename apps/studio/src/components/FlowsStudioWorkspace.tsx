@@ -15,7 +15,8 @@ import {
 } from '@archwayai/flows-extensions';
 import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getDefaultWave5cClient, type ConnectedAccount } from '../lib/wave5c-api';
+import type { ConnectedAccount } from '../lib/wave5c-api';
+import { useStudioOperations } from '../lib/studio-session';
 import { pruneStaleCredentialMappings } from '../lib/import-flow';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
@@ -547,6 +548,7 @@ export function FlowsStudioWorkspace({
   );
 
   const frame = useFlowsFrame();
+  const operations = useStudioOperations();
   const hostColorMode = useHostColorMode(!frame, rootRef);
   const canEditFlow =
     !frame?.consoleConfigured ||
@@ -782,8 +784,7 @@ export function FlowsStudioWorkspace({
     cancelAccountRefreshRef.current?.();
     let active = true;
     cancelAccountRefreshRef.current = () => { active = false; };
-    getDefaultWave5cClient()
-      .fetchConnectedAccounts()
+    operations.fetchConnectedAccounts()
       .then(result => {
         if (!active) return;
         setConnectedAccounts(result.status === 'ok' ? result.accounts : null);
@@ -797,7 +798,7 @@ export function FlowsStudioWorkspace({
     return () => {
       active = false;
     };
-  }, []);
+  }, [operations]);
   useEffect(() => {
     if (importModalOpen) return;
     return refreshConnectedAccounts();

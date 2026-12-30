@@ -1,15 +1,36 @@
 'use client';
 
 import { createApiDataSource, FlowsApiClient } from './api-client';
-import { standaloneDataSource } from './standalone-catalog';
+import type { ServerFrameContext } from './server-frame';
+import { createStandaloneDataSource, standaloneDataSource } from './standalone-catalog';
 import type { StudioDataSource } from './types';
+import { createWave5bClient } from './wave5b-api';
+import { createWave5cClient } from './wave5c-api';
 
-let cachedApiSource: StudioDataSource | null = null;
-
-export function getStudioDataSource(apiEnabled: boolean): StudioDataSource {
+export function getStudioDataSource(apiEnabled: boolean, fetcher?: typeof fetch): StudioDataSource {
   if (!apiEnabled) return standaloneDataSource;
-  if (!cachedApiSource) {
-    cachedApiSource = createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows' }));
-  }
-  return cachedApiSource;
+  return createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows', fetch: fetcher }));
+}
+
+export function createStudioSession(
+  apiEnabled: boolean,
+  { orgId, replayScope }: Pick<ServerFrameContext, 'orgId' | 'replayScope'>,
+  onContextChanged: () => void,
+) {
+  const scopedFetch: typeof fetch | undefined = orgId && replayScope ? async (input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set('X-Archway-Expected-Org-Id', orgId);
+    headers.set('X-Archway-Expected-Scope', replayScope);
+    const response = await globalThis.fetch(input, { ...init, headers });
+    if (response.status === 409) {
+      const conflict = await response.clone().json().catch(() => null);
+      if (conflict?.error === 'org_context_changed') onContextChanged();
+    }
+    return response;
+  } : undefined;
+  return {
+    dataSource: !apiEnabled && orgId ? createStandaloneDataSource() : getStudioDataSource(apiEnabled, scopedFetch),
+    bindings: createWave5bClient({ fetch: scopedFetch }),
+    operations: createWave5cClient({ fetch: scopedFetch }),
+  };
 }

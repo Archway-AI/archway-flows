@@ -13,7 +13,7 @@ import { problemText } from '../../lib/automations';
 import { DEFAULT_STUDIO_MANIFESTS, inspectTemplateCapabilities } from '../../lib/capabilities';
 import { createTemplateCopy } from '../../lib/overview';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
 import { useUrlFilters } from './resource';
 
@@ -37,6 +37,7 @@ export function TemplateRows({
   manifests?: readonly ExtensionManifest[];
 }) {
   const router = useRouter();
+  const dataSource = useStudioDataSource(apiEnabled);
   const [copying, setCopying] = useState<string | null>(null);
   const [problem, setProblem] = useState<{ slug: string; message: string } | null>(null);
 
@@ -45,7 +46,6 @@ export function TemplateRows({
     setCopying(slug);
     setProblem(null);
     try {
-      const dataSource = getStudioDataSource(apiEnabled);
       if (!dataSource.createFlowFromTemplate) throw new Error('Templates cannot be used here.');
       const createFrom = dataSource.createFlowFromTemplate;
       const taken = (await dataSource.listFlowSummaries()).map(flow => flow.slug);
@@ -118,7 +118,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   const purpose = search.get('purpose') ?? '';
   const [limit, setLimit] = useState(PAGE_SIZE);
   const templates = useMemo(() => listAllStudioTemplates(), []);
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const [manifests, setManifests] = useState<readonly ExtensionManifest[]>(DEFAULT_STUDIO_MANIFESTS);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
 

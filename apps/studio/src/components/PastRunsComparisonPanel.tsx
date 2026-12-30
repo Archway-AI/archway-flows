@@ -4,7 +4,6 @@ import { GitFork, RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatLocalDateTime, type LocalTimeOptions } from '../lib/local-time';
 import {
-  getDefaultWave5cClient,
   SHADOW_REPLAY_RUN_LIMIT,
   Wave5cApiError,
   type ShadowReplayReport,
@@ -13,6 +12,7 @@ import {
   type ShadowRunResult,
   type Wave5cFinding,
 } from '../lib/wave5c-api';
+import { useStudioOperations } from '../lib/studio-session';
 import '../wave5c.css';
 
 export type PastRunsState =
@@ -204,6 +204,7 @@ export function PastRunsComparisonPanel({
   onSelectRun,
   initialState,
 }: PastRunsComparisonPanelProps) {
+  const operations = useStudioOperations();
   const [state, setState] = useState<PastRunsState>(initialState ?? IDLE);
   const [selectedRunId, setSelectedRunId] = useState<string | undefined>(undefined);
   const seqRef = useRef(0);
@@ -226,7 +227,7 @@ export function PastRunsComparisonPanel({
       limit: SHADOW_REPLAY_RUN_LIMIT,
       ...(draftDefinition !== undefined ? { definition: draftDefinition } : versionId ? { versionId } : {}),
     };
-    const replay = runShadowReplay ?? ((slug: string, body: ShadowReplayRequest) => getDefaultWave5cClient().runShadowReplay(slug, body));
+    const replay = runShadowReplay ?? operations.runShadowReplay;
     try {
       const report = await replay(flowSlug, request);
       if (seq === seqRef.current) setState({ phase: 'done', report });

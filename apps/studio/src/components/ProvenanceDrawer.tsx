@@ -9,11 +9,11 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   buildVerifyBundleCommand,
   downloadJsonBlob,
-  getDefaultWave5cClient,
   provenanceBundleFileName,
   type ProvenanceTimelineEntry,
   type ProvenanceView,
 } from '../lib/wave5c-api';
+import { useStudioOperations } from '../lib/studio-session';
 import { formatLocalDateTime, type LocalTimeOptions } from '../lib/local-time';
 import { useDialogFocusTrap } from './use-dialog-focus-trap';
 import '../wave5c.css';
@@ -335,6 +335,7 @@ export function ProvenanceDrawer({ stepTitle, awaitingApproval, inline, children
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const operations = useStudioOperations();
   const loaderRef = useRef(loadProvenance);
   loaderRef.current = loadProvenance;
   const [state, setState] = useState<ProvenanceDrawerState>(initialState ?? LOADING);
@@ -347,7 +348,7 @@ export function ProvenanceDrawer({ stepTitle, awaitingApproval, inline, children
     if (!open) return;
     setState(LOADING);
     setCopyNotice('');
-    const load = loaderRef.current ?? ((id: string) => getDefaultWave5cClient().fetchRunProvenance(id));
+    const load = loaderRef.current ?? operations.fetchRunProvenance;
     load(runId).then(
       view => {
         if (seq !== seqRef.current) return;
@@ -362,7 +363,7 @@ export function ProvenanceDrawer({ stepTitle, awaitingApproval, inline, children
         });
       },
     );
-  }, [open, runId, attempt]);
+  }, [open, runId, attempt, operations]);
 
   useDialogFocusTrap(open && !inline, dialogRef, closeButtonRef, () => onCloseRef.current());
 

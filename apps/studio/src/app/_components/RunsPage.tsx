@@ -16,7 +16,7 @@ import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
 
@@ -39,7 +39,7 @@ export function RunsPage({
   apiEnabled?: boolean;
   actionLedgerUrl?: string;
 }) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const scope = useFlowsFrame()?.replayScope;
   const replay = useMemo(() => apiEnabled ? createReplayAttempt(dataSource, scope) : undefined, [apiEnabled, dataSource, scope]);
   return <RunsForSource key={apiEnabled ? scope ?? 'connected' : 'standalone'} dataSource={dataSource} replay={replay} actionLedgerUrl={actionLedgerUrl} />;

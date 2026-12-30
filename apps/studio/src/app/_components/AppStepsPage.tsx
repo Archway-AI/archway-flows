@@ -23,14 +23,14 @@ import {
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { inspectTemplateCapabilities } from '../../lib/capabilities';
 import { listAllStudioTemplates } from '../../lib/standalone-catalog';
-import { getStudioDataSource } from '../../lib/studio-data-source';
+import { useStudioDataSource } from '../../lib/studio-session';
 import type { ExtensionManifest } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
 
 ensureBrowserBuffer();
 
 export function AppStepsPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
-  const dataSource = useMemo(() => getStudioDataSource(apiEnabled), [apiEnabled]);
+  const dataSource = useStudioDataSource(apiEnabled);
   const [resource, retry] = useResource(
     useCallback(() => dataSource.listExtensions(), [dataSource]),
   );
