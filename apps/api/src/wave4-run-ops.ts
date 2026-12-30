@@ -217,6 +217,7 @@ export function registerWave4RunOpsRoutes(ctx: Wave4Context): void {
     }
     if (scanRawSecrets(body.items).length > 0) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
     const dryRun = body.dryRun === true;
+    const preview = dryRun ? { workflowIds: new Set<string>(), reentryUntilSec: new Map<string, number | null>() } : undefined;
     const exists = await withOrgTx(ctx.pool, identity.orgId, async client => (await client.query(
       "SELECT 1 FROM fl_flows WHERE slug=$1 AND status='active' AND active_version_id IS NOT NULL",
       [slug],
@@ -241,8 +242,12 @@ export function registerWave4RunOpsRoutes(ctx: Wave4Context): void {
         workflowId: `${identity.orgId}:${slug}:${triggerEventId}`,
         triggerEventId,
         event: item,
-        dryRun,
+        preview,
       });
+      if (preview && outcome.kind === 'would_start') {
+        preview.workflowIds.add(outcome.workflowId);
+        if (outcome.reservation) preview.reentryUntilSec.set(outcome.reservation.key, outcome.reservation.expiresAtSec);
+      }
       if (outcome.kind === 'quota_exceeded') quotaExceeded = true;
       results.push({
         index,

@@ -39,6 +39,7 @@ export function createFlowRunStarter(p: RunStartPrimitives): (input: StartFlowRu
         );
         const filter = subscription.rows[0]?.filter_ast ?? null;
         if (filter !== null && !evaluateFilter(filter, input.event)) return { kind: 'filtered' as const };
+        if (input.preview?.workflowIds.has(input.workflowId)) return { kind: 'duplicate' as const, workflowId: input.workflowId };
         const existing = await client.query<{ status: string }>('SELECT status FROM fl_runs WHERE workflow_id=$1', [input.workflowId]);
         if (existing.rows[0] && existing.rows[0].status !== 'start_failed') return { kind: 'duplicate' as const, workflowId: input.workflowId };
         const personKey = p.personKey(input.event);
@@ -50,10 +51,10 @@ export function createFlowRunStarter(p: RunStartPrimitives): (input: StartFlowRu
           personKey,
           workflowId: input.workflowId,
           nowSec,
-          ...(input.dryRun ? { dryRun: true } : {}),
+          dryRun: input.preview,
         });
         if (!reentry.allowed) return { kind: 'reentry_blocked' as const, entityKey: reentry.entityKey };
-        if (input.dryRun) return { kind: 'would_start' as const, workflowId: input.workflowId };
+        if (input.preview) return { kind: 'would_start' as const, workflowId: input.workflowId, reservation: reentry.reservation };
         const inserted = await client.query<{ id: string }>(
           `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,person_key,cancel_on_withdrawal,started_at,lease_expires_at)
            VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,to_timestamp($11::double precision),to_timestamp($11::double precision + 60))

@@ -1411,8 +1411,10 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
   const preview = await post(tokEditorA, backfillPath, { items, dryRun: true });
   assert.deepEqual(
     [preview.status, preview.body.dryRun, preview.body.requested, preview.body.wouldStart, preview.body.started, preview.body.duplicates],
-    [200, true, 3, 3, 0, 0],
+    [200, true, 3, 2, 0, 1],
   );
+  assert.deepEqual(preview.body.results.map((row: Json) => row.status), ['would_start', 'would_start', 'duplicate']);
+  assert.equal(preview.body.results[0].workflowId, preview.body.results[2].workflowId);
   assert.equal(cancelling.log.started.length, startedBefore, 'a dry run starts nothing');
   assert.equal(await auditCount(pool, orgA, 'flow.backfill_started'), 0);
   const filled = await post(tokEditorA, backfillPath, { items: [...items, 'not-an-object'] });
@@ -1432,12 +1434,27 @@ test('Postgres 18 API: bulk retry, bulk cancel, backfill and Agent Ops approvals
     "SELECT trigger_payload_json, trigger_event_id FROM fl_runs WHERE flow_id=$1 AND trigger_event_id LIKE 'backfill:backfill:%' ORDER BY trigger_payload_json->>'order_id'", [ids.flowId]));
   assert.deepEqual(backfilled.rows.map(row => row.trigger_payload_json), [{ order_id: 'bf-1', total: 10 }, { order_id: 'bf-2', total: 20 }]);
   const oncePath = `/v1/flows/${onceSlug}/backfill`;
-  const onceFill = await post(tokEditorA, oncePath, { items: [{ order_id: 'bf-1', attempt: 1 }, { order_id: 'bf-1', attempt: 2 }, { order_id: 'bf-3', attempt: 1 }] });
-  assert.deepEqual(onceFill.body.results.map((item: Json) => item.status), ['started', 'reentry_blocked', 'started']);
-  assert.deepEqual([onceFill.body.started, onceFill.body.skipped], [2, 1]);
+  const cooldownSlug = `w4-ops-cooldown-${suffix}`;
+  await publishFlow(app, tokEditorA, flowDefinition(cooldownSlug, {
+    id: 'start', type: 'manual', reentryPolicy: { kind: 'cooldown', seconds: 60 },
+  }));
+  const sameOrder = [
+    { order_id: 'bf-1', attempt: 1 }, { order_id: 'bf-1', attempt: 2 },
+    { order_id: 'bf-1', attempt: 1 }, { order_id: 'bf-3', attempt: 1 },
+  ];
+  for (const path of [oncePath, `/v1/flows/${cooldownSlug}/backfill`]) {
+    const plan = await post(tokEditorA, path, { items: sameOrder, dryRun: true });
+    assert.deepEqual(plan.body.results.map((row: Json) => row.status), ['would_start', 'reentry_blocked', 'duplicate', 'would_start']);
+    assert.deepEqual([plan.body.wouldStart, plan.body.skipped, plan.body.duplicates], [2, 1, 1]);
+    const again = await post(tokEditorA, path, { items: sameOrder, dryRun: true });
+    assert.deepEqual(again.body, plan.body);
+    const run = await post(tokEditorA, path, { items: sameOrder });
+    assert.deepEqual(run.body.results.map((row: Json) => row.status), ['started', 'reentry_blocked', 'duplicate', 'started']);
+    assert.deepEqual([run.body.started, run.body.skipped, run.body.duplicates], [2, 1, 1]);
+  }
   const oncePreview = await post(tokEditorA, oncePath, { items: [{ order_id: 'bf-1', attempt: 3 }, { order_id: 'bf-4', attempt: 1 }], dryRun: true });
   assert.deepEqual(oncePreview.body.results.map((item: Json) => item.status), ['reentry_blocked', 'would_start']);
-  assert.equal(await auditCount(pool, orgA, 'flow.backfill_started'), 4);
+  assert.equal(await auditCount(pool, orgA, 'flow.backfill_started'), 5);
 
   await insertRun(pool, orgA, ids, { id: run('agent-ok'), status: 'succeeded', startedAtSec: clock.now - 600, triggerEventId: 'agent:handoff-1' });
   await insertStep(pool, orgA, { runId: run('agent-ok'), nodeId: 'agent', status: 'succeeded', output: { totalTokens: 1200, turnsUsed: 3, costUsd: 0.0125 } });
