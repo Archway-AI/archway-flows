@@ -524,6 +524,7 @@ test('Postgres provenance bundle and shadow replay enforce byte budgets, windows
         'fl_audit_log_replay_org_resource_idx',
         'fl_audit_log_agent_trigger_org_resource_idx',
         'fl_audit_log_callback_delivered_idx',
+        'fl_audit_log_callback_provenance_idx',
         'fl_dedupe_keys_agent_cb_sent_run_idx',
         'fl_state_kv_agent_cb_outbox_run_idx',
       ]],
@@ -531,6 +532,7 @@ test('Postgres provenance bundle and shadow replay enforce byte budgets, windows
     assert.deepEqual(idxCheck.rows, [
       { name: 'fl_audit_log_agent_trigger_org_resource_idx', valid: true },
       { name: 'fl_audit_log_callback_delivered_idx', valid: true },
+      { name: 'fl_audit_log_callback_provenance_idx', valid: true },
       { name: 'fl_audit_log_replay_org_resource_idx', valid: true },
       { name: 'fl_dedupe_keys_agent_cb_sent_run_idx', valid: true },
       { name: 'fl_state_kv_agent_cb_outbox_run_idx', valid: true },

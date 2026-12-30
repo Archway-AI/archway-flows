@@ -271,7 +271,7 @@ export function buildFlowsLlmsTxt(baseUrl: string): string {
     `- Live Connect Discovery & Webhook Packs: GET ${origin}/v1/connect/tools and GET ${origin}/v1/webhook-providers.`,
     `- Content-Addressed Blobs & Runs: POST ${origin}/v1/blobs, GET ${origin}/v1/blobs/:digest, GET ${origin}/v1/runs.`,
     `- Agent Handoffs: POST ${origin}/v1/agent-handoffs (or MCP tool archway_flows_handoff) starts a published flow with a signed archway.flows.agent-handoff.v1 envelope; reuse idempotencyKey to dedupe retries.`,
-    `- Shopify Recipes: GET ${origin}/v1/recipes/shopify lists curated one-click Shopify recipes with per-org install state, and POST ${origin}/v1/recipes/shopify/{slug}/install installs one as an idempotent draft flow (Bearer auth, or the signed shopify-flows-bridge-v1 x-archway-* headers from the Archway Shopify app).`,
+    `- Shopify Recipes: GET ${origin}/v1/recipes/shopify lists installed and compatible recipes. During a Connect outage it returns only installed recipes with discoveryUnavailable: true, or HTTP 503 if none are installed. POST ${origin}/v1/recipes/shopify/{slug}/install installs an idempotent draft flow (Bearer auth, or the signed shopify-flows-bridge-v1 x-archway-* headers from the Archway Shopify app).`,
     '',
     '## Safety Invariants',
     '- Store third-party credentials in Archway Connect or env: references; never embed raw secrets in flow definitions, pinData, or tool arguments.',
@@ -295,6 +295,18 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
       content: { 'application/json': { schema: { type: 'object' } } },
     },
   });
+  const recipeError = (description: string, ...examples: string[]) => ({
+    description,
+    content: { 'application/json': { schema: {
+      type: 'object',
+      required: ['ok', 'error'],
+      properties: { ok: { const: false }, error: { type: 'string', examples } },
+    } } },
+  });
+  const recipeUnavailable = recipeError(
+    'Connect discovery is unavailable or busy, or signed Shopify bridge requests are not configured',
+    'connect_discovery_unavailable', 'connect_discovery_busy', 'shopify_bridge_unconfigured',
+  );
 
   return {
     openapi: '3.1.0',
@@ -576,7 +588,41 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
             schema: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,62}$', default: 'store-primary' },
           }],
           responses: {
-            ...okJson('Recipe catalog with installed, installedFlowSlug, installedStatus and studioPath per recipe'),
+            '200': {
+              description: 'Installed and compatible recipes. If Connect discovery fails, the partial catalog contains only installed recipes and sets discoveryUnavailable to true.',
+              content: { 'application/json': { schema: {
+                type: 'object',
+                required: ['ok', 'recipes'],
+                properties: {
+                  ok: { const: true },
+                  recipes: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['slug', 'installed'],
+                      properties: {
+                        slug: { type: 'string' },
+                        title: { type: 'string' },
+                        summary: { type: 'string' },
+                        category: { type: 'string' },
+                        triggerLabel: { type: 'string' },
+                        estimatedMinutesSaved: { type: 'number' },
+                        requiredModules: { type: 'array', items: { type: 'string' } },
+                        installed: { type: 'boolean' },
+                        installedFlowSlug: { type: 'string' },
+                        installedStatus: { type: 'string' },
+                        studioPath: { type: 'string' },
+                      },
+                    },
+                  },
+                  discoveryUnavailable: { type: 'boolean', const: true },
+                },
+              } } },
+            },
+            '400': recipeError(
+              'Invalid connectProfileSlug or an unsupported profile selection on a signed bridge GET',
+              'invalid_connect_profile',
+            ),
             '401': {
               description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
               content: { 'application/json': { schema: { type: 'object' } } },
@@ -585,14 +631,15 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
               description: 'Caller lacks read access or the Shopify store is not linked to an organization',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
+            '422': recipeError(
+              'No recipes are installed and none are compatible with the selected Connect profile',
+              'recipe_tools_unavailable',
+            ),
             '429': {
               description: 'Rate limit exceeded',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
-            '503': {
-              description: 'Signed Shopify bridge requests are not configured',
-              content: { 'application/json': { schema: { type: 'object' } } },
-            },
+            '503': recipeUnavailable,
           },
         },
       },
@@ -622,10 +669,10 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
               description: 'The recipe flow was installed as a draft',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
-            '400': {
-              description: 'Invalid JSON, invalid install fields, or shop header/body mismatch',
-              content: { 'application/json': { schema: { type: 'object' } } },
-            },
+            '400': recipeError(
+              'Invalid JSON, invalid connectProfileSlug or other install fields, or shop header/body mismatch',
+              'invalid_json', 'invalid_install_request', 'invalid_connect_profile', 'invalid_idempotency_key', 'invalid_enabled_modules', 'shop_mismatch',
+            ),
             '401': {
               description: 'Missing or invalid Bearer token or bridge signature, or a replayed bridge nonce',
               content: { 'application/json': { schema: { type: 'object' } } },
@@ -642,18 +689,15 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
               description: 'Install request body exceeds 64 KiB',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
-            '422': {
-              description: 'The shop has not enabled every module the recipe requires',
-              content: { 'application/json': { schema: { type: 'object' } } },
-            },
+            '422': recipeError(
+              'Missing required shop modules, an invalid recipe, or incompatible live Connect tools for a new installation',
+              'missing_required_modules', 'recipe_invalid', 'recipe_tools_unavailable',
+            ),
             '429': {
               description: 'Rate limit exceeded',
               content: { 'application/json': { schema: { type: 'object' } } },
             },
-            '503': {
-              description: 'Signed Shopify bridge requests are not configured',
-              content: { 'application/json': { schema: { type: 'object' } } },
-            },
+            '503': recipeUnavailable,
           },
         },
       },

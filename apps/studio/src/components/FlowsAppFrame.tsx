@@ -3,7 +3,8 @@
 import NextLink from 'next/link';
 import { runState } from '../lib/run-words';
 import { studioSearch, searchLists } from './studio-search';
-import { getStudioDataSource } from '../lib/studio-data-source';
+import { createStudioSession } from '../lib/studio-data-source';
+import { StudioSessionContext } from '../lib/studio-session';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   AppFrame,
@@ -93,15 +94,20 @@ function defaultPageMeta(pathname: string, appName: string): { title: string; cu
   return { title: appName, currentId: 'flows' };
 }
 
-export function FlowsAppFrame({
-  apiEnabled = false,
-  initialContext,
-  children,
-}: {
+interface FlowsAppFrameProps {
   apiEnabled?: boolean;
   initialContext: ServerFrameContext;
   children: ReactNode;
-}) {
+}
+
+export function FlowsAppFrame(props: FlowsAppFrameProps) {
+  const scope = props.initialContext.replayScope ?? 'local';
+  return <SessionFrame key={`${props.apiEnabled ? 'api' : 'offline'}:${scope}`} {...props} />;
+}
+
+function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsAppFrameProps) {
+  const [contextChanged, setContextChanged] = useState(false);
+  const [session] = useState(() => createStudioSession(apiEnabled, initialContext, () => setContextChanged(true)));
   const pathname = usePathname() || '/';
   const signOutFormRef = useRef<HTMLFormElement>(null);
   const [mode, setMode] = useState<'light' | 'dark'>('light');
@@ -109,7 +115,12 @@ export function FlowsAppFrame({
 
   const [theme, setTheme] = useState<'light' | 'dark' | 'auto'>('light');
   useEffect(() => {
-    const saved = sessionStorage.getItem('flows-studio-mode');
+    let saved: string | null;
+    try {
+      saved = sessionStorage.getItem('flows-studio-mode');
+    } catch {
+      return;
+    }
     if (saved === 'light' || saved === 'dark' || saved === 'auto') setTheme(saved);
   }, []);
 
@@ -133,7 +144,7 @@ export function FlowsAppFrame({
   const { appName, consoleConfigured, consoleState, signedIn } = initialContext;
   const defaults = defaultPageMeta(pathname, appName);
 
-  const lists = useMemo(() => searchLists(getStudioDataSource(apiEnabled)), [apiEnabled]);
+  const lists = useMemo(() => searchLists(session.dataSource), [session]);
   const [attention, setAttention] = useState<number | null>();
   useEffect(() => {
     if (consoleConfigured && !signedIn) return;
@@ -203,10 +214,10 @@ export function FlowsAppFrame({
     label: `Search ${appName}`,
     showScope: true,
     onAsk: pageHeader?.askAssistant,
-    onSearchApp: studioSearch(getStudioDataSource(apiEnabled),
+    onSearchApp: studioSearch(session.dataSource,
       !consoleConfigured || ['owner', 'admin', 'editor'].includes(initialContext.orgRole ?? ''),
       url => requestLeave ? requestLeave(() => router.push(url)) : router.push(url), lists, recent),
-  }), [apiEnabled, appName, consoleConfigured, initialContext.orgRole, requestLeave, router, lists, recent, pageHeader?.askAssistant]);
+  }), [session, appName, consoleConfigured, initialContext.orgRole, requestLeave, router, lists, recent, pageHeader?.askAssistant]);
 
   const account: FrameAccount = useMemo(() => {
     const items = [
@@ -237,8 +248,10 @@ export function FlowsAppFrame({
       theme: {
         value: theme,
         onChange: value => {
-          sessionStorage.setItem('flows-studio-mode', value);
           setTheme(value);
+          try {
+            sessionStorage.setItem('flows-studio-mode', value);
+          } catch {}
         },
       },
       name: initialContext.accountName ?? (consoleConfigured ? 'Not signed in' : 'Standalone'),
@@ -292,7 +305,17 @@ export function FlowsAppFrame({
         account={account}
         LinkComponent={FrameLink}
       >
-        <div className="studio-frame-body">{children}</div>
+        <StudioSessionContext.Provider value={session}>
+          <div className="studio-frame-body">
+            {contextChanged && (
+              <div className="runs-notice" role="alert">
+                <span>Your organization or account changed. Switch back to keep editing, or reload and discard unsaved changes.</span>
+                <button type="button" className="studio-button" onClick={() => window.location.reload()}>Reload</button>
+              </div>
+            )}
+            {children}
+          </div>
+        </StudioSessionContext.Provider>
       </AppFrame>
       {consoleConfigured && signedIn && (
         <form

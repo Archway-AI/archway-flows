@@ -39,7 +39,8 @@ import {
 import { isSlugConflictError } from '../lib/overview';
 import { handleTablistKeyDown } from '../lib/tabs';
 import type { StudioDataSource, StudioFlow } from '../lib/types';
-import { getDefaultWave5cClient, type ConnectedAccount, type ConnectedAccountsResult } from '../lib/wave5c-api';
+import type { ConnectedAccount, ConnectedAccountsResult } from '../lib/wave5c-api';
+import { useStudioOperations } from '../lib/studio-session';
 import '../wave5c.css';
 
 const IMPORT_TABS: readonly StudioImportTab[] = ['n8n', 'shopify', 'openapi'];
@@ -538,10 +539,6 @@ export interface ImportedFlowDetails {
   readonly stepsNeedingAccount: readonly ImportAccountStep[];
 }
 
-function defaultLoadConnectedAccounts(): Promise<ConnectedAccountsResult> {
-  return getDefaultWave5cClient().fetchConnectedAccounts();
-}
-
 function toAccountsState(result: ConnectedAccountsResult): ConnectedAccountsState {
   return result.status === 'ok' ? { phase: 'ok', accounts: result.accounts } : { phase: 'unavailable', reason: result.reason };
 }
@@ -555,7 +552,7 @@ export function ImportFlowModal({
   initialAddress = '',
   onClose,
   onImportedFlow,
-  loadConnectedAccounts = defaultLoadConnectedAccounts,
+  loadConnectedAccounts,
   connectConsoleUrl,
 }: ImportFlowModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -581,8 +578,9 @@ export function ImportFlowModal({
   const fileLoadSeqRef = useRef(0);
   const [accountsState, setAccountsState] = useState<ConnectedAccountsState>({ phase: 'loading' });
   const accountsSeqRef = useRef(0);
-  const loadAccountsRef = useRef(loadConnectedAccounts);
-  loadAccountsRef.current = loadConnectedAccounts;
+  const operations = useStudioOperations();
+  const loadAccountsRef = useRef(loadConnectedAccounts ?? operations.fetchConnectedAccounts);
+  loadAccountsRef.current = loadConnectedAccounts ?? operations.fetchConnectedAccounts;
 
   function refreshAccounts() {
     const seq = ++accountsSeqRef.current;

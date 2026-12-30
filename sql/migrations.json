@@ -83,6 +83,14 @@
       "indexes": [
         "fl_runs_org_started_idx"
       ]
+    },
+    {
+      "id": "0013",
+      "file": "0013_callback_provenance_audit_index.sql",
+      "phase": "concurrent",
+      "indexes": [
+        "fl_audit_log_callback_provenance_idx"
+      ]
     }
   ]
 }

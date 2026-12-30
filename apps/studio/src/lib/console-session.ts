@@ -34,6 +34,12 @@ export interface VerifiedConsoleSession {
   readonly expiresAtSec: number;
 }
 
+export function consoleSessionScope(config: ConsoleSignInEnvConfig, auth: ConsoleAuthSuccess): string {
+  return createHash('sha256').update(JSON.stringify([
+    config.consoleUrl, config.clientId, auth.orgId, auth.subject, auth.storeId,
+  ])).digest('hex');
+}
+
 export type ReadConsoleSessionResult =
   | { readonly status: 'authenticated'; readonly session: VerifiedConsoleSession }
   | { readonly status: 'unauthenticated' }

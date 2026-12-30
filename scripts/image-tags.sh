@@ -5,7 +5,8 @@ set -euo pipefail
 tags=("sha-${GITHUB_SHA:?}")
 if [[ "${GITHUB_REF:?}" != refs/heads/main ]]; then
   number='(0|[1-9][0-9]*)'
-  release="^refs/tags/v$number[.]$number[.]$number(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$"
+  identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+  release="^refs/tags/v$number[.]$number[.]$number(-$identifier([.]$identifier)*)?$"
   raw=${GITHUB_REF#refs/tags/}
   if [[ ! $GITHUB_REF =~ $release || ${#raw} -gt 128 ]]; then
     echo 'Expected main, vX.Y.Z or vX.Y.Z-prerelease.' >&2
