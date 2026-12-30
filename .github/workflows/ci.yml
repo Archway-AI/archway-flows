@@ -270,6 +270,8 @@ jobs:
           node-version: 24
       - name: Check image tags without publishing
         run: bash scripts/image-tags.test.sh
+      - name: Check plain and encrypted blob backups
+        run: bash deploy/single-host/backup.test.sh
       - name: Start with no Console or provider account
         run: |
           set -euo pipefail
