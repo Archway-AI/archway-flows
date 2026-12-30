@@ -2,6 +2,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { ConsoleSignInGate } from '../../app/_components/ConsoleSignInGate';
 import { studioRetryPath } from '../studio-return';
+import StepsPage from '../../app/(studio)/app-steps/page';
+import TemplatesPage from '../../app/(studio)/templates/page';
 import HomePage from '../../app/(studio)/page';
 import FlowPage from '../../app/(studio)/flows/[slug]/page';
 import RunsPage from '../../app/(studio)/runs/page';
@@ -98,6 +100,24 @@ describe('Studio entry destinations', () => {
   it('keeps the active status filter on the opening list', async () => {
     const page = await HomePage({ searchParams: Promise.resolve({ status: 'active', q: 'example' }) });
     expect(renderToStaticMarkup(page)).toContain('returnTo=%2F%3Fstatus%3Dactive"');
+  });
+
+  it.each([
+    [HomePage, { start: 'When an order is paid', new: '1' }, '/?start=When+an+order+is+paid&new=1'],
+    [TemplatesPage, { app: 'commerce', purpose: 'Orders & shipping' }, '/templates?app=commerce&purpose=Orders+%26+shipping'],
+    [StepsPage, { app: 'reviews', kind: 'lookup' }, '/app-steps?app=reviews&kind=lookup'],
+  ] as const)('preserves preset filters through the page prompt and retry for %s', async (render, filters, path) => {
+    const page = await render({ searchParams: Promise.resolve({ ...filters, q: 'private' }) });
+    expect(renderToStaticMarkup(page)).toContain('returnTo=' + encodeURIComponent(path) + '"');
+    expect(studioRetryPath(new URL(path + '&q=private', 'https://flows.example.test'))).toBe(path);
+  });
+
+  it('drops unknown labels, ambiguous choices and unsupported actions', () => {
+    const retry = (path: string) => studioRetryPath(new URL(path, 'https://flows.example.test'));
+    expect(retry('/?start=private+words&new=2')).toBe('/');
+    expect(retry('/?new=1&new=1&start=On+a+schedule')).toBe('/?start=On+a+schedule');
+    expect(retry('/templates?purpose=private&app=a&app=b')).toBe('/templates');
+    expect(retry('/app-steps?kind=private&new=1')).toBe('/app-steps');
   });
 
   it('shows only Studio routes and supported, unambiguous selections on the error page', () => {

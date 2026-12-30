@@ -1,3 +1,6 @@
+import { isStartFilter } from './automations';
+import { isTemplatePurpose } from './template-purpose';
+
 export type StudioSearchParams = Record<string, string | string[] | undefined>;
 
 export function isStudioSelection(value: unknown): value is string {
@@ -9,12 +12,23 @@ export function studioReturnPath(path: string, params: StudioSearchParams): stri
   let keys: string[] = [];
   if (path === '/runs') keys = ['flow', 'run', 'status'];
   else if (path.startsWith('/flows/')) keys = ['tab', 'mode', 'run', 'node'];
+  else if (path === '/templates' || path === '/app-steps') keys = ['app'];
   else if (path === '/') keys = ['status'];
 
   const search = new URLSearchParams();
   for (const key of keys) {
     const value = params[key];
     if (isStudioSelection(value)) search.set(key, value);
+  }
+  if (path === '/') {
+    if (typeof params.start === 'string' && isStartFilter(params.start)) search.set('start', params.start);
+    if (params.new === '1') search.set('new', '1');
+  }
+  if (path === '/templates' && typeof params.purpose === 'string' && isTemplatePurpose(params.purpose)) {
+    search.set('purpose', params.purpose);
+  }
+  if (path === '/app-steps' && typeof params.kind === 'string' && ['event', 'lookup', 'action'].includes(params.kind)) {
+    search.set('kind', params.kind);
   }
   return search.size ? path + '?' + search : path;
 }

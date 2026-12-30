@@ -119,3 +119,11 @@ export function startsWhen(trigger: StudioTriggerSummary): { words: string; app?
   }
   return { words: OTHER_STARTS[trigger.type] ?? 'Starts another way' };
 }
+
+/** Only labels the start filter can display belong in a return link. */
+export function isStartFilter(value: string): boolean {
+  return Object.values(EVENTS).some(([, words]) => words === value)
+    || Object.values(OTHER_STARTS).includes(value)
+    || ['webhook', 'connections_event', 'unknown'].some(type => startsWhen({ type }).words === value)
+    || WEBHOOK_PROVIDERS.some(({ id }) => startsWhen({ type: 'webhook', provider: id }).words === value);
+}
