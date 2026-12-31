@@ -6,7 +6,7 @@ Thank you for contributing to Archway Flows.
 
 - Node.js `>=24.0.0` (Node 24 LTS recommended)
 - pnpm `>=10.0.0`
-- Rust toolchain pinned in [`rust-toolchain.toml`](./rust-toolchain.toml) (Rust `1.95`, `edition = "2024"`, with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target for `packages/kernel-wasm`)
+- Rust toolchain declared in [`rust-toolchain.toml`](./rust-toolchain.toml) (Rust `stable`, `edition = "2024"`, with `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target for `packages/kernel-wasm`)
 - Docker with Postgres 18 (`postgres:18-alpine`) and Temporal CLI (`temporal server start-dev`) for integration and end-to-end suites
 
 ## Local Development Workflow
