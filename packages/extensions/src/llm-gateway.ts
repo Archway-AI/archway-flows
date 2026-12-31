@@ -752,7 +752,7 @@ const NODE_SHAPES: Readonly<Record<string, string>> = {
   transform: '{output:{field:value}} port out',
   split_out: '{input,path} port out',
   aggregate: '{items,op:"count"|"sum",field?} port out',
-  sort: '{items,by,order:"asc"|"desc"} port out',
+  sort: '{items,field,direction:"asc"|"desc"} port out',
   limit: '{items,limit} port out',
   dedupe: '{items,field} port out',
   compare_datasets: '{a,b,keyField} port out',

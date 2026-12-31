@@ -669,7 +669,7 @@ test('the node shapes taught to the LLM pass the draft pipeline', async () => {
     transform: { output: { a: 1 } },
     split_out: { input: { items }, path: 'items' },
     aggregate: { items, op: 'sum', field: 'n' },
-    sort: { items, by: 'n', order: 'desc' },
+    sort: { items, field: 'n', direction: 'desc' },
     limit: { items, limit: 1 },
     dedupe: { items, field: 'id' },
     compare_datasets: { a: [{ id: 'a' }], b: [{ id: 'b' }], keyField: 'id' },
