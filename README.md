@@ -13,7 +13,7 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 
 ```mermaid
 flowchart LR
-  TRIG["Flows Studio, CLI, webhooks, and schedules"] --> API["Flows API (Hono + WASM kernel)"]
+  TRIG["Flows Studio (WASM kernel via /api/kernel-wasm), CLI, webhooks, and schedules"] --> API["Flows API (Hono + Node 24)"]
   API --> PG[("PostgreSQL 18 (FORCE RLS)")]
   API --> TEMP["Temporal Server (MIT)"]
   TEMP --> WORKER["flows-worker (Rust + wasmi + QuickJS-NG)"]
@@ -43,7 +43,7 @@ Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), 
 Verify readiness, save a draft flow, and run a zero-write dry-run simulation:
 
 ```sh
-set -a && source .env && set +a
+set -a && . ./.env && set +a
 curl -fsS http://127.0.0.1:4101/readyz
 curl -fsS -X POST http://127.0.0.1:4101/v1/flows -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" -H "Content-Type: application/json" \
   -d '{"slug":"hello-sim","title":"Normalize warehouse","definition":{"schema":"archway.flows.definition.v1","slug":"hello-sim","title":"Normalize warehouse","tenant":{"connectProfileSlug":"local"},"trigger":{"id":"start","type":"manual"},"nodes":[{"id":"shape","type":"transform","input":{},"fields":{"warehouse":{"$expr":"upper(trigger.warehouse)"}}}],"edges":[{"from":"start","port":"out","to":"shape"}]}}'
@@ -86,7 +86,7 @@ See the [database guide](docs/database.md#privilege-manifest-and-timing) for pri
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.
 - `packages/cli` ships the `archway-flows` CLI with `init`, `validate`, `plan`, `apply`, `export`, `runs`, `test --dry-run`, and `replay --from`.
 - `apps/api` is the Hono HTTP control plane for flow versions, three-tier Console RBAC (`owner`/`admin`, `editor`, `viewer`), per-org run and step quotas (`GET/PUT /v1/quotas`, `GET /v1/usage`), immutable audit export (`GET /v1/audit/export`), Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
-- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
+- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It serves the compiled Rust WASM kernel at `/api/kernel-wasm` and runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
 - `schemas/`, `examples/`, `console-app.manifest.json`, `agent-pack/`, and `deploy/single-host/` contain the JSON Schema 2020-12 contracts, 18 validated starter templates, Console manifest, verifiable GitOps agent pack, and Linux systemd deployment kit.
 
 ## Public forms and chat
