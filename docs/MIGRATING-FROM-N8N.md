@@ -1,11 +1,26 @@
 # Migrating from n8n to Archway Flows
 
-This guide maps n8n workflows, nodes, credentials, and execution semantics to Archway Flows.
+This guide explains how to import n8n JSON exports and map n8n nodes, credentials, code steps, and execution semantics to Archway Flows.
 
-## Node and Feature Mapping
+## Automated import (CLI, MCP, and Flows Studio)
+
+Export a workflow from n8n as JSON and convert it with the CLI, the MCP control plane, or Flows Studio.
+
+```sh
+archway-flows import-n8n workflow.n8n.json \
+  --slug stripe-payment-alert \
+  --profile billing \
+  --out stripe-payment-alert.flow.json
+```
+
+Pass `--stdout` instead of `--out` to print only the converted flow definition JSON. Autonomous agents can call the `archway_flows_import_n8n` MCP tool on `/v1/mcp/agent` or `/v1/mcp/control-plane` to convert an export without writing to the database.
+
+In Flows Studio, upload the n8n JSON in the import dialog to review mapped steps, fallback nodes, and pre-publish account and credential checks.
+
+## Node and feature mapping
 
 | n8n | Archway Flows | Notes |
-|---|---|---|
+| --- | --- | --- |
 | Webhook Trigger + Respond to Webhook | `trigger` (`webhook`) + `respond_to_webhook` | Signed HMAC-SHA256 ingress with replay-window protection and sanitized sync response headers |
 | Schedule Trigger | `trigger` (`schedule`) | Temporal Schedules with overlap policy (`skip` default) |
 | Execute Sub-workflow | `subflow` + `trigger` (`subflow`) | Runs a child Temporal workflow on a pinned snapshot version |
@@ -15,22 +30,22 @@ This guide maps n8n workflows, nodes, credentials, and execution semantics to Ar
 | Set / Edit Fields | `transform` | Pure deterministic `$expr` mapping executed inside the Rust kernel |
 | Split Out / Aggregate / Sort / Limit / Remove Duplicates / Compare Datasets | `split_out`, `aggregate`, `sort`, `limit`, `dedupe`, `compare_datasets` | Built-in deterministic data nodes backed by `crates/flows-data` |
 | Wait | `wait` / `hold_until` | Durable Temporal timers and signal waits (days or weeks with zero open worker threads) |
-| Code node (JS/Python) | `code` (WASM) or `transform` | Runs in a zero-network `wasmi` sandbox with fuel, memory, and wall-clock caps |
+| Code node (JS/TS) | `code` (inline JS/TS or WebAssembly) or `transform` | Inline JavaScript and TypeScript (`language: "javascript" | "js" | "typescript" | "ts"`, `code`, up to 512 KiB) run in the process-isolated `flows-js-runner` binary (QuickJS-NG + OXC) with zero network access. WebAssembly (`wasmBase64`) runs in `wasmi` with fuel, memory, and wall-clock caps. |
 | HTTP Request | `http_request` | SSRF-hardened with DNS pinning, redirect checks, pagination, and `$secretRef` auth |
 | App / SaaS Connector nodes | `connect_tool` | Calls Archway Connect MCP tools with pinned `schemaHash` and centralized token custody |
-| AI Agent node | `agent` | Runs on `flows-agent` with required `allowedTools`, `maxSteps`, `outputSchema`, and read-only default |
+| AI Agent node | `agent` or `agent_loop` | Runs on `flows-agent` with required `allowedTools`, `maxSteps`, `outputSchema`, and read-only default |
 | Human in the Loop | `approval` | Backed by Action Ledger warrants, spend caps, kill switches, and hash-chained receipts |
 | Pin Data | `pinData` (inline or `PUT /v1/flows/:slug/pin-data/:nodeId`) | Supported in Flows Studio and CLI `archway-flows test --dry-run` |
 
-## Architectural Differences to Plan For
+## Architectural differences to plan for
 
-1. **Credentials never live inside workflow JSON or Flows Postgres:** In n8n, workflows reference credentials stored in n8n's database. In Archway Flows, OAuth tokens, connector credentials, and HTTP API keys live in Archway Connect (`tenant.connectProfileSlug`), referenced in HTTP headers via `{ "$secretRef": "connect:<profile>/<key>", "prefix": "Bearer " }` (with mandatory Connect `allowedHosts` destination binding). Local single-tenant development also supports `{ "$secretRef": "env:<NAME>" }` via `ARCHWAY_FLOWS_DEV_SECRET_BINDINGS` plus the referenced `ARCHWAY_FLOWS_DEV_SECRET_*` env vars passed to `flows-worker` when `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1` (for Compose quickstart, forward them in a local `compose.override.yml` and start with `docker compose -f compose.quickstart.yml -f compose.override.yml up -d`). Publish validation rejects raw secrets.
-2. **Deterministic replay via Temporal:** n8n persists per-execution JSON snapshots in its own database. Archway Flows runs every graph inside Temporal so mid-run worker crashes resume from the last recorded activity without re-executing completed side effects.
-3. **Strict merge and cycle validation:** n8n allows arbitrary cyclic wiring and ambiguous Merge inputs. Archway Flows validates the DAG at publish time: cycles are confined to `for_each`, every `parallel` fork matches a `merge` with explicit `all`/`any`/`n_of` semantics, and `$expr` paths are verified against upstream nodes.
-4. **Zero-network WASM `code` nodes:** Replace n8n Code nodes that call external APIs with a `transform` or `code` node for pure computation followed by an `http_request` or `connect_tool` node for network calls.
-5. **Apache-2.0 licensing and config-as-code:** Archway Flows is fully Apache-2.0 (including Flows Studio, built on MIT `@xyflow/react`) and supports declarative GitOps packs (`archway.flows.config.v1`) with `plan` hashes and optimistic revision checks.
+1. **Credentials never live inside workflow JSON or Flows Postgres.** In n8n, workflows reference credentials stored in n8n's database. In Archway Flows, OAuth tokens, connector credentials, and HTTP API keys live in Archway Connect (`tenant.connectProfileSlug`), referenced in HTTP headers via `{ "$secretRef": "connect:<profile>/<key>", "prefix": "Bearer " }` with mandatory Connect `allowedHosts` destination binding. Local single-tenant development also supports `{ "$secretRef": "env:<NAME>" }` via `ARCHWAY_FLOWS_DEV_SECRET_BINDINGS` plus the referenced `ARCHWAY_FLOWS_DEV_SECRET_*` env vars passed to `flows-worker` when `ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1` (for Compose quickstart, forward them in a local `compose.override.yml` and start with `docker compose -f compose.quickstart.yml -f compose.override.yml up -d`). Publish validation rejects raw secrets.
+2. **Deterministic replay via Temporal.** n8n persists per-execution JSON snapshots in its own database. Archway Flows runs every graph inside Temporal so mid-run worker crashes resume from the last recorded activity without re-executing completed side effects.
+3. **Strict merge and cycle validation.** n8n allows arbitrary cyclic wiring and ambiguous Merge inputs. Archway Flows validates the DAG at publish time. Cycles are confined to `for_each`, every `parallel` fork matches a `merge` with explicit `all`, `any`, or `n_of` semantics, and `$expr` paths are verified against upstream nodes.
+4. **Zero-network inline JS/TS and WASM `code` nodes.** Inline JavaScript and TypeScript `code` nodes run in the isolated `flows-js-runner` helper binary (QuickJS-NG + OXC) with `env_clear()`, memory and interrupt limits, and hard `SIGKILL` deadlines; WebAssembly `code` nodes run in `wasmi`. Replace any n8n Code node that makes outbound HTTP calls with a pure `code` or `transform` node followed by an `http_request` or `connect_tool` node.
+5. **Apache-2.0 licensing and config-as-code.** Archway Flows is Apache-2.0 licensed (including Flows Studio, built on MIT `@xyflow/react`) and supports declarative GitOps packs (`archway.flows.config.v1`) with `plan` hashes and optimistic revision checks.
 
-## Concrete Example: Webhook -> Transform -> Governed Action -> Sync Response
+## Concrete example: webhook to sync response
 
 ```json
 {
@@ -78,10 +93,13 @@ This guide maps n8n workflows, nodes, credentials, and execution semantics to Ar
 }
 ```
 
-## Step-by-Step Migration Checklist
+## Step-by-step migration checklist
 
-1. Inventory n8n triggers and map SaaS app actions to Archway Connect tools (`tools/list` yields each tool's `schemaHash`).
-2. Split any n8n Code node that performs HTTP requests into a pure `transform` or WASM `code` node plus an explicit `http_request` or `connect_tool` node.
-3. Add `sideEffects` and `idempotencyKey` to every write node, and place an `approval` node in front of irreversible or high-value actions.
-4. Capture sample trigger payloads in `pinData` and run `archway-flows test <file> --dry-run` until every branch matches expected outputs with zero external writes.
-5. Deploy via `archway-flows plan` and `archway-flows apply --live`, then monitor `GET /v1/usage` and `GET /v1/audit/export`.
+1. Run `archway-flows import-n8n <workflow.json> --out <flow.json>` (or upload the file in Flows Studio) to convert triggers, expressions, and nodes automatically and get a report of any fallback steps.
+2. Map SaaS app actions to Archway Connect tools (`archway-flows discover-tools <profile>` or `tools/list` returns each tool's pinned `schemaHash`).
+3. Keep pure JavaScript or TypeScript logic inside inline `code` nodes (QuickJS-NG + OXC), and split any n8n Code node that makes HTTP calls into a pure `code` or `transform` step plus an explicit `http_request` or `connect_tool` step.
+4. Add `sideEffects` and `idempotencyKey` to every write node, and place an `approval` node before irreversible or high-value actions.
+5. Capture sample trigger payloads in `pinData` and run `archway-flows test <file> --dry-run` until every branch matches expected outputs with zero external writes.
+6. Deploy with `archway-flows plan` and `archway-flows apply --live`, then monitor `GET /v1/usage` and `GET /v1/audit/export`.
+
+See all 18 starter templates in `examples/templates/` for additional commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.

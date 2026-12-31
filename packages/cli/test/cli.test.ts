@@ -1108,3 +1108,52 @@ test('watch retries transient event: error stream_error payloads and stays fatal
   assert.equal(await runCli(['watch', 'run_se4', '--api', 'https://example.test'], fatal.io), 1);
   assert.equal(fatalCalls, 1);
 });
+
+test('help, version, subcommand help, and no-args usage exit cleanly with readable output', async () => {
+  const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version: string };
+
+  for (const argv of [['--help'], ['-h'], ['help'], []]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '', JSON.stringify(argv));
+    assert.match(res.out(), /Usage:\n  archway-flows <command> \[options\]/);
+    for (const cmd of [
+      'init', 'validate', 'test', 'import-n8n', 'import-shopify-flow', 'import-openapi',
+      'verify-bundle', 'plan', 'apply', 'export', 'runs', 'replay',
+      'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals',
+    ]) {
+      assert.ok(res.out().includes(cmd), `global help should list ${cmd}`);
+    }
+    assert.equal(res.out().trimStart().startsWith('{'), false);
+  }
+
+  for (const argv of [['--version'], ['-v']]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '');
+    assert.equal(res.out(), `${pkg.version}\n`);
+  }
+
+  for (const argv of [
+    ['import-shopify-flow', '--help'],
+    ['import-shopify-flow', '-h'],
+    ['help', 'import-shopify-flow'],
+  ]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '');
+    assert.match(res.out(), /archway-flows import-shopify-flow <file>/);
+    assert.match(res.out(), /--timezone <tz>/);
+    assert.match(res.out(), /Examples:/);
+  }
+
+  const badHelp = capture();
+  assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
+  assert.equal(badHelp.out(), '');
+  assert.match(JSON.parse(badHelp.err()).error, /Unknown command: unknown-cmd/);
+
+  const unknownWithHelp = capture();
+  assert.equal(await runCli(['unknown-cmd', '--help'], unknownWithHelp.io), 1);
+  assert.equal(unknownWithHelp.out(), '');
+  assert.match(JSON.parse(unknownWithHelp.err()).error, /Usage: archway-flows/);
+});

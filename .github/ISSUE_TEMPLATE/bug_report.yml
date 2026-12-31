@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a bug in Archway Flows
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security or tenant-isolation issues, do not open a public issue. Use GitHub Private Vulnerability Reporting or email `security@archwayai.com` as described in `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - flows-api
+        - flows-worker
+        - flows-studio
+        - flows-kernel / WASM
+        - flows-js-runner / flows-sandbox
+        - archway-flows CLI
+        - Importers (Shopify Flow / n8n / OpenAPI)
+        - Deployment / documentation
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and include any error message or HTTP status code.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the minimal flow JSON, CLI command, or API request needed to reproduce the issue (remove any secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Commit SHA or release tag, OS, Node.js version, Rust version, PostgreSQL version, and Temporal version.
+      placeholder: |
+        - Release / commit:
+        - OS:
+        - Node.js / Rust:
+        - PostgreSQL / Temporal:
+    validations:
+      required: true

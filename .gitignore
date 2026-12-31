@@ -15,3 +15,5 @@ backup.env
 .DS_Store
 coverage/
 .flows-blobs/
+.gstack/
+*.tsbuildinfo

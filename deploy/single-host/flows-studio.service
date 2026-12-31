@@ -8,7 +8,7 @@ Type=simple
 User=flows-studio
 Group=flows-studio
 WorkingDirectory=/opt/archway-flows/apps/studio
-# studio.env contains only ARCHWAY_FLOWS_API_URL, ARCHWAY_FLOWS_TOKEN, and public URLs.
+# studio.env holds API proxy settings, optional Console OIDC settings, hosted-form proxy settings, and public UI URLs.
 # Never grant Studio access to DATABASE_URL, internal HMAC secrets, or Action Ledger keys.
 EnvironmentFile=/etc/archway-flows/studio.env
 Environment=NODE_ENV=production
@@ -22,6 +22,7 @@ NoNewPrivileges=true
 CapabilityBoundingSet=
 PrivateDevices=true
 ProtectSystem=strict
+ReadWritePaths=/opt/archway-flows/apps/studio/.next/cache
 ProtectHome=true
 PrivateTmp=true
 UMask=0077

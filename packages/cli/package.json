@@ -1,11 +1,32 @@
 {
   "name": "@archwayai/flows-cli",
   "version": "0.1.0",
+  "description": "CLI for validating, testing, importing, deploying, and operating Archway Flows workflows.",
   "license": "Apache-2.0",
   "type": "module",
   "bin": { "archway-flows": "./dist/index.js" },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": ["dist", "!dist/.tsbuildinfo", "README.md"],
+  "engines": { "node": ">=24.0.0" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-flows.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-flows#readme",
+  "publishConfig": { "access": "public" },
+  "keywords": [
+    "archway",
+    "archway-flows",
+    "workflows",
+    "automation",
+    "temporal",
+    "cli",
+    "gitops",
+    "shopify-flow",
+    "n8n"
+  ],
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",

@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a new feature or workflow capability
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Workflow nodes / Flow IR
+        - Triggers / webhooks / polling
+        - Flows Studio UI
+        - Importers (Shopify Flow / n8n / OpenAPI)
+        - archway-flows CLI
+        - MCP / agent integration
+        - Operations / deployment
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the workflow or operational problem you are trying to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI flag, node schema, or UI behavior you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Mention any workarounds or alternative designs you evaluated.
+    validations:
+      required: false

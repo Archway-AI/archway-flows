@@ -47,6 +47,371 @@ type Options = {
   allowUnsigned: boolean;
 };
 
+type CommandGroup = 'authoring' | 'importers' | 'runtime';
+
+interface CommandHelp {
+  readonly name: string;
+  readonly group: CommandGroup;
+  readonly usage: string;
+  readonly summary: string;
+  readonly options: readonly (readonly [string, string])[];
+  readonly examples: readonly string[];
+}
+
+const COMMANDS: readonly CommandHelp[] = [
+  {
+    name: 'init',
+    group: 'authoring',
+    usage: 'archway-flows init [path] [--stdout]',
+    summary: 'Write a starter archway.flows.config.v1 file (defaults to archway.flows.config.json).',
+    options: [
+      ['[path]', 'Output file path (fails if file already exists)'],
+      ['--stdout', 'Print the starter config JSON to stdout instead of writing a file'],
+    ],
+    examples: [
+      'archway-flows init',
+      'archway-flows init flows.config.json',
+      'archway-flows init --stdout',
+    ],
+  },
+  {
+    name: 'validate',
+    group: 'authoring',
+    usage: 'archway-flows validate <file>',
+    summary: 'Validate a flow definition or archway.flows.config.v1 pack locally.',
+    options: [
+      ['<file>', 'Path to a flow definition or config pack JSON file'],
+    ],
+    examples: [
+      'archway-flows validate examples/commerce-order-review.flow.json',
+    ],
+  },
+  {
+    name: 'test',
+    group: 'authoring',
+    usage: 'archway-flows test <file> [--trigger <file>] [--dry-run]',
+    summary: 'Simulate a flow locally with zero external writes.',
+    options: [
+      ['<file>', 'Path to a flow definition JSON file'],
+      ['--trigger <file>', 'JSON file providing the trigger payload'],
+      ['--dry-run', 'Explicitly mark dry-run simulation mode'],
+    ],
+    examples: [
+      'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
+      'archway-flows test flow.json --trigger payload.json',
+    ],
+  },
+  {
+    name: 'import-n8n',
+    group: 'importers',
+    usage: 'archway-flows import-n8n <file> [--slug <slug>] [--profile <profile>] [--out <path>] [--stdout]',
+    summary: 'Convert an n8n workflow JSON export into a validated Archway Flow definition.',
+    options: [
+      ['<file>', 'Path to an n8n workflow JSON export'],
+      ['--slug <slug>', 'Override the generated flow slug'],
+      ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
+      ['--out <path>', 'Write the validated flow JSON to a new file'],
+      ['--stdout', 'Print only the converted flow definition JSON'],
+    ],
+    examples: [
+      'archway-flows import-n8n workflow.n8n.json --out converted.flow.json',
+      'archway-flows import-n8n workflow.n8n.json --slug stripe-alert --profile billing --out stripe.flow.json',
+    ],
+  },
+  {
+    name: 'import-shopify-flow',
+    group: 'importers',
+    usage: 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--out <path>] [--json]',
+    summary: 'Convert a Shopify Flow .flow or JSON export into a hash-pinned Archway Flow definition.',
+    options: [
+      ['<file>', 'Path to a Shopify Flow .flow or JSON export (max 2 MiB)'],
+      ['--slug <slug>', 'Override the generated flow slug'],
+      ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
+      ['--timezone <tz>', 'IANA time zone for schedule triggers (for example America/New_York)'],
+      ['--out <path>', 'Write the validated flow JSON to a new file'],
+      ['--json', 'Emit machine-readable JSON output'],
+    ],
+    examples: [
+      'archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
+      'archway-flows import-shopify-flow order-tag.flow --slug tag-orders --profile store-primary --json',
+    ],
+  },
+  {
+    name: 'import-openapi',
+    group: 'importers',
+    usage: 'archway-flows import-openapi <spec> [--prefix <prefix>] [--slug <slug>] [--auth <kind>] [--max-tools <n>] [--out <path>]',
+    summary: 'Generate a deterministic, hash-pinned Connect tool pack from an OpenAPI 3.x YAML or JSON spec.',
+    options: [
+      ['<spec>', 'Path to an OpenAPI 3.0 or 3.1 YAML or JSON file (max 2 MiB)'],
+      ['--prefix <prefix>', 'Tool name prefix matching ^[a-z][a-z0-9_]{0,31}$'],
+      ['--slug <slug>', 'Pack slug matching ^[a-z][a-z0-9-]{1,62}$'],
+      ['--auth <kind>', 'Auth kind: oauth2, api_key, connection_string, or signed_webhook'],
+      ['--max-tools <n>', 'Maximum generated tools (1 to 200)'],
+      ['--out <path>', 'Write the generated Connect pack JSON to a new file'],
+    ],
+    examples: [
+      'archway-flows import-openapi billing.yaml --prefix acme --slug acme-billing --out acme.pack.json',
+    ],
+  },
+  {
+    name: 'verify-bundle',
+    group: 'importers',
+    usage: 'archway-flows verify-bundle <file> [--hmac-key-env <ENV> [--expected-key-id <ID>]] [--allow-unsigned] [--json]',
+    summary: 'Verify a run provenance bundle offline for chain integrity and HMAC signatures.',
+    options: [
+      ['<file>', 'Path to an exported provenance bundle JSON file (max 10 MiB)'],
+      ['--hmac-key-env <ENV>', 'Environment variable holding the HMAC signing key'],
+      ['--expected-key-id <ID>', 'Require a specific signature key ID (requires --hmac-key-env)'],
+      ['--allow-unsigned', 'Allow verification of an unsigned bundle'],
+      ['--json', 'Emit machine-readable JSON output'],
+    ],
+    examples: [
+      'archway-flows verify-bundle run.provenance.json --hmac-key-env PROVENANCE_HMAC_KEY',
+      'archway-flows verify-bundle run.provenance.json --allow-unsigned --json',
+    ],
+  },
+  {
+    name: 'plan',
+    group: 'runtime',
+    usage: 'archway-flows plan <file> [--api <url>] [--token <token>] [--prune] [--expected-revision <rev>] [--dry-run]',
+    summary: 'Preview config-as-code changes against the API without applying them.',
+    options: [
+      ['<file>', 'Path to a flow definition or archway.flows.config.v1 file'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+      ['--prune', 'Include removals of resources absent from the config file'],
+      ['--expected-revision <rev>', 'Require the current server config revision to match'],
+      ['--dry-run', 'Run plan in dry-run mode (default for plan)'],
+    ],
+    examples: [
+      'archway-flows plan archway.flows.config.json --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'apply',
+    group: 'runtime',
+    usage: 'archway-flows apply <file> [--live | --dry-run] [--api <url>] [--token <token>] [--prune] [--expected-revision <rev>]',
+    summary: 'Apply a flow definition or config pack (dry-run by default; pass --live to write).',
+    options: [
+      ['<file>', 'Path to a flow definition or archway.flows.config.v1 file'],
+      ['--live', 'Plan and apply changes with optimistic revision and plan-hash checks'],
+      ['--dry-run', 'Validate and preview without writing (default when --live is omitted)'],
+      ['--prune', 'Remove resources absent from the config file'],
+      ['--expected-revision <rev>', 'Require the current server config revision to match'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows apply archway.flows.config.json --live --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'export',
+    group: 'runtime',
+    usage: 'archway-flows export [--out <path>] [--api <url>] [--token <token>]',
+    summary: 'Export live flows and schedules as an archway.flows.config.v1 pack.',
+    options: [
+      ['--out <path>', 'Write the exported pack to a new file instead of stdout'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows export --out archway.flows.config.json --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'runs',
+    group: 'runtime',
+    usage: 'archway-flows runs [--flow <slug>] [--limit <n>] [--api <url>] [--token <token>]',
+    summary: 'List recent workflow runs.',
+    options: [
+      ['--flow <slug>', 'Filter runs by flow slug'],
+      ['--limit <n>', 'Maximum number of runs to return'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows runs --flow starter-flow --limit 20',
+    ],
+  },
+  {
+    name: 'replay',
+    group: 'runtime',
+    usage: 'archway-flows replay <run-id> --from <node-id> [--override-policy] [--idempotency-key <key>] [--api <url>] [--token <token>]',
+    summary: 'Replay a historical run starting from a specific node.',
+    options: [
+      ['<run-id>', 'Run ID to replay'],
+      ['--from <node-id>', 'Node ID to restart execution from'],
+      ['--override-policy', 'Authorize replay past governed or non-idempotent steps'],
+      ['--idempotency-key <key>', 'Deduplication key for the replay request'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows replay run_123 --from notify_ops --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'discover-tools',
+    group: 'runtime',
+    usage: 'archway-flows discover-tools <profile> [--refresh] [--api <url>] [--token <token>]',
+    summary: 'List Connect MCP tools and schema hashes for a tenant profile.',
+    options: [
+      ['<profile>', 'Connect profile slug (or pass --profile <slug>)'],
+      ['--profile <slug>', 'Connect profile slug'],
+      ['--refresh', 'Bypass cached tool schemas and re-query Connect'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows discover-tools store-primary --refresh',
+    ],
+  },
+  {
+    name: 'trigger',
+    group: 'runtime',
+    usage: 'archway-flows trigger <slug> [--payload <file>] [--mode <sync|async>] [--idempotency-key <key>] [--wait-timeout-ms <ms>] [--api <url>] [--token <token>]',
+    summary: 'Trigger a published manual or mcp_tool flow through the agent MCP endpoint.',
+    options: [
+      ['<slug>', 'Published flow slug (or pass --slug <slug>)'],
+      ['--slug <slug>', 'Published flow slug'],
+      ['--payload <file>', 'Path to a JSON object file for the trigger payload'],
+      ['--mode <sync|async>', 'Execution mode: sync or async'],
+      ['--idempotency-key <key>', 'Deduplication key for safe retries'],
+      ['--wait-timeout-ms <ms>', 'Sync wait timeout in milliseconds (100 to 15000)'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows trigger lookup-order --payload payload.json --mode async',
+    ],
+  },
+  {
+    name: 'watch',
+    group: 'runtime',
+    usage: 'archway-flows watch <run-id> [--api <url>] [--token <token>]',
+    summary: 'Stream live Server-Sent Events for a workflow run until it finishes.',
+    options: [
+      ['<run-id>', 'Run ID to watch'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows watch run_42 --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'mint-token',
+    group: 'runtime',
+    usage: 'archway-flows mint-token <slug> [--kind <webhook|form|chat>] [--secret-ref <ref>] [--api <url>] [--token <token>]',
+    summary: 'Mint or rotate an ingress token for a webhook, form, or chat trigger.',
+    options: [
+      ['<slug>', 'Flow slug (or pass --slug <slug>)'],
+      ['--slug <slug>', 'Flow slug'],
+      ['--kind <kind>', 'Trigger kind: webhook (default), form, or chat'],
+      ['--secret-ref <ref>', 'Optional webhook_secret_ref value'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows mint-token crm-intake --kind form',
+    ],
+  },
+  {
+    name: 'approvals',
+    group: 'runtime',
+    usage: 'archway-flows approvals [--flow <slug>] [--limit <n>] [--api <url>] [--token <token>]',
+    summary: 'List runs currently waiting for Action Ledger approval.',
+    options: [
+      ['--flow <slug>', 'Filter pending approvals by flow slug'],
+      ['--limit <n>', 'Maximum number of runs to return'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows approvals --flow commerce-high-value-order-hold --limit 10',
+    ],
+  },
+];
+
+const COMMAND_HELP = new Map<string, CommandHelp>(COMMANDS.map(cmd => [cmd.name, cmd]));
+const COMMAND_USAGE_LINE = `Usage: archway-flows <${COMMANDS.map(cmd => cmd.name).join('|')}>`;
+const GROUP_LABELS: readonly (readonly [CommandGroup, string])[] = [
+  ['authoring', 'Authoring and validation'],
+  ['importers', 'Importers and provenance'],
+  ['runtime', 'Deployment and runtime'],
+];
+
+function formatTable(rows: readonly (readonly [string, string])[]): string[] {
+  const width = rows.reduce((max, [label]) => Math.max(max, label.length), 0);
+  return rows.map(([label, desc]) => `  ${label.padEnd(width + 2)}${desc}`);
+}
+
+function formatGlobalHelp(): string {
+  const lines = [
+    'archway-flows - CLI for Archway Flows workflows, importers, and runtime operations',
+    '',
+    'Usage:',
+    '  archway-flows <command> [options]',
+    '  archway-flows help <command>',
+    '  archway-flows <command> --help',
+    '',
+  ];
+  for (const [group, heading] of GROUP_LABELS) {
+    lines.push(`${heading}:`);
+    const rows = COMMANDS.filter(cmd => cmd.group === group).map(cmd => [cmd.name, cmd.summary] as const);
+    lines.push(...formatTable(rows), '');
+  }
+  lines.push(
+    'Global options:',
+    ...formatTable([
+      ['-h, --help', 'Show usage for archway-flows or a specific command'],
+      ['-v, --version', 'Print the CLI version'],
+      ['--api <url>', 'Flows API base URL (defaults to ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (defaults to ARCHWAY_FLOWS_TOKEN)'],
+    ]),
+    '',
+    'Examples:',
+    '  archway-flows init',
+    '  archway-flows validate examples/commerce-order-review.flow.json',
+    '  archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
+    '  archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
+    '  archway-flows plan archway.flows.config.json --api http://127.0.0.1:4101',
+    '',
+    'Run `archway-flows <command> --help` for detailed flags and examples.',
+  );
+  return `${lines.join('\n')}\n`;
+}
+
+function formatCommandHelp(spec: CommandHelp): string {
+  const lines = [
+    spec.summary,
+    '',
+    'Usage:',
+    `  ${spec.usage}`,
+    '',
+    'Options:',
+    ...formatTable([...spec.options, ['-h, --help', 'Show help for this command']]),
+    '',
+    'Examples:',
+    ...spec.examples.map(example => `  ${example}`),
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
+let cachedCliVersion: string | undefined;
+
+async function readCliVersion(): Promise<string> {
+  if (cachedCliVersion !== undefined) return cachedCliVersion;
+  const raw = await readFile(new URL('../package.json', import.meta.url), 'utf8');
+  const parsed = JSON.parse(raw) as { version?: unknown };
+  if (typeof parsed.version !== 'string' || !parsed.version.trim()) {
+    throw new Error('CLI package version is unavailable');
+  }
+  cachedCliVersion = parsed.version.trim();
+  return cachedCliVersion;
+}
+
 const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
@@ -165,7 +530,7 @@ async function importOpenApi(options: Options, io: CliIo): Promise<number> {
 
 const SHOPIFY_FLOW_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'out', 'json']);
-const SHOPIFY_FLOW_USAGE = 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--out <path>] [--json]';
+const SHOPIFY_FLOW_USAGE = COMMAND_HELP.get('import-shopify-flow')!.usage;
 
 function isIanaTimeZone(value: string): boolean {
   if (!/^[A-Za-z][A-Za-z0-9_+/-]{0,63}$/.test(value)) return false;
@@ -517,6 +882,34 @@ export async function runCli(argv: readonly string[], io: CliIo = {
 }): Promise<number> {
   try {
     const [command, ...args] = argv;
+    if (!command || command === '--help' || command === '-h') {
+      io.stdout(formatGlobalHelp());
+      return 0;
+    }
+    if (command === '--version' || command === '-v') {
+      io.stdout(`${await readCliVersion()}\n`);
+      return 0;
+    }
+    if (command === 'help') {
+      const target = args[0];
+      if (!target || target === '--help' || target === '-h') {
+        io.stdout(formatGlobalHelp());
+        return 0;
+      }
+      if (args.length > 1) throw new Error('Unexpected positional argument');
+      const helpSpec = COMMAND_HELP.get(target);
+      if (!helpSpec) throw new Error(`Unknown command: ${target}`);
+      io.stdout(formatCommandHelp(helpSpec));
+      return 0;
+    }
+    const commandSpec = COMMAND_HELP.get(command);
+    if (!commandSpec) {
+      throw new Error(COMMAND_USAGE_LINE);
+    }
+    if (args.includes('--help') || args.includes('-h')) {
+      io.stdout(formatCommandHelp(commandSpec));
+      return 0;
+    }
     const options = parseOptions(args);
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
@@ -578,9 +971,6 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         io.stdout(json(options.stdout ? imported.definition : imported));
       }
       return imported.ok ? 0 : 1;
-    }
-    if (!command || !['plan', 'apply', 'export', 'runs', 'replay', 'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals'].includes(command)) {
-      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|import-shopify-flow|import-openapi|verify-bundle|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
     }
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
