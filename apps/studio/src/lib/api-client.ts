@@ -6,7 +6,10 @@ import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './ins
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
+  HumanApprovalResult,
+  MintedTriggerEndpoint,
   SingleStepSimulationResult,
+  StartFlowRunResult,
   StudioBlobUploadResult,
   StudioConnectToolsDiscovery,
   StudioCopilotDraftRequest,
@@ -20,6 +23,7 @@ import type {
   StudioRunStep,
   StudioRunStreamHandlers,
   StudioTriggerSummary,
+  TriggerEndpointKind,
 } from './types';
 
 function safeBase(raw: string): URL | null {
@@ -184,6 +188,20 @@ export class FlowsApiClient {
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
   getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`); }
   createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>, definition?: StudioFlow) { return this.request<ApiRecord>('/v1/flows', 'POST', definition ? { ...flow, definition } : flow); }
+  patchFlow(slug: string, patch: { status?: 'active' | 'inactive' | 'draft'; title?: string; description?: string }) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'PATCH', patch); }
+  removeFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'DELETE'); }
+  startFlowRun(slug: string, payload?: Record<string, unknown>) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/runs`, 'POST', payload ? { payload } : {}); }
+  mintTriggerToken(slug: string, kind: TriggerEndpointKind, options?: { webhookSecretRef?: string }) {
+    const tokenRoute = `${kind}-token`;
+    return this.request<ApiRecord>(
+      `/v1/flows/${safeSegment(slug, 'slug')}/${tokenRoute}`,
+      'POST',
+      options?.webhookSecretRef ? { webhook_secret_ref: options.webhookSecretRef } : {},
+    );
+  }
+  submitHumanInput(runId: string, body: { actionId: string; decision: 'approved' | 'declined'; reason?: string }) {
+    return this.request<ApiRecord>(`/v1/runs/${safeSegment(runId, 'runId')}/human-input`, 'POST', body);
+  }
   createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`, 'POST', { definition }); }
   publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
   listVersions(slug: string) { return this.request<{ versions: ApiRecord[] }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`); }
@@ -544,6 +562,54 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         sessionDrafts.delete(slug);
         sessionDraftVersions.delete(slug);
       }
+    },
+    async startRun(slug, payload): Promise<StartFlowRunResult> {
+      const res = await client.startFlowRun(slug, payload);
+      const runId = str(res.runId) ?? str(res.run_id) ?? str(res.id);
+      const workflowId = str(res.workflowId) ?? str(res.workflow_id);
+      const status = str(res.status);
+      return {
+        ...(runId ? { runId } : {}),
+        ...(workflowId ? { workflowId } : {}),
+        ...(status ? { status } : {}),
+      };
+    },
+    async setFlowStatus(slug, status) {
+      await client.patchFlow(slug, { status });
+    },
+    async deleteFlow(slug) {
+      await client.removeFlow(slug);
+      sessionDrafts.delete(slug);
+      sessionDraftVersions.delete(slug);
+      loadedVersionBySlug.delete(slug);
+      loadedVersionPinsBySlug.delete(slug);
+    },
+    async mintTriggerEndpoint(slug, kind, options): Promise<MintedTriggerEndpoint> {
+      const res = await client.mintTriggerToken(slug, kind, options);
+      const token = str(res.token) ?? '';
+      const ingressPath = str(res.ingress_path) ?? str(res.ingressPath) ?? `/v1/ingress/${kind}/${encodeURIComponent(token)}`;
+      const subscriptionId = str(res.subscription_id) ?? str(res.subscriptionId);
+      const provider = str(res.provider);
+      const signatureHeader = str(res.signature_header) ?? str(res.signatureHeader);
+      return {
+        kind,
+        token,
+        ingressPath,
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(provider ? { provider } : {}),
+        ...(typeof res.requires_secret_ref === 'boolean' ? { requiresSecretRef: res.requires_secret_ref } : {}),
+        ...(signatureHeader ? { signatureHeader } : {}),
+      };
+    },
+    async submitApproval(runId, input): Promise<HumanApprovalResult> {
+      const res = await client.submitHumanInput(runId, input);
+      const resolvedRunId = str(res.run_id) ?? str(res.runId) ?? runId;
+      return {
+        ok: res.ok !== false,
+        runId: resolvedRunId,
+        actionId: str(res.action_id) ?? str(res.actionId) ?? input.actionId,
+        decision: res.decision === 'declined' ? 'declined' : input.decision,
+      };
     },
     async listVersions(slug) { return (await client.listVersions(slug)).versions.map(apiVersion); },
     async setPinData(slug, nodeId, payload) {

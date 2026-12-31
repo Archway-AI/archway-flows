@@ -133,6 +133,107 @@ function SourceField({ label, value, paths, disabled, change, optional = false }
   </div>;
 }
 
+function SubflowInputField({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: unknown;
+  disabled: boolean;
+  onChange: (next: unknown) => void;
+}) {
+  const expr = expression(value);
+  const [draft, setDraft] = useState(() =>
+    value !== undefined && expr === undefined ? JSON.stringify(value, null, 2) : '{}',
+  );
+  const [synced, setSynced] = useState<unknown>(value);
+  const [error, setError] = useState('');
+  if (synced !== value) {
+    setSynced(value);
+    if (value !== undefined && expression(value) === undefined) {
+      setDraft(JSON.stringify(value, null, 2));
+      setError('');
+    }
+  }
+  const isExpr = expr !== undefined;
+
+  return (
+    <div className="studio-field">
+      <div className="studio-field-heading">
+        <span className="studio-field-label">Input data</span>
+        <div className="studio-segmented" role="group" aria-label="Subflow input mode">
+          <button
+            type="button"
+            className="studio-segment-btn"
+            disabled={disabled}
+            aria-pressed={!isExpr}
+            onClick={() => {
+              setError('');
+              const nextVal = !isExpr && value !== undefined ? value : {};
+              setDraft(JSON.stringify(nextVal, null, 2));
+              setSynced(nextVal);
+              onChange(nextVal);
+            }}
+          >
+            JSON
+          </button>
+          <button
+            type="button"
+            className="studio-segment-btn"
+            disabled={disabled}
+            aria-pressed={isExpr}
+            onClick={() => {
+              setError('');
+              onChange({ $expr: expr ?? 'trigger' });
+            }}
+          >
+            Expression
+          </button>
+        </div>
+      </div>
+      {isExpr ? (
+        <input
+          aria-label="Subflow input expression"
+          className="studio-input mono"
+          disabled={disabled}
+          placeholder="trigger"
+          value={expr}
+          onChange={event => onChange({ $expr: event.target.value })}
+        />
+      ) : (
+        <>
+          <textarea
+            aria-label="Subflow input JSON"
+            className="studio-textarea mono"
+            rows={3}
+            spellCheck={false}
+            disabled={disabled}
+            value={draft}
+            onChange={event => {
+              const raw = event.target.value;
+              setDraft(raw);
+              if (!raw.trim()) {
+                setError('');
+                onChange(undefined);
+                return;
+              }
+              try {
+                const parsed: unknown = JSON.parse(raw);
+                setError('');
+                setSynced(parsed);
+                onChange(parsed);
+              } catch {
+                setError('Enter valid JSON for the subflow input.');
+              }
+            }}
+          />
+          {error && <p className="studio-error" role="alert">{error}</p>}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function ControlStepFields(props: Props) {
   const { node, disabled, update, paths, manifests } = props;
   const [customEvent, setCustomEvent] = useState(false);
@@ -157,11 +258,73 @@ export function ControlStepFields(props: Props) {
       paths={paths.filter(path => optional ? path.type === 'string' : path.type === 'array' || Array.isArray(path.sampleValue))}
       change={value => update(key, value)} />;
   switch (node.type) {
-    case 'wait':
+    case 'wait': {
+      const untilExpr = expression(node.waitUntil);
       return <section className="studio-inspector-section">
-        {node.waitUntil === undefined ? duration('Wait for', 'durationSec', false) :
-          <><Custom label="Wait until" />{typeof node.waitUntil === 'string' && <p>{node.waitUntil}</p>}</>}
+        {node.waitUntil === undefined ? (
+          <>
+            {duration('Wait for', 'durationSec', false)}
+            {!disabled && (
+              <button
+                type="button"
+                className="studio-inline-link"
+                onClick={() => {
+                  const next: StudioNode = { ...node, waitUntil: '2027-01-01T00:00:00Z' };
+                  delete next.durationSec;
+                  props.onChange(next);
+                }}
+              >
+                Wait until a specific date and time
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            {typeof node.waitUntil === 'string' ? (
+              <label className="studio-field">
+                <span className="studio-field-label">Wait until</span>
+                <input
+                  aria-label="Wait until"
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="2027-01-01T00:00:00Z"
+                  value={node.waitUntil}
+                  onChange={event => update('waitUntil', event.target.value)}
+                />
+                <span className="studio-help">ISO-8601 date and time with timezone, for example 2027-01-01T09:00:00Z.</span>
+              </label>
+            ) : untilExpr !== undefined ? (
+              <label className="studio-field">
+                <span className="studio-field-label">Wait until expression</span>
+                <input
+                  aria-label="Wait until expression"
+                  className="studio-input mono"
+                  disabled={disabled}
+                  placeholder="trigger.scheduled_at"
+                  value={untilExpr}
+                  onChange={event => update('waitUntil', { $expr: event.target.value })}
+                />
+              </label>
+            ) : (
+              <Custom label="Wait until" />
+            )}
+            {!disabled && (
+              <button
+                type="button"
+                className="studio-inline-link"
+                onClick={() => {
+                  const next: StudioNode = { ...node, durationSec: 3600 };
+                  delete next.waitUntil;
+                  props.onChange(next);
+                }}
+              >
+                Use a duration instead
+              </button>
+            )}
+          </>
+        )}
       </section>;
+    }
     case 'hold_until': {
       const events = new Set(manifests.flatMap(manifest => manifest.triggers?.map(trigger => trigger.eventName) ?? []));
       if (typeof node.eventName === 'string') events.add(node.eventName);
@@ -183,6 +346,7 @@ export function ControlStepFields(props: Props) {
       return <section className="studio-inspector-section">
         <SubflowFields detailsTarget={props.detailsTarget} node={node} parent={props.flow.slug} disabled={disabled}
           dataSource={props.dataSource} onChange={props.onChange} />
+        <SubflowInputField value={node.input} disabled={disabled} onChange={value => update('input', value)} />
       </section>;
     case 'for_each':
       return <section className="studio-inspector-section">
@@ -190,10 +354,36 @@ export function ControlStepFields(props: Props) {
           ? <><p className="flex justify-between"><span className="studio-muted">Items</span>Items from the start</p>
             {createPortal(source('Items', 'items'), props.detailsTarget)}</>
           : source('Items', 'items')}
+        <label className="studio-field">
+          <span className="studio-field-label">Max concurrency</span>
+          <input
+            type="number"
+            min={1}
+            max={20}
+            aria-label="Max concurrency"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="5"
+            value={typeof node.maxConcurrency === 'number' ? node.maxConcurrency : ''}
+            onChange={event => {
+              const raw = event.target.value.trim();
+              if (!raw) {
+                update('maxConcurrency', undefined);
+                return;
+              }
+              const parsed = Number(raw);
+              if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 20) {
+                update('maxConcurrency', parsed);
+              }
+            }}
+          />
+          <span className="studio-help">1 to 20 items at the same time (defaults to 5).</span>
+        </label>
       </section>;
     case 'approval': {
       const amount = node.amountCents;
       const currency = node.currency;
+      const standardRisk = node.risk === undefined || (typeof node.risk === 'string' && ['low', 'standard', 'high'].includes(node.risk));
       return <section className="studio-inspector-section">
         <div className="studio-field"><span className="studio-field-label">Account</span>
           <EditorSelect aria-label="Account" value="ledger" disabled options={[{ value: 'ledger', label: 'Action Ledger' }]} /></div>
@@ -223,9 +413,72 @@ export function ControlStepFields(props: Props) {
                 </div>
                 {typeof node.target === 'string' && <p>Fixed text stays until you select a field.</p>}
               </>}
-        <p>Risk · {typeof node.risk === 'string' ? displayField(node.risk) : node.risk === undefined ? 'Standard' : 'Custom value under For developers'}</p>
-        {amount !== undefined && <ApprovalAmount amount={amount} currency={currency} disabled={disabled}
-          change={value => update('amountCents', value)} />}
+        {standardRisk ? (
+          <div className="studio-field">
+            <span className="studio-field-label">Risk</span>
+            <EditorSelect
+              aria-label="Risk"
+              disabled={disabled}
+              value={typeof node.risk === 'string' ? node.risk : 'standard'}
+              options={[
+                { value: 'low', label: 'Low' },
+                { value: 'standard', label: 'Standard' },
+                { value: 'high', label: 'High' },
+              ]}
+              onValueChange={value => update('risk', value)}
+            />
+          </div>
+        ) : (
+          <p>Risk · Custom value under For developers</p>
+        )}
+        {amount !== undefined ? (
+          <>
+            <ApprovalAmount amount={amount} currency={currency} disabled={disabled}
+              change={value => update('amountCents', value)} />
+            {(currency === undefined || typeof currency === 'string') && (
+              <label className="studio-field">
+                <span className="studio-field-label">Currency</span>
+                <input
+                  aria-label="Currency"
+                  className="studio-input mono"
+                  disabled={disabled}
+                  maxLength={3}
+                  placeholder="USD"
+                  value={typeof currency === 'string' ? currency : ''}
+                  onChange={event => update('currency', event.target.value.toUpperCase())}
+                />
+              </label>
+            )}
+            {!disabled && (
+              <button
+                type="button"
+                className="studio-inline-link"
+                onClick={() => {
+                  const next: StudioNode = { ...node };
+                  delete next.amountCents;
+                  delete next.currency;
+                  props.onChange(next);
+                }}
+              >
+                Remove amount
+              </button>
+            )}
+          </>
+        ) : !disabled ? (
+          <button
+            type="button"
+            className="studio-inline-link"
+            onClick={() =>
+              props.onChange({
+                ...node,
+                amountCents: 0,
+                currency: typeof currency === 'string' && currency ? currency : 'USD',
+              })
+            }
+          >
+            Add amount
+          </button>
+        ) : null}
         {amountIssue && <p role="alert">{amountIssue.message}</p>}
         {duration('Expires after', 'expiresInSec')}
       </section>;

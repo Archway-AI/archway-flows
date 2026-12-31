@@ -8,8 +8,19 @@ import { validateExpressionPreview } from '../lib/upstream-schema';
 import { durationText, stepState } from '../lib/run-words';
 import { displayField, displayValue, usesInput } from '../lib/display-values';
 import { StepIcon, classifyFlowStep, describeFlowStep, isStepDisabled } from './FlowNodeCard';
+import { CodeNodeEditor } from './CodeNodeEditor';
 import { ControlStepFields } from './ControlStepFields';
 import { EditorSelect } from './EditorSelect';
+import {
+  CodeWasmAndTimeoutFields,
+  DataAndCoreNodeFields,
+  EmailTriggerFields,
+  FormFieldsEditor,
+  HttpExtrasFields,
+  WebhookSecretRefField,
+} from './ExtendedNodeFields';
+import { TriggerEndpointShare } from './TriggerEndpointShare';
+import { buildPreviewInput } from '../lib/code-editor-utils';
 
 import { clearInlineUnbroughtForNode } from '../lib/import-flow';
 import { handlePanelEscape } from '../lib/menu-keys';
@@ -153,6 +164,7 @@ interface NodeInspectorProps {
   starts?: { windowDays: number; totalRuns: number };
   connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
   onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
+  flowPublished?: boolean;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
@@ -208,6 +220,7 @@ export function NodeInspector({
   numbers, onToggleNumbers, starts,
   connectedAccounts,
   onAssignStepAccount,
+  flowPublished = true,
 }: NodeInspectorProps) {
   const [httpTarget, setHttpTarget] = useState<HTMLDivElement | null>(null);
   const [lineTarget, setLineTarget] = useState<HTMLDivElement | null>(null);
@@ -1682,6 +1695,19 @@ export function NodeInspector({
                   <Badge tone="warn">A signing secret is required</Badge>
                   <p className="studio-muted">{providerMeta.setupSummary}</p>
                 </>}
+                <WebhookSecretRefField
+                  node={node}
+                  disabled={disabled}
+                  connectedAccounts={connectedAccounts}
+                  onChange={onChange}
+                />
+                <TriggerEndpointShare
+                  flowSlug={flow.slug}
+                  kind="webhook"
+                  webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
+                  dataSource={dataSource}
+                  published={flowPublished}
+                />
                 <Disclosure summary="For developers" open>
                   {startSettings}
                   <div className="studio-meta-block">
@@ -1775,18 +1801,32 @@ export function NodeInspector({
                 onChange={event => updateField('submitLabel', event.target.value)}
               />
             </label>
-            {Array.isArray(node.fields) && (
-              <div className="studio-form-list mt-4">
-                <span>Form fields · {node.fields.length} configured</span>
-                <div className="studio-form-fields">{node.fields.map((field, index) => field && typeof field === 'object' && (
-                  <div key={index} className="grid grid-cols-2 gap-1 py-2">
-                    <span>{String(field.label ?? field.name ?? index + 1)}</span>
-                    <span className="text-right">{field.type === 'string' ? 'Text' : field.type === 'textarea' ? 'Text area' : displayField(String(field.type ?? ''))}{field.required ? ', required' : ''}</span>
-                  </div>
-                ))}</div>
-              </div>
-            )}
+            <FormFieldsEditor node={node} disabled={disabled} onChange={onChange} />
             <p className="studio-help">Use a text field for codes and postcodes.</p>
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="form"
+              dataSource={dataSource}
+              published={flowPublished}
+            />
+          </>
+        )}
+
+        {isTrigger && node.type === 'email' && (
+          <>
+            <EmailTriggerFields
+              node={node}
+              disabled={disabled}
+              connectedAccounts={connectedAccounts}
+              onChange={onChange}
+            />
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="email"
+              webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
+              dataSource={dataSource}
+              published={flowPublished}
+            />
           </>
         )}
 
@@ -1815,6 +1855,12 @@ export function NodeInspector({
               />
             </label>
             <p className="studio-help">Browser chat is available when the link allows direct messages.</p>
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="chat"
+              dataSource={dataSource}
+              published={flowPublished}
+            />
             <Disclosure summary="For developers" open>
               <label className="studio-field">
                 <span className="studio-field-label">Session key path</span>
@@ -2071,6 +2117,13 @@ export function NodeInspector({
                 </label>
               </>
             )}
+
+            <HttpExtrasFields
+              node={node}
+              disabled={disabled}
+              onChange={onChange}
+              exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
+            />
 
             <label className="studio-field">
               <span className="studio-field-label">Read more pages</span>
@@ -2359,6 +2412,18 @@ export function NodeInspector({
       {!isTrigger && <ControlStepFields detailsTarget={expressionTarget} key={node.id} node={node} flow={flow} paths={expressionPaths}
         disabled={disabled} manifests={manifests} dataSource={dataSource} parallelJoin={!skippable && node.type === 'merge'}
         update={updateField} onChange={onChange} />}
+      {!isTrigger && (
+        <DataAndCoreNodeFields
+          key={`${node.id}:${node.type}`}
+          node={node}
+          disabled={disabled}
+          connectProfileSlug={connectProfileSlug}
+          connectTools={connectTools}
+          connectedAccounts={connectedAccounts}
+          onChange={onChange}
+          exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
+        />
+      )}
       {schema && !isTrigger && !(schema.type === 'object' && !Object.keys(schema.properties ?? {}).length && !schema.required?.length && !schema.description && node.type === 'connect_tool') && (
         <section className="studio-inspector-section">
           <SourceTarget.Provider value={sourceTarget}>
@@ -2560,26 +2625,46 @@ export function NodeInspector({
 
           <p className="studio-help">JavaScript, TypeScript or WebAssembly / TransformSpec.</p>
           {!isWasmMode && (
-            <label className="studio-field">
-              <span className="studio-field-label">Source code</span>
-              <textarea
-                aria-label="Inline code source"
-                className="studio-textarea mono"
-                rows={4}
-                spellCheck={false}
-                disabled={disabled}
-                placeholder={'export default function run(input) {\n  return input;\n}'}
-                value={typeof node.code === 'string' ? node.code : ''}
-                onChange={event => {
-                  const next: StudioNode = { ...node, code: event.target.value };
-                  if (!next.language || next.language === 'wasm') {
-                    next.language = 'javascript';
-                  }
-                  onChange(next);
-                }}
-              />
-            </label>
+            <CodeNodeEditor
+              label="Source code"
+              disabled={disabled}
+              language={node.language === 'typescript' || node.language === 'ts' ? 'typescript' : 'javascript'}
+              value={typeof node.code === 'string' ? node.code : ''}
+              previewInput={
+                flow.pinData && Object.keys(flow.pinData).length > 0
+                  ? buildPreviewInput(flow, node.id)
+                  : node.input === undefined || (isCodeInputExpr(node.input) && node.input.$expr === 'trigger')
+                    ? previewBundle.triggerPayload
+                    : buildPreviewInput(flow, node.id)
+              }
+              onChange={nextCode => {
+                const next: StudioNode = { ...node, code: nextCode };
+                if (!next.language || next.language === 'wasm') {
+                  next.language = 'javascript';
+                }
+                onChange(next);
+              }}
+              onLanguageChange={nextLang => {
+                const next: StudioNode = { ...node, language: nextLang };
+                delete next.wasmBase64;
+                delete next.transformSpec;
+                if (typeof next.code !== 'string' || !next.code.trim()) {
+                  next.code =
+                    nextLang === 'typescript'
+                      ? 'export default function run(input: Record<string, unknown>) {\n  return input;\n}'
+                      : 'export default function run(input) {\n  return input;\n}';
+                }
+                onChange(next);
+              }}
+            />
           )}
+
+          <CodeWasmAndTimeoutFields
+            node={node}
+            isWasmMode={isWasmMode}
+            disabled={disabled}
+            onChange={onChange}
+          />
 
           <div className="studio-field">
             <div className="studio-code-mode">

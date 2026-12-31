@@ -1,11 +1,12 @@
 'use client';
 
 import { SlowRetry } from '../../components/SlowRetry';
-import { DataTable, Badge, Button, EmptyState } from '@archwayai/ui/ui';
+import { DataTable, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
 import { Play, Clock, Search, TriangleAlert, Workflow } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { FlowsApiError } from '../../lib/api-client';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { FilterBar, FilterPills, ServiceIcon, StatusMark } from '../../components/list-parts';
@@ -16,13 +17,33 @@ import type { StudioFlowSummary } from '../../lib/types';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
 import { NewAutomationDialog, type BackgroundCreation, type ImportSource, type NewStep } from './NewAutomationDialog';
 import { useResource, useUrlFilters } from './resource';
-export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSummary[]; loading?: boolean }) {
+function describeLifecycleError(reason: unknown, action: string): string {
+  if (reason instanceof FlowsApiError && (reason.status === 404 || reason.status === 405 || reason.status === 501)) {
+    return `${action} is not supported by the connected API version.`;
+  }
+  return reason instanceof Error && reason.message ? reason.message : `Unable to ${action.toLowerCase()}.`;
+}
+
+export function AutomationTable({
+  rows,
+  loading,
+  busySlug,
+  onTogglePause,
+  onDelete,
+}: {
+  rows: readonly StudioFlowSummary[];
+  loading?: boolean;
+  busySlug?: string | null;
+  onTogglePause?: (row: StudioFlowSummary) => void;
+  onDelete?: (row: StudioFlowSummary) => void;
+}) {
   const names = new Set<string>();
   const duplicates = new Set<string>();
   for (const row of rows) {
     if (names.has(row.title)) duplicates.add(row.title);
     names.add(row.title);
   }
+  const hasActions = Boolean(onTogglePause || onDelete);
   return (
     <DataTable
       label="Automations"
@@ -31,12 +52,12 @@ export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSu
       rowId={row => row.slug}
       columns={[
         {
-          id: 'title', width: '40%', label: 'Automation', phone: 'primary',
+          id: 'title', width: hasActions ? '34%' : '40%', label: 'Automation', phone: 'primary',
           cell: row => <Link className="studio-row-name automation-title" title={duplicates.has(row.title) ? `${row.title} (${row.slug})` : row.title} href={`/flows/${encodeURIComponent(row.slug)}`}>{row.title}{duplicates.has(row.title) && ` (${row.slug})`}</Link>,
           detail: row => <span className="line-clamp-1 font-normal text-ds-muted" title={row.description}>{row.description}</span>,
         },
         {
-          id: 'start', width: '28%', label: 'Starts when', phone: 'secondary',
+          id: 'start', width: hasActions ? '24%' : '28%', label: 'Starts when', phone: 'secondary',
           cell: row => {
             const start = row.trigger && startsWhen(row.trigger);
             return start && <span className="studio-start-words inline-flex items-center gap-2">
@@ -69,12 +90,62 @@ export function AutomationTable({ rows, loading }: { rows: readonly StudioFlowSu
             </div>;
           },
         },
+        ...(hasActions
+          ? [
+              {
+                id: 'actions',
+                label: 'Actions',
+                cell: (row: StudioFlowSummary) => {
+                  const rowBusy = busySlug === row.slug;
+                  const canPause = row.status === 'active' || row.status === 'inactive';
+                  return (
+                    <div className="flex items-center justify-end gap-2">
+                      {onTogglePause && canPause && (
+                        <button
+                          type="button"
+                          className="studio-button"
+                          disabled={rowBusy}
+                          aria-label={`${row.status === 'active' ? 'Pause' : 'Resume'} ${row.title}`}
+                          onClick={() => onTogglePause(row)}
+                        >
+                          {row.status === 'active' ? 'Pause' : 'Resume'}
+                        </button>
+                      )}
+                      {onDelete && (
+                        <button
+                          type="button"
+                          className="studio-button"
+                          disabled={rowBusy}
+                          aria-label={`Delete ${row.title}`}
+                          onClick={() => onDelete(row)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  );
+                },
+              },
+            ]
+          : []),
       ]}
     />
   );
 }
 
-function AutomationList({ rows, loading }: { rows: readonly StudioFlowSummary[]; loading?: boolean }) {
+function AutomationList({
+  rows,
+  loading,
+  busySlug,
+  onTogglePause,
+  onDelete,
+}: {
+  rows: readonly StudioFlowSummary[];
+  loading?: boolean;
+  busySlug?: string | null;
+  onTogglePause?: (row: StudioFlowSummary) => void;
+  onDelete?: (row: StudioFlowSummary) => void;
+}) {
   const { search, setParam } = useUrlFilters();
   const query = search.get('q') ?? '';
   const status = search.get('status') ?? '';
@@ -119,7 +190,7 @@ function AutomationList({ rows, loading }: { rows: readonly StudioFlowSummary[];
       </div>
       {loading || shown.length ? (
         <div className={filtering ? 'studio-filtered-list' : undefined}>
-          <AutomationTable rows={shown} loading={loading} />
+          <AutomationTable rows={shown} loading={loading} busySlug={busySlug} onTogglePause={onTogglePause} onDelete={onDelete} />
           {!loading && filtering && <p className="studio-table-foot" role="status">{shown.length} of {rows.length} automations</p>}
         </div>
       ) : (
@@ -156,8 +227,50 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
   const [background, setBackground] = useState<BackgroundCreation>();
   const [step, setStep] = useState<NewStep | null>(null);
   const [review, setReview] = useState<ImportSource>();
+  const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ readonly tone: 'status' | 'error'; readonly message: string } | null>(null);
+  const [confirmPauseRow, setConfirmPauseRow] = useState<StudioFlowSummary | null>(null);
+  const [confirmDeleteRow, setConfirmDeleteRow] = useState<StudioFlowSummary | null>(null);
   const router = useRouter();
   const { search, setParam } = useUrlFilters();
+
+  async function applyStatus(row: StudioFlowSummary, nextStatus: 'active' | 'inactive') {
+    if (!dataSource.setFlowStatus || busySlug) return;
+    setBusySlug(row.slug);
+    setActionNotice(null);
+    try {
+      await dataSource.setFlowStatus(row.slug, nextStatus);
+      setConfirmPauseRow(null);
+      setActionNotice({
+        tone: 'status',
+        message: nextStatus === 'inactive' ? `Paused “${row.title}”.` : `Resumed “${row.title}”.`,
+      });
+      retry();
+    } catch (reason) {
+      setActionNotice({
+        tone: 'error',
+        message: describeLifecycleError(reason, nextStatus === 'inactive' ? 'Pausing automations' : 'Resuming automations'),
+      });
+    } finally {
+      setBusySlug(null);
+    }
+  }
+
+  async function applyDelete(row: StudioFlowSummary) {
+    if (!dataSource.deleteFlow || busySlug) return;
+    setBusySlug(row.slug);
+    setActionNotice(null);
+    try {
+      await dataSource.deleteFlow(row.slug);
+      setConfirmDeleteRow(null);
+      setActionNotice({ tone: 'status', message: `Deleted “${row.title}”.` });
+      retry();
+    } catch (reason) {
+      setActionNotice({ tone: 'error', message: describeLifecycleError(reason, 'Deleting automations') });
+    } finally {
+      setBusySlug(null);
+    }
+  }
   useEffect(() => {
     if (canCreate && search.get('new') === '1') {
       setStep('choose');
@@ -175,6 +288,17 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
   return (
     <div className="studio-page studio-auto">
       {!canCreate && <ViewOnlyNote />}
+      {actionNotice && (
+        <div
+          className={actionNotice.tone === 'error' ? 'studio-banner is-error' : 'studio-banner'}
+          role={actionNotice.tone === 'error' ? 'alert' : 'status'}
+        >
+          <span>{actionNotice.message}</span>
+          <button type="button" className="studio-button" onClick={() => setActionNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {resource.state === 'loading' && <><SlowRetry retry={retry} /><AutomationList rows={[]} loading /></>}
       {resource.state === 'error' && (
         <EmptyState
@@ -188,10 +312,64 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
       )}
       {resource.state === 'ready' &&
         (resource.data.length ? (
-          <AutomationList rows={resource.data} />
+          <AutomationList
+            rows={resource.data}
+            busySlug={busySlug}
+            onTogglePause={
+              canCreate && dataSource.setFlowStatus
+                ? row => {
+                    if (row.status === 'active') setConfirmPauseRow(row);
+                    else void applyStatus(row, 'active');
+                  }
+                : undefined
+            }
+            onDelete={canCreate && dataSource.deleteFlow ? row => setConfirmDeleteRow(row) : undefined}
+          />
         ) : (
           <NoAutomations canCreate={canCreate} onStart={() => setStep('choose')} />
         ))}
+      <Dialog open={Boolean(confirmPauseRow)} onOpenChange={open => { if (!open) setConfirmPauseRow(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Pause “{confirmPauseRow?.title}”?</DialogTitle>
+            <DialogDescription>New runs will not start until you resume this automation. Runs already in progress finish normally.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(busySlug)} onClick={() => setConfirmPauseRow(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={Boolean(busySlug)}
+              onClick={() => confirmPauseRow && void applyStatus(confirmPauseRow, 'inactive')}
+            >
+              {busySlug ? 'Pausing…' : 'Pause automation'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={Boolean(confirmDeleteRow)} onOpenChange={open => { if (!open) setConfirmDeleteRow(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete “{confirmDeleteRow?.title}”?</DialogTitle>
+            <DialogDescription>This removes the automation and stops new runs. Past run history remains available.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(busySlug)} onClick={() => setConfirmDeleteRow(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={Boolean(busySlug)}
+              onClick={() => confirmDeleteRow && void applyDelete(confirmDeleteRow)}
+            >
+              {busySlug ? 'Deleting…' : 'Delete automation'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {!step && background && <p role="status">{background.pending ? 'Creating…' : background.message}</p>}
       {step && canCreate && (
         <NewAutomationDialog background={background} onBackground={state => {

@@ -14,3 +14,8 @@ export function useStudioDataSource(apiEnabled: boolean) {
 export function useStudioOperations() {
   return useContext(StudioSessionContext)?.operations ?? getDefaultWave5cClient();
 }
+
+export function useStudioApiEnabled(fallback = false): boolean {
+  const session = useContext(StudioSessionContext);
+  return session ? session.apiEnabled : fallback;
+}

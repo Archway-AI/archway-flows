@@ -8,10 +8,10 @@ ensureBrowserBuffer();
 const TOP25_TOOL_BY_NAME = new Map(exportTop25ConnectTools().map(tool => [tool.name, tool]));
 
 const core: [PaletteCategory, string, string][] = [
-  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Run by another automation'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
+  ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'email', 'Email trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Run by another automation'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
   ['Control flow', 'branch', 'Check'], ['Control flow', 'switch', 'Switch'], ['Control flow', 'wait', 'Wait'], ['Control flow', 'hold_until', 'Hold until'], ['Control flow', 'for_each', 'For each'], ['Control flow', 'parallel', 'Parallel'], ['Control flow', 'merge', 'Merge'], ['Control flow', 'subflow', 'Run another automation'], ['Control flow', 'stop_and_error', 'Stop with error'], ['Control flow', 'noop', 'No operation'],
   ['Data shaping', 'transform', 'Transform'], ['Data shaping', 'split_out', 'Split out'], ['Data shaping', 'aggregate', 'Aggregate'], ['Data shaping', 'sort', 'Sort'], ['Data shaping', 'limit', 'Limit'], ['Data shaping', 'dedupe', 'Deduplicate'], ['Data shaping', 'compare_datasets', 'Compare datasets'],
-  ['Governance', 'approval', 'Ask for approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
+  ['Governance', 'approval', 'Ask for approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'agent_loop', 'Agent loop'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
 ];
 export function generateDefaultsFromSchema(schema: JsonSchema | undefined): unknown {
   if (!schema || typeof schema !== 'object') return undefined;
@@ -51,6 +51,9 @@ const coreDefaults: Record<string, Record<string, unknown>> = {
     welcomeMessage: 'How can I help?',
     maxMessageBytes: 4096,
   },
+  email: {
+    includeAttachments: true,
+  },
   branch: { condition: { op: 'exists', path: 'trigger.properties', value: true } },
   switch: {
     cases: [
@@ -66,6 +69,7 @@ const coreDefaults: Record<string, Record<string, unknown>> = {
   approval: { ledgerAction: 'org.action.review', risk: 'high', expiresInSec: 86400 },
   http_request: { method: 'GET', url: 'https://example.com', sideEffects: 'none' },
   agent: { allowedTools: ['commerce_get_order'], maxSteps: 6, timeoutMs: 30000, outputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  agent_loop: { instructions: 'Review the incoming data and summarize the next action.', allowedTools: ['commerce_get_order'], maxTurns: 4, maxTokens: 4096, timeoutMs: 60000, mutationPolicy: 'read_only', sideEffects: 'none' },
   code: { language: 'javascript', code: 'export default function run(input) {\n  return input;\n}', input: { $expr: 'trigger' } },
   cli: { runnerQueue: 'flows-runner-default', risk: 'high' },
 };

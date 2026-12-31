@@ -18,6 +18,7 @@ export function blankAutomation(name: string, address: string, choice: string): 
     schedule: { cron: '0 9 * * *', timezone: 'UTC' },
     form: { authMode: 'public_signed', title, submitLabel: 'Submit', fields: [{ name: 'summary', label: 'Summary', type: 'string', required: true }] },
     chat: { authMode: 'public_signed', welcomeMessage: 'How can I help?', maxMessageBytes: 4096 },
+    email: { includeAttachments: true },
   };
   return {
     schema: 'archway.flows.definition.v1',

@@ -5,6 +5,8 @@ import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
 import { flattenResultRows } from '../lib/test-results';
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
+import { InlineApprovalControls } from './InlineApprovalControls';
+import { JsonTreeDiff } from './JsonTreeDiff';
 import { ResultView } from './TestResultsPanel';
 import { StopRun } from './StopRun';
 import { EditorSelect } from './EditorSelect';
@@ -135,28 +137,6 @@ function mergeStepUpdate(steps: readonly StudioRunStep[], incoming: StudioRunSte
   return steps.map((item, i) => (i === index ? merged : item));
 }
 
-interface DiffLine {
-  kind: 'same' | 'removed' | 'added';
-  text: string;
-}
-
-function buildJsonDiff(input: unknown, output: unknown): DiffLine[] {
-  const before = JSON.stringify(input ?? null, null, 2).split('\n');
-  const after = JSON.stringify(output ?? null, null, 2).split('\n');
-  const afterSet = new Set(after);
-  const beforeSet = new Set(before);
-  const lines: DiffLine[] = [];
-  for (const line of before) {
-    lines.push({ kind: afterSet.has(line) ? 'same' : 'removed', text: line });
-  }
-  for (const line of after) {
-    if (!beforeSet.has(line)) {
-      lines.push({ kind: 'added', text: line });
-    }
-  }
-  return lines;
-}
-
 function runLabel(run: StudioRun) {
   return [run.startedAt ? whenText(run.startedAt) : 'No start time', runState(run).word].join(' · ');
 }
@@ -231,6 +211,7 @@ export function RunInspector({
   const replay = useMemo(() => createReplayAttempt(dataSource, scope), [dataSource, flowSlug, runId, scope]);
   const [replayingStepKey, setReplayingStepKey] = useState<string | null>(null);
   const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string; uncertainNode?: string } | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState('');
   const [stepsFailed, setStepsFailed] = useState(false);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<{ run: string; node: string; key: string; retryKey?: string }>();
@@ -597,10 +578,6 @@ export function RunInspector({
   const step = runVerified
     ? steps.find((entry, idx) => stepSelectionKey(entry, idx) === selectedStepKey)
     : undefined;
-  const diffLines = useMemo(
-    () => (step ? buildJsonDiff(step.input, step.output) : []),
-    [step],
-  );
   const ledgerHref =
     step?.actionId && actionLedgerUrl
       ? buildActionLedgerUrl(actionLedgerUrl, step.actionId)
@@ -750,8 +727,15 @@ export function RunInspector({
     );
   }
 
-  const approval = activeRun?.pendingActionId && actionLedgerUrl && runState(activeRun).filter === 'waiting_approval'
-    ? buildActionLedgerUrl(actionLedgerUrl, activeRun.pendingActionId) : null;
+  const pendingApprovalActionId =
+    activeRun && runState(activeRun).filter === 'waiting_approval'
+      ? activeRun.pendingActionId ??
+        steps.findLast(item => item.status === 'waiting_approval' && item.actionId)?.actionId ??
+        step?.actionId
+      : undefined;
+  const approval = pendingApprovalActionId && actionLedgerUrl
+    ? buildActionLedgerUrl(actionLedgerUrl, pendingApprovalActionId)
+    : null;
   const order = !loading && !stepsFailed ? recordedOrder(steps) : undefined;
   const total = order ? recordedOrderTotal(steps) : undefined;
   const completed = [...new Set(steps.filter(entry => entry.status === 'succeeded').map(entry => entry.nodeId))];
@@ -767,6 +751,19 @@ export function RunInspector({
           <StopRun key={activeRun.id} completed={completed.map(snapshot.name)} source={dataSource} run={activeRun}
             onRefresh={updated => setRuns(current => current.map(item => item.id === updated.id ? updated : item))} />
         )}
+    {runVerified && activeRun && canReplay && pendingApprovalActionId && dataSource.submitApproval && (
+      <InlineApprovalControls
+        runId={activeRun.id}
+        actionId={pendingApprovalActionId}
+        dataSource={dataSource}
+        onDecided={decision => {
+          setError('');
+          setApprovalNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+          setRevision(value => value + 1);
+        }}
+        onError={message => setError(message)}
+      />
+    )}
     {approval && <a className="studio-button studio-approval-link" href={approval} target="_blank" rel="noopener noreferrer">Open approval<ExternalLink size={13} aria-hidden="true" /><span className="studio-sr-only"> (opens in a new tab)</span></a>}
   </>;
   const totalDeltaLabel = formatDurationDelta(runDiff?.summary.totalDurationDeltaMs);
@@ -854,6 +851,12 @@ export function RunInspector({
               </button>
             )}
           </div>
+        )}
+
+        {approvalNotice && (
+          <p className="studio-notice" role="status">
+            {approvalNotice}
+          </p>
         )}
 
         {error && (
@@ -977,9 +980,24 @@ export function RunInspector({
                       }}>Clear compare</Button>
                       {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
                         const pair = [entry.baseStep, entry.compareStep];
+                        const [baseLabel, compareLabel] = [runDiff.baseRun, runDiff.compareRun].map((run, i) =>
+                          run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run',
+                        );
+                        const canTreeDiff =
+                          (!entry.baseStep || !entry.baseStep.outputCleared) &&
+                          (!entry.compareStep || !entry.compareStep.outputCleared) &&
+                          (entry.baseStep?.output !== undefined || entry.compareStep?.output !== undefined);
                         return <div key={entry.nodeId}>
                           {expandedDiffNodes.size > 1 && <h3>{snapshot.name(entry.nodeId)}</h3>}
-                                  <ChangedValues steps={pair} labels={[runDiff.baseRun, runDiff.compareRun].map((run, i) => run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run')} />
+                                  <ChangedValues steps={pair} labels={[baseLabel!, compareLabel!]} />
+                                  {canTreeDiff && (
+                                    <JsonTreeDiff
+                                      before={entry.baseStep?.output ?? null}
+                                      after={entry.compareStep?.output ?? null}
+                                      beforeLabel={baseLabel!}
+                                      afterLabel={compareLabel!}
+                                    />
+                                  )}
                                   {pair.map((item, side) => (item?.error || item?.outputTruncated) && (
                                     <div key={side}>
                                       <strong>{side ? 'Other run' : 'This run'}</strong>
@@ -1255,15 +1273,12 @@ export function RunInspector({
               {step.outputTruncated && step.output === undefined ? (
                 <p className="studio-muted">Diff unavailable because output exceeded the size limit and was omitted.</p>
               ) : (
-                <pre className="studio-pre studio-diff mono">
-                  {diffLines.map((line, index) => (
-                    <span key={index} className={`studio-diff-line is-${line.kind}`}>
-                      {line.kind === 'removed' ? '- ' : line.kind === 'added' ? '+ ' : '  '}
-                      {line.text}
-                      {'\n'}
-                    </span>
-                  ))}
-                </pre>
+                <JsonTreeDiff
+                  before={step.input ?? null}
+                  after={step.output ?? null}
+                  beforeLabel="Went in"
+                  afterLabel="Came out"
+                />
               )}
             </div>
           )}

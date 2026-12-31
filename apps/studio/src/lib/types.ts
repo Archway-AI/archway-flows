@@ -194,6 +194,27 @@ export interface StudioBlobUploadResult {
 export interface StudioSimulateOptions {
   readonly triggerPayload?: Record<string, unknown>;
 }
+export type TriggerEndpointKind = 'webhook' | 'form' | 'chat' | 'email';
+export interface MintedTriggerEndpoint {
+  readonly kind: TriggerEndpointKind;
+  readonly token: string;
+  readonly ingressPath: string;
+  readonly subscriptionId?: string;
+  readonly provider?: string;
+  readonly requiresSecretRef?: boolean;
+  readonly signatureHeader?: string;
+}
+export interface StartFlowRunResult {
+  readonly runId?: string;
+  readonly workflowId?: string;
+  readonly status?: string;
+}
+export interface HumanApprovalResult {
+  readonly ok: boolean;
+  readonly runId?: string;
+  readonly actionId: string;
+  readonly decision: 'approved' | 'declined';
+}
 export interface StudioDataSource {
   /** Standalone publication rejects drafts using unavailable optional steps. */
   readonly blocksUnavailableOptionalSteps?: boolean;
@@ -207,6 +228,18 @@ export interface StudioDataSource {
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;
+  startRun?(slug: string, payload?: Record<string, unknown>): Promise<StartFlowRunResult>;
+  setFlowStatus?(slug: string, status: 'active' | 'inactive'): Promise<void>;
+  deleteFlow?(slug: string): Promise<void>;
+  mintTriggerEndpoint?(
+    slug: string,
+    kind: TriggerEndpointKind,
+    options?: { webhookSecretRef?: string },
+  ): Promise<MintedTriggerEndpoint>;
+  submitApproval?(
+    runId: string,
+    input: { actionId: string; decision: 'approved' | 'declined'; reason?: string },
+  ): Promise<HumanApprovalResult>;
   listVersions?(slug: string): Promise<StudioFlowVersion[]>;
   listTemplates?(): Promise<FlowTemplateDescriptor[]>;
   copiedFrom?(slug: string): string | undefined;

@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isLoopbackHost } from './request-guard';
 import {
   FIELD_NAME_PATTERN,
   extractChatReply,
@@ -166,6 +167,21 @@ export function forwardedIpSecretReady(config: ForwardedIpSecretConfig, env: Env
   if (config.kind === 'set') return true;
   if (config.kind === 'invalid') return false;
   return env.NODE_ENV !== 'production';
+}
+
+export function isSingleTenantLoopbackProxyAllowed(
+  headers: Headers,
+  proxyConfig: TrustedProxyConfig,
+  secretConfig: ForwardedIpSecretConfig,
+  env: Env = process.env,
+): boolean {
+  if (env.ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY !== '1') return false;
+  if (proxyConfig.kind === 'invalid' || secretConfig.kind === 'invalid') return false;
+  const host = headers.get('host');
+  if (!host || !isLoopbackHost(host)) return false;
+  const forwardedHost = headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  if (forwardedHost && !isLoopbackHost(forwardedHost)) return false;
+  return true;
 }
 
 function expandIpv6(address: string): number[] | null {

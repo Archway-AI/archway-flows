@@ -2,7 +2,8 @@
 
 import { startsWhen } from '../../lib/automations';
 import { recordedOrder } from '../../lib/display-values';
-import { Disclosure, Button, EmptyState } from '@archwayai/ui/ui';
+import { Disclosure, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
+import { InlineApprovalControls, describeApprovalError } from '../../components/InlineApprovalControls';
 import { ReplayDialog, useReplayVersion } from '../../components/ReplayDialog';
 import { Clock, Search, Check, TriangleAlert, ExternalLink } from 'lucide-react';
 import Link from 'next/link';
@@ -75,6 +76,9 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const sending = useRef(false);
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
+  const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
+  const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
+  const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
   const opener = useRef<HTMLElement>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
@@ -147,6 +151,27 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const missingRun = !notice && !!wanted && linked.state !== 'loading' && !opened && !loaded?.some(run => run.id === wanted);
   const now = new Date();
 
+  async function decideApproval(run: StudioRun, actionId: string, decision: 'approved' | 'declined', reasonText?: string) {
+    if (!dataSource.submitApproval || approvalBusyRunId) return;
+    setApprovalBusyRunId(run.id);
+    setProblem('');
+    try {
+      await dataSource.submitApproval(run.id, {
+        actionId,
+        decision,
+        ...(reasonText && reasonText.trim() ? { reason: reasonText.trim() } : {}),
+      });
+      setDeclineTarget(null);
+      setDeclineReason('');
+      setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+      retry();
+    } catch (reason) {
+      setNotice(describeApprovalError(reason));
+    } finally {
+      setApprovalBusyRunId(null);
+    }
+  }
+
   const featured = shown?.find(run => run.id === openId && runState(run).filter === 'failed');
   const remaining = shown?.filter(run => run !== featured) ?? [];
   const renderRun = (run: StudioRun) => (
@@ -162,6 +187,21 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
           setChosen(openId === run.id ? '' : run.id);
         }}
       actionLedgerUrl={actionLedgerUrl}
+      approvalBusy={approvalBusyRunId === run.id}
+      onApprovalDecision={
+        mayRunAgain && dataSource.submitApproval && run.pendingActionId
+          ? (targetRun, decision) => {
+              const actionId = targetRun.pendingActionId;
+              if (!actionId) return;
+              if (decision === 'declined') {
+                setDeclineReason('');
+                setDeclineTarget({ run: targetRun, actionId });
+              } else {
+                void decideApproval(targetRun, actionId, 'approved');
+              }
+            }
+          : undefined
+      }
     >
       {showSubject => <RunDetail
         showSubject={showSubject}
@@ -169,6 +209,10 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         dataSource={dataSource}
         actionLedgerUrl={actionLedgerUrl}
         mayRunAgain={mayRunAgain}
+        onApprovalDecided={decision => {
+          setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+          retry();
+        }}
         onRunAgain={(nodeId, from, snapshot) => {
           opener.current = from;
           if (notice !== UNCERTAIN_REPLAY) setNotice('');
@@ -256,6 +300,40 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         problem={problem} busy={busy}
         returnTo={() => opener.current?.isConnected ? opener.current : noticeRef.current}
         onCancel={() => ask(undefined)} onConfirm={() => void runAgain(again)} />}
+      <Dialog open={Boolean(declineTarget)} onOpenChange={open => { if (!open) setDeclineTarget(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Decline this approval?</DialogTitle>
+            <DialogDescription>The waiting run will follow its rejected path or stop.</DialogDescription>
+          </DialogHeader>
+          <div className="studio-frame-body">
+            <label className="studio-field">
+              <span className="studio-field-label">Reason (optional)</span>
+              <input
+                aria-label="Decline reason"
+                className="studio-input"
+                placeholder="Order flagged for manual review"
+                disabled={Boolean(approvalBusyRunId)}
+                value={declineReason}
+                onChange={event => setDeclineReason(event.target.value)}
+              />
+            </label>
+          </div>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(approvalBusyRunId)} onClick={() => setDeclineTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={Boolean(approvalBusyRunId)}
+              onClick={() => declineTarget && void decideApproval(declineTarget.run, declineTarget.actionId, 'declined', declineReason)}
+            >
+              {approvalBusyRunId ? 'Declining…' : 'Decline approval'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -283,6 +361,8 @@ export function RunRow({
   linked,
   onToggle,
   actionLedgerUrl,
+  approvalBusy = false,
+  onApprovalDecision,
   children,
 }: {
   run: StudioRun;
@@ -293,6 +373,8 @@ export function RunRow({
   linked: boolean;
   onToggle: () => void;
   actionLedgerUrl?: string;
+  approvalBusy?: boolean;
+  onApprovalDecision?: (run: StudioRun, decision: 'approved' | 'declined') => void;
   children: ReactNode | ((showSubject: (order?: string) => void) => ReactNode);
 }) {
   const [subject, setSubject] = useState<string>();
@@ -332,6 +414,26 @@ export function RunRow({
           <StatusMark tone={state.tone}>{state.word}</StatusMark>
         </div>
         <div className="runs-next">
+          {state.filter === 'waiting_approval' && onApprovalDecision && run.pendingActionId && (
+            <>
+              <button
+                type="button"
+                className="studio-button runs-action"
+                disabled={approvalBusy}
+                onClick={() => onApprovalDecision(run, 'approved')}
+              >
+                Approve<span className="studio-sr-only">: {which}</span>
+              </button>
+              <button
+                type="button"
+                className="studio-button runs-action"
+                disabled={approvalBusy}
+                onClick={() => onApprovalDecision(run, 'declined')}
+              >
+                Decline<span className="studio-sr-only">: {which}</span>
+              </button>
+            </>
+          )}
           {review && (
             <LedgerLink href={review} icon={false}>
               Open approval<span className="studio-sr-only">: {which}</span>
@@ -361,6 +463,7 @@ function RunDetail({
   dataSource,
   actionLedgerUrl,
   mayRunAgain,
+  onApprovalDecided,
   onRunAgain,
 }: {
   run: StudioRun;
@@ -368,6 +471,7 @@ function RunDetail({
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
   showSubject: (order?: string) => void;
+  onApprovalDecided?: (decision: 'approved' | 'declined') => void;
   onRunAgain: (nodeId: string, from: HTMLElement, snapshot: Again['snapshot']) => void;
 }) {
   const snapshot = useReplayVersion(dataSource, run);
@@ -404,9 +508,10 @@ function RunDetail({
         );
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
+        const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
         return (
           <>
-            {(state.filter === 'failed' || action) && <div className="runs-overview">
+            {(state.filter === 'failed' || action || inlineApproval) && <div className="runs-overview">
             {state.filter === 'failed' && (
               <div className="runs-stopped">
                 <TriangleAlert size={18} aria-hidden="true" />
@@ -421,6 +526,14 @@ function RunDetail({
                 <Button className="runs-action" disabled={snapshot.loading} onClick={event => onRunAgain(stopped.nodeId, event.currentTarget, snapshot)}>
                   Run again from step {stoppedAt + 1}
                 </Button>
+              )}
+              {inlineApproval && actionId && (
+                <InlineApprovalControls
+                  runId={run.id}
+                  actionId={actionId}
+                  dataSource={dataSource}
+                  onDecided={decision => onApprovalDecided?.(decision)}
+                />
               )}
               {action && <LedgerLink href={action}>Open in Action Ledger</LedgerLink>}
             </div>

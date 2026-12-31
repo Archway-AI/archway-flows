@@ -115,6 +115,7 @@ export function StandaloneWorkspace({
     <FlowsStudioWorkspace
       initialFlow={flow}
       dataSource={dataSource}
+      apiEnabled={apiEnabled}
       actionLedgerUrl={actionLedgerUrl}
       connectConsoleUrl={connectConsoleUrl}
       initialQuery={{

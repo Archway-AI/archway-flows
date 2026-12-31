@@ -29,11 +29,12 @@ const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out. Files can be up to 1 MiB.'],
 };
 
-const TRIGGER_CHOICES = [
+export const TRIGGER_CHOICES = [
   { value: 'manual', label: startsWhen({ type: 'manual' }).words },
   { value: 'schedule', label: startsWhen({ type: 'schedule' }).words },
   { value: 'form', label: startsWhen({ type: 'form' }).words },
   { value: 'chat', label: startsWhen({ type: 'chat' }).words },
+  { value: 'email', label: startsWhen({ type: 'email' }).words },
   { value: 'webhook', label: startsWhen({ type: 'webhook' }).words },
   ...WEBHOOK_PROVIDERS.filter(provider => provider.id !== 'archway' && provider.id !== 'standard_webhooks').map(provider => ({
     value: `webhook:${provider.id}`,

@@ -5,6 +5,7 @@ import { EditorSelect } from './EditorSelect';
 import { Disclosure, Button, DataTable, Badge, Card, CardHeader, CardTitle, CardContent } from '@archwayai/ui/ui';
 
 import type { N8nCredentialMapping } from '@archwayai/flows-config';
+import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
 import { AlertCircle, CheckCircle2, ExternalLink, RefreshCw, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -533,6 +534,7 @@ export interface ImportFlowModalProps {
   onImportedFlow: (flow: StudioFlow, details?: ImportedFlowDetails) => void;
   loadConnectedAccounts?: () => Promise<ConnectedAccountsResult>;
   connectConsoleUrl?: string;
+  connectTools?: readonly PinnedConnectToolDescriptor[];
 }
 
 export interface ImportedFlowDetails {
@@ -554,6 +556,7 @@ export function ImportFlowModal({
   onImportedFlow,
   loadConnectedAccounts,
   connectConsoleUrl,
+  connectTools,
 }: ImportFlowModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -666,8 +669,9 @@ export function ImportFlowModal({
       ...(slugOverride.trim() ? { slug: slugOverride.trim() } : {}),
       ...(prefixOverride.trim() ? { prefix: prefixOverride.trim() } : {}),
       ...(authKindOverride ? { authKind: authKindOverride } : {}),
+      ...(connectTools && connectTools.length > 0 ? { toolDescriptors: connectTools } : {}),
     });
-  }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride]);
+  }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride, connectTools]);
 
   const credentialMappings =
     preview?.kind === 'flow' ? preview.credentialMappings : NO_CREDENTIAL_MAPPINGS;

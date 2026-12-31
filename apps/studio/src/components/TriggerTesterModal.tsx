@@ -7,6 +7,7 @@ import { AlertCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { handleTablistKeyDown } from '../lib/tabs';
 import {
+  applyRecentEventToDrafts,
   buildFormTriggerPayload,
   buildManualTriggerPayload,
   buildPollTriggerPayload,
@@ -16,6 +17,7 @@ import {
   createInitialPollDraft,
   createInitialWebhookDraft,
   resolveDefaultTriggerMode,
+  summarizeRecentEvent,
   type FormTriggerDraft,
   type ManualTriggerDraft,
   type PollTriggerDraft,
@@ -24,6 +26,7 @@ import {
   type WebhookTriggerDraft,
 } from '../lib/trigger-tester';
 import type { StudioFlow } from '../lib/types';
+import type { RecentEventsResult, RecentTriggerEvent } from '../lib/wave5c-api';
 
 const TRIGGER_MODES: readonly SyntheticTriggerMode[] = ['webhook', 'form', 'poll', 'manual'];
 
@@ -44,6 +47,7 @@ export interface TriggerTesterModalProps {
   flow: StudioFlow;
   editable: boolean;
   busy?: boolean;
+  loadRecentEvents?: (slug: string) => Promise<RecentEventsResult>;
   onClose: () => void;
   onRunSimulation: (triggerPayload: Record<string, unknown>) => Promise<TriggerSimulationOutcome> | TriggerSimulationOutcome;
   onPinFixture?: (triggerPayload: Record<string, unknown>) => Promise<void> | void;
@@ -54,6 +58,7 @@ export function TriggerTesterModal({
   flow,
   editable,
   busy = false,
+  loadRecentEvents,
   onClose,
   onRunSimulation,
   onPinFixture,
@@ -82,9 +87,36 @@ export function TriggerTesterModal({
   const [actionError, setActionError] = useState('');
   const [pinning, setPinning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [serverDeliveries, setServerDeliveries] = useState<readonly RecentTriggerEvent[]>([]);
+  const [selectedDeliveryId, setSelectedDeliveryId] = useState('');
+  const [deliveriesLoading, setDeliveriesLoading] = useState(false);
+  const deliveriesSeqRef = useRef(0);
   const submittingRef = useRef(false);
   const lockedRef = useRef(false);
   lockedRef.current = busy || pinning || submitting;
+
+  useEffect(() => {
+    if (!open || !loadRecentEvents) {
+      setServerDeliveries([]);
+      setSelectedDeliveryId('');
+      setDeliveriesLoading(false);
+      return;
+    }
+    const seq = ++deliveriesSeqRef.current;
+    setDeliveriesLoading(true);
+    setSelectedDeliveryId('');
+    void loadRecentEvents(flow.slug)
+      .then(result => {
+        if (seq !== deliveriesSeqRef.current) return;
+        setServerDeliveries(result.status === 'ok' ? result.events : []);
+      })
+      .catch(() => {
+        if (seq === deliveriesSeqRef.current) setServerDeliveries([]);
+      })
+      .finally(() => {
+        if (seq === deliveriesSeqRef.current) setDeliveriesLoading(false);
+      });
+  }, [open, flow.slug, loadRecentEvents]);
 
   const resetKeyRef = useRef(`${flow.slug}|${flow.trigger.id}|${flow.trigger.type}|${flow.trigger.provider ?? ''}`);
   useEffect(() => {
@@ -198,6 +230,25 @@ export function TriggerTesterModal({
     }));
   }
 
+  function handleSelectRecordedDelivery(eventId: string) {
+    setSelectedDeliveryId(eventId);
+    if (!eventId) return;
+    const chosen = serverDeliveries.find(entry => entry.eventId === eventId);
+    if (!chosen) return;
+    const applied = applyRecentEventToDrafts(flow.trigger, chosen, mode);
+    if (!applied.ok) {
+      setActionError(applied.error);
+      return;
+    }
+    setActionError('');
+    setPinNotice('');
+    setMode(applied.patch.mode);
+    if (applied.patch.webhook) setWebhookDraft(applied.patch.webhook);
+    if (applied.patch.form) setFormDraft(applied.patch.form);
+    if (applied.patch.poll) setPollDraft(applied.patch.poll);
+    if (applied.patch.manual) setManualDraft(applied.patch.manual);
+  }
+
   async function handleRun() {
     if (!buildResult.ok || busy || pinning || submittingRef.current) return;
     submittingRef.current = true;
@@ -285,6 +336,28 @@ export function TriggerTesterModal({
               </button>
             ))}
           </div>
+
+          {loadRecentEvents && (deliveriesLoading || serverDeliveries.length > 0) && (
+            <label className="studio-field">
+              <span className="studio-field-label">Recorded deliveries</span>
+              {deliveriesLoading ? (
+                <p className="studio-muted" role="status">Loading recorded deliveries…</p>
+              ) : (
+                <EditorSelect
+                  aria-label="Recorded deliveries"
+                  value={selectedDeliveryId}
+                  onValueChange={handleSelectRecordedDelivery}
+                  options={[
+                    { value: '', label: 'Fill from a recorded delivery' },
+                    ...serverDeliveries.map(entry => ({
+                      value: entry.eventId,
+                      label: summarizeRecentEvent(entry).label,
+                    })),
+                  ]}
+                />
+              )}
+            </label>
+          )}
 
           <div
             role="tabpanel"

@@ -8,7 +8,14 @@ import {
   type N8nCredentialMapping,
   type N8nCredentialOverride,
   type ShopifyFlowImportResult,
+  type ShopifyToolDescriptorPin,
 } from '@archwayai/flows-config';
+import {
+  ExtensionRegistry,
+  computeToolDigest,
+  exportTop25ConnectTools,
+  type PinnedConnectToolDescriptor,
+} from '@archwayai/flows-extensions';
 import {
   generateConnectPackFromOpenApi,
   type OpenApiAuthKind,
@@ -16,6 +23,7 @@ import {
   type OpenApiGenerationReport,
 } from '@archwayai/flows-extensions/openapi-pack';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
+import { DEFAULT_STUDIO_MANIFESTS } from './capabilities';
 import { validateStudioUiMetadata } from './graph';
 import { stepName } from './run-words';
 import { isSlugConflictError } from './overview';
@@ -156,6 +164,78 @@ export interface PreviewStudioImportInput {
   readonly slug?: string;
   readonly prefix?: string;
   readonly authKind?: OpenApiAuthKind;
+  readonly toolDescriptors?: readonly PinnedConnectToolDescriptor[];
+}
+
+const SHA256_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+
+let cachedBundledShopifyPins: readonly ShopifyToolDescriptorPin[] | null = null;
+
+function toShopifyToolPin(tool: PinnedConnectToolDescriptor): ShopifyToolDescriptorPin {
+  const schemaHash =
+    typeof tool.schemaHash === 'string' && SHA256_HASH_RE.test(tool.schemaHash)
+      ? tool.schemaHash
+      : computeToolDigest(tool);
+  const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
+  const destructive = tool.annotations?.destructiveHint === true;
+  const idempotent = !destructive && (tool.annotations?.idempotentHint === true || readOnly);
+  const nonIdempotent = destructive || !idempotent;
+  return {
+    name: tool.name,
+    schemaHash,
+    ...(tool.inputSchema ? { inputSchema: tool.inputSchema as Record<string, unknown> } : {}),
+    readOnly,
+    idempotent,
+    nonIdempotent,
+  };
+}
+
+export function buildShopifyImportToolDescriptors(
+  discoveredTools?: readonly PinnedConnectToolDescriptor[],
+): ShopifyToolDescriptorPin[] {
+  if (!cachedBundledShopifyPins) {
+    const byName = new Map<string, ShopifyToolDescriptorPin>();
+    for (const tool of exportTop25ConnectTools()) {
+      const readOnly = tool.sideEffects === 'none';
+      const idempotent = tool.sideEffects === 'idempotent' || readOnly;
+      byName.set(tool.name, {
+        name: tool.name,
+        schemaHash: tool.schemaHash,
+        inputSchema: tool.inputSchema as Record<string, unknown>,
+        readOnly,
+        idempotent,
+        nonIdempotent: tool.sideEffects === 'non_idempotent',
+      });
+    }
+    const registry = new ExtensionRegistry();
+    for (const manifest of DEFAULT_STUDIO_MANIFESTS) {
+      registry.register(manifest);
+    }
+    for (const descriptor of Object.values(registry.exportConnectToolDescriptors())) {
+      if (byName.has(descriptor.name)) continue;
+      const readOnly = descriptor.sideEffects === 'none';
+      const idempotent = descriptor.sideEffects === 'idempotent' || readOnly;
+      byName.set(descriptor.name, {
+        name: descriptor.name,
+        schemaHash: descriptor.schemaHash,
+        inputSchema: descriptor.inputSchema as Record<string, unknown>,
+        readOnly,
+        idempotent,
+        nonIdempotent: descriptor.sideEffects === 'non_idempotent',
+      });
+    }
+    cachedBundledShopifyPins = [...byName.values()];
+  }
+  if (!discoveredTools || discoveredTools.length === 0) {
+    return [...cachedBundledShopifyPins];
+  }
+  const merged = new Map<string, ShopifyToolDescriptorPin>();
+  for (const pin of cachedBundledShopifyPins) merged.set(pin.name, pin);
+  for (const tool of discoveredTools) {
+    if (!tool?.name) continue;
+    merged.set(tool.name, toShopifyToolPin(tool));
+  }
+  return [...merged.values()];
 }
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,62}$/;
@@ -1221,7 +1301,11 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
 
   if (input.tab === 'shopify') {
     try {
-      const result = importShopifyFlow(rawBytes ?? rawText, { ...(slug ? { slug } : {}) });
+      const toolDescriptors = buildShopifyImportToolDescriptors(input.toolDescriptors);
+      const result = importShopifyFlow(rawBytes ?? rawText, {
+        ...(slug ? { slug } : {}),
+        toolDescriptors,
+      });
       return finalizeFlowImport('shopify', result);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : 'Unable to parse Shopify Flow export.';

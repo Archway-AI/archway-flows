@@ -12,6 +12,7 @@ import {
   declaredLengthExceeds,
   forwardedIpSecretConfig,
   forwardedIpSecretReady,
+  isSingleTenantLoopbackProxyAllowed,
   projectMetadata,
   projectSubmitRequest,
   projectSubmitResponse,
@@ -77,7 +78,8 @@ export function createPublicHandler(options: PublicHandlerOptions = {}): (reques
 
     const proxyConfig = trustedProxyConfig(env);
     const secretConfig = forwardedIpSecretConfig(env);
-    if (!trustedProxyReady(proxyConfig, env) || !forwardedIpSecretReady(secretConfig, env)) return unavailable(503);
+    const loopbackDirect = isSingleTenantLoopbackProxyAllowed(request.headers, proxyConfig, secretConfig, env);
+    if (!loopbackDirect && (!trustedProxyReady(proxyConfig, env) || !forwardedIpSecretReady(secretConfig, env))) return unavailable(503);
     const address = clientAddress(request.headers, proxyConfig);
     const limited = [
       (isPost ? writeIpLimiter : readIpLimiter).check(address),

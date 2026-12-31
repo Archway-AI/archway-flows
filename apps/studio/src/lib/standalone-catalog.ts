@@ -31,6 +31,7 @@ export function getStudioTemplate(slug: string): FlowTemplateDescriptor | undefi
 export function createStandaloneDataSource(): StudioDataSource {
   const copies = new Map<string, string>();
   const flows = new Map(STANDALONE_FLOWS.map(flow => [flow.slug, structuredClone(flow)]));
+  const statuses = new Map<string, 'active' | 'inactive' | 'draft'>();
   const versions = new Map<string, StudioFlowVersion[]>();
   const loadedVersionBySlug = new Map<string, string>();
   const runs = new Map<string, StudioRun>();
@@ -61,7 +62,7 @@ export function createStandaloneDataSource(): StudioDataSource {
           slug: flow.slug,
           title: flow.title,
           ...(flow.description ? { description: flow.description } : {}),
-          status: versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft',
+          status: statuses.get(flow.slug) ?? (versions.get(flow.slug)?.some(v => v.published) ? 'active' : 'draft'),
           trigger: { type, ...(typeof eventName === 'string' ? { eventName } : {}), ...(typeof provider === 'string' ? { provider } : {}) },
           lastRun: last ? { id: last.id, status: last.status, ...(last.startedAt ? { startedAt: last.startedAt } : {}), ...(last.errorSummary ? { errorSummary: last.errorSummary } : {}), dryRun: true } : null,
         };
@@ -110,7 +111,19 @@ export function createStandaloneDataSource(): StudioDataSource {
       const published = selected ?? saved.at(-1)!;
       for (const version of saved) version.published = version.id === published.id;
       flows.set(slug, structuredClone(published.definition));
+      statuses.set(slug, 'active');
       loadedVersionBySlug.set(slug, published.id);
+    },
+    async setFlowStatus(slug, status) {
+      get(slug);
+      statuses.set(slug, status);
+    },
+    async deleteFlow(slug) {
+      get(slug);
+      flows.delete(slug);
+      statuses.delete(slug);
+      versions.delete(slug);
+      loadedVersionBySlug.delete(slug);
     },
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
