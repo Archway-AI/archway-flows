@@ -10,6 +10,7 @@ All notable changes to Archway Flows are documented in this file.
 - `archway-flows validate` applies the anchored `pattern` rule to local flow files and reports the field name with a `^` suggestion when an existing file needs updating.
 
 ### Container publishing and self-hosting
+- Added `deploy/single-host/up.sh` to generate or fill missing required keys in a mode-600 `.env` and start Postgres 18, `db-init`, Temporal, `flows-api`, `flows-worker`, and `flows-studio` in one command.
 - Updated `.github/workflows/publish-images.yml` to build native `linux/amd64` and `linux/arm64` images for `flows-api`, `flows-studio`, and `flows-worker`, merge multi-arch manifests in GHCR, and publish semver tags on `v*.*.*` releases.
 - Added pass-through environment variables in `compose.quickstart.yml` and `.env.example` for sealed webhook secret keys (`ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS`, `ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEY_ID`), forwarded-IP key rotation (`ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS`), and Shopify bridge signing (`ARCHWAY_FLOWS_SHOPIFY_BRIDGE_SECRET`).
 - Added `/flows` route redirect in Flows Studio so `console-app.manifest.json` deep links resolve without 404 alongside `/extensions`.
@@ -33,6 +34,7 @@ All notable changes to Archway Flows are documented in this file.
 - Upgrade note: with neither `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` nor `ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS` set, callers are counted by the connection peer address and the API logs a warning at startup. Deployments behind a proxy set `ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER` to their edge header: `cf-connecting-ip`, `do-connecting-ip` or `x-real-ip`.
 - A chat message or form submission sent again with the same ID returns the stored reply only when its content and signed-in user match the first request; otherwise it answers `409` `idempotency_conflict`.
 - A required boolean form field must be `true`.
+- `GET /v1/ingress/forms/:token` and `GET /v1/ingress/chat/:token` return `brandName` and an `https://` `brandLogoUrl` when the trigger sets them.
 
 ### Vendor webhook lifecycle
 - Added `sql/0009_enc_kv_webhook_secret_ref.sql`, which lets `fl_trigger_subscriptions.webhook_secret_ref` hold `enc_kv:` references to sealed signing secrets. Existing installations apply it with the other transactional migrations, between `sql/0005_agent_ops_quota_reap_ids.sql` and `sql/setup-app-role.sql`. The API refuses to start with `ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS` set until it is applied.
@@ -42,9 +44,6 @@ All notable changes to Archway Flows are documented in this file.
 
 ### Agent ops
 - Removed `POST /v1/agent-ops/approvals/:runId/decide`. Approvals are decided in the Action Ledger. Each entry in `waitingApprovals` from `GET /v1/agent-ops/summary` now carries `actionId` and `approvalUrl` instead of `decidable`.
-
-### Public forms and chat
-- `GET /v1/ingress/forms/:token` and `GET /v1/ingress/chat/:token` return `brandName` and an `https://` `brandLogoUrl` when the trigger sets them.
 
 ### Run lists
 - Added `sql/0008_run_list_indexes.sql`, a concurrent index for the newest runs of an organization. Existing installations apply it outside a transaction, as with `sql/0006_agent_callback_indexes.sql`.
