@@ -179,6 +179,7 @@ const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const MIME_PART = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CONNECT_SECRET_KEY = /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/;
+const ENV_CREDENTIAL_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 type Obj = Record<string, unknown>;
 
@@ -262,6 +263,12 @@ function connectCredentialRef(value: unknown, connectProfileSlug: string): boole
     && isValidConnectSecretKey(rest.slice(slash + 1)) && scanRawSecrets(value).length === 0;
 }
 
+function envCredentialRef(value: unknown): boolean {
+  if (typeof value !== 'string' || !value.startsWith('env:')) return false;
+  const name = value.slice('env:'.length);
+  return ENV_CREDENTIAL_NAME.test(name) && scanRawSecrets(value).length === 0;
+}
+
 function sourceValid(value: unknown, depth: number, budget: { remaining: number }): boolean {
   if (depth > MAX_SOURCE_DEPTH || budget.remaining === 0) return false;
   budget.remaining -= 1;
@@ -339,7 +346,7 @@ function llmConfigFields(
   if (Object.keys(value).some(key => !(LLM_KEYS as readonly string[]).includes(key))) bad.push('');
   if (typeof value.provider !== 'string' || !(LLM_PROVIDERS as readonly string[]).includes(value.provider)) bad.push('provider');
   if (!modelName(value.model)) bad.push('model');
-  if (!connectCredentialRef(value.credentialRef, connectProfileSlug)) bad.push('credentialRef');
+  if (!connectCredentialRef(value.credentialRef, connectProfileSlug) && !envCredentialRef(value.credentialRef)) bad.push('credentialRef');
   const endpointOk = value.provider === 'gateway' ? httpsUrl(value.endpointUrl) : value.endpointUrl === undefined;
   if (!endpointOk) bad.push('endpointUrl');
   if (value.systemPrompt !== undefined && (typeof value.systemPrompt !== 'string' || charCount(value.systemPrompt) > 16_000)) bad.push('systemPrompt');
@@ -479,7 +486,7 @@ function checkLlm(
     report('INVALID_LLM_CONFIG', field === '' ? `${path}.llm` : `${path}.llm.${field}`,
       field === '' ? 'llm contains an unsupported key.'
         : patternIssue ? formatSchemaPatternIssue(patternIssue)
-        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.');
+        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
   }
   if (node.type === 'agent_loop') {
     for (const field of ['maxTokens', 'temperature']) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -3056,4 +3056,180 @@ test('commerce kernel-expr functions, simulator arity, filter bounds, switch/age
   });
   assert.equal(simCodeSecret.ok, false);
   assert.equal(simCodeSecret.error, 'Raw secrets forbidden in code output');
+});
+
+test('Rust parity: exact decimal arithmetic, env: llm.credentialRef, error trigger, and conservative termGuarantees', async () => {
+  // 1. Exact scaled-integer / decimal arithmetic in both non-strict simulator and strict kernel-expr
+  const arithCases = [
+    ['add(0.1, 0.2)', 0.3],
+    ['add(19.99, 0.01)', 20],
+    ['sub(20, 0.01)', 19.99],
+    ['sub(0.3, 0.1)', 0.2],
+    ['mul(19.99, 3)', 59.97],
+    ['mul(0.1, 0.2)', 0.02],
+    ['div(10, 4)', 2.5],
+    ['div(0.3, 0.1)', 3],
+    ['round(19.995, 2)', 20],
+    ['round(19.994, 2)', 19.99],
+    ['round(1.005, 2)', 1.01],
+    ['round(-19.995, 2)', -20],
+    ['round(2.5)', 3],
+    ['round(-2.5)', -3],
+    ['round(parse_float(" 19.995 "), 2)', 20],
+  ];
+  for (const [src, expected] of arithCases) {
+    assert.equal(evaluateExpression(src, {}), expected, `simulator ${src}`);
+    assert.equal(evaluateKernelExpr(src, {}), expected, `kernel-expr ${src}`);
+  }
+  assert.throws(() => evaluateExpression('round(19.995, 13)', {}));
+  assert.throws(() => evaluateKernelExpr('round(19.995, 13)', {}));
+
+  const decimalFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'exact-decimal-sim',
+    title: 'Exact decimal sim',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'calc',
+        type: 'transform',
+        output: {
+          sum: { $expr: 'add(trigger.a, trigger.b)' },
+          diff: { $expr: 'sub(trigger.total, trigger.discount)' },
+          prod: { $expr: 'mul(trigger.price, trigger.qty)' },
+          rounded: { $expr: 'round(trigger.raw, 2)' },
+        },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'calc' }],
+  };
+  const payload = { a: 0.1, b: 0.2, total: 20, discount: 0.01, price: 19.99, qty: 3, raw: 19.995 };
+  for (const strictKernelExpr of [false, true]) {
+    const sim = await simulateFlowDryRun(decimalFlow, { strictKernelExpr, triggerPayload: payload });
+    assert.equal(sim.ok, true, `strict=${strictKernelExpr}: ${sim.error}`);
+    assert.deepEqual(sim.steps[0].output, { sum: 0.3, diff: 19.99, prod: 59.97, rounded: 20 }, `strict=${strictKernelExpr}`);
+  }
+
+  // 2. env:<NAME> accepted in llm.credentialRef alongside connect:<profile>/<key>, rejected on file_transform and invalid names
+  const makeLlmFlow = credentialRef => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'env-llm-cred',
+    title: 'Env LLM cred',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_agent',
+        type: 'agent_loop',
+        instructions: 'Classify order risk.',
+        allowedTools: ['shopify_get_order'],
+        maxTurns: 3,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        llm: { provider: 'openai', model: 'gpt-4o-mini', credentialRef },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'loop_agent' }],
+  });
+  for (const ref of ['env:OPENAI_API_KEY', 'env:_LOCAL_KEY_1', 'env:A', `env:${'K'.repeat(128)}`]) {
+    assert.equal(isLlmNodeConfig({ provider: 'openai', model: 'gpt-4o-mini', credentialRef: ref }, 'shop_a'), true, ref);
+    assert.deepEqual(validateWave4Contracts(makeLlmFlow(ref)), [], ref);
+    assert.equal(validateFlowDefinition(makeLlmFlow(ref), { strict: true }).ok, true, ref);
+  }
+  for (const badRef of ['env:', 'env:1KEY', 'env:BAD-KEY', 'env:BAD.KEY', 'env:BAD KEY', `env:${'K'.repeat(129)}`]) {
+    assert.equal(isLlmNodeConfig({ provider: 'openai', model: 'gpt-4o-mini', credentialRef: badRef }, 'shop_a'), false, badRef);
+    assert.ok(validateWave4Contracts(makeLlmFlow(badRef)).some(f => f.rule === 'INVALID_LLM_CONFIG'), badRef);
+    assert.equal(validateFlowDefinition(makeLlmFlow(badRef), { strict: true }).ok, false, badRef);
+  }
+  const fileWithEnvRef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'file-env-cred-rejected',
+    title: 'File env cred rejected',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'fetch', type: 'file_transform', operation: 'blob_fetch', url: 'https://files.example.com/a.csv', credentialRef: 'env:FILES_API_KEY' }],
+    edges: [{ from: 'start', port: 'out', to: 'fetch' }],
+  };
+  assert.ok(validateWave4Contracts(fileWithEnvRef).some(f => f.rule === 'INVALID_FILE_TRANSFORM'));
+
+  // 3. trigger.type === 'error' accepted by validator and runnable in simulator
+  const errorTriggerFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'error-handler-flow',
+    title: 'Error handler flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_error', type: 'error' },
+    nodes: [
+      {
+        id: 'format_alert',
+        type: 'transform',
+        output: {
+          summary: { $expr: 'concat("Flow failed: ", trigger.failedFlowSlug, " - ", trigger.error)' },
+        },
+      },
+    ],
+    edges: [{ from: 'on_error', port: 'out', to: 'format_alert' }],
+  };
+  assert.deepEqual(validateFlowDefinition(errorTriggerFlow, { strict: true }), { ok: true, findings: [] });
+  const errSim = await simulateFlowDryRun(errorTriggerFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { failedFlowSlug: 'orders-sync', error: 'upstream_timeout' },
+  });
+  assert.equal(errSim.ok, true, errSim.error);
+  assert.deepEqual(errSim.steps[0].output, { summary: 'Flow failed: orders-sync - upstream_timeout' });
+
+  // 4. replace, slice, join, and at do not propagate uniqueness through termGuarantees or runtime identity
+  const makeLoopWriteFlow = idempotencyExpr => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'loop-key-uniqueness',
+    title: 'Loop key uniqueness',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [
+          {
+            id: 'post_item',
+            type: 'http_request',
+            method: 'POST',
+            url: 'https://ops.example.com/items',
+            sideEffects: 'non_idempotent',
+            idempotencyKey: { $expr: idempotencyExpr },
+          },
+        ],
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'each' }],
+  });
+  for (const collapsingExpr of [
+    "replace(loop.item.id, 'a', 'b')",
+    'slice(loop.item.id, 0, 1)',
+    "join(loop.item.tags, '-')",
+    'at(loop.item.codes, 0)',
+  ]) {
+    const res = validateFlowDefinition(makeLoopWriteFlow(collapsingExpr), { strict: true });
+    assert.equal(res.ok, false, `expected rejection for ${collapsingExpr}`);
+    assert.ok(
+      res.findings.some(f => f.rule === 'INVALID_IDEMPOTENCY_KEY' || f.rule === 'LOOP_INVARIANT_IDEMPOTENCY_KEY'),
+      `${collapsingExpr}: ${JSON.stringify(res.findings)}`,
+    );
+    assert.equal(
+      hasResolvedDynamicIdentity(collapsingExpr, { loop: { item: { id: 'ord_1', tags: ['a', 'b'], codes: ['c1'] } } }, true),
+      false,
+      `runtime identity should not propagate through ${collapsingExpr}`,
+    );
+  }
+  for (const preservingExpr of ['trim(loop.item.id)', 'json_stringify(loop.item.id)']) {
+    const res = validateFlowDefinition(makeLoopWriteFlow(preservingExpr), { strict: true });
+    assert.equal(res.ok, true, `${preservingExpr}: ${JSON.stringify(res.findings)}`);
+    assert.equal(
+      hasResolvedDynamicIdentity(preservingExpr, { loop: { item: { id: 'ord_1' } } }, true),
+      true,
+      `runtime identity should propagate through ${preservingExpr}`,
+    );
+  }
 });

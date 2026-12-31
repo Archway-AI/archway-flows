@@ -2090,14 +2090,23 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
   'n8n-nodes-base.shopify': {
     defaultKey: 'order/get',
     operations: {
-      'order/get': { tool: 'shopify_get_order', extractArgs: p => ({ ...(p.orderId !== undefined ? { orderId: unwrapResourceLocator(p.orderId) } : {}) }) },
+      'order/get': {
+        tool: 'shopify_get_order',
+        extractArgs: p => {
+          const orderId = unwrapResourceLocator(p.orderId ?? p.order_id);
+          return { ...(orderId !== undefined ? { order_id: orderId } : {}) };
+        },
+      },
       'order/getAll': {
         tool: 'shopify_list_orders',
         extractArgs: p => {
           const opts = isRecord(p.options) ? p.options : {};
+          const cursor = p.cursor ?? opts.cursor;
+          const status = opts.status ?? p.status;
           return {
+            ...(cursor !== undefined ? { cursor } : {}),
             ...(p.limit !== undefined ? { limit: p.limit } : {}),
-            ...(opts.status !== undefined ? { status: opts.status } : {}),
+            ...(status !== undefined ? { status } : {}),
           };
         },
       },
@@ -2107,7 +2116,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           return {
             ...(p.email !== undefined ? { email: p.email } : extra.email !== undefined ? { email: extra.email } : {}),
-            ...(p.lineItemsUi !== undefined ? { lineItems: p.lineItemsUi } : {}),
+            ...(p.lineItemsUi !== undefined ? { line_items: p.lineItemsUi } : {}),
             ...(extra.tags !== undefined ? { tags: extra.tags } : {}),
             ...(extra.note !== undefined ? { note: extra.note } : {}),
           };
@@ -2117,22 +2126,30 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'shopify_update_order',
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
+          const orderId = unwrapResourceLocator(p.orderId ?? p.order_id);
           return {
-            ...(p.orderId !== undefined ? { orderId: unwrapResourceLocator(p.orderId) } : {}),
+            ...(orderId !== undefined ? { order_id: orderId } : {}),
             ...(upd.tags !== undefined ? { tags: upd.tags } : p.tags !== undefined ? { tags: p.tags } : {}),
             ...(upd.note !== undefined ? { note: upd.note } : p.note !== undefined ? { note: p.note } : {}),
             ...(upd.email !== undefined ? { email: upd.email } : {}),
           };
         },
       },
-      'product/get': { tool: 'shopify_get_product', extractArgs: p => ({ ...(p.productId !== undefined ? { productId: unwrapResourceLocator(p.productId) } : {}) }) },
+      'product/get': {
+        tool: 'shopify_get_product',
+        extractArgs: p => {
+          const productId = unwrapResourceLocator(p.productId ?? p.product_id);
+          return { ...(productId !== undefined ? { product_id: productId } : {}) };
+        },
+      },
       'product/getAll': { tool: 'shopify_list_products', extractArgs: p => ({ ...(p.limit !== undefined ? { limit: p.limit } : {}) }) },
       'product/update': {
         tool: 'shopify_update_product',
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
+          const productId = unwrapResourceLocator(p.productId ?? p.product_id);
           return {
-            ...(p.productId !== undefined ? { productId: unwrapResourceLocator(p.productId) } : {}),
+            ...(productId !== undefined ? { product_id: productId } : {}),
             ...(upd.title !== undefined ? { title: upd.title } : {}),
             ...(upd.tags !== undefined ? { tags: upd.tags } : {}),
           };
@@ -2147,10 +2164,12 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'slack_post_message',
         extractArgs: p => {
           const channel = unwrapResourceLocator(p.channelId ?? p.channel);
+          const other = isRecord(p.otherOptions) ? p.otherOptions : {};
+          const threadTs = p.thread_ts ?? p.threadTs ?? other.thread_ts;
           return {
             ...(channel !== undefined ? { channel } : {}),
             ...(p.text !== undefined ? { text: p.text } : {}),
-            ...(p.blocksUi !== undefined ? { blocks: p.blocksUi } : {}),
+            ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
           };
         },
       },
@@ -2160,6 +2179,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
           const channel = unwrapResourceLocator(p.channelId ?? p.channel);
           return {
             ...(channel !== undefined ? { channel } : {}),
+            ...(p.cursor !== undefined ? { cursor: p.cursor } : {}),
             ...(p.limit !== undefined ? { limit: p.limit } : {}),
           };
         },
@@ -2169,7 +2189,13 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
   'n8n-nodes-base.stripe': {
     defaultKey: 'customer/get',
     operations: {
-      'customer/get': { tool: 'stripe_get_customer', extractArgs: p => ({ ...(p.customerId !== undefined ? { customerId: p.customerId } : {}) }) },
+      'customer/get': {
+        tool: 'stripe_get_customer',
+        extractArgs: p => {
+          const customerId = p.customerId ?? p.customer_id;
+          return { ...(customerId !== undefined ? { customer_id: customerId } : {}) };
+        },
+      },
       'customer/create': {
         tool: 'stripe_create_customer',
         extractArgs: p => {
@@ -2190,12 +2216,15 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'refund/create': {
         tool: 'stripe_create_refund',
-        extractArgs: p => ({
-          ...(p.chargeId !== undefined ? { charge: p.chargeId } : {}),
-          ...(p.paymentIntentId !== undefined ? { paymentIntent: p.paymentIntentId } : {}),
-          ...(p.amount !== undefined ? { amount: p.amount } : {}),
-          ...(p.reason !== undefined ? { reason: p.reason } : {}),
-        }),
+        extractArgs: p => {
+          const paymentIntentId = p.paymentIntentId ?? p.payment_intent_id;
+          const amountCents = p.amountCents ?? p.amount_cents ?? p.amount;
+          return {
+            ...(paymentIntentId !== undefined ? { payment_intent_id: paymentIntentId } : {}),
+            ...(amountCents !== undefined ? { amount_cents: amountCents } : {}),
+            ...(p.reason !== undefined ? { reason: p.reason } : {}),
+          };
+        },
       },
     },
   },
@@ -2204,26 +2233,31 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'event/create': {
         tool: 'klaviyo_track_event',
-        extractArgs: p => ({
-          ...(p.metric !== undefined ? { metric: p.metric } : p.event !== undefined ? { metric: p.event } : {}),
-          ...(p.email !== undefined ? { email: p.email } : {}),
-          ...(p.properties !== undefined ? { properties: p.properties } : {}),
-        }),
+        extractArgs: p => {
+          const profileId = p.profileId ?? p.profile_id ?? p.email;
+          const metricName = p.metricName ?? p.metric_name ?? p.metric ?? p.event;
+          const eventId = p.eventId ?? p.event_id;
+          return {
+            ...(profileId !== undefined ? { profile_id: profileId } : {}),
+            ...(metricName !== undefined ? { metric_name: metricName } : {}),
+            ...(eventId !== undefined ? { event_id: eventId } : {}),
+          };
+        },
       },
       'profile/create': {
         tool: 'klaviyo_upsert_profile',
         extractArgs: p => ({
           ...(p.email !== undefined ? { email: p.email } : {}),
-          ...(p.firstName !== undefined ? { firstName: p.firstName } : {}),
-          ...(p.lastName !== undefined ? { lastName: p.lastName } : {}),
+          ...(p.firstName !== undefined ? { first_name: p.firstName } : p.first_name !== undefined ? { first_name: p.first_name } : {}),
+          ...(p.lastName !== undefined ? { last_name: p.lastName } : p.last_name !== undefined ? { last_name: p.last_name } : {}),
         }),
       },
       'profile/upsert': {
         tool: 'klaviyo_upsert_profile',
         extractArgs: p => ({
           ...(p.email !== undefined ? { email: p.email } : {}),
-          ...(p.firstName !== undefined ? { firstName: p.firstName } : {}),
-          ...(p.lastName !== undefined ? { lastName: p.lastName } : {}),
+          ...(p.firstName !== undefined ? { first_name: p.firstName } : p.first_name !== undefined ? { first_name: p.first_name } : {}),
+          ...(p.lastName !== undefined ? { last_name: p.lastName } : p.last_name !== undefined ? { last_name: p.last_name } : {}),
         }),
       },
     },
@@ -2233,15 +2267,25 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'ticket/create': {
         tool: 'gorgias_create_ticket',
-        extractArgs: p => ({
-          ...(p.subject !== undefined ? { subject: p.subject } : {}),
-          ...(p.message !== undefined ? { message: p.message } : p.body !== undefined ? { message: p.body } : {}),
-          ...(p.customerEmail !== undefined ? { customerEmail: p.customerEmail } : p.email !== undefined ? { customerEmail: p.email } : {}),
-          ...(p.channel !== undefined ? { channel: p.channel } : {}),
-          ...(p.tags !== undefined ? { tags: p.tags } : {}),
-        }),
+        extractArgs: p => {
+          const customerEmail = p.customerEmail ?? p.customer_email ?? p.email;
+          const body = p.body ?? p.message;
+          return {
+            ...(customerEmail !== undefined ? { customer_email: customerEmail } : {}),
+            ...(p.subject !== undefined ? { subject: p.subject } : {}),
+            ...(body !== undefined ? { body } : {}),
+            ...(p.channel !== undefined ? { channel: p.channel } : {}),
+            ...(p.priority !== undefined ? { priority: p.priority } : {}),
+          };
+        },
       },
-      'ticket/get': { tool: 'gorgias_get_ticket', extractArgs: p => ({ ...(p.ticketId !== undefined ? { ticketId: p.ticketId } : {}) }) },
+      'ticket/get': {
+        tool: 'gorgias_get_ticket',
+        extractArgs: p => {
+          const ticketId = p.ticketId ?? p.ticket_id;
+          return { ...(ticketId !== undefined ? { ticket_id: ticketId } : {}) };
+        },
+      },
     },
   },
   'n8n-nodes-base.zendesk': {
@@ -2251,11 +2295,17 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'zendesk_create_ticket',
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
+          const subject = p.subject ?? extra.subject;
+          const comment = p.comment ?? p.description;
+          const requesterEmail = p.requesterEmail ?? p.requester_email ?? extra.requesterEmail ?? extra.requester_email ?? p.email;
+          const priority = extra.priority ?? p.priority;
+          const tags = extra.tags ?? p.tags;
           return {
-            ...(p.subject !== undefined ? { subject: p.subject } : extra.subject !== undefined ? { subject: extra.subject } : {}),
-            ...(p.description !== undefined ? { description: p.description } : {}),
-            ...(extra.priority !== undefined ? { priority: extra.priority } : p.priority !== undefined ? { priority: p.priority } : {}),
-            ...(extra.tags !== undefined ? { tags: extra.tags } : {}),
+            ...(subject !== undefined ? { subject } : {}),
+            ...(comment !== undefined ? { comment } : {}),
+            ...(requesterEmail !== undefined ? { requester_email: requesterEmail } : {}),
+            ...(priority !== undefined ? { priority } : {}),
+            ...(tags !== undefined ? { tags } : {}),
           };
         },
       },
@@ -2263,15 +2313,22 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'zendesk_update_ticket',
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
+          const ticketId = p.id ?? p.ticketId ?? p.ticket_id;
           return {
-            ...(p.id !== undefined ? { ticketId: p.id } : p.ticketId !== undefined ? { ticketId: p.ticketId } : {}),
+            ...(ticketId !== undefined ? { ticket_id: ticketId } : {}),
             ...(upd.status !== undefined ? { status: upd.status } : {}),
             ...(upd.comment !== undefined ? { comment: upd.comment } : {}),
             ...(upd.tags !== undefined ? { tags: upd.tags } : {}),
           };
         },
       },
-      'ticket/get': { tool: 'zendesk_get_ticket', extractArgs: p => ({ ...(p.id !== undefined ? { ticketId: p.id } : p.ticketId !== undefined ? { ticketId: p.ticketId } : {}) }) },
+      'ticket/get': {
+        tool: 'zendesk_get_ticket',
+        extractArgs: p => {
+          const ticketId = p.id ?? p.ticketId ?? p.ticket_id;
+          return { ...(ticketId !== undefined ? { ticket_id: ticketId } : {}) };
+        },
+      },
     },
   },
   'n8n-nodes-base.hubspot': {
@@ -2281,10 +2338,12 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'hubspot_upsert_contact',
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
+          const firstName = extra.firstName ?? p.firstName ?? p.first_name;
+          const lastName = extra.lastName ?? p.lastName ?? p.last_name;
           return {
             ...(p.email !== undefined ? { email: p.email } : {}),
-            ...(extra.firstName !== undefined ? { firstName: extra.firstName } : p.firstName !== undefined ? { firstName: p.firstName } : {}),
-            ...(extra.lastName !== undefined ? { lastName: extra.lastName } : p.lastName !== undefined ? { lastName: p.lastName } : {}),
+            ...(firstName !== undefined ? { first_name: firstName } : {}),
+            ...(lastName !== undefined ? { last_name: lastName } : {}),
             ...(extra.companyName !== undefined ? { company: extra.companyName } : {}),
           };
         },
@@ -2293,20 +2352,29 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
         tool: 'hubspot_upsert_contact',
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
+          const firstName = extra.firstName ?? p.firstName ?? p.first_name;
+          const lastName = extra.lastName ?? p.lastName ?? p.last_name;
           return {
             ...(p.email !== undefined ? { email: p.email } : {}),
-            ...(extra.firstName !== undefined ? { firstName: extra.firstName } : p.firstName !== undefined ? { firstName: p.firstName } : {}),
-            ...(extra.lastName !== undefined ? { lastName: extra.lastName } : p.lastName !== undefined ? { lastName: p.lastName } : {}),
+            ...(firstName !== undefined ? { first_name: firstName } : {}),
+            ...(lastName !== undefined ? { last_name: lastName } : {}),
           };
         },
       },
-      'contact/get': { tool: 'hubspot_get_contact', extractArgs: p => ({ ...(p.contactId !== undefined ? { contactId: p.contactId } : p.email !== undefined ? { email: p.email } : {}) }) },
+      'contact/get': {
+        tool: 'hubspot_get_contact',
+        extractArgs: p => {
+          const contactId = p.contactId ?? p.contact_id;
+          return { ...(contactId !== undefined ? { contact_id: contactId } : {}) };
+        },
+      },
       'deal/create': {
         tool: 'hubspot_create_deal',
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
+          const dealName = extra.dealName ?? p.dealName ?? p.deal_name;
           return {
-            ...(extra.dealName !== undefined ? { dealName: extra.dealName } : p.dealName !== undefined ? { dealName: p.dealName } : {}),
+            ...(dealName !== undefined ? { deal_name: dealName } : {}),
             ...(p.stage !== undefined ? { stage: p.stage } : {}),
             ...(extra.amount !== undefined ? { amount: extra.amount } : p.amount !== undefined ? { amount: p.amount } : {}),
           };
@@ -2319,13 +2387,15 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'email/send': {
         tool: 'resend_send_email',
-        extractArgs: p => ({
-          ...(p.from !== undefined ? { from: p.from } : {}),
-          ...(p.to !== undefined ? { to: p.to } : {}),
-          ...(p.subject !== undefined ? { subject: p.subject } : {}),
-          ...(p.html !== undefined ? { html: p.html } : {}),
-          ...(p.text !== undefined ? { text: p.text } : {}),
-        }),
+        extractArgs: p => {
+          const text = p.text ?? p.html;
+          return {
+            ...(p.from !== undefined ? { from: p.from } : {}),
+            ...(p.to !== undefined ? { to: p.to } : {}),
+            ...(p.subject !== undefined ? { subject: p.subject } : {}),
+            ...(text !== undefined ? { text } : {}),
+          };
+        },
       },
     },
   },
@@ -2334,27 +2404,38 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'sheet/append': {
         tool: 'google_sheets_append_row',
-        extractArgs: p => ({
-          ...(p.documentId !== undefined ? { documentId: unwrapResourceLocator(p.documentId) } : {}),
-          ...(p.sheetName !== undefined ? { sheetName: unwrapResourceLocator(p.sheetName) } : {}),
-          ...(isRecord(p.columns) && isRecord(p.columns.value) ? { values: p.columns.value } : p.values !== undefined ? { values: p.values } : {}),
-        }),
+        extractArgs: p => {
+          const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
+          const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
+          return {
+            ...(spreadsheetId !== undefined ? { spreadsheet_id: spreadsheetId } : {}),
+            ...(range !== undefined ? { range } : {}),
+            ...(isRecord(p.columns) && isRecord(p.columns.value) ? { values: p.columns.value } : p.values !== undefined ? { values: p.values } : {}),
+          };
+        },
       },
       'sheet/appendOrUpdate': {
         tool: 'google_sheets_append_row',
-        extractArgs: p => ({
-          ...(p.documentId !== undefined ? { documentId: unwrapResourceLocator(p.documentId) } : {}),
-          ...(p.sheetName !== undefined ? { sheetName: unwrapResourceLocator(p.sheetName) } : {}),
-          ...(isRecord(p.columns) && isRecord(p.columns.value) ? { values: p.columns.value } : p.values !== undefined ? { values: p.values } : {}),
-        }),
+        extractArgs: p => {
+          const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
+          const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
+          return {
+            ...(spreadsheetId !== undefined ? { spreadsheet_id: spreadsheetId } : {}),
+            ...(range !== undefined ? { range } : {}),
+            ...(isRecord(p.columns) && isRecord(p.columns.value) ? { values: p.columns.value } : p.values !== undefined ? { values: p.values } : {}),
+          };
+        },
       },
       'sheet/read': {
         tool: 'google_sheets_read_range',
-        extractArgs: p => ({
-          ...(p.documentId !== undefined ? { documentId: unwrapResourceLocator(p.documentId) } : {}),
-          ...(p.sheetName !== undefined ? { sheetName: unwrapResourceLocator(p.sheetName) } : {}),
-          ...(p.range !== undefined ? { range: p.range } : {}),
-        }),
+        extractArgs: p => {
+          const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
+          const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
+          return {
+            ...(spreadsheetId !== undefined ? { spreadsheet_id: spreadsheetId } : {}),
+            ...(range !== undefined ? { range } : {}),
+          };
+        },
       },
     },
   },

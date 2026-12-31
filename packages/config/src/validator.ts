@@ -12,7 +12,7 @@ export interface FlowValidationResult { readonly ok: boolean; readonly findings:
 export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
-const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email'] as const;
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email', 'error'] as const;
 const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'file_transform'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
@@ -561,7 +561,7 @@ function termGuarantees(term: KernelExprTerm, matcher: (segments: readonly strin
       return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str') && termGuarantees(term.arg, matcher);
     case 'call':
       return (
-        (term.fn === 'trim' || term.fn === 'replace' || term.fn === 'slice' || term.fn === 'join' || term.fn === 'json_stringify' || term.fn === 'at') &&
+        (term.fn === 'trim' || term.fn === 'json_stringify') &&
         term.args.length > 0 &&
         termGuarantees(term.args[0]!, matcher)
       );

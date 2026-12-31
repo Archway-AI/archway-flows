@@ -814,11 +814,15 @@ test('executeWorkflow maps to subflow, core commerce SaaS nodes map to connect_t
   assert.equal(byId.get('get_order').type, 'connect_tool');
   assert.equal(byId.get('get_order').tool, 'shopify_get_order');
   assert.equal(byId.get('get_order').sideEffects, 'none');
+  assert.deepEqual(byId.get('get_order').args, { order_id: { $expr: 'trigger.orderId' } });
+  assert.equal(Object.hasOwn(byId.get('get_order').args, 'orderId'), false);
   assert.equal(byId.get('notify_slack').tool, 'slack_post_message');
   assert.equal(byId.get('notify_slack').sideEffects, 'non_idempotent');
   assert.ok(byId.get('notify_slack').idempotencyKey?.$expr);
   assert.equal(byId.get('sync_hubspot').sideEffects, 'idempotent');
-  assert.equal(byId.get('log_sheet').args.documentId, 'sheet_123');
+  assert.equal(byId.get('log_sheet').args.spreadsheet_id, 'sheet_123');
+  assert.equal(byId.get('log_sheet').args.range, 'Orders');
+  assert.equal(Object.hasOwn(byId.get('log_sheet').args, 'documentId'), false);
   assert.equal(byId.get('run_fulfillment').type, 'subflow');
   assert.equal(byId.get('run_fulfillment').flowSlug, 'fulfill-order');
 
@@ -933,4 +937,110 @@ test('expression compiler handles string templates, array indexing, arithmetic, 
   const loopHelper = inLoop.definition.nodes.find(n => n.id === 'price_item_expr');
   assert.equal(loopHelper?.type, 'code');
   assert.deepEqual(loopHelper?.input, { v0: { $expr: 'loop.item.price' } });
+});
+
+test('SAAS_NODE_SPECS emits top25 snake_case tool arguments compatible with additionalProperties: false schemas', async () => {
+  const hash = `sha256:${'b'.repeat(64)}`;
+  const strictObj = (properties, required) => ({
+    type: 'object',
+    properties,
+    required,
+    additionalProperties: false,
+  });
+  const strSchema = { type: 'string', minLength: 1 };
+  const intSchema = { type: 'integer', minimum: 0 };
+
+  const top25ToolSchemas = new Map([
+    ['shopify_get_order', { name: 'shopify_get_order', schemaHash: hash, readOnly: true, inputSchema: strictObj({ order_id: strSchema }, ['order_id']) }],
+    ['shopify_get_product', { name: 'shopify_get_product', schemaHash: hash, readOnly: true, inputSchema: strictObj({ product_id: strSchema }, ['product_id']) }],
+    ['stripe_get_customer', { name: 'stripe_get_customer', schemaHash: hash, readOnly: true, inputSchema: strictObj({ customer_id: strSchema }, ['customer_id']) }],
+    ['stripe_create_refund', { name: 'stripe_create_refund', schemaHash: hash, nonIdempotent: true, inputSchema: strictObj({ payment_intent_id: strSchema, amount_cents: intSchema, reason: strSchema }, ['payment_intent_id', 'amount_cents']) }],
+    ['klaviyo_track_event', { name: 'klaviyo_track_event', schemaHash: hash, idempotent: true, inputSchema: strictObj({ profile_id: strSchema, metric_name: strSchema, event_id: strSchema }, ['profile_id', 'metric_name', 'event_id']) }],
+    ['gorgias_create_ticket', { name: 'gorgias_create_ticket', schemaHash: hash, nonIdempotent: true, inputSchema: strictObj({ customer_email: strSchema, subject: strSchema, body: strSchema, channel: strSchema, priority: strSchema }, ['customer_email', 'subject', 'body']) }],
+    ['gorgias_get_ticket', { name: 'gorgias_get_ticket', schemaHash: hash, readOnly: true, inputSchema: strictObj({ ticket_id: strSchema }, ['ticket_id']) }],
+    ['zendesk_create_ticket', { name: 'zendesk_create_ticket', schemaHash: hash, nonIdempotent: true, inputSchema: strictObj({ subject: strSchema, comment: strSchema, requester_email: strSchema, priority: strSchema, tags: { type: 'array', items: strSchema } }, ['subject', 'comment']) }],
+    ['zendesk_get_ticket', { name: 'zendesk_get_ticket', schemaHash: hash, readOnly: true, inputSchema: strictObj({ ticket_id: strSchema }, ['ticket_id']) }],
+    ['hubspot_get_contact', { name: 'hubspot_get_contact', schemaHash: hash, readOnly: true, inputSchema: strictObj({ contact_id: strSchema }, ['contact_id']) }],
+    ['resend_send_email', { name: 'resend_send_email', schemaHash: hash, nonIdempotent: true, inputSchema: strictObj({ to: strSchema, from: strSchema, subject: strSchema, text: strSchema }, ['to', 'from', 'subject', 'text']) }],
+    ['slack_post_message', { name: 'slack_post_message', schemaHash: hash, idempotent: true, inputSchema: strictObj({ channel: strSchema, text: strSchema, thread_ts: strSchema }, ['channel', 'text']) }],
+    ['google_sheets_append_row', { name: 'google_sheets_append_row', schemaHash: hash, nonIdempotent: true, inputSchema: strictObj({ spreadsheet_id: strSchema, range: strSchema, values: { type: 'array', items: strSchema } }, ['spreadsheet_id', 'range', 'values']) }],
+    ['google_sheets_read_range', { name: 'google_sheets_read_range', schemaHash: hash, readOnly: true, inputSchema: strictObj({ spreadsheet_id: strSchema, range: strSchema }, ['spreadsheet_id', 'range']) }],
+  ]);
+
+  const toolDescriptors = Object.fromEntries(
+    [...top25ToolSchemas.entries()].map(([name, desc]) => [name, {
+      name: desc.name,
+      schemaHash: desc.schemaHash,
+      readOnly: desc.readOnly,
+      idempotent: desc.idempotent,
+      nonIdempotent: desc.nonIdempotent,
+    }]),
+  );
+
+  const imported = importN8nWorkflow(
+    {
+      name: 'Top25 Snake Case Parity',
+      nodes: [
+        { name: 'Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+        { name: 'Shopify Order', type: 'n8n-nodes-base.shopify', parameters: { resource: 'order', operation: 'get', orderId: { __rl: true, value: 'ord_100', mode: 'id' } } },
+        { name: 'Shopify Product', type: 'n8n-nodes-base.shopify', parameters: { resource: 'product', operation: 'get', productId: 'prod_200' } },
+        { name: 'Stripe Customer', type: 'n8n-nodes-base.stripe', parameters: { resource: 'customer', operation: 'get', customerId: 'cus_300' } },
+        { name: 'Stripe Refund', type: 'n8n-nodes-base.stripe', parameters: { resource: 'refund', operation: 'create', paymentIntentId: 'pi_400', amount: 1500, reason: 'requested_by_customer', chargeId: 'ch_ignored' } },
+        { name: 'Klaviyo Track', type: 'n8n-nodes-base.klaviyo', parameters: { resource: 'event', operation: 'create', email: 'vip@example.com', metricName: 'Order Refunded', eventId: 'evt_500', properties: { ignored: true } } },
+        { name: 'Gorgias Create', type: 'n8n-nodes-base.gorgias', parameters: { resource: 'ticket', operation: 'create', customerEmail: 'vip@example.com', subject: 'Refund review', message: 'Check refund', channel: 'email', tags: ['ignored'] } },
+        { name: 'Gorgias Get', type: 'n8n-nodes-base.gorgias', parameters: { resource: 'ticket', operation: 'get', ticketId: 'tkt_600' } },
+        { name: 'Zendesk Create', type: 'n8n-nodes-base.zendesk', parameters: { resource: 'ticket', operation: 'create', subject: 'Escalation', description: 'Needs review', additionalFields: { priority: 'high', tags: ['vip'], requesterEmail: 'vip@example.com' } } },
+        { name: 'Zendesk Get', type: 'n8n-nodes-base.zendesk', parameters: { resource: 'ticket', operation: 'get', id: 'zd_700' } },
+        { name: 'HubSpot Contact', type: 'n8n-nodes-base.hubspot', parameters: { resource: 'contact', operation: 'get', contactId: 'cnt_800' } },
+        { name: 'Resend Email', type: 'n8n-nodes-base.resend', parameters: { resource: 'email', operation: 'send', from: 'ops@example.com', to: 'vip@example.com', subject: 'Update', html: '<p>Processed</p>' } },
+        { name: 'Slack Post', type: 'n8n-nodes-base.slack', parameters: { resource: 'message', operation: 'post', channel: '#ops', text: 'Done', otherOptions: { thread_ts: '1700000000.000100' }, blocksUi: { blocks: [] } } },
+        { name: 'Sheets Append', type: 'n8n-nodes-base.googleSheets', parameters: { resource: 'sheet', operation: 'append', documentId: { __rl: true, value: 'sheet_900', mode: 'id' }, sheetName: 'Audit!A:C', values: ['ord_100', '1500'] } },
+        { name: 'Sheets Read', type: 'n8n-nodes-base.googleSheets', parameters: { resource: 'sheet', operation: 'read', documentId: { __rl: true, value: 'sheet_900', mode: 'id' }, sheetName: 'Audit!A1:C10' } },
+      ],
+      connections: {
+        Hook: main(['Shopify Order']),
+        'Shopify Order': main(['Shopify Product']),
+        'Shopify Product': main(['Stripe Customer']),
+        'Stripe Customer': main(['Stripe Refund']),
+        'Stripe Refund': main(['Klaviyo Track']),
+        'Klaviyo Track': main(['Gorgias Create']),
+        'Gorgias Create': main(['Gorgias Get']),
+        'Gorgias Get': main(['Zendesk Create']),
+        'Zendesk Create': main(['Zendesk Get']),
+        'Zendesk Get': main(['HubSpot Contact']),
+        'HubSpot Contact': main(['Resend Email']),
+        'Resend Email': main(['Slack Post']),
+        'Slack Post': main(['Sheets Append']),
+        'Sheets Append': main(['Sheets Read']),
+      },
+    },
+    { toolDescriptors },
+  );
+
+  await assertStrictAndWasmParity(imported);
+  const schemaCheck = validateFlowDefinition(imported.definition, {
+    strict: true,
+    toolSchemas: top25ToolSchemas,
+  });
+  assert.deepEqual(
+    schemaCheck.findings.filter(f => f.severity === 'error'),
+    [],
+    JSON.stringify(schemaCheck.findings),
+  );
+
+  const byId = new Map(imported.definition.nodes.map(n => [n.id, n]));
+  assert.deepEqual(byId.get('shopify_order').args, { order_id: 'ord_100' });
+  assert.deepEqual(byId.get('shopify_product').args, { product_id: 'prod_200' });
+  assert.deepEqual(byId.get('stripe_customer').args, { customer_id: 'cus_300' });
+  assert.deepEqual(byId.get('stripe_refund').args, { payment_intent_id: 'pi_400', amount_cents: 1500, reason: 'requested_by_customer' });
+  assert.deepEqual(byId.get('klaviyo_track').args, { profile_id: 'vip@example.com', metric_name: 'Order Refunded', event_id: 'evt_500' });
+  assert.deepEqual(byId.get('gorgias_create').args, { customer_email: 'vip@example.com', subject: 'Refund review', body: 'Check refund', channel: 'email' });
+  assert.deepEqual(byId.get('gorgias_get').args, { ticket_id: 'tkt_600' });
+  assert.deepEqual(byId.get('zendesk_create').args, { subject: 'Escalation', comment: 'Needs review', requester_email: 'vip@example.com', priority: 'high', tags: ['vip'] });
+  assert.deepEqual(byId.get('zendesk_get').args, { ticket_id: 'zd_700' });
+  assert.deepEqual(byId.get('hubspot_contact').args, { contact_id: 'cnt_800' });
+  assert.deepEqual(byId.get('resend_email').args, { from: 'ops@example.com', to: 'vip@example.com', subject: 'Update', text: '<p>Processed</p>' });
+  assert.deepEqual(byId.get('slack_post').args, { channel: '#ops', text: 'Done', thread_ts: '1700000000.000100' });
+  assert.deepEqual(byId.get('sheets_append').args, { spreadsheet_id: 'sheet_900', range: 'Audit!A:C', values: ['ord_100', '1500'] });
+  assert.deepEqual(byId.get('sheets_read').args, { spreadsheet_id: 'sheet_900', range: 'Audit!A1:C10' });
 });

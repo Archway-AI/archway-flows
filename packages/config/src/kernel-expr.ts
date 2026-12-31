@@ -1,4 +1,12 @@
 import { canonicalizeJson } from './canonical-json.js';
+import {
+  exactDecimalAdd,
+  exactDecimalDiv,
+  exactDecimalMul,
+  exactDecimalParseFloat,
+  exactDecimalRound,
+  exactDecimalSub,
+} from './exact-decimal.js';
 
 export const KERNEL_MAX_EXPR_LEN = 2048;
 export const KERNEL_MAX_EXPR_DEPTH = 32;
@@ -440,12 +448,6 @@ function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
   }
 }
 
-function cleanKernelNumber(value: number): number {
-  if (!Number.isFinite(value)) throw new Error('invalid argument: numeric result is not finite');
-  if (Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Error('INVALID_CANONICAL_NUMBER: numeric result exceeds safe canonical range');
-  return Object.is(value, -0) ? 0 : value;
-}
-
 function requireFiniteNumber(res: RawEvalResult, fn: string): number {
   if (typeof res.value !== 'number' || !Number.isFinite(res.value)) {
     throw new Error(`invalid argument: ${fn} requires finite numbers`);
@@ -465,10 +467,6 @@ function assertBoundedString(text: string): string {
     throw new Error('expression exceeds the string output limit');
   }
   return text;
-}
-
-function roundHalfAwayFromZero(value: number): number {
-  return value < 0 ? -Math.floor(-value + 0.5) : Math.floor(value + 0.5);
 }
 
 function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unknown {
@@ -577,36 +575,20 @@ function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unkno
       throw new Error('invalid argument: at requires an array or string');
     }
     case 'add':
-      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'add') + requireFiniteNumber(args[1]!, 'add'));
+      return exactDecimalAdd(requireFiniteNumber(args[0]!, 'add'), requireFiniteNumber(args[1]!, 'add'));
     case 'sub':
-      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'sub') - requireFiniteNumber(args[1]!, 'sub'));
+      return exactDecimalSub(requireFiniteNumber(args[0]!, 'sub'), requireFiniteNumber(args[1]!, 'sub'));
     case 'mul':
-      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'mul') * requireFiniteNumber(args[1]!, 'mul'));
-    case 'div': {
-      const a = requireFiniteNumber(args[0]!, 'div');
-      const b = requireFiniteNumber(args[1]!, 'div');
-      if (b === 0) throw new Error('invalid argument: division by zero');
-      return cleanKernelNumber(a / b);
-    }
+      return exactDecimalMul(requireFiniteNumber(args[0]!, 'mul'), requireFiniteNumber(args[1]!, 'mul'));
+    case 'div':
+      return exactDecimalDiv(requireFiniteNumber(args[0]!, 'div'), requireFiniteNumber(args[1]!, 'div'));
     case 'round': {
       const x = requireFiniteNumber(args[0]!, 'round');
       const digits = args.length === 2 ? requireSafeIntArg(args[1]!, 'round') : 0;
-      if (digits < 0 || digits > 15) throw new Error('invalid argument: round precision must be between 0 and 15');
-      if (digits === 0) return cleanKernelNumber(roundHalfAwayFromZero(x));
-      const factor = 10 ** digits;
-      return cleanKernelNumber(roundHalfAwayFromZero(x * factor) / factor);
+      return exactDecimalRound(x, digits);
     }
-    case 'parse_float': {
-      const raw = args[0]!.value;
-      if (typeof raw === 'number') return cleanKernelNumber(raw);
-      if (typeof raw === 'string') {
-        const trimmed = raw.trim();
-        if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
-          return cleanKernelNumber(Number(trimmed));
-        }
-      }
-      throw new Error('invalid argument: parse_float requires a numeric value or decimal string');
-    }
+    case 'parse_float':
+      return exactDecimalParseFloat(args[0]!.value);
     case 'json_stringify': {
       const raw = args[0]!.value;
       assertCanonicalSafeNumbers(raw);
@@ -950,18 +932,13 @@ function evalTermRuntimeIdentity(
       } catch {
         return null;
       }
-      const identityPreserving =
-        term.fn === 'trim' ||
-        term.fn === 'replace' ||
-        term.fn === 'slice' ||
-        term.fn === 'join' ||
-        term.fn === 'json_stringify' ||
-        term.fn === 'at';
+      const identityPreserving = term.fn === 'trim' || term.fn === 'json_stringify';
       if (!identityPreserving) {
+        const anyUnresolved = children.some(c => c.hasDynamic && !c.allDynamicResolved);
         return {
           value,
-          hasDynamic: false,
-          allDynamicResolved: true,
+          hasDynamic: anyUnresolved,
+          allDynamicResolved: !anyUnresolved,
           hasLocalLoop: false,
           usedSyntheticStub: false,
         };

@@ -1,4 +1,12 @@
 import { canonicalizeJson } from './canonical-json.js';
+import {
+  exactDecimalAdd,
+  exactDecimalDiv,
+  exactDecimalMul,
+  exactDecimalParseFloat,
+  exactDecimalRound,
+  exactDecimalSub,
+} from './exact-decimal.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter } from './filter.js';
 import { evaluateKernelExpr, hasResolvedDynamicIdentity, parseKernelExpr } from './kernel-expr.js';
@@ -293,48 +301,42 @@ function expression(source: string, context: RecordValue): unknown {
       }
       case 'add': {
         const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
-        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: add requires numbers');
-        const sum = a + b;
-        return Object.is(sum, -0) ? 0 : sum;
+        if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+          throw new Error('invalid argument: add requires finite numbers');
+        }
+        return exactDecimalAdd(a, b);
       }
       case 'sub': {
         const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
-        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: sub requires numbers');
-        const diff = a - b;
-        return Object.is(diff, -0) ? 0 : diff;
+        if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+          throw new Error('invalid argument: sub requires finite numbers');
+        }
+        return exactDecimalSub(a, b);
       }
       case 'mul': {
         const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
-        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: mul requires numbers');
-        const prod = a * b;
-        return Object.is(prod, -0) ? 0 : prod;
+        if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+          throw new Error('invalid argument: mul requires finite numbers');
+        }
+        return exactDecimalMul(a, b);
       }
       case 'div': {
         const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
-        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: div requires numbers');
-        if (b === 0) throw new Error('invalid argument: division by zero');
-        const quot = a / b;
-        return Object.is(quot, -0) ? 0 : quot;
+        if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+          throw new Error('invalid argument: div requires finite numbers');
+        }
+        return exactDecimalDiv(a, b);
       }
       case 'round': {
         const x = unwrapSim(args[0]);
-        const digits = args.length === 2 ? Number(unwrapSim(args[1])) : 0;
-        if (typeof x !== 'number' || !Number.isFinite(x) || !Number.isSafeInteger(digits) || digits < 0 || digits > 15) {
-          throw new Error('invalid argument: round requires a finite number and precision 0..=15');
+        const digits = args.length === 2 ? unwrapSim(args[1]) : 0;
+        if (typeof x !== 'number' || !Number.isFinite(x) || typeof digits !== 'number' || !Number.isSafeInteger(digits)) {
+          throw new Error('invalid argument: round requires a finite number and precision 0..=12');
         }
-        const halfAway = (v: number) => (v < 0 ? -Math.floor(-v + 0.5) : Math.floor(v + 0.5));
-        const res = digits === 0 ? halfAway(x) : halfAway(x * 10 ** digits) / 10 ** digits;
-        return Object.is(res, -0) ? 0 : res;
+        return exactDecimalRound(x, digits);
       }
-      case 'parse_float': {
-        const v = unwrapSim(args[0]);
-        if (typeof v === 'number' && Number.isFinite(v)) return Object.is(v, -0) ? 0 : v;
-        if (typeof v === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(v.trim())) {
-          const parsed = Number(v.trim());
-          if (Number.isFinite(parsed)) return Object.is(parsed, -0) ? 0 : parsed;
-        }
-        throw new Error('invalid argument: parse_float requires a numeric value or decimal string');
-      }
+      case 'parse_float':
+        return exactDecimalParseFloat(unwrapSim(args[0]));
       case 'json_stringify':
         return canonicalizeJson(unwrapSim(args[0]));
       default: throw new Error('Unknown expression function');
