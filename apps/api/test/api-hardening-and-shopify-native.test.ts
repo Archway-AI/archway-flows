@@ -1,0 +1,985 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+import type { Pool } from 'pg';
+import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
+import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
+import { signShopifyFlowsBridgeRequest } from '@archwayai/flows-extensions';
+import {
+  SHOPIFY_ADMIN_API_VERSION,
+  TenantRateLimiter,
+  VENDOR_WEBHOOK_VENDORS,
+  VendorWebhookError,
+  createApp,
+  createIngressOnlyRateLimiters,
+  createStaticTokenAuthResolver,
+  createVendorWebhookLifecycle,
+  createVendorWebhookRuntime,
+  deleteWebhook,
+  ensureWebhook,
+  listRemoteVendorWebhooks,
+  normalizeShopifyEventPayload,
+  parseConnectBindingInput,
+  probeConnectBindingHealth,
+  resolveShopifyEventName,
+  signInternalOrgRequest,
+  signInternalRequest,
+  toShopifyGraphqlTopic,
+  validateConnectBindingUrl,
+  verifyProviderWebhook,
+  type StartWorkflowRequest,
+  type SyncScheduleRequest,
+} from '../dist/index.js';
+
+type Json = Record<string, any>;
+
+const NOW = 1_800_000_000;
+const SCHEMA = 'archway.flows.definition.v1';
+
+async function openPgPool(t: { skip: (reason?: string) => void; after: (fn: () => Promise<void> | void) => void }): Promise<Pool | null> {
+  const adminUrl = process.env.FLOWS_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!adminUrl) {
+    t.skip('DATABASE_URL not configured');
+    return null;
+  }
+  const appUrlRaw = process.env.FLOWS_APP_DATABASE_URL;
+  const parsedAppUrl = appUrlRaw ? new URL(appUrlRaw) : new URL(adminUrl);
+  const appPassword = appUrlRaw
+    ? decodeURIComponent(parsedAppUrl.password)
+    : (process.env.FLOWS_TEST_APP_PASSWORD ?? 'flows_test_app_password_2026');
+  if (!appUrlRaw) {
+    parsedAppUrl.username = 'flows_app';
+    parsedAppUrl.password = appPassword;
+  }
+  const adminPool = createPool(adminUrl, { connectionTimeoutMillis: 2_000 });
+  try {
+    await adminPool.query('SELECT 1');
+  } catch (error) {
+    await adminPool.end();
+    if (process.env.FLOWS_REQUIRE_PG === '1' || process.env.FLOWS_TEST_DATABASE_URL) throw error;
+    t.skip('Postgres unavailable');
+    return null;
+  }
+  try {
+    const existingRole = await adminPool.query("SELECT 1 FROM pg_roles WHERE rolname='flows_app'");
+    if (!existingRole.rows.length || process.env.FLOWS_TEST_BOOTSTRAP === '1') {
+      await applyControlPlaneSchema(adminPool, { appPassword });
+    }
+  } finally {
+    await adminPool.end();
+  }
+  const pool = createPool(parsedAppUrl.toString());
+  t.after(async () => {
+    await pool.end();
+  });
+  return pool;
+}
+
+const bearer = (token: string): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+  'content-type': 'application/json',
+});
+
+test('global app.onError returns clean JSON 500 without leaking raw stack traces or secrets', async () => {
+  const logs: Record<string, unknown>[] = [];
+  const leakedSecret = 'secret-db-password-never-expose-9999';
+  const brokenPool = {
+    connect: async () => {
+      throw new Error(`database connection exploded: ${leakedSecret}`);
+    },
+    query: async () => {
+      throw new Error(`query exploded: ${leakedSecret}`);
+    },
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: brokenPool,
+    authResolver: createStaticTokenAuthResolver({
+      tok: { orgId: 'org_err', actorId: 'actor_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-err-test-0000000001',
+    logWarn: (entry) => logs.push(entry),
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const res = await app.request('/v1/flows', { headers: bearer('tok') });
+  assert.equal(res.status, 500);
+  assert.match(res.headers.get('content-type') ?? '', /^application\/json/i);
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  const raw = await res.text();
+  assert.equal(raw.includes(leakedSecret), false);
+  assert.equal(raw.includes('at '), false);
+  assert.deepEqual(JSON.parse(raw), { ok: false, error: 'internal_error' });
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0]?.level, 'error');
+  assert.equal(logs[0]?.path, '/v1/flows');
+});
+
+test('createIngressOnlyRateLimiters keeps stricter dedicated limiters for copilot, connect_discovery_ui, and preauth', async () => {
+  const looseIngress = new TenantRateLimiter({ capacity: 120, refillPerSec: 20 });
+  let dbLookups = 0;
+  const mockPool = {
+    query: async () => {
+      dbLookups += 1;
+      return { rows: [] };
+    },
+    connect: async () => ({
+      query: async () => ({ rows: [] }),
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    rateLimiters: createIngressOnlyRateLimiters(looseIngress),
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_rl_iso', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-rl-test-00000000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  let discovery429At = -1;
+  for (let i = 0; i < 35; i++) {
+    const res = await app.request('/v1/connect/tools?profile=store-primary', { headers: bearer('editor') });
+    if (res.status === 429) {
+      discovery429At = i;
+      break;
+    }
+    assert.equal(res.status, 200);
+  }
+  assert.equal(discovery429At, 30, 'connect_discovery_ui must stay capped at its 30-request default');
+
+  let copilot429At = -1;
+  for (let i = 0; i < 35; i++) {
+    const res = await app.request('/v1/copilot/draft', {
+      method: 'POST',
+      headers: bearer('editor'),
+      body: JSON.stringify({ prompt: 'Tag paid orders' }),
+    });
+    if (res.status === 429) {
+      copilot429At = i;
+      break;
+    }
+  }
+  assert.equal(copilot429At, 30, 'copilot must stay capped at its 30-request default');
+
+  const tightPreauthApp = createApp({
+    pool: mockPool,
+    rateLimiters: {
+      ...createIngressOnlyRateLimiters(looseIngress),
+      preauth: new TenantRateLimiter({ capacity: 3, refillPerSec: 0.0001, nowMs: () => 0 }),
+    },
+    authResolver: () => null,
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-rl-test-00000000002',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  dbLookups = 0;
+  const statuses: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const res = await tightPreauthApp.request(`/v1/ingress/webhooks/random-token-${i}`, {
+      method: 'POST',
+      body: '{}',
+    });
+    statuses.push(res.status);
+  }
+  assert.deepEqual(statuses, [401, 401, 401, 429, 429, 429]);
+  assert.equal(dbLookups, 3, 'random-token flood past preauth capacity must never hit Postgres');
+});
+
+test('OpenAPI spec and llms.txt match runtime query params and config apply contract, and alias params work', async () => {
+  const listedFlows: Array<string | null> = [];
+  const discoveredProfiles: string[] = [];
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM fl_runs')) {
+          listedFlows.push((params?.[0] as string | null) ?? null);
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      reader: { orgId: 'org_doc', actorId: 'r1', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-doc-test-0000000001',
+    publicBaseUrl: 'https://flows.example.com',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+      async listConnectTools({ connectProfileSlug }) {
+        discoveredProfiles.push(connectProfileSlug);
+        return { liveAvailable: true, tools: [], skippedCount: 0, truncated: false };
+      },
+    },
+  });
+
+  const openapi = (await (await app.request('/v1/openapi.json')).json()) as Json;
+  const toolsParams = openapi.paths['/v1/connect/tools'].get.parameters as Array<{ name: string; required?: boolean }>;
+  assert.ok(toolsParams.some(p => p.name === 'profile' && p.required === true));
+  assert.equal(toolsParams.some(p => p.name === 'connectProfileSlug'), false);
+
+  const runsParams = openapi.paths['/v1/runs'].get.parameters as Array<{ name: string }>;
+  assert.ok(runsParams.some(p => p.name === 'flow'));
+  assert.equal(runsParams.some(p => p.name === 'flowSlug'), false);
+
+  const applyProps = openapi.paths['/v1/config/apply'].post.requestBody.content['application/json'].schema.properties as Json;
+  assert.ok(applyProps.dry_run);
+  assert.ok(applyProps.expected_revision);
+  assert.ok(applyProps.plan_hash);
+  assert.equal('confirm' in applyProps, false);
+
+  assert.ok(openapi.paths['/v1/flows/{slug}'].patch);
+  assert.ok(openapi.paths['/v1/flows/{slug}'].delete);
+  assert.ok(openapi.paths['/v1/flows/{slug}/runs'].post);
+
+  const llmsTxt = await (await app.request('/llms.txt')).text();
+  assert.ok(llmsTxt.includes('dry_run: false'));
+  assert.ok(llmsTxt.includes('expected_revision'));
+  assert.ok(llmsTxt.includes('plan_hash'));
+  assert.equal(llmsTxt.includes('confirm: true'), false);
+
+  assert.equal((await app.request('/v1/connect/tools?profile=store-a', { headers: bearer('reader') })).status, 200);
+  assert.equal((await app.request('/v1/connect/tools?connectProfileSlug=store-b', { headers: bearer('reader') })).status, 200);
+  assert.equal(
+    (await app.request('/v1/connect/tools?profile=store-a&connectProfileSlug=store-b', { headers: bearer('reader') })).status,
+    400,
+  );
+  assert.deepEqual(discoveredProfiles, ['store-a', 'store-b']);
+
+  assert.equal((await app.request('/v1/runs?flow=order-sync', { headers: bearer('reader') })).status, 200);
+  assert.equal((await app.request('/v1/runs?flowSlug=refund-sync', { headers: bearer('reader') })).status, 200);
+  assert.equal((await app.request('/v1/runs?flow=a&flowSlug=b', { headers: bearer('reader') })).status, 400);
+});
+
+test('Connect binding health probe rejects 400/404/405 as non-connected and supports allowLoopbackConnectBindings opt-in', async () => {
+  const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+  const probeStatus = (status: number) =>
+    probeConnectBindingHealth('https://mcp.partner-tools.com/mcp', {
+      dnsLookup: publicDns,
+      fetchImpl: (async () => new Response(status === 204 ? null : '{}', { status })) as unknown as typeof fetch,
+    });
+
+  assert.deepEqual(await probeStatus(200), { status: 'connected' });
+  assert.deepEqual(await probeStatus(204), { status: 'connected' });
+  assert.deepEqual(await probeStatus(400), { status: 'degraded', error: 'http_400' });
+  assert.deepEqual(await probeStatus(404), { status: 'unreachable', error: 'http_404' });
+  assert.deepEqual(await probeStatus(405), { status: 'unreachable', error: 'http_405' });
+  assert.deepEqual(await probeStatus(401), { status: 'unauthorized', error: 'http_401' });
+  assert.deepEqual(await probeStatus(500), { status: 'degraded', error: 'http_500' });
+
+  assert.equal(validateConnectBindingUrl('http://commerce-mcp:4105/api/mcp'), false);
+  assert.equal(validateConnectBindingUrl('http://127.0.0.1:4105/api/mcp'), false);
+  assert.equal(validateConnectBindingUrl('http://commerce-mcp:4105/api/mcp', { allowLoopbackConnectBindings: true }), true);
+  assert.equal(validateConnectBindingUrl('http://127.0.0.1:4105/api/mcp', { allowLoopbackConnectBindings: true }), true);
+  assert.equal(validateConnectBindingUrl('http://localhost:4105/api/mcp', { allowLoopbackConnectBindings: true }), true);
+  assert.equal(validateConnectBindingUrl('http://host.docker.internal:4105/api/mcp', { allowLoopbackConnectBindings: true }), true);
+  for (const blocked of [
+    'http://169.254.169.254/latest/meta-data',
+    'http://metadata.google.internal/computeMetadata/v1',
+    'http://metadata/computeMetadata/v1',
+    'http://10.0.0.5:4105/api/mcp',
+    'http://example.com/mcp',
+  ]) {
+    assert.equal(validateConnectBindingUrl(blocked, { allowLoopbackConnectBindings: true }), false, blocked);
+  }
+
+  assert.equal(
+    parseConnectBindingInput(
+      'store-primary',
+      {
+        url: 'http://commerce-mcp:4105/api/mcp',
+        authKind: 'header_ref',
+        credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
+      },
+      { allowLoopbackConnectBindings: true },
+    ).ok,
+    true,
+  );
+  assert.deepEqual(
+    parseConnectBindingInput('store-primary', {
+      url: 'https://mcp.partner-tools.com/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'env:PATH',
+    }),
+    { ok: false, error: 'invalid_credential_ref' },
+  );
+
+  let nextCode = 200;
+  const server = createServer((_req, res) => {
+    res.writeHead(nextCode, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const localUrl = `http://127.0.0.1:${addr.port}/api/mcp`;
+  try {
+    assert.deepEqual(await probeConnectBindingHealth(localUrl), { status: 'unreachable', error: 'binding_url_forbidden' });
+    assert.deepEqual(await probeConnectBindingHealth(localUrl, { allowLoopbackConnectBindings: true }), { status: 'connected' });
+    nextCode = 404;
+    assert.deepEqual(await probeConnectBindingHealth(localUrl, { allowLoopbackConnectBindings: true }), { status: 'unreachable', error: 'http_404' });
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('direct Shopify webhooks preserve shopDomain, apiVersion, and triggeredAt headers', () => {
+  const secret = 'shopify-direct-webhook-secret-0123456789';
+  const raw = Buffer.from(JSON.stringify({ id: 5511, name: '#5511', total_price: '125.00' }));
+  const hmac = createHmac('sha256', secret).update(raw).digest('base64');
+
+  const verified = verifyProviderWebhook({
+    provider: 'shopify',
+    rawBody: raw,
+    headers: new Headers({
+      'x-shopify-hmac-sha256': hmac,
+      'x-shopify-topic': 'orders/create',
+      'x-shopify-webhook-id': 'sh_wh_5511',
+      'x-shopify-shop-domain': 'acme-store.myshopify.com',
+      'x-shopify-api-version': '2025-01',
+      'x-shopify-triggered-at': '2026-04-01T12:34:56.789Z',
+    }),
+    secret,
+    canonicalUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_tok',
+    nowSec: NOW,
+  });
+
+  assert.equal(verified.ok, true);
+  if (verified.ok && verified.kind === 'event') {
+    assert.equal(verified.shopDomain, 'acme-store.myshopify.com');
+    assert.equal(verified.apiVersion, '2025-01');
+    assert.equal(verified.triggeredAt, '2026-04-01T12:34:56.789Z');
+  }
+});
+
+test('Shopify payload normalizer enriches commerce recipe fields and inventory_levels/update respects thresholds and stock increases', () => {
+  const normalizedOrder = normalizeShopifyEventPayload('orders/create', {
+    id: 98765,
+    name: '#4821',
+    total_price: '785.50',
+    currency: 'USD',
+    financial_status: 'paid',
+    fulfillment_status: null,
+    customer: { id: 441 },
+    line_items: [{ sku: 'JACKET-XL', quantity: 1 }],
+  });
+
+  assert.equal(normalizedOrder.id, 98765);
+  assert.equal(normalizedOrder.total_price, '785.50');
+  assert.equal(normalizedOrder.order_id, '98765');
+  assert.equal(normalizedOrder.total_cents, 78550);
+  assert.equal(normalizedOrder.order_number, '4821');
+  assert.equal(normalizedOrder.fulfillment_status, 'unfulfilled');
+  assert.equal(normalizedOrder.financial_status, 'paid');
+  assert.equal(normalizedOrder.customer_id, '441');
+  assert.equal(normalizedOrder.sku, 'JACKET-XL');
+
+  assert.equal(resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 50 }), 'inventory_updated');
+  assert.equal(resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 10 }), 'inventory_low');
+  assert.equal(resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 2 }), 'inventory_low');
+  assert.equal(
+    resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 8, previous_available: 2 }),
+    'inventory_updated',
+    'stock increase must emit inventory_updated, not inventory_low',
+  );
+  assert.equal(
+    resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 8, reorder_threshold: 5 }),
+    'inventory_updated',
+  );
+  assert.equal(
+    resolveShopifyEventName('inventory_levels/update', { inventory_item_id: 1, available: 4, reorder_threshold: 5 }),
+    'inventory_low',
+  );
+});
+
+test('Shopify vendor webhook adapter creates, lists, recovers existing subscriptions, deletes, and pins *.myshopify.com', async () => {
+  assert.ok(VENDOR_WEBHOOK_VENDORS.includes('shopify'));
+  assert.equal(toShopifyGraphqlTopic('orders/create'), 'ORDERS_CREATE');
+  assert.equal(toShopifyGraphqlTopic('inventory_levels/update'), 'INVENTORY_LEVELS_UPDATE');
+  assert.equal(toShopifyGraphqlTopic('ORDERS_PAID'), 'ORDERS_PAID');
+
+  const calls: Array<{ url: string; token: string | null; body: Json }> = [];
+  const shopDomain = 'acme-shop.myshopify.com';
+  const subGid = 'gid://shopify/WebhookSubscription/4455667788';
+  const shopToken = 'shpat_unit_test_admin_token_0001';
+
+  const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? '{}')) as Json;
+    calls.push({ url, token: headers.get('x-shopify-access-token'), body });
+    if (String(body.query).includes('webhookSubscriptionCreate')) {
+      if (calls.length === 1) {
+        return Response.json({
+          data: {
+            webhookSubscriptionCreate: {
+              webhookSubscription: null,
+              userErrors: [{ field: ['webhookSubscription', 'callbackUrl'], message: 'Address for this topic has already been taken' }],
+            },
+          },
+        });
+      }
+      return Response.json({
+        data: {
+          webhookSubscriptionCreate: {
+            webhookSubscription: { id: subGid, topic: 'ORDERS_CREATE' },
+            userErrors: [],
+          },
+        },
+      });
+    }
+    if (String(body.query).includes('webhookSubscriptions(')) {
+      return Response.json({
+        data: {
+          webhookSubscriptions: {
+            edges: [
+              {
+                node: {
+                  id: subGid,
+                  topic: 'ORDERS_CREATE',
+                  endpoint: { callbackUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_abc' },
+                },
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (String(body.query).includes('webhookSubscriptionDelete')) {
+      return Response.json({
+        data: {
+          webhookSubscriptionDelete: {
+            deletedWebhookSubscriptionId: subGid,
+            userErrors: [],
+          },
+        },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  }) as unknown as typeof fetch;
+
+  const listed = await listRemoteVendorWebhooks(
+    { fetchImpl },
+    { vendor: 'shopify', account: shopDomain, accessToken: shopToken },
+  );
+  assert.deepEqual(listed, [
+    {
+      webhookId: subGid,
+      topic: 'ORDERS_CREATE',
+      callbackUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_abc',
+    },
+  ]);
+  assert.equal(calls[0]?.url, `https://${shopDomain}/admin/api/${SHOPIFY_ADMIN_API_VERSION}/graphql.json`);
+  assert.equal(calls[0]?.token, shopToken);
+
+  await assert.rejects(
+    listRemoteVendorWebhooks({ fetchImpl }, { vendor: 'shopify', account: 'evil.example.com', accessToken: shopToken }),
+    (err: unknown) => err instanceof VendorWebhookError && err.code === 'invalid_account',
+  );
+});
+
+test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs/patch/delete), direct Shopify headers, Shopify GraphQL lifecycle, and Connect broker resolution', async (t) => {
+  const pool = await openPgPool(t);
+  if (!pool) return;
+
+  const suffix = randomUUID().slice(0, 8);
+  const orgId = `org_hard_${suffix}`;
+  const tokAdmin = `tok_admin_${suffix}`;
+  const tokEditor = `tok_editor_${suffix}`;
+  const tokViewer = `tok_viewer_${suffix}`;
+  const currentInternal = `internal-current-${suffix}-0000000001`;
+  const previousInternal = `internal-previous-${suffix}-000000001`;
+  const unknownInternal = `internal-unknown-${suffix}-0000000001`;
+  const shopifyWebhookSecret = `shopify-wh-secret-${suffix}-000000001`;
+  const shopifyBridgeSecret = `shopify-bridge-secret-${suffix}-00001`;
+  const shopifyAdminToken = `shpat_live_token_${suffix}_00000001`;
+  const shopDomain = `hardening-${suffix}.myshopify.com`;
+  const shopId = String(100_000_000 + Math.floor(Math.random() * 800_000_000));
+
+  const startedRuns: StartWorkflowRequest[] = [];
+  const syncedSchedules: SyncScheduleRequest[] = [];
+  const deletedSchedules: Array<{ orgId: string; scheduleId: string }> = [];
+  const shopifyGraphqlCalls: Array<{ url: string; op: string; variables: Json }> = [];
+  const brokerCalls: Array<{ url: string; auth: string | null; orgId: string | null; body: Json }> = [];
+  let createdShopifySubCounter = 0;
+
+  const shopifyVendorFetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = String(input);
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Json;
+    const query = String(parsed.query ?? '');
+    if (query.includes('webhookSubscriptionCreate')) {
+      createdShopifySubCounter += 1;
+      const gid = `gid://shopify/WebhookSubscription/${9000 + createdShopifySubCounter}`;
+      shopifyGraphqlCalls.push({ url, op: 'create', variables: parsed.variables });
+      return Response.json({
+        data: { webhookSubscriptionCreate: { webhookSubscription: { id: gid, topic: parsed.variables.topic }, userErrors: [] } },
+      });
+    }
+    if (query.includes('webhookSubscriptionDelete')) {
+      shopifyGraphqlCalls.push({ url, op: 'delete', variables: parsed.variables });
+      return Response.json({
+        data: { webhookSubscriptionDelete: { deletedWebhookSubscriptionId: parsed.variables.id, userErrors: [] } },
+      });
+    }
+    return new Response('unexpected', { status: 400 });
+  }) as unknown as typeof fetch;
+
+  const brokerFetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? '{}')) as Json;
+    brokerCalls.push({
+      url: String(input),
+      auth: headers.get('authorization'),
+      orgId: headers.get('x-archway-org-id'),
+      body,
+    });
+    if (body.credentialRef === 'connect:broker-profile/shopify_admin') {
+      return Response.json({ accessToken: shopifyAdminToken });
+    }
+    return new Response('not found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const vendorRuntime = createVendorWebhookRuntime({
+    pool,
+    env: {
+      ARCHWAY_FLOWS_VENDOR_SHOPIFY_MAIN: shopifyAdminToken,
+      ARCHWAY_CONNECT_URL: 'http://connect-broker:4105',
+      ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+    },
+    fallbackWebhookSecretResolver: (ref) => (ref === 'env:ARCHWAY_FLOWS_WH_SHOPIFY' ? shopifyWebhookSecret : null),
+    fetchImpl: brokerFetch,
+  });
+
+  const app = createApp({
+    pool,
+    rateLimiters: createIngressOnlyRateLimiters(new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 })),
+    controlPlaneRateLimiter: new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 }),
+    allowLoopbackConnectBindings: true,
+    authResolver: createStaticTokenAuthResolver({
+      [tokAdmin]: { orgId, actorId: 'admin_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      [tokEditor]: { orgId, actorId: 'editor_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      [tokViewer]: { orgId, actorId: 'viewer_1', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: currentInternal,
+    previousInternalAuthSecrets: [previousInternal],
+    publicBaseUrl: 'https://flows.example.com',
+    shopifyBridgeSecret,
+    shopifyOrgResolver: ({ shopId: s }) => (s === shopId ? orgId : null),
+    webhookSecretResolver: vendorRuntime.webhookSecretResolver,
+    vendorCredentialResolver: vendorRuntime.credentialResolver,
+    vendorWebhookFetch: shopifyVendorFetch,
+    nowSec: () => NOW,
+    workflowStarter: {
+      async startWorkflow(req) {
+        startedRuns.push(req);
+        return { workflowId: req.workflowId, runId: `run_${randomUUID().slice(0, 8)}`, alreadyExists: false };
+      },
+      async syncSchedule(req) {
+        syncedSchedules.push(req);
+      },
+      async deleteSchedule(o, scheduleId) {
+        deletedSchedules.push({ orgId: o, scheduleId });
+      },
+    },
+  });
+
+  const signedInternal = (method: string, path: string, bodyObj: unknown, secret: string) => {
+    const raw = bodyObj === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(bodyObj));
+    return app.request(path, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgId,
+        'x-archway-internal-signature': signInternalRequest(method, path, raw, secret, NOW),
+      },
+      ...(bodyObj === undefined ? {} : { body: raw }),
+    });
+  };
+  const signedInternalOrg = (method: string, path: string, bodyObj: unknown, secret: string) => {
+    const raw = Buffer.from(JSON.stringify(bodyObj));
+    return app.request(path, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgId,
+        'x-archway-internal-signature': signInternalOrgRequest(method, path, raw, secret, orgId, NOW),
+      },
+      body: raw,
+    });
+  };
+
+  assert.equal((await signedInternal('PUT', `/internal/orgs/${orgId}/quotas`, { max_runs_per_day: 20 }, previousInternal)).status, 200);
+  assert.equal((await signedInternal('PUT', `/internal/orgs/${orgId}/quotas`, { max_runs_per_day: 25 }, currentInternal)).status, 200);
+  assert.equal((await signedInternal('PUT', `/internal/orgs/${orgId}/quotas`, { max_runs_per_day: 30 }, unknownInternal)).status, 401);
+
+  assert.equal((await signedInternal('PUT', `/internal/orgs/${orgId}/link-limits`, { max_open_runs_per_link: 10 }, previousInternal)).status, 200);
+  assert.equal((await signedInternal('PUT', `/internal/state/${orgId}/rot/k1`, { value: { ok: 1 } }, previousInternal)).status, 200);
+  assert.equal((await signedInternal('GET', `/internal/state/${orgId}/rot/k1`, undefined, previousInternal)).status, 200);
+  assert.equal((await signedInternal('POST', `/internal/dedupe/${orgId}/rot/d1`, { ttlSec: 60 }, previousInternal)).status, 200);
+  assert.equal((await signedInternal('POST', '/internal/runs/register', { org_id: orgId, flow_slug: 'missing', flow_version_id: 'v1', workflow_id: 'wf_1', run_id: 'r_1' }, previousInternal)).status, 404);
+  assert.equal((await signedInternal('POST', '/internal/runs/missing-run/steps', { org_id: orgId, run_id: 'missing-run', node_id: 'n1', status: 'succeeded' }, previousInternal)).status, 404);
+  assert.equal((await signedInternal('POST', '/internal/runs/missing-run/steps/batch', { org_id: orgId, run_id: 'missing-run', steps: [{ node_id: 'n1', status: 'succeeded' }] }, previousInternal)).status, 404);
+  assert.equal((await signedInternalOrg('POST', `/internal/triggers/poll/${orgId}/missing-poll/cursor`, { flowId: 'f1', flowVersionId: 'v1' }, previousInternal)).status, 404);
+  assert.equal((await signedInternalOrg('POST', `/internal/triggers/poll/${orgId}/missing-poll`, { flowId: 'f1', flowVersionId: 'v1', expectedRevision: 0, items: [] }, previousInternal)).status, 404);
+  assert.equal((await signedInternalOrg('POST', `/internal/triggers/poll/${orgId}/missing-poll/cursor`, { flowId: 'f1', flowVersionId: 'v1' }, unknownInternal)).status, 401);
+
+  const putEnvBinding = await app.request('/v1/connect/bindings/shopify-env', {
+    method: 'PUT',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({
+      url: 'http://commerce-mcp:4105/api/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_MAIN',
+    }),
+  });
+  assert.equal(putEnvBinding.status, 201);
+
+  const putBrokerBinding = await app.request('/v1/connect/bindings/broker-profile', {
+    method: 'PUT',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({
+      url: 'http://commerce-mcp:4105/api/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'connect:broker-profile/shopify_admin',
+    }),
+  });
+  assert.equal(putBrokerBinding.status, 201);
+
+  const resolvedFromBroker = await vendorRuntime.credentialResolver({
+    orgId,
+    profileSlug: 'broker-profile',
+    vendor: 'shopify',
+    flowSlug: 'any-flow',
+    account: shopDomain,
+  });
+  assert.deepEqual(resolvedFromBroker, {
+    accessToken: shopifyAdminToken,
+    credentialRef: 'connect:broker-profile/shopify_admin',
+  });
+  assert.equal(brokerCalls.length, 1);
+  assert.equal(brokerCalls[0]?.url, 'http://connect-broker:4105/api/credentials/resolve');
+  assert.equal(brokerCalls[0]?.auth, 'Bearer broker-bearer-token-0123456789');
+  assert.equal(brokerCalls[0]?.orgId, orgId);
+
+  const manualSlug = `manual-flow-${suffix}`;
+  const manualDef = {
+    schema: SCHEMA,
+    slug: manualSlug,
+    title: 'Manual Lifecycle Flow',
+    tenant: { connectProfileSlug: 'shopify-env' },
+    trigger: { id: 'on_manual', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'on_manual', port: 'out', to: 'done' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ slug: manualSlug, title: 'Manual Lifecycle Flow' }) })).status, 201);
+  const mVer = (await (await app.request(`/v1/flows/${manualSlug}/versions`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ definition: manualDef }) })).json()) as Json;
+
+  assert.equal((await app.request(`/v1/flows/${manualSlug}/runs`, { method: 'POST', headers: bearer(tokEditor), body: '{}' })).status, 409);
+  assert.equal((await app.request(`/v1/flows/${manualSlug}`, { method: 'PATCH', headers: bearer(tokEditor), body: JSON.stringify({ status: 'active' }) })).status, 409);
+
+  assert.equal((await app.request(`/v1/flows/${manualSlug}/publish`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ version_id: mVer.id }) })).status, 200);
+
+  assert.equal((await app.request(`/v1/flows/${manualSlug}/runs`, { method: 'POST', headers: bearer(tokViewer), body: '{}' })).status, 403);
+
+  const run1Res = await app.request(`/v1/flows/${manualSlug}/runs`, {
+    method: 'POST',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ payload: { order_id: 'ord_500' }, idempotencyKey: `idem-${suffix}` }),
+  });
+  assert.equal(run1Res.status, 201);
+  const run1 = (await run1Res.json()) as Json;
+  assert.equal(run1.ok, true);
+  assert.equal(run1.flow_slug, manualSlug);
+  assert.equal(run1.status, 'running');
+  assert.equal(startedRuns.length, 1);
+  assert.equal(startedRuns[0]?.event.order_id, 'ord_500');
+  assert.equal(startedRuns[0]?.event.trigger, 'manual');
+
+  const run1DupRes = await app.request(`/v1/flows/${manualSlug}/runs`, {
+    method: 'POST',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ payload: { order_id: 'ord_500' }, idempotencyKey: `idem-${suffix}` }),
+  });
+  assert.equal(run1DupRes.status, 200);
+  const run1Dup = (await run1DupRes.json()) as Json;
+  assert.equal(run1Dup.deduplicated, true);
+  assert.equal(run1Dup.run_record_id, run1.run_record_id);
+  assert.equal(startedRuns.length, 1);
+
+  const shopifyHookSlug = `shopify-hook-${suffix}`;
+  const shopifyHookDef = {
+    schema: SCHEMA,
+    slug: shopifyHookSlug,
+    title: 'Shopify Native Webhook Flow',
+    tenant: { connectProfileSlug: 'shopify-env' },
+    trigger: {
+      id: 'on_order',
+      type: 'webhook',
+      provider: 'shopify',
+      eventTypes: ['orders/create'],
+      autoProvision: true,
+      vendorWebhook: {
+        account: shopDomain,
+        events: ['orders/create'],
+        webhookSecretRef: 'env:ARCHWAY_FLOWS_WH_SHOPIFY',
+      },
+    },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'on_order', port: 'out', to: 'done' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ slug: shopifyHookSlug, title: 'Shopify Native Webhook Flow' }) })).status, 201);
+  const shVer = (await (await app.request(`/v1/flows/${shopifyHookSlug}/versions`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ definition: shopifyHookDef }) })).json()) as Json;
+  const shPubRes = await app.request(`/v1/flows/${shopifyHookSlug}/publish`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ version_id: shVer.id }),
+  });
+  assert.equal(shPubRes.status, 200);
+  const shPub = (await shPubRes.json()) as Json;
+  assert.equal(shPub.vendor_webhooks?.[0]?.provider, 'shopify');
+  assert.equal(shPub.vendor_webhooks?.[0]?.status, 'active');
+  assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'create').length, 1);
+  assert.equal(shopifyGraphqlCalls[0]?.variables.topic, 'ORDERS_CREATE');
+
+  assert.equal((await app.request(`/v1/flows/${shopifyHookSlug}/runs`, { method: 'POST', headers: bearer(tokEditor), body: '{}' })).status, 422);
+
+  const mintHookRes = await app.request(`/v1/flows/${shopifyHookSlug}/webhook-token`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ webhook_secret_ref: 'env:ARCHWAY_FLOWS_WH_SHOPIFY' }),
+  });
+  assert.equal(mintHookRes.status, 201);
+  const mintedHook = (await mintHookRes.json()) as Json;
+  const rawOrder = JSON.stringify({ id: 7070, name: '#7070', total_price: '99.95' });
+  const orderHmac = createHmac('sha256', shopifyWebhookSecret).update(rawOrder).digest('base64');
+  const directRes = await app.request(mintedHook.ingress_path, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-shopify-hmac-sha256': orderHmac,
+      'x-shopify-topic': 'orders/create',
+      'x-shopify-webhook-id': `sh_direct_${suffix}`,
+      'x-shopify-shop-domain': shopDomain,
+      'x-shopify-api-version': '2025-01',
+      'x-shopify-triggered-at': '2026-04-01T15:00:00Z',
+    },
+    body: rawOrder,
+  });
+  assert.equal(directRes.status, 202);
+  const directStarted = startedRuns[startedRuns.length - 1]!;
+  assert.equal(directStarted.event.shopDomain, shopDomain);
+  assert.equal(directStarted.event.apiVersion, '2025-01');
+  assert.equal(directStarted.event.triggeredAt, '2026-04-01T15:00:00Z');
+
+  const withSchedule = buildFlowsConfigEnvelope({
+    flows: [manualDef, shopifyHookDef],
+    schedules: [{ slug: `sched-${suffix}`, flowSlug: manualSlug, cron: '0 * * * *', timezone: 'UTC', enabled: true }],
+  });
+  const plan = (await (await app.request('/v1/config/plan', { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ config: withSchedule }) })).json()) as Json;
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  const applied = await app.request('/v1/config/apply', {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ config: withSchedule, dry_run: false, expected_revision: plan.before_revision, plan_hash: plan.plan_hash }),
+  });
+  assert.equal(applied.status, 200);
+  assert.ok(syncedSchedules.some(s => s.scheduleId === `sched-${suffix}`));
+
+  const pauseManual = await app.request(`/v1/flows/${manualSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'paused' }),
+  });
+  assert.equal(pauseManual.status, 200);
+  assert.equal(((await pauseManual.json()) as Json).status, 'paused');
+  assert.ok(deletedSchedules.some(s => s.scheduleId === `sched-${suffix}`));
+
+  const pauseShopify = await app.request(`/v1/flows/${shopifyHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'paused' }),
+  });
+  assert.equal(pauseShopify.status, 200);
+  assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'delete').length, 1);
+
+  assert.equal((await app.request(`/v1/flows/${manualSlug}/runs`, { method: 'POST', headers: bearer(tokEditor), body: '{}' })).status, 409);
+
+  const syncCountBeforeResume = syncedSchedules.length;
+  const resumeManual = await app.request(`/v1/flows/${manualSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(resumeManual.status, 200);
+  assert.ok(syncedSchedules.length > syncCountBeforeResume);
+
+  const resumeShopify = await app.request(`/v1/flows/${shopifyHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(resumeShopify.status, 200);
+  assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'create').length, 2);
+
+  assert.equal((await app.request(`/v1/flows/${shopifyHookSlug}`, { method: 'DELETE', headers: bearer(tokEditor) })).status, 403);
+  const delShopify = await app.request(`/v1/flows/${shopifyHookSlug}`, { method: 'DELETE', headers: bearer(tokAdmin) });
+  assert.equal(delShopify.status, 200);
+  const delBody = (await delShopify.json()) as Json;
+  assert.equal(delBody.ok, true);
+  assert.equal(delBody.status, 'archived');
+  assert.equal(delBody.deleted, true);
+  assert.ok(delBody.deleted_subscriptions >= 1);
+  assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'delete').length, 2);
+
+  const activeList = (await (await app.request('/v1/flows', { headers: bearer(tokViewer) })).json()) as { flows: Json[] };
+  assert.equal(activeList.flows.some(f => f.slug === shopifyHookSlug), false);
+  const allList = (await (await app.request('/v1/flows?include_archived=true', { headers: bearer(tokViewer) })).json()) as { flows: Json[] };
+  assert.equal(allList.flows.some(f => f.slug === shopifyHookSlug && f.status === 'archived'), true);
+  const fetchedArchived = (await (await app.request(`/v1/flows/${shopifyHookSlug}`, { headers: bearer(tokViewer) })).json()) as Json;
+  assert.equal(fetchedArchived.status, 'archived');
+
+  await withOrgTx(pool, orgId, async (client) => {
+    const subs = await client.query('SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1', [delBody.id]);
+    assert.equal(subs.rows.length, 0);
+    const vers = await client.query('SELECT id FROM fl_flow_versions WHERE flow_id=$1', [delBody.id]);
+    assert.equal(vers.rows.length, 1);
+  });
+
+  const sendBridgeEvent = async (topic: string, payload: Json) => {
+    const pathname = '/v1/ingress/shopify/events';
+    const rawBody = JSON.stringify({ eventId: `evt_${randomUUID().replace(/-/g, '').slice(0, 16)}`, topic, payload });
+    const nonce = `nonce_${randomUUID().replace(/-/g, '')}`;
+    const timestamp = String(NOW);
+    const sig = signShopifyFlowsBridgeRequest({
+      secret: shopifyBridgeSecret,
+      method: 'POST',
+      pathname,
+      shopDomain,
+      shopId,
+      timestamp,
+      nonce,
+      rawBody,
+    });
+    const res = await app.request(pathname, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-shop': shopDomain,
+        'x-archway-shop-id': shopId,
+        'x-archway-timestamp': timestamp,
+        'x-archway-nonce': nonce,
+        'x-archway-signature': sig,
+      },
+      body: rawBody,
+    });
+    return { status: res.status, body: (await res.json()) as Json };
+  };
+
+  const restock = await sendBridgeEvent('inventory_levels/update', { inventory_item_id: 42, available: 50 });
+  assert.equal(restock.status, 200);
+  assert.equal(restock.body.eventName, 'inventory_updated');
+
+  const lowStock = await sendBridgeEvent('inventory_levels/update', { inventory_item_id: 42, available: 3 });
+  assert.equal(lowStock.status, 200);
+  assert.equal(lowStock.body.eventName, 'inventory_low');
+
+  const auditRes = (await (await app.request('/v1/audit/export', { headers: bearer(tokAdmin) })).json()) as { entries: Array<{ action: string }> };
+  const actions = new Set(auditRes.entries.map(e => e.action));
+  for (const expectedAction of ['flow.run_started', 'flow.paused', 'flow.resumed', 'flow.deleted']) {
+    assert.ok(actions.has(expectedAction), `audit log missing ${expectedAction}`);
+  }
+});
+
+test('Shopify vendor webhook lifecycle ensureWebhook + deleteWebhook works cleanly via GraphQL', async (t) => {
+  const pool = await openPgPool(t);
+  if (!pool) return;
+  const orgId = `org_shwh_${randomUUID().slice(0, 8)}`;
+  const shopDomain = `shop-${randomUUID().slice(0, 6)}.myshopify.com`;
+  const token = 'shpat_lifecycle_test_token_00001';
+  const subGid = 'gid://shopify/WebhookSubscription/7711223344';
+  const ops: string[] = [];
+
+  const fetchImpl = (async (_input: URL | RequestInfo, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Json;
+    const query = String(body.query ?? '');
+    if (query.includes('webhookSubscriptionCreate')) {
+      ops.push('create');
+      return Response.json({
+        data: { webhookSubscriptionCreate: { webhookSubscription: { id: subGid, topic: body.variables.topic }, userErrors: [] } },
+      });
+    }
+    if (query.includes('webhookSubscriptionDelete')) {
+      ops.push('delete');
+      return Response.json({
+        data: { webhookSubscriptionDelete: { deletedWebhookSubscriptionId: subGid, userErrors: [] } },
+      });
+    }
+    return new Response('bad', { status: 400 });
+  }) as unknown as typeof fetch;
+
+  const ensured = await ensureWebhook(
+    { pool, fetchImpl, nowSec: () => NOW },
+    {
+      orgId,
+      vendor: 'shopify',
+      flowSlug: 'shopify-order-flow',
+      account: shopDomain,
+      targetUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_token_1',
+      events: ['orders/paid'],
+      accessToken: token,
+    },
+  );
+  assert.equal(ensured.status, 'created');
+  assert.equal(ensured.webhook.webhookId, subGid);
+
+  const unchanged = await ensureWebhook(
+    { pool, fetchImpl, nowSec: () => NOW },
+    {
+      orgId,
+      vendor: 'shopify',
+      flowSlug: 'shopify-order-flow',
+      account: shopDomain,
+      targetUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_token_1',
+      events: ['orders/paid'],
+      accessToken: token,
+    },
+  );
+  assert.equal(unchanged.status, 'unchanged');
+  assert.deepEqual(ops, ['create']);
+
+  const removed = await deleteWebhook(
+    { pool, fetchImpl, nowSec: () => NOW },
+    { orgId, vendor: 'shopify', flowSlug: 'shopify-order-flow', accessToken: token },
+  );
+  assert.equal(removed.deleted, true);
+  assert.deepEqual(ops, ['create', 'delete']);
+
+  const lifecycle = createVendorWebhookLifecycle({ pool, fetchImpl, nowSec: () => NOW });
+  assert.deepEqual(await lifecycle.list(orgId, 'missing-flow'), { kind: 'not_found' });
+});

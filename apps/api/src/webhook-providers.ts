@@ -34,6 +34,9 @@ export type ProviderWebhookVerification =
       readonly eventType: string;
       readonly eventTypes?: readonly string[];
       readonly deliveryId: string | null;
+      readonly shopDomain?: string;
+      readonly apiVersion?: string;
+      readonly triggeredAt?: string;
       readonly timestamp: number;
       readonly dedupeDigest: string;
       readonly payload: Record<string, unknown>;
@@ -284,6 +287,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
   let verifiedSigHex = '';
   let headerDeliveryId: string | null = null;
   let headerEventType: string | null = null;
+  let shopDomain: string | null = null;
+  let apiVersion: string | null = null;
+  let triggeredAt: string | null = null;
 
   switch (provider) {
     case 'shopify': {
@@ -292,6 +298,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       verifiedSigHex = digest.toString('hex');
       headerDeliveryId = cleanString(headers.get('x-shopify-webhook-id'));
       headerEventType = cleanString(headers.get('x-shopify-topic'));
+      shopDomain = cleanString(headers.get('x-shopify-shop-domain'), 255);
+      apiVersion = cleanString(headers.get('x-shopify-api-version'), 64);
+      triggeredAt = cleanString(headers.get('x-shopify-triggered-at'), 64);
       break;
     }
     case 'stripe': {
@@ -616,6 +625,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     eventType,
     ...(eventTypes ? { eventTypes } : {}),
     deliveryId,
+    ...(shopDomain ? { shopDomain } : {}),
+    ...(apiVersion ? { apiVersion } : {}),
+    ...(triggeredAt ? { triggeredAt } : {}),
     timestamp: verifiedTimestamp,
     dedupeDigest,
     payload,

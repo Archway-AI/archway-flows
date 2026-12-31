@@ -264,7 +264,7 @@ export function buildFlowsLlmsTxt(baseUrl: string): string {
     '- Authentication: Authorization: Bearer <token> (Archway Console OIDC JWT with flows:read / flows:write scopes, or standalone operator token).',
     '',
     '## Core Workflows & Endpoints',
-    `- GitOps Config-as-Code: GET ${origin}/v1/config/export, POST ${origin}/v1/config/plan (returns plan_hash), and POST ${origin}/v1/config/apply (requires confirm: true + plan_hash).`,
+    `- GitOps Config-as-Code: GET ${origin}/v1/config/export, POST ${origin}/v1/config/plan (returns plan_hash and before_revision), and POST ${origin}/v1/config/apply (requires dry_run: false, expected_revision, and optional matching plan_hash).`,
     `- Single-Step Testing (zero external writes): POST ${origin}/v1/flows/:slug/test-step (or MCP tool archway_flows_test_step) to test one node against pinned fixtures or a candidate draft.`,
     `- Full Dry-Run Simulation: POST ${origin}/v1/flows/:slug/simulate (or MCP tool archway_flows_simulate).`,
     '- n8n Workflow Import: call MCP tool archway_flows_import_n8n (or CLI `archway-flows import-n8n <workflow.json>`) to convert an n8n export into a strictly validated archway.flows.definition.v1 draft without writing to the database.',
@@ -430,6 +430,57 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okJson('Flow details'),
         },
+        patch: {
+          tags: ['Flows'],
+          security: bearerSecurity,
+          summary: 'Update flow metadata or pause, resume, or archive a flow and reconcile its schedules and vendor webhooks',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Flow lifecycle update payload', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              status: { type: 'string', enum: ['paused', 'active', 'archived'] },
+              title: { type: 'string' },
+              description: { type: ['string', 'null'] },
+            },
+          }),
+          responses: okJson('Updated flow details'),
+        },
+        delete: {
+          tags: ['Flows'],
+          security: bearerSecurity,
+          summary: 'Archive a flow cleanly while preserving immutable version history, deleting trigger subscriptions and tearing down schedules and vendor webhooks',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okJson('Archived flow confirmation'),
+        },
+      },
+      '/v1/flows/{slug}/runs': {
+        post: {
+          tags: ['Runs'],
+          security: bearerSecurity,
+          summary: 'Start a live run of a published manual-trigger flow',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Manual run input', {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              payload: { type: 'object' },
+              input: { type: 'object' },
+              idempotencyKey: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+              idempotency_key: { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' },
+            },
+          }, false),
+          responses: {
+            '200': {
+              description: 'Idempotent replay of an earlier manual run',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+            '201': {
+              description: 'Run started',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
       },
       '/v1/flows/{slug}/test-step': {
         post: {
@@ -500,9 +551,9 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           security: bearerSecurity,
           summary: 'List recent automation runs in the organization',
           parameters: [
-            { name: 'flowSlug', in: 'query', required: false, schema: { type: 'string' } },
+            { name: 'flow', in: 'query', required: false, description: 'Filter runs by flow slug (also accepts flowSlug alias).', schema: { type: 'string' } },
             { name: 'status', in: 'query', required: false, schema: { type: 'string' } },
-            { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } },
+            { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 500 } },
           ],
           responses: okJson('Run list'),
         },
@@ -747,7 +798,7 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
           security: bearerSecurity,
           summary: 'Discover live Archway Connect tools, JSON schemas, and pinned connect-tool-digest/v1 hashes',
           parameters: [
-            { name: 'connectProfileSlug', in: 'query', required: true, schema: { type: 'string' } },
+            { name: 'profile', in: 'query', required: true, description: 'Connect profile slug (also accepts connectProfileSlug alias).', schema: { type: 'string' } },
             { name: 'refresh', in: 'query', required: false, schema: { type: 'boolean' } },
           ],
           responses: okJson('Discovered Connect tools'),
@@ -774,13 +825,15 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
         post: {
           tags: ['GitOps Config'],
           security: bearerSecurity,
-          summary: 'Apply a validated declarative configuration with confirm: true and matching plan_hash',
-          requestBody: jsonBody('Confirmed config apply payload', {
+          summary: 'Apply a validated declarative configuration with dry_run: false, expected_revision, and optional matching plan_hash',
+          requestBody: jsonBody('Config apply payload', {
             type: 'object',
             properties: {
               config: { type: 'object' },
-              plan_hash: { type: 'string' },
-              confirm: { type: 'boolean', const: true },
+              dry_run: { type: 'boolean', default: true },
+              expected_revision: { type: 'string' },
+              plan_hash: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+              prune: { type: 'boolean', default: false },
             },
           }),
           responses: okJson('Applied configuration result'),
@@ -851,7 +904,7 @@ const WAVE4_OPERATIONS: readonly Wave4Operation[] = [
     required: ['items'],
   }],
   ['/v1/flows/{slug}/vendor-webhooks', 'get', 'Triggers', 'bearer', 'Current vendor webhook provisioning status for the flow: provider, external id, redacted target URL, events, status, last reconcile time and last error code (never a token or signing secret)'],
-  ['/v1/flows/{slug}/vendor-webhooks/reconcile', 'post', 'Triggers', 'bearer', 'Idempotently provision or repair the Stripe, GitHub, Linear or Zendesk webhook of an active auto-provisioned flow, or clean up stale ones; force re-creates it with a fresh ingress token', {
+  ['/v1/flows/{slug}/vendor-webhooks/reconcile', 'post', 'Triggers', 'bearer', 'Idempotently provision or repair the Stripe, GitHub, Linear, Zendesk or Shopify webhook of an active auto-provisioned flow, or clean up stale ones; force re-creates it with a fresh ingress token', {
     type: 'object',
     properties: { force: { type: 'boolean' } },
     additionalProperties: false,

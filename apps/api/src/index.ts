@@ -212,19 +212,31 @@ export {
   parseConnectBindingInput,
   probeConnectBindingHealth,
   validateConnectBindingUrl,
+  type ConnectBindingValidationOptions,
   type StoredConnectBinding,
 } from './wave4-connect-bindings.js';
-export { SHOPIFY_TOPIC_EVENT_NAMES, scrubEventPayload, stripRawCredentials } from './wave4-shopify-ingress.js';
 export {
+  DEFAULT_SHOPIFY_LOW_INVENTORY_THRESHOLD,
+  SHOPIFY_TOPIC_EVENT_NAMES,
+  normalizeShopifyEventPayload,
+  resolveShopifyEventName,
+  scrubEventPayload,
+  stripRawCredentials,
+} from './wave4-shopify-ingress.js';
+export {
+  SHOPIFY_ADMIN_API_VERSION,
   VENDOR_WEBHOOK_ADAPTERS,
   VENDOR_WEBHOOK_VENDORS,
   VendorWebhookError,
   createVendorWebhookLifecycle,
   deleteWebhook,
   ensureWebhook,
+  listRemoteVendorWebhooks,
   listVendorWebhooks,
+  toShopifyGraphqlTopic,
   type EnsureVendorWebhookInput,
   type EnsureVendorWebhookResult,
+  type RemoteVendorWebhookEntry,
   type VendorCredential,
   type VendorCredentialRequest,
   type VendorCredentialResolver,
@@ -390,6 +402,41 @@ export interface WorkflowStarter {
   cancelWorkflow?(req: { readonly orgId: string; readonly workflowId: string; readonly reason?: string }): Promise<void>;
   invalidateConnectBindings?(req: { readonly orgId: string }): Promise<void>;
 }
+export type RateLimitClass =
+  | 'connections'
+  | 'trigger'
+  | 'webhook'
+  | 'webhook_preauth'
+  | 'form'
+  | 'chat'
+  | 'human_input'
+  | 'preauth'
+  | 'ledger'
+  | 'mcp'
+  | 'stream'
+  | 'copilot'
+  | 'connect_discovery_ui'
+  | 'connect_discovery_val'
+  | 'blobs'
+  | 'test_step'
+  | 'recipes'
+  | 'read';
+
+export const INGRESS_RATE_LIMIT_CLASSES = [
+  'connections',
+  'webhook',
+  'ledger',
+  'mcp',
+  'blobs',
+  'test_step',
+] as const satisfies readonly RateLimitClass[];
+
+export function createIngressOnlyRateLimiters(
+  limiter: TenantRateLimiter,
+): Partial<Record<RateLimitClass, TenantRateLimiter>> {
+  return Object.fromEntries(INGRESS_RATE_LIMIT_CLASSES.map(routeClass => [routeClass, limiter]));
+}
+
 export interface ApiDependencies {
   readonly pool: Pool;
   readonly extensionRegistry?: ExtensionRegistry;
@@ -398,6 +445,8 @@ export interface ApiDependencies {
   readonly ledgerWebhookResolver?: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ingressRateLimiter?: TenantRateLimiter;
   readonly controlPlaneRateLimiter?: TenantRateLimiter;
+  readonly rateLimiters?: Partial<Record<RateLimitClass, TenantRateLimiter>>;
+  readonly allowLoopbackConnectBindings?: boolean;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
@@ -2174,6 +2223,37 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     max_concurrent_runs: Math.min(DEFAULT_ORG_QUOTA.max_concurrent_runs, effectiveQuotaCeiling.max_concurrent_runs),
   };
   const app = new Hono<{ Variables: Variables }>();
+  const warn = deps.logWarn ?? ((entry: Record<string, unknown>) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
+  app.onError((err, c) => {
+    warn({
+      level: 'error',
+      component: 'flows_api',
+      method: c.req.method,
+      path: c.req.path,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return c.json({ ok: false, error: 'internal_error' }, 500, { 'Referrer-Policy': 'no-referrer' });
+  });
+  const internalAuthSecrets = [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])];
+  const verifyAnyInternalSignature = (
+    method: string,
+    path: string,
+    rawBody: Buffer,
+    signatureHeader: string | null | undefined,
+  ): boolean =>
+    internalAuthSecrets.some(secret =>
+      verifyInternalSignature(method, path, rawBody, signatureHeader, secret, { nowSec: deps.nowSec?.() }),
+    );
+  const verifyAnyInternalOrgSignature = (
+    method: string,
+    path: string,
+    rawBody: Buffer,
+    signatureHeader: string | null | undefined,
+    orgId: string,
+  ): boolean =>
+    internalAuthSecrets.some(secret =>
+      verifyInternalOrgSignature(method, path, rawBody, signatureHeader, secret, orgId, { nowSec: deps.nowSec?.() }),
+    );
   const defaultCopilotLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
   const defaultConnectDiscoveryUiLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
   const defaultConnectDiscoveryValLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 2 });
@@ -2189,25 +2269,29 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (next <= 0) counts.delete(key);
     else counts.set(key, next);
   };
-  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes' | 'read', key: string): Response | null => {
+  const rateLimit = (routeClass: RateLimitClass, key: string): Response | null => {
     const limiter =
-      routeClass === 'preauth'
-        ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : routeClass === 'trigger' || routeClass === 'recipes' || routeClass === 'read'
-          ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
-          : deps.ingressRateLimiter ??
-          (routeClass === 'copilot'
-            ? defaultCopilotLimiter
-            : routeClass === 'connect_discovery_ui'
-              ? defaultConnectDiscoveryUiLimiter
-              : routeClass === 'connect_discovery_val'
-                ? defaultConnectDiscoveryValLimiter
-                : routeClass === 'stream'
-                  ? defaultStreamLimiter
-                  : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
-                    ? defaultPublicIngressLimiter
-                    : undefined);
-    const decision = limiter?.consume(`${routeClass}:${key}`);
+      routeClass === 'webhook_preauth'
+        ? (deps.rateLimiters?.webhook_preauth ?? deps.rateLimiters?.preauth ?? defaultPreAuthLimiter)
+        : deps.rateLimiters?.[routeClass] ??
+          (routeClass === 'preauth'
+            ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
+            : routeClass === 'trigger' || routeClass === 'recipes' || routeClass === 'read'
+              ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
+              : deps.ingressRateLimiter ??
+                (routeClass === 'copilot'
+                  ? defaultCopilotLimiter
+                  : routeClass === 'connect_discovery_ui'
+                    ? defaultConnectDiscoveryUiLimiter
+                    : routeClass === 'connect_discovery_val'
+                      ? defaultConnectDiscoveryValLimiter
+                      : routeClass === 'stream'
+                        ? defaultStreamLimiter
+                        : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
+                          ? defaultPublicIngressLimiter
+                          : undefined));
+    const bucketKey = routeClass === 'webhook_preauth' ? `preauth:webhook:${key}` : `${routeClass}:${key}`;
+    const decision = limiter?.consume(bucketKey);
     return decision && !decision.allowed
       ? new Response(JSON.stringify({ ok: false, error: 'rate_limited', retry_after_sec: decision.retryAfterSec }), {
           status: 429,
@@ -3428,7 +3512,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }),
   );
   const forwardedClientSecrets = (deps.forwardedClientSecrets ?? []).filter(secret => secret.length > 0);
-  const warn = deps.logWarn ?? ((entry: Record<string, unknown>) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
   let lastWarnedForwardedUnconfiguredSec = Number.NEGATIVE_INFINITY;
   let lastWarnedForwardedInvalidSec = Number.NEGATIVE_INFINITY;
   const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
@@ -3561,8 +3644,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     pool: deps.pool,
     workflowStarter: deps.workflowStarter,
     validator,
-    internalAuthSecrets: [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])],
+    internalAuthSecrets,
     blobDir: deps.blobDir?.trim() || null,
+    ...(deps.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
     ...(deps.callbackDnsLookup ? { dnsLookup: deps.callbackDnsLookup } : {}),
     ...(deps.connectProbeFetch ? { probeFetch: deps.connectProbeFetch } : {}),
     nowSec: recipeNowSec,
@@ -3827,7 +3911,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = c.get('identity');
     const limited = rateLimit('connect_discovery_ui', identity.orgId);
     if (limited) return limited;
-    const profile = c.req.query('profile')?.trim();
+    const profileParam = c.req.query('profile')?.trim();
+    const aliasParam = c.req.query('connectProfileSlug')?.trim();
+    if (profileParam && aliasParam && profileParam !== aliasParam) {
+      return invalid('Conflicting profile and connectProfileSlug query parameters');
+    }
+    const profile = profileParam || aliasParam;
     if (!profile || !/^[a-z][a-z0-9_-]{1,62}$/.test(profile)) {
       return invalid('Valid profile query parameter is required');
     }
@@ -7055,6 +7144,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
   // `last_run` counts embedded child runs, as GET /v1/runs does.
   app.get('/v1/flows', async (c) => {
+    const includeArchivedRaw = c.req.query('include_archived');
+    const includeArchived = includeArchivedRaw === 'true' || includeArchivedRaw === '1';
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
       client.query<ObjectValue>(
         `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num,
@@ -7075,8 +7166,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          ) l ON TRUE
          LEFT JOIN LATERAL (${waitingStepsSql('f.org_id', 'l.id')} LIMIT 1) w ON TRUE
          LEFT JOIN fl_state_kv k ON k.org_id = f.org_id AND k.namespace = $1 AND k.key = l.id
+         WHERE ($2::boolean OR f.status <> 'archived')
          ORDER BY f.slug`,
-        [SYNC_OUTPUT_VALIDATION_NAMESPACE],
+        [SYNC_OUTPUT_VALIDATION_NAMESPACE, includeArchived],
       ),
     );
     const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
@@ -7111,6 +7203,408 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { ...row, ...(version.rows[0]?.id ? { loaded_version_id: version.rows[0].id } : {}), ...(resolved.definition ? { definition: resolved.definition } : {}), pin_data: resolved.pinData };
     });
     return result ? c.json(result) : c.json({ ok: false, error: 'not_found' }, 404);
+  });
+  app.post('/v1/flows/:slug/runs', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const text = await c.req.text();
+    let body: unknown;
+    try {
+      body = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      return invalid('Invalid JSON');
+    }
+    if (!object(body)) return invalid('Invalid run request');
+    const allowedRunKeys = new Set(['payload', 'input', 'idempotencyKey', 'idempotency_key']);
+    if (Object.keys(body).some(key => !allowedRunKeys.has(key))) return invalid('Unsupported fields in run request');
+    const secretsResponse = rawSecretFindings(body);
+    if (secretsResponse) return secretsResponse;
+    if (body.payload !== undefined && !object(body.payload)) return invalid('payload must be an object');
+    if (body.input !== undefined && !object(body.input)) return invalid('input must be an object');
+    if (body.payload !== undefined && body.input !== undefined && canonicalizeJson(body.payload) !== canonicalizeJson(body.input)) {
+      return invalid('Conflicting payload and input fields');
+    }
+    const rawKey = body.idempotencyKey ?? body.idempotency_key;
+    if (
+      body.idempotencyKey !== undefined &&
+      body.idempotency_key !== undefined &&
+      body.idempotencyKey !== body.idempotency_key
+    ) {
+      return invalid('Conflicting idempotencyKey and idempotency_key fields');
+    }
+    if (rawKey !== undefined && (typeof rawKey !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawKey))) {
+      return invalid('Invalid idempotencyKey');
+    }
+    const payload: ObjectValue = (body.payload as ObjectValue | undefined) ?? (body.input as ObjectValue | undefined) ?? {};
+    const inspected = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      const row = await client.query<{ id: string; status: string; active_version_id: string | null; definition_json: ObjectValue | null }>(
+        `SELECT f.id, f.status, f.active_version_id, v.definition_json
+         FROM fl_flows f
+         LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+         WHERE f.slug=$1`,
+        [slug],
+      );
+      return row.rows[0] ?? null;
+    }, { readOnly: true });
+    if (!inspected) return c.json({ ok: false, error: 'not_found' }, 404);
+    if (inspected.status !== 'active' || !inspected.active_version_id || !inspected.definition_json) {
+      return c.json({ ok: false, error: 'flow_not_active' }, 409);
+    }
+    const trigger = object(inspected.definition_json.trigger) ? inspected.definition_json.trigger : null;
+    const triggerType = trigger && typeof trigger.type === 'string' ? trigger.type : 'unknown';
+    if (triggerType !== 'manual') {
+      return c.json({ ok: false, error: 'trigger_not_manual', trigger_type: triggerType }, 422);
+    }
+    const keySuffix = typeof rawKey === 'string' ? rawKey : randomUUID();
+    const workflowId = `${identity.orgId}:${slug}:manual:${keySuffix}`;
+    const triggerEventId = `manual:${keySuffix}`;
+    const event: ObjectValue = {
+      ...payload,
+      trigger: 'manual',
+      actor: { subject: identity.actorId, orgRole: identity.orgRole ?? 'unknown' },
+    };
+    const outcome = await wave4.startFlowRun({
+      orgId: identity.orgId,
+      flowSlug: slug,
+      workflowId,
+      triggerEventId,
+      event,
+      expectedTriggerKind: 'manual',
+    });
+    if (outcome.kind === 'quota_exceeded') return quotaExceededResponse(outcome.error);
+    if (outcome.kind === 'inactive') return c.json({ ok: false, error: 'flow_not_active' }, 409);
+    if (outcome.kind === 'reentry_blocked') {
+      return c.json({ ok: false, error: 'reentry_blocked', entity_key: outcome.entityKey }, 409);
+    }
+    if (outcome.kind === 'filtered') return c.json({ ok: true, filtered: true }, 202);
+    if (outcome.kind === 'start_failed') {
+      return c.json({ ok: false, error: 'workflow_start_failed', detail: outcome.error }, 503);
+    }
+    if (outcome.kind === 'start_uncertain') {
+      return c.json({ ok: false, error: 'workflow_start_uncertain', workflow_id: outcome.workflowId, run_record_id: outcome.runRecordId }, 504);
+    }
+    if (outcome.kind === 'duplicate') {
+      const existing = await withOrgTx(
+        deps.pool,
+        identity.orgId,
+        client => client.query<{ id: string; run_id: string; status: string }>('SELECT id, run_id, status FROM fl_runs WHERE workflow_id=$1', [outcome.workflowId]),
+        { readOnly: true },
+      );
+      const row = existing.rows[0];
+      return c.json(
+        {
+          ok: true,
+          deduplicated: true,
+          id: row?.id ?? null,
+          run_record_id: row?.id ?? null,
+          run_id: row?.run_id ?? null,
+          workflow_id: outcome.workflowId,
+          flow_slug: slug,
+          status: row?.status ?? 'running',
+        },
+        200,
+      );
+    }
+    if (outcome.kind !== 'started') {
+      return c.json({ ok: false, error: 'workflow_start_failed' }, 503);
+    }
+    await withOrgTx(deps.pool, identity.orgId, client =>
+      recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: 'flow.run_started',
+        resourceType: 'run',
+        resourceId: outcome.runRecordId,
+        summary: `Started manual run for flow ${slug}`,
+        metadata: { flow_slug: slug, workflow_id: outcome.workflowId, run_id: outcome.runId, trigger: 'manual' },
+      }),
+    );
+    notifyRunUpdate(identity.orgId, outcome.runRecordId, { enqueue: true });
+    return c.json(
+      {
+        ok: true,
+        id: outcome.runRecordId,
+        run_record_id: outcome.runRecordId,
+        run_id: outcome.runId,
+        workflow_id: outcome.workflowId,
+        flow_slug: slug,
+        status: 'running',
+      },
+      201,
+    );
+  });
+  app.patch('/v1/flows/:slug', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const body = await jsonBody(c.req.raw);
+    if (!object(body)) return invalid('Invalid update payload');
+    const allowedPatchKeys = new Set(['status', 'title', 'description']);
+    const keys = Object.keys(body);
+    if (keys.length === 0 || keys.some(key => !allowedPatchKeys.has(key))) {
+      return invalid('Invalid flow update fields');
+    }
+    const secretsResponse = rawSecretFindings(body);
+    if (secretsResponse) return secretsResponse;
+    const requestedStatus = body.status;
+    if (
+      requestedStatus !== undefined &&
+      requestedStatus !== 'paused' &&
+      requestedStatus !== 'active' &&
+      requestedStatus !== 'archived'
+    ) {
+      return c.json({ ok: false, error: 'invalid_status' }, 400);
+    }
+    const requestedTitle = body.title;
+    if (requestedTitle !== undefined && (!nonempty(requestedTitle) || requestedTitle.length > 200)) {
+      return invalid('Invalid title');
+    }
+    const hasDescription = Object.hasOwn(body, 'description');
+    const requestedDescription = body.description;
+    if (hasDescription && requestedDescription !== null && (typeof requestedDescription !== 'string' || requestedDescription.length > 2000)) {
+      return invalid('Invalid description');
+    }
+    const outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+      const flowRes = await client.query<FlowRow>(
+        'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+        [slug],
+      );
+      const flow = flowRes.rows[0];
+      if (!flow) return { kind: 'not_found' as const };
+      const nextStatus = (requestedStatus as 'paused' | 'active' | 'archived' | undefined) ?? flow.status;
+      if (requestedStatus === 'active' && !flow.active_version_id) {
+        return { kind: 'no_published_version' as const };
+      }
+      const nextTitle = typeof requestedTitle === 'string' ? requestedTitle.trim() : flow.title;
+      const nextDescription = hasDescription ? (requestedDescription as string | null) : flow.description;
+      await client.query(
+        `UPDATE fl_flows
+         SET status=$2, title=$3, description=$4,
+             error_flow_id = CASE WHEN $2='archived' THEN NULL ELSE error_flow_id END,
+             updated_at=now()
+         WHERE id=$1`,
+        [flow.id, nextStatus, nextTitle, nextDescription],
+      );
+      let targetScheduleIds: string[] = [];
+      if (requestedStatus === 'paused' || requestedStatus === 'archived') {
+        const activeSchedules = await client.query<{ schedule_id: string }>(
+          'SELECT DISTINCT schedule_id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND schedule_id IS NOT NULL AND enabled=TRUE',
+          [flow.id],
+        );
+        const scheduleOps: ScheduleSyncPlan = {
+          toSync: [],
+          toDelete: activeSchedules.rows.map(row => ({ scheduleId: row.schedule_id, ownerFlowId: flow.id })),
+        };
+        if (requestedStatus === 'paused') {
+          await client.query(
+            'UPDATE fl_trigger_subscriptions SET enabled=FALSE, updated_at=now() WHERE flow_id=$1 AND enabled=TRUE',
+            [flow.id],
+          );
+        } else {
+          await client.query(
+            'UPDATE fl_trigger_subscriptions SET enabled=FALSE, subscription_token_hash=NULL, updated_at=now() WHERE flow_id=$1 AND (enabled=TRUE OR subscription_token_hash IS NOT NULL)',
+            [flow.id],
+          );
+        }
+        await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+        const explicitScheduleIds = new Set(scheduleOps.toDelete.map(del => del.scheduleId));
+        targetScheduleIds = [
+          ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+        ];
+      } else if (requestedStatus === 'active' && flow.active_version_id) {
+        const versionRes = await client.query<{ definition_json: ObjectValue }>(
+          'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
+          [flow.id, flow.active_version_id],
+        );
+        const definition = versionRes.rows[0]?.definition_json;
+        if (definition) {
+          const existingEnabled = await client.query<{ id: string }>(
+            'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND schedule_id IS NULL AND enabled=TRUE LIMIT 1',
+            [flow.id, flow.active_version_id],
+          );
+          if (existingEnabled.rows.length === 0) {
+            const disabledSub = await client.query<{ id: string }>(
+              'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND schedule_id IS NULL AND enabled=FALSE ORDER BY updated_at DESC, id DESC LIMIT 1 FOR UPDATE',
+              [flow.id, flow.active_version_id],
+            );
+            if (disabledSub.rows[0]) {
+              await client.query(
+                'UPDATE fl_trigger_subscriptions SET enabled=TRUE, updated_at=now() WHERE id=$1',
+                [disabledSub.rows[0].id],
+              );
+            } else {
+              await syncSubscription(client, identity.orgId, flow.id, flow.active_version_id, definition);
+            }
+          }
+          const current = await currentResources(client);
+          const regularScheduleOps = await syncSchedules(
+            client,
+            identity.orgId,
+            (current.schedules ?? []).filter(schedule => schedule.flowSlug === flow.slug),
+            flow.id,
+            { actionVersion: effectiveScheduleActionVersion, markStrict: strictHttpActivation },
+          );
+          const pollScheduleOps = await syncPollSchedules(client, identity.orgId, flow.id, {
+            actionVersion: effectivePollActionVersion,
+            markStrict: strictHttpActivation,
+          });
+          const scheduleOps = mergeSchedulePlans(regularScheduleOps, pollScheduleOps);
+          await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+          const explicitScheduleIds = new Set([
+            ...scheduleOps.toSync.map(req => req.scheduleId),
+            ...scheduleOps.toDelete.map(del => del.scheduleId),
+          ]);
+          targetScheduleIds = [
+            ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+          ];
+        }
+      }
+      const auditAction =
+        requestedStatus === 'paused'
+          ? 'flow.paused'
+          : requestedStatus === 'active'
+            ? 'flow.resumed'
+            : requestedStatus === 'archived'
+              ? 'flow.archived'
+              : 'flow.updated';
+      await recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: auditAction,
+        resourceType: 'flow',
+        resourceId: flow.slug,
+        summary: `Updated flow ${flow.slug} (${flow.status} -> ${nextStatus})`,
+        metadata: { flow_id: flow.id, previous_status: flow.status, status: nextStatus },
+      });
+      return {
+        kind: 'ok' as const,
+        flow: {
+          id: flow.id,
+          slug: flow.slug,
+          title: nextTitle,
+          description: nextDescription,
+          status: nextStatus,
+          active_version_id: flow.active_version_id,
+        },
+        targetScheduleIds,
+      };
+    });
+    if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.kind === 'no_published_version') return c.json({ ok: false, error: 'no_published_version' }, 409);
+    if (outcome.targetScheduleIds.length > 0) {
+      await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
+    }
+    const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor' };
+    let vendorWebhooksOut: readonly VendorWebhookStatusView[] | undefined;
+    let vendorReconcile: string | undefined;
+    if (requestedStatus === 'paused' || requestedStatus === 'archived') {
+      const cleanup = await vendorWebhooks.cleanup(identity.orgId, slug, actor).then(
+        res => (res.kind === 'in_progress' ? { webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'in_progress' } : { webhooks: res.webhooks }),
+        () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' }),
+      );
+      if (cleanup.webhooks.length > 0) vendorWebhooksOut = cleanup.webhooks;
+      if ('reconcile' in cleanup && cleanup.reconcile) vendorReconcile = cleanup.reconcile;
+    } else if (requestedStatus === 'active') {
+      const report = await vendorWebhooks.reconcile(identity.orgId, slug, actor).then(
+        res => vendorWebhookReport(res),
+        () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' as const }),
+      );
+      if (report.webhooks.length > 0) vendorWebhooksOut = report.webhooks;
+      if (report.reconcile !== undefined) vendorReconcile = report.reconcile;
+    }
+    return c.json({
+      ok: true,
+      ...outcome.flow,
+      ...(vendorWebhooksOut !== undefined ? { vendor_webhooks: vendorWebhooksOut } : {}),
+      ...(vendorReconcile !== undefined ? { vendor_webhook_reconcile: vendorReconcile } : {}),
+    });
+  });
+  app.delete('/v1/flows/:slug', async (c) => {
+    const identity = c.get('identity');
+    if (!canAdminWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+      const flowRes = await client.query<FlowRow>(
+        'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+        [slug],
+      );
+      const flow = flowRes.rows[0];
+      if (!flow) return null;
+      const activeSchedules = await client.query<{ schedule_id: string }>(
+        'SELECT DISTINCT schedule_id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND schedule_id IS NOT NULL AND enabled=TRUE',
+        [flow.id],
+      );
+      const scheduleOps: ScheduleSyncPlan = {
+        toSync: [],
+        toDelete: activeSchedules.rows.map(row => ({ scheduleId: row.schedule_id, ownerFlowId: flow.id })),
+      };
+      const deletedSubs = await client.query('DELETE FROM fl_trigger_subscriptions WHERE flow_id=$1', [flow.id]);
+      await client.query('DELETE FROM fl_pinned_data WHERE flow_id=$1', [flow.id]);
+      await client.query('UPDATE fl_flows SET error_flow_id=NULL, updated_at=now() WHERE error_flow_id=$1', [flow.id]);
+      await client.query(
+        "UPDATE fl_flows SET status='archived', error_flow_id=NULL, updated_at=now() WHERE id=$1",
+        [flow.id],
+      );
+      await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+      const explicitScheduleIds = new Set(scheduleOps.toDelete.map(del => del.scheduleId));
+      const targetScheduleIds = [
+        ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+      ];
+      await recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'admin',
+        action: 'flow.deleted',
+        resourceType: 'flow',
+        resourceId: flow.slug,
+        summary: `Archived and deactivated flow ${flow.slug}`,
+        metadata: {
+          flow_id: flow.id,
+          previous_status: flow.status,
+          deleted_subscriptions: deletedSubs.rowCount ?? 0,
+          removed_schedules: scheduleOps.toDelete.length,
+        },
+      });
+      return {
+        id: flow.id,
+        slug: flow.slug,
+        deletedSubscriptions: deletedSubs.rowCount ?? 0,
+        targetScheduleIds,
+      };
+    });
+    if (!outcome) return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.targetScheduleIds.length > 0) {
+      await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
+    }
+    const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin' };
+    const cleanup = await vendorWebhooks.cleanup(identity.orgId, slug, actor).then(
+      res => (res.kind === 'in_progress' ? { webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'in_progress' } : { webhooks: res.webhooks }),
+      () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' }),
+    );
+    return c.json({
+      ok: true,
+      id: outcome.id,
+      slug: outcome.slug,
+      status: 'archived',
+      deleted: true,
+      deleted_subscriptions: outcome.deletedSubscriptions,
+      ...(cleanup.webhooks.length > 0 ? { vendor_webhooks: cleanup.webhooks } : {}),
+      ...('reconcile' in cleanup && cleanup.reconcile ? { vendor_webhook_reconcile: cleanup.reconcile } : {}),
+    });
   });
   app.get('/v1/flows/:slug/observed-schemas', async (c) => {
     const slug = c.req.param('slug');
@@ -9187,7 +9681,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId');
     const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     const updated = await withOrgTx(deps.pool, orgId, async client => {
@@ -9220,7 +9714,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId');
     const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     const updated = await withOrgTx(deps.pool, orgId, async client => {
@@ -10110,7 +10604,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (
       !isTenantOrgId(orgId) ||
       orgHeader !== orgId ||
-      !verifyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, orgId, { nowSec: deps.nowSec?.() })
+      !verifyAnyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), orgId)
     ) {
       return unauthorized();
     }
@@ -10150,7 +10644,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (
       !isTenantOrgId(orgId) ||
       orgHeader !== orgId ||
-      !verifyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, orgId, { nowSec: deps.nowSec?.() })
+      !verifyAnyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), orgId)
     ) {
       return unauthorized();
     }
@@ -10901,6 +11395,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
 
   app.post('/v1/ingress/webhooks/:token', async (c) => {
+    const preLimited = rateLimit('webhook_preauth', preAuthClientKey(c));
+    if (preLimited) return preLimited;
     const raw = Buffer.from(await c.req.arrayBuffer()); const tokenHash = sha256Hex(c.req.param('token'));
     const lookup = await lookupSubscriptionByTokenHash(deps.pool, tokenHash); if (!lookup) return unauthorized();
     const flow = await withOrgTx(deps.pool, lookup.org_id, async client => {
@@ -10978,6 +11474,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           provider: verified.provider,
           eventType: effectiveEventType,
           ...(verified.deliveryId ? { deliveryId: verified.deliveryId } : {}),
+          ...(verified.shopDomain ? { shopDomain: verified.shopDomain } : {}),
+          ...(verified.apiVersion ? { apiVersion: verified.apiVersion } : {}),
+          ...(verified.triggeredAt ? { triggeredAt: verified.triggeredAt } : {}),
           verified: verified.verified,
           receivedAt: new Date(nowSec * 1000).toISOString(),
           payload: normalizedPayload,
@@ -11587,7 +12086,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
 
   app.get('/v1/runs', async (c) => {
-    const flow = c.req.query('flow');
+    const flowParam = c.req.query('flow');
+    const flowSlugParam = c.req.query('flowSlug');
+    if (flowParam !== undefined && flowSlugParam !== undefined && flowParam !== flowSlugParam) {
+      return invalid('Conflicting flow and flowSlug query parameters');
+    }
+    const flow = flowParam ?? flowSlugParam;
     // One status, or several with commas between them.
     const statuses = c.req.query('status')?.split(',');
     if (statuses?.some(status => !ALLOWED_RUN_STATUSES.has(status))) return invalid('Invalid status');
@@ -15572,7 +16076,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.on(['GET', 'PUT', 'DELETE'], '/internal/state/:orgId/:namespace/:key', async (c) => {
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
     if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
@@ -15601,7 +16105,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.post('/internal/dedupe/:orgId/:scope/:key', async (c) => {
     const raw = Buffer.from(await c.req.arrayBuffer()); const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     if (c.req.param('scope') === AGENT_CALLBACK_DEDUPE_SCOPE) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(c.req.param('scope')) || c.req.param('scope').length > 128 || !nonempty(c.req.param('key')) || c.req.param('key').length > 128) return invalid('Invalid dedupe key');
     let body: unknown; try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
@@ -15625,7 +16129,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.post('/internal/runs/register', async (c) => {
     const rawBody = Buffer.from(await c.req.arrayBuffer());
-    if (!verifyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!verifyAnyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(body)) return invalid('Invalid run registration');
@@ -15720,7 +16224,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.on('POST', ['/internal/runs/:runId/steps', '/internal/runs/:runId/steps/batch'], async (c) => {
     const batch = c.req.path.endsWith('/batch');
     const rawBody = Buffer.from(await c.req.arrayBuffer());
-    if (!verifyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!verifyAnyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(body)) return invalid('Invalid step');

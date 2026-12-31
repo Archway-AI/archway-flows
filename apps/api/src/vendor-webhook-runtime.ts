@@ -11,6 +11,10 @@ export const VENDOR_WEBHOOK_SECRET_REF_PREFIX = 'enc_kv:';
 const SECRET_KEY_RE = /^whs_[A-Za-z0-9_-]{16,64}$/;
 const CONNECT_REF_RE = /^connect:([a-z][a-z0-9_-]{1,62})\/(.{1,160})$/;
 const CONNECT_SECRETS_ENV = 'ARCHWAY_FLOWS_CONNECT_SECRETS_JSON';
+const CONNECT_URL_ENV = 'ARCHWAY_CONNECT_URL';
+const CONNECT_TOKEN_ENV = 'ARCHWAY_CONNECT_TOKEN';
+const BROKER_TIMEOUT_MS = 5_000;
+const RESOLVED_TOKEN_RE = /^[\x21-\x7e]{1,4096}$/;
 const sealAad = (key: string): string => `vendor-webhook:${key}`;
 
 export interface VendorWebhookRuntimeOptions {
@@ -18,6 +22,7 @@ export interface VendorWebhookRuntimeOptions {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly callbackEncryptionKeyring?: CallbackKeyring;
   readonly fallbackWebhookSecretResolver?: VendorWebhookSecretResolver;
+  readonly fetchImpl?: typeof fetch;
 }
 
 export interface VendorWebhookRuntime {
@@ -26,6 +31,22 @@ export interface VendorWebhookRuntime {
   readonly deleteWebhookSecret: WebhookSecretDeleter;
   readonly webhookSecretResolver: VendorWebhookSecretResolver;
   readonly secretStoreConfigured: boolean;
+}
+
+function parseConnectBrokerEndpoint(rawUrl: string | undefined): string | null {
+  if (rawUrl === undefined) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  return `${trimmed.replace(/\/+$/, '')}/api/credentials/resolve`;
 }
 
 function parseConnectSecrets(raw: string | undefined): ReadonlyMap<string, ReadonlyMap<string, string>> {
@@ -52,6 +73,49 @@ function parseConnectSecrets(raw: string | undefined): ReadonlyMap<string, Reado
 export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions): VendorWebhookRuntime {
   const { pool, env, callbackEncryptionKeyring: keyring } = options;
   const connectSecrets = parseConnectSecrets(env[CONNECT_SECRETS_ENV]);
+  const brokerResolveUrl = parseConnectBrokerEndpoint(env[CONNECT_URL_ENV]);
+  const brokerToken = env[CONNECT_TOKEN_ENV]?.trim() || null;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+
+  const resolveFromConnectBroker = async (
+    request: Parameters<VendorCredentialResolver>[0],
+    ref: string,
+  ): Promise<string | null> => {
+    if (brokerResolveUrl === null || brokerToken === null) return null;
+    try {
+      const response = await fetchImpl(brokerResolveUrl, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${brokerToken}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'x-archway-org-id': request.orgId,
+        },
+        body: JSON.stringify({
+          orgId: request.orgId,
+          profileSlug: request.profileSlug,
+          credentialRef: ref,
+          vendor: request.vendor,
+          ...(request.account === undefined ? {} : { account: request.account }),
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(BROKER_TIMEOUT_MS),
+      });
+      if (!response.ok) return null;
+      const body: unknown = await response.json().catch(() => null);
+      if (!isObject(body)) return null;
+      const candidate = typeof body.accessToken === 'string'
+        ? body.accessToken
+        : typeof body.token === 'string'
+          ? body.token
+          : typeof body.secret === 'string'
+            ? body.secret
+            : null;
+      return candidate !== null && RESOLVED_TOKEN_RE.test(candidate) ? candidate : null;
+    } catch {
+      return null;
+    }
+  };
 
   const credentialResolver: VendorCredentialResolver = async (request) => {
     const row = await withOrgTx(
@@ -73,8 +137,10 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
     }
     const connect = CONNECT_REF_RE.exec(ref);
     if (connect === null || connect[1] !== request.profileSlug) return null;
-    const secret = connectSecrets.get(request.orgId)?.get(ref);
-    return secret === undefined ? null : { accessToken: secret, credentialRef: ref };
+    const staticSecret = connectSecrets.get(request.orgId)?.get(ref);
+    if (staticSecret !== undefined) return { accessToken: staticSecret, credentialRef: ref };
+    const brokerSecret = await resolveFromConnectBroker(request, ref);
+    return brokerSecret === null ? null : { accessToken: brokerSecret, credentialRef: ref };
   };
 
   const storeWebhookSecret: WebhookSecretStore = async (request) => {

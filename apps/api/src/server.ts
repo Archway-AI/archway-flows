@@ -1,5 +1,10 @@
 import { serve } from '@hono/node-server';
-import { createPool, assertEncKvWebhookSecretRefSupported, assertNonPrivilegedRuntimeRole } from '@archwayai/flows-db';
+import {
+  createPool,
+  assertEncKvWebhookSecretRefSupported,
+  assertNonPrivilegedRuntimeRole,
+  assertPostgresVersionSupported,
+} from '@archwayai/flows-db';
 import { parseCallbackEncryptionKeyringEnv } from './agent-callbacks.js';
 import { parseIngressConfig } from './ingress-config.js';
 import { resolveCopilotProviderFromEnv } from './copilot-wiring.js';
@@ -8,6 +13,7 @@ import { parseForwardedClientSecrets, parseTrustedProxyHeader, parseTrustedProxy
 import {
   createApp,
   createConsoleJwtAuthResolver,
+  createIngressOnlyRateLimiters,
   createStaticTokenAuthResolver,
   HttpWorkflowStarter,
   LocalDiskBlobStore,
@@ -126,9 +132,14 @@ const ingressRateLimiter = new TenantRateLimiter({
   capacity: Number(process.env.ARCHWAY_FLOWS_RATE_LIMIT_CAPACITY ?? 120),
   refillPerSec: Number(process.env.ARCHWAY_FLOWS_RATE_LIMIT_REFILL_PER_SEC ?? 20),
 });
-const pool = createPool(databaseUrl);
+const statementTimeoutMs = optionalPositiveInt('ARCHWAY_FLOWS_DB_STATEMENT_TIMEOUT_MS');
+const pool = createPool(databaseUrl, {
+  ...(statementTimeoutMs !== undefined && statementTimeoutMs > 0 ? { statement_timeout: statementTimeoutMs } : {}),
+});
+await assertPostgresVersionSupported(pool);
 await assertNonPrivilegedRuntimeRole(pool);
 if (callbackEncryptionKeyring) await assertEncKvWebhookSecretRefSupported(pool);
+const allowLoopbackConnectBindings = process.env.ARCHWAY_FLOWS_ALLOW_LOOPBACK_CONNECT_BINDINGS === '1';
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
 const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET || internalSecret;
 const resolveWebhookSecret = (ref: string): string | null => {
@@ -157,7 +168,8 @@ const shutdownController = new AbortController();
 let drainCallbacks: (timeoutMs?: number) => Promise<boolean> = async () => true;
 const app = createApp({
   pool,
-  ingressRateLimiter,
+  rateLimiters: createIngressOnlyRateLimiters(ingressRateLimiter),
+  ...(allowLoopbackConnectBindings ? { allowLoopbackConnectBindings: true } : {}),
   ...(blobStore ? { blobStore } : {}),
   ...(blobDir ? { blobDir } : {}),
   quotaCeiling,
