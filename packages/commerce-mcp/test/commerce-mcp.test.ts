@@ -679,3 +679,276 @@ test('explicit COMMERCE_MCP_DEMO_MODE=1 returns outputSchema-valid fixtures for 
     assert.equal(matchesJsonSchema(out, schema), true, `${name} demo output invalid: ${JSON.stringify(out)}`);
   }
 });
+
+test('OpenAPI runtime rejects dot/percent-encoded/slash path traversal and case-variant auth or protected header overrides', async (t) => {
+  const apiStub = await startStubHttpServer(req => ({
+    body: { ok: true, path: req.url, apiKey: req.headers['x-api-key'], trace: req.headers['x-trace-id'] ?? '' },
+  }));
+  t.after(() => apiStub.close());
+
+  const { pack } = generateConnectPackFromOpenApi(
+    JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'Pinned Tenant API', version: '1.0.0' },
+      servers: [{ url: `${apiStub.url}/tenant/v1` }],
+      paths: {
+        '/warehouses/{code}': {
+          get: {
+            operationId: 'getWarehouse',
+            summary: 'Look up warehouse under pinned tenant path',
+            parameters: [
+              { name: 'code', in: 'path', required: true, schema: { type: 'string' } },
+              { name: 'X-Trace-Id', in: 'header', required: false, schema: { type: 'string' } },
+            ],
+            responses: {
+              '200': {
+                description: 'OK',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: { ok: { type: 'boolean' }, path: { type: 'string' }, apiKey: { type: 'string' }, trace: { type: 'string' } },
+                      required: ['ok', 'path'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }),
+    { slug: 'pinned', prefix: 'pinned' },
+  );
+
+  // Inject untrusted case-variant Authorization, Cookie, Host, and auth-header params into the pack JSON
+  // to verify runtime defense-in-depth even if a pack file declares them as headerParams.
+  const hardenedPack = structuredClone(pack) as unknown as {
+    tools: Array<{
+      inputSchema: { properties: Record<string, unknown> };
+      http: { headerParams: string[] };
+    }>;
+  };
+  const injectedHeaders = ['authorization', 'Authorization', 'aUtHoRiZaTiOn', 'Cookie', 'Host', 'x-api-key'];
+  for (const h of injectedHeaders) {
+    hardenedPack.tools[0]!.inputSchema.properties[h] = { type: 'string' };
+    hardenedPack.tools[0]!.http.headerParams.push(h);
+  }
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'commerce-mcp-openapi-hardening-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const packPath = path.join(tmpDir, 'pinned-pack.json');
+  writeFileSync(packPath, JSON.stringify(hardenedPack), 'utf8');
+
+  const token = 'openapi-hardening-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_OPENAPI_PACKS: packPath,
+    COMMERCE_MCP_OPENAPI_AUTH_JSON: JSON.stringify({
+      pinned: { headerName: 'X-Api-Key', prefix: '', valueEnv: 'PINNED_API_KEY' },
+    }),
+    PINNED_API_KEY: 'pinned-secret-value',
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const traversalInputs = [
+    '..',
+    '.',
+    '%2e%2e',
+    '%2E',
+    '.%2e',
+    '%252e%252e',
+    '../admin',
+    'a/b',
+    'a%2fb',
+    'a\\b',
+    'a%5cb',
+  ];
+  for (const badCode of traversalInputs) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `trav-${badCode}`,
+      method: 'tools/call',
+      params: { name: 'pinned_get_warehouse', arguments: { code: badCode } },
+    });
+    assert.equal(res.status, 200, badCode);
+    assert.equal(res.json.result.isError, true, `expected traversal rejection for ${badCode}`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'INVALID_ARGUMENTS', badCode);
+  }
+
+  const forbiddenHeaderCalls: Array<Record<string, unknown>> = [
+    { code: 'PDX', authorization: 'Bearer attacker' },
+    { code: 'PDX', Authorization: 'Bearer attacker' },
+    { code: 'PDX', aUtHoRiZaTiOn: 'Bearer attacker' },
+    { code: 'PDX', Cookie: 'session=attacker' },
+    { code: 'PDX', Host: 'evil.example.com' },
+    { code: 'PDX', 'x-api-key': 'spoofed-key' },
+  ];
+  for (const badArgs of forbiddenHeaderCalls) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `hdr-${Object.keys(badArgs).join('-')}`,
+      method: 'tools/call',
+      params: { name: 'pinned_get_warehouse', arguments: badArgs },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.result.isError, true, `expected header rejection for ${JSON.stringify(badArgs)}`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+  }
+
+  // Zero upstream requests should have been sent for any of the rejected attempts.
+  assert.equal(apiStub.requests.length, 0);
+
+  // Legitimate call with dotted segment and safe header succeeds with pinned auth header intact.
+  const okRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'ok-call',
+    method: 'tools/call',
+    params: { name: 'pinned_get_warehouse', arguments: { code: 'wh-1.2', 'X-Trace-Id': 'trace-42' } },
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.json.result.isError, false, JSON.stringify(okRes.json.result));
+  assert.deepEqual(okRes.json.result.structuredContent, {
+    ok: true,
+    path: '/tenant/v1/warehouses/wh-1.2',
+    apiKey: 'pinned-secret-value',
+    trace: 'trace-42',
+  });
+  assert.equal(apiStub.requests.length, 1);
+  assert.equal(apiStub.requests[0]!.headers['x-api-key'], 'pinned-secret-value');
+  assert.equal(apiStub.requests[0]!.headers.authorization, undefined);
+});
+
+test('shopify_set_metafield owner_type and shopify_create_draft_order extended fields validate and map to Shopify GraphQL', async (t) => {
+  const capturedVariables: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    capturedVariables.push(body);
+    if (body.query.includes('mutation DraftOrderCreate')) {
+      return {
+        body: {
+          data: {
+            draftOrderCreate: {
+              draftOrder: {
+                id: 'gid://shopify/DraftOrder/702',
+                name: '#D702',
+                invoiceUrl: 'https://demo.myshopify.com/invoices/702',
+                status: 'OPEN',
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        data: {
+          metafieldsSet: {
+            metafields: [{ id: 'gid://shopify/Metafield/302', namespace: 'custom', key: 'vip_tier' }],
+            userErrors: [],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'shopify-extended-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const metafieldRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'mf-owner-type',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_set_metafield',
+      arguments: {
+        owner_id: '5001',
+        owner_type: 'order',
+        namespace: 'custom',
+        key: 'vip_tier',
+        type: 'single_line_text_field',
+        value: 'gold',
+      },
+    },
+  });
+  assert.equal(metafieldRes.status, 200);
+  assert.equal(metafieldRes.json.result.isError, false, JSON.stringify(metafieldRes.json.result));
+  assert.deepEqual(capturedVariables[0]!.variables, {
+    metafields: [
+      {
+        ownerId: 'gid://shopify/Order/5001',
+        namespace: 'custom',
+        key: 'vip_tier',
+        type: 'single_line_text_field',
+        value: 'gold',
+      },
+    ],
+  });
+
+  const draftRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'draft-extended',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_create_draft_order',
+      arguments: {
+        email: 'buyer@example.com',
+        customer_id: '801',
+        note: 'Flow replacement order',
+        tags: ['replacement', 'vip'],
+        line_items: [{ variant_id: '42001', quantity: 2, original_unit_price: '49.95' }],
+        shipping_address: {
+          address1: '123 Main St',
+          city: 'Austin',
+          province_code: 'TX',
+          country_code: 'US',
+          zip: '78701',
+        },
+        applied_discount: {
+          title: 'VIP Courtesy',
+          value: 10,
+          value_type: 'percentage',
+        },
+        custom_attributes: [{ key: 'source', value: 'shopify_flow' }],
+      },
+    },
+  });
+  assert.equal(draftRes.status, 200);
+  assert.equal(draftRes.json.result.isError, false, JSON.stringify(draftRes.json.result));
+  assert.deepEqual(capturedVariables[1]!.variables, {
+    input: {
+      email: 'buyer@example.com',
+      purchasingEntity: { customerId: 'gid://shopify/Customer/801' },
+      note: 'Flow replacement order',
+      tags: ['replacement', 'vip'],
+      lineItems: [{ variantId: 'gid://shopify/ProductVariant/42001', quantity: 2, originalUnitPrice: '49.95' }],
+      shippingAddress: {
+        address1: '123 Main St',
+        city: 'Austin',
+        provinceCode: 'TX',
+        countryCode: 'US',
+        zip: '78701',
+      },
+      appliedDiscount: {
+        title: 'VIP Courtesy',
+        value: 10,
+        valueType: 'PERCENTAGE',
+      },
+      customAttributes: [{ key: 'source', value: 'shopify_flow' }],
+    },
+  });
+});

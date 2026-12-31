@@ -4,10 +4,129 @@ import { CommerceMcpError, type ShopifyProviderConfig, type ToolCallContext } fr
 
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
 
-function toShopifyGid(resource: 'Order' | 'Customer' | 'Product' | 'FulfillmentOrder', rawId: string): string {
+function toShopifyGid(
+  resource: 'Order' | 'Customer' | 'Product' | 'ProductVariant' | 'FulfillmentOrder',
+  rawId: string,
+): string {
   const trimmed = rawId.trim();
   if (trimmed.startsWith('gid://shopify/')) return trimmed;
   return `gid://shopify/${resource}/${trimmed}`;
+}
+
+const METAFIELD_OWNER_RESOURCES: Readonly<Record<string, string>> = {
+  order: 'Order',
+  customer: 'Customer',
+  product: 'Product',
+  variant: 'ProductVariant',
+  product_variant: 'ProductVariant',
+  productvariant: 'ProductVariant',
+  draft_order: 'DraftOrder',
+  draftorder: 'DraftOrder',
+  collection: 'Collection',
+  shop: 'Shop',
+  company: 'Company',
+  company_location: 'CompanyLocation',
+  companylocation: 'CompanyLocation',
+  location: 'Location',
+};
+
+function resolveMetafieldOwnerId(rawOwnerId: string, rawOwnerType: unknown): string {
+  const trimmed = rawOwnerId.trim();
+  if (trimmed.startsWith('gid://shopify/')) return trimmed;
+  if (typeof rawOwnerType === 'string' && rawOwnerType.trim()) {
+    const normalized = rawOwnerType.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const resource = METAFIELD_OWNER_RESOURCES[normalized];
+    if (resource) {
+      return `gid://shopify/${resource}/${trimmed}`;
+    }
+  }
+  return trimmed;
+}
+
+function mapCustomAttributes(raw: unknown): Array<{ key: string; value: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ key: string; value: string }> = [];
+  for (const entry of raw) {
+    if (!isObject(entry) || typeof entry.key !== 'string' || !entry.key) continue;
+    out.push({ key: entry.key, value: entry.value === undefined || entry.value === null ? '' : String(entry.value) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function mapAppliedDiscount(raw: unknown): Record<string, unknown> | undefined {
+  if (!isObject(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  if (typeof raw.title === 'string' && raw.title) out.title = raw.title;
+  if (typeof raw.description === 'string' && raw.description) out.description = raw.description;
+  const rawValue = raw.value;
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+    out.value = rawValue;
+  } else if (typeof rawValue === 'string' && /^-?\d+(?:\.\d+)?$/.test(rawValue.trim())) {
+    out.value = Number(rawValue.trim());
+  }
+  const rawValueType = typeof raw.value_type === 'string' ? raw.value_type : typeof raw.valueType === 'string' ? raw.valueType : undefined;
+  if (rawValueType && rawValueType.trim()) {
+    out.valueType = rawValueType.trim().toUpperCase();
+  } else if (out.value !== undefined) {
+    out.valueType = 'FIXED_AMOUNT';
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mapShippingAddress(raw: unknown): Record<string, unknown> | undefined {
+  if (!isObject(raw)) return undefined;
+  const fieldMap: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['firstName', ['first_name', 'firstName']],
+    ['lastName', ['last_name', 'lastName']],
+    ['company', ['company']],
+    ['address1', ['address1']],
+    ['address2', ['address2']],
+    ['city', ['city']],
+    ['province', ['province']],
+    ['provinceCode', ['province_code', 'provinceCode']],
+    ['country', ['country']],
+    ['countryCode', ['country_code', 'countryCode']],
+    ['zip', ['zip']],
+    ['phone', ['phone']],
+  ];
+  const out: Record<string, unknown> = {};
+  for (const [target, sources] of fieldMap) {
+    for (const src of sources) {
+      if (typeof raw[src] === 'string' && raw[src]) {
+        out[target] = raw[src];
+        break;
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mapDraftOrderLineItems(raw: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of raw) {
+    if (!isObject(entry)) continue;
+    const item: Record<string, unknown> = {};
+    const rawVariantId = typeof entry.variant_id === 'string' ? entry.variant_id : typeof entry.variantId === 'string' ? entry.variantId : undefined;
+    if (rawVariantId && rawVariantId.trim()) item.variantId = toShopifyGid('ProductVariant', rawVariantId);
+    if (typeof entry.title === 'string' && entry.title) item.title = entry.title;
+    if (typeof entry.quantity === 'number' && Number.isInteger(entry.quantity) && entry.quantity >= 1) {
+      item.quantity = entry.quantity;
+    }
+    const rawPrice = entry.original_unit_price ?? entry.originalUnitPrice ?? entry.price;
+    if (typeof rawPrice === 'string' && rawPrice.trim()) item.originalUnitPrice = rawPrice.trim();
+    else if (typeof rawPrice === 'number' && Number.isFinite(rawPrice)) item.originalUnitPrice = String(rawPrice);
+    if (typeof entry.sku === 'string' && entry.sku) item.sku = entry.sku;
+    if (typeof entry.taxable === 'boolean') item.taxable = entry.taxable;
+    const rawReqShip = typeof entry.requires_shipping === 'boolean' ? entry.requires_shipping : typeof entry.requiresShipping === 'boolean' ? entry.requiresShipping : undefined;
+    if (rawReqShip !== undefined) item.requiresShipping = rawReqShip;
+    const itemDiscount = mapAppliedDiscount(entry.applied_discount ?? entry.appliedDiscount);
+    if (itemDiscount) item.appliedDiscount = itemDiscount;
+    const itemAttrs = mapCustomAttributes(entry.custom_attributes ?? entry.customAttributes);
+    if (itemAttrs) item.customAttributes = itemAttrs;
+    if (Object.keys(item).length > 0) out.push(item);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function stripGid(rawId: string): string {
@@ -287,8 +406,19 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_create_draft_order(args, ctx) {
       const input: Record<string, unknown> = {};
       if (typeof args.email === 'string') input.email = args.email;
+      if (typeof args.customer_id === 'string' && args.customer_id.trim()) {
+        input.purchasingEntity = { customerId: toShopifyGid('Customer', args.customer_id) };
+      }
       if (typeof args.note === 'string') input.note = args.note;
       if (Array.isArray(args.tags)) input.tags = stringList(args.tags);
+      const lineItems = mapDraftOrderLineItems(args.line_items);
+      if (lineItems) input.lineItems = lineItems;
+      const shippingAddress = mapShippingAddress(args.shipping_address);
+      if (shippingAddress) input.shippingAddress = shippingAddress;
+      const appliedDiscount = mapAppliedDiscount(args.applied_discount);
+      if (appliedDiscount) input.appliedDiscount = appliedDiscount;
+      const customAttributes = mapCustomAttributes(args.custom_attributes);
+      if (customAttributes) input.customAttributes = customAttributes;
       const data = await shopifyGraphql(
         cfg,
         `mutation DraftOrderCreate($input: DraftOrderInput!) {
@@ -456,7 +586,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     },
 
     async shopify_set_metafield(args, ctx) {
-      const ownerId = String(args.owner_id);
+      const ownerId = resolveMetafieldOwnerId(String(args.owner_id), args.owner_type);
       const namespace = String(args.namespace);
       const key = String(args.key);
       const type = String(args.type);

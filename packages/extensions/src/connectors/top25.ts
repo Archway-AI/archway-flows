@@ -199,11 +199,67 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
     {
       name: 'shopify_create_draft_order',
       title: 'Create Shopify draft order',
-      description: 'Create a Shopify draft order with customer email, note, and optional tags.',
+      description: 'Create a Shopify draft order with customer email or ID, line items, shipping address, applied discount, custom attributes, note, and tags.',
       kind: 'action',
       sideEffects: 'non_idempotent',
       defaultRisk: 'standard',
-      inputSchema: obj({ email: str(254), note: str(4000), tags: arr(str(64), 50) }, []),
+      inputSchema: obj(
+        {
+          email: str(254),
+          customer_id: str(128),
+          note: str(4000),
+          tags: arr(str(64), 50),
+          line_items: arr(
+            {
+              type: 'object',
+              properties: {
+                variant_id: str(128),
+                title: str(256),
+                quantity: int(1),
+                original_unit_price: { type: ['string', 'number'] },
+                sku: str(128),
+                taxable: bool(),
+                requires_shipping: bool(),
+              },
+              additionalProperties: true,
+            },
+            250,
+          ),
+          shipping_address: {
+            type: 'object',
+            properties: {
+              first_name: str(128),
+              last_name: str(128),
+              company: str(256),
+              address1: str(256),
+              address2: str(256),
+              city: str(128),
+              province: str(128),
+              province_code: str(32),
+              country: str(128),
+              country_code: str(8),
+              zip: str(32),
+              phone: str(64),
+            },
+            additionalProperties: true,
+          },
+          applied_discount: {
+            type: 'object',
+            properties: {
+              title: str(128),
+              description: str(512),
+              value: { type: ['number', 'string'] },
+              value_type: str(32),
+            },
+            additionalProperties: true,
+          },
+          custom_attributes: arr(
+            obj({ key: str(128), value: { type: 'string', maxLength: 2000 } }, ['key', 'value']),
+            100,
+          ),
+        },
+        [],
+      ),
       outputSchema: obj({ draft_order_id: str(128), name: str(64), invoice_url: str(512), status: str(32) }, ['draft_order_id', 'status']),
     },
     {
@@ -283,7 +339,17 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'action',
       sideEffects: 'idempotent',
       defaultRisk: 'low',
-      inputSchema: obj({ owner_id: str(128), namespace: str(64), key: str(64), type: str(64), value: str(8000) }, ['owner_id', 'namespace', 'key', 'type', 'value']),
+      inputSchema: obj(
+        {
+          owner_id: str(128),
+          owner_type: str(64),
+          namespace: str(64),
+          key: str(64),
+          type: str(64),
+          value: str(8000),
+        },
+        ['owner_id', 'namespace', 'key', 'type', 'value'],
+      ),
       outputSchema: obj({ metafield_id: str(128), owner_id: str(128), namespace: str(64), key: str(64), updated: bool() }, ['owner_id', 'namespace', 'key', 'updated']),
     },
     {
