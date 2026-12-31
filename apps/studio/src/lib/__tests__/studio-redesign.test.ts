@@ -177,7 +177,26 @@ describe('palette taxonomy', () => {
     ]);
     const shopify = apps.groups.find(group => group.appSlug === 'shopify')!;
     expect(shopify.title).toBe('Shopify');
-    expect(shopify.items.map(item => item.toolName).sort()).toEqual(['shopify_add_order_tag', 'shopify_get_order', 'shopify_list_orders']);
+    expect(shopify.items.map(item => item.toolName).sort()).toEqual([
+      'shopify_add_customer_tags',
+      'shopify_add_order_tag',
+      'shopify_add_product_tags',
+      'shopify_cancel_order',
+      'shopify_create_draft_order',
+      'shopify_get_customer',
+      'shopify_get_order',
+      'shopify_get_product',
+      'shopify_graphql_request',
+      'shopify_hold_fulfillment_order',
+      'shopify_list_orders',
+      'shopify_release_fulfillment_order_hold',
+      'shopify_remove_customer_tags',
+      'shopify_remove_order_tags',
+      'shopify_remove_product_tags',
+      'shopify_send_order_invoice',
+      'shopify_set_metafield',
+      'shopify_update_order_note',
+    ]);
     for (const title of ['Stripe', 'Slack', 'Gorgias', 'Zendesk', 'Klaviyo', 'HubSpot', 'Google Sheets', 'Postgres', 'Airtable']) {
       expect(apps.groups.some(group => group.title === title)).toBe(true);
     }

@@ -1,0 +1,681 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  CONNECT_TOOL_DIGEST_ALGORITHM,
+  computeToolDigest,
+  exportTop25ConnectTools,
+  generateConnectPackFromOpenApi,
+  matchesJsonSchema,
+  type JsonSchema,
+} from '@archwayai/flows-extensions';
+import {
+  loadCommerceMcpConfigFromEnv,
+  startCommerceMcpServer,
+  type StartedCommerceMcpServer,
+} from '../dist/index.js';
+
+interface RecordedRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: http.IncomingHttpHeaders;
+  readonly body: string;
+}
+
+async function startStubHttpServer(
+  handler: (req: RecordedRequest) => { readonly status?: number; readonly body: unknown },
+): Promise<{ readonly url: string; readonly requests: RecordedRequest[]; readonly close: () => Promise<void> }> {
+  const requests: RecordedRequest[] = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+    const record: RecordedRequest = {
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers: req.headers,
+      body: Buffer.concat(chunks).toString('utf8'),
+    };
+    requests.push(record);
+    const outcome = handler(record);
+    res.writeHead(outcome.status ?? 200, { 'content-type': 'application/json' });
+    res.end(typeof outcome.body === 'string' ? outcome.body : JSON.stringify(outcome.body));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    requests,
+    close: () => new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve()))),
+  };
+}
+
+async function mcpRpc(
+  baseUrl: string,
+  token: string,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ readonly status: number; readonly headers: Headers; readonly json: any }> {
+  const response = await fetch(`${baseUrl}/api/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_test',
+      'x-archway-connect-profile': 'store-primary',
+      ...extraHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    headers: response.headers,
+    json: text ? JSON.parse(text) : undefined,
+  };
+}
+
+const top25ByName = new Map(exportTop25ConnectTools().map(t => [t.name, t]));
+
+test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-closed unconfigured providers', async (t) => {
+  const token = 'test-commerce-mcp-token-0123456789abcdef';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+  });
+  const started: StartedCommerceMcpServer = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const healthRes = await fetch(`${started.url}/healthz`);
+  assert.equal(healthRes.status, 200);
+  const health = (await healthRes.json()) as Record<string, unknown>;
+  assert.equal(health.ok, true);
+  assert.equal(health.service, 'archway-commerce-mcp');
+  assert.equal(health.demoMode, false);
+  assert.deepEqual(health.configuredProviders, []);
+  assert.equal(health.toolCount, 38);
+
+  const unauth = await fetch(`${started.url}/api/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  assert.equal(unauth.status, 401);
+
+  const wrongToken = await mcpRpc(started.url, 'wrong-token', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(wrongToken.status, 401);
+
+  const init = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+  });
+  assert.equal(init.status, 200);
+  assert.equal(init.json.result.protocolVersion, '2025-03-26');
+  assert.ok(init.headers.get('mcp-session-id'));
+
+  const notified = await mcpRpc(started.url, token, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notified.status, 202);
+
+  const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
+  const tools = listed.json.result.tools as Array<Record<string, unknown>>;
+  assert.equal(tools.length, 38);
+  const shopifyTools = tools.filter(tool => String(tool.name).startsWith('shopify_'));
+  assert.equal(shopifyTools.length, 18);
+
+  for (const tool of tools) {
+    const expected = top25ByName.get(String(tool.name));
+    assert.ok(expected, `missing top25 entry for ${tool.name}`);
+    const computed = computeToolDigest(tool as unknown as Parameters<typeof computeToolDigest>[0]);
+    assert.equal(computed, expected.schemaHash, `digest drift on ${tool.name}`);
+    assert.equal((tool._meta as Record<string, unknown>).digest, expected.schemaHash);
+  }
+
+  const unconfiguredCall = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '12345' } },
+  });
+  assert.equal(unconfiguredCall.status, 200);
+  assert.equal(unconfiguredCall.json.result.isError, true);
+  const errPayload = JSON.parse(unconfiguredCall.json.result.content[0].text) as { code: string };
+  assert.equal(errPayload.code, 'PROVIDER_NOT_CONFIGURED');
+
+  const badArgsCall = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: {} },
+  });
+  assert.equal(badArgsCall.json.result.isError, true);
+  assert.equal(JSON.parse(badArgsCall.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+
+  const del = await fetch(`${started.url}/api/mcp`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(del.status, 204);
+});
+
+test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify API and satisfy outputSchema', async (t) => {
+  const shopifyStub = await startStubHttpServer(req => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/admin/api/2025-10/graphql.json');
+    assert.equal(req.headers['x-shopify-access-token'], 'shpat_stub_token');
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('query GetOrder')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/5001',
+              name: '#5001',
+              email: 'buyer@example.com',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              currentTotalPriceSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query ListOrders')) {
+      return {
+        body: {
+          data: {
+            orders: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Order/5001',
+                  name: '#5001',
+                  displayFulfillmentStatus: 'UNFULFILLED',
+                  currentTotalPriceSet: { shopMoney: { amount: '199.95' } },
+                },
+              }],
+              pageInfo: { hasNextPage: true, endCursor: 'cursor_next_1' },
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation TagsAdd')) {
+      return { body: { data: { tagsAdd: { node: { id: body.variables.id }, userErrors: [] } } } };
+    }
+    if (q.includes('mutation TagsRemove')) {
+      return { body: { data: { tagsRemove: { node: { id: body.variables.id }, userErrors: [] } } } };
+    }
+    if (q.includes('mutation OrderUpdate')) {
+      const input = body.variables.input as Record<string, unknown>;
+      return { body: { data: { orderUpdate: { order: { id: input.id, note: input.note }, userErrors: [] } } } };
+    }
+    if (q.includes('mutation FulfillmentOrderHold')) {
+      return {
+        body: {
+          data: {
+            fulfillmentOrderHold: {
+              fulfillmentOrder: {
+                id: body.variables.id,
+                status: 'ON_HOLD',
+                fulfillmentHolds: [{ id: 'gid://shopify/FulfillmentHold/9001' }],
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation FulfillmentOrderReleaseHold')) {
+      return {
+        body: {
+          data: {
+            fulfillmentOrderReleaseHold: {
+              fulfillmentOrder: { id: body.variables.id, status: 'OPEN' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderCancel')) {
+      return { body: { data: { orderCancel: { job: { id: 'gid://shopify/Job/1', done: true }, orderCancelUserErrors: [] } } } };
+    }
+    if (q.includes('mutation DraftOrderCreate')) {
+      return {
+        body: {
+          data: {
+            draftOrderCreate: {
+              draftOrder: {
+                id: 'gid://shopify/DraftOrder/701',
+                name: '#D701',
+                invoiceUrl: 'https://demo.myshopify.com/invoices/701',
+                status: 'OPEN',
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderInvoiceSend')) {
+      return { body: { data: { orderInvoiceSend: { order: { id: body.variables.id }, userErrors: [] } } } };
+    }
+    if (q.includes('query GetCustomer')) {
+      return {
+        body: {
+          data: {
+            customer: {
+              id: 'gid://shopify/Customer/801',
+              email: 'vip@example.com',
+              firstName: 'Maya',
+              lastName: 'Chen',
+              numberOfOrders: '4',
+              tags: ['vip', 'wholesale'],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetProduct')) {
+      return {
+        body: {
+          data: {
+            product: {
+              id: 'gid://shopify/Product/901',
+              title: 'Ceramic Mug',
+              handle: 'ceramic-mug',
+              status: 'ACTIVE',
+              tags: ['drinkware', 'new'],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation MetafieldsSet')) {
+      return {
+        body: {
+          data: {
+            metafieldsSet: {
+              metafields: [{ id: 'gid://shopify/Metafield/301', namespace: 'custom', key: 'vip_tier' }],
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    return { body: { data: { shop: { name: 'Archway Stub Store' } } } };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'shopify-test-bearer-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const calls: Array<[string, Record<string, unknown>]> = [
+    ['shopify_get_order', { order_id: '5001' }],
+    ['shopify_list_orders', { limit: 10, status: 'open' }],
+    ['shopify_add_order_tag', { order_id: '5001', tag: 'vip' }],
+    ['shopify_remove_order_tags', { order_id: '5001', tags: ['old'] }],
+    ['shopify_update_order_note', { order_id: '5001', note: 'Expedite shipping' }],
+    ['shopify_hold_fulfillment_order', { fulfillment_order_id: '6001', reason: 'HIGH_RISK_OF_FRAUD', reason_notes: 'Check AVS' }],
+    ['shopify_release_fulfillment_order_hold', { fulfillment_order_id: '6001' }],
+    ['shopify_cancel_order', { order_id: '5001', reason: 'CUSTOMER', restock: true, notify_customer: false }],
+    ['shopify_create_draft_order', { email: 'buyer@example.com', note: 'VIP replacement', tags: ['replacement'] }],
+    ['shopify_send_order_invoice', { order_id: '5001', to: 'buyer@example.com', subject: 'Invoice', message: 'Please pay' }],
+    ['shopify_get_customer', { customer_id: '801' }],
+    ['shopify_add_customer_tags', { customer_id: '801', tags: ['vip'] }],
+    ['shopify_remove_customer_tags', { customer_id: '801', tags: ['trial'] }],
+    ['shopify_get_product', { product_id: '901' }],
+    ['shopify_add_product_tags', { product_id: '901', tags: ['featured'] }],
+    ['shopify_remove_product_tags', { product_id: '901', tags: ['clearance'] }],
+    ['shopify_set_metafield', { owner_id: 'gid://shopify/Order/5001', namespace: 'custom', key: 'vip_tier', type: 'single_line_text_field', value: 'platinum' }],
+    ['shopify_graphql_request', { query: '{ shop { name } }' }],
+  ];
+
+  for (const [name, args] of calls) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: name,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.status, 200, name);
+    assert.equal(res.json.result.isError, false, `${name}: ${JSON.stringify(res.json.result)}`);
+    const out = res.json.result.structuredContent;
+    const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+    assert.equal(matchesJsonSchema(out, schema), true, `${name} outputSchema mismatch: ${JSON.stringify(out)}`);
+  }
+  assert.equal(shopifyStub.requests.length, 18);
+});
+
+test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Resend execute live against stubs', async (t) => {
+  const slackStub = await startStubHttpServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer xoxb-stub-token');
+    if (req.url === '/chat.postMessage') {
+      const body = JSON.parse(req.body) as { channel: string };
+      return { body: { ok: true, channel: body.channel, ts: '1735689600.123456' } };
+    }
+    return {
+      body: {
+        ok: true,
+        messages: [{ ts: '1735689600.111111', user: 'U123', text: 'hello' }],
+        response_metadata: { next_cursor: 'cur_slack_2' },
+      },
+    };
+  });
+  const stripeStub = await startStubHttpServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer sk_stub_123');
+    if (req.url.startsWith('/v1/payment_intents/')) {
+      return { body: { id: 'pi_123', amount: 4200, currency: 'usd', status: 'succeeded' } };
+    }
+    if (req.url.startsWith('/v1/disputes')) {
+      return { body: { data: [{ id: 'dp_1', charge: 'ch_1', amount: 15000, reason: 'fraudulent', status: 'needs_response' }], has_more: false } };
+    }
+    if (req.url === '/v1/refunds') {
+      assert.equal(req.headers['idempotency-key'], 'idem-refund-1');
+      return { body: { id: 're_1', amount: 1200, status: 'succeeded' } };
+    }
+    return { body: { id: 'cus_1', email: 'c@example.com', name: 'Ada', currency: 'usd', delinquent: false } };
+  });
+  const klaviyoStub = await startStubHttpServer(req => {
+    assert.equal(req.headers.authorization, 'Klaviyo-API-Key pk_stub_123');
+    assert.equal(req.headers.revision, '2024-10-15');
+    if (req.method === 'GET' && req.url.includes('filter=')) {
+      return { body: { data: [{ id: 'prof_email_1', attributes: { email: 'vip@example.com', subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } } }] } };
+    }
+    if (req.method === 'GET') {
+      return { body: { data: { id: 'prof_1', attributes: { email: 'p@example.com', subscribed: true } } } };
+    }
+    return { status: 202, body: {} };
+  });
+  const gorgiasStub = await startStubHttpServer(req => {
+    assert.ok(String(req.headers.authorization).startsWith('Basic '));
+    if (req.method === 'GET' && req.url === '/api/tickets/42') {
+      return { body: { id: 42, subject: 'Late delivery', status: 'open', priority: 'high', customer: { email: 'b@example.com' } } };
+    }
+    if (req.method === 'GET' && req.url.startsWith('/api/tickets?')) {
+      return { body: { data: [{ id: 42, subject: 'Late delivery', priority: 'high' }], meta: { next_cursor: 'cur_g_2' } } };
+    }
+    if (req.url === '/api/tickets/42/messages') {
+      return { body: { id: 901 } };
+    }
+    return { status: 201, body: { id: 43, subject: 'Cancelled order', status: 'open' } };
+  });
+  const zendeskStub = await startStubHttpServer(req => {
+    assert.ok(String(req.headers.authorization).startsWith('Basic '));
+    if (req.method === 'GET' && req.url.startsWith('/api/v2/tickets.json')) {
+      return { body: { tickets: [{ id: 101, subject: 'Help', status: 'open', priority: 'urgent' }], meta: { has_more: false } } };
+    }
+    if (req.method === 'GET' && req.url === '/api/v2/tickets/101.json') {
+      return { body: { ticket: { id: 101, subject: 'Help', status: 'open', priority: 'urgent' } } };
+    }
+    if (req.method === 'PUT' && req.url === '/api/v2/tickets/101/tags.json') {
+      const body = JSON.parse(req.body) as { tags: string[] };
+      return { body: { tags: body.tags } };
+    }
+    return { status: 201, body: { ticket: { id: 102, subject: 'New ticket', status: 'new' } } };
+  });
+  const resendStub = await startStubHttpServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer re_stub_123');
+    if (req.method === 'POST' && req.url === '/emails') {
+      assert.equal(req.headers['idempotency-key'], 'idem-email-1');
+      return { body: { id: 'email_123' } };
+    }
+    return { body: { id: 'email_123', last_event: 'delivered' } };
+  });
+  t.after(() => Promise.all([
+    slackStub.close(), stripeStub.close(), klaviyoStub.close(),
+    gorgiasStub.close(), zendeskStub.close(), resendStub.close(),
+  ]));
+
+  const token = 'multi-provider-bearer-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SLACK_BOT_TOKEN: 'xoxb-stub-token',
+    SLACK_API_BASE_URL: slackStub.url,
+    STRIPE_SECRET_KEY: 'sk_stub_123',
+    STRIPE_API_BASE_URL: stripeStub.url,
+    KLAVIYO_API_KEY: 'pk_stub_123',
+    KLAVIYO_API_BASE_URL: klaviyoStub.url,
+    GORGIAS_DOMAIN: 'stub-store',
+    GORGIAS_EMAIL: 'ops@example.com',
+    GORGIAS_API_KEY: 'gorgias_key_123',
+    GORGIAS_API_BASE_URL: gorgiasStub.url,
+    ZENDESK_SUBDOMAIN: 'stub-help',
+    ZENDESK_EMAIL: 'ops@example.com',
+    ZENDESK_API_TOKEN: 'zd_token_123',
+    ZENDESK_API_BASE_URL: zendeskStub.url,
+    RESEND_API_KEY: 're_stub_123',
+    RESEND_API_BASE_URL: resendStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const invoke = async (name: string, args: Record<string, unknown>, extraHeaders: Record<string, string> = {}) => {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: name,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }, extraHeaders);
+    assert.equal(res.status, 200, name);
+    assert.equal(res.json.result.isError, false, `${name}: ${JSON.stringify(res.json.result)}`);
+    const out = res.json.result.structuredContent;
+    const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+    assert.equal(matchesJsonSchema(out, schema), true, `${name} outputSchema mismatch: ${JSON.stringify(out)}`);
+    return out as Record<string, unknown>;
+  };
+
+  // Slack post with identical Idempotency-Key deduplicates to a single upstream POST
+  const firstPost = await invoke('slack_post_message', { channel: '#ops', text: 'Order held' }, { 'idempotency-key': 'slack-idem-1' });
+  const secondPost = await invoke('slack_post_message', { channel: '#ops', text: 'Order held' }, { 'idempotency-key': 'slack-idem-1' });
+  assert.deepEqual(secondPost, firstPost);
+  assert.equal(slackStub.requests.filter(r => r.url === '/chat.postMessage').length, 1);
+  await invoke('slack_list_channel_messages', { channel: 'C123', limit: 5 });
+
+  await invoke('stripe_get_payment_intent', { payment_intent_id: 'pi_123' });
+  await invoke('stripe_list_disputes', { limit: 10 });
+  await invoke('stripe_create_refund', { payment_intent_id: 'pi_123', amount_cents: 1200, reason: 'requested_by_customer' }, { 'idempotency-key': 'idem-refund-1' });
+  await invoke('stripe_get_customer', { customer_id: 'cus_1' });
+
+  const byEmail = await invoke('klaviyo_get_profile', { profile_id: 'vip@example.com' });
+  assert.equal(byEmail.profile_id, 'prof_email_1');
+  await invoke('klaviyo_get_profile', { profile_id: 'prof_1' });
+  await invoke('klaviyo_track_event', { profile_id: 'vip@example.com', metric_name: 'VIP Order', event_id: 'evt_1' });
+  await invoke('klaviyo_add_profile_to_list', { list_id: 'list_vip', profile_id: 'prof_1' });
+
+  await invoke('gorgias_get_ticket', { ticket_id: '42' });
+  await invoke('gorgias_list_open_tickets', { limit: 5 });
+  await invoke('gorgias_add_internal_note', { ticket_id: '42', body: 'Escalated to warehouse' });
+  await invoke('gorgias_create_ticket', { customer_email: 'b@example.com', subject: 'Cancelled order', body: 'Help needed' });
+
+  await invoke('zendesk_list_tickets', { limit: 10 });
+  await invoke('zendesk_get_ticket', { ticket_id: '101' });
+  await invoke('zendesk_update_ticket_tags', { ticket_id: '101', tags: ['vip', 'order'] });
+  await invoke('zendesk_create_ticket', { subject: 'New ticket', comment: 'Details here', requester_email: 'b@example.com' });
+  await invoke('zendesk_add_ticket_tag', { ticket_id: '101', tag: 'escalated' });
+
+  await invoke('resend_send_email', { to: 'buyer@example.com', from: 'ops@example.com', subject: 'Update', text: 'Shipped' }, { 'idempotency-key': 'idem-email-1' });
+  await invoke('resend_get_email_status', { email_id: 'email_123' });
+});
+
+test('OpenAPI pack runtime loads packs, exposes pinned tools, executes real HTTP requests, and broker resolves env credentials with allowedHosts', async (t) => {
+  const apiStub = await startStubHttpServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer custom-wms-token');
+    assert.equal(req.url, '/v1/warehouses/PDX?include_zones=true');
+    return { body: { code: 'PDX', region: 'US-West' } };
+  });
+  t.after(() => apiStub.close());
+
+  const { pack } = generateConnectPackFromOpenApi(
+    JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'WMS API', version: '1.0.0' },
+      servers: [{ url: apiStub.url }],
+      paths: {
+        '/v1/warehouses/{code}': {
+          get: {
+            operationId: 'getWarehouse',
+            summary: 'Look up warehouse metadata',
+            parameters: [
+              { name: 'code', in: 'path', required: true, schema: { type: 'string' } },
+              { name: 'include_zones', in: 'query', required: false, schema: { type: 'boolean' } },
+            ],
+            responses: {
+              '200': {
+                description: 'OK',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: { code: { type: 'string' }, region: { type: 'string' } },
+                      required: ['code', 'region'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }),
+    { slug: 'wms', prefix: 'wms' },
+  );
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'commerce-mcp-openapi-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const packPath = path.join(tmpDir, 'wms-pack.json');
+  writeFileSync(packPath, JSON.stringify(pack), 'utf8');
+
+  const token = 'openapi-and-broker-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_OPENAPI_PACKS: packPath,
+    COMMERCE_MCP_OPENAPI_AUTH_JSON: JSON.stringify({ wms: { valueEnv: 'WMS_TOKEN' } }),
+    WMS_TOKEN: 'custom-wms-token',
+    COMMERCE_MCP_CREDENTIALS_JSON: JSON.stringify([
+      {
+        profileSlug: 'store-primary',
+        credentialKey: 'logistics.lookup_authorization',
+        valueEnv: 'LOGISTICS_API_KEY',
+        allowedHosts: ['logistics.example.com'],
+      },
+    ]),
+    LOGISTICS_API_KEY: 'Bearer logistics-secret-999',
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const wmsTool = (listed.json.result.tools as Array<Record<string, unknown>>).find(tool => tool.name === 'wms_get_warehouse');
+  assert.ok(wmsTool);
+  assert.equal((wmsTool._meta as Record<string, unknown>).digest, pack.tools[0]!.schemaHash);
+
+  const called = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'wms_get_warehouse', arguments: { code: 'PDX', include_zones: true } },
+  });
+  assert.equal(called.json.result.isError, false);
+  assert.deepEqual(called.json.result.structuredContent, { code: 'PDX', region: 'US-West' });
+
+  // Credential broker resolves allowed host and rejects disallowed hosts / unknown keys
+  const resolved = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'store-primary',
+    },
+    body: JSON.stringify({ credentialKey: 'logistics.lookup_authorization', targetHost: 'logistics.example.com' }),
+  });
+  assert.equal(resolved.status, 200);
+  assert.deepEqual(await resolved.json(), {
+    value: 'Bearer logistics-secret-999',
+    allowedHosts: ['logistics.example.com'],
+  });
+
+  const wrongHost = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'store-primary',
+    },
+    body: JSON.stringify({ credentialKey: 'logistics.lookup_authorization', targetHost: 'evil.example.com' }),
+  });
+  assert.equal(wrongHost.status, 403);
+
+  const missingKey = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'store-primary',
+    },
+    body: JSON.stringify({ credentialKey: 'nonexistent.key', targetHost: 'logistics.example.com' }),
+  });
+  assert.equal(missingKey.status, 404);
+});
+
+test('explicit COMMERCE_MCP_DEMO_MODE=1 returns outputSchema-valid fixtures for unconfigured providers', async (t) => {
+  const token = 'demo-mode-bearer-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_DEMO_MODE: '1',
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const demoCalls: Array<[string, Record<string, unknown>]> = [
+    ['shopify_get_order', { order_id: '5678904821' }],
+    ['shopify_add_order_tag', { order_id: '5678904821', tag: 'vip' }],
+    ['shopify_hold_fulfillment_order', { fulfillment_order_id: '99004821', reason: 'OTHER' }],
+    ['shopify_get_customer', { customer_id: '88001234' }],
+    ['shopify_get_product', { product_id: '77001001' }],
+    ['slack_post_message', { channel: '#ops', text: 'Demo alert' }],
+    ['stripe_get_payment_intent', { payment_intent_id: 'pi_demo_1' }],
+    ['klaviyo_track_event', { profile_id: 'demo@example.com', metric_name: 'Order', event_id: 'evt_1' }],
+    ['gorgias_create_ticket', { customer_email: 'demo@example.com', subject: 'Demo', body: 'Hello' }],
+    ['zendesk_create_ticket', { subject: 'Demo', comment: 'Hello' }],
+    ['resend_send_email', { to: 'a@example.com', from: 'b@example.com', subject: 'Hi', text: 'Body' }],
+  ];
+
+  for (const [name, args] of demoCalls) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: name,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.status, 200, name);
+    assert.equal(res.json.result.isError, false, name);
+    const out = res.json.result.structuredContent;
+    const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+    assert.equal(matchesJsonSchema(out, schema), true, `${name} demo output invalid: ${JSON.stringify(out)}`);
+  }
+});

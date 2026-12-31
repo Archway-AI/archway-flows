@@ -68,8 +68,15 @@ test('every Top-25 connector tool has closed schemas, 4-flag annotations, exact 
     }
   }
   assert.ok(seenTools.has('zendesk_list_tickets'));
+  assert.ok(seenTools.has('zendesk_create_ticket'));
+  assert.ok(seenTools.has('zendesk_add_ticket_tag'));
+  assert.ok(seenTools.has('stripe_get_customer'));
+  assert.ok(seenTools.has('klaviyo_add_profile_to_list'));
+  assert.ok(seenTools.has('gorgias_create_ticket'));
+  const shopify = TOP25_CONNECTOR_PACK.find(c => c.slug === 'shopify')!;
+  assert.equal(shopify.tools.length, 18);
   assert.equal(exported.length, totalTools);
-  assert.ok(totalTools >= 52);
+  assert.ok(totalTools >= 70);
   assert.equal(validateJsonSchema({ type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), true);
   assert.equal(matchesJsonSchema({ id: '550e8400-e29b-41d4-a716-446655440000' }, { type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), true);
   assert.equal(matchesJsonSchema({ id: 'not-a-uuid' }, { type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), false);
@@ -124,7 +131,7 @@ test('Top-25 lookup and filtering return isolated deep clones', () => {
 });
 
 test('all Top-25 starter templates validate strictly, align with flow-definition JSON schema, and dry-run cleanly', async () => {
-  assert.equal(TOP25_STARTER_TEMPLATES.length, 4);
+  assert.equal(TOP25_STARTER_TEMPLATES.length, 8);
   const toolHashes = new Map(exportTop25ConnectTools().map(t => [t.name, t.schemaHash]));
   const flowSchema = JSON.parse(
     readFileSync(new URL('../../../schemas/flow-definition.v1.schema.json', import.meta.url), 'utf8'),

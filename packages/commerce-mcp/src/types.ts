@@ -1,0 +1,146 @@
+import type { JsonSchema, OpenApiConnectorPack, PinnedConnectToolDescriptor, ToolAnnotations } from '@archwayai/flows-extensions';
+
+export type ProviderName =
+  | 'shopify'
+  | 'slack'
+  | 'stripe'
+  | 'klaviyo'
+  | 'gorgias'
+  | 'zendesk'
+  | 'resend'
+  | 'openapi';
+
+export type CommerceMcpErrorCode =
+  | 'PROVIDER_NOT_CONFIGURED'
+  | 'INVALID_ARGUMENTS'
+  | 'TOOL_NOT_FOUND'
+  | 'UPSTREAM_HTTP_ERROR'
+  | 'UPSTREAM_GRAPHQL_ERROR'
+  | 'UPSTREAM_TIMEOUT'
+  | 'UPSTREAM_NETWORK_ERROR'
+  | 'RESPONSE_TOO_LARGE';
+
+export class CommerceMcpError extends Error {
+  readonly code: CommerceMcpErrorCode;
+  readonly provider?: ProviderName;
+  readonly status?: number;
+
+  constructor(
+    code: CommerceMcpErrorCode,
+    message: string,
+    options?: { readonly provider?: ProviderName; readonly status?: number },
+  ) {
+    super(message);
+    this.name = 'CommerceMcpError';
+    this.code = code;
+    this.provider = options?.provider;
+    this.status = options?.status;
+  }
+}
+
+export interface ShopifyProviderConfig {
+  readonly shopDomain: string;
+  readonly accessToken: string;
+  readonly apiVersion: string;
+  readonly baseUrl?: string;
+}
+
+export interface SlackProviderConfig {
+  readonly botToken: string;
+  readonly baseUrl: string;
+}
+
+export interface StripeProviderConfig {
+  readonly secretKey: string;
+  readonly baseUrl: string;
+}
+
+export interface KlaviyoProviderConfig {
+  readonly apiKey: string;
+  readonly revision: string;
+  readonly baseUrl: string;
+}
+
+export interface GorgiasProviderConfig {
+  readonly domain: string;
+  readonly email: string;
+  readonly apiKey: string;
+  readonly baseUrl?: string;
+}
+
+export interface ZendeskProviderConfig {
+  readonly subdomain: string;
+  readonly email: string;
+  readonly apiToken: string;
+  readonly baseUrl?: string;
+}
+
+export interface ResendProviderConfig {
+  readonly apiKey: string;
+  readonly baseUrl: string;
+}
+
+export interface ProviderConfigs {
+  readonly shopify?: ShopifyProviderConfig;
+  readonly slack?: SlackProviderConfig;
+  readonly stripe?: StripeProviderConfig;
+  readonly klaviyo?: KlaviyoProviderConfig;
+  readonly gorgias?: GorgiasProviderConfig;
+  readonly zendesk?: ZendeskProviderConfig;
+  readonly resend?: ResendProviderConfig;
+}
+
+export interface OpenApiPackAuthConfig {
+  readonly headerName: string;
+  readonly prefix?: string;
+  readonly value: string;
+}
+
+export interface CredentialBrokerEntry {
+  readonly profileSlug?: string;
+  readonly credentialKey: string;
+  readonly value: string;
+  readonly allowedHosts: readonly string[];
+}
+
+export interface CommerceMcpConfig {
+  readonly host: string;
+  readonly port: number;
+  readonly bearerToken: string;
+  readonly demoMode: boolean;
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+  readonly maxRequestBytes: number;
+  readonly providers: ProviderConfigs;
+  readonly openApiPacks: readonly OpenApiConnectorPack[];
+  readonly openApiAuth: Readonly<Record<string, OpenApiPackAuthConfig>>;
+  readonly credentials: readonly CredentialBrokerEntry[];
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface ToolCallContext {
+  readonly orgId: string;
+  readonly profileSlug: string;
+  readonly idempotencyKey?: string;
+  readonly signal: AbortSignal;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+}
+
+export interface RegisteredToolDescriptor extends PinnedConnectToolDescriptor {
+  readonly name: string;
+  readonly title?: string;
+  readonly description: string;
+  readonly inputSchema: JsonSchema;
+  readonly outputSchema?: JsonSchema;
+  readonly annotations: ToolAnnotations;
+}
+
+export interface RegisteredTool {
+  readonly descriptor: RegisteredToolDescriptor;
+  readonly connectorSlug: string;
+  readonly provider: ProviderName;
+  readonly schemaHash: string;
+  readonly execute: (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
+}

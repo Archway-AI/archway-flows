@@ -35,8 +35,8 @@
     {
       "id": "alert_account_team",
       "type": "connect_tool",
-      "tool": "slack_postMessage",
-      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:19b69eb8f2dcacbbb2c514640c9404dfd5934d14c1bb8a0ccd962b24f41fe213",
       "sideEffects": "idempotent",
       "args": {
         "channel": "#revops-renewals",

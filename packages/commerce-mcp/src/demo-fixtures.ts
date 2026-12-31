@@ -1,0 +1,175 @@
+import { createHash } from 'node:crypto';
+
+function stableHex(seed: string, len = 8): string {
+  return createHash('sha256').update(seed).digest('hex').slice(0, len);
+}
+
+function strArg(args: Record<string, unknown>, key: string, fallback: string): string {
+  return typeof args[key] === 'string' && args[key].trim() ? args[key].trim() : fallback;
+}
+
+function strArrayArg(args: Record<string, unknown>, key: string): string[] {
+  return Array.isArray(args[key]) ? args[key].filter((v): v is string => typeof v === 'string') : [];
+}
+
+export function executeDemoToolFixture(toolName: string, args: Record<string, unknown>): Record<string, unknown> | undefined {
+  switch (toolName) {
+    case 'shopify_get_order': {
+      const orderId = strArg(args, 'order_id', '5678904821');
+      return {
+        order_id: orderId,
+        order_number: `#${orderId.slice(-4)}`,
+        total_cents: 78500,
+        currency: 'USD',
+        fulfillment_status: 'unfulfilled',
+        customer_email: 'demo-buyer@example.com',
+      };
+    }
+    case 'shopify_list_orders':
+      return {
+        orders: [
+          { order_id: '5678904821', order_number: '#4821', total_cents: 78500, fulfillment_status: 'unfulfilled' },
+          { order_id: '5678904822', order_number: '#4822', total_cents: 14900, fulfillment_status: 'fulfilled' },
+        ],
+      };
+    case 'shopify_add_order_tag':
+      return { order_id: strArg(args, 'order_id', '5678904821'), tag: strArg(args, 'tag', 'demo'), applied: true };
+    case 'shopify_remove_order_tags':
+      return { order_id: strArg(args, 'order_id', '5678904821'), tags: strArrayArg(args, 'tags'), removed: true };
+    case 'shopify_update_order_note':
+      return { order_id: strArg(args, 'order_id', '5678904821'), note: strArg(args, 'note', ''), updated: true };
+    case 'shopify_hold_fulfillment_order': {
+      const foId = strArg(args, 'fulfillment_order_id', '99004821');
+      return { fulfillment_order_id: foId, hold_id: `demo_hold_${stableHex(foId)}`, status: 'on_hold' };
+    }
+    case 'shopify_release_fulfillment_order_hold':
+      return { fulfillment_order_id: strArg(args, 'fulfillment_order_id', '99004821'), released: true };
+    case 'shopify_cancel_order':
+      return { order_id: strArg(args, 'order_id', '5678904821'), cancelled: true, status: 'cancelled' };
+    case 'shopify_create_draft_order': {
+      const suffix = stableHex(strArg(args, 'email', 'demo@example.com'));
+      return {
+        draft_order_id: `demo_draft_${suffix}`,
+        name: `#D${suffix.slice(0, 4).toUpperCase()}`,
+        invoice_url: `https://demo-store.myshopify.com/invoices/${suffix}`,
+        status: 'open',
+      };
+    }
+    case 'shopify_send_order_invoice':
+      return { order_id: strArg(args, 'order_id', '5678904821'), sent: true };
+    case 'shopify_get_customer': {
+      const cid = strArg(args, 'customer_id', '88001234');
+      return {
+        customer_id: cid,
+        email: 'vip-demo@example.com',
+        first_name: 'Maya',
+        last_name: 'Chen',
+        orders_count: 5,
+        tags: 'vip, repeat',
+      };
+    }
+    case 'shopify_add_customer_tags':
+      return { customer_id: strArg(args, 'customer_id', '88001234'), tags: strArrayArg(args, 'tags'), applied: true };
+    case 'shopify_remove_customer_tags':
+      return { customer_id: strArg(args, 'customer_id', '88001234'), tags: strArrayArg(args, 'tags'), removed: true };
+    case 'shopify_get_product': {
+      const pid = strArg(args, 'product_id', '77001001');
+      return {
+        product_id: pid,
+        title: 'Demo Espresso Grinder',
+        handle: 'demo-espresso-grinder',
+        status: 'active',
+        tags: 'featured, coffee',
+      };
+    }
+    case 'shopify_add_product_tags':
+      return { product_id: strArg(args, 'product_id', '77001001'), tags: strArrayArg(args, 'tags'), applied: true };
+    case 'shopify_remove_product_tags':
+      return { product_id: strArg(args, 'product_id', '77001001'), tags: strArrayArg(args, 'tags'), removed: true };
+    case 'shopify_set_metafield': {
+      const ownerId = strArg(args, 'owner_id', 'gid://shopify/Order/5678904821');
+      const ns = strArg(args, 'namespace', 'custom');
+      const key = strArg(args, 'key', 'tier');
+      return { metafield_id: `demo_mf_${stableHex(`${ownerId}:${ns}:${key}`)}`, owner_id: ownerId, namespace: ns, key, updated: true };
+    }
+    case 'shopify_graphql_request':
+      return { data: { demo: true }, ok: true };
+    case 'slack_post_message': {
+      const channel = strArg(args, 'channel', '#ops');
+      const text = strArg(args, 'text', '');
+      return { channel, ts: `1735689600.${stableHex(`${channel}:${text}`, 6)}`, ok: true };
+    }
+    case 'slack_list_channel_messages':
+      return {
+        messages: [{ ts: '1735689600.000100', user_id: 'U_DEMO', text: 'Demo channel message' }],
+      };
+    case 'stripe_get_payment_intent':
+      return {
+        payment_intent_id: strArg(args, 'payment_intent_id', 'pi_demo_001'),
+        amount_cents: 12900,
+        currency: 'USD',
+        status: 'succeeded',
+      };
+    case 'stripe_list_disputes':
+      return {
+        disputes: [{ dispute_id: 'dp_demo_001', charge_id: 'ch_demo_001', amount_cents: 25000, reason: 'fraudulent', status: 'needs_response' }],
+      };
+    case 'stripe_create_refund': {
+      const pi = strArg(args, 'payment_intent_id', 'pi_demo_001');
+      const amount = typeof args.amount_cents === 'number' ? Math.max(1, Math.trunc(args.amount_cents)) : 1000;
+      return { refund_id: `re_demo_${stableHex(`${pi}:${amount}`)}`, amount_cents: amount, status: 'succeeded' };
+    }
+    case 'stripe_get_customer':
+      return {
+        customer_id: strArg(args, 'customer_id', 'cus_demo_001'),
+        email: 'demo-customer@example.com',
+        name: 'Demo Customer',
+        currency: 'USD',
+        delinquent: false,
+      };
+    case 'klaviyo_get_profile': {
+      const id = strArg(args, 'profile_id', 'prof_demo_001');
+      return { profile_id: id, email: id.includes('@') ? id : 'demo-profile@example.com', subscribed: true };
+    }
+    case 'klaviyo_track_event':
+      return { accepted: true, event_id: strArg(args, 'event_id', 'evt_demo_001') };
+    case 'klaviyo_add_profile_to_list':
+      return { list_id: strArg(args, 'list_id', 'list_demo'), profile_id: strArg(args, 'profile_id', 'prof_demo_001'), added: true };
+    case 'gorgias_get_ticket':
+      return {
+        ticket_id: strArg(args, 'ticket_id', '1001'),
+        subject: 'Demo order inquiry',
+        status: 'open',
+        priority: 'normal',
+        customer_email: 'demo-buyer@example.com',
+      };
+    case 'gorgias_list_open_tickets':
+      return { tickets: [{ ticket_id: '1001', subject: 'Demo order inquiry', priority: 'normal' }] };
+    case 'gorgias_add_internal_note': {
+      const tid = strArg(args, 'ticket_id', '1001');
+      return { message_id: `msg_demo_${stableHex(`${tid}:${strArg(args, 'body', '')}`)}`, ticket_id: tid };
+    }
+    case 'gorgias_create_ticket': {
+      const subject = strArg(args, 'subject', 'Demo ticket');
+      return { ticket_id: `demo_${stableHex(subject, 6)}`, subject, status: 'open' };
+    }
+    case 'zendesk_list_tickets':
+      return { tickets: [{ ticket_id: '2001', subject: 'Demo Zendesk ticket', status: 'open', priority: 'normal' }] };
+    case 'zendesk_get_ticket':
+      return { ticket_id: strArg(args, 'ticket_id', '2001'), subject: 'Demo Zendesk ticket', status: 'open', priority: 'normal' };
+    case 'zendesk_update_ticket_tags':
+      return { ticket_id: strArg(args, 'ticket_id', '2001'), tags: strArrayArg(args, 'tags') };
+    case 'zendesk_create_ticket': {
+      const subject = strArg(args, 'subject', 'Demo Zendesk ticket');
+      return { ticket_id: `zd_demo_${stableHex(subject, 6)}`, subject, status: 'new' };
+    }
+    case 'zendesk_add_ticket_tag':
+      return { ticket_id: strArg(args, 'ticket_id', '2001'), tag: strArg(args, 'tag', 'demo'), applied: true };
+    case 'resend_send_email':
+      return { email_id: `re_email_demo_${stableHex(strArg(args, 'to', 'demo@example.com'))}`, queued: true };
+    case 'resend_get_email_status':
+      return { email_id: strArg(args, 'email_id', 're_email_demo_001'), status: 'delivered' };
+    default:
+      return undefined;
+  }
+}

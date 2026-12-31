@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage container build for Archway Flows (API, Studio, and Rust worker).
+# Multi-stage container build for Archway Flows (API, Studio, Rust worker, Commerce MCP, and Agent Worker).
 # Build a specific target with:
 #   docker build --target api -t archway-flows-api .
 #   docker build --target worker -t archway-flows-worker .
 #   docker build --target studio -t archway-flows-studio .
+#   docker build --target commerce-mcp -t archway-flows-commerce-mcp .
+#   docker build --target agent-worker -t archway-flows-agent-worker .
 
 FROM node:24-bookworm-slim AS ts-deps
 
@@ -15,6 +17,7 @@ COPY apps/api/package.json apps/api/package.json
 COPY apps/studio/package.json apps/studio/package.json
 COPY packages/agent-worker/package.json packages/agent-worker/package.json
 COPY packages/cli/package.json packages/cli/package.json
+COPY packages/commerce-mcp/package.json packages/commerce-mcp/package.json
 COPY packages/config/package.json packages/config/package.json
 COPY packages/db/package.json packages/db/package.json
 COPY packages/extensions/package.json packages/extensions/package.json
@@ -33,6 +36,7 @@ COPY apps/api/package.json apps/api/package.json
 COPY apps/studio/package.json apps/studio/package.json
 COPY packages/agent-worker/package.json packages/agent-worker/package.json
 COPY packages/cli/package.json packages/cli/package.json
+COPY packages/commerce-mcp/package.json packages/commerce-mcp/package.json
 COPY packages/config/package.json packages/config/package.json
 COPY packages/db/package.json packages/db/package.json
 COPY packages/extensions/package.json packages/extensions/package.json
@@ -168,3 +172,63 @@ USER flows
 WORKDIR /var/lib/archway-flows
 EXPOSE 7234
 ENTRYPOINT ["/usr/local/bin/flows-worker"]
+
+FROM ts-deps AS commerce-mcp-build
+
+COPY packages/config packages/config
+COPY packages/extensions packages/extensions
+COPY packages/commerce-mcp packages/commerce-mcp
+
+RUN pnpm --filter @archwayai/flows-config --filter @archwayai/flows-extensions --filter @archwayai/flows-commerce-mcp build
+
+FROM node:24-bookworm-slim AS commerce-mcp
+
+ENV NODE_ENV=production
+WORKDIR /app
+
+COPY --from=ts-prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=ts-prod-deps /app/node_modules ./node_modules
+COPY --from=commerce-mcp-build /app/packages/config/package.json ./packages/config/package.json
+COPY --from=commerce-mcp-build /app/packages/config/dist ./packages/config/dist
+COPY --from=ts-prod-deps /app/packages/config/node_modules ./packages/config/node_modules
+COPY --from=commerce-mcp-build /app/packages/extensions/package.json ./packages/extensions/package.json
+COPY --from=commerce-mcp-build /app/packages/extensions/dist ./packages/extensions/dist
+COPY --from=ts-prod-deps /app/packages/extensions/node_modules ./packages/extensions/node_modules
+COPY --from=commerce-mcp-build /app/packages/commerce-mcp/package.json ./packages/commerce-mcp/package.json
+COPY --from=commerce-mcp-build /app/packages/commerce-mcp/dist ./packages/commerce-mcp/dist
+COPY --from=ts-prod-deps /app/packages/commerce-mcp/node_modules ./packages/commerce-mcp/node_modules
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
+
+USER node
+EXPOSE 4105
+CMD ["node", "packages/commerce-mcp/dist/main.js"]
+
+FROM ts-deps AS agent-worker-build
+
+COPY packages/config packages/config
+COPY packages/extensions packages/extensions
+COPY packages/agent-worker packages/agent-worker
+
+RUN pnpm --filter @archwayai/flows-config --filter @archwayai/flows-extensions --filter @archwayai/flows-agent-worker build
+
+FROM node:24-bookworm-slim AS agent-worker
+
+ENV NODE_ENV=production
+WORKDIR /app
+
+COPY --from=ts-prod-deps /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=ts-prod-deps /app/node_modules ./node_modules
+COPY --from=agent-worker-build /app/packages/config/package.json ./packages/config/package.json
+COPY --from=agent-worker-build /app/packages/config/dist ./packages/config/dist
+COPY --from=ts-prod-deps /app/packages/config/node_modules ./packages/config/node_modules
+COPY --from=agent-worker-build /app/packages/extensions/package.json ./packages/extensions/package.json
+COPY --from=agent-worker-build /app/packages/extensions/dist ./packages/extensions/dist
+COPY --from=ts-prod-deps /app/packages/extensions/node_modules ./packages/extensions/node_modules
+COPY --from=agent-worker-build /app/packages/agent-worker/package.json ./packages/agent-worker/package.json
+COPY --from=agent-worker-build /app/packages/agent-worker/dist ./packages/agent-worker/dist
+COPY --from=ts-prod-deps /app/packages/agent-worker/node_modules ./packages/agent-worker/node_modules
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.txt ./
+
+USER node
+EXPOSE 4106
+CMD ["node", "packages/agent-worker/dist/main.js"]

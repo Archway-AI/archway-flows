@@ -10,7 +10,7 @@
     "id": "on_webhook",
     "type": "webhook",
     "webhookSecretRef": {
-      "$secretRef": "vault:webhooks/ops-sync-signing"
+      "$secretRef": "env:ARCHWAY_FLOWS_WH_OPS_SYNC_SIGNING"
     }
   },
   "nodes": [
@@ -44,7 +44,7 @@
       "url": "https://logistics.example.com/v1/warehouse",
       "headers": {
         "Authorization": {
-          "$secretRef": "vault:logistics/lookup-authorization"
+          "$secretRef": "connect:store-primary/logistics.lookup_authorization"
         },
         "X-Warehouse-Code": {
           "$expr": "steps.normalize.output.warehouse_code"

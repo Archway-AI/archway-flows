@@ -6,10 +6,13 @@ import { validateFlow } from '@archwayai/flows-kernel-wasm';
 import {
   SHOPIFY_BRIDGE_SIGNATURE_CONTEXT,
   SHOPIFY_RECIPE_CATALOG,
+  STANDALONE_SHOPIFY_RECIPE_CATALOG,
   createEstateExtensionRegistry,
   exportTop25ConnectTools,
   getShopifyRecipe,
+  getStandaloneShopifyRecipe,
   listShopifyRecipes,
+  listStandaloneShopifyRecipes,
   signShopifyFlowsBridgeRequest,
   verifyShopifyFlowsBridgeSignature,
 } from '../dist/index.js';
@@ -18,7 +21,6 @@ const CATEGORIES = new Set(['retention', 'reviews', 'orders', 'inventory', 'mark
 const toolPins = new Map<string, string>([
   ...Object.entries(createEstateExtensionRegistry().exportConnectToolDescriptors()).map(([name, d]) => [name, d.schemaHash] as [string, string]),
   ...exportTop25ConnectTools().map(t => [t.name, t.schemaHash] as [string, string]),
-  ['slack_postMessage', 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb'],
 ]);
 
 test('the curated Shopify catalog lists six unique, well-formed recipes', () => {
@@ -49,14 +51,79 @@ test('the curated Shopify catalog lists six unique, well-formed recipes', () => 
   assert.equal(getShopifyRecipe('Shopify-VIP'), undefined);
 });
 
-test('core Shopify recipes require no Slack workspace and approval still gates a hold', () => {
+test('core Shopify recipes require no Slack workspace, contain no vault refs, and approval still gates a hold', () => {
   for (const recipe of SHOPIFY_RECIPE_CATALOG.filter(item => item.requiredModules.length === 0)) {
-    assert.doesNotMatch(JSON.stringify(recipe.buildDefinition()), /slack_postMessage|notify_hold/);
+    assert.doesNotMatch(JSON.stringify(recipe.buildDefinition()), /slack_postMessage|slack_post_message|notify_hold|vault:/);
   }
   const hold = getShopifyRecipe('shopify-high-value-order-hold')!.buildDefinition();
   assert.deepEqual(hold.edges.filter(edge => edge.to === 'hold_fulfillment'), [
     { from: 'approve_hold', port: 'approved', to: 'hold_fulfillment' },
   ]);
+});
+
+test('standalone Shopify webhook recipes handle raw Shopify webhook payloads and normalized payloads cleanly', async () => {
+  assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 4);
+  assert.equal(listStandaloneShopifyRecipes().length, 4);
+  assert.equal(getStandaloneShopifyRecipe('unknown'), undefined);
+
+  for (const recipe of STANDALONE_SHOPIFY_RECIPE_CATALOG) {
+    const def = recipe.buildDefinition({ connectProfileSlug: 'acme-shop' });
+    assert.equal(def.tenant.connectProfileSlug, 'acme-shop');
+    assert.doesNotMatch(JSON.stringify(def), /slack_postMessage|vault:/);
+    assert.deepEqual(scanRawSecrets(def), [], recipe.slug);
+    const validation = validateFlowDefinition(def, { strict: true });
+    assert.deepEqual(validation.findings, [], recipe.slug);
+    assert.equal(validation.ok, true);
+    if (process.env.FLOWS_REQUIRE_WASM === '1') {
+      assert.deepEqual(await validateFlow(def), { valid: true, errors: [], warnings: [] }, recipe.slug);
+    }
+    for (const node of def.nodes) {
+      if (node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity') {
+        assert.equal(node.schemaHash, toolPins.get(String(node.tool)), `${recipe.slug}.${node.id}`);
+      }
+    }
+    const sim = await simulateFlowDryRun(def, { strictKernelExpr: true });
+    assert.equal(sim.ok, true, `${recipe.slug}: ${JSON.stringify(sim)}`);
+    assert.equal(sim.executedExternalWrites, 0);
+    assert.equal(sim.finalStatus, 'succeeded');
+  }
+
+  const vipTag = getStandaloneShopifyRecipe('shopify-webhook-vip-order-tag')!.buildDefinition();
+  const normalizeNode = vipTag.nodes.find(n => n.id === 'normalize_order') as unknown as { code: string };
+  const runNormalize = new Function('input', normalizeNode.code) as (input: { payload: unknown }) => Record<string, unknown>;
+  const rawShopifyPayload = {
+    id: 9912345678,
+    order_number: 5100,
+    total_price: '249.95',
+    currency: 'USD',
+    line_items: [{ sku: 'COAT-1', quantity: 2 }],
+  };
+  const goldNormalized = runNormalize({ payload: rawShopifyPayload });
+  assert.deepEqual(goldNormalized, {
+    order_id: '9912345678',
+    order_number: '5100',
+    total_cents: 24995,
+    currency: 'USD',
+    item_count: 2,
+  });
+  const rawShopifyGold = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: rawShopifyPayload,
+    pinData: { normalize_order: goldNormalized },
+  });
+  assert.equal(rawShopifyGold.ok, true);
+  assert.deepEqual(rawShopifyGold.steps.map(s => s.nodeId), ['normalize_order', 'spend_tier', 'tag_gold']);
+
+  const smallPayload = { order_id: 'ord_small', total_cents: 4500, currency: 'USD' };
+  const smallNormalized = runNormalize({ payload: smallPayload });
+  assert.equal(smallNormalized.total_cents, 4500);
+  const normalizedStandard = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: smallPayload,
+    pinData: { normalize_order: smallNormalized },
+  });
+  assert.equal(normalizedStandard.ok, true);
+  assert.deepEqual(normalizedStandard.steps.map(s => s.nodeId), ['normalize_order', 'spend_tier', 'tag_standard']);
 });
 
 test('every recipe builds a strictly valid, secret-free definition that dry-runs cleanly', async () => {

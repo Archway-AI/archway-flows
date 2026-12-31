@@ -129,6 +129,22 @@ importers:
         specifier: ^5.8.0
         version: 5.9.3
 
+  packages/commerce-mcp:
+    dependencies:
+      '@archwayai/flows-config':
+        specifier: workspace:*
+        version: link:../config
+      '@archwayai/flows-extensions':
+        specifier: workspace:*
+        version: link:../extensions
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
   packages/config:
     dependencies:
       zod:

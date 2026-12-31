@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FlowDefinition } from '@archwayai/flows-config';
+import { TOP25_STARTER_TEMPLATES } from './connectors/top25.js';
 import { getFlowTemplate } from './templates.js';
 
 export type ShopifyRecipeCategory = 'retention' | 'reviews' | 'orders' | 'inventory' | 'marketing';
@@ -29,6 +30,14 @@ function fromTemplate(templateSlug: string): () => FlowDefinition {
     const template = getFlowTemplate(templateSlug);
     if (!template) throw new Error(`Unknown flow template: ${templateSlug}`);
     return template.definition;
+  };
+}
+
+function fromConnectorStarter(starterSlug: string): () => FlowDefinition {
+  return () => {
+    const starter = TOP25_STARTER_TEMPLATES.find(entry => entry.slug === starterSlug);
+    if (!starter) throw new Error(`Unknown connector starter template: ${starterSlug}`);
+    return starter.definition;
   };
 }
 
@@ -113,6 +122,20 @@ const RECIPE_SOURCES: readonly RecipeSource[] = [
   },
 ];
 
+function rewriteConnectSecretRefs(value: unknown, fromProfile: string, toProfile: string): void {
+  if (!value || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) rewriteConnectSecretRefs(item, fromProfile, toProfile);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  const fromPrefix = `connect:${fromProfile}/`;
+  if (typeof record.$secretRef === 'string' && record.$secretRef.startsWith(fromPrefix)) {
+    record.$secretRef = `connect:${toProfile}/${record.$secretRef.slice(fromPrefix.length)}`;
+  }
+  for (const child of Object.values(record)) rewriteConnectSecretRefs(child, fromProfile, toProfile);
+}
+
 function toRecipe({ source, requiredModules, ...summary }: RecipeSource): ShopifyRecipe {
   return Object.freeze({
     ...summary,
@@ -124,13 +147,64 @@ function toRecipe({ source, requiredModules, ...summary }: RecipeSource): Shopif
       }
       const definition = structuredClone(source());
       definition.slug = summary.slug;
-      if (profile !== undefined) definition.tenant = { ...definition.tenant, connectProfileSlug: profile };
+      if (profile !== undefined) {
+        const prevProfile = definition.tenant?.connectProfileSlug;
+        definition.tenant = { ...definition.tenant, connectProfileSlug: profile };
+        if (typeof prevProfile === 'string' && prevProfile !== profile) {
+          rewriteConnectSecretRefs(definition, prevProfile, profile);
+        }
+      }
       return definition;
     },
   });
 }
 
 export const SHOPIFY_RECIPE_CATALOG: readonly ShopifyRecipe[] = Object.freeze(RECIPE_SOURCES.map(toRecipe));
+
+const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
+  {
+    slug: 'shopify-webhook-vip-order-tag',
+    title: 'Tag paid Shopify orders by spend tier',
+    summary: 'Accepts real Shopify orders/paid webhooks or normalized payloads and tags orders platinum ($500+), gold ($200+), or standard via shopify_add_order_tag.',
+    category: 'orders',
+    triggerLabel: 'Shopify orders/paid webhook',
+    estimatedMinutesSaved: 15,
+    requiredModules: [],
+    source: fromConnectorStarter('shopify-webhook-vip-order-tag'),
+  },
+  {
+    slug: 'shopify-webhook-high-value-hold-slack',
+    title: 'Hold high-value Shopify orders and notify Slack',
+    summary: 'Checks orders/create webhooks of $500+, fetches the order, gates fulfillment hold behind approval, and posts confirmation to Slack.',
+    category: 'orders',
+    triggerLabel: 'Shopify orders/create webhook',
+    estimatedMinutesSaved: 25,
+    requiredModules: [],
+    source: fromConnectorStarter('shopify-webhook-high-value-hold-slack'),
+  },
+  {
+    slug: 'shopify-webhook-customer-vip-klaviyo',
+    title: 'Tag repeat VIP customers and sync to Klaviyo',
+    summary: 'Inspects customer order count on orders/paid webhooks, applies Shopify VIP customer tags, tracks a Klaviyo event, and notifies Slack.',
+    category: 'marketing',
+    triggerLabel: 'Shopify orders/paid webhook',
+    estimatedMinutesSaved: 20,
+    requiredModules: [],
+    source: fromConnectorStarter('shopify-webhook-customer-vip-klaviyo'),
+  },
+  {
+    slug: 'shopify-webhook-order-cancel-triage',
+    title: 'Open a Gorgias ticket and alert Slack when an order cancels',
+    summary: 'Normalizes Shopify orders/cancelled webhooks, creates a Gorgias support ticket, and escalates to Slack.',
+    category: 'orders',
+    triggerLabel: 'Shopify orders/cancelled webhook',
+    estimatedMinutesSaved: 20,
+    requiredModules: [],
+    source: fromConnectorStarter('shopify-webhook-order-cancel-triage'),
+  },
+];
+
+export const STANDALONE_SHOPIFY_RECIPE_CATALOG: readonly ShopifyRecipe[] = Object.freeze(STANDALONE_RECIPE_SOURCES.map(toRecipe));
 
 function summarize({ slug, title, summary, category, triggerLabel, estimatedMinutesSaved, requiredModules }: ShopifyRecipe): ShopifyRecipeSummary {
   return { slug, title, summary, category, triggerLabel, estimatedMinutesSaved, requiredModules: [...requiredModules] };
@@ -143,6 +217,15 @@ export function listShopifyRecipes(): ShopifyRecipeSummary[] {
 export function getShopifyRecipe(slug: string): ShopifyRecipe | undefined {
   if (!SHOPIFY_RECIPE_SLUG_RE.test(slug)) return undefined;
   return SHOPIFY_RECIPE_CATALOG.find(recipe => recipe.slug === slug);
+}
+
+export function listStandaloneShopifyRecipes(): ShopifyRecipeSummary[] {
+  return STANDALONE_SHOPIFY_RECIPE_CATALOG.map(summarize);
+}
+
+export function getStandaloneShopifyRecipe(slug: string): ShopifyRecipe | undefined {
+  if (!SHOPIFY_RECIPE_SLUG_RE.test(slug)) return undefined;
+  return STANDALONE_SHOPIFY_RECIPE_CATALOG.find(recipe => recipe.slug === slug);
 }
 
 export const SHOPIFY_BRIDGE_SIGNATURE_CONTEXT = 'shopify-flows-bridge-v1';

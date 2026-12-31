@@ -7,16 +7,29 @@ import {
 } from '@archwayai/flows-config';
 import { toolDigest, validateFlow, validateFlowWithSchemas } from '@archwayai/flows-kernel-wasm';
 import {
-  createEstateExtensionRegistry, CROSS_ESTATE_FLOW_TEMPLATES, ESTATE_EXTENSION_MANIFESTS, ExtensionRegistry,
-  FLOW_TEMPLATES, getFlowTemplate, isObject, listFlowTemplates, matchesJsonSchema, validateFlowExtensionManifest,
-  validateJsonSchema, type JsonSchema,
+  createEstateExtensionRegistry, CROSS_ESTATE_FLOW_TEMPLATES, ESTATE_EXTENSION_MANIFESTS, exportTop25ConnectTools,
+  ExtensionRegistry, FLOW_TEMPLATES, getFlowTemplate, isObject, listFlowTemplates, matchesJsonSchema,
+  validateFlowExtensionManifest, validateJsonSchema, type JsonSchema,
 } from '../dist/index.js';
 
 const registry = createEstateExtensionRegistry();
 const tools = registry.exportConnectToolDescriptors();
-const schemas = registry.exportKernelToolSchemas();
+const top25Tools = new Map(exportTop25ConnectTools().map(tool => [tool.name, tool]));
+const schemas = {
+  ...registry.exportKernelToolSchemas(),
+  ...Object.fromEntries(exportTop25ConnectTools().map(tool => [
+    tool.name,
+    {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      outputSchema: tool.outputSchema,
+      annotations: tool.annotations,
+    },
+  ])),
+};
 const ALL_TEMPLATES = [...FLOW_TEMPLATES, ...CROSS_ESTATE_FLOW_TEMPLATES];
-const slackHash = 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb';
+const slackDescriptor = top25Tools.get('slack_post_message')!;
 
 test('all seven estate manifests validate and register together without collisions', () => {
   const extensions = new ExtensionRegistry();
@@ -41,7 +54,7 @@ test('first-party registry pins match Rust tool digests, including agent and app
 
 const routes: Record<string, string[]> = {
   'commerce-high-value-order-hold': [
-    'order_created', 'commerce_get_order', 'approval', 'commerce_hold_fulfillment', 'slack_postMessage',
+    'order_created', 'commerce_get_order', 'approval', 'commerce_hold_fulfillment', 'slack_post_message',
   ],
   'commerce-inventory-low-restock': ['inventory_low', 'commerce_get_locations', 'branch', 'POST'],
   'commerce-vip-tier-tag': ['order_paid', 'switch', 'commerce_add_order_tag'],
@@ -56,25 +69,25 @@ const routes: Record<string, string[]> = {
     'subscriptions_apply_retention_offer', 'helpdesk_tag_ticket',
   ],
   'reviews-negative-sla-alert': [
-    'review_published', 'reviews_get_product_summary', 'helpdesk_add_internal_note', 'slack_postMessage',
+    'review_published', 'reviews_get_product_summary', 'helpdesk_add_internal_note', 'slack_post_message',
   ],
   'reviews-moderation-approval': [
     'moderation_flagged_day_3', 'reviews_get_review', 'branch', 'approval', 'reviews_hide_review',
   ],
   'campaigns-deliverability-circuit-breaker': [
-    'deliverability_alert', 'campaigns_get_campaign', 'branch', 'approval', 'campaigns_pause_campaign', 'slack_postMessage',
+    'deliverability_alert', 'campaigns_get_campaign', 'branch', 'approval', 'campaigns_pause_campaign', 'slack_post_message',
   ],
   'convert-guardrail-auto-pause': [
-    'guardrail_breached', 'convert_get_experiment', 'branch', 'approval', 'convert_pause_experiment', 'slack_postMessage',
+    'guardrail_breached', 'convert_get_experiment', 'branch', 'approval', 'convert_pause_experiment', 'slack_post_message',
   ],
   'helpdesk-vip-ai-triage': [
     'ticket_created', 'helpdesk_get_customer_history', 'agent', 'helpdesk_add_internal_note',
     'helpdesk_tag_ticket', 'helpdesk_assign_queue',
   ],
   'ops-webhook-sync-enrichment': ['webhook', 'transform', 'branch', 'GET', 'respond_to_webhook'],
-  'crm-inbound-lead-routing': ['webhook', 'crm_route_inbound_lead', 'slack_postMessage', 'respond_to_webhook'],
+  'crm-inbound-lead-routing': ['webhook', 'crm_route_inbound_lead', 'slack_post_message', 'respond_to_webhook'],
   'crm-b2b-deal-to-quote': ['crm_deal_stage_changed', 'crm_get_deal', 'branch', 'approval', 'crm_issue_quote'],
-  'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_postMessage'],
+  'crm-renewal-risk-escalation': ['billing_attempt_failed', 'crm_create_task', 'slack_post_message'],
   'estate-vip-churn-rescue': [
     'cancellation_requested', 'subscriptions_get_contract_health', 'crm_get_account_health', 'compare_datasets', 'compare_datasets', 'code', 'branch',
     'code', 'helpdesk_create_ticket', 'code', 'branch', 'crm_create_task', 'campaigns_pause_profile_promotions', 'code', 'branch',
@@ -176,13 +189,16 @@ function checkTools(flow: FlowDefinition) {
     }
     if (node.type === 'http_request') {
       assert.ok(isObject(node.headers) && isObject(node.headers.Authorization));
-      assert.ok(node.headers.Authorization.$secretRef);
+      const secretRef = node.headers.Authorization.$secretRef;
+      assert.ok(typeof secretRef === 'string' && (secretRef.startsWith('connect:') || secretRef.startsWith('env:')), `${flow.slug}.${node.id} secretRef must use connect: or env:`);
       if (node.method === 'GET') assert.equal(node.sideEffects, 'none');
     }
     if (!['connect_tool', 'query', 'refresh_entity'].includes(node.type)) continue;
     assert.ok(typeof node.tool === 'string');
-    if (node.tool === 'slack_postMessage') {
-      assert.equal(node.schemaHash, slackHash);
+    assert.notEqual(node.tool, 'slack_postMessage', `${flow.slug}.${node.id} must not use legacy slack_postMessage`);
+    if (node.tool === 'slack_post_message') {
+      assert.equal(node.schemaHash, slackDescriptor.schemaHash);
+      assert.equal(node.sideEffects, slackDescriptor.sideEffects);
       continue;
     }
     const descriptor = tools[node.tool];
@@ -314,12 +330,13 @@ for (const { slug, definition: flow } of ALL_TEMPLATES) {
       await checkApproval(flow, approval);
     }
     if (slug === 'ops-webhook-sync-enrichment') {
-      assert.deepEqual(flow.trigger.webhookSecretRef, { $secretRef: 'vault:webhooks/ops-sync-signing' });
+      assert.deepEqual(flow.trigger.webhookSecretRef, { $secretRef: 'env:ARCHWAY_FLOWS_WH_OPS_SYNC_SIGNING' });
       assert.deepEqual(run.webhookResponse, {
         status: 200, headers: { 'Content-Type': 'application/json' },
         body: { request_id: 'req_8402', warehouse_code: 'PDX', region: 'US-West' },
       });
     }
+    assert.doesNotMatch(JSON.stringify(flow), /vault:|slack_postMessage/, `${slug} must not reference vault: or slack_postMessage`);
   });
 }
 
