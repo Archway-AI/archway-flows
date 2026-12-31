@@ -1,6 +1,25 @@
 # Archway Flows
 
-Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. It runs on Temporal (MIT), Rust (`temporalio-sdk`, `wasmi`, and `rmcp`), Postgres 18 (`FORCE ROW LEVEL SECURITY`), Archway Connections, Archway Connect, and Archway Action Ledger.
+Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. Build and simulate workflows locally. The self-hosted runtime uses Temporal, Rust and Postgres 18. Workflows can use Archway Connections for events, Archway Connect for tools and Archway Action Ledger for approvals.
+
+## Simulate your first order review
+
+Try the [order review workflow](examples/commerce-order-review.flow.json) from the repository root with Node.js 24+ and pnpm 10+. The demo runs locally without Docker, API keys or an Archway account.
+
+```sh
+pnpm --filter '@archwayai/flows-cli...' install --frozen-lockfile --ignore-scripts
+pnpm demo
+```
+
+The [sample order](examples/triggers/pre-order.json) contains a pre-order item. Follow the four steps in the JSON trace. The order matches the review rule. The simulator previews the lookup, assumes approval and shows the note it would write for `demo-1042`. Look for `"finalStatus": "succeeded"` and `"executedExternalWrites": 0`.
+
+To see the other path, run the CLI without a trigger payload. The branch returns `false` and the simulation ends after one step.
+
+```sh
+node packages/cli/dist/index.js test examples/commerce-order-review.flow.json --dry-run
+```
+
+For the full editor and worker, follow the [self-host quickstart](#turnkey-self-host-quickstart).
 
 ## Architecture, Operations, and Migration Docs
 
@@ -50,6 +69,8 @@ cp .env.example .env
 docker compose -f compose.quickstart.yml up --build
 ```
 
+All ports bind to `127.0.0.1` by default (`4101` for `flows-api`, `4102` for `flows-studio`, `7233` for Temporal, `8233` for Temporal UI, and `5439` for Postgres 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
+
 See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the open cold and warm startup measurements.
 
 For single-host Linux systemd production deployments with atomic nightly Postgres and blob backups (supporting optional `age` encryption), see [deploy/single-host/README.md](deploy/single-host/README.md).
@@ -91,20 +112,6 @@ With none of these configured, `cf-connecting-ip`, `x-real-ip` and `x-forwarded-
 | Cloudflare (proxied) | `cf-connecting-ip`, only when the origin accepts connections from Cloudflare alone |
 | DigitalOcean App Platform | `do-connecting-ip` (it carries the client address; `X-Forwarded-For` reflects the ingress server) |
 | Nginx or Caddy reverse proxy | `x-real-ip`, only when the proxy sets it from `$remote_addr` |
-
-## Self-Hosted Quickstart
-
-Run Postgres 18 (`FORCE ROW LEVEL SECURITY`), Temporal, the API, the Rust worker, and Flows Studio locally with `compose.quickstart.yml`:
-
-```sh
-cp .env.example .env
-# Populate required hex secrets in .env (for example with `openssl rand -hex 24`)
-docker compose -f compose.quickstart.yml up --build
-```
-
-See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the startup measurement procedure.
-
-All ports bind to `127.0.0.1` by default (`4101` for `flows-api`, `4102` for `flows-studio`, `7233` for Temporal, `8233` for Temporal UI, and `5439` for Postgres 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
 
 ## Authoring, Triggers, and Importers
 
