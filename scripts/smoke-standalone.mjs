@@ -5,8 +5,7 @@ import { randomUUID } from 'node:crypto';
 
 const token = process.env.ARCHWAY_FLOWS_TOKEN;
 assert.ok(token, 'Set ARCHWAY_FLOWS_TOKEN for the isolated test stack');
-const mcpToken = process.env.COMMERCE_MCP_TOKEN || process.env.ARCHWAY_CONNECT_TOKEN || process.env.ARCHWAY_FLOWS_BRIDGE_SECRET;
-assert.ok(mcpToken, 'Set COMMERCE_MCP_TOKEN, ARCHWAY_CONNECT_TOKEN, or ARCHWAY_FLOWS_BRIDGE_SECRET');
+const mcpToken = process.env.COMMERCE_MCP_TOKEN || process.env.ARCHWAY_CONNECT_TOKEN || 'dev-local-commerce-mcp-token-0000';
 
 const root = `http://127.0.0.1:${Number(process.env.FLOWS_API_PORT ?? 4101)}`;
 const mcpRoot = `http://127.0.0.1:${Number(process.env.COMMERCE_MCP_PORT ?? 4105)}`;
