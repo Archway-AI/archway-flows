@@ -696,6 +696,9 @@ pub struct HttpAgentExecutor {
 }
 
 fn is_private_agent_http_host(host: &str) -> bool {
+    const AWS_IPV6_METADATA: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
     if matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
         return true;
     }
@@ -703,17 +706,33 @@ fn is_private_agent_http_host(host: &str) -> bool {
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => {
-                // Reject cloud metadata addresses even when private agent HTTP is enabled.
                 if v4.octets()[0] == 169 && v4.octets()[1] == 254 {
                     return false;
                 }
                 v4.is_loopback() || v4.is_private()
             }
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
+            std::net::IpAddr::V6(v6) => {
+                if v6 == AWS_IPV6_METADATA || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    return false;
+                }
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            }
         };
     }
-    // Docker Compose / cluster service names (single-label hostnames) and private local suffixes.
     let lower = host.to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    if matches!(
+        normalized,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || normalized.starts_with("metadata.")
+    {
+        return false;
+    }
+    // Docker Compose / cluster service names (single-label hostnames) and private local suffixes.
     let is_single_label = !lower.is_empty()
         && !lower.contains('.')
         && lower
@@ -1221,6 +1240,15 @@ mod tests {
         for blocked in [
             "http://169.254.169.254:80",
             "http://[fe80::1]:4103",
+            "http://[fd00:ec2::254]/",
+            "http://metadata/",
+            "http://metadata./",
+            "http://metadata.google.internal/",
+            "http://metadata.google.internal./",
+            "http://metadata.goog/",
+            "http://metadata.internal/",
+            "http://instance-data/",
+            "http://instance-data.ec2.internal/",
             "http://agent.example:4103",
         ] {
             assert!(

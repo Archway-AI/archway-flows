@@ -673,7 +673,7 @@ mod tests {
     use crate::activities::{
         formats::crc32,
         outbound_testkit::{
-            Mock, Reply, Seen, expect_code, flow_activities, mock, strict_activities,
+            API_KEY, Mock, Reply, Seen, expect_code, flow_activities, mock, strict_activities,
         },
     };
     use axum::http::StatusCode;
@@ -1184,6 +1184,62 @@ mod tests {
             fetch.url = Some(server.url("/x"));
             expect_code(run(&a, fetch).await, code, permanent);
         }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_strips_authorization_on_cross_origin_redirect() {
+        let target = mock(bytes_reply(
+            "application/octet-stream",
+            b"redirected-payload".to_vec(),
+        ))
+        .await;
+        let target_url = format!("http://cdn.example:{}/asset.bin", target.addr.port());
+        let redirect: Reply = Arc::new(move |_: &Seen| {
+            (
+                StatusCode::FOUND,
+                vec![("location", target_url.clone())],
+                Vec::new(),
+            )
+        });
+        let origin = mock(redirect).await;
+        let a = flow_activities(&[origin.addr, target.addr], None);
+
+        let mut fetch = input("blob_fetch", None, json!({}));
+        fetch.url = Some(format!(
+            "http://origin.example:{}/download",
+            origin.addr.port()
+        ));
+        fetch.credential_ref = Some("connect:primary/download".into());
+
+        let fetched = run(&a, fetch).await.unwrap();
+        let (reference, _) = blob_ref_from_value("org", &fetched).unwrap();
+        let bytes = a.blob_store.get("org", &reference).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"redirected-payload");
+
+        let origin_requests = origin.requests();
+        assert_eq!(origin_requests.len(), 1);
+        assert_eq!(
+            origin_requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("Bearer {API_KEY}")).as_deref()
+        );
+
+        let target_requests = target.requests();
+        assert_eq!(target_requests.len(), 1);
+        assert!(target_requests[0].headers.get("authorization").is_none());
+        assert_eq!(
+            target_requests[0]
+                .headers
+                .get("accept")
+                .and_then(|value| value.to_str().ok()),
+            Some("*/*")
+        );
+        for value in target_requests[0].headers.values() {
+            assert!(!value.to_str().unwrap_or_default().contains(API_KEY));
+        }
+        assert!(!fetched.to_string().contains(API_KEY));
     }
 
     async fn put_target() -> (Mock, FlowActivities) {
