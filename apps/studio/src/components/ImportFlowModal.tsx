@@ -73,6 +73,7 @@ function stepList(steps: readonly ImportAccountStep[]): string {
 
 function AccountRow({
   row,
+  placeholderIds,
   baseId,
   index,
   accountsState,
@@ -81,6 +82,7 @@ function AccountRow({
   onChooseAccount,
 }: {
   row: ImportAccountRow;
+  placeholderIds: ReadonlySet<string>;
   baseId: string;
   index: number;
   accountsState: ConnectedAccountsState;
@@ -90,6 +92,7 @@ function AccountRow({
 }) {
   const selectId = `${baseId}-account-${index}`;
   const { need } = row;
+  const placeholders = need.steps.filter(step => placeholderIds.has(step.nodeId));
   const options = row.fits.length > 0 ? row.fits : row.others;
   const chosenAccountObj = accountsState.phase === 'ok' && row.chosen !== ''
     ? accountsState.accounts.find(a => a.profileSlug === row.chosen)
@@ -114,6 +117,13 @@ function AccountRow({
         <span>{need.serviceLabel}</span>
         <span className="studio-sr-only">{`Used by ${stepList(need.steps)}`}</span>
       </div>
+      {placeholders.length > 0 && (
+        <p className="studio-muted [overflow-wrap:anywhere]">
+          {placeholders.length === 1
+            ? `“${stepList(placeholders)}” is a placeholder. Choosing an account won’t make it run. Replace or remove it before publishing.`
+            : `${stepList(placeholders)} are placeholders. Choosing an account won’t make them run. Replace or remove them before publishing.`}
+        </p>
+      )}
       {accountsState.phase === 'ok' && (
         <label className="studio-field" data-unassigned={!row.chosen} htmlFor={selectId}>
           <span className="studio-sr-only">
@@ -228,6 +238,7 @@ function CredentialFields({ developerRows, onDeveloperChange, disabled }: {
 export function CredentialMappingChecklist({
   rows,
   otherNeeds = [],
+  placeholderWarnings = [],
   developerRows,
   accountsState,
   connectionsHref = '/settings',
@@ -240,6 +251,7 @@ export function CredentialMappingChecklist({
 }: {
   rows: readonly ImportAccountRow[];
   otherNeeds?: readonly ImportAccountNeed[];
+  placeholderWarnings?: readonly ImportPlaceholderWarning[];
   developerRows: readonly CredentialMappingRowState[];
   accountsState: ConnectedAccountsState;
   connectionsHref?: string;
@@ -251,6 +263,7 @@ export function CredentialMappingChecklist({
   onCheckAgain?: () => void;
 }) {
   const baseId = useId();
+  const placeholderIds = new Set(placeholderWarnings.map(warning => warning.nodeId));
   const chosenCount = rows.filter(row => row.chosen !== '').length;
   const signInCount = rows.filter(row => row.needsSignIn).length;
   const unusedNeeds = otherNeeds.filter(need => need.kind === 'unused');
@@ -291,6 +304,7 @@ export function CredentialMappingChecklist({
           {rows.map((row, index) => (
             <AccountRow
               key={row.need.key}
+              placeholderIds={placeholderIds}
               row={row}
               baseId={baseId}
               index={index}
@@ -1170,6 +1184,7 @@ export function ImportFlowModal({
                   <CredentialMappingChecklist
                     rows={accountState.rows}
                     otherNeeds={accountState.otherNeeds}
+                    placeholderWarnings={preview.placeholderWarnings}
                     developerRows={[]}
                     accountsState={accountsState}
                     connectionsHref={buildConnectionsHref(connectConsoleUrl)}

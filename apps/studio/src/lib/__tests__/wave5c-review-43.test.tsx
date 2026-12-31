@@ -80,6 +80,43 @@ describe('Review 43 imports: accounts', () => {
     mapping('b', 'zendeskApi', 'Support Zendesk', 'zendesk', { resolved: true }),
   ];
 
+  it('keeps placeholder repair separate from account and trigger setup', () => {
+    const mappings = [
+      mapping('notice', 'slackApi', 'Alerts', 'slack'),
+      mapping('lookup', 'slackApi', 'Alerts', 'slack'),
+      mapping('start', 'webhookAuth', 'Trigger', 'shopify'),
+    ];
+    const render = (accounts: ConnectedAccount[], placeholderId = 'node_notice') => {
+      const drafts = seedImportAccountDrafts(mappings, accounts, undefined, 'node_start');
+      const state = resolveImportAccounts(mappings, accounts, drafts, 'node_start');
+      return renderToStaticMarkup(
+        <CredentialMappingChecklist
+          rows={state.rows}
+          developerRows={[]}
+          placeholderWarnings={[{ nodeId: placeholderId, title: 'Step notice', message: 'Not translated' }]}
+          triggerSignInExcluded={state.triggerSignInExcluded}
+          accountsState={{ phase: 'ok', accounts }}
+          onChooseAccount={noop}
+          onDeveloperChange={noop}
+        />,
+      );
+    };
+
+    const missing = render([]);
+    expect(missing).toContain('“Step notice” is a placeholder');
+    expect(render([], 'node_unrelated')).not.toContain('is a placeholder');
+    expect(missing).toContain('Connect Slack');
+    expect(missing).toContain('2 steps still need an account');
+    expect(missing).toContain('sign-in is not brought in');
+    const connected = render([account('slack', 'Slack')]);
+    expect(connected).toContain('Connected');
+    expect(connected).toContain('Choosing an account won’t make it run');
+    expect(connected).not.toContain('still need an account');
+    const expired = render([account('slack', 'Slack', { status: 'unauthorized' })]);
+    expect(expired).toContain('Sign in again in Connections');
+    expect(expired).toContain('Replace or remove it before publishing');
+  });
+
   it('gives every credential its own row and never joins two services', () => {
     const needs = groupImportAccountNeeds(two);
     expect(needs.map(need => need.serviceLabel)).toEqual(['Klaviyo', 'Zendesk']);
