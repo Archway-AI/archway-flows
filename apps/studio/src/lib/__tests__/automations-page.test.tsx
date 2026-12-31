@@ -22,6 +22,19 @@ describe('one automation in the list', () => {
     expect(cells({})[3]).toBe('—');
   });
 
+  it('shows unaddressed automations without linking back to the list', () => {
+    const html = renderToStaticMarkup(<AutomationTable rows={[
+      { slug: '', title: 'Lost', status: 'draft' },
+      { slug: '', title: 'Other', status: 'draft' },
+      { slug: 'good', title: 'Good', status: 'active' },
+    ]} />);
+    expect(html).toContain('Lost');
+    expect(html).toContain('Other');
+    expect(html.match(/<a\s/g)).toHaveLength(1);
+    expect(html).toContain('Link unavailable');
+    expect(html).toContain('href="/flows/good"');
+  });
+
   it('keeps the meaning of a table for a screen reader', () => {
     const html = renderToStaticMarkup(<AutomationTable rows={[{ slug: 'held', title: 'Hold', status: 'active' }]} />);
     for (const [tag, count] of [['table', 1], ['thead', 1], ['tbody', 1], ['tr', 2], ['th', 4], ['td', 4]] as const) {

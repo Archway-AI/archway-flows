@@ -45,7 +45,7 @@ export function studioSearch(source: StudioDataSource, create: boolean, visit: (
     const [automations, history, catalog] = await Promise.allSettled([
       lists.flows(), lists.runs(), lists.extensions(),
     ]);
-    const flows = automations.status === 'fulfilled' ? automations.value : [];
+    const flows = automations.status === 'fulfilled' ? automations.value.filter(flow => flow.slug) : [];
     const runs = history.status === 'fulfilled' ? history.value.slice(0, 50) : [];
     const names = new Map(flows.map(flow => [flow.slug, flow.title]));
     const matches = (value?: string) => value?.toLowerCase().includes(term);

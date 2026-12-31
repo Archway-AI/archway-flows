@@ -28,7 +28,7 @@ export function SubflowFields({ node, detailsTarget, parent, dataSource, disable
     let active = true;
     setFlows(undefined);
     dataSource.listFlowSummaries().then(rows => {
-      if (active) setFlows(rows.filter(row => row.slug !== parent));
+      if (active) setFlows(rows.filter(row => row.slug && row.slug !== parent));
     }).catch(() => { if (active) setFlows(null); });
     return () => { active = false; };
   }, [custom, dataSource, parent, retry]);

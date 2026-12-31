@@ -100,18 +100,27 @@ interface FlowsAppFrameProps {
   children: ReactNode;
 }
 
-export function FlowsAppFrame(props: FlowsAppFrameProps) {
-  const scope = props.initialContext.replayScope ?? 'local';
-  return <SessionFrame key={`${props.apiEnabled ? 'api' : 'offline'}:${scope}`} {...props} />;
+// Next retains the layout across pages. Keep its scoped clients, never its account UI.
+interface RetainedSession {
+  scope: string;
+  session: ReturnType<typeof createStudioSession>;
+  contextChanged: boolean;
+  workspace: ReturnType<typeof useWorkspaceState>;
 }
 
-function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsAppFrameProps) {
-  const [contextChanged, setContextChanged] = useState(false);
-  const [session] = useState(() => createStudioSession(apiEnabled, initialContext, setContextChanged));
-  const pathname = usePathname() || '/';
-  const signOutFormRef = useRef<HTMLFormElement>(null);
+const RetainedSessionContext = createContext<RetainedSession | null>(null);
+
+function sessionScope({ apiEnabled, initialContext }: FlowsAppFrameProps) {
+  return JSON.stringify([Boolean(apiEnabled), initialContext.orgId, initialContext.replayScope]);
+}
+
+export function StudioSessionBoundary(props: FlowsAppFrameProps) {
+  const scope = sessionScope(props);
+  return <SessionOwner key={scope} scope={scope} {...props} />;
+}
+
+function useWorkspaceState(session: ReturnType<typeof createStudioSession>) {
   const [mode, setMode] = useState<'light' | 'dark'>('light');
-  const [pageHeader, setPageHeaderState] = useState<FlowsPageHeaderOverride | null>(null);
 
   const [theme, setTheme] = useState<'light' | 'dark' | 'auto'>('light');
   useEffect(() => {
@@ -137,6 +146,33 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
     return () => system?.removeEventListener?.('change', apply);
   }, [theme]);
 
+  const lists = useMemo(() => searchLists(session.dataSource), [session]);
+  const [recent, setRecent] = useState<{ label: string; href: string }[]>([]);
+  return useMemo(() => ({ theme, setTheme, mode, recent, setRecent, lists }), [theme, mode, recent, lists]);
+}
+
+function SessionOwner({ apiEnabled = false, initialContext, children, scope }: FlowsAppFrameProps & { scope: string }) {
+  const [contextChanged, setContextChanged] = useState(false);
+  const [session] = useState(() => createStudioSession(apiEnabled, initialContext, setContextChanged));
+  const workspace = useWorkspaceState(session);
+  const value = useMemo(() => ({ scope, session, contextChanged, workspace }), [scope, session, contextChanged, workspace]);
+  return <RetainedSessionContext.Provider value={value}>{children}</RetainedSessionContext.Provider>;
+}
+
+export function FlowsAppFrame(props: FlowsAppFrameProps) {
+  const retained = useContext(RetainedSessionContext);
+  const scope = sessionScope(props);
+  const page = <SessionFrame key={scope} {...props} />;
+  if (retained?.scope === scope) return page;
+  return <StudioSessionBoundary {...props}>{page}</StudioSessionBoundary>;
+}
+
+function SessionFrame({ initialContext, children }: FlowsAppFrameProps) {
+  const { session, contextChanged, workspace } = useContext(RetainedSessionContext)!;
+  const { theme, setTheme, mode, recent, setRecent, lists } = workspace;
+  const pathname = usePathname() || '/';
+  const signOutFormRef = useRef<HTMLFormElement>(null);
+  const [pageHeader, setPageHeaderState] = useState<FlowsPageHeaderOverride | null>(null);
   const setPageHeader = useCallback((override: FlowsPageHeaderOverride | null) => {
     setPageHeaderState(override);
   }, []);
@@ -144,7 +180,6 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
   const { appName, consoleConfigured, consoleState, signedIn } = initialContext;
   const defaults = defaultPageMeta(pathname, appName);
 
-  const lists = useMemo(() => searchLists(session.dataSource), [session]);
   const [attention, setAttention] = useState<number | null>();
   useEffect(() => {
     if (consoleConfigured && !signedIn) return;
@@ -203,13 +238,12 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
 
   const router = useRouter();
   const requestLeave = pageHeader?.requestLeave;
-  const [recent, setRecent] = useState<{ label: string; href: string }[]>([]);
   const automation = pageHeader?.automation;
   useEffect(() => {
     if (!automation) return;
     setRecent(previous => previous[0]?.href === automation.href && previous[0].label === automation.label
       ? previous : [automation, ...previous.filter(item => item.href !== automation.href)].slice(0, 3));
-  }, [automation]);
+  }, [automation, setRecent]);
   const search = useMemo(() => ({
     label: `Search ${appName}`,
     showScope: true,
@@ -257,7 +291,7 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
       name: initialContext.accountName ?? (consoleConfigured ? 'Not signed in' : 'Standalone'),
       items,
     };
-  }, [consoleConfigured, initialContext.accountName, initialContext.accountEmail, theme, pathname, signedIn, pageHeader?.showShortcuts, requestLeave]);
+  }, [consoleConfigured, initialContext.accountName, initialContext.accountEmail, theme, setTheme, pathname, signedIn, pageHeader?.showShortcuts, requestLeave]);
 
   const contextValue: FlowsFrameContextValue = useMemo(
     () => ({

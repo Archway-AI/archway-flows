@@ -1,3 +1,4 @@
+import { FlowsAppFrame } from '../../../components/FlowsAppFrame';
 import { ConsoleSignInGate } from '../../_components/ConsoleSignInGate';
 import { AppStepsPage } from '../../_components/AppStepsPage';
 import { studioReturnPath, type StudioSearchParams } from '../../../lib/studio-return';
@@ -13,5 +14,9 @@ export default async function Page({ searchParams }: { searchParams: Promise<Stu
     return <ConsoleSignInGate frame={frame} returnTo={returnTo} />;
   }
   const { apiEnabled } = readStudioRuntimeConfig();
-  return <AppStepsPage apiEnabled={apiEnabled} />;
+  return (
+    <FlowsAppFrame initialContext={frame} apiEnabled={apiEnabled}>
+      <AppStepsPage apiEnabled={apiEnabled} />
+    </FlowsAppFrame>
+  );
 }

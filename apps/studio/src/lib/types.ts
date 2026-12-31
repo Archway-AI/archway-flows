@@ -198,7 +198,8 @@ export interface StudioDataSource {
   /** Standalone publication rejects drafts using unavailable optional steps. */
   readonly blocksUnavailableOptionalSteps?: boolean;
   listFlowSummaries(): Promise<StudioFlowSummary[]>;
-  listFlows(): Promise<StudioFlow[]>;
+  /** Supply rows already read in this visit to limit draft lookups outside the export. */
+  listFlows(summaries?: readonly StudioFlowSummary[]): Promise<StudioFlow[]>;
   getFlow(slug: string): Promise<StudioFlow>;
   getServerPinData?(slug: string): Promise<Record<string, unknown>>;
   getLoadedVersionId?(slug: string): string | undefined;

@@ -1,5 +1,5 @@
 import { LonePage } from '@archwayai/ui/ui';
-import { ConsoleSignInGate } from '../../_components/ConsoleSignInGate';
+import { ConsoleSignInGate, ConsoleSignInPrompt, entryPanel, entryPrimary } from '../../_components/ConsoleSignInGate';
 import { isStudioSelection } from '../../../lib/studio-return';
 import { readServerFrameContext } from '../../../lib/server-frame';
 
@@ -21,17 +21,33 @@ export default async function SignInPage({
 }) {
   const params = await searchParams;
   const ctx = await readServerFrameContext();
+
+  const plainVisit = ctx.consoleConfigured && Object.keys(params).length === 0;
+  if (plainVisit && ctx.authUnavailable) return <ConsoleSignInGate frame={ctx} returnTo="/" />;
+  if (plainVisit && ctx.signedIn) {
+    return (
+      <LonePage>
+        <section className={entryPanel} aria-labelledby="signed-in-title">
+          <h1 id="signed-in-title" className="text-2xl font-semibold tracking-tight">You’re signed in</h1>
+          <a className={entryPrimary} href="/">
+            Open Automations
+          </a>
+        </section>
+      </LonePage>
+    );
+  }
+
   if (params.error === 'organization_mismatch' && ctx.consoleConfigured) {
     if (!ctx.consoleUrl) return <ConsoleSignInGate frame={ctx} returnTo="/" />;
 
     return (
       <LonePage>
-        <section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-center" aria-labelledby="organization-title">
+        <section className={entryPanel} aria-labelledby="organization-title">
           <h1 id="organization-title" className="text-2xl font-semibold tracking-tight">Check your organization</h1>
           <p className="text-ds-muted" role="alert">
             Choose the requested organization in Console and open Automations again.
           </p>
-          <a className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 font-medium" href={ctx.consoleUrl}>
+          <a className={entryPrimary} href={ctx.consoleUrl}>
             Open Archway Console
           </a>
         </section>
@@ -58,36 +74,5 @@ export default async function SignInPage({
     if (isStudioSelection(params.retryStore)) signIn.set('store_id', params.retryStore);
   }
 
-  return (
-    <LonePage><section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-[0.8125rem] leading-[1.125rem]" aria-label="Sign in">
-      <h1 className="text-center text-2xl font-semibold tracking-tight">Sign in to {ctx.appName}</h1>
-      {errorMessage && (
-        <p className="text-ds-danger" role="alert">
-          {errorMessage}
-        </p>
-      )}
-      {ctx.consoleConfigured ? (
-        <>
-          <div className="grid gap-5">
-            <a
-              className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 text-center font-medium"
-              href={`/api/auth/sign-in?${signIn}`}
-            >
-              Sign in with Archway Console
-            </a>
-            {ctx.consoleUrl && (
-              <a className="text-center font-medium text-ds-muted hover:underline" href={ctx.consoleUrl}>
-                Open Archway Console
-              </a>
-            )}
-          </div>
-        </>
-      ) : (
-        <>
-          <p className="text-left text-ds-dim">This installation runs without Console.</p>
-          <a className="rounded-ds-sm bg-ds-foreground px-4 py-2 text-center font-medium text-ds-card" href="/">Open automations</a>
-        </>
-      )}
-    </section></LonePage>
-  );
+  return <ConsoleSignInPrompt frame={ctx} signInHref={`/api/auth/sign-in?${signIn}`} errorMessage={errorMessage} />;
 }

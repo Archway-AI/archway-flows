@@ -1,3 +1,4 @@
+import { FlowsAppFrame } from '../../../../components/FlowsAppFrame';
 import { Suspense } from 'react';
 import { ConsoleSignInGate } from '../../../_components/ConsoleSignInGate';
 import { StandaloneWorkspace } from '../../../_components/StandaloneWorkspace';
@@ -19,13 +20,15 @@ export default async function Page({ params, searchParams }: {
   }
   const runtime = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading automation</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
-      <StandaloneWorkspace
-        slug={slug}
-        apiEnabled={runtime.apiEnabled}
-        actionLedgerUrl={runtime.actionLedgerUrl}
-        connectConsoleUrl={runtime.connectConsoleUrl}
-      />
-    </Suspense>
+    <FlowsAppFrame initialContext={frame} apiEnabled={runtime.apiEnabled}>
+      <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading automation</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
+        <StandaloneWorkspace
+          slug={slug}
+          apiEnabled={runtime.apiEnabled}
+          actionLedgerUrl={runtime.actionLedgerUrl}
+          connectConsoleUrl={runtime.connectConsoleUrl}
+        />
+      </Suspense>
+    </FlowsAppFrame>
   );
 }

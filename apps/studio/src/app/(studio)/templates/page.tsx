@@ -1,3 +1,4 @@
+import { FlowsAppFrame } from '../../../components/FlowsAppFrame';
 import { Suspense } from 'react';
 import { ConsoleSignInGate } from '../../_components/ConsoleSignInGate';
 import { TemplatesPage } from '../../_components/TemplatesPage';
@@ -15,8 +16,10 @@ export default async function Page({ searchParams }: { searchParams: Promise<Stu
   }
   const { apiEnabled } = readStudioRuntimeConfig();
   return (
-    <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading templates</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
-      <TemplatesPage apiEnabled={apiEnabled} />
-    </Suspense>
+    <FlowsAppFrame initialContext={frame} apiEnabled={apiEnabled}>
+      <Suspense fallback={<div className="studio-page" aria-busy="true"><span className="studio-sr-only">Loading templates</span><div className="studio-loading-rows"><div /><div /><div /><div /></div></div>}>
+        <TemplatesPage apiEnabled={apiEnabled} />
+      </Suspense>
+    </FlowsAppFrame>
   );
 }

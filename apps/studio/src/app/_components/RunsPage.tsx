@@ -134,7 +134,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const openId = chosen ?? opened?.id ?? wanted;
   const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
-  const titles = new Map(automations.state === 'ready' ? automations.data.map(item => [item.slug, item.title]) : []);
+  const titles = new Map(automations.state === 'ready' ? automations.data.filter(item => item.slug).map(item => [item.slug, item.title]) : []);
   for (const run of [...(list?.newest ?? []), ...(shown ?? [])]) {
     if (run.flowSlug && !titles.has(run.flowSlug)) titles.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
   }

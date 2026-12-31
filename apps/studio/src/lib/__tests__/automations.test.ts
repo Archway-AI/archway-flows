@@ -13,7 +13,7 @@ const definition = (slug: string, trigger: Record<string, unknown>) => ({
   edges: [],
 });
 
-function server(flows: Record<string, unknown>[], exported: unknown[] | 'refused') {
+function server(flows: Record<string, unknown>[], exported: unknown[] | 'refused', draft?: ReturnType<typeof definition>) {
   const asked: string[] = [];
   const source = createApiDataSource(
     new FlowsApiClient({
@@ -22,6 +22,7 @@ function server(flows: Record<string, unknown>[], exported: unknown[] | 'refused
         const path = String(input).replace('/api/flows', '');
         asked.push(path);
         if (path === '/v1/flows') return Response.json({ flows });
+        if (draft && path === '/v1/flows/' + draft.slug) return Response.json({ definition: draft });
         if (path === '/v1/config/export' && exported !== 'refused') {
           return Response.json({ resources: { flows: exported } });
         }
@@ -55,6 +56,58 @@ describe('the automations list', () => {
     const [row] = await loadAutomations(source);
     expect(row?.trigger).toEqual({ type: 'connections_event', eventName: 'order_paid' });
     expect(row?.lastRun).toBeUndefined();
+  });
+
+  it('uses the existing list for older servers and requests details only for missing triggers', async () => {
+    const { source, asked } = server(
+      [
+        { slug: 'old', title: 'Old', status: 'active' },
+        { slug: 'new', title: 'New', status: 'active', trigger: { type: 'manual' } },
+      ],
+      [definition('old', { type: 'connections_event', eventName: 'order_paid' })],
+    );
+    const rows = await loadAutomations(source);
+    expect(rows.map(row => row.trigger?.type)).toEqual(['connections_event', 'manual']);
+    expect(asked).toEqual(['/v1/flows', '/v1/config/export']);
+  });
+
+  it('reads a draft missing from the export and refreshes the list for the next visit', async () => {
+    const { source, asked } = server(
+      [{ slug: 'old', title: 'Old', status: 'draft' }],
+      [],
+      definition('old', { type: 'manual' }),
+    );
+    for (let visit = 0; visit < 2; visit++) {
+      const [row] = await loadAutomations(source);
+      expect(row?.trigger).toEqual({ type: 'manual' });
+      expect(asked.splice(0)).toEqual(['/v1/flows', '/v1/config/export', '/v1/flows/old']);
+    }
+    expect((await source.listFlows()).map(flow => flow.slug)).toEqual(['old']);
+    expect(asked.sort()).toEqual(['/v1/config/export', '/v1/flows', '/v1/flows/old']);
+  });
+
+  it('does not turn a malformed address into a draft lookup', async () => {
+    const { source, asked } = server([{ slug: 42, title: 'Unaddressed', status: 'draft' }], []);
+    const [row] = await loadAutomations(source);
+    expect(row?.trigger).toBeUndefined();
+    expect(asked).toEqual(['/v1/flows', '/v1/config/export']);
+  });
+
+  it('keeps the list usable but refuses an incomplete import comparison', async () => {
+    const { source } = server([
+      { slug: 'good', title: 'Readable', status: 'active' },
+      { slug: 'lost', title: 'Unavailable', status: 'draft' },
+      { slug: 'also-lost', title: 'Another', status: 'draft' },
+    ], [definition('good', { type: 'manual' })]);
+    const rows = await loadAutomations(source);
+    expect(rows.map(row => row.trigger?.type)).toEqual(['manual', undefined, undefined]);
+    await expect(source.listFlows()).rejects.toThrow('Could not load 2 automations. Unavailable, Another.');
+  });
+
+  it('reports one missing address when comparing the whole workspace', async () => {
+    const { source, asked } = server([{ slug: 42, title: 'No address', status: 'draft' }], []);
+    await expect(source.listFlows()).rejects.toThrow('Could not load 1 automation. No address.');
+    expect(asked.sort()).toEqual(['/v1/config/export', '/v1/flows']);
   });
 
   it('still lists the automations when the definitions are refused', async () => {

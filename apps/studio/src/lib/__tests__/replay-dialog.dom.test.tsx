@@ -217,3 +217,26 @@ it('keeps the table heading, filters and route back to automations with no runs'
     vi.restoreAllMocks();
   }
 });
+
+it('offers only named automation destinations in the Runs filter', async () => {
+  const { RunsPage } = await import('../../app/_components/RunsPage');
+  const { standaloneDataSource: source } = await import('../standalone-catalog');
+  vi.spyOn(source, 'listRuns').mockResolvedValue([{ id: 'run', status: 'succeeded', flowSlug: 'orders' }]);
+  vi.spyOn(source, 'listFlowSummaries').mockResolvedValue([
+    { slug: '', title: 'No address', status: 'draft' },
+    { slug: 'orders', title: 'Order notifications', status: 'active' },
+  ]);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<RunsPage />));
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Automation, All automations"]')!.click());
+    const menu = document.querySelector('.studio-choice-menu');
+    expect(menu?.textContent).toContain('Order notifications');
+    expect(menu?.textContent).not.toContain('No address');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  }
+});

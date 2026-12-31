@@ -16,7 +16,8 @@ export async function loadAutomations(source: StudioDataSource): Promise<StudioF
   // A server that says when an automation last ran also says what starts it.
   if (summaries.every(summary => summary.trigger || summary.lastRun !== undefined)) return summaries;
   // Without the definitions the list is still worth showing.
-  const flows = await source.listFlows().catch(() => []);
+  const missing = summaries.filter(summary => !summary.trigger);
+  const flows = await source.listFlows(missing).catch(() => []);
   const definitions = new Map(flows.map(flow => [flow.slug, flow]));
   return summaries.map(summary => {
     const flow = definitions.get(summary.slug);
