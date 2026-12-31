@@ -101,8 +101,8 @@ WORKDIR /src
 RUN rustup target add wasm32-unknown-unknown
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-RUN --mount=type=cache,id=flows-cargo-registry,target=/usr/local/cargo/registry \
-  --mount=type=cache,id=flows-cargo-git,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=flows-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+  --mount=type=cache,id=flows-cargo-git,target=/usr/local/cargo/git,sharing=locked \
   --mount=type=cache,id=flows-cargo-target-wasm-${TARGETARCH},target=/src/target,sharing=locked \
   cargo build --release --locked -p flows-kernel --target wasm32-unknown-unknown \
   && install -D -m 0644 /src/target/wasm32-unknown-unknown/release/flows_kernel.wasm /out/flows_kernel.wasm
@@ -144,8 +144,8 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 
-RUN --mount=type=cache,id=flows-cargo-registry,target=/usr/local/cargo/registry \
-  --mount=type=cache,id=flows-cargo-git,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=flows-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+  --mount=type=cache,id=flows-cargo-git,target=/usr/local/cargo/git,sharing=locked \
   --mount=type=cache,id=flows-cargo-target-worker-${TARGETARCH},target=/src/target,sharing=locked \
   cargo build --release --locked -p flows-worker --bin flows-worker \
   && cargo build --release --locked -p flows-js-runner --bin flows-js-runner \
