@@ -144,6 +144,7 @@ import {
   type LeaveGuardState,
 } from '../lib/workspace-guards';
 import { runState } from '../lib/run-words';
+import { isPausedFlowStatus } from '../lib/automations';
 import { focusFirstMenuItem, handleMenuKeyDown, handlePanelEscape } from '../lib/menu-keys';
 import {
   buildEditorActions,
@@ -197,6 +198,7 @@ export interface FlowsStudioWorkspaceProps {
   initialFlow: StudioFlow;
   dataSource: StudioDataSource;
   apiEnabled?: boolean;
+  apiPublicUrl?: string;
   initialQuery?: StudioQueryState;
   onQueryChange?: (query: Partial<StudioQueryState>) => void;
   onNavigateToFlow?: (slug: string) => void;
@@ -402,6 +404,7 @@ export function FlowsStudioWorkspace({
   initialFlow,
   dataSource,
   apiEnabled,
+  apiPublicUrl,
   initialQuery,
   onQueryChange,
   onNavigateToFlow,
@@ -1975,11 +1978,12 @@ export function FlowsStudioWorkspace({
       const publishedVersion =
         summary.activeVersionNum ?? versions.find(item => item.published)?.version;
       const loaded = loadedVersion(versions, baselineFlow, dataSource.getLoadedVersionId?.(flow.slug) ?? undefined);
+      const isPaused = isPausedFlowStatus(summary.status);
       const live = summary.status === 'active'
         ? (publishedVersion === undefined ? 'Live version unknown' : `Version ${publishedVersion} is live`)
-        : summary.status === 'inactive' ? 'Paused' : '';
+        : isPaused ? 'Paused' : '';
       const versionLabel = loaded?.published
-        ? (summary.status === 'inactive' ? `Version ${loaded.version} is paused` : live)
+        ? (isPaused ? `Version ${loaded.version} is paused` : live)
         : [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · ');
       setFlowMeta({
         status: summary.status,
@@ -2425,9 +2429,10 @@ export function FlowsStudioWorkspace({
     }
   }
 
-  async function handleSetFlowStatus(nextStatus: 'active' | 'inactive') {
+  async function handleSetFlowStatus(nextStatus: 'active' | 'inactive' | 'paused') {
     if (!dataSource.setFlowStatus) return;
-    const lockToken = acquireMutationLock(nextStatus === 'inactive' ? 'pause' : 'resume');
+    const pausing = isPausedFlowStatus(nextStatus);
+    const lockToken = acquireMutationLock(pausing ? 'pause' : 'resume');
     if (!lockToken) return;
     const initiatingSlug = latestFlowRef.current.slug;
     try {
@@ -2435,7 +2440,7 @@ export function FlowsStudioWorkspace({
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       setConfirmPauseFlow(false);
       setRunRefreshToken(value => value + 1);
-      setStatusMessage(nextStatus === 'inactive' ? 'Paused automation.' : 'Resumed automation.');
+      setStatusMessage(pausing ? 'Paused automation.' : 'Resumed automation.');
     } catch (reason) {
       if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
       if (reason instanceof FlowsApiError && (reason.status === 404 || reason.status === 405 || reason.status === 501)) {
@@ -2499,7 +2504,7 @@ export function FlowsStudioWorkspace({
     ...(canPublishFlow && dataSource.setFlowStatus && flowMeta?.status === 'active'
       ? [{ label: 'Pause automation', onSelect: () => setConfirmPauseFlow(true), disabled: Boolean(busyAction) }]
       : []),
-    ...(canPublishFlow && dataSource.setFlowStatus && flowMeta?.status === 'inactive'
+    ...(canPublishFlow && dataSource.setFlowStatus && isPausedFlowStatus(flowMeta?.status)
       ? [{ label: 'Resume automation', onSelect: () => void handleSetFlowStatus('active'), disabled: Boolean(busyAction) }]
       : []),
     ...(canPublishFlow && dataSource.deleteFlow
@@ -2936,6 +2941,7 @@ export function FlowsStudioWorkspace({
             findings={selectedNodeFindings}
             disabled={!contentEditable}
             flowPublished={isFlowPublished}
+            apiPublicUrl={apiPublicUrl}
             connectProfileSlug={flow.tenant?.connectProfileSlug}
             connectConsoleUrl={connectConsoleUrl}
             loadOptions={liveApiEnabled && dataSource.testStep ? handleLoadPickerOptions : undefined}
@@ -3195,7 +3201,7 @@ export function FlowsStudioWorkspace({
                       Pause automation
                     </Button>
                   )}
-                  {dataSource.setFlowStatus && flowMeta?.status === 'inactive' && (
+                  {dataSource.setFlowStatus && isPausedFlowStatus(flowMeta?.status) && (
                     <Button type="button" disabled={Boolean(busyAction)} onClick={() => void handleSetFlowStatus('active')}>
                       Resume automation
                     </Button>
@@ -3302,6 +3308,7 @@ export function FlowsStudioWorkspace({
           webhookSecretRef={typeof flow.trigger.webhookSecretRef === 'string' ? flow.trigger.webhookSecretRef : undefined}
           dataSource={dataSource}
           published={isFlowPublished}
+          apiPublicUrl={apiPublicUrl}
         />
       )}
       <Dialog open={confirmPauseFlow} onOpenChange={setConfirmPauseFlow}>

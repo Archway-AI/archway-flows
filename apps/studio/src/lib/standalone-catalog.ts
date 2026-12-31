@@ -116,7 +116,7 @@ export function createStandaloneDataSource(): StudioDataSource {
     },
     async setFlowStatus(slug, status) {
       get(slug);
-      statuses.set(slug, status);
+      statuses.set(slug, status === 'paused' ? 'inactive' : status);
     },
     async deleteFlow(slug) {
       get(slug);

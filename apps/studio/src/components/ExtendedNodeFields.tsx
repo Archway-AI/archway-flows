@@ -1312,8 +1312,212 @@ function SplitOutNodeFields({ node, disabled, onChange, exprCtx }: CoreNodeField
   );
 }
 
+type SimpleAggregateOp = 'count' | 'sum' | 'min' | 'max' | 'collect';
+type AggregateOp = SimpleAggregateOp | 'group_by';
+
+const AGGREGATE_OPS: ReadonlyArray<{ readonly value: AggregateOp; readonly label: string }> = [
+  { value: 'count', label: 'Count' },
+  { value: 'sum', label: 'Sum' },
+  { value: 'min', label: 'Minimum' },
+  { value: 'max', label: 'Maximum' },
+  { value: 'collect', label: 'Collect values' },
+  { value: 'group_by', label: 'Group by field' },
+];
+
+const SUB_AGGREGATE_OPS: ReadonlyArray<{ readonly value: SimpleAggregateOp; readonly label: string }> = [
+  { value: 'count', label: 'Count' },
+  { value: 'sum', label: 'Sum' },
+  { value: 'min', label: 'Minimum' },
+  { value: 'max', label: 'Maximum' },
+  { value: 'collect', label: 'Collect values' },
+];
+
+const FORBIDDEN_AGG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+interface EditableSubAggregation {
+  readonly id: string;
+  readonly name: string;
+  readonly op: SimpleAggregateOp;
+  readonly field: string;
+  readonly skipNulls: boolean;
+}
+
+function normalizeAggregateOp(raw: unknown): AggregateOp {
+  return raw === 'sum' || raw === 'min' || raw === 'max' || raw === 'collect' || raw === 'group_by' ? raw : 'count';
+}
+
+function normalizeSimpleAggregateOp(raw: unknown): SimpleAggregateOp {
+  return raw === 'sum' || raw === 'min' || raw === 'max' || raw === 'collect' ? raw : 'count';
+}
+
+function splitSubAggregations(raw: unknown): {
+  readonly rows: EditableSubAggregation[];
+  readonly preservedNested: Record<string, unknown>;
+} {
+  if (!isRecord(raw)) return { rows: [], preservedNested: {} };
+  const rows: EditableSubAggregation[] = [];
+  const preservedNested: Record<string, unknown> = {};
+  let index = 0;
+  for (const [name, entry] of Object.entries(raw)) {
+    if (FORBIDDEN_AGG_KEYS.has(name) || !isRecord(entry)) continue;
+    if (entry.op === 'group_by') {
+      preservedNested[name] = entry;
+      continue;
+    }
+    const op = normalizeSimpleAggregateOp(entry.op);
+    rows.push({
+      id: `agg_${++index}`,
+      name,
+      op,
+      field: typeof entry.field === 'string' ? entry.field : '',
+      skipNulls: op === 'collect' && entry.skipNulls === true,
+    });
+  }
+  return { rows, preservedNested };
+}
+
+function subAggSignature(rows: readonly EditableSubAggregation[]): string {
+  return JSON.stringify(
+    rows
+      .filter(row => {
+        const key = row.name.trim();
+        return key.length > 0 && !FORBIDDEN_AGG_KEYS.has(key);
+      })
+      .map(row => [row.name.trim(), row.op, row.field.trim(), row.op === 'collect' ? row.skipNulls : false]),
+  );
+}
+
 function AggregateNodeFields({ node, disabled, onChange, exprCtx }: CoreNodeFieldsProps) {
-  const op = typeof node.op === 'string' ? node.op : 'count';
+  const usesNestedSpec = isRecord(node.spec);
+  const spec: Record<string, unknown> = usesNestedSpec ? (node.spec as Record<string, unknown>) : node;
+  const op = normalizeAggregateOp(spec.op);
+  const legacyGroupBy = spec.groupBy !== undefined ? spec.groupBy : node.groupBy;
+  const hasLegacyGroupBy = legacyGroupBy !== undefined;
+
+  const { rows: externalAggRows, preservedNested } = splitSubAggregations(spec.aggregations);
+  const externalAggSig = subAggSignature(externalAggRows);
+  const [aggRows, setAggRows] = useState<EditableSubAggregation[]>(() => externalAggRows);
+  const [syncedAggSig, setSyncedAggSig] = useState<string>(externalAggSig);
+  const [aggSeq, setAggSeq] = useState(100);
+  if (syncedAggSig !== externalAggSig) {
+    setSyncedAggSig(externalAggSig);
+    setAggRows(externalAggRows);
+  }
+
+  const commitSpec = (
+    nextOp: AggregateOp,
+    overrides: {
+      field?: string;
+      skipNulls?: boolean;
+      aggregations?: Record<string, unknown> | null;
+      clearLegacyGroupBy?: boolean;
+    } = {},
+  ) => {
+    const nextSpecFields: Record<string, unknown> = usesNestedSpec ? { ...spec } : {};
+    nextSpecFields.op = nextOp;
+
+    const fieldValue = overrides.field !== undefined ? overrides.field : typeof spec.field === 'string' ? spec.field : '';
+    if (fieldValue) nextSpecFields.field = fieldValue;
+    else delete nextSpecFields.field;
+
+    if (nextOp === 'collect') {
+      const skip = overrides.skipNulls !== undefined ? overrides.skipNulls : spec.skipNulls === true;
+      if (skip) nextSpecFields.skipNulls = true;
+      else delete nextSpecFields.skipNulls;
+    } else {
+      delete nextSpecFields.skipNulls;
+    }
+
+    if (nextOp === 'group_by') {
+      const nextAggs =
+        overrides.aggregations === null
+          ? undefined
+          : overrides.aggregations !== undefined
+            ? overrides.aggregations
+            : isRecord(spec.aggregations)
+              ? spec.aggregations
+              : undefined;
+      if (nextAggs && Object.keys(nextAggs).length > 0) nextSpecFields.aggregations = nextAggs;
+      else delete nextSpecFields.aggregations;
+    } else {
+      delete nextSpecFields.aggregations;
+    }
+
+    if (overrides.clearLegacyGroupBy) {
+      delete nextSpecFields.groupBy;
+    }
+
+    if (usesNestedSpec) {
+      const nextNode: StudioNode = { ...node, spec: nextSpecFields };
+      if (overrides.clearLegacyGroupBy) delete nextNode.groupBy;
+      onChange(nextNode);
+    } else {
+      const nextNode: StudioNode = { ...node };
+      delete nextNode.op;
+      delete nextNode.field;
+      delete nextNode.skipNulls;
+      delete nextNode.aggregations;
+      if (overrides.clearLegacyGroupBy) delete nextNode.groupBy;
+      Object.assign(nextNode, nextSpecFields);
+      onChange(nextNode);
+    }
+  };
+
+  const commitAggRows = (nextRows: EditableSubAggregation[]) => {
+    setAggRows(nextRows);
+    const nextSig = subAggSignature(nextRows);
+    if (nextSig === externalAggSig) return;
+    const merged: Record<string, unknown> = { ...preservedNested };
+    for (const row of nextRows) {
+      const key = row.name.trim();
+      if (!key || FORBIDDEN_AGG_KEYS.has(key) || Object.hasOwn(preservedNested, key)) continue;
+      const entry: Record<string, unknown> = { op: row.op };
+      const targetField = row.field.trim();
+      if (targetField) entry.field = targetField;
+      if (row.op === 'collect' && row.skipNulls) entry.skipNulls = true;
+      merged[key] = entry;
+    }
+    setSyncedAggSig(nextSig);
+    commitSpec('group_by', { aggregations: Object.keys(merged).length > 0 ? merged : null });
+  };
+
+  const addSubAggregation = () => {
+    const existingNames = new Set([
+      ...aggRows.map(row => row.name.trim()),
+      ...Object.keys(preservedNested),
+    ]);
+    let n = aggRows.length + 1;
+    while (existingNames.has(`metric_${n}`)) n += 1;
+    const id = `agg_new_${aggSeq + 1}`;
+    setAggSeq(value => value + 1);
+    commitAggRows([...aggRows, { id, name: `metric_${n}`, op: 'count', field: '', skipNulls: false }]);
+  };
+
+  const convertLegacyGroupBy = () => {
+    const groupField = typeof legacyGroupBy === 'string' ? legacyGroupBy.trim() : '';
+    if (!groupField) {
+      commitSpec(op, { clearLegacyGroupBy: true });
+      return;
+    }
+    if (op === 'group_by') {
+      commitSpec('group_by', {
+        field: (typeof spec.field === 'string' && spec.field.trim()) || groupField,
+        clearLegacyGroupBy: true,
+      });
+      return;
+    }
+    const childSpec: Record<string, unknown> = { op };
+    if (typeof spec.field === 'string' && spec.field.trim()) childSpec.field = spec.field.trim();
+    if (op === 'collect' && spec.skipNulls === true) childSpec.skipNulls = true;
+    commitSpec('group_by', {
+      field: groupField,
+      aggregations: { [op]: childSpec },
+      clearLegacyGroupBy: true,
+    });
+  };
+
+  const nestedGroupNames = Object.keys(preservedNested);
+
   return (
     <section className="studio-inspector-section" aria-label="Aggregate settings">
       <ExpressionEditor
@@ -1332,39 +1536,145 @@ function AggregateNodeFields({ node, disabled, onChange, exprCtx }: CoreNodeFiel
           aria-label="Aggregate operation"
           disabled={disabled}
           value={op}
-          options={[
-            { value: 'count', label: 'Count' },
-            { value: 'sum', label: 'Sum' },
-            { value: 'min', label: 'Minimum' },
-            { value: 'max', label: 'Maximum' },
-            { value: 'collect', label: 'Collect values' },
-            { value: 'group_by', label: 'Group by field' },
-          ]}
-          onValueChange={selected => updateNodeField(node, 'op', selected, onChange)}
+          options={AGGREGATE_OPS}
+          onValueChange={selected => commitSpec(normalizeAggregateOp(selected))}
         />
       </label>
       <label className="studio-field">
-        <span className="studio-field-label">Field</span>
+        <span className="studio-field-label">{op === 'group_by' ? 'Group by field' : 'Field'}</span>
         <input
           aria-label="Aggregate field"
           className="studio-input mono"
           disabled={disabled}
-          placeholder="amount_cents"
-          value={typeof node.field === 'string' ? node.field : ''}
-          onChange={event => updateNodeField(node, 'field', event.target.value, onChange)}
+          placeholder={op === 'group_by' ? 'currency' : 'amount_cents'}
+          value={typeof spec.field === 'string' ? spec.field : ''}
+          onChange={event => commitSpec(op, { field: event.target.value })}
         />
+        <span className="studio-help">
+          {op === 'group_by'
+            ? 'Required field path to group items by.'
+            : 'Optional dot path (leave blank to aggregate each item directly).'}
+        </span>
       </label>
-      <label className="studio-field">
-        <span className="studio-field-label">Group by (optional)</span>
-        <input
-          aria-label="Aggregate group by"
-          className="studio-input mono"
-          disabled={disabled}
-          placeholder="currency"
-          value={typeof node.groupBy === 'string' ? node.groupBy : ''}
-          onChange={event => updateNodeField(node, 'groupBy', event.target.value, onChange)}
-        />
-      </label>
+      {op === 'collect' && (
+        <label className="studio-checkbox-row">
+          <Checkbox
+            disabled={disabled}
+            checked={spec.skipNulls === true}
+            onCheckedChange={checked => commitSpec('collect', { skipNulls: checked === true })}
+          />
+          <span>Skip null values</span>
+        </label>
+      )}
+      {op === 'group_by' && (
+        <div className="studio-field">
+          <div className="studio-field-heading">
+            <span className="studio-field-label">Group aggregations</span>
+            <button type="button" className="studio-button" disabled={disabled} onClick={addSubAggregation}>
+              <span>Add aggregation</span>
+            </button>
+          </div>
+          {aggRows.length > 0 ? (
+            <div className="studio-kv-list">
+              {aggRows.map(row => (
+                <div key={row.id} className="grid gap-2 rounded border border-ds-line p-2">
+                  <div className="studio-kv-row">
+                    <input
+                      aria-label="Group aggregation name"
+                      className="studio-input mono"
+                      disabled={disabled}
+                      placeholder="total"
+                      value={row.name}
+                      onChange={event =>
+                        commitAggRows(aggRows.map(item => (item.id === row.id ? { ...item, name: event.target.value } : item)))
+                      }
+                    />
+                    <EditorSelect
+                      aria-label="Group aggregation operation"
+                      disabled={disabled}
+                      value={row.op}
+                      options={SUB_AGGREGATE_OPS}
+                      onValueChange={selected => {
+                        const nextSubOp = normalizeSimpleAggregateOp(selected);
+                        commitAggRows(
+                          aggRows.map(item =>
+                            item.id === row.id
+                              ? { ...item, op: nextSubOp, skipNulls: nextSubOp === 'collect' ? item.skipNulls : false }
+                              : item,
+                          ),
+                        );
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="studio-button"
+                      disabled={disabled}
+                      aria-label={`Remove aggregation ${row.name || row.id}`}
+                      onClick={() => commitAggRows(aggRows.filter(item => item.id !== row.id))}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <input
+                    aria-label="Group aggregation field"
+                    className="studio-input mono"
+                    disabled={disabled}
+                    placeholder="Optional field path (e.g. amount_cents)"
+                    value={row.field}
+                    onChange={event =>
+                      commitAggRows(aggRows.map(item => (item.id === row.id ? { ...item, field: event.target.value } : item)))
+                    }
+                  />
+                  {row.op === 'collect' && (
+                    <label className="studio-checkbox-row">
+                      <Checkbox
+                        disabled={disabled}
+                        checked={row.skipNulls}
+                        onCheckedChange={checked =>
+                          commitAggRows(
+                            aggRows.map(item => (item.id === row.id ? { ...item, skipNulls: checked === true } : item)),
+                          )
+                        }
+                      />
+                      <span>Skip null values</span>
+                    </label>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <span className="studio-help">Optional. Without aggregations, each group returns its array of items.</span>
+          )}
+          {nestedGroupNames.length > 0 && (
+            <p className="studio-help" role="note">
+              Nested group aggregations ({nestedGroupNames.join(', ')}) are preserved and can be edited in JSON.
+            </p>
+          )}
+        </div>
+      )}
+      {hasLegacyGroupBy && (
+        <div className="studio-meta-block" role="note">
+          <p className="studio-help">
+            Custom <code>groupBy</code> in JSON is ignored by the worker. Use Operation “Group by field” with Field and Group aggregations instead.
+          </p>
+          {!disabled && (
+            <div className="studio-toolbar-group mt-2">
+              {typeof legacyGroupBy === 'string' && legacyGroupBy.trim() && (
+                <button type="button" className="studio-button" onClick={convertLegacyGroupBy}>
+                  Convert to Group by
+                </button>
+              )}
+              <button
+                type="button"
+                className="studio-button"
+                onClick={() => commitSpec(op, { clearLegacyGroupBy: true })}
+              >
+                Remove groupBy
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

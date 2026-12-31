@@ -306,7 +306,7 @@ describe('Complete visual node and trigger inspectors', () => {
       kind: 'webhook' as const,
       token: 'wh_tok_123',
       flowSlug: 'demo-flow',
-      ingressPath: '/v1/ingress/webhook/wh_tok_123',
+      ingressPath: '/v1/ingress/webhooks/wh_tok_123',
       signatureHeader: 'x-archway-signature',
     }));
     let hookNode: StudioNode = { id: 'start', type: 'webhook', provider: 'shopify' };
@@ -323,11 +323,19 @@ describe('Complete visual node and trigger inspectors', () => {
     const genBtn = Array.from(hookHost.querySelectorAll('button')).find(b => b.textContent?.includes('Generate webhook URL'));
     await click(genBtn);
     expect(mintTriggerEndpoint).toHaveBeenCalled();
-    expect(hookHost.querySelector<HTMLInputElement>('[aria-label="Webhook ingress URL"]')?.value).toContain('/v1/ingress/webhook/wh_tok_123');
+    const webhookUrlValue = hookHost.querySelector<HTMLInputElement>('[aria-label="Webhook ingress URL"]')?.value;
+    expect(webhookUrlValue).toBe('/v1/ingress/webhooks/wh_tok_123');
+    expect(hookHost.textContent).toContain('Flows API host');
 
     let emailNode: StudioNode = { id: 'start', type: 'email', includeAttachments: true };
+    const emailMint = vi.fn(async () => ({
+      kind: 'email' as const,
+      token: 'em_tok_999',
+      ingressPath: '/v1/ingress/email/em_tok_999',
+    }));
     const emailHost = await renderInspector(emailNode, {
       isTrigger: true,
+      dataSource: { ...createStandaloneDataSource(), mintTriggerEndpoint: emailMint },
       onChange: next => {
         emailNode = next;
       },
@@ -335,6 +343,10 @@ describe('Complete visual node and trigger inspectors', () => {
     const patternInput = emailHost.querySelector<HTMLInputElement>('[aria-label="Recipient address pattern"]')!;
     await setInputValue(patternInput, 'orders+*@example.com');
     expect(emailNode.toAddressPattern).toBe('orders+*@example.com');
+    const emailGenBtn = Array.from(emailHost.querySelectorAll('button')).find(b => b.textContent?.includes('Generate email endpoint'));
+    await click(emailGenBtn);
+    expect(emailHost.querySelector<HTMLInputElement>('[aria-label="Inbound email URL"]')?.value).toBe('/v1/ingress/email/em_tok_999');
+    expect(emailHost.textContent).toContain('Flows API host');
   });
 
   it('renders dedicated visual inspectors for wait, for_each, subflow, approval, transform, respond_to_webhook, parallel, stop_and_error, data ops, and agent/agent_loop', async () => {
@@ -364,6 +376,53 @@ describe('Complete visual node and trigger inspectors', () => {
         Boolean(host.querySelector(`[aria-label="${expectedMarker}"]`));
       expect(hasMarker, `node type ${node.type} missing "${expectedMarker}"`).toBe(true);
     }
+  });
+
+  it('aligns AggregateNodeFields with Rust AggregateSpec (op, field, skipNulls, aggregations) and flags legacy groupBy', async () => {
+    let aggNode: StudioNode = { id: 'agg1', type: 'aggregate', op: 'collect', field: 'sku', skipNulls: false };
+    const collectHost = await renderInspector(aggNode, {
+      onChange: next => {
+        aggNode = next;
+      },
+    }).mountInspector();
+    expect(collectHost.querySelector('[aria-label="Aggregate group by"]')).toBeNull();
+    expect(collectHost.textContent).toContain('Skip null values');
+
+    let groupedNode: StudioNode = { id: 'agg2', type: 'aggregate', op: 'group_by', field: 'currency' };
+    const groupedHost = await renderInspector(groupedNode, {
+      onChange: next => {
+        groupedNode = next;
+      },
+    }).mountInspector();
+    const addAggBtn = Array.from(groupedHost.querySelectorAll('button')).find(b => b.textContent?.includes('Add aggregation'));
+    expect(addAggBtn).toBeTruthy();
+    await click(addAggBtn);
+    expect(groupedNode.aggregations).toEqual({ metric_1: { op: 'count' } });
+
+    let legacyNode: StudioNode = {
+      id: 'agg3',
+      type: 'aggregate',
+      op: 'sum',
+      field: 'amount_cents',
+      groupBy: 'currency',
+    };
+    const legacyHost = await renderInspector(legacyNode, {
+      onChange: next => {
+        legacyNode = next;
+      },
+    }).mountInspector();
+    expect(legacyHost.textContent).toContain('groupBy');
+    expect(legacyHost.textContent).toContain('ignored by the worker');
+    const convertBtn = Array.from(legacyHost.querySelectorAll('button')).find(b => b.textContent === 'Convert to Group by');
+    expect(convertBtn).toBeTruthy();
+    await click(convertBtn);
+    expect(legacyNode).toEqual({
+      id: 'agg3',
+      type: 'aggregate',
+      op: 'group_by',
+      field: 'currency',
+      aggregations: { sum: { op: 'sum', field: 'amount_cents' } },
+    });
   });
 });
 
@@ -558,5 +617,52 @@ describe('Workspace standalone fix, Run now, Share, Pause/Delete, PastRunsCompar
     expect(confirmDelete).toBeTruthy();
     await click(confirmDelete);
     expect(deleteFlow).toHaveBeenCalledWith('demo-flow');
+  });
+
+  it('shows Resume for both paused and inactive flows on AutomationsPage and FlowsStudioWorkspace', async () => {
+    const setFlowStatus = vi.fn(async () => {});
+    const dataSource: StudioDataSource = {
+      ...createStandaloneDataSource(),
+      listFlowSummaries: async () => [
+        { slug: 'flow-paused', title: 'Paused flow', status: 'paused' },
+        { slug: 'flow-inactive', title: 'Inactive flow', status: 'inactive' },
+      ],
+      setFlowStatus,
+    };
+
+    const listHost = await mount(
+      <StudioSessionContext.Provider value={{ apiEnabled: true, dataSource, bindings: {} as never, operations: {} as Wave5cClient }}>
+        <AutomationsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    const resumePausedBtn = listHost.querySelector<HTMLButtonElement>('[aria-label="Resume Paused flow"]');
+    const resumeInactiveBtn = listHost.querySelector<HTMLButtonElement>('[aria-label="Resume Inactive flow"]');
+    expect(resumePausedBtn).toBeTruthy();
+    expect(resumeInactiveBtn).toBeTruthy();
+    await click(resumePausedBtn);
+    expect(setFlowStatus).toHaveBeenCalledWith('flow-paused', 'active');
+
+    const flow = makeFlow({ id: 'start', type: 'manual' }, [{ id: 'done', type: 'noop' }]);
+    flow.slug = 'flow-paused';
+    const wsOperations = {
+      fetchConnectedAccounts: vi.fn(async () => ({ status: 'ok' as const, accounts: [] })),
+      fetchRecentEvents: vi.fn(async () => ({ status: 'ok' as const, events: [] })),
+      runShadowReplay: vi.fn(),
+    } as unknown as Wave5cClient;
+    const wsHost = await mount(
+      <StudioSessionContext.Provider value={{ apiEnabled: true, dataSource, bindings: {} as never, operations: wsOperations }}>
+        <FlowsStudioWorkspace initialFlow={flow} dataSource={dataSource} apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    const moreBtn = wsHost.querySelector<HTMLButtonElement>('[aria-label="More"]')!;
+    await click(moreBtn);
+    const resumeMenuItem = Array.from(wsHost.querySelectorAll('[role="menuitem"]')).find(
+      item => item.textContent === 'Resume automation',
+    );
+    expect(resumeMenuItem).toBeTruthy();
+    await click(resumeMenuItem);
+    expect(setFlowStatus).toHaveBeenCalledWith('flow-paused', 'active');
   });
 });

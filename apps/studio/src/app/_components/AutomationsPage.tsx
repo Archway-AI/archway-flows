@@ -10,7 +10,7 @@ import { FlowsApiError } from '../../lib/api-client';
 import { useFlowsPageHeader } from '../../components/FlowsAppFrame';
 import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { FilterBar, FilterPills, ServiceIcon, StatusMark } from '../../components/list-parts';
-import { FLOW_STATES, flowState, loadAutomations, startsWhen } from '../../lib/automations';
+import { FLOW_STATES, flowState, isPausedFlowStatus, loadAutomations, matchesFlowStatus, normalizeFlowStatusFilter, startsWhen } from '../../lib/automations';
 import { runState, whenText } from '../../lib/run-words';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioFlowSummary } from '../../lib/types';
@@ -97,7 +97,7 @@ export function AutomationTable({
                 label: 'Actions',
                 cell: (row: StudioFlowSummary) => {
                   const rowBusy = busySlug === row.slug;
-                  const canPause = row.status === 'active' || row.status === 'inactive';
+                  const canPause = row.status === 'active' || isPausedFlowStatus(row.status);
                   return (
                     <div className="flex items-center justify-end gap-2">
                       {onTogglePause && canPause && (
@@ -155,10 +155,10 @@ function AutomationList({
   const shown = rows.filter(
     row =>
       (!start || (row.trigger && startsWhen(row.trigger).words === start)) &&
-      (!status || row.status === status) &&
+      (!status || matchesFlowStatus(row.status, status)) &&
       `${row.title} ${row.slug} ${row.description ?? ''}`.toLowerCase().includes(term),
   );
-  const state = FLOW_STATES.find(entry => entry.value === status);
+  const state = FLOW_STATES.find(entry => entry.value === normalizeFlowStatusFilter(status));
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filtering = Boolean(term || start || status);
 
@@ -179,11 +179,16 @@ function AutomationList({
           appliedFilters={start ? [{ id: 'start', label: start, onRemove: () => setParam({ start: '' }) }] : []}>
           <FilterPills
             label="State"
-            value={status}
+            value={normalizeFlowStatusFilter(status)}
             onChange={value => setParam({ status: value })}
             options={[
               { value: '', label: 'All', pending: loading, count: loading ? undefined : rows.length },
-              ...FLOW_STATES.map(({ value, label }) => ({ value, label, pending: loading, count: loading ? undefined : rows.filter(row => row.status === value).length })),
+              ...FLOW_STATES.map(({ value, label }) => ({
+                value,
+                label,
+                pending: loading,
+                count: loading ? undefined : rows.filter(row => matchesFlowStatus(row.status, value)).length,
+              })),
             ]}
           />
         </FilterBar>
@@ -234,8 +239,9 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
   const router = useRouter();
   const { search, setParam } = useUrlFilters();
 
-  async function applyStatus(row: StudioFlowSummary, nextStatus: 'active' | 'inactive') {
+  async function applyStatus(row: StudioFlowSummary, nextStatus: 'active' | 'inactive' | 'paused') {
     if (!dataSource.setFlowStatus || busySlug) return;
+    const pausing = isPausedFlowStatus(nextStatus);
     setBusySlug(row.slug);
     setActionNotice(null);
     try {
@@ -243,13 +249,13 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
       setConfirmPauseRow(null);
       setActionNotice({
         tone: 'status',
-        message: nextStatus === 'inactive' ? `Paused “${row.title}”.` : `Resumed “${row.title}”.`,
+        message: pausing ? `Paused “${row.title}”.` : `Resumed “${row.title}”.`,
       });
       retry();
     } catch (reason) {
       setActionNotice({
         tone: 'error',
-        message: describeLifecycleError(reason, nextStatus === 'inactive' ? 'Pausing automations' : 'Resuming automations'),
+        message: describeLifecycleError(reason, pausing ? 'Pausing automations' : 'Resuming automations'),
       });
     } finally {
       setBusySlug(null);
@@ -319,7 +325,7 @@ export function AutomationsPage({ apiEnabled = false }: { apiEnabled?: boolean }
               canCreate && dataSource.setFlowStatus
                 ? row => {
                     if (row.status === 'active') setConfirmPauseRow(row);
-                    else void applyStatus(row, 'active');
+                    else if (isPausedFlowStatus(row.status)) void applyStatus(row, 'active');
                   }
                 : undefined
             }

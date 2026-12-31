@@ -209,6 +209,7 @@ export interface StartFlowRunResult {
   readonly workflowId?: string;
   readonly status?: string;
 }
+export type FlowLifecycleStatus = 'active' | 'inactive' | 'paused';
 export interface HumanApprovalResult {
   readonly ok: boolean;
   readonly runId?: string;
@@ -229,7 +230,7 @@ export interface StudioDataSource {
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;
   startRun?(slug: string, payload?: Record<string, unknown>): Promise<StartFlowRunResult>;
-  setFlowStatus?(slug: string, status: 'active' | 'inactive'): Promise<void>;
+  setFlowStatus?(slug: string, status: FlowLifecycleStatus): Promise<void>;
   deleteFlow?(slug: string): Promise<void>;
   mintTriggerEndpoint?(
     slug: string,

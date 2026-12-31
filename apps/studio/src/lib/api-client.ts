@@ -188,7 +188,7 @@ export class FlowsApiClient {
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
   getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`); }
   createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>, definition?: StudioFlow) { return this.request<ApiRecord>('/v1/flows', 'POST', definition ? { ...flow, definition } : flow); }
-  patchFlow(slug: string, patch: { status?: 'active' | 'inactive' | 'draft'; title?: string; description?: string }) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'PATCH', patch); }
+  patchFlow(slug: string, patch: { status?: 'active' | 'inactive' | 'paused' | 'draft'; title?: string; description?: string }) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'PATCH', patch); }
   removeFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'DELETE'); }
   startFlowRun(slug: string, payload?: Record<string, unknown>) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/runs`, 'POST', payload ? { payload } : {}); }
   mintTriggerToken(slug: string, kind: TriggerEndpointKind, options?: { webhookSecretRef?: string }) {
@@ -199,8 +199,13 @@ export class FlowsApiClient {
       options?.webhookSecretRef ? { webhook_secret_ref: options.webhookSecretRef } : {},
     );
   }
-  submitHumanInput(runId: string, body: { actionId: string; decision: 'approved' | 'declined'; reason?: string }) {
-    return this.request<ApiRecord>(`/v1/runs/${safeSegment(runId, 'runId')}/human-input`, 'POST', body);
+  submitHumanInput(runId: string, body: { kind?: 'approval'; actionId: string; decision: 'approved' | 'declined'; reason?: string }) {
+    return this.request<ApiRecord>(`/v1/runs/${safeSegment(runId, 'runId')}/human-input`, 'POST', {
+      kind: 'approval',
+      actionId: body.actionId,
+      decision: body.decision,
+      ...(body.reason ? { reason: body.reason } : {}),
+    });
   }
   createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`, 'POST', { definition }); }
   publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
@@ -587,7 +592,8 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async mintTriggerEndpoint(slug, kind, options): Promise<MintedTriggerEndpoint> {
       const res = await client.mintTriggerToken(slug, kind, options);
       const token = str(res.token) ?? '';
-      const ingressPath = str(res.ingress_path) ?? str(res.ingressPath) ?? `/v1/ingress/${kind}/${encodeURIComponent(token)}`;
+      const ingressKindSegment = kind === 'webhook' ? 'webhooks' : kind === 'form' ? 'forms' : kind;
+      const ingressPath = str(res.ingress_path) ?? str(res.ingressPath) ?? `/v1/ingress/${ingressKindSegment}/${encodeURIComponent(token)}`;
       const subscriptionId = str(res.subscription_id) ?? str(res.subscriptionId);
       const provider = str(res.provider);
       const signatureHeader = str(res.signature_header) ?? str(res.signatureHeader);
@@ -602,7 +608,12 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       };
     },
     async submitApproval(runId, input): Promise<HumanApprovalResult> {
-      const res = await client.submitHumanInput(runId, input);
+      const res = await client.submitHumanInput(runId, {
+        kind: 'approval',
+        actionId: input.actionId,
+        decision: input.decision,
+        ...(input.reason ? { reason: input.reason } : {}),
+      });
       const resolvedRunId = str(res.run_id) ?? str(res.runId) ?? runId;
       return {
         ok: res.ok !== false,

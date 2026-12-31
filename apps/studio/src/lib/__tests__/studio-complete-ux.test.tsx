@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELETE, GET, PATCH, POST, PUT } from '../../app/api/flows/[...path]/route';
 import { SettingsPanel } from '../../app/_components/SettingsPanel';
 import { CopilotPanel } from '../../components/CopilotPanel';
+import { buildHostedTriggerUrl } from '../../components/TriggerEndpointShare';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
+import { flowState, isPausedFlowStatus, matchesFlowStatus, normalizeFlowStatusFilter } from '../automations';
 import { DEFAULT_STUDIO_MANIFESTS } from '../capabilities';
 import { buildShopifyImportToolDescriptors, previewStudioImport } from '../import-flow';
 import { blankAutomation } from '../new-automation';
@@ -13,6 +15,7 @@ import { buildNodePalette } from '../palette';
 import { buildPickerQueryFlow, extractPickerOptions } from '../picker-options';
 import { isSingleTenantLoopbackProxyAllowed } from '../public-proxy';
 import { createPublicHandler } from '../public-route-handler';
+import { readStudioRuntimeConfig } from '../runtime-config';
 import { createStandaloneDataSource } from '../standalone-catalog';
 import type { StudioFlow } from '../types';
 
@@ -25,6 +28,9 @@ vi.mock('next/navigation', () => ({
 const ENV_KEYS = [
   'NODE_ENV',
   'ARCHWAY_FLOWS_API_URL',
+  'ARCHWAY_FLOWS_PUBLIC_URL',
+  'FLOWS_API_PUBLIC_URL',
+  'NEXT_PUBLIC_FLOWS_API_URL',
   'ARCHWAY_FLOWS_TOKEN',
   'ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY',
   'ARCHWAY_FLOWS_TRUSTED_PROXIES',
@@ -87,7 +93,7 @@ describe('Studio API proxy expanded allowlist', () => {
       ['POST', 'v1/flows/my-flow/form-token', POST, {}],
       ['POST', 'v1/flows/my-flow/chat-token', POST, {}],
       ['POST', 'v1/flows/my-flow/email-token', POST, {}],
-      ['POST', 'v1/runs/run-1/human-input', POST, { actionId: 'act-1', decision: 'approved' }],
+      ['POST', 'v1/runs/run-1/human-input', POST, { kind: 'approval', actionId: 'act-1', decision: 'approved' }],
       ['POST', 'v1/runs/run-1/human-input-token', POST, {}],
       ['GET', 'v1/flows/my-flow/vendor-webhooks', GET],
       ['POST', 'v1/flows/my-flow/vendor-webhooks', POST, {}],
@@ -189,6 +195,11 @@ describe('FlowsApiClient and standalone lifecycle methods', () => {
       reason: 'Flagged order',
     });
 
+    await dataSource.submitApproval!('run-42', {
+      actionId: 'act-10',
+      decision: 'approved',
+    });
+
     expect(calls).toEqual([
       { url: '/api/flows/v1/flows/my-flow/runs', method: 'POST', body: { payload: { test: true } } },
       { url: '/api/flows/v1/flows/my-flow', method: 'PATCH', body: { status: 'inactive' } },
@@ -201,9 +212,84 @@ describe('FlowsApiClient and standalone lifecycle methods', () => {
       {
         url: '/api/flows/v1/runs/run-42/human-input',
         method: 'POST',
-        body: { actionId: 'act-9', decision: 'declined', reason: 'Flagged order' },
+        body: { kind: 'approval', actionId: 'act-9', decision: 'declined', reason: 'Flagged order' },
+      },
+      {
+        url: '/api/flows/v1/runs/run-42/human-input',
+        method: 'POST',
+        body: { kind: 'approval', actionId: 'act-10', decision: 'approved' },
       },
     ]);
+  });
+
+  it('supports both paused and inactive flow statuses across helpers and standalone mode', async () => {
+    expect(isPausedFlowStatus('inactive')).toBe(true);
+    expect(isPausedFlowStatus('paused')).toBe(true);
+    expect(isPausedFlowStatus('active')).toBe(false);
+    expect(isPausedFlowStatus('draft')).toBe(false);
+
+    expect(flowState('inactive')).toEqual({ value: 'inactive', label: 'Paused', tone: 'neutral' });
+    expect(flowState('paused')).toEqual({ value: 'inactive', label: 'Paused', tone: 'neutral' });
+
+    expect(normalizeFlowStatusFilter('paused')).toBe('inactive');
+    expect(matchesFlowStatus('paused', 'inactive')).toBe(true);
+    expect(matchesFlowStatus('inactive', 'paused')).toBe(true);
+    expect(matchesFlowStatus('active', 'inactive')).toBe(false);
+
+    const source = createStandaloneDataSource();
+    const initial = await source.listFlowSummaries();
+    const target = initial[0]!;
+    await source.setFlowStatus!(target.slug, 'paused');
+    expect((await source.listFlowSummaries()).find(item => item.slug === target.slug)?.status).toBe('inactive');
+  });
+
+  it('does not prepend Studio origin to webhook/email ingress paths and uses public API URL when configured', () => {
+    const studioOrigin = 'http://127.0.0.1:4102';
+    const webhook = {
+      kind: 'webhook' as const,
+      token: 'flw_tok123',
+      ingressPath: '/v1/ingress/webhooks/flw_tok123',
+    };
+    const email = {
+      kind: 'email' as const,
+      token: 'fle_tok456',
+      ingressPath: '/v1/ingress/email/fle_tok456',
+    };
+    const form = {
+      kind: 'form' as const,
+      token: 'flf_tok789',
+      ingressPath: '/v1/ingress/forms/flf_tok789',
+    };
+    const chat = {
+      kind: 'chat' as const,
+      token: 'flc_tok000',
+      ingressPath: '/v1/ingress/chat/flc_tok000',
+    };
+
+    expect(buildHostedTriggerUrl(webhook, studioOrigin)).toBe('/v1/ingress/webhooks/flw_tok123');
+    expect(buildHostedTriggerUrl(email, studioOrigin)).toBe('/v1/ingress/email/fle_tok456');
+    expect(buildHostedTriggerUrl(webhook, studioOrigin, 'https://api.flows.example.com/')).toBe(
+      'https://api.flows.example.com/v1/ingress/webhooks/flw_tok123',
+    );
+    expect(buildHostedTriggerUrl(email, studioOrigin, 'http://127.0.0.1:4101')).toBe(
+      'http://127.0.0.1:4101/v1/ingress/email/fle_tok456',
+    );
+    expect(buildHostedTriggerUrl(webhook, studioOrigin, 'javascript:alert(1)')).toBe('/v1/ingress/webhooks/flw_tok123');
+    expect(buildHostedTriggerUrl(form, studioOrigin, 'https://api.flows.example.com')).toBe(
+      'http://127.0.0.1:4102/forms/flf_tok789',
+    );
+    expect(buildHostedTriggerUrl(chat, studioOrigin, 'https://api.flows.example.com')).toBe(
+      'http://127.0.0.1:4102/chat/flc_tok000',
+    );
+
+    envMap.ARCHWAY_FLOWS_API_URL = 'http://flows-api:4101';
+    delete envMap.ARCHWAY_FLOWS_PUBLIC_URL;
+    delete envMap.FLOWS_API_PUBLIC_URL;
+    delete envMap.NEXT_PUBLIC_FLOWS_API_URL;
+    expect(readStudioRuntimeConfig().apiPublicUrl).toBeUndefined();
+
+    envMap.ARCHWAY_FLOWS_PUBLIC_URL = 'https://api.flows.example.com';
+    expect(readStudioRuntimeConfig().apiPublicUrl).toBe('https://api.flows.example.com');
   });
 
   it('supports pausing, resuming, and deleting flows in standalone catalog mode', async () => {

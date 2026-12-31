@@ -10,13 +10,35 @@ export function isShareableTriggerType(type: string): type is TriggerEndpointKin
   return type === 'webhook' || type === 'form' || type === 'chat' || type === 'email';
 }
 
-export function buildHostedTriggerUrl(endpoint: MintedTriggerEndpoint, origin: string): string {
-  const base = origin.replace(/\/+$/, '');
-  if (endpoint.kind === 'form') return `${base}/forms/${encodeURIComponent(endpoint.token)}`;
-  if (endpoint.kind === 'chat') return `${base}/chat/${encodeURIComponent(endpoint.token)}`;
-  return endpoint.ingressPath.startsWith('http://') || endpoint.ingressPath.startsWith('https://')
-    ? endpoint.ingressPath
-    : `${base}${endpoint.ingressPath.startsWith('/') ? '' : '/'}${endpoint.ingressPath}`;
+function normalizePublicApiBase(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.username || url.password || url.search || url.hash) return null;
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
+    return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+export function buildHostedTriggerUrl(
+  endpoint: MintedTriggerEndpoint,
+  origin: string,
+  apiPublicUrl?: string,
+): string {
+  const studioBase = origin.replace(/\/+$/, '');
+  if (endpoint.kind === 'form') return `${studioBase}/forms/${encodeURIComponent(endpoint.token)}`;
+  if (endpoint.kind === 'chat') return `${studioBase}/chat/${encodeURIComponent(endpoint.token)}`;
+  if (endpoint.ingressPath.startsWith('http://') || endpoint.ingressPath.startsWith('https://')) {
+    return endpoint.ingressPath;
+  }
+  const normalizedPath = `${endpoint.ingressPath.startsWith('/') ? '' : '/'}${endpoint.ingressPath}`;
+  const apiBase = normalizePublicApiBase(apiPublicUrl);
+  return apiBase ? `${apiBase}${normalizedPath}` : normalizedPath;
 }
 
 function describeEndpointError(reason: unknown, kind: TriggerEndpointKind): string {
@@ -51,6 +73,7 @@ export interface TriggerEndpointShareProps {
   dataSource: StudioDataSource;
   published?: boolean;
   disabled?: boolean;
+  apiPublicUrl?: string;
 }
 
 export function TriggerEndpointShare({
@@ -60,6 +83,7 @@ export function TriggerEndpointShare({
   dataSource,
   published = true,
   disabled = false,
+  apiPublicUrl,
 }: TriggerEndpointShareProps) {
   const [busy, setBusy] = useState(false);
   const [endpoint, setEndpoint] = useState<MintedTriggerEndpoint | null>(null);
@@ -86,7 +110,11 @@ export function TriggerEndpointShare({
   }
 
   const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
-  const shareUrl = endpoint ? buildHostedTriggerUrl(endpoint, origin) : '';
+  const configuredApiBase =
+    apiPublicUrl ?? (typeof process !== 'undefined' ? process.env.NEXT_PUBLIC_FLOWS_API_URL : undefined);
+  const shareUrl = endpoint ? buildHostedTriggerUrl(endpoint, origin, configuredApiBase) : '';
+  const isApiIngress = kind === 'webhook' || kind === 'email';
+  const hasAbsoluteUrl = shareUrl.startsWith('http://') || shareUrl.startsWith('https://');
   const hostedLink = endpoint && (kind === 'form' || kind === 'chat') ? shareUrl : null;
 
   function handleCopy(value: string) {
@@ -133,7 +161,13 @@ export function TriggerEndpointShare({
               <ExternalLink size={13} aria-hidden="true" />
             </a>
           )}
-          <p className="studio-help">Copy this URL now. Generating a new URL replaces the previous token.</p>
+          <p className="studio-help">
+            {isApiIngress && !hasAbsoluteUrl
+              ? 'This path targets your Flows API host (prepend your Flows API base URL, not the Studio address). Copy it now — generating a new URL replaces the previous token.'
+              : isApiIngress
+                ? 'This URL targets your Flows API host. Copy it now — generating a new URL replaces the previous token.'
+                : 'Copy this URL now. Generating a new URL replaces the previous token.'}
+          </p>
           <Disclosure summary="For developers">
             <dl className="studio-developer-list">
               <dt>Ingress path</dt>
@@ -172,6 +206,7 @@ export function ShareEndpointDialog({
   webhookSecretRef,
   dataSource,
   published,
+  apiPublicUrl,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -181,6 +216,7 @@ export function ShareEndpointDialog({
   webhookSecretRef?: string;
   dataSource: StudioDataSource;
   published: boolean;
+  apiPublicUrl?: string;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -196,6 +232,7 @@ export function ShareEndpointDialog({
             webhookSecretRef={webhookSecretRef}
             dataSource={dataSource}
             published={published}
+            apiPublicUrl={apiPublicUrl}
           />
         </div>
         <DialogFooter>

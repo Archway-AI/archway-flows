@@ -165,6 +165,7 @@ interface NodeInspectorProps {
   connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
   onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
   flowPublished?: boolean;
+  apiPublicUrl?: string;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
@@ -221,6 +222,7 @@ export function NodeInspector({
   connectedAccounts,
   onAssignStepAccount,
   flowPublished = true,
+  apiPublicUrl,
 }: NodeInspectorProps) {
   const [httpTarget, setHttpTarget] = useState<HTMLDivElement | null>(null);
   const [lineTarget, setLineTarget] = useState<HTMLDivElement | null>(null);
@@ -1707,6 +1709,7 @@ export function NodeInspector({
                   webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
                   dataSource={dataSource}
                   published={flowPublished}
+                  apiPublicUrl={apiPublicUrl}
                 />
                 <Disclosure summary="For developers" open>
                   {startSettings}
@@ -1808,6 +1811,7 @@ export function NodeInspector({
               kind="form"
               dataSource={dataSource}
               published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
             />
           </>
         )}
@@ -1826,6 +1830,7 @@ export function NodeInspector({
               webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
               dataSource={dataSource}
               published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
             />
           </>
         )}
@@ -1860,6 +1865,7 @@ export function NodeInspector({
               kind="chat"
               dataSource={dataSource}
               published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
             />
             <Disclosure summary="For developers" open>
               <label className="studio-field">
