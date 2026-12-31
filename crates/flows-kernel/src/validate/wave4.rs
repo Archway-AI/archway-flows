@@ -553,6 +553,7 @@ fn llm_fields_invalid(
     llm: &Map<String, Value>,
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
+    min_tokens: i64,
 ) -> Vec<&'static str> {
     let mut bad = vec![];
     let provider = llm.get("provider").and_then(Value::as_str);
@@ -585,7 +586,7 @@ fn llm_fields_invalid(
     }
     if llm
         .get("maxTokens")
-        .is_some_and(|v| !int_in(v, 1, LLM_MAX_TOKENS))
+        .is_some_and(|v| !int_in(v, min_tokens, LLM_MAX_TOKENS))
     {
         bad.push("maxTokens");
     }
@@ -644,13 +645,20 @@ pub fn check_llm(
             "llm contains an unsupported key.",
         );
     }
-    for field in llm_fields_invalid(map, connect_profile_slug, allow_legacy_patterns) {
+    let min_tokens = if node_type == Some("agent_loop") {
+        *super::AGENT_LOOP_TOKENS.start()
+    } else {
+        1
+    };
+    for field in llm_fields_invalid(map, connect_profile_slug, allow_legacy_patterns, min_tokens) {
         let message = if field == "responseSchema"
             && let Some(schema) = map.get("responseSchema")
             && let Some(issue) =
                 super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
         {
             super::format_schema_pattern_issue(&issue)
+        } else if field == "maxTokens" && node_type == Some("agent_loop") {
+            format!("Expected an integer token budget from {min_tokens} to {LLM_MAX_TOKENS}.")
         } else {
             "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.".to_string()
         };

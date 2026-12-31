@@ -1007,3 +1007,35 @@ fn legacy_patterns_option_preserves_stored_flows_and_strict_names_field_and_anch
         assert!(legacy_report.valid, "{:?}", legacy_report.errors);
     }
 }
+
+#[test]
+fn agent_loop_llm_max_tokens_enforces_runtime_bounds() {
+    let loop_with_llm_tokens = |tokens: Value| {
+        let mut config = llm();
+        config["maxTokens"] = tokens;
+        let mut node = agent_loop(config);
+        node.as_object_mut().unwrap().remove("maxTokens");
+        with_node(node)
+    };
+
+    for invalid in [json!(100), json!(511), json!(128_001)] {
+        let flow = loop_with_llm_tokens(invalid);
+        rejected(&flow, "INVALID_AGENT_LOOP");
+        rejected(&flow, "INVALID_LLM_CONFIG");
+    }
+    for valid in [json!(512), json!(1024), json!(128_000)] {
+        accepted(&loop_with_llm_tokens(valid));
+    }
+
+    let mut agent_llm = llm();
+    agent_llm["maxTokens"] = json!(100);
+    accepted(&with_node(json!({
+        "id": "a",
+        "type": "agent",
+        "allowedTools": ["t"],
+        "maxSteps": 2,
+        "timeoutMs": 1000,
+        "outputSchema": {"type": "object"},
+        "llm": agent_llm,
+    })));
+}

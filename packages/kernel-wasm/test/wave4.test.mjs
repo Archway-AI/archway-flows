@@ -119,6 +119,8 @@ test("error trigger, env llm credential refs, and agent_loop llm.maxTokens valid
     llm: { ...llm, maxTokens: 512 },
   };
   assert.equal(kernel.validateFlow(flow(manual, loop)).valid, true);
+  assert.equal(kernel.validateFlow(flow(manual, { ...loop, llm: { ...llm, maxTokens: 100 } })).valid, false);
+  assert.equal(kernel.validateFlow(flow(manual, { ...loop, llm: { ...llm, maxTokens: 1024 } })).valid, true);
   assert.deepEqual(
     codes(flow(manual, { ...loop, maxTokens: 512 })),
     ["INVALID_LLM_CONFIG"],
