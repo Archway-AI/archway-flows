@@ -78,7 +78,7 @@ export interface ImportPlaceholderWarning {
 }
 
 export interface ImportGraphNode {
-  readonly sourceLabel: string | null;
+  readonly stepLabel: string | null;
   readonly id: string;
   readonly label: string;
   readonly type: string;
@@ -334,6 +334,17 @@ function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
   return node.type === 'noop' && isRecordValue(node.config) && node.config.migrationPlaceholder === true;
 }
 
+// A deliberate no-action step has the same type as a step the importer skipped.
+const PLACEHOLDER_CODES = new Set([
+  'N8N_UNSUPPORTED_NODE',
+  'N8N_DISABLED_NODE',
+  'N8N_AGGREGATE_UNSUPPORTED',
+  'N8N_HTTP_URL_PLACEHOLDER',
+  'N8N_SPLIT_IN_BATCHES_REPLACED',
+  'SHOPIFY_ACTION_UNSUPPORTED',
+  'SHOPIFY_STEP_UNSUPPORTED',
+]);
+
 function collectPlaceholderWarnings(
   definition: Record<string, unknown>,
   warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[],
@@ -341,7 +352,7 @@ function collectPlaceholderWarnings(
   const nodes = Array.isArray(definition.nodes) ? definition.nodes : [];
   return nodes.flatMap(node => {
     if (!isRecordValue(node) || typeof node.id !== 'string' || node.type !== 'noop') return [];
-    const unsupported = warnings.find(warning => warning.nodeId === node.id && warning.code === 'N8N_UNSUPPORTED_NODE');
+    const unsupported = warnings.find(warning => warning.nodeId === node.id && PLACEHOLDER_CODES.has(warning.code));
     if (!unsupported && !isMigrationPlaceholder(node)) return [];
     const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : stepName(node.id);
     const reason = unsupported ?? warnings.find(warning => warning.nodeId === node.id);
@@ -359,6 +370,7 @@ export function plainImportText(message: string, fallback: string): string {
 const PLAIN_ISSUES: Readonly<Record<string, string>> = {
   N8N_CREDENTIALS_STRIPPED: 'Saved sign-in details were left out. Choose an account before running this step.',
   N8N_HTTP_AUTH_MAPPED: 'This web request needs a sign-in from Connected accounts. Choose one before publishing.',
+  N8N_DISABLED_NODE: 'A step was turned off in the file. It stays as a placeholder.',
   N8N_UNSUPPORTED_NODE: 'This step became a placeholder. Replace it or remove it before publishing.',
   N8N_SECRET_REDACTED: 'Content that could not be checked or might contain a password or key was replaced. Review the imported text.',
   N8N_TRIGGER_FALLBACK: 'The original start was replaced by a webhook. Review how this automation starts.',
@@ -536,17 +548,17 @@ export function buildImportGraphPreview(
     const row = rowsByColumn.get(column) ?? 0;
     rowsByColumn.set(column, row + 1);
     const label = graphLabel(raw, id);
-    // The graph can fall back to the translated type, but the source column cannot.
+    // The graph can fall back to the translated type, but the step name cannot.
     const provider = role === 'trigger' && raw.type === 'webhook' && typeof raw.provider === 'string'
       ? getWebhookProvider(raw.provider)
       : undefined;
-    const sourceLabel = typeof raw.title === 'string' && raw.title.trim()
+    const stepLabel = typeof raw.title === 'string' && raw.title.trim()
       ? label
       : provider ? `${provider.name} trigger` : null;
     nodes.push({
       id,
       label,
-      sourceLabel,
+      stepLabel,
       type: typeof raw.type === 'string' ? raw.type : '',
       role,
       column,

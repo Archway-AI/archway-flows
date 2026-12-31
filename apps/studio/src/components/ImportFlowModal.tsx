@@ -1163,8 +1163,8 @@ export function ImportFlowModal({
                   <div className="studio-import-steps">
                     <DataTable label="Imported steps" rows={[...preview.graph.nodes]} rowId={node => node.id}
                       columns={[
-                        { id: 'name', label: `In ${TAB_LABELS[tab]}`, phone: 'primary', cell: node =>
-                          <div className="studio-import-step-name">{node.sourceLabel ?? 'Name unavailable'}</div> },
+                        { id: 'name', label: 'Step', phone: 'primary', cell: node =>
+                          <div className="studio-import-step-name">{node.stepLabel ?? 'Name unavailable'}</div> },
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
