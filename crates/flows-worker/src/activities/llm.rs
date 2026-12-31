@@ -103,14 +103,20 @@ fn anthropic_pricing(model: &str) -> Option<Pricing> {
 }
 
 fn openai_pricing(model: &str) -> Option<Pricing> {
-    let (input_per_million, output_per_million) = match () {
-        () if model
+    let has_segment = |needle: &str| {
+        model
             .split(['-', '.', ':', '_'])
-            .any(|segment| segment == "mini") =>
-        {
-            (0.4, 1.6)
-        }
+            .any(|segment| segment == needle)
+    };
+    let (input_per_million, output_per_million) = match () {
+        () if has_segment("nano") => (0.1, 0.4),
+        () if has_segment("mini") => (0.4, 1.6),
         () if model.starts_with("gpt-4o") => (2.5, 10.0),
+        () if model.starts_with("gpt-4.1") => (2.0, 8.0),
+        () if model.starts_with("gpt-5") => (1.25, 10.0),
+        () if model.starts_with("o1") => (15.0, 60.0),
+        () if model.starts_with("o3") => (2.0, 8.0),
+        () if model.starts_with("o4") => (1.1, 4.4),
         () => return None,
     };
     Some(Pricing {
@@ -423,7 +429,19 @@ impl FlowActivities {
             timeout_ms,
         } = request;
         let invalid = || failure("LLM_INVALID_REQUEST", true);
-        if !spec.credential_ref.starts_with("connect:")
+        let env_ref_ok = self.has_dev_secret_bindings
+            && spec
+                .credential_ref
+                .strip_prefix("env:")
+                .is_some_and(|name| {
+                    (1..=128).contains(&name.len())
+                        && name
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+        if !(spec.credential_ref.starts_with("connect:") || env_ref_ok)
             || spec.model.is_empty()
             || spec
                 .max_cost_usd
@@ -1105,5 +1123,68 @@ mod tests {
             let cost = estimate_cost_usd(LlmProvider::Gateway, mini, 1_000_000, 1_000_000);
             assert!((cost - 2.0).abs() < 1e-9, "{mini}");
         }
+        for (model, expected) in [
+            ("gpt-4.1", 10.0),
+            ("gpt-5", 11.25),
+            ("o1-preview", 75.0),
+            ("o3", 10.0),
+            ("o4", 5.5),
+            ("gpt-4.1-nano", 0.5),
+        ] {
+            let cost = estimate_cost_usd(LlmProvider::Openai, model, 1_000_000, 1_000_000);
+            assert!(
+                (cost - expected).abs() < 1e-9,
+                "{model}: {cost} != {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn env_secret_ref_requires_dev_secret_bindings_and_resolves_when_enabled() {
+        use crate::{
+            activities::{FlowActivities, WorkerServices, outbound_testkit::outbound_for},
+            connect::ConnectClient,
+            control_plane::ControlPlaneClient,
+            secrets::{BoundSecret, BoundSecretSource, CompositeSecretResolver},
+        };
+        use std::collections::BTreeMap;
+
+        let server = mock(json_reply(200, chat("ok", 3, 2))).await;
+        let mut s = spec("gpt-4.1-mini", &server, json!({}));
+        s.credential_ref = "env:OPENAI_API_KEY".into();
+
+        // Rejected when dev_secret_bindings are not configured.
+        let without_dev = flow_activities(&[server.addr], None);
+        expect_code(
+            without_dev.complete_llm(request(s.clone(), None)).await,
+            "LLM_INVALID_REQUEST",
+            true,
+        );
+        assert!(server.requests().is_empty());
+
+        // Succeeds when dev_secret_bindings are configured and allowedHosts match.
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            ("org".to_owned(), "env:OPENAI_API_KEY".to_owned()),
+            BoundSecret {
+                source: BoundSecretSource::Static(API_KEY.to_owned()),
+                allowed_hosts: vec!["mock.test".to_owned()],
+            },
+        );
+        let resolver = Arc::new(CompositeSecretResolver::new(bindings.clone(), None));
+        let services = WorkerServices {
+            dev_secret_bindings: bindings,
+            outbound: outbound_for(&[server.addr]).with_secret_resolver(resolver),
+            ..WorkerServices::default()
+        };
+        let with_dev = FlowActivities::new(
+            &services,
+            ConnectClient::new("", ""),
+            None,
+            ControlPlaneClient::new("", "").unwrap(),
+        );
+        let out = with_dev.complete_llm(request(s, None)).await.unwrap();
+        assert_eq!(out.output, json!({"text": "ok"}));
+        assert_eq!(server.requests().len(), 1);
     }
 }

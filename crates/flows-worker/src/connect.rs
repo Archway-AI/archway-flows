@@ -347,7 +347,7 @@ struct SessionPool {
 
 impl SessionPool {
     fn get(&self, key: &SessionKey) -> Arc<Session> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some((last_used, session)) = entries.get_mut(key) {
             *last_used = now;

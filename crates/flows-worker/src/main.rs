@@ -66,7 +66,8 @@ fn connect_bindings(
         if single_tenant_dev {
             return Ok(None);
         }
-        return Err("set ARCHWAY_FLOWS_CONNECT_BINDINGS or explicitly enable ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1".into());
+        // Multi-tenant dynamic-only mode: control-plane bindings populate endpoints on demand.
+        return Ok(Some(ConnectEndpointResolver::multi_tenant(BTreeMap::new())));
     };
     let entries: Vec<Binding> =
         serde_json::from_str(raw).map_err(|_| "invalid ARCHWAY_FLOWS_CONNECT_BINDINGS")?;
@@ -345,9 +346,15 @@ async fn main() -> Result<(), Error> {
         .transpose()?;
     services.dev_secret_bindings =
         dev_secret_bindings(raw_dev_secret_bindings.as_deref(), single_tenant_dev)?;
+    let allow_private_agent_http = single_tenant_dev
+        || env::var("ARCHWAY_FLOWS_ALLOW_PRIVATE_AGENT_HTTP").as_deref() == Ok("1");
     if env::var_os("ARCHWAY_FLOWS_AGENT_WORKER_URL").is_some() {
         let url = required("ARCHWAY_FLOWS_AGENT_WORKER_URL")?;
-        services.agent_executor = Some(Arc::new(HttpAgentExecutor::new(url, &internal_secret)?));
+        services.agent_executor = Some(Arc::new(HttpAgentExecutor::new_with_private_http(
+            url,
+            &internal_secret,
+            allow_private_agent_http,
+        )?));
     }
     if env::var_os("ARCHWAY_FLOWS_AGENT_TASK_QUEUE").is_some() {
         let queue = required("ARCHWAY_FLOWS_AGENT_TASK_QUEUE")?;
@@ -380,6 +387,13 @@ async fn main() -> Result<(), Error> {
             "Flows worker shadow-sink mode enabled; mutating HTTP and Connect steps will be intercepted"
         );
     }
+    if setting("ACTION_LEDGER_URL", "").trim().is_empty()
+        && setting("ACTION_LEDGER_API_KEY", "").trim().is_empty()
+    {
+        tracing::info!(
+            "ACTION_LEDGER_URL not set; running without Action Ledger (non-warranted flows only)"
+        );
+    }
     let config = WorkerConfig {
         services,
         temporal_address: setting("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
@@ -392,8 +406,8 @@ async fn main() -> Result<(), Error> {
         connect_url,
         connect_token,
         connect_resolver,
-        ledger_url: required("ACTION_LEDGER_URL")?,
-        ledger_token: required("ACTION_LEDGER_API_KEY")?,
+        ledger_url: setting("ACTION_LEDGER_URL", ""),
+        ledger_token: setting("ACTION_LEDGER_API_KEY", ""),
         poll_interval_sec: optional_seconds("ARCHWAY_FLOWS_POLL_INTERVAL_SEC")?,
         activity_timeout_sec: optional_seconds("ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC")?,
     };
@@ -460,9 +474,10 @@ mod tests {
             .unwrap();
         assert_eq!(resolver.resolve("shop", "primary").unwrap().bearer, "test");
         assert!(resolver.resolve("other", "primary").is_err());
-        assert!(connect_bindings(None, false, lookup).is_err());
-        assert!(connect_bindings(Some(""), false, lookup).is_err());
-        assert!(connect_bindings(Some("   "), false, lookup).is_err());
+        for unset in [None, Some(""), Some("   ")] {
+            let dynamic_only = connect_bindings(unset, false, lookup).unwrap().unwrap();
+            assert!(dynamic_only.resolve("shop", "primary").is_err());
+        }
         assert!(connect_bindings(None, true, lookup).unwrap().is_none());
         assert!(connect_bindings(Some(""), true, lookup).unwrap().is_none());
         assert!(

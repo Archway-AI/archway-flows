@@ -130,6 +130,22 @@ fn connect_credential_ref(value: &Value, connect_profile_slug: &str) -> bool {
         && !secrets::contains_secret(reference)
 }
 
+fn env_credential_ref(value: &Value) -> bool {
+    let Some(reference) = value.as_str() else {
+        return false;
+    };
+    let Some(name) = reference.strip_prefix("env:") else {
+        return false;
+    };
+    (1..=128).contains(&name.len())
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !secrets::contains_secret(reference)
+}
+
 fn dns_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     (1..=63).contains(&bytes.len())
@@ -548,7 +564,7 @@ fn llm_fields_invalid(
     }
     if !llm
         .get("credentialRef")
-        .is_some_and(|v| connect_credential_ref(v, connect_profile_slug))
+        .is_some_and(|v| connect_credential_ref(v, connect_profile_slug) || env_credential_ref(v))
     {
         bad.push("credentialRef");
     }
@@ -636,7 +652,7 @@ pub fn check_llm(
         {
             super::format_schema_pattern_issue(&issue)
         } else {
-            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.".to_string()
+            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.".to_string()
         };
         report.error(
             "INVALID_LLM_CONFIG",

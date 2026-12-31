@@ -390,6 +390,7 @@ pub struct FlowRun {
     http_dedupe_run_scope: String,
     http_dedupe_deadline_ms: Option<i64>,
     failure_evidence: Option<step::FailureEvidence>,
+    error_detail: Option<String>,
     completed_action_ids: actions::ActionIds,
 }
 
@@ -498,11 +499,22 @@ fn termination(code: &'static str) -> WorkflowTermination {
 fn evidenced_termination(
     code: &'static str,
     evidence: Option<step::FailureEvidence>,
+    detail: Option<String>,
 ) -> WorkflowTermination {
+    let message = match detail.filter(|_| code != "CANCELLED") {
+        Some(detail) => format!("{code}: {detail}"),
+        None => code.to_owned(),
+    };
     match evidence.filter(|_| graph::is_terminal_error_code(code)) {
-        Some(evidence) => ApplicationFailure::builder(code)
+        Some(evidence) => ApplicationFailure::builder(message)
+            .type_name(code.to_owned())
             .non_retryable(true)
             .details(evidence)
+            .build()
+            .into(),
+        None if message != code => ApplicationFailure::builder(message)
+            .type_name(code.to_owned())
+            .non_retryable(true)
             .build()
             .into(),
         None => termination(code),
@@ -712,7 +724,17 @@ impl<W: State> Execution<'_, W> {
             }
             NodeKind::Subflow(config) => self.subflow(config, data, step).await,
             NodeKind::Noop(_) => Ok(Output::out(json!({}))),
-            NodeKind::StopAndError(_) => Err("STOP_AND_ERROR"),
+            NodeKind::StopAndError(config) => {
+                if self.ctx.patched(step::ERROR_DETAIL_V1_PATCH)
+                    && let Some(raw_msg) = config.get("message")
+                {
+                    let rendered = template(raw_msg, data)?;
+                    if let Some(text) = rendered.as_str() {
+                        step.error_detail = flows_sandbox::sanitize_diagnostic(text);
+                    }
+                }
+                Err("STOP_AND_ERROR")
+            }
             _ => Err("UNSUPPORTED_NODE"),
         }
     }
@@ -1740,5 +1762,35 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn evidenced_termination_preserves_detail_and_error_type_name() {
+        use temporalio_common::{
+            data_converters::{DataConverter, SerializationContextData},
+            error::OutgoingError,
+            protos::temporal::api::failure::v1::failure::FailureInfo,
+        };
+
+        let WorkflowTermination::Failed(failed) = evidenced_termination(
+            "STOP_AND_ERROR",
+            None,
+            Some("Order #1001 failed validation".into()),
+        ) else {
+            panic!("expected failed termination");
+        };
+        let encoded = DataConverter::default().to_failure(
+            &SerializationContextData::None,
+            OutgoingError::Workflow(failed),
+        );
+        assert_eq!(
+            encoded.message,
+            "STOP_AND_ERROR: Order #1001 failed validation"
+        );
+        let Some(FailureInfo::ApplicationFailureInfo(app)) = encoded.failure_info else {
+            panic!("expected application failure info");
+        };
+        assert_eq!(app.r#type, "STOP_AND_ERROR");
+        assert!(app.non_retryable);
     }
 }

@@ -729,6 +729,7 @@ fn termination_after_mutations(
     code: &'static str,
     completed: &ActionIds,
     evidence: Option<FailureEvidence>,
+    detail: Option<String>,
     governed_terminal: impl Fn() -> bool,
 ) -> WorkflowTermination {
     let failure = after_completed_mutations(
@@ -736,21 +737,27 @@ fn termination_after_mutations(
         completed,
         governed_terminal,
     );
-    evidenced_termination(failure.code, failure.evidence.map(|evidence| *evidence))
+    evidenced_termination(
+        failure.code,
+        failure.evidence.map(|evidence| *evidence),
+        detail,
+    )
 }
 
 pub(super) fn child_termination<W: State>(
     ctx: &WorkflowContext<W>,
     code: &'static str,
 ) -> WorkflowTermination {
-    let (completed, evidence) = ctx.state(|s| {
+    let (completed, evidence, detail) = ctx.state(|s| {
         let flow = s.flow();
         (
             flow.completed_action_ids.clone(),
             flow.failure_evidence.clone(),
+            flow.error_detail.clone(),
         )
     });
-    termination_after_mutations(code, &completed, evidence, || {
+    let detail = detail.filter(|_| ctx.patched(super::step::ERROR_DETAIL_V1_PATCH));
+    termination_after_mutations(code, &completed, evidence, detail, || {
         ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
     })
 }
@@ -888,10 +895,21 @@ fn child_failure(
 ) -> ChildFailure {
     while let Some(failure) = cause {
         let message = failure.message.as_str();
+        let app_type = match &failure.failure_info {
+            Some(FailureInfo::ApplicationFailureInfo(app)) if !app.r#type.is_empty() => {
+                Some(app.r#type.as_str())
+            }
+            _ => None,
+        };
         let code = CHILD_VERBATIM
             .into_iter()
-            .find(|code| *code == message)
-            .or_else(|| terminal_error_code(message).filter(|_| governed_terminal()));
+            .find(|code| *code == message || app_type == Some(*code))
+            .or_else(|| {
+                app_type
+                    .and_then(terminal_error_code)
+                    .or_else(|| terminal_error_code(message))
+                    .filter(|_| governed_terminal())
+            });
         if let Some(code) = code {
             return ChildFailure::evidenced(
                 code,

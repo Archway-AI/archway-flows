@@ -105,11 +105,20 @@ impl OutboundHttp {
         max_response_bytes: usize,
         timeout: Duration,
     ) -> Result<HttpClient, HttpError> {
+        self.client_with_redirects(max_response_bytes, timeout, 0)
+    }
+
+    pub fn client_with_redirects(
+        &self,
+        max_response_bytes: usize,
+        timeout: Duration,
+        max_redirects: u8,
+    ) -> Result<HttpClient, HttpError> {
         let timeout_ms = u64::try_from(timeout.as_millis())
             .map_err(|_| HttpError::InvalidConfig)?
             .clamp(1, 60_000);
         let mut ssrf = self.ssrf.clone();
-        ssrf.max_redirects = 0;
+        ssrf.max_redirects = usize::from(max_redirects.min(5));
         let mut client = HttpClient::new(HttpClientConfig {
             ssrf,
             timeout_ms,

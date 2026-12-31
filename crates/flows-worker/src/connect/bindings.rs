@@ -148,7 +148,7 @@ impl ConnectBindingStore {
     }
 
     pub fn invalidate(&self, org_id: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.failures.remove(org_id);
         if state.flights.contains_key(org_id) {
             *state.generations.entry(org_id.to_owned()).or_default() += 1;
@@ -216,7 +216,7 @@ impl ConnectBindingStore {
         org_id: &str,
         profile_slug: &str,
     ) -> Option<Result<OrgBindings, ConnectError>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match state.cache.get(org_id) {
             Some(entry) if entry.fetched.elapsed() < self.ttl => {
                 let stale = matches!(
@@ -243,12 +243,12 @@ impl ConnectBindingStore {
     }
 
     fn enter_flight(&self, org_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.flights.entry(org_id.to_owned()).or_default().clone()
     }
 
     fn leave_flight(&self, org_id: &str, gate: Arc<tokio::sync::Mutex<()>>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if Arc::strong_count(&gate) <= 2 {
             state.flights.remove(org_id);
             state.generations.remove(org_id);
@@ -266,7 +266,7 @@ impl ConnectBindingStore {
     }
 
     fn store_if_current(&self, org_id: &str, generation: u64, bindings: &OrgBindings) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let current = state.generations.get(org_id).copied().unwrap_or_default();
         if current != generation {
             return false;
@@ -277,7 +277,7 @@ impl ConnectBindingStore {
     }
 
     fn refresh_transient(&self, org_id: &str, profile_slug: &str) -> Option<OrgBindings> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .cache
             .get_mut(org_id)
@@ -289,7 +289,7 @@ impl ConnectBindingStore {
     }
 
     fn record_failure(&self, org_id: &str) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let negative_ttl = self.negative_ttl;
         state
             .failures
@@ -309,7 +309,7 @@ impl ConnectBindingStore {
 
     #[cfg(test)]
     pub(crate) fn store(&self, org_id: &str, bindings: BTreeMap<String, ConnectEndpoint>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ready = bindings
             .into_iter()
             .map(|(profile, endpoint)| (profile, ResolvedBinding::Ready(endpoint)))

@@ -34,6 +34,7 @@ const DEFAULT_LOCAL_READS_V1_PATCH: &str = "flows-default-local-reads-v1";
 const LOCAL_TASK_BUDGET_V1_PATCH: &str = "flows-local-task-budget-v1";
 pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const GOVERNED_TERMINAL_V1_PATCH: &str = "flows-governed-terminal-failure-v1";
+pub(super) const ERROR_DETAIL_V1_PATCH: &str = "flows-error-detail-v1";
 pub(super) const PARTIAL_FAILURE: &str = "GOVERNED_MUTATION_PARTIAL_FAILURE";
 pub(super) const GOVERNED_TERMINAL: [&str; 7] = [
     "WARRANT_BINDING_MISMATCH",
@@ -150,6 +151,7 @@ pub(super) struct Step<'a> {
     pub(super) compensations: Compensations,
     pub(super) completed_action_ids: ActionIds,
     pub(super) failure_cause: Option<String>,
+    pub(super) error_detail: Option<String>,
     pub(super) skipped: bool,
 }
 
@@ -180,6 +182,7 @@ impl<'a> Step<'a> {
             compensations: Compensations::default(),
             completed_action_ids: ActionIds::default(),
             failure_cause: None,
+            error_detail: None,
             skipped: false,
         }
     }
@@ -340,12 +343,19 @@ impl<'a> Step<'a> {
             self.recorded_output(output)
         };
         let output = compensated.as_ref().unwrap_or(output);
+        let error_summary = match (error, &self.error_detail) {
+            (Some(code), Some(detail)) if ctx.patched(ERROR_DETAIL_V1_PATCH) => {
+                Some(format!("{code}: {detail}"))
+            }
+            (Some(code), _) => Some(code.to_owned()),
+            (None, _) => None,
+        };
         let mut body = json!({
             "node_id": self.id, "status": status, "run_status": run_status,
             "input_sha256": digest("archway.flows.input.v1", &self.input)?,
             "output_sha256": digest("archway.flows.output.v1", output)?,
             "output_json": output, "ledger_action_id": self.action_id,
-            "ledger_receipt_id": self.receipt_id, "error_summary": error
+            "ledger_receipt_id": self.receipt_id, "error_summary": error_summary
         });
         if let Some(replay) = &self.run.replay {
             body["replayed"] = Value::Bool(true);
@@ -421,10 +431,17 @@ impl<'a> Step<'a> {
         decode_local_timeout: bool,
         agent_loop_codes: impl FnOnce() -> bool,
     ) -> &'static str {
+        let mut raw_detail: Option<String> = None;
         let code = if let Some(IncomingError::Application(failure)) = err.reason() {
             if let Ok(Some(receipt_id)) = failure.details::<String>() {
                 self.receipt_id = Some(receipt_id);
             }
+            raw_detail = Some(
+                failure
+                    .failure()
+                    .map(|proto| proto.message.clone())
+                    .unwrap_or_else(|| failure.source_error().to_string()),
+            );
             failure.type_name()
         } else if decode_local_unwrapped && let Some(app) = extract_local_application_failure(err) {
             if let Some(payload) = app.details.as_ref().and_then(|p| p.payloads.first())
@@ -432,12 +449,20 @@ impl<'a> Step<'a> {
             {
                 self.receipt_id = Some(receipt_id);
             }
+            raw_detail = extract_local_application_message(err).map(str::to_owned);
             Some(app.r#type.as_str())
         } else if decode_local_timeout && is_timeout_failure(err) {
             Some("TIMEOUT")
         } else {
             None
         };
+        if let (Some(c), Some(msg)) = (code, raw_detail.as_deref())
+            && !msg.is_empty()
+            && msg != c
+            && !is_bare_error_code(msg)
+        {
+            self.error_detail = flows_sandbox::sanitize_diagnostic(msg);
+        }
         if let Some(code) = code
             && let Some(known) = AGENT_LOOP_ERROR_CODES
                 .iter()
@@ -520,6 +545,13 @@ impl<'a> Step<'a> {
     }
 }
 
+fn is_bare_error_code(msg: &str) -> bool {
+    !msg.is_empty()
+        && msg
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn is_timeout_failure(err: &ActivityExecutionError) -> bool {
     if err.as_timeout().is_some() {
         return true;
@@ -547,6 +579,20 @@ fn extract_local_application_failure(
             .as_deref()
             .and_then(|cause| match cause.failure_info.as_ref() {
                 Some(FailureInfo::ApplicationFailureInfo(app)) => Some(app),
+                _ => None,
+            }),
+    }
+}
+
+fn extract_local_application_message(err: &ActivityExecutionError) -> Option<&str> {
+    let failure = err.failure()?;
+    match failure.failure_info.as_ref() {
+        Some(FailureInfo::ApplicationFailureInfo(_)) => Some(failure.message.as_str()),
+        _ => failure
+            .cause
+            .as_deref()
+            .and_then(|cause| match cause.failure_info.as_ref() {
+                Some(FailureInfo::ApplicationFailureInfo(_)) => Some(cause.message.as_str()),
                 _ => None,
             }),
     }
@@ -617,6 +663,7 @@ const NON_RETRYABLE: &[&str] = &[
     "TOOL_NOT_FOUND",
     "INVALID_ARGS",
     "WARRANT_INVALID",
+    "LEDGER_UNCONFIGURED",
     "CONNECT_PROFILE_UNCONFIGURED",
     "WARRANT_ORG_MISMATCH",
     "WARRANT_ALREADY_CONSUMED",

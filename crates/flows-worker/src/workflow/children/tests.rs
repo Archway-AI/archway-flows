@@ -806,7 +806,8 @@ fn evidenced_child(code: &'static str, evidence: FailureEvidence) -> Failure {
         protos::temporal::api::failure::v1::ChildWorkflowExecutionFailureInfo,
     };
     use temporalio_sdk::WorkflowTermination;
-    let WorkflowTermination::Failed(failed) = evidenced_termination(code, Some(evidence)) else {
+    let WorkflowTermination::Failed(failed) = evidenced_termination(code, Some(evidence), None)
+    else {
         panic!("expected a failed batch child");
     };
     let encoded = DataConverter::default().to_failure(
@@ -926,7 +927,7 @@ fn only_terminal_child_failures_carry_evidence_across_the_boundary() {
     let run = run_input();
     let evidence = settled_evidence(&run);
     assert!(matches!(
-        evidenced_termination("CANCELLED", Some(evidence.clone())),
+        evidenced_termination("CANCELLED", Some(evidence.clone()), None),
         WorkflowTermination::Cancelled { .. }
     ));
     let recoverable = evidenced_child("AGENT_TOOL_ERROR", evidence.clone());
@@ -1161,7 +1162,7 @@ fn cancellation_never_replaces_a_governed_child_failure() {
         .chain(["AGENT_LOOP_RECEIPT_INVALID", "AGENT_TRANSCRIPT_MISMATCH"]);
     for code in governed {
         assert!(matches!(
-            evidenced_termination(code, Some(evidence.clone())),
+            evidenced_termination(code, Some(evidence.clone()), None),
             WorkflowTermination::Failed(_)
         ));
         let returned = evidenced_child(code, evidence.clone());
@@ -1302,8 +1303,13 @@ fn a_root_run_that_fails_to_record_a_step_after_a_mutation_keeps_the_completed_a
     assert_eq!(flow.failure_evidence, None);
 
     let details = |code: &'static str, completed: &ActionIds, patched: bool| {
-        let terminated =
-            termination_after_mutations(code, completed, flow.failure_evidence.clone(), || patched);
+        let terminated = termination_after_mutations(
+            code,
+            completed,
+            flow.failure_evidence.clone(),
+            None,
+            || patched,
+        );
         let WorkflowTermination::Failed(failed) = terminated else {
             panic!("expected a failed root run");
         };
@@ -1333,7 +1339,7 @@ fn a_root_run_that_fails_to_record_a_step_after_a_mutation_keeps_the_completed_a
     assert!(!root_keeps_cancellation("CANCELLED", false));
     assert!(!root_keeps_cancellation("STEP_RECORD_FAILED", true));
     assert!(matches!(
-        termination_after_mutations("CANCELLED", &flow.completed_action_ids, None, || true),
+        termination_after_mutations("CANCELLED", &flow.completed_action_ids, None, None, || true),
         WorkflowTermination::Failed(_)
     ));
 }
@@ -1422,7 +1428,7 @@ fn terminated(
     };
     use temporalio_sdk::WorkflowTermination;
     let WorkflowTermination::Failed(failed) =
-        termination_after_mutations(code, completed, evidence, || patched)
+        termination_after_mutations(code, completed, evidence, None, || patched)
     else {
         panic!("expected a failed run");
     };

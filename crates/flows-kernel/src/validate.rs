@@ -726,6 +726,12 @@ fn check_agent_loop(
             "Expected 1 to 32 unique Connect tool names.",
         );
     }
+    let llm_has_max_tokens = !options.allow_legacy_wave4
+        && node
+            .get("llm")
+            .and_then(Value::as_object)
+            .and_then(|llm| llm.get("maxTokens"))
+            .is_some();
     for (field, range, message) in [
         (
             "maxTurns",
@@ -743,6 +749,9 @@ fn check_agent_loop(
             "Expected an integer timeout from 1000 to 300000 milliseconds.",
         ),
     ] {
+        if field == "maxTokens" && node.get(field).is_none() && llm_has_max_tokens {
+            continue;
+        }
         if !node
             .get(field)
             .and_then(safe_integer_value)

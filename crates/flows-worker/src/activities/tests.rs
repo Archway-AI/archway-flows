@@ -599,3 +599,46 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
     assert_eq!(first.await.unwrap(), json!(42));
     assert_eq!(run_fast("busy").await.unwrap(), json!(42));
 }
+
+#[tokio::test]
+async fn unconfigured_ledger_fails_closed_only_on_ledger_activities() {
+    use flows_sandbox::{SandboxLimits, TransformSpec};
+
+    let services = WorkerServices::default();
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        None,
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let sandbox_out = activities
+        .run_sandbox(SandboxRunInput {
+            org_id: "org_a".into(),
+            wasm_base64: None,
+            transform_spec: Some(TransformSpec::Identity),
+            js_source: None,
+            input: json!({ "ok": true }),
+            limits: SandboxLimits::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sandbox_out, json!({ "ok": true }));
+
+    let complete_err = activities
+        .run_complete_action(
+            CompleteAction::new(
+                Warrant {
+                    action_id: "act_1".into(),
+                    warrant_id: "war_1".into(),
+                    org_id: "org_a".into(),
+                    token: "war_v1.x.y".into(),
+                    payload_sha256: "a".repeat(64),
+                },
+                "succeeded",
+                None,
+            ),
+            ShadowContext::default(),
+        )
+        .await;
+    assert_error(complete_err, "LEDGER_UNCONFIGURED", true);
+}

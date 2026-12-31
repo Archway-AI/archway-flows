@@ -95,3 +95,32 @@ test("the legacy replay options are refused at the wasm boundary", () => {
   assert.match(report.errors[0].message, /`code`/);
   assert.match(report.errors[0].message, /must start with \^/);
 });
+
+test("error trigger, env llm credential refs, and agent_loop llm.maxTokens validate via wasm", () => {
+  assert.equal(kernel.validateFlow(flow({ id: "start", type: "error" }, noop)).valid, true);
+  const agent = {
+    id: "a",
+    type: "agent",
+    allowedTools: ["t"],
+    maxSteps: 2,
+    timeoutMs: 1000,
+    outputSchema: { type: "object" },
+    llm: { ...llm, credentialRef: "env:OPENAI_API_KEY" },
+  };
+  assert.equal(kernel.validateFlow(flow(manual, agent)).valid, true);
+  const loop = {
+    id: "loop",
+    type: "agent_loop",
+    instructions: "Review order",
+    allowedTools: ["t"],
+    maxTurns: 3,
+    timeoutMs: 1000,
+    outputSchema: { type: "object", properties: { summary: { type: "string" } }, additionalProperties: false },
+    llm: { ...llm, maxTokens: 512 },
+  };
+  assert.equal(kernel.validateFlow(flow(manual, loop)).valid, true);
+  assert.deepEqual(
+    codes(flow(manual, { ...loop, maxTokens: 512 })),
+    ["INVALID_LLM_CONFIG"],
+  );
+});

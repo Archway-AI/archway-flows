@@ -695,19 +695,58 @@ pub struct HttpAgentExecutor {
     secret: String,
 }
 
+fn is_private_agent_http_host(host: &str) -> bool {
+    if matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                // Reject cloud metadata addresses even when private agent HTTP is enabled.
+                if v4.octets()[0] == 169 && v4.octets()[1] == 254 {
+                    return false;
+                }
+                v4.is_loopback() || v4.is_private()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
+        };
+    }
+    // Docker Compose / cluster service names (single-label hostnames) and private local suffixes.
+    let lower = host.to_ascii_lowercase();
+    let is_single_label = !lower.is_empty()
+        && !lower.contains('.')
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    is_single_label
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".docker")
+}
+
 impl HttpAgentExecutor {
     pub fn new(
         base_url: impl AsRef<str>,
         internal_secret: impl Into<String>,
     ) -> Result<Self, &'static str> {
+        Self::new_with_private_http(base_url, internal_secret, false)
+    }
+
+    pub fn new_with_private_http(
+        base_url: impl AsRef<str>,
+        internal_secret: impl Into<String>,
+        allow_private_http: bool,
+    ) -> Result<Self, &'static str> {
         const INVALID: &str = "invalid ARCHWAY_FLOWS_AGENT_WORKER_URL";
         let base_url = base_url.as_ref();
         let mut endpoint = Url::parse(base_url).map_err(|_| INVALID)?;
-        let loopback = matches!(
-            endpoint.host_str(),
-            Some("127.0.0.1" | "[::1]" | "localhost")
-        );
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+        let http_allowed = endpoint.host_str().is_some_and(|host| {
+            matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+                || (allow_private_http && is_private_agent_http_host(host))
+        });
+        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && http_allowed))
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.path() != "/"
@@ -951,7 +990,7 @@ impl FlowActivities {
                 return Err(failure("WARRANT_ORG_MISMATCH", true));
             }
             warrant.warrant_token = self
-                .ledger
+                .require_ledger()?
                 .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
                 .await
                 .map_err(|_| failure("WARRANT_INVALID", true))?;
@@ -972,7 +1011,7 @@ impl FlowActivities {
                 return Err(failure("WARRANT_BINDING_MISMATCH", true));
             }
             warrant.warrant_token = self
-                .ledger
+                .require_ledger()?
                 .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
                 .await
                 .map_err(|_| failure("WARRANT_INVALID", true))?;
@@ -1149,6 +1188,7 @@ mod tests {
         for base in [
             "invalid",
             "http://agent.example",
+            "http://agent-worker:4103",
             "http://localhost.example",
             "http://[::2]",
             "ftp://localhost",
@@ -1159,6 +1199,34 @@ mod tests {
             "https://agent.example/#fragment",
         ] {
             assert!(HttpAgentExecutor::new(base, "test").is_err(), "{base}");
+        }
+
+        for base in [
+            "http://agent-worker:4103",
+            "http://agent.internal:4103",
+            "http://10.0.0.5:4103",
+            "http://172.18.0.4:4103",
+            "http://192.168.1.20:4103",
+            "http://[fd00::1]:4103",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(base, "test", true).is_ok(),
+                "{base}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(base, "test", false).is_err(),
+                "{base}"
+            );
+        }
+        for blocked in [
+            "http://169.254.169.254:80",
+            "http://[fe80::1]:4103",
+            "http://agent.example:4103",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", true).is_err(),
+                "{blocked}"
+            );
         }
     }
 

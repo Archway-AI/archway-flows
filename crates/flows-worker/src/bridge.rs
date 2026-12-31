@@ -1054,10 +1054,7 @@ async fn run(
     ready: oneshot::Sender<(SocketAddr, Client)>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
-    if config.bridge_secret.is_empty()
-        || config.internal_secret.is_empty()
-        || config.ledger_token.is_empty()
-    {
+    if config.bridge_secret.is_empty() || config.internal_secret.is_empty() {
         return Err("missing worker authentication settings".into());
     }
     let connect_resolver = match config.connect_resolver {
@@ -1096,7 +1093,8 @@ async fn run(
     let connection =
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
-    let ledger_client = ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?;
+    let ledger_client =
+        ActionLedgerClient::from_optional(&config.ledger_url, &config.ledger_token)?;
     let control_plane_client =
         ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?;
     let activities_v1 = FlowActivities::new(

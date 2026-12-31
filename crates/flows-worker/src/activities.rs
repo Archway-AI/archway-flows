@@ -109,7 +109,7 @@ impl Default for WorkerServices {
 
 pub struct FlowActivities {
     pub connect: ConnectClient,
-    pub ledger: ActionLedgerClient,
+    pub ledger: Option<ActionLedgerClient>,
     pub control_plane: ControlPlaneClient,
     pub blob_store: Arc<dyn BlobStore>,
     pub blob_threshold_bytes: usize,
@@ -122,6 +122,7 @@ pub struct FlowActivities {
     pub tenant_acquire_timeout: Duration,
     pub connector_rate_limiter: ConnectorRateLimiter,
     pub shadow_sink: Option<ShadowSink>,
+    pub has_dev_secret_bindings: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -661,12 +662,12 @@ impl FlowActivities {
     pub(crate) fn new(
         services: &WorkerServices,
         connect: ConnectClient,
-        ledger: ActionLedgerClient,
+        ledger: impl Into<Option<ActionLedgerClient>>,
         control_plane: ControlPlaneClient,
     ) -> Self {
         Self {
             connect,
-            ledger,
+            ledger: ledger.into(),
             control_plane,
             blob_store: services.blob_store.clone(),
             blob_threshold_bytes: services.blob_threshold_bytes,
@@ -679,7 +680,14 @@ impl FlowActivities {
             tenant_acquire_timeout: services.tenant_acquire_timeout,
             connector_rate_limiter: services.connector_rate_limiter.clone(),
             shadow_sink: services.shadow_sink.clone(),
+            has_dev_secret_bindings: !services.dev_secret_bindings.is_empty(),
         }
+    }
+
+    pub(crate) fn require_ledger(&self) -> Result<&ActionLedgerClient, ActivityError> {
+        self.ledger
+            .as_ref()
+            .ok_or_else(|| failure("LEDGER_UNCONFIGURED", true))
     }
 
     async fn acquire_connector(
@@ -757,7 +765,7 @@ impl FlowActivities {
         tokio::select! {
             biased;
             _ = ctx.cancelled() => Err(ActivityError::cancelled()),
-            result = self.transform_file(input) => result,
+            result = self.transform_file_with_context(input, ShadowContext::from_activity(&ctx)) => result,
         }
     }
 
@@ -1002,7 +1010,7 @@ impl FlowActivities {
         shadow_ctx: ShadowContext,
     ) -> Result<CompleteActionResult, ActivityError> {
         let Some(sink) = &self.shadow_sink else {
-            return input.compensate(&self.ledger).await;
+            return input.compensate(self.require_ledger()?).await;
         };
         let receipt_id = sink
             .sink_ledger_compensation(
@@ -1140,7 +1148,7 @@ impl FlowActivities {
         )
         .map_err(|_| failure("INVALID_ARGS", true))?;
         let res = self
-            .ledger
+            .require_ledger()?
             .propose_action(&spec, &key)
             .await
             .map_err(ledger_error)?;
@@ -1160,7 +1168,7 @@ impl FlowActivities {
         action_id: String,
     ) -> Result<ActionState, ActivityError> {
         let res = self
-            .ledger
+            .require_ledger()?
             .get_action(&action_id)
             .await
             .map_err(ledger_error)?;
@@ -1179,7 +1187,7 @@ impl FlowActivities {
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
         let mut result = execute_governed_tool_with_shadow(
-            &self.ledger,
+            self.require_ledger()?,
             &self.connect,
             Some(&*self.blob_store),
             self.shadow_sink.as_ref(),

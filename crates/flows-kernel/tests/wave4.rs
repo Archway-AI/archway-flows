@@ -925,7 +925,26 @@ fn llm_is_limited_to_agent_nodes_without_ambiguous_overrides() {
     accepted(&with_node(node));
     let mut config = llm();
     config["maxTokens"] = json!(1024);
-    rejected(&with_node(agent_loop(config)), "INVALID_LLM_CONFIG");
+    rejected(&with_node(agent_loop(config.clone())), "INVALID_LLM_CONFIG");
+
+    // llm.maxTokens satisfies agent_loop when top-level maxTokens is omitted.
+    let mut node_without_top_tokens = agent_loop(config);
+    node_without_top_tokens
+        .as_object_mut()
+        .unwrap()
+        .remove("maxTokens");
+    accepted(&with_node(node_without_top_tokens));
+
+    // env:<NAME> credentialRef is allowed on llm configs for standalone/dev deployments.
+    let mut env_llm = llm();
+    env_llm["credentialRef"] = json!("env:OPENAI_API_KEY");
+    accepted(&with_node(agent_loop(env_llm)));
+    let mut bad_env = llm();
+    bad_env["credentialRef"] = json!("env:123_BAD");
+    rejected(&with_node(agent_loop(bad_env)), "INVALID_LLM_CONFIG");
+
+    // Error trigger type is valid in the IR.
+    accepted(&with_trigger(json!({"id": "start", "type": "error"})));
 }
 
 #[test]
