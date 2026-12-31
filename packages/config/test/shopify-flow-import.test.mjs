@@ -19,6 +19,7 @@ const TOOL_NAMES = [
   'shopify_cancel_order',
   'shopify_create_draft_order',
   'shopify_send_order_invoice',
+  'shopify_set_metafield',
   'slack_post_message',
   'resend_send_email',
   'google_sheets_append_row',
@@ -32,12 +33,77 @@ const IDEMPOTENT_TOOLS = new Set([
   'shopify_remove_product_tags',
   'shopify_update_order_note',
   'shopify_release_fulfillment_order_hold',
+  'shopify_set_metafield',
+  'slack_post_message',
 ]);
 const liveHash = name => `sha256:${createHash('sha256').update(`live:${name}`).digest('hex')}`;
 const str = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const strict = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
 const REAL_INPUT_SCHEMAS = {
   shopify_add_order_tag: strict({ order_id: str(64), tag: str(64) }, ['order_id', 'tag']),
+  shopify_create_draft_order: strict(
+    {
+      email: str(254),
+      customer_id: str(128),
+      note: str(4000),
+      tags: { type: 'array', items: str(64), maxItems: 50 },
+      line_items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            variant_id: str(128),
+            title: str(256),
+            quantity: { type: 'integer', minimum: 1 },
+            original_unit_price: { type: ['string', 'number'] },
+            sku: str(128),
+            taxable: { type: 'boolean' },
+            requires_shipping: { type: 'boolean' },
+          },
+          additionalProperties: true,
+        },
+        maxItems: 250,
+      },
+      shipping_address: {
+        type: 'object',
+        properties: {
+          first_name: str(128),
+          last_name: str(128),
+          company: str(256),
+          address1: str(256),
+          address2: str(256),
+          city: str(128),
+          province: str(128),
+          province_code: str(32),
+          country: str(128),
+          country_code: str(8),
+          zip: str(32),
+          phone: str(64),
+        },
+        additionalProperties: true,
+      },
+      applied_discount: {
+        type: 'object',
+        properties: {
+          title: str(128),
+          description: str(512),
+          value: { type: ['number', 'string'] },
+          value_type: str(32),
+        },
+        additionalProperties: true,
+      },
+      custom_attributes: {
+        type: 'array',
+        items: strict({ key: str(128), value: { type: 'string', maxLength: 2000 } }, ['key', 'value']),
+        maxItems: 100,
+      },
+    },
+    [],
+  ),
+  shopify_set_metafield: strict(
+    { owner_id: str(128), namespace: str(64), key: str(64), type: str(64), value: str(8000) },
+    ['owner_id', 'namespace', 'key', 'type', 'value'],
+  ),
   slack_post_message: strict({ channel: str(64), text: str(4000), thread_ts: str(64) }, ['channel', 'text']),
   resend_send_email: strict({ to: str(254), from: str(254), subject: str(200), text: str(8000) }, ['to', 'from', 'subject', 'text']),
   google_sheets_append_row: strict({ spreadsheet_id: str(128), range: str(128), values: { type: 'array', items: str(512), maxItems: 50 } }, ['spreadsheet_id', 'range', 'values']),
@@ -332,7 +398,25 @@ test('for_each maps list paths and nested bodies with loop.item scoping', async 
   assert.deepEqual(loop.body.edges, [{ from: 'check', port: 'true', to: 'flag' }]);
   assert.deepEqual(loop.body.nodes[0].condition, { op: 'starts_with', path: 'loop.item.sku', value: 'GIFT' });
   assert.deepEqual(loop.body.nodes[1].args.text, { $expr: "concat('Gift ', loop.item.title, ' on ', trigger.payload.name)" });
-  assert.match(loop.body.nodes[1].idempotencyKey.$expr, /loop\.index\)$/);
+  assert.equal(loop.body.nodes[1].sideEffects, 'idempotent');
+  assert.equal(loop.body.nodes[1].idempotencyKey, undefined);
+
+  const nonIdempotentLoop = importShopifyFlow({
+    name: 'Non-idempotent Loop',
+    steps: [
+      trigger(),
+      {
+        id: 'each',
+        type: 'FOR_EACH',
+        list: 'order.lineItems',
+        variable: 'lineItem',
+        steps: [action('notify', 'send_internal_email', { from: 'noreply@example.com', recipient: 'ops@example.com', subject: 'Gift', body: '{{lineItem.title}}' })],
+      },
+    ],
+  });
+  assert.equal(nonIdempotentLoop.ok, true, JSON.stringify(nonIdempotentLoop.report.validation.findings));
+  assert.match(node(nonIdempotentLoop, 'each').body.nodes[0].idempotencyKey.$expr, /loop\.index\)$/);
+  await assertSuccessParity(nonIdempotentLoop);
   assert.deepEqual(
     result.definition.edges.filter(e => e.from === 'each').map(e => [e.port, e.to]),
     [['after_loop', 'finish']],
@@ -385,7 +469,7 @@ test('shopify actions become typed connect_tool nodes with accurate side effects
     ['create_draft_order', 'shopify_create_draft_order', 'non_idempotent', { email: '{{order.email}}' }],
     ['send_order_invoice', 'shopify_send_order_invoice', 'non_idempotent', { subject: 'Invoice {{order.name}}' }],
     ['update_order_note', 'shopify_update_order_note', 'idempotent', { note: 'Checked' }],
-    ['send_slack_message', 'slack_post_message', 'non_idempotent', { channel: 'ops', message: 'hi' }],
+    ['send_slack_message', 'slack_post_message', 'idempotent', { channel: 'ops', message: 'hi' }],
     ['send_internal_email', 'resend_send_email', 'non_idempotent', { from: 'noreply@example.com', recipient: 'ops@example.com', subject: 's', body: 'b' }],
     ['send_email', 'resend_send_email', 'non_idempotent', { from: 'noreply@example.com', recipient: '{{order.email}}', subject: 's', body: 'b' }],
     ['add_row_to_spreadsheet', 'google_sheets_append_row', 'non_idempotent', { spreadsheet: 'sheet-1', sheet: 'Orders', values: ['{{order.name}}', 'x'] }],
@@ -1478,7 +1562,7 @@ test('writes inside nested for_each loops fail closed because loop.index resets'
             type: 'FOR_EACH',
             list: '{{lineItem.properties}}',
             variable: 'prop',
-            steps: [action('post', 'send_slack_message', { channel: 'ops', message: 'x' })],
+            steps: [action('post', 'send_internal_email', { from: 'noreply@example.com', recipient: 'ops@example.com', subject: 's', body: 'x' })],
           },
         ],
       },
@@ -2718,21 +2802,36 @@ test('a standalone trigger with a cyclic action graph and no trigger edge fails 
   assert.equal(node(result, 'b'), undefined);
 });
 
-test('draft order creation preserves line items, customer, shipping address and discounts cleanly', async () => {
+test('draft order creation maps supported top25 fields cleanly and fails closed on unsupported fields', async () => {
   const supplied = [
-    [{ email: 'a@example.com', lineItems: [{ variantId: 'v1', quantity: 2 }] }, 'line_items'],
-    [{ email: 'a@example.com', line_items: [{ title: 'x', quantity: 1 }] }, 'line_items'],
-    [{ email: 'a@example.com', quantities: [2] }, 'quantities'],
-    [{ email: 'a@example.com', shippingAddress: { city: 'Austin' } }, 'shipping_address'],
-    [{ email: 'a@example.com', appliedDiscount: { value: 10 } }, 'applied_discount'],
-    [{ email: 'a@example.com', customAttributes: [{ key: 'k', value: 'v' }] }, 'custom_attributes'],
+    [{ email: 'a@example.com', lineItems: [{ variantId: 'v1', quantity: 2 }] }, 'line_items', [{ variant_id: 'v1', quantity: 2 }]],
+    [{ email: 'a@example.com', line_items: [{ title: 'x', quantity: 1 }] }, 'line_items', [{ title: 'x', quantity: 1 }]],
+    [{ email: 'a@example.com', customer: { id: '{{ customer.id }}' } }, 'customer_id', { $expr: 'str(trigger.payload.customer.id)' }],
+    [{ email: 'a@example.com', customerId: '12345' }, 'customer_id', '12345'],
+    [{ email: 'a@example.com', shippingAddress: { city: 'Austin', countryCode: 'US' } }, 'shipping_address', { city: 'Austin', country_code: 'US' }],
+    [{ email: 'a@example.com', appliedDiscount: { value: 10, valueType: 'PERCENTAGE' } }, 'applied_discount', { value: 10, value_type: 'PERCENTAGE' }],
+    [{ email: 'a@example.com', customAttributes: [{ key: 'k', value: 'v' }] }, 'custom_attributes', [{ key: 'k', value: 'v' }]],
   ];
-  for (const [props, expectedKey] of supplied) {
+  for (const [props, expectedKey, expectedVal] of supplied) {
     const result = importShopifyFlow(chain(trigger(), action('draft', 'create_draft_order', props), action('after', 'add_order_tags', { tags: 'x' })));
     assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
     assert.equal(node(result, 'draft').type, 'connect_tool');
-    assert.notEqual(node(result, 'draft').args[expectedKey], undefined, JSON.stringify(props));
+    assert.deepEqual(node(result, 'draft').args[expectedKey], expectedVal, JSON.stringify(props));
+    assert.equal(node(result, 'draft').args.customer, undefined);
     await assertSuccessParity(result);
+  }
+  const unsupported = [
+    { email: 'a@example.com', quantities: [2] },
+    { email: 'a@example.com', billingAddress: { city: 'Austin' } },
+    { email: 'a@example.com', customer: { id: '123', firstName: 'Ada' } },
+  ];
+  for (const props of unsupported) {
+    const result = importShopifyFlow(chain(trigger(), action('draft', 'create_draft_order', props), action('after', 'add_order_tags', { tags: 'x' })));
+    assert.equal(result.ok, false, JSON.stringify(props));
+    assert.ok(result.report.validation.findings.some(f => f.rule === 'SHOPIFY_DRAFT_ORDER_FIELDS_UNSUPPORTED' && f.severity === 'error'), JSON.stringify(props));
+    assert.equal(node(result, 'draft').type, 'noop');
+    assert.equal(node(result, 'after'), undefined);
+    assert.deepEqual(result.definition.edges.filter(e => e.from === 'draft'), []);
   }
   const plain = importShopifyFlow(chain(trigger(), action('draft', 'create_draft_order', { email: '{{order.email}}', note: 'n', tags: 'a' })));
   assert.equal(plain.ok, true, JSON.stringify(plain.report.validation.findings));
@@ -2891,7 +2990,7 @@ test('top-level action properties merge with nested properties instead of being 
   const draft = importShopifyFlow(chain(trigger(), { id: 'draft', type: 'ACTION', action: 'create_draft_order', lineItems: [{ variantId: 'v1', quantity: 1 }], properties: { email: 'a@b.com' } }));
   assert.equal(draft.ok, true, JSON.stringify(draft.report.validation.findings));
   assert.equal(node(draft, 'draft').args.email, 'a@b.com');
-  assert.deepEqual(node(draft, 'draft').args.line_items, [{ variantId: 'v1', quantity: 1 }]);
+  assert.deepEqual(node(draft, 'draft').args.line_items, [{ variant_id: 'v1', quantity: 1 }]);
   await assertSuccessParity(draft);
 });
 

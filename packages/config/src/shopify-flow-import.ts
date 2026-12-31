@@ -483,7 +483,7 @@ export const DEFAULT_COMMERCE_TOOL_DESCRIPTORS: readonly ShopifyToolDescriptorPi
   makeDefaultDescriptor('shopify_get_customer_data', 'readOnly'),
   makeDefaultDescriptor('shopify_get_product_data', 'readOnly'),
   makeDefaultDescriptor('shopify_get_inventory_data', 'readOnly'),
-  makeDefaultDescriptor('slack_post_message', 'nonIdempotent'),
+  makeDefaultDescriptor('slack_post_message', 'idempotent'),
   makeDefaultDescriptor('resend_send_email', 'nonIdempotent'),
   makeDefaultDescriptor('google_sheets_append_row', 'nonIdempotent'),
 ];
@@ -1096,35 +1096,116 @@ function parseDurationSeconds(raw: unknown, unitRaw: unknown): number | null {
   return null;
 }
 
-const DRAFT_ORDER_STRUCTURED_FIELDS: ReadonlyArray<readonly [targetKey: string, sourceKeys: readonly string[]]> = [
-  ['line_items', ['lineItems', 'line_items', 'lineItem', 'items']],
-  ['customer', ['customer']],
-  ['customer_id', ['customerId', 'customer_id']],
-  ['shipping_address', ['shippingAddress', 'shipping_address']],
-  ['billing_address', ['billingAddress', 'billing_address']],
-  ['shipping_line', ['shippingLine', 'shipping_line']],
-  ['applied_discount', ['appliedDiscount', 'applied_discount', 'discount', 'discounts']],
-  ['discount_code', ['discountCode', 'discount_code']],
-  ['custom_attributes', ['customAttributes', 'custom_attributes']],
-  ['metafields', ['metafields']],
-  ['tax_lines', ['taxLines', 'tax_lines']],
-  ['payment_terms', ['paymentTerms', 'payment_terms']],
-  ['purchasing_entity', ['purchasingEntity', 'purchasing_entity']],
-  ['products', ['products']],
-  ['variants', ['variants']],
-  ['variant_id', ['variantId', 'variant_id']],
-  ['variant_ids', ['variantIds', 'variant_ids']],
-  ['product_id', ['productId', 'product_id']],
-  ['quantity', ['quantity']],
-  ['quantities', ['quantities']],
-  ['phone', ['phone']],
-  ['currency_code', ['currencyCode', 'currency_code', 'currency']],
-  ['tax_exempt', ['taxExempt', 'tax_exempt']],
-  ['source_name', ['sourceName', 'source_name']],
-  ['reserve_inventory_until', ['reserveInventoryUntil', 'reserve_inventory_until']],
-  ['presentment_currency_code', ['presentmentCurrencyCode', 'presentment_currency_code']],
-  ['locale', ['locale']],
-];
+const DRAFT_ORDER_UNSUPPORTED_FIELDS = [
+  'billingAddress',
+  'billing_address',
+  'shippingLine',
+  'shipping_line',
+  'discountCode',
+  'discount_code',
+  'metafields',
+  'taxLines',
+  'tax_lines',
+  'paymentTerms',
+  'payment_terms',
+  'purchasingEntity',
+  'purchasing_entity',
+  'products',
+  'variants',
+  'variantId',
+  'variant_id',
+  'variantIds',
+  'variant_ids',
+  'productId',
+  'product_id',
+  'quantity',
+  'quantities',
+  'phone',
+  'currency',
+  'currencyCode',
+  'currency_code',
+  'taxExempt',
+  'tax_exempt',
+  'sourceName',
+  'source_name',
+  'reserveInventoryUntil',
+  'reserve_inventory_until',
+  'presentmentCurrencyCode',
+  'presentment_currency_code',
+  'locale',
+] as const;
+
+const DRAFT_ORDER_LINE_ITEM_KEYS: Readonly<Record<string, string>> = {
+  variantId: 'variant_id',
+  originalUnitPrice: 'original_unit_price',
+  price: 'original_unit_price',
+  requiresShipping: 'requires_shipping',
+  appliedDiscount: 'applied_discount',
+  customAttributes: 'custom_attributes',
+};
+
+const DRAFT_ORDER_ADDRESS_KEYS: Readonly<Record<string, string>> = {
+  firstName: 'first_name',
+  lastName: 'last_name',
+  provinceCode: 'province_code',
+  countryCode: 'country_code',
+};
+
+function normalizeDraftOrderDiscount(raw: unknown): unknown {
+  const source = Array.isArray(raw) && raw.length === 1 && isRecord(raw[0]) ? raw[0] : raw;
+  if (!isRecord(source)) return source;
+  const out: RecordValue = {};
+  for (const [key, value] of Object.entries(source)) {
+    const target = key === 'valueType' ? 'value_type' : key;
+    if (!(target in out) || key === target) out[target] = value;
+  }
+  return out;
+}
+
+function normalizeDraftOrderCustomAttributes(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map(entry => {
+    if (!isRecord(entry)) return entry;
+    const out: RecordValue = {};
+    if (entry.key !== undefined) out.key = typeof entry.key === 'number' || typeof entry.key === 'boolean' ? String(entry.key) : entry.key;
+    if (entry.value !== undefined) {
+      out.value = entry.value === null ? '' : typeof entry.value === 'number' || typeof entry.value === 'boolean' ? String(entry.value) : entry.value;
+    }
+    return out;
+  });
+}
+
+function normalizeDraftOrderAddress(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const out: RecordValue = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const target = own(DRAFT_ORDER_ADDRESS_KEYS, key) ?? key;
+    if (!(target in out) || key === target) out[target] = value;
+  }
+  return out;
+}
+
+function normalizeDraftOrderLineItems(raw: unknown, stringifyIdFn: (v: unknown) => unknown): unknown {
+  const list = isRecord(raw) ? [raw] : Array.isArray(raw) ? raw : null;
+  if (!list) return raw;
+  return list.map(entry => {
+    if (!isRecord(entry)) return entry;
+    const out: RecordValue = {};
+    for (const [key, value] of Object.entries(entry)) {
+      const target = own(DRAFT_ORDER_LINE_ITEM_KEYS, key) ?? key;
+      let normalized: unknown = value;
+      if (target === 'variant_id') {
+        normalized = typeof value === 'number' ? String(value) : stringifyIdFn(value);
+      } else if (target === 'applied_discount') {
+        normalized = normalizeDraftOrderDiscount(value);
+      } else if (target === 'custom_attributes') {
+        normalized = normalizeDraftOrderCustomAttributes(value);
+      }
+      if (!(target in out) || key === target) out[target] = normalized;
+    }
+    return out;
+  });
+}
 
 const PROP_CONTAINER_KEYS = [
   'properties',
@@ -2666,6 +2747,29 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const asStringExpr = (value: unknown): unknown =>
     isRecord(value) && typeof value.$expr === 'string' && !/^(?:concat|str)\(/.test(value.$expr) ? { $expr: `str(${value.$expr})` } : value;
 
+  const metafieldOwnerId = (
+    gidType: 'Order' | 'Customer' | 'Product' | 'Shop' | 'Company',
+    rawId: unknown,
+  ): unknown => {
+    if (rawId === undefined || rawId === null) return undefined;
+    if (typeof rawId === 'number' && Number.isFinite(rawId)) return `gid://shopify/${gidType}/${String(rawId)}`;
+    if (typeof rawId === 'string') {
+      const trimmed = rawId.trim();
+      if (!trimmed) return undefined;
+      return trimmed.startsWith('gid://shopify/') ? trimmed : `gid://shopify/${gidType}/${trimmed}`;
+    }
+    if (isRecord(rawId) && typeof rawId.$expr === 'string') {
+      const expr = rawId.$expr;
+      if (expr.includes('gid://shopify/') || expr.includes('admin_graphql_api_id')) return rawId;
+      if (/^(?:str\()?(?:trigger\.payload\.(?:id|order_id|customer\.id)|steps\.[A-Za-z0-9_]+\.output\.id)\)?$/.test(expr)) {
+        const strExpr = expr.startsWith('str(') ? expr : `str(${expr})`;
+        return { $expr: `concat('gid://shopify/${gidType}/', ${strExpr})` };
+      }
+      return rawId;
+    }
+    return rawId;
+  };
+
   const tagsOf = (value: unknown, scope: string | null, isSafe: (translated: unknown) => boolean): unknown[] | null | 'too_large' | 'secret' => {
     const list = Array.isArray(value)
       ? value
@@ -2764,16 +2868,57 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       tool: 'shopify_create_draft_order',
       sideEffects: 'non_idempotent',
       resource: 'none',
+      aliases: [
+        ['lineItems', 'line_items', 'lineItem', 'items'],
+        ['customerId', 'customer_id'],
+        ['shippingAddress', 'shipping_address'],
+        ['appliedDiscount', 'applied_discount', 'discount', 'discounts'],
+        ['customAttributes', 'custom_attributes'],
+      ],
       build: r => {
         const out: RecordValue = {
           email: r.text('email', 'email'),
           note: r.text('note', 'note'),
           tags: r.optionalTags('tags'),
         };
-        for (const [targetKey, sourceKeys] of DRAFT_ORDER_STRUCTURED_FIELDS) {
-          const val = r.structured(targetKey, ...sourceKeys);
-          if (val !== undefined) out[targetKey] = val;
+        const explicitCustomerId = r.text('customer id', 'customerId', 'customer_id');
+        if (explicitCustomerId !== undefined) {
+          out.customer_id =
+            typeof explicitCustomerId === 'number'
+              ? String(explicitCustomerId)
+              : asStringExpr(stringifyId(explicitCustomerId));
         }
+        const rawCustomer = r.get('customer');
+        if (rawCustomer !== undefined && rawCustomer !== null) {
+          if (typeof rawCustomer === 'string' || typeof rawCustomer === 'number') {
+            const customerText = r.text('customer id', 'customer');
+            if (out.customer_id === undefined && customerText !== undefined) {
+              out.customer_id =
+                typeof customerText === 'number' ? String(customerText) : asStringExpr(stringifyId(customerText));
+            }
+          } else {
+            const customerObj = r.structured('customer', 'customer');
+            if (isRecord(customerObj)) {
+              if (out.customer_id === undefined && customerObj.id !== undefined && customerObj.id !== null) {
+                out.customer_id =
+                  typeof customerObj.id === 'number'
+                    ? String(customerObj.id)
+                    : asStringExpr(stringifyId(customerObj.id));
+              }
+              if (out.email === undefined && customerObj.email !== undefined && customerObj.email !== null) {
+                out.email = asStringExpr(customerObj.email);
+              }
+            }
+          }
+        }
+        const lineItems = r.structured('line_items', 'lineItems', 'line_items', 'lineItem', 'items');
+        if (lineItems !== undefined) out.line_items = normalizeDraftOrderLineItems(lineItems, value => asStringExpr(stringifyId(value)));
+        const shippingAddress = r.structured('shipping_address', 'shippingAddress', 'shipping_address');
+        if (shippingAddress !== undefined) out.shipping_address = normalizeDraftOrderAddress(shippingAddress);
+        const appliedDiscount = r.structured('applied_discount', 'appliedDiscount', 'applied_discount', 'discount', 'discounts');
+        if (appliedDiscount !== undefined) out.applied_discount = normalizeDraftOrderDiscount(appliedDiscount);
+        const customAttributes = r.structured('custom_attributes', 'customAttributes', 'custom_attributes');
+        if (customAttributes !== undefined) out.custom_attributes = normalizeDraftOrderCustomAttributes(customAttributes);
         return out;
       },
     },
@@ -2831,8 +2976,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       resource: 'order',
       aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
       build: (r, id) => ({
-        owner_type: 'ORDER',
-        owner_id: id,
+        owner_id: metafieldOwnerId('Order', id),
         namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
         key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
         type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
@@ -2845,8 +2989,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       resource: 'customer',
       aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
       build: (r, id) => ({
-        owner_type: 'CUSTOMER',
-        owner_id: id,
+        owner_id: metafieldOwnerId('Customer', id),
         namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
         key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
         type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
@@ -2859,8 +3002,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       resource: 'product',
       aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
       build: (r, id) => ({
-        owner_type: 'PRODUCT',
-        owner_id: id,
+        owner_id: metafieldOwnerId('Product', id),
         namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
         key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
         type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
@@ -2873,8 +3015,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       resource: 'none',
       aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
       build: r => ({
-        owner_type: 'SHOP',
-        owner_id: r.text('shop id', 'shopId', 'shop_id', 'ownerId', 'owner_id'),
+        owner_id: metafieldOwnerId('Shop', r.text('shop id', 'shopId', 'shop_id', 'ownerId', 'owner_id')) ?? 'gid://shopify/Shop/current',
         namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
         key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
         type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
@@ -2887,8 +3028,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       resource: 'none',
       aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
       build: r => ({
-        owner_type: 'COMPANY',
-        owner_id: r.text('company id', 'companyId', 'company_id', 'ownerId', 'owner_id'),
+        owner_id: metafieldOwnerId('Company', r.required('company id', 'companyId', 'company_id', 'ownerId', 'owner_id')),
         namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
         key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
         type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
@@ -2961,7 +3101,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     },
     send_slack_message: {
       tool: 'slack_post_message',
-      sideEffects: 'non_idempotent',
+      sideEffects: 'idempotent',
       resource: 'none',
       aliases: [['channel', 'channelId'], ['message', 'text', 'body']],
       build: r => ({ channel: r.text('channel', 'channel', 'channelId'), text: r.text('message', 'message', 'text', 'body') }),
@@ -3269,6 +3409,34 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
           'SHOPIFY_CANCEL_ARG_UNSUPPORTED',
           `$.nodes.${nodeId}.args`,
           `Order cancellation "${rec.title}" supplied ${invalid.join(', ')} as a value that cannot be preserved (Liquid expressions and invalid enum or non-boolean values are not supported); it was replaced with a noop placeholder and the steps after it were disconnected instead of cancelling with substituted defaults.`,
+          rec.sourceId,
+          nodeId,
+        );
+        mappedNodes -= 1;
+        fallbackNodes += 1;
+        return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      }
+    }
+    if (spec.tool === 'shopify_create_draft_order') {
+      const dropped: string[] = DRAFT_ORDER_UNSUPPORTED_FIELDS.filter(name => props[name] !== undefined && props[name] !== null);
+      const rawCustomer = props.customer;
+      if (rawCustomer !== undefined && rawCustomer !== null && typeof rawCustomer !== 'string' && typeof rawCustomer !== 'number') {
+        if (!isRecord(rawCustomer)) {
+          dropped.push('customer');
+        } else {
+          const customerKeys = Object.entries(rawCustomer)
+            .filter(([, value]) => value !== undefined && value !== null)
+            .map(([key]) => key);
+          if (customerKeys.length === 0 || customerKeys.some(key => key !== 'id' && key !== 'email')) {
+            dropped.push('customer');
+          }
+        }
+      }
+      if (dropped.length > 0) {
+        pushImportError(
+          'SHOPIFY_DRAFT_ORDER_FIELDS_UNSUPPORTED',
+          `$.nodes.${nodeId}.args`,
+          `Draft order "${rec.title}" supplied ${dropped.join(', ')}, which the Connect draft-order tool cannot carry (supported fields: email, customer_id, note, tags, line_items, shipping_address, applied_discount, custom_attributes); it was replaced with a noop placeholder and the steps after it were disconnected instead of creating a draft order without those fields.`,
           rec.sourceId,
           nodeId,
         );

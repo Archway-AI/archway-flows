@@ -105,6 +105,8 @@ test('01: real Shopify .flow export with checksum, root.steps/links, config_fiel
   assert.equal(sim.ok, true, sim.error);
   const slackNode = result.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'slack_post_message');
   assert.ok(slackNode);
+  assert.equal(slackNode.sideEffects, 'idempotent');
+  assert.equal(slackNode.idempotencyKey, undefined);
   assert.equal(evaluateKernelExpr(slackNode.args.text.$expr, context), 'VIP #5001 ($349.50) - Note: Gift wrap');
   assert.ok(sim.steps.some(entry => entry.nodeId === slackNode.id));
 });
@@ -129,7 +131,9 @@ test('02: post-wait mutable order check auto-inserts shopify_get_order refresh_e
   assert.equal(refreshNode.sideEffects, 'none');
   assert.ok(result.definition.edges.some(e => e.from === waitNode.id && e.to === refreshNode.id));
   assert.ok(JSON.stringify(branchNode.condition).includes(`steps.${refreshNode.id}.output.fulfillment_status`));
-  assert.equal(metaNode.args.owner_type, 'ORDER');
+  assert.equal(slackNode.sideEffects, 'idempotent');
+  assert.equal(metaNode.args.owner_type, undefined);
+  assert.deepEqual(metaNode.args.owner_id, { $expr: "concat('gid://shopify/Order/', str(trigger.payload.id))" });
   assert.equal(metaNode.args.namespace, 'ops');
   assert.equal(metaNode.args.key, 'sla_breach');
 
@@ -154,6 +158,7 @@ test('02: post-wait mutable order check auto-inserts shopify_get_order refresh_e
     evaluateKernelExpr(slackNode.args.text.$expr, context),
     'Order #7001 ($129.00) still unfulfilled after 48h. Tags: priority, wholesale',
   );
+  assert.equal(evaluateKernelExpr(metaNode.args.owner_id.$expr, context), 'gid://shopify/Order/7001');
   assert.equal(evaluateKernelExpr(metaNode.args.value.$expr, context), 'breached:Warehouse delay');
 });
 
@@ -317,11 +322,13 @@ test('07: create_draft_order with lineItems/customer/shippingAddress plus captur
   const shopMeta = byTool('shopify_set_metafield');
 
   assert.ok(draft && capture && lineItem && archive && shopMeta);
-  assert.deepEqual(draft.args.line_items, [{ variantId: 'gid://shopify/ProductVariant/9001', quantity: 1 }]);
-  assert.deepEqual(draft.args.shipping_address, { city: 'Austin', countryCode: 'US' });
-  assert.deepEqual(draft.args.customer, { id: { $expr: 'trigger.payload.customer.id' } });
+  assert.deepEqual(draft.args.line_items, [{ variant_id: 'gid://shopify/ProductVariant/9001', quantity: 1 }]);
+  assert.deepEqual(draft.args.shipping_address, { city: 'Austin', country_code: 'US' });
+  assert.deepEqual(draft.args.customer_id, { $expr: 'str(trigger.payload.customer.id)' });
+  assert.equal(draft.args.customer, undefined);
   assert.equal(lineItem.args.allow_duplicates, false);
-  assert.equal(shopMeta.args.owner_type, 'SHOP');
+  assert.equal(shopMeta.args.owner_type, undefined);
+  assert.equal(shopMeta.args.owner_id, 'gid://shopify/Shop/current');
 
   const { sim } = await executeCodeAndSimulate(result.definition, {
     ...EVENT_META,
@@ -372,7 +379,11 @@ test('09: customer post-wait refresh auto-inserts shopify_get_customer and feeds
   assert.ok(warningCodes(result).includes('SHOPIFY_POST_WAIT_REFRESH_INSERTED'));
 
   const metafields = result.definition.nodes.filter(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
-  assert.deepEqual(metafields.map(n => n.args.owner_type), ['CUSTOMER', 'COMPANY']);
+  assert.deepEqual(metafields.map(n => n.args.owner_type), [undefined, undefined]);
+  assert.deepEqual(metafields.map(n => n.args.owner_id), [
+    { $expr: "concat('gid://shopify/Customer/', str(trigger.payload.id))" },
+    'gid://shopify/Company/42',
+  ]);
 
   const freshCustomer = { id: 9001, total_spent: '1499.60', tags: 'loyalty, early-adopter' };
   const { sim, context } = await executeCodeAndSimulate(
@@ -396,7 +407,8 @@ test('10: inventory trigger with get_product_data, get_inventory_data, hide_prod
   assert.ok(result.definition.nodes.some(n => n.type === 'connect_tool' && n.tool === 'shopify_hide_product'));
   assert.ok(result.definition.nodes.some(n => n.type === 'connect_tool' && n.tool === 'shopify_publish_product'));
   const prodMeta = result.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
-  assert.equal(prodMeta.args.owner_type, 'PRODUCT');
+  assert.equal(prodMeta.args.owner_type, undefined);
+  assert.equal(prodMeta.args.owner_id, 'gid://shopify/Product/777');
 
   const { sim } = await executeCodeAndSimulate(result.definition, { ...EVENT_META, payload: { inventory_item_id: 111, available: 0 } });
   assert.equal(sim.ok, true, sim.error);
@@ -534,5 +546,106 @@ test('real Shopify .flow foreach/loop port variants and send_admin_api_request m
     assert.ok(liquidHelper, bodyPort);
     const rendered = await execCodeNode(liquidHelper, { trigger: EVENT_META, loop: { item: { sku: 'abc-1' } } });
     assert.deepEqual(rendered, { value: 'ABC-1' });
+  }
+});
+
+test('all real Shopify .flow fixtures validate strictly against top25.ts schemas for shopify_set_metafield, shopify_create_draft_order, and slack_post_message', async () => {
+  const str = maxLength => ({ type: 'string', minLength: 1, maxLength });
+  const int = (minimum = 0) => ({ type: 'integer', minimum });
+  const bool = () => ({ type: 'boolean' });
+  const strictObj = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
+  const strictSchemas = {
+    shopify_set_metafield: strictObj(
+      { owner_id: str(128), namespace: str(64), key: str(64), type: str(64), value: str(8000) },
+      ['owner_id', 'namespace', 'key', 'type', 'value'],
+    ),
+    shopify_create_draft_order: strictObj(
+      {
+        email: str(254),
+        customer_id: str(128),
+        note: str(4000),
+        tags: { type: 'array', items: str(64), maxItems: 50 },
+        line_items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              variant_id: str(128),
+              title: str(256),
+              quantity: int(1),
+              original_unit_price: { type: ['string', 'number'] },
+              sku: str(128),
+              taxable: bool(),
+              requires_shipping: bool(),
+            },
+            additionalProperties: true,
+          },
+          maxItems: 250,
+        },
+        shipping_address: {
+          type: 'object',
+          properties: {
+            first_name: str(128),
+            last_name: str(128),
+            company: str(256),
+            address1: str(256),
+            address2: str(256),
+            city: str(128),
+            province: str(128),
+            province_code: str(32),
+            country: str(128),
+            country_code: str(8),
+            zip: str(32),
+            phone: str(64),
+          },
+          additionalProperties: true,
+        },
+        applied_discount: {
+          type: 'object',
+          properties: {
+            title: str(128),
+            description: str(512),
+            value: { type: ['number', 'string'] },
+            value_type: str(32),
+          },
+          additionalProperties: true,
+        },
+        custom_attributes: {
+          type: 'array',
+          items: strictObj({ key: str(128), value: { type: 'string', maxLength: 2000 } }, ['key', 'value']),
+          maxItems: 100,
+        },
+      },
+      [],
+    ),
+    slack_post_message: strictObj({ channel: str(64), text: str(4000), thread_ts: str(64) }, ['channel', 'text']),
+  };
+  const strictDescriptors = DEFAULT_COMMERCE_TOOL_DESCRIPTORS.map(desc =>
+    Object.hasOwn(strictSchemas, desc.name)
+      ? { ...desc, inputSchema: strictSchemas[desc.name] }
+      : desc,
+  );
+  const fixtures = [
+    '01-vip-order-tag-and-slack.flow',
+    '02-wait-48h-unfulfilled-alert.flow',
+    '03-run-code-risk-scoring.flow',
+    '04-for-each-line-items-liquid.flow',
+    '05-liquid-control-tags-invoice-digest.flow',
+    '06-send-admin-api-request-and-queries.flow',
+    '07-draft-order-and-core-admin-actions.flow',
+    '08-high-risk-http-webhook-auth.flow',
+    '09-customer-wait-refresh-and-metafield.flow',
+    '10-product-inventory-low-hide-and-notify.flow',
+  ];
+  for (const name of fixtures) {
+    const result = importShopifyFlow(loadFixture(name), { toolDescriptors: strictDescriptors });
+    assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.report.validation.findings)}`);
+    const ts = validateFlowDefinition(result.definition, {
+      strict: true,
+      toolSchemasByProfile: new Map([['default', new Map(strictDescriptors.map(desc => [desc.name, { ...desc, inputSchema: desc.inputSchema ?? {} }]))]]),
+    });
+    assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], `${name}: ${JSON.stringify(ts.findings)}`);
+    const wasm = await wasmValidateFlow(result.definition);
+    assert.equal(wasm.valid, true, `${name}: ${JSON.stringify(wasm.errors)}`);
   }
 });
