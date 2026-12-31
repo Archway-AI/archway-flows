@@ -309,7 +309,16 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
           <div className="studio-frame-body">
             {contextChanged && (
               <div className="runs-notice" role="alert">
-                <span>Your organization or account changed. Switch back to keep editing, or reload and discard unsaved changes.</span>
+                <span>
+                  Your account, organization or store changed.{' '}
+                  Switch back and reopen {appName} in another tab, then return here to keep editing.
+                  Reloading discards unsaved changes.
+                </span>
+                {initialContext.consoleUrl && (
+                  <a className="studio-button" href={initialContext.consoleUrl} target="_blank" rel="noopener noreferrer">
+                    Open Console in a new tab
+                  </a>
+                )}
                 <button type="button" className="studio-button" onClick={() => window.location.reload()}>Reload</button>
               </div>
             )}

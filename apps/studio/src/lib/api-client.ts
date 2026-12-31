@@ -81,6 +81,7 @@ const MESSAGE_BY_CODE = new Map([
 ]);
 function errorMessage(status: number, body: unknown): string {
   if (!object(body)) return status >= 500 ? NO_ANSWER : `The server refused this request (${status}).`;
+  if (status === 409 && body.error === 'org_context_changed') return 'Switch back to try again.';
   const said = String(body.message ?? body.error ?? body.code ?? REQUEST_REFUSED);
   return MESSAGE_BY_CODE.get(said) ?? said;
 }

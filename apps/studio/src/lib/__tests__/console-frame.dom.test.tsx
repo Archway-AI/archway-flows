@@ -462,6 +462,7 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   const render = (orgId: string) => act(async () => root.render(
     <FlowsAppFrame apiEnabled initialContext={{
       ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId, orgRole: 'admin', replayScope: currentScope,
+      consoleUrl: 'https://console.example.test',
     }}>
       <StandaloneWorkspace apiEnabled slug={SAMPLE_FLOW.slug} />
     </FlowsAppFrame>,
@@ -476,8 +477,19 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   currentScope = 'person-b';
   await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'Save draft')!.click());
   expect(writes).toEqual([]);
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Switch back');
-  expect(host.querySelector('[role="alert"] button')?.textContent).toBe('Reload');
+  expect(host.textContent).toContain('Switch back to try again.');
+  const alert = host.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain('store');
+  expect(alert.textContent).toContain('unsaved changes');
+  const link = alert.querySelector('a')!;
+  expect(link.getAttribute('href')).toBe('https://console.example.test');
+  expect(link.textContent).toContain('Open Console in a new tab');
+  expect(link.target).toBe('_blank');
+  expect(link.rel).toBe('noopener noreferrer');
+  const reload = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(reload);
+  expect(reload.defaultPrevented).toBe(true);
+  expect(alert.querySelector('button')?.textContent).toBe('Reload');
   expect(stepTitle().value).toBe('Private edit');
   await render('org_b');
   expect(stepTitle().value).toBe('person-b');
