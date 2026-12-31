@@ -21,7 +21,7 @@ pnpm -r typecheck
 FLOWS_REQUIRE_CARGO=1 node scripts/check-invariants.mjs
 ```
 
-To run the full verification suite (including ephemeral Postgres 18 `FORCE ROW LEVEL SECURITY` tests, all 12 template dry-runs, Studio SSR checks, manifest checksum verification, and live Temporal end-to-end suites):
+To run the full verification suite (including ephemeral Postgres 18 `FORCE ROW LEVEL SECURITY` tests, all 18 template dry-runs, Studio SSR checks, manifest checksum verification, and live Temporal end-to-end suites):
 
 ```sh
 bash scripts/verify-phase4.sh

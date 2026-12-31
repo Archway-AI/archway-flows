@@ -60,7 +60,7 @@ echo "=== 2. Repository Invariants & Permissive OSS License Audit (Rust Crates +
 FLOWS_REQUIRE_CARGO=1 node scripts/check-invariants.mjs
 node --test scripts/check-invariants.test.mjs
 
-echo "=== 3. Postgres 18 FORCE RLS Control Plane, Extensions (6 Apps / 12 Templates), Agent Worker, CLI & Studio Tests ==="
+echo "=== 3. Postgres 18 FORCE RLS Control Plane, Extensions (6 Apps / 18 Templates), Agent Worker, CLI & Studio Tests ==="
 if [[ -z "${FLOWS_TEST_DATABASE_URL:-}" ]]; then
   POSTGRES_PASSWORD=$(node -p "crypto.randomUUID()")
   export POSTGRES_PASSWORD
@@ -73,7 +73,7 @@ fi
 export FLOWS_REQUIRE_PG=1 FLOWS_TEST_BOOTSTRAP=1 FLOWS_REQUIRE_WASM=1
 pnpm -r --workspace-concurrency=1 test
 
-echo "=== 4. Estate Starter Flows & All 12 Templates CLI Dry-Run + Phase 2 Burst/Fairness Soak ==="
+echo "=== 4. Estate Starter Flows & All 18 Templates CLI Dry-Run + Phase 2 Burst/Fairness Soak ==="
 for flow in \
   examples/extensions/commerce-unfulfilled-order-followup.flow.json \
   examples/extensions/subscriptions-dunning-escalation.flow.json \

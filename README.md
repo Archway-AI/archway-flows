@@ -1,9 +1,81 @@
 # Archway Flows
 
-Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. It runs on Temporal (MIT), Rust (`temporalio-sdk`, `wasmi`, and `rmcp`), Postgres 18 (`FORCE ROW LEVEL SECURITY`), Archway Connections, Archway Connect, and Archway Action Ledger.
+[![CI](https://github.com/Archway-AI/archway-flows/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-flows/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Live Demo](https://img.shields.io/badge/live_demo-flows.archwayai.com-0f766e.svg)](https://flows.archwayai.com)
+[![Temporal](https://img.shields.io/badge/durable_runtime-Temporal_(MIT)-141414.svg)](https://temporal.io)
+[![Rust + QuickJS-NG](https://img.shields.io/badge/engine-Rust_%2B_QuickJS--NG-b7410e.svg)](docs/BENCHMARKS.md)
+[![PostgreSQL 18](https://img.shields.io/badge/database-PostgreSQL_18_FORCE_RLS-336791.svg)](docs/database.md)
 
-## Architecture, Operations, and Migration Docs
+Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. It runs pinned-version workflows on Temporal (MIT) with a Rust worker (`temporalio-sdk`, `wasmi`, QuickJS-NG, and `rmcp`) and enforces tenant isolation in PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`). Standalone authoring and simulation work out of the box, and optional Archway Connect and Action Ledger add vaulted credentials and governed approvals.
 
+## Simulate your first order review
+
+Try the [order review workflow](examples/commerce-order-review.flow.json) from the repository root with Node.js 24+ and pnpm 10+. The demo runs locally without Docker, API keys or an Archway account.
+
+```sh
+pnpm --filter '@archwayai/flows-cli...' install --frozen-lockfile --ignore-scripts
+pnpm demo
+```
+
+The [sample order](examples/triggers/pre-order.json) contains a pre-order item. Follow the four steps in the JSON trace. The order matches the review rule. The simulator previews the lookup, assumes approval and shows the note it would write for `demo-1042`. Look for `"finalStatus": "succeeded"` and `"executedExternalWrites": 0`.
+
+To see the other path, run the CLI without a trigger payload. The branch returns `false` and the simulation ends after one step.
+
+```sh
+node packages/cli/dist/index.js test examples/commerce-order-review.flow.json --dry-run
+```
+
+For the full editor and worker, follow the [self-host quickstart](#self-hosted-quickstart).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  TRIG["Flows Studio (WASM kernel via /api/kernel-wasm), CLI, webhooks, and schedules"] --> API["Flows API (Hono + Node 24)"]
+  API --> PG[("PostgreSQL 18 (FORCE RLS)")]
+  API --> TEMP["Temporal Server (MIT)"]
+  TEMP --> WORKER["flows-worker (Rust + wasmi + QuickJS-NG)"]
+  WORKER --> PG
+  WORKER -.->|"Optional MCP tools"| CONNECT["Archway Connect"]
+  WORKER -.->|"Optional approvals"| LEDGER["Action Ledger"]
+```
+
+## Measured performance
+
+Every figure below comes from release builds on one 12-core Apple M6 arm64 machine under shared load, with zero errors across all runs. Run `node scripts/bench/run-all.mjs` to reproduce and see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full methodology, ranges, and caveats.
+
+| Benchmark | Measured result | Scope |
+| --- | --- | --- |
+| Warm QuickJS-NG sandbox vs fresh Node.js process per call | **61.6x faster** median (0.563 ms vs 34.703 ms, cold sandbox 1.836 ms) | 7 alternating rounds of 100 calls (`WasmSandbox::execute_js`) |
+| Rust kernel vs TypeScript authoring validator | **3.5x to 4.4x faster** median (validation 3.9x at 33.55 µs, expressions 3.5x at 0.316 µs, filters 4.4x at 0.506 µs) | 7 alternating rounds (`flows-kernel` vs `@archwayai/flows-config`) |
+| Per-tenant fair queue under noisy-tenant burst | **92.6 ms vs 1,053.5 ms** median (quiet tenant finishes first in all 5 runs) | 5 end-to-end runs of 20 Temporal workflows (16 noisy, 4 quiet, limit 2) |
+
+## Self-hosted quickstart
+
+Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), Temporal, `flows-api`, `flows-worker`, and `flows-studio` in one command. The script generates a mode-600 `.env` with strong local secrets on first run and preserves your existing `.env` on reruns.
+
+```sh
+./deploy/single-host/up.sh
+```
+
+Verify readiness, save a draft flow, and run a zero-write dry-run simulation:
+
+```sh
+set -a && . ./.env && set +a
+curl -fsS http://127.0.0.1:4101/readyz
+curl -fsS -X POST http://127.0.0.1:4101/v1/flows -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"slug":"hello-sim","title":"Normalize warehouse","definition":{"schema":"archway.flows.definition.v1","slug":"hello-sim","title":"Normalize warehouse","tenant":{"connectProfileSlug":"local"},"trigger":{"id":"start","type":"manual"},"nodes":[{"id":"shape","type":"transform","input":{},"fields":{"warehouse":{"$expr":"upper(trigger.warehouse)"}}}],"edges":[{"from":"start","port":"out","to":"shape"}]}}'
+curl -fsS -X POST http://127.0.0.1:4101/v1/flows/hello-sim/simulate -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" -H "Content-Type: application/json" -d '{"triggerPayload":{"warehouse":"pdx"}}'
+```
+
+All ports bind to `127.0.0.1` by default (`4102` for `flows-studio`, `4101` for `flows-api`, `8233` for Temporal UI, `7233` for Temporal gRPC, and `5439` for PostgreSQL 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) publish to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
+
+See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and cold and warm startup measurements, and [deploy/single-host/README.md](deploy/single-host/README.md) for single-host Linux systemd deployments with atomic nightly PostgreSQL and blob backups.
+
+## Architecture, operations, and migration docs
+
+- [Measured runtime benchmarks](docs/BENCHMARKS.md) covers warm QuickJS-NG isolation, Rust kernel throughput, per-tenant fair-queue isolation, and reproduction steps.
 - [Standalone and paired deployments](docs/ESTATE-COMPATIBILITY.md) explains template availability, Connect profiles and how to verify CRM and Help Desk compatibility.
 - [docs/RFC-PHASE-0.md](docs/RFC-PHASE-0.md) documents the architecture RFC, security invariants, schemas, and phased roadmap.
 - [docs/OPERATIONS-AUTOSCALING.md](docs/OPERATIONS-AUTOSCALING.md) covers production scaling for Temporal worker fleets, shared blob storage, Postgres 18 and PgBouncer sizing, tenant quotas, and disaster recovery.
@@ -33,28 +105,10 @@ Archway Flows is an Apache-2.0 durable automation engine for commerce, operation
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.
 - `packages/cli` ships the `archway-flows` CLI with `init`, `validate`, `plan`, `apply`, `export`, `runs`, `test --dry-run`, and `replay --from`.
 - `apps/api` is the Hono HTTP control plane for flow versions, three-tier Console RBAC (`owner`/`admin`, `editor`, `viewer`), per-org run and step quotas (`GET/PUT /v1/quotas`, `GET /v1/usage`), immutable audit export (`GET /v1/audit/export`), Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
-- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
+- `apps/studio` is the Flows Studio visual editor built with Next.js 16, React 19, `@archwayai/ui`, and `@xyflow/react` (MIT). It serves the compiled Rust WASM kernel at `/api/kernel-wasm` and runs standalone or mounts inside Archway Console through `FlowsStudioWorkspace`.
 - `schemas/`, `examples/`, `console-app.manifest.json`, `agent-pack/`, and `deploy/single-host/` contain the JSON Schema 2020-12 contracts, 18 validated starter templates, Console manifest, verifiable GitOps agent pack, and Linux systemd deployment kit.
 
-## Turnkey Self-Host Quickstart
-
-1. Copy `.env.example` to `.env` and fill the required secrets (`openssl rand -hex 24`):
-
-```sh
-cp .env.example .env
-```
-
-2. Launch Postgres 18, schema bootstrap (`db-init`), Temporal, `flows-api` (`127.0.0.1:4101`), `flows-worker`, and `flows-studio` (`127.0.0.1:4102`):
-
-```sh
-docker compose -f compose.quickstart.yml up --build
-```
-
-See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the open cold and warm startup measurements.
-
-For single-host Linux systemd production deployments with atomic nightly Postgres and blob backups (supporting optional `age` encryption), see [deploy/single-host/README.md](deploy/single-host/README.md).
-
-## Public Forms and Chat
+## Public forms and chat
 
 Public form and chat links (`/v1/ingress/forms/{token}`, `/v1/ingress/chat/{token}`) apply these limits per link, before the organization quota is used:
 
@@ -92,21 +146,7 @@ With none of these configured, `cf-connecting-ip`, `x-real-ip` and `x-forwarded-
 | DigitalOcean App Platform | `do-connecting-ip` (it carries the client address; `X-Forwarded-For` reflects the ingress server) |
 | Nginx or Caddy reverse proxy | `x-real-ip`, only when the proxy sets it from `$remote_addr` |
 
-## Self-Hosted Quickstart
-
-Run Postgres 18 (`FORCE ROW LEVEL SECURITY`), Temporal, the API, the Rust worker, and Flows Studio locally with `compose.quickstart.yml`:
-
-```sh
-cp .env.example .env
-# Populate required hex secrets in .env (for example with `openssl rand -hex 24`)
-docker compose -f compose.quickstart.yml up --build
-```
-
-See the [database guide](docs/database.md#privilege-manifest-and-timing) for privilege checks and the startup measurement procedure.
-
-All ports bind to `127.0.0.1` by default (`4101` for `flows-api`, `4102` for `flows-studio`, `7233` for Temporal, `8233` for Temporal UI, and `5439` for Postgres 18). Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry as `ghcr.io/archway-ai/flows-api`, `ghcr.io/archway-ai/flows-studio`, and `ghcr.io/archway-ai/flows-worker`.
-
-## Authoring, Triggers, and Importers
+## Authoring, triggers, and importers
 
 - **Flows Studio (`apps/studio`).** Visual flow editor with orthogonal edges, horizontal and vertical layout switching, structured condition editing, inline step numbers and anomaly sparklines, a code step editor with isolated preview, past-run comparison, provenance inspection, hosted public form and chat pages (`/forms/[token]` and `/chat/[token]`), Connect binding management, and an interactive trigger tester.
 - **Triggers and runtime.** Supports `connections_event`, `webhook` (including declarative lifecycle management for Stripe, GitHub, Linear, and Zendesk), `schedule`, `poll`, `form`, `chat`, `email`, `manual`, `subflow`, and `mcp_tool`, alongside `file_transform`, native multi-provider `llm` steps, `agent`, `agent_loop`, mid-flow human input resume, and `runMode` (`live`, `manual`, `draft`).

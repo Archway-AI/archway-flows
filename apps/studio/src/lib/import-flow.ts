@@ -278,8 +278,6 @@ function finalizeFlowImport(
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
   const placeholders = collectPlaceholderWarnings(result.definition, result.report.warnings);
 
-  // Shopify counts recognized actions as mapped even when a missing tool leaves a
-  // placeholder. One source action can generate a separate warning for each tag.
   const missingToolSteps = new Set<string>();
   if (ok && source === 'shopify') {
     for (const warning of result.report.warnings) {
@@ -345,7 +343,6 @@ function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
   return node.type === 'noop' && isRecordValue(node.config) && node.config.migrationPlaceholder === true;
 }
 
-// A deliberate no-action step has the same type as a step the importer skipped.
 const PLACEHOLDER_CODES = new Set([
   'N8N_UNSUPPORTED_NODE',
   'N8N_DISABLED_NODE',
@@ -559,7 +556,6 @@ export function buildImportGraphPreview(
     const row = rowsByColumn.get(column) ?? 0;
     rowsByColumn.set(column, row + 1);
     const label = graphLabel(raw, id);
-    // The graph can fall back to the translated type, but the step name cannot.
     const provider = role === 'trigger' && raw.type === 'webhook' && typeof raw.provider === 'string'
       ? getWebhookProvider(raw.provider)
       : undefined;
