@@ -1,7 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ImportFlowModal } from '../../components/ImportFlowModal';
+import { ImportFlowModal, PlaceholderStepList } from '../../components/ImportFlowModal';
 import { previewStudioImport } from '../import-flow';
 import type { StudioDataSource } from '../types';
 import type { ConnectedAccount } from '../wave5c-api';
@@ -167,4 +167,18 @@ describe('import preview step names', () => {
       'Brought in', 'Not translated', 'Not translated',
     ]);
   });
+});
+
+it('distinguishes a long list of generated placeholders from original step counts', async () => {
+  const warnings = Array.from({ length: 22 }, (_, index) => ({
+    nodeId: String(index), title: 'Order tag', message: 'Needs setup.',
+  }));
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  mounted = { root, host };
+  await act(async () => { root.render(<PlaceholderStepList warnings={warnings} />); });
+  expect(host.querySelectorAll('li')).toHaveLength(20);
+  expect(host.textContent).toContain('Showing the first 20 of 22 placeholders');
+  expect(host.textContent).not.toContain('22 steps');
 });

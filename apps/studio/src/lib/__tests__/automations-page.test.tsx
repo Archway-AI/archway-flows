@@ -108,3 +108,29 @@ describe('an imported file', () => {
     expect(said(text)).toMatch(/^Paid orders from n8n \d+ steps? brought over/);
   });
 });
+
+describe('Shopify file summary', () => {
+  function summary(trigger: string) {
+    const preview = readImport(JSON.stringify({
+      name: 'Order tags',
+      steps: [
+        { id: 'start', type: 'TRIGGER', trigger, next: 'tag' },
+        { id: 'tag', type: 'ACTION', action: 'add_order_tags', properties: { tags: ['vip', 'review'] } },
+      ],
+    }), '')!;
+    return renderToStaticMarkup(<ImportSummary preview={preview} />);
+  }
+
+  it('counts one original step needing setup for an action with multiple tags', () => {
+    const html = summary('shopify/orders/create');
+    expect(html).toContain('1 step brought over');
+    expect(html).toContain('1 step needs setting up');
+  });
+
+  it('does not claim to have brought over steps in a blocked file', () => {
+    const html = summary('mystery');
+    expect(html).toContain('this from being saved');
+    expect(html).not.toContain('brought over');
+    expect(html).not.toContain('to check after import');
+  });
+});

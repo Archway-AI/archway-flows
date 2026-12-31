@@ -180,14 +180,15 @@ export function ImportSummary({ preview, children, fileError }: { fileError?: st
           <p>
             <strong>{report.sourceName}</strong> from {report.source === 'n8n' ? 'n8n' : 'Shopify Flow'}
           </p>
-          <ul>
-            <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
-            {report.fallbackNodes > 0 && <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>}
-            {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
-            {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
-            {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
-          </ul>
-          {!report.ok && (
+          {report.ok ? (
+            <ul>
+              <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
+              {report.fallbackNodes > 0 && <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>}
+              {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
+              {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
+              {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
+            </ul>
+          ) : (
             <p className="studio-auto-problem" role="alert">
               {counted(report.errors.length, 'problem stops', 'problems stop')} this from being saved.
             </p>

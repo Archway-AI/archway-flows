@@ -426,9 +426,8 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
         <span className="studio-field-label">Steps to replace</span>
       </span>
       <p>
-        {count === 1
-          ? '1 step could not be brought over and was left empty. Replace it before publishing.'
-          : `${count} steps could not be brought over and were left empty. Replace them before publishing.`}
+        Placeholders do nothing. Replace or remove them before publishing.
+        {count > PLACEHOLDERS_SHOWN && ` Showing the first ${PLACEHOLDERS_SHOWN} of ${count} placeholders.`}
       </p>
       <ul className="studio-issue-list">
         {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
