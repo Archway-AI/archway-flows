@@ -1728,7 +1728,7 @@ mod shadow_sink_tests {
             idempotency_dedupe_key: None,
             idempotency_dedupe_owner: None,
             idempotency_dedupe_deadline_ms: None,
-            flow_slug: Some("magic-story-soak".into()),
+            flow_slug: Some("fieldwork-soak".into()),
             run_id: Some("run_42".into()),
             step_id: Some(step.into()),
         };
@@ -1786,7 +1786,7 @@ mod shadow_sink_tests {
         let seen = captured.lock().unwrap();
         assert_eq!(seen.len(), 4);
         assert_eq!(seen[0].0, "step_post");
-        assert_eq!(seen[0].1["flow_slug"], "magic-story-soak");
+        assert_eq!(seen[0].1["flow_slug"], "fieldwork-soak");
         assert_eq!(seen[0].1["run_id"], "run_42");
         assert_eq!(seen[0].1["step_id"], "step_post");
         assert_eq!(seen[0].1["method"], "POST");
