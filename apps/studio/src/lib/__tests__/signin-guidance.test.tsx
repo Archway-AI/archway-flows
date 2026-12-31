@@ -47,8 +47,15 @@ describe('Automations sign-in guidance', () => {
   });
 
   it('keeps explicit sign-in and organization mismatch separate', async () => {
-    expect(await page()).not.toContain('role="alert"');
-    expect(await page('organization_mismatch')).toContain('Choose the requested organization in Console');
+    const ordinary = await page();
+    expect(ordinary).not.toContain('role="alert"');
+    expect(ordinary).toContain('href="/api/auth/sign-in?returnTo=%2Fruns"');
+
+    const mismatch = await page('organization_mismatch');
+    expect(mismatch).toContain('Choose the requested organization in Console');
+    expect(mismatch).toContain('href="https://console.example.test"');
+    expect(mismatch).not.toContain('/api/auth/sign-in');
+    expect(mismatch).not.toContain('Sign in to Automations');
   });
 });
 

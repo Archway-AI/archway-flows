@@ -1,11 +1,11 @@
 import { LonePage } from '@archwayai/ui/ui';
+import { ConsoleSignInGate } from '../../_components/ConsoleSignInGate';
 import { isStudioSelection } from '../../../lib/studio-return';
 import { readServerFrameContext } from '../../../lib/server-frame';
 
 export const dynamic = 'force-dynamic';
 
 const ERROR_COPY: Record<string, string> = {
-  organization_mismatch: 'Choose the requested organization in Console and open Automations again.',
   console_denied: 'Archway Console declined the sign-in request.',
   invalid_callback: 'We could not finish signing you in. Start again.',
   expired_sign_in: 'That sign-in took too long. Start again.',
@@ -21,6 +21,24 @@ export default async function SignInPage({
 }) {
   const params = await searchParams;
   const ctx = await readServerFrameContext();
+  if (params.error === 'organization_mismatch' && ctx.consoleConfigured) {
+    if (!ctx.consoleUrl) return <ConsoleSignInGate frame={ctx} returnTo="/" />;
+
+    return (
+      <LonePage>
+        <section className="grid w-[min(25rem,calc(100vw-3rem))] justify-self-center gap-5 text-center" aria-labelledby="organization-title">
+          <h1 id="organization-title" className="text-2xl font-semibold tracking-tight">Check your organization</h1>
+          <p className="text-ds-muted" role="alert">
+            Choose the requested organization in Console and open Automations again.
+          </p>
+          <a className="rounded-ds-sm bg-ds-foreground text-ds-card px-4 py-2.5 font-medium" href={ctx.consoleUrl}>
+            Open Archway Console
+          </a>
+        </section>
+      </LonePage>
+    );
+  }
+
   const errorMessage =
     typeof params.error === 'string' && params.error.length > 0
       ? Object.hasOwn(ERROR_COPY, params.error)
