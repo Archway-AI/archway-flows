@@ -73,3 +73,61 @@ describe('a blocked import file', () => {
     expect(dialog.querySelector('select')).toBeNull();
   });
 });
+
+describe('import preview step names', () => {
+  it('keeps the source step distinct from its translation and any missing account', async () => {
+    const source = JSON.stringify({
+      name: 'Inventory alert',
+      nodes: [
+        { name: 'New stock', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'products/update' }, position: [0, 0] },
+        {
+          name: 'Check inventory',
+          type: 'n8n-nodes-base.if',
+          parameters: { conditions: { number: [{ value1: '={{ $json.stock }}', operation: 'smaller', value2: 10 }] } },
+          position: [200, 0],
+        },
+        {
+          name: 'Alert team',
+          type: 'n8n-nodes-base.slack',
+          parameters: { resource: 'message', operation: 'post', channel: 'example', text: 'Example' },
+          credentials: { slackApi: { name: 'Example' } },
+          position: [400, 0],
+        },
+        { name: 'noop', type: 'example.unsupported', parameters: {}, position: [400, 100] },
+      ],
+      connections: {
+        'New stock': { main: [[{ node: 'Check inventory', type: 'main', index: 0 }]] },
+        'Check inventory': { main: [[{ node: 'Alert team', type: 'main', index: 0 }], [{ node: 'noop', type: 'main', index: 0 }]] },
+      },
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted = { root, host };
+    await act(async () => {
+      root.render(
+        <ImportFlowModal
+          open
+          initialText={source}
+          initialAddress="inventory-alert"
+          dataSource={{} as StudioDataSource}
+          onClose={() => undefined}
+          onImportedFlow={() => undefined}
+          loadConnectedAccounts={async () => ({ status: 'ok', accounts: [] })}
+        />,
+      );
+    });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const rows = Array.from(dialog.querySelectorAll('.studio-import-steps tbody tr'), row =>
+      Array.from(row.querySelectorAll('td'), cell => cell.textContent?.trim()),
+    );
+    expect(rows).toEqual([
+      ['Shopify trigger', 'Webhook', 'Brought in'],
+      ['Check inventory', 'Check', 'Brought in'],
+      ['Alert team', 'Placeholder', 'Not translated'],
+      ['noop', 'Placeholder', 'Not translated'],
+    ]);
+    expect(dialog.textContent).toContain('Needs an account');
+    expect(dialog.textContent).toContain('Choosing an account');
+  });
+});

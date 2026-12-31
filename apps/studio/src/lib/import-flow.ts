@@ -1,6 +1,7 @@
 import {
   applyN8nCredentialMappings,
   auditFlowAccountRequirements,
+  getWebhookProvider,
   importN8nWorkflow,
   importShopifyFlow,
   isValidSecretRef,
@@ -77,6 +78,7 @@ export interface ImportPlaceholderWarning {
 }
 
 export interface ImportGraphNode {
+  readonly sourceLabel: string | null;
   readonly id: string;
   readonly label: string;
   readonly type: string;
@@ -533,9 +535,18 @@ export function buildImportGraphPreview(
   const place = (id: string, raw: Record<string, unknown>, role: ImportGraphNode['role'], column: number) => {
     const row = rowsByColumn.get(column) ?? 0;
     rowsByColumn.set(column, row + 1);
+    const label = graphLabel(raw, id);
+    // The graph can fall back to the translated type, but the source column cannot.
+    const provider = role === 'trigger' && raw.type === 'webhook' && typeof raw.provider === 'string'
+      ? getWebhookProvider(raw.provider)
+      : undefined;
+    const sourceLabel = typeof raw.title === 'string' && raw.title.trim()
+      ? label
+      : provider ? `${provider.name} trigger` : null;
     nodes.push({
       id,
-      label: graphLabel(raw, id),
+      label,
+      sourceLabel,
       type: typeof raw.type === 'string' ? raw.type : '',
       role,
       column,

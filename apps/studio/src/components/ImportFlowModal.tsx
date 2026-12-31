@@ -1163,8 +1163,8 @@ export function ImportFlowModal({
                   <div className="studio-import-steps">
                     <DataTable label="Imported steps" rows={[...preview.graph.nodes]} rowId={node => node.id}
                       columns={[
-                        { id: 'name', label: `In ${TAB_LABELS[tab]}`, phone: 'primary', cell: node => <div className="studio-import-step-name">{node.type === 'noop' ? 'No action' : importedStepName(node.type)}
-                          <p className="studio-muted">{node.label === node.type ? stepName(node.label) : node.label}</p></div> },
+                        { id: 'name', label: `In ${TAB_LABELS[tab]}`, phone: 'primary', cell: node =>
+                          <div className="studio-import-step-name">{node.sourceLabel ?? 'Name unavailable'}</div> },
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
@@ -1174,8 +1174,8 @@ export function ImportFlowModal({
                       ]} />
                     {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
                     {preview.fallbackNodes > 0 && <p className="studio-muted import-placeholder-note">
-                      {preview.fallbackNodes === 1 ? 'One step stays as a placeholder. Replace it or remove it before publishing.' :
-                        'Some steps stay as placeholders. Replace or remove them before publishing.'}
+                      {preview.fallbackNodes === 1 ? 'One step stays as a placeholder and does nothing. Replace it or remove it before publishing.' :
+                        'Some steps stay as placeholders and do nothing. Replace or remove them before publishing.'}
                     </p>}
                   </div>
                 )}
