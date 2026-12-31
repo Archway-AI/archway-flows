@@ -444,6 +444,7 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   active = { root, host };
   let currentScope = 'person-a';
   const writes: string[] = [];
+  const saved: string[] = [];
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     const scope = headers.get('X-Archway-Expected-Scope');
@@ -451,6 +452,12 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
       return Response.json({ error: 'org_context_changed' }, { status: 409 });
     }
     if (init?.method !== 'GET') writes.push(input);
+    if (init?.method === 'POST' && input.endsWith('/versions')) {
+      expect(headers.get('X-Archway-Expected-Org-Id')).toBe('org_a');
+      expect(scope).toBe('person-a');
+      saved.push(JSON.parse(String(init.body)).definition.nodes[0].title);
+      return Response.json({ id: 'synthetic-version' });
+    }
     if (input.endsWith('/v1/flows/frame-test-flow')) {
       return Response.json({ definition: {
         ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' },
@@ -479,7 +486,7 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   expect(writes).toEqual([]);
   expect(host.textContent).toContain('Switch back to try again.');
   const alert = host.querySelector('[role="alert"]')!;
-  expect(alert.textContent).toContain('store');
+  expect(alert.textContent).toContain('account or organization');
   expect(alert.textContent).toContain('unsaved changes');
   const link = alert.querySelector('a')!;
   expect(link.getAttribute('href')).toBe('https://console.example.test');
@@ -491,6 +498,14 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   expect(reload.defaultPrevented).toBe(true);
   expect(alert.querySelector('button')?.textContent).toBe('Reload');
   expect(stepTitle().value).toBe('Private edit');
+  currentScope = 'person-a';
+  await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'Save draft')!.click());
+  expect(writes).toEqual(['/api/flows/v1/flows/frame-test-flow/versions']);
+  expect(saved).toEqual(['Private edit']);
+  expect(stepTitle().value).toBe('Private edit');
+  expect(host.querySelector('.studio-frame-body > [role="alert"]')).toBeNull();
+
+  currentScope = 'person-b';
   await render('org_b');
   expect(stepTitle().value).toBe('person-b');
   expect(host.textContent).not.toContain('Switch back');

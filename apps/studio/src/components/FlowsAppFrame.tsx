@@ -107,7 +107,7 @@ export function FlowsAppFrame(props: FlowsAppFrameProps) {
 
 function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsAppFrameProps) {
   const [contextChanged, setContextChanged] = useState(false);
-  const [session] = useState(() => createStudioSession(apiEnabled, initialContext, () => setContextChanged(true)));
+  const [session] = useState(() => createStudioSession(apiEnabled, initialContext, setContextChanged));
   const pathname = usePathname() || '/';
   const signOutFormRef = useRef<HTMLFormElement>(null);
   const [mode, setMode] = useState<'light' | 'dark'>('light');
@@ -310,8 +310,10 @@ function SessionFrame({ apiEnabled = false, initialContext, children }: FlowsApp
             {contextChanged && (
               <div className="runs-notice" role="alert">
                 <span>
-                  Your account, organization or store changed.{' '}
-                  Switch back and reopen {appName} in another tab, then return here to keep editing.
+                  {initialContext.storeId
+                    ? 'Your account, organization or store changed.'
+                    : 'Your account or organization changed.'}{' '}
+                  Switch back and reopen {appName} in another tab, then return here and try again.
                   Reloading discards unsaved changes.
                 </span>
                 {initialContext.consoleUrl && (

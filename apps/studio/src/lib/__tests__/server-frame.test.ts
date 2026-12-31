@@ -201,6 +201,29 @@ describe('readServerFrameContext', () => {
     expect(await scopeFor('usr_sf_1', 'org_sf')).toBe(original);
   });
 
+  it('clears the warning only for a success started after the latest switch', async () => {
+    const changed = vi.fn();
+    const { dataSource } = createStudioSession(true, { orgId: 'org_a', replayScope: 'original' }, changed);
+    const conflict = () => Response.json({ error: 'org_context_changed' }, { status: 409 });
+    const ok = () => Response.json({ runs: [] });
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(conflict())
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(conflict())
+      .mockResolvedValueOnce(ok());
+
+    await expect(dataSource.listRuns()).rejects.toMatchObject({ status: 409 });
+    const previous = dataSource.listRuns();
+    await expect(dataSource.listRuns()).rejects.toMatchObject({ status: 409 });
+    finish(ok());
+    await previous;
+    expect(changed.mock.calls).toEqual([[true], [true]]);
+    await dataSource.listRuns();
+    expect(changed.mock.calls).toEqual([[true], [true], [false]]);
+  });
+
   it('rejects a stale save across tabs with the same slug, even if the cookie changes after the flow list loads', async () => {
     const origin = 'https://flows.archwayai.com';
     const api = 'http://127.0.0.1:4101';
