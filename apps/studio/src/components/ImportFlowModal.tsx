@@ -1174,8 +1174,8 @@ export function ImportFlowModal({
                       ]} />
                     {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
                     {preview.fallbackNodes > 0 && <p className="studio-muted import-placeholder-note">
-                      {preview.fallbackNodes === 1 ? 'One step stays as a placeholder and does nothing. Replace it or remove it before publishing.' :
-                        'Some steps stay as placeholders and do nothing. Replace or remove them before publishing.'}
+                      {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
+                      Placeholders do nothing. Replace or remove them before publishing.
                     </p>}
                   </div>
                 )}

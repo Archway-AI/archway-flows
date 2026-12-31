@@ -130,4 +130,41 @@ describe('import preview step names', () => {
     expect(dialog.textContent).toContain('Needs an account');
     expect(dialog.textContent).toContain('Choosing an account');
   });
+
+  it('counts the original Shopify step once and marks both generated rows as untranslated', async () => {
+    const source = JSON.stringify({
+      name: 'Review order',
+      steps: [
+        { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'tag' },
+        { id: 'tag', type: 'ACTION', action: 'add_order_tags', properties: { tags: ['vip', 'review'] } },
+      ],
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted = { root, host };
+    await act(async () => {
+      root.render(
+        <ImportFlowModal
+          open
+          initialTab="shopify"
+          initialText={source}
+          initialAddress="review-order"
+          dataSource={{} as StudioDataSource}
+          onClose={() => undefined}
+          onImportedFlow={() => undefined}
+          loadConnectedAccounts={async () => ({ status: 'ok', accounts: [] })}
+        />,
+      );
+    });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const summary = Array.from(dialog.querySelectorAll('.studio-run-facts dt'))
+      .find(label => label.textContent === 'Steps brought in')?.parentElement;
+    expect(summary?.querySelector('dd')?.textContent).toBe('1 of 2');
+    expect(summary?.querySelector('span')?.textContent).toBe('1 not translated');
+    const rows = dialog.querySelectorAll('.studio-import-steps tbody tr');
+    expect(Array.from(rows, row => row.lastElementChild?.textContent?.trim())).toEqual([
+      'Brought in', 'Not translated', 'Not translated',
+    ]);
+  });
 });

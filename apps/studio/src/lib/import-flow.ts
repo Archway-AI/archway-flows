@@ -222,7 +222,7 @@ function finalizeFlowImport(
       readonly fallbackNodes: number;
       readonly translatedExpressions: number;
       readonly strippedCredentials: number;
-      readonly warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[];
+      readonly warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string; readonly stepId?: string }[];
       readonly validation: {
         readonly ok: boolean;
         readonly findings: readonly { readonly severity: string; readonly rule: string; readonly message: string }[];
@@ -278,6 +278,17 @@ function finalizeFlowImport(
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
   const placeholders = collectPlaceholderWarnings(result.definition, result.report.warnings);
 
+  // Shopify counts recognized actions as mapped even when a missing tool leaves a
+  // placeholder. One source action can generate a separate warning for each tag.
+  const missingToolSteps = new Set<string>();
+  if (ok && source === 'shopify') {
+    for (const warning of result.report.warnings) {
+      if (warning.code === 'SHOPIFY_CONNECT_TOOL_PIN_REQUIRED' && warning.stepId) {
+        missingToolSteps.add(warning.stepId);
+      }
+    }
+  }
+
   return {
     kind: 'flow',
     source,
@@ -285,8 +296,8 @@ function finalizeFlowImport(
     sourceName: result.report.sourceName,
     definition: ok ? (structuredClone(result.definition) as unknown as StudioFlow) : null,
     nodeCount: nodes.length,
-    mappedNodes: result.report.mappedNodes,
-    fallbackNodes: result.report.fallbackNodes,
+    mappedNodes: result.report.mappedNodes - missingToolSteps.size,
+    fallbackNodes: result.report.fallbackNodes + missingToolSteps.size,
     translatedExpressions: result.report.translatedExpressions,
     strippedCredentials: result.report.strippedCredentials,
     errors,

@@ -51,3 +51,21 @@ it('identifies both an unsupported Shopify action and an unknown step in a succe
     'Notify team', 'Other step',
   ]);
 });
+
+it('counts a Shopify action needing a tool once even if it creates two placeholders', () => {
+  const preview = previewStudioImport({
+    tab: 'shopify',
+    rawText: JSON.stringify({
+      name: 'Review order',
+      steps: [
+        { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'tag' },
+        { id: 'tag', type: 'ACTION', action: 'add_order_tags', properties: { tags: ['vip', 'review'] }, next: 'notify' },
+        { id: 'notify', type: 'ACTION', action: 'send_sms' },
+      ],
+    }),
+  });
+  if (preview.kind !== 'flow' || !preview.ok) throw new Error('Expected a flow preview');
+  expect(preview.graph?.nodes.filter(node => node.role === 'placeholder')).toHaveLength(3);
+  expect(preview.mappedNodes).toBe(1);
+  expect(preview.fallbackNodes).toBe(2);
+});
