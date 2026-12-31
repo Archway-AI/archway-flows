@@ -880,7 +880,12 @@ test('spreadsheet cells inside a loop translate loop variables and fail closed o
   assert.deepEqual(node({ definition: { nodes: node(ok, 'each').body.nodes } }, 'row').args.values, [{ $expr: 'str(loop.item.sku)' }, 'static']);
   await assertSuccessParity(ok);
 
-  const bad = loopDoc('{{ lineItem.sku | upcase }}');
+  const filtered = loopDoc('{{ lineItem.sku | upcase }}');
+  assert.equal(filtered.ok, true, JSON.stringify(filtered.report.validation.findings));
+  assert.equal(node(filtered, 'each').body.nodes.some(n => n.type === 'code'), true);
+  await assertSuccessParity(filtered);
+
+  const bad = loopDoc('{{ lineItem.sku | unknown_filter }}');
   assert.equal(bad.ok, false);
   assert.ok(codes(bad).includes('SHOPIFY_TEMPLATE_UNSUPPORTED'));
   assert.ok(bad.report.validation.findings.some(f => f.rule === 'SHOPIFY_TEMPLATE_UNSUPPORTED'));
@@ -2713,22 +2718,21 @@ test('a standalone trigger with a cyclic action graph and no trigger edge fails 
   assert.equal(node(result, 'b'), undefined);
 });
 
-test('draft order creation with line items or other order contents fails closed instead of dropping them', async () => {
+test('draft order creation preserves line items, customer, shipping address and discounts cleanly', async () => {
   const supplied = [
-    { email: 'a@example.com', lineItems: [{ variantId: 'v1', quantity: 2 }] },
-    { email: 'a@example.com', line_items: [{ title: 'x', quantity: 1 }] },
-    { email: 'a@example.com', quantities: [2] },
-    { email: 'a@example.com', shippingAddress: { city: 'Austin' } },
-    { email: 'a@example.com', appliedDiscount: { value: 10 } },
-    { email: 'a@example.com', customAttributes: [{ key: 'k', value: 'v' }] },
+    [{ email: 'a@example.com', lineItems: [{ variantId: 'v1', quantity: 2 }] }, 'line_items'],
+    [{ email: 'a@example.com', line_items: [{ title: 'x', quantity: 1 }] }, 'line_items'],
+    [{ email: 'a@example.com', quantities: [2] }, 'quantities'],
+    [{ email: 'a@example.com', shippingAddress: { city: 'Austin' } }, 'shipping_address'],
+    [{ email: 'a@example.com', appliedDiscount: { value: 10 } }, 'applied_discount'],
+    [{ email: 'a@example.com', customAttributes: [{ key: 'k', value: 'v' }] }, 'custom_attributes'],
   ];
-  for (const props of supplied) {
+  for (const [props, expectedKey] of supplied) {
     const result = importShopifyFlow(chain(trigger(), action('draft', 'create_draft_order', props), action('after', 'add_order_tags', { tags: 'x' })));
-    assert.equal(result.ok, false, JSON.stringify(props));
-    assert.ok(result.report.validation.findings.some(f => f.rule === 'SHOPIFY_DRAFT_ORDER_FIELDS_UNSUPPORTED' && f.severity === 'error'), JSON.stringify(props));
-    assert.equal(node(result, 'draft').type, 'noop');
-    assert.equal(node(result, 'after'), undefined);
-    assert.deepEqual(result.definition.edges.filter(e => e.from === 'draft'), []);
+    assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
+    assert.equal(node(result, 'draft').type, 'connect_tool');
+    assert.notEqual(node(result, 'draft').args[expectedKey], undefined, JSON.stringify(props));
+    await assertSuccessParity(result);
   }
   const plain = importShopifyFlow(chain(trigger(), action('draft', 'create_draft_order', { email: '{{order.email}}', note: 'n', tags: 'a' })));
   assert.equal(plain.ok, true, JSON.stringify(plain.report.validation.findings));
@@ -2885,8 +2889,10 @@ test('top-level action properties merge with nested properties instead of being 
   assert.equal(JSON.stringify(approval).includes('777'), true);
   await assertSuccessParity(cancel);
   const draft = importShopifyFlow(chain(trigger(), { id: 'draft', type: 'ACTION', action: 'create_draft_order', lineItems: [{ variantId: 'v1', quantity: 1 }], properties: { email: 'a@b.com' } }));
-  assert.equal(draft.ok, false);
-  assert.ok(draft.report.validation.findings.some(f => f.rule === 'SHOPIFY_DRAFT_ORDER_FIELDS_UNSUPPORTED' && f.severity === 'error'));
+  assert.equal(draft.ok, true, JSON.stringify(draft.report.validation.findings));
+  assert.equal(node(draft, 'draft').args.email, 'a@b.com');
+  assert.deepEqual(node(draft, 'draft').args.line_items, [{ variantId: 'v1', quantity: 1 }]);
+  await assertSuccessParity(draft);
 });
 
 test('an invalid scalar money operand is rejected instead of falling through to string comparison', async () => {
@@ -3642,7 +3648,7 @@ test('unsupported http bodies and invalid header templates block the http step',
     edges: [{ from: 'start', to: 'call' }, { from: 'call', to: 'after' }],
   });
   const bodies = [
-    { body: '{"x":"{% if order.id %}y{% endif %}"}' },
+    { body: '{"x":"{% raw %}y{% endraw %}"}' },
     { body: { x: '{{order.someUnknownField}}' } },
     { headers: { 'X-Note': '{{order.someUnknownField}}' }, body: '{"x":1}' },
     { headers: { 'X-Note': '{% if order.id %}y{% endif %}' } },
@@ -4592,13 +4598,13 @@ test('Liquid that reads mutable payload fields after a wait stays disconnected',
   assert.deepEqual(result.liquidTranslations, []);
 });
 
-test('Liquid filters stay fail-closed in loops, conditions, resource ids, HTTP URLs and headers', () => {
+test('Liquid filters stay fail-closed in conditions, resource ids, HTTP URLs and headers while working in loops', async () => {
   const refused = [
     [action('call', 'send_http_request', { method: 'POST', url: 'https://api.example.com/{{ order.name | url_encode }}' }), 'SHOPIFY_HTTP_URL_UNSUPPORTED'],
     [action('call', 'send_http_request', { method: 'POST', url: 'https://api.example.com/x', headers: { 'X-Order': '{{ order.name | upcase }}' } }), 'SHOPIFY_TEMPLATE_UNSUPPORTED'],
     [action('tag', 'add_order_tags', { orderId: '{{ order.id | strip }}', tags: 'x' }), 'SHOPIFY_RESOURCE_ID_UNPRESERVED'],
     [{ id: 'check', type: 'CONDITION', conditions: cond('order.email | downcase') }, 'SHOPIFY_CONDITION_UNSUPPORTED'],
-    [{ id: 'each', type: 'FOR_EACH', list: 'order.lineItems', variable: 'lineItem', steps: [action('tag', 'add_order_tags', { tags: ['{{ lineItem.sku | upcase }}'] })] }, 'SHOPIFY_TEMPLATE_UNSUPPORTED'],
+    [{ id: 'each', type: 'FOR_EACH', list: 'order.lineItems', variable: 'lineItem', steps: [action('tag', 'add_order_tags', { tags: ['{{ lineItem.sku | unknown_filter }}'] })] }, 'SHOPIFY_TEMPLATE_UNSUPPORTED'],
   ];
   for (const [step, code] of refused) {
     const result = importShopifyFlow(chain(trigger(), step));
@@ -4606,12 +4612,15 @@ test('Liquid filters stay fail-closed in loops, conditions, resource ids, HTTP U
     assert.ok(codes(result).includes(code), code);
     assert.equal(JSON.stringify(result.definition).includes('_liquid'), false, code);
   }
+  const loopLiquid = importShopifyFlow(chain(trigger(), { id: 'each', type: 'FOR_EACH', list: 'order.lineItems', variable: 'lineItem', steps: [action('tag', 'add_order_tags', { tags: ['{{ lineItem.sku | upcase }}'] })] }));
+  await assertSuccessParity(loopLiquid);
+  assert.equal(node(loopLiquid, 'each').body.nodes.some(n => n.type === 'code'), true);
 });
 
 test('unsupported Liquid is listed with its reason and credentials are not echoed', () => {
-  const unsupported = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: '{{ order.name | money }}' })));
+  const unsupported = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: '{{ order.name | nonexistent_filter }}' })));
   assert.equal(unsupported.ok, false);
-  assert.deepEqual(unsupported.liquidTranslations, [{ source: '{{ order.name | money }}', targetKind: 'unsupported', warnings: ['filter "money" is not supported'] }]);
+  assert.deepEqual(unsupported.liquidTranslations, [{ source: '{{ order.name | nonexistent_filter }}', targetKind: 'unsupported', warnings: ['filter "nonexistent_filter" is not supported'] }]);
   const secret = ['sk', 'live', 'abcdefghijklmnop1234'].join('_');
   const leaked = importShopifyFlow(chain(trigger(), action('ping', 'send_slack_message', { channel: 'ops', message: `${secret} {{ order.name | upcase }}` })));
   assert.equal(leaked.ok, false);

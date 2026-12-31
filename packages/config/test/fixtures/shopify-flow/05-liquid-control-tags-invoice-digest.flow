@@ -1,0 +1,52 @@
+5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Liquid Control Tags Order Digest"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "55555555-5555-4555-8555-555555555501",
+        "task_id": "shopify::admin::order_paid",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order paid",
+        "config_field_values": []
+      },
+      {
+        "step_id": "55555555-5555-4555-8555-555555555502",
+        "task_id": "shopify::admin::send_internal_email",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Send fulfillment digest",
+        "config_field_values": [
+          {
+            "config_field_id": "from",
+            "value": "ops@example.com"
+          },
+          {
+            "config_field_id": "to",
+            "value": "fulfillment@example.com"
+          },
+          {
+            "config_field_id": "subject",
+            "value": "Paid {{ order.name }} ({{ order.lineItems.size }} items, first={{ order.lineItems.first.sku }})"
+          },
+          {
+            "config_field_id": "body",
+            "value": "{%- assign qty_total = 0 -%}{%- capture summary -%}{%- for item in order.lineItems -%}{%- assign qty_total = qty_total | plus: item.quantity -%}{{ forloop.index }}. {{ item.title | strip_html | truncate: 30 }} x{{ item.quantity }} {{ item.originalUnitPriceSet.shopMoney.amount | money_with_currency: order.currencyCode }}{% unless forloop.last %}; {% endunless %}{%- endfor -%}{%- endcapture -%}{% if qty_total >= 3 %}BULK{% elsif qty_total == 2 %}PAIR{% else %}SINGLE{% endif %}: {{ summary }} | SKUs={{ order.lineItems | map: 'sku' | uniq | sort | join: ',' }} | Total={{ order.totalPriceSet.shopMoney.amount | money_without_currency }}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "55555555-5555-4555-8555-555555555501",
+        "from_port_id": "output",
+        "to_step_id": "55555555-5555-4555-8555-555555555502",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

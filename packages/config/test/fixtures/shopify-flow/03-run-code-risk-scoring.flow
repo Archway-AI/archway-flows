@@ -1,0 +1,105 @@
+9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Run Code Fraud Risk Scoring"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "33333333-3333-4333-8333-333333333301",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "33333333-3333-4333-8333-333333333302",
+        "task_id": "shopify::flow::run_code",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Compute risk score",
+        "config_field_values": [
+          {
+            "config_field_id": "code",
+            "value": "export default function main(input) {\n  const order = input.order || {};\n  const total = Number(order.total_price || 0);\n  const highRisk = order.risk_level === 'HIGH' || total >= 1000;\n  return { score: highRisk ? 95 : 10, isHighRisk: highRisk, reason: highRisk ? 'high-risk-threshold' : 'ok' };\n}"
+          }
+        ]
+      },
+      {
+        "step_id": "33333333-3333-4333-8333-333333333303",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Risk flagged",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"field\":\"runCode.isHighRisk\",\"operator\":\"EQUAL_TO\",\"value\":true}"
+          }
+        ]
+      },
+      {
+        "step_id": "33333333-3333-4333-8333-333333333304",
+        "task_id": "shopify::admin::cancel_order",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Cancel risky order",
+        "config_field_values": [
+          {
+            "config_field_id": "reason",
+            "value": "FRAUD"
+          },
+          {
+            "config_field_id": "restock",
+            "value": "true"
+          },
+          {
+            "config_field_id": "notify_customer",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "step_id": "33333333-3333-4333-8333-333333333305",
+        "task_id": "shopify::admin::update_order_note",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Attach score note",
+        "config_field_values": [
+          {
+            "config_field_id": "note",
+            "value": "Risk score {{ runCode.score }} ({{ runCode.reason }})"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "33333333-3333-4333-8333-333333333301",
+        "from_port_id": "output",
+        "to_step_id": "33333333-3333-4333-8333-333333333302",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "33333333-3333-4333-8333-333333333302",
+        "from_port_id": "output",
+        "to_step_id": "33333333-3333-4333-8333-333333333303",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "33333333-3333-4333-8333-333333333303",
+        "from_port_id": "true",
+        "to_step_id": "33333333-3333-4333-8333-333333333304",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "33333333-3333-4333-8333-333333333303",
+        "from_port_id": "false",
+        "to_step_id": "33333333-3333-4333-8333-333333333305",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

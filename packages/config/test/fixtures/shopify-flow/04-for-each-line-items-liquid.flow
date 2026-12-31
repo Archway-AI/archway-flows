@@ -1,0 +1,117 @@
+1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "For Each Line Item Low Inventory Check"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "44444444-4444-4444-8444-444444444401",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444402",
+        "task_id": "shopify::flow::for_each",
+        "task_type": "LOOP",
+        "task_version": "0.1",
+        "name": "For each line item",
+        "config_field_values": [
+          {
+            "config_field_id": "list_field",
+            "value": "order.lineItems"
+          },
+          {
+            "config_field_id": "item_name",
+            "value": "lineItem"
+          }
+        ]
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444403",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Variant low stock",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"field\":\"lineItem.variant.inventoryQuantity\",\"operator\":\"LESS_THAN\",\"value\":5}"
+          }
+        ]
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444404",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Alert low stock SKU",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#inventory"
+          },
+          {
+            "config_field_id": "message",
+            "value": "Low stock SKU {{ lineItem.sku | upcase }}: {{ lineItem.title | truncate: 20 }} ({% if lineItem.variant.inventoryQuantity == 0 %}OUT{% else %}{{ lineItem.variant.inventoryQuantity }} left{% endif %})"
+          }
+        ]
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444405",
+        "task_id": "shopify::admin::update_order_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Mark inventory checked",
+        "config_field_values": [
+          {
+            "config_field_id": "namespace",
+            "value": "inventory"
+          },
+          {
+            "config_field_id": "key",
+            "value": "checked"
+          },
+          {
+            "config_field_id": "type",
+            "value": "single_line_text_field"
+          },
+          {
+            "config_field_id": "value",
+            "value": "ok"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444401",
+        "from_port_id": "output",
+        "to_step_id": "44444444-4444-4444-8444-444444444402",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444402",
+        "from_port_id": "do",
+        "to_step_id": "44444444-4444-4444-8444-444444444403",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444403",
+        "from_port_id": "then",
+        "to_step_id": "44444444-4444-4444-8444-444444444404",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444402",
+        "from_port_id": "done",
+        "to_step_id": "44444444-4444-4444-8444-444444444405",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

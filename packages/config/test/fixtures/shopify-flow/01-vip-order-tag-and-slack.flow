@@ -1,0 +1,101 @@
+4f9e8c7b6a5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "VIP Order Tag and Slack Alert"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "11111111-1111-4111-8111-111111111101",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "11111111-1111-4111-8111-111111111102",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "High value VIP order",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"operator\":\"AND\",\"conditions\":[{\"field\":\"order.totalPriceSet.shopMoney.amount\",\"operator\":\"GREATER_THAN\",\"value\":\"250\"},{\"field\":\"customer.tags\",\"operator\":\"INCLUDES\",\"value\":\"VIP\"}]}"
+          }
+        ]
+      },
+      {
+        "step_id": "11111111-1111-4111-8111-111111111103",
+        "task_id": "shopify::admin::add_order_tags",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Add VIP order tags",
+        "config_field_values": [
+          {
+            "config_field_id": "tags",
+            "value": "[\"VIP-Order\", \"Priority\"]"
+          }
+        ]
+      },
+      {
+        "step_id": "11111111-1111-4111-8111-111111111104",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Notify VIP channel",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#vip-orders"
+          },
+          {
+            "config_field_id": "message",
+            "value": "{% if order.note != blank %}VIP {{ order.name }} ({{ order.totalPriceSet.shopMoney.amount | money }}) - Note: {{ order.note }}{% else %}VIP {{ order.name }} ({{ order.totalPriceSet.shopMoney.amount | money }}){% endif %}"
+          }
+        ]
+      },
+      {
+        "step_id": "11111111-1111-4111-8111-111111111105",
+        "task_id": "shopify::admin::update_order_note",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Mark standard order",
+        "config_field_values": [
+          {
+            "config_field_id": "note",
+            "value": "Standard order {{ order.name }}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "11111111-1111-4111-8111-111111111101",
+        "from_port_id": "output",
+        "to_step_id": "11111111-1111-4111-8111-111111111102",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "11111111-1111-4111-8111-111111111102",
+        "from_port_id": "then",
+        "to_step_id": "11111111-1111-4111-8111-111111111103",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "11111111-1111-4111-8111-111111111103",
+        "from_port_id": "output",
+        "to_step_id": "11111111-1111-4111-8111-111111111104",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "11111111-1111-4111-8111-111111111102",
+        "from_port_id": "otherwise",
+        "to_step_id": "11111111-1111-4111-8111-111111111105",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

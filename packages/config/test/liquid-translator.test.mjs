@@ -78,6 +78,8 @@ test('every supported filter matches Liquid semantics', async () => {
     ['replace', '{{ a | replace: "a", "$&" }}', { a: 'banana' }, 'b$&n$&n$&'],
     ['replace', '{{ a | replace: "a" }}', { a: 'banana' }, 'bnn'],
     ['remove', "{{ a | remove: 'an' }}", { a: 'banana' }, 'ba'],
+    ['replace_first', '{{ a | replace_first: "a", "o" }}', { a: 'banana' }, 'bonana'],
+    ['remove_first', '{{ a | remove_first: "an" }}', { a: 'banana' }, 'bana'],
     ['split', '{{ a | split: "," | join: "+" }}', { a: 'x,,y,,' }, 'x++y'],
     ['split', '{{ a | split: " " | join: "+" }}', { a: '  x   y ' }, 'x+y'],
     ['split', '{{ a | split: "" | join: "-" }}', { a: 'a😀b' }, 'a-😀-b'],
@@ -113,6 +115,32 @@ test('every supported filter matches Liquid semantics', async () => {
     ['json', '{{ a | plus: 1 | json }}', { a: 1 }, '2'],
     ['url_encode', '{{ a | url_encode }}', { a: "a b&c=(d)*'!~é" }, 'a+b%26c%3D%28d%29%2A%27%21~%C3%A9'],
     ['date', '{{ a | date: "%Y-%m-%d" }}', { a: '2026-12-31T22:30:00-05:00' }, '2027-01-01'],
+    ['money', '{{ a | money }}', { a: '1250.5' }, '$1,250.50'],
+    ['money', '{{ a | money: "EUR" }}', { a: -19.95 }, '-€19.95'],
+    ['money_with_currency', '{{ a | money_with_currency }}', { a: '42.00' }, '$42.00 USD'],
+    ['money_with_currency', '{{ a | money_with_currency: "GBP" }}', { a: 99.9 }, '£99.90 GBP'],
+    ['money_without_currency', '{{ a | money_without_currency }}', { a: '1250.5' }, '1,250.50'],
+    ['round', '{{ a | round }}', { a: 2.7 }, '3'],
+    ['round', '{{ a | round: 2 }}', { a: 183.357 }, '183.36'],
+    ['floor', '{{ a | floor }}', { a: 4.9 }, '4'],
+    ['ceil', '{{ a | ceil }}', { a: 4.1 }, '5'],
+    ['abs', '{{ a | abs }}', { a: -17.5 }, '17.5'],
+    ['at_least', '{{ a | at_least: 5 }}', { a: 3 }, '5'],
+    ['at_most', '{{ a | at_most: 5 }}', { a: 9 }, '5'],
+    ['map', '{{ a | map: "sku" | join: "," }}', { a: [{ sku: 'A1' }, { sku: 'B2' }] }, 'A1,B2'],
+    ['where', '{{ a | where: "active", true | map: "name" | join: "," }}', { a: [{ name: 'x', active: true }, { name: 'y', active: false }] }, 'x'],
+    ['sort', '{{ a | sort | join: "," }}', { a: ['c', 'a', 'b'] }, 'a,b,c'],
+    ['sort', '{{ a | sort: "price" | map: "sku" | join: "," }}', { a: [{ sku: 'B', price: 20 }, { sku: 'A', price: 5 }] }, 'A,B'],
+    ['uniq', '{{ a | uniq | join: "," }}', { a: ['a', 'b', 'a', 'c'] }, 'a,b,c'],
+    ['compact', '{{ a | compact | join: "," }}', { a: ['a', null, 'b', null] }, 'a,b'],
+    ['reverse', '{{ a | reverse | join: "," }}', { a: ['a', 'b', 'c'] }, 'c,b,a'],
+    ['slice', '{{ a | slice: 1, 3 }}', { a: 'a😀bcde' }, '😀bc'],
+    ['slice', '{{ a | slice: -2, 2 | join: "," }}', { a: ['w', 'x', 'y', 'z'] }, 'y,z'],
+    ['truncate', '{{ a | truncate: 8 }}', { a: 'Hello world!' }, 'Hello...'],
+    ['truncatewords', '{{ a | truncatewords: 2, "…" }}', { a: 'one two three four' }, 'one two…'],
+    ['newline_to_br', '{{ a | newline_to_br }}', { a: 'line1\nline2' }, 'line1<br />\nline2'],
+    ['strip_html', '{{ a | strip_html }}', { a: '<p>Hello <b>world</b><script>alert(1)</script></p>' }, 'Hello world'],
+    ['escape', '{{ a | escape }}', { a: '<a href="x">&\'</a>' }, '&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;'],
   ];
   assert.deepEqual([...new Set(cases.map(([name]) => name))].sort(), [...LIQUID_SUPPORTED_FILTERS].sort());
   for (const [name, template, payload, expected] of cases) assert.equal(await render(template, payload), expected, `${name}: ${template}`);
@@ -178,21 +206,23 @@ test('values without an exact translation fail at run time instead of changing s
 
 test('templates outside the supported subset are reported as unsupported', () => {
   for (const [template, expected] of [
-    ['{% if order %}x{% endif %}', /tags are not supported/],
+    ['{% raw %}x{% endraw %}', /tag "raw" is not supported/],
+    ['{% if order %}x', /unclosed "if" tag/],
+    ['{% break %}', /only be used inside a "for" loop/],
     ['{{ order.name', /not closed/],
     ['{{ "{}" | upcase }}', /contains braces/],
     ['{{ }}', /missing a value/],
     ['{{ order.name | }}', /missing a value/],
     ['{{ order.name extra }}', /syntax/],
     ['{{ order.items[0].sku | upcase }}', /syntax/],
-    ['{{ order.name | money }}', /"money" is not supported/],
+    ['{{ order.name | unknown_filter }}', /"unknown_filter" is not supported/],
     ['{{ order.name | constructor }}', /"constructor" is not supported/],
     ['{{ order.name | upcase: 1 }}', /wrong number of arguments/],
     ['{{ order.name | append }}', /wrong number of arguments/],
     ['{{ order.name | replace: "", "x" }}', /non-empty search/],
     ['{{ order.name | replace: "a", "\\0" }}', /backslashes/],
     ['{{ order.name | default: "x", other: true }}', /named arguments/],
-    ['{{ order.tags.size | plus: 1 }}', /must use the size filter/],
+    ['{{ order.tags.size.extra }}', /cannot be followed by another property/],
     ['{{ unknown.field | upcase }}', /cannot be resolved/],
     ['{{ unknown.field }}', /cannot be resolved/],
     ['{{ order.created_at | date: "%U" }}', /directive "%U"/],
@@ -373,4 +403,74 @@ test('probing variables leaves ordinary split and arithmetic templates translata
   assert.equal(await render('{{ a | append: ",z" | split: "," | first }}-{{ b | times: 0 | plus: 1234567890 }}', { a: 'x', b: 4 }), 'x-1234567890');
   assert.equal(await render('{{ a | divided_by: b }}', { a: 8, b: 2 }), '4');
   assert.equal(await render('{{ a | first }}', { a: ['x'] }), 'x');
+});
+
+test('Liquid control tags if, elsif, else, unless, for, assign, capture and comment execute accurately', async () => {
+  const tier = '{% if order.total >= 500 %}VIP{% elsif order.total >= 100 %}Gold{% else %}Standard{% endif %}';
+  assert.equal(await render(tier, { order: { total: '620.00' } }), 'VIP');
+  assert.equal(await render(tier, { order: { total: '150.00' } }), 'Gold');
+  assert.equal(await render(tier, { order: { total: '49.99' } }), 'Standard');
+
+  const unlessTpl = '{% unless order.note == blank %}Note: {{ order.note }}{% else %}No note{% endunless %}';
+  assert.equal(await render(unlessTpl, { order: { note: 'Rush' } }), 'Note: Rush');
+  assert.equal(await render(unlessTpl, { order: { note: '   ' } }), 'No note');
+
+  const containsTpl = '{% if customer.tags contains "vip" and order.country == "US" %}priority{% endif %}';
+  assert.equal(await render(containsTpl, { customer: { tags: 'vip, wholesale' }, order: { country: 'US' } }), 'priority');
+  assert.equal(await render(containsTpl, { customer: { tags: 'retail' }, order: { country: 'US' } }), '');
+
+  const loopTpl = [
+    '{%- assign total_qty = 0 -%}',
+    '{%- capture items_text -%}',
+    '{%- for item in order.items -%}',
+    '{%- assign total_qty = total_qty | plus: item.qty -%}',
+    '{{ forloop.index }}. {{ item.title }} ({{ item.price | money }}){% unless forloop.last %}, {% endunless %}',
+    '{%- else -%}Empty{%- endfor -%}',
+    '{%- endcapture -%}',
+    '{% comment %}ignored{% endcomment %}',
+    '{{ items_text }} [qty={{ total_qty }}]',
+  ].join('');
+  assert.equal(
+    await render(loopTpl, {
+      order: {
+        items: [
+          { title: 'Shirt', qty: 2, price: '29.5' },
+          { title: 'Hat', qty: 1, price: '15.00' },
+        ],
+      },
+    }),
+    '1. Shirt ($29.50), 2. Hat ($15.00) [qty=3]',
+  );
+  assert.equal(await render(loopTpl, { order: { items: [] } }), 'Empty [qty=0]');
+
+  const loopOpts = '{% for n in (1..5) offset: 1 limit: 3 reversed %}{% if forloop.first %}[{% endif %}{{ n }}{% if forloop.last %}]{% else %}-{% endif %}{% endfor %}';
+  assert.equal(await render(loopOpts, {}), '[4-3-2]');
+
+  const breakContinue = '{% for n in (1..6) %}{% if n == 2 %}{% continue %}{% endif %}{% if n == 5 %}{% break %}{% endif %}{{ n }}{% endfor %}';
+  assert.equal(await render(breakContinue, {}), '134');
+});
+
+test('.size, .first and .last property access compile safely on paths, comma lists and local variables', async () => {
+  assert.equal(await render('{{ customer.tags.size | plus: 1 }}', { customer: { tags: 'vip, b2b' } }), '3');
+  assert.equal(await render('{{ customer.tags.first }}-{{ customer.tags.last }}', { customer: { tags: 'vip, mid, b2b' } }), 'vip-b2b');
+  assert.equal(await render('{{ order.items.first.sku }}/{{ order.items.last.sku }} ({{ order.items.size }})', { order: { items: [{ sku: 'A' }, { sku: 'B' }] } }), 'A/B (2)');
+  assert.equal(await render('{% if order.items.size > 1 %}multi{% else %}single{% endif %}', { order: { items: [1, 2] } }), 'multi');
+});
+
+test('secrets split across assign, capture, if branches and new string filters are refused', () => {
+  const head = ['shpat', ''].join('_');
+  const tail = '0123456789abcdef';
+  for (const template of [
+    `{% assign a = '${head}' %}{% assign b = '${tail}' %}{{ a | append: b }}`,
+    `{% capture k %}{{ '${head}' | append: '${tail}' }}{% endcapture %}{{ k }}`,
+    `{% if order.ok %}${head}{% endif %}${tail}`,
+    `{{ 'shpQat_${tail}' | remove_first: 'Q' }}`,
+    `{{ '${head}Q' | replace_first: 'Q', '${tail}' }}`,
+  ]) {
+    const translated = translate(template);
+    assert.equal(translated.mode, 'unsupported', template);
+    assert.deepEqual(translated.liquidTranslations, [
+      { source: '[redacted]', targetKind: 'unsupported', warnings: ['the template contains a raw credential'] },
+    ], template);
+  }
 });

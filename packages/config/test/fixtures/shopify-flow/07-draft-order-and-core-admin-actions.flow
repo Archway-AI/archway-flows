@@ -1,0 +1,147 @@
+8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Draft Order and Core Admin Actions"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "77777777-7777-4777-8777-777777777701",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777702",
+        "task_id": "shopify::admin::create_draft_order",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Create gift draft order",
+        "config_field_values": [
+          {
+            "config_field_id": "email",
+            "value": "{{ customer.email }}"
+          },
+          {
+            "config_field_id": "note",
+            "value": "Complimentary sample for {{ order.name }}"
+          },
+          {
+            "config_field_id": "lineItems",
+            "value": "[{\"variantId\":\"gid://shopify/ProductVariant/9001\",\"quantity\":1}]"
+          },
+          {
+            "config_field_id": "shippingAddress",
+            "value": "{\"city\":\"Austin\",\"countryCode\":\"US\"}"
+          },
+          {
+            "config_field_id": "customer",
+            "value": "{\"id\":\"{{ customer.id }}\"}"
+          }
+        ]
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777703",
+        "task_id": "shopify::admin::capture_payment",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Capture order payment",
+        "config_field_values": [
+          {
+            "config_field_id": "amount",
+            "value": "{{ order.totalPriceSet.shopMoney.amount }}"
+          },
+          {
+            "config_field_id": "currency",
+            "value": "{{ order.currencyCode }}"
+          }
+        ]
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777704",
+        "task_id": "shopify::admin::add_order_line_item",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Add promo insert",
+        "config_field_values": [
+          {
+            "config_field_id": "variantId",
+            "value": "gid://shopify/ProductVariant/9002"
+          },
+          {
+            "config_field_id": "quantity",
+            "value": "1"
+          },
+          {
+            "config_field_id": "allowDuplicates",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777705",
+        "task_id": "shopify::admin::archive_order",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Archive order",
+        "config_field_values": []
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777706",
+        "task_id": "shopify::admin::update_shop_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Update shop counter metafield",
+        "config_field_values": [
+          {
+            "config_field_id": "namespace",
+            "value": "promo"
+          },
+          {
+            "config_field_id": "key",
+            "value": "last_order"
+          },
+          {
+            "config_field_id": "value",
+            "value": "{{ order.name }}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "77777777-7777-4777-8777-777777777701",
+        "from_port_id": "output",
+        "to_step_id": "77777777-7777-4777-8777-777777777702",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "77777777-7777-4777-8777-777777777702",
+        "from_port_id": "output",
+        "to_step_id": "77777777-7777-4777-8777-777777777703",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "77777777-7777-4777-8777-777777777703",
+        "from_port_id": "output",
+        "to_step_id": "77777777-7777-4777-8777-777777777704",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "77777777-7777-4777-8777-777777777704",
+        "from_port_id": "output",
+        "to_step_id": "77777777-7777-4777-8777-777777777705",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "77777777-7777-4777-8777-777777777705",
+        "from_port_id": "output",
+        "to_step_id": "77777777-7777-4777-8777-777777777706",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

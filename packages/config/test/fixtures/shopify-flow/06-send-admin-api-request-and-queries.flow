@@ -1,0 +1,96 @@
+6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Scheduled Order Query and Admin API Mutation"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "66666666-6666-4666-8666-666666666601",
+        "task_id": "shopify::flow::scheduled_time",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Daily at 9am",
+        "config_field_values": [
+          {
+            "config_field_id": "frequency",
+            "value": "daily"
+          },
+          {
+            "config_field_id": "hour",
+            "value": "9"
+          },
+          {
+            "config_field_id": "minute",
+            "value": "0"
+          },
+          {
+            "config_field_id": "timezone",
+            "value": "America/New_York"
+          }
+        ]
+      },
+      {
+        "step_id": "66666666-6666-4666-8666-666666666602",
+        "task_id": "shopify::admin::get_order_data",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Get open orders",
+        "config_field_values": [
+          {
+            "config_field_id": "query",
+            "value": "fulfillment_status:unshipped status:open"
+          },
+          {
+            "config_field_id": "max_root_records",
+            "value": "50"
+          },
+          {
+            "config_field_id": "sort_by",
+            "value": "CREATED_AT"
+          },
+          {
+            "config_field_id": "reverse",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "step_id": "66666666-6666-4666-8666-666666666603",
+        "task_id": "shopify::admin::send_admin_api_request",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Tag batch via Admin API",
+        "config_field_values": [
+          {
+            "config_field_id": "mutation",
+            "value": "mutation tagsAdd($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }"
+          },
+          {
+            "config_field_id": "variables",
+            "value": "{\"id\":\"{{ getOrderData.firstOrderId }}\",\"tags\":[\"morning-batch\"]}"
+          },
+          {
+            "config_field_id": "api_version",
+            "value": "2025-01"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "66666666-6666-4666-8666-666666666601",
+        "from_port_id": "output",
+        "to_step_id": "66666666-6666-4666-8666-666666666602",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "66666666-6666-4666-8666-666666666602",
+        "from_port_id": "output",
+        "to_step_id": "66666666-6666-4666-8666-666666666603",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}
