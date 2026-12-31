@@ -254,6 +254,10 @@ test('OpenAPI spec and llms.txt match runtime query params and config apply cont
   assert.equal('confirm' in applyProps, false);
 
   assert.ok(openapi.paths['/v1/flows/{slug}'].patch);
+  assert.deepEqual(
+    openapi.paths['/v1/flows/{slug}'].patch.requestBody.content['application/json'].schema.properties.status.enum,
+    ['inactive', 'paused', 'active', 'archived'],
+  );
   assert.ok(openapi.paths['/v1/flows/{slug}'].delete);
   assert.ok(openapi.paths['/v1/flows/{slug}/runs'].post);
 
@@ -369,7 +373,7 @@ test('direct Shopify webhooks preserve shopDomain, apiVersion, and triggeredAt h
       'x-shopify-topic': 'orders/create',
       'x-shopify-webhook-id': 'sh_wh_5511',
       'x-shopify-shop-domain': 'acme-store.myshopify.com',
-      'x-shopify-api-version': '2025-01',
+      'x-shopify-api-version': '2025-10',
       'x-shopify-triggered-at': '2026-04-01T12:34:56.789Z',
     }),
     secret,
@@ -380,7 +384,7 @@ test('direct Shopify webhooks preserve shopDomain, apiVersion, and triggeredAt h
   assert.equal(verified.ok, true);
   if (verified.ok && verified.kind === 'event') {
     assert.equal(verified.shopDomain, 'acme-store.myshopify.com');
-    assert.equal(verified.apiVersion, '2025-01');
+    assert.equal(verified.apiVersion, '2025-10');
     assert.equal(verified.triggeredAt, '2026-04-01T12:34:56.789Z');
   }
 });
@@ -426,6 +430,7 @@ test('Shopify payload normalizer enriches commerce recipe fields and inventory_l
 });
 
 test('Shopify vendor webhook adapter creates, lists, recovers existing subscriptions, deletes, and pins *.myshopify.com', async () => {
+  assert.equal(SHOPIFY_ADMIN_API_VERSION, '2025-10');
   assert.ok(VENDOR_WEBHOOK_VENDORS.includes('shopify'));
   assert.equal(toShopifyGraphqlTopic('orders/create'), 'ORDERS_CREATE');
   assert.equal(toShopifyGraphqlTopic('inventory_levels/update'), 'INVENTORY_LEVELS_UPDATE');
@@ -511,6 +516,192 @@ test('Shopify vendor webhook adapter creates, lists, recovers existing subscript
   );
 });
 
+test('Connect broker sends vendor targetHost, enforces allowedHosts fail-closed, and gates HTTP loopback/Compose hosts behind allowLoopbackConnectBroker', async () => {
+  const bindingPool = {
+    connect: async () => ({
+      query: async (sql: string) => {
+        if (sql.includes('FROM fl_state_kv')) {
+          return {
+            rows: [
+              {
+                value_json: {
+                  url: 'https://connect.example.com/api/mcp',
+                  authKind: 'header_ref',
+                  credentialRef: 'connect:broker-profile/vendor_token',
+                  displayName: 'Broker Profile',
+                  enabled: true,
+                },
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const observed: Array<{ url: string; body: Json }> = [];
+  let nextAllowedHosts: unknown = undefined;
+  const mockBrokerFetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Json;
+    observed.push({ url: String(input), body });
+    return Response.json({
+      value: 'resolved_secret_token_0123456789',
+      ...(nextAllowedHosts === undefined ? {} : { allowedHosts: nextAllowedHosts }),
+    });
+  }) as unknown as typeof fetch;
+
+  const httpsRuntime = createVendorWebhookRuntime({
+    pool: bindingPool,
+    env: {
+      ARCHWAY_CONNECT_URL: 'https://connect.example.com/api/mcp',
+      ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+    },
+    fetchImpl: mockBrokerFetch,
+  });
+
+  const vendorCases: Array<{ vendor: 'shopify' | 'stripe' | 'github' | 'linear' | 'zendesk'; account?: string; expectedHost: string; allowedHosts: string[] }> = [
+    { vendor: 'shopify', account: 'acme-shop.myshopify.com', expectedHost: 'acme-shop.myshopify.com', allowedHosts: ['*.myshopify.com'] },
+    { vendor: 'stripe', expectedHost: 'api.stripe.com', allowedHosts: ['api.stripe.com'] },
+    { vendor: 'github', account: 'acme/store', expectedHost: 'api.github.com', allowedHosts: ['api.github.com'] },
+    { vendor: 'linear', expectedHost: 'api.linear.app', allowedHosts: ['api.linear.app'] },
+    { vendor: 'zendesk', account: 'acme-help', expectedHost: 'acme-help.zendesk.com', allowedHosts: ['*.zendesk.com'] },
+  ];
+
+  for (const vc of vendorCases) {
+    nextAllowedHosts = vc.allowedHosts;
+    const resolved = await httpsRuntime.credentialResolver({
+      orgId: 'org_broker_unit',
+      profileSlug: 'broker-profile',
+      vendor: vc.vendor,
+      flowSlug: 'test-flow',
+      ...(vc.account === undefined ? {} : { account: vc.account }),
+    });
+    assert.deepEqual(resolved, {
+      accessToken: 'resolved_secret_token_0123456789',
+      credentialRef: 'connect:broker-profile/vendor_token',
+    });
+    const last = observed[observed.length - 1]!;
+    assert.equal(last.url, 'https://connect.example.com/api/credentials/resolve');
+    assert.equal(last.body.targetHost, vc.expectedHost);
+  }
+
+  for (const badAllowedHosts of [
+    ['myshopify.com'],
+    ['other.myshopify.com'],
+    ['api.stripe.com'],
+    [],
+    ['*.com'],
+    '*.myshopify.com',
+  ]) {
+    nextAllowedHosts = badAllowedHosts;
+    const mismatch = await httpsRuntime.credentialResolver({
+      orgId: 'org_broker_unit',
+      profileSlug: 'broker-profile',
+      vendor: 'shopify',
+      flowSlug: 'test-flow',
+      account: 'acme-shop.myshopify.com',
+    });
+    assert.equal(mismatch, null, `allowedHosts=${JSON.stringify(badAllowedHosts)} must fail closed`);
+  }
+
+  const callsBeforeInvalidAccount = observed.length;
+  assert.equal(
+    await httpsRuntime.credentialResolver({
+      orgId: 'org_broker_unit',
+      profileSlug: 'broker-profile',
+      vendor: 'shopify',
+      flowSlug: 'test-flow',
+      account: 'evil.example.com',
+    }),
+    null,
+  );
+  assert.equal(observed.length, callsBeforeInvalidAccount, 'invalid vendor account must fail before calling broker');
+
+  const neverFetch = (async () => {
+    throw new Error('blocked broker endpoint must never be called');
+  }) as unknown as typeof fetch;
+
+  for (const defaultBlockedUrl of [
+    'http://commerce-mcp:4105/api/mcp',
+    'http://127.0.0.1:4105/api/mcp',
+    'http://localhost:4105/api/mcp',
+  ]) {
+    const strictRuntime = createVendorWebhookRuntime({
+      pool: bindingPool,
+      env: {
+        ARCHWAY_CONNECT_URL: defaultBlockedUrl,
+        ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+      },
+      fetchImpl: neverFetch,
+    });
+    assert.equal(
+      await strictRuntime.credentialResolver({
+        orgId: 'org_broker_unit',
+        profileSlug: 'broker-profile',
+        vendor: 'stripe',
+        flowSlug: 'test-flow',
+      }),
+      null,
+      `${defaultBlockedUrl} must be blocked when allowLoopbackConnectBroker is false`,
+    );
+  }
+
+  nextAllowedHosts = ['acme-shop.myshopify.com'];
+  const composeRuntime = createVendorWebhookRuntime({
+    pool: bindingPool,
+    env: {
+      ARCHWAY_CONNECT_URL: 'http://commerce-mcp:4105/api/mcp',
+      ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+    },
+    allowLoopbackConnectBroker: true,
+    fetchImpl: mockBrokerFetch,
+  });
+  const composeResolved = await composeRuntime.credentialResolver({
+    orgId: 'org_broker_unit',
+    profileSlug: 'broker-profile',
+    vendor: 'shopify',
+    flowSlug: 'test-flow',
+    account: 'acme-shop.myshopify.com',
+  });
+  assert.deepEqual(composeResolved, {
+    accessToken: 'resolved_secret_token_0123456789',
+    credentialRef: 'connect:broker-profile/vendor_token',
+  });
+  assert.equal(observed[observed.length - 1]?.url, 'http://commerce-mcp:4105/api/credentials/resolve');
+  assert.equal(observed[observed.length - 1]?.body.targetHost, 'acme-shop.myshopify.com');
+
+  for (const alwaysBlockedUrl of [
+    'http://metadata:4105/api/mcp',
+    'http://instance-data:4105/api/mcp',
+    'http://metadata.google.internal/api/mcp',
+    'http://169.254.169.254/api/mcp',
+    'http://10.0.0.5:4105/api/mcp',
+    'http://external-broker.example.com/api/mcp',
+  ]) {
+    const blockedRuntime = createVendorWebhookRuntime({
+      pool: bindingPool,
+      env: {
+        ARCHWAY_CONNECT_URL: alwaysBlockedUrl,
+        ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+      },
+      allowLoopbackConnectBroker: true,
+      fetchImpl: neverFetch,
+    });
+    assert.equal(
+      await blockedRuntime.credentialResolver({
+        orgId: 'org_broker_unit',
+        profileSlug: 'broker-profile',
+        vendor: 'stripe',
+        flowSlug: 'test-flow',
+      }),
+      null,
+      `${alwaysBlockedUrl} must remain blocked even when allowLoopbackConnectBroker is true`,
+    );
+  }
+});
+
 test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs/patch/delete), direct Shopify headers, Shopify GraphQL lifecycle, and Connect broker resolution', async (t) => {
   const pool = await openPgPool(t);
   if (!pool) return;
@@ -567,7 +758,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       body,
     });
     if (body.credentialKey === 'shopify_admin' && body.credentialRef === 'connect:broker-profile/shopify_admin') {
-      return Response.json({ value: shopifyAdminToken, allowedHosts: ['myshopify.com'] });
+      return Response.json({ value: shopifyAdminToken, allowedHosts: ['*.myshopify.com'] });
     }
     return new Response('not found', { status: 404 });
   }) as unknown as typeof fetch;
@@ -579,6 +770,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       ARCHWAY_CONNECT_URL: 'http://127.0.0.1:4105/api/mcp',
       ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
     },
+    allowLoopbackConnectBroker: true,
     fallbackWebhookSecretResolver: (ref) => (ref === 'env:ARCHWAY_FLOWS_WH_SHOPIFY' ? shopifyWebhookSecret : null),
     fetchImpl: brokerFetch,
   });
@@ -589,6 +781,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       ARCHWAY_CONNECT_URL: 'http://external-broker.example.com/api/mcp',
       ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
     },
+    allowLoopbackConnectBroker: true,
     fetchImpl: (async () => { throw new Error('must not send bearer token over plaintext non-loopback HTTP'); }) as unknown as typeof fetch,
   });
 
@@ -703,6 +896,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(brokerCalls[0]?.url, 'http://127.0.0.1:4105/api/credentials/resolve');
   assert.equal(brokerCalls[0]?.auth, 'Bearer broker-bearer-token-0123456789');
   assert.equal(brokerCalls[0]?.orgId, orgId);
+  assert.equal(brokerCalls[0]?.body.targetHost, shopDomain);
   assert.equal(
     await insecureBrokerRuntime.credentialResolver({
       orgId,
@@ -813,7 +1007,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       'x-shopify-topic': 'orders/create',
       'x-shopify-webhook-id': `sh_direct_${suffix}`,
       'x-shopify-shop-domain': shopDomain,
-      'x-shopify-api-version': '2025-01',
+      'x-shopify-api-version': '2025-10',
       'x-shopify-triggered-at': '2026-04-01T15:00:00Z',
     },
     body: rawOrder,
@@ -821,7 +1015,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(directRes.status, 202);
   const directStarted = startedRuns[startedRuns.length - 1]!;
   assert.equal(directStarted.event.shopDomain, shopDomain);
-  assert.equal(directStarted.event.apiVersion, '2025-01');
+  assert.equal(directStarted.event.apiVersion, '2025-10');
   assert.equal(directStarted.event.triggeredAt, '2026-04-01T15:00:00Z');
 
   const withSchedule = buildFlowsConfigEnvelope({
@@ -844,15 +1038,16 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
     body: JSON.stringify({ status: 'paused' }),
   });
   assert.equal(pauseManual.status, 200);
-  assert.equal(((await pauseManual.json()) as Json).status, 'paused');
+  assert.equal(((await pauseManual.json()) as Json).status, 'inactive');
   assert.ok(deletedSchedules.some(s => s.scheduleId === `sched-${suffix}`));
 
   const pauseShopify = await app.request(`/v1/flows/${shopifyHookSlug}`, {
     method: 'PATCH',
     headers: bearer(tokEditor),
-    body: JSON.stringify({ status: 'paused' }),
+    body: JSON.stringify({ status: 'inactive' }),
   });
   assert.equal(pauseShopify.status, 200);
+  assert.equal(((await pauseShopify.json()) as Json).status, 'inactive');
   assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'delete').length, 1);
 
   assert.equal((await app.request(`/v1/flows/${manualSlug}/runs`, { method: 'POST', headers: bearer(tokEditor), body: '{}' })).status, 409);
@@ -874,6 +1069,159 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(resumeShopify.status, 200);
   assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'create').length, 2);
 
+  // Non-auto-provisioned webhook trigger: pause ('paused' & 'inactive') -> resume preserves subscription_token_hash
+  const stableHookSlug = `stable-hook-${suffix}`;
+  const stableHookDef = {
+    schema: SCHEMA,
+    slug: stableHookSlug,
+    title: 'Stable Webhook Token Flow',
+    tenant: { connectProfileSlug: 'shopify-env' },
+    trigger: { id: 'on_hook', type: 'webhook', provider: 'shopify' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'on_hook', port: 'out', to: 'done' }],
+  };
+  assert.equal((await app.request('/v1/flows', { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ slug: stableHookSlug, title: 'Stable Webhook Token Flow' }) })).status, 201);
+  const stableVerRes = await app.request(`/v1/flows/${stableHookSlug}/versions`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ definition: stableHookDef }) });
+  assert.equal(stableVerRes.status, 201, await stableVerRes.clone().text());
+  const stableVer = (await stableVerRes.json()) as Json;
+  assert.equal((await app.request(`/v1/flows/${stableHookSlug}/publish`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ version_id: stableVer.id }) })).status, 200);
+  const stableMintRes = await app.request(`/v1/flows/${stableHookSlug}/webhook-token`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ webhook_secret_ref: 'env:ARCHWAY_FLOWS_WH_SHOPIFY' }),
+  });
+  assert.equal(stableMintRes.status, 201);
+  const stableMint = (await stableMintRes.json()) as Json;
+  const stableSubBefore = await withOrgTx(pool, orgId, client =>
+    client.query<{ flow_id: string; enabled: boolean; subscription_token_hash: string | null }>(
+      'SELECT flow_id, enabled, subscription_token_hash FROM fl_trigger_subscriptions WHERE id=$1',
+      [stableMint.subscription_id],
+    ),
+  );
+  const stableFlowId = stableSubBefore.rows[0]!.flow_id;
+  const originalTokenHash = stableSubBefore.rows[0]!.subscription_token_hash;
+  assert.ok(originalTokenHash, 'minted webhook subscription must store token hash');
+
+  const sendStableHook = (eventId: string) => {
+    const payload = JSON.stringify({ id: eventId, total_price: '42.00' });
+    const sig = createHmac('sha256', shopifyWebhookSecret).update(payload).digest('base64');
+    return app.request(stableMint.ingress_path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-shopify-hmac-sha256': sig,
+        'x-shopify-topic': 'orders/create',
+        'x-shopify-webhook-id': eventId,
+        'x-shopify-shop-domain': shopDomain,
+      },
+      body: payload,
+    });
+  };
+  assert.equal((await sendStableHook(`wh_pre_${suffix}`)).status, 202);
+
+  // Pause via 'paused' -> normalized to 'inactive', ingress blocked, token hash preserved
+  const pauseStable1 = await app.request(`/v1/flows/${stableHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'paused' }),
+  });
+  assert.equal(pauseStable1.status, 200);
+  assert.equal(((await pauseStable1.json()) as Json).status, 'inactive');
+  assert.equal((await sendStableHook(`wh_paused1_${suffix}`)).status, 401);
+  const subWhilePaused = await withOrgTx(pool, orgId, client =>
+    client.query<{ enabled: boolean; subscription_token_hash: string | null }>(
+      'SELECT enabled, subscription_token_hash FROM fl_trigger_subscriptions WHERE id=$1',
+      [stableMint.subscription_id],
+    ),
+  );
+  assert.equal(subWhilePaused.rows[0]?.enabled, false);
+  assert.equal(subWhilePaused.rows[0]?.subscription_token_hash, originalTokenHash);
+
+  // Resume -> token hash intact and original ingress URL works immediately
+  const resumeStable1 = await app.request(`/v1/flows/${stableHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(resumeStable1.status, 200);
+  const subAfterResume = await withOrgTx(pool, orgId, client =>
+    client.query<{ enabled: boolean; subscription_token_hash: string | null }>(
+      'SELECT enabled, subscription_token_hash FROM fl_trigger_subscriptions WHERE id=$1',
+      [stableMint.subscription_id],
+    ),
+  );
+  assert.equal(subAfterResume.rows[0]?.enabled, true);
+  assert.equal(subAfterResume.rows[0]?.subscription_token_hash, originalTokenHash);
+  assert.equal((await sendStableHook(`wh_resumed1_${suffix}`)).status, 202);
+
+  // Pause via 'inactive' -> resume -> original ingress URL still works
+  const pauseStable2 = await app.request(`/v1/flows/${stableHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'inactive' }),
+  });
+  assert.equal(pauseStable2.status, 200);
+  assert.equal(((await pauseStable2.json()) as Json).status, 'inactive');
+  assert.equal((await sendStableHook(`wh_paused2_${suffix}`)).status, 401);
+  assert.equal(
+    (await app.request(`/v1/flows/${stableHookSlug}`, { method: 'PATCH', headers: bearer(tokEditor), body: JSON.stringify({ status: 'active' }) })).status,
+    200,
+  );
+  assert.equal((await sendStableHook(`wh_resumed2_${suffix}`)).status, 202);
+
+  // Archive RBAC & cleanup via PATCH { status: 'archived' }: editor gets 403, admin succeeds & cleans up pins/error_flow_id/tokens; unarchive is 409
+  const manualWithErrVer = (await (await app.request(`/v1/flows/${manualSlug}/versions`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ definition: { ...manualDef, errorFlowSlug: stableHookSlug } }),
+  })).json()) as Json;
+  assert.equal((await app.request(`/v1/flows/${manualSlug}/publish`, { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ version_id: manualWithErrVer.id }) })).status, 200);
+  await withOrgTx(pool, orgId, client =>
+    client.query(
+      'INSERT INTO fl_pinned_data (org_id, flow_id, node_id, payload_json, updated_by) VALUES ($1, $2, $3, $4, $5)',
+      [orgId, stableFlowId, 'done', JSON.stringify({ pinned: true }), 'admin_1'],
+    ),
+  );
+
+  const editorArchive = await app.request(`/v1/flows/${stableHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'archived' }),
+  });
+  assert.equal(editorArchive.status, 403);
+
+  const adminArchive = await app.request(`/v1/flows/${stableHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ status: 'archived' }),
+  });
+  assert.equal(adminArchive.status, 200);
+  assert.equal(((await adminArchive.json()) as Json).status, 'archived');
+  assert.equal((await sendStableHook(`wh_archived_${suffix}`)).status, 401);
+
+  await withOrgTx(pool, orgId, async (client) => {
+    const pins = await client.query('SELECT node_id FROM fl_pinned_data WHERE flow_id=$1', [stableFlowId]);
+    assert.equal(pins.rows.length, 0, 'PATCH archive must clean up fl_pinned_data');
+    const refErr = await client.query<{ error_flow_id: string | null }>('SELECT error_flow_id FROM fl_flows WHERE slug=$1', [manualSlug]);
+    assert.equal(refErr.rows[0]?.error_flow_id, null, 'PATCH archive must clear referencing error_flow_id');
+    const subArchived = await client.query<{ enabled: boolean; subscription_token_hash: string | null }>(
+      'SELECT enabled, subscription_token_hash FROM fl_trigger_subscriptions WHERE id=$1',
+      [stableMint.subscription_id],
+    );
+    assert.equal(subArchived.rows[0]?.enabled, false);
+    assert.equal(subArchived.rows[0]?.subscription_token_hash, null, 'PATCH archive must clear subscription_token_hash');
+  });
+
+  for (const unarchiveStatus of ['active', 'inactive', 'paused']) {
+    const unarchiveRes = await app.request(`/v1/flows/${stableHookSlug}`, {
+      method: 'PATCH',
+      headers: bearer(tokAdmin),
+      body: JSON.stringify({ status: unarchiveStatus }),
+    });
+    assert.equal(unarchiveRes.status, 409);
+    assert.equal(((await unarchiveRes.json()) as Json).error, 'flow_archived');
+  }
+
   assert.equal((await app.request(`/v1/flows/${shopifyHookSlug}`, { method: 'DELETE', headers: bearer(tokEditor) })).status, 403);
   const delShopify = await app.request(`/v1/flows/${shopifyHookSlug}`, { method: 'DELETE', headers: bearer(tokAdmin) });
   assert.equal(delShopify.status, 200);
@@ -883,6 +1231,14 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(delBody.deleted, true);
   assert.ok(delBody.deleted_subscriptions >= 1);
   assert.equal(shopifyGraphqlCalls.filter(c => c.op === 'delete').length, 2);
+
+  const unarchiveDeleted = await app.request(`/v1/flows/${shopifyHookSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(unarchiveDeleted.status, 409);
+  assert.equal(((await unarchiveDeleted.json()) as Json).error, 'flow_archived');
 
   const activeList = (await (await app.request('/v1/flows', { headers: bearer(tokViewer) })).json()) as { flows: Json[] };
   assert.equal(activeList.flows.some(f => f.slug === shopifyHookSlug), false);
@@ -938,7 +1294,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
 
   const auditRes = (await (await app.request('/v1/audit/export', { headers: bearer(tokAdmin) })).json()) as { entries: Array<{ action: string }> };
   const actions = new Set(auditRes.entries.map(e => e.action));
-  for (const expectedAction of ['flow.run_started', 'flow.paused', 'flow.resumed', 'flow.deleted']) {
+  for (const expectedAction of ['flow.run_started', 'flow.paused', 'flow.resumed', 'flow.archived', 'flow.deleted']) {
     assert.ok(actions.has(expectedAction), `audit log missing ${expectedAction}`);
   }
 });

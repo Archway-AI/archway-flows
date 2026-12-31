@@ -7357,11 +7357,17 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const requestedStatus = body.status;
     if (
       requestedStatus !== undefined &&
+      requestedStatus !== 'inactive' &&
       requestedStatus !== 'paused' &&
       requestedStatus !== 'active' &&
       requestedStatus !== 'archived'
     ) {
       return c.json({ ok: false, error: 'invalid_status' }, 400);
+    }
+    const normalizedStatus: 'inactive' | 'active' | 'archived' | undefined =
+      requestedStatus === 'paused' ? 'inactive' : requestedStatus;
+    if (normalizedStatus === 'archived' && !canAdminWrite(identity)) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
     }
     const requestedTitle = body.title;
     if (requestedTitle !== undefined && (!nonempty(requestedTitle) || requestedTitle.length > 200)) {
@@ -7380,8 +7386,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       const flow = flowRes.rows[0];
       if (!flow) return { kind: 'not_found' as const };
-      const nextStatus = (requestedStatus as 'paused' | 'active' | 'archived' | undefined) ?? flow.status;
-      if (requestedStatus === 'active' && !flow.active_version_id) {
+      const nextStatus = normalizedStatus ?? flow.status;
+      if (flow.status === 'archived' && nextStatus !== 'archived') {
+        return { kind: 'flow_archived' as const };
+      }
+      if (normalizedStatus === 'active' && !flow.active_version_id) {
         return { kind: 'no_published_version' as const };
       }
       const nextTitle = typeof requestedTitle === 'string' ? requestedTitle.trim() : flow.title;
@@ -7395,7 +7404,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         [flow.id, nextStatus, nextTitle, nextDescription],
       );
       let targetScheduleIds: string[] = [];
-      if (requestedStatus === 'paused' || requestedStatus === 'archived') {
+      if (normalizedStatus === 'inactive' || normalizedStatus === 'archived') {
         const activeSchedules = await client.query<{ schedule_id: string }>(
           'SELECT DISTINCT schedule_id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND schedule_id IS NOT NULL AND enabled=TRUE',
           [flow.id],
@@ -7404,7 +7413,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           toSync: [],
           toDelete: activeSchedules.rows.map(row => ({ scheduleId: row.schedule_id, ownerFlowId: flow.id })),
         };
-        if (requestedStatus === 'paused') {
+        if (normalizedStatus === 'inactive') {
           await client.query(
             'UPDATE fl_trigger_subscriptions SET enabled=FALSE, updated_at=now() WHERE flow_id=$1 AND enabled=TRUE',
             [flow.id],
@@ -7414,28 +7423,39 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             'UPDATE fl_trigger_subscriptions SET enabled=FALSE, subscription_token_hash=NULL, updated_at=now() WHERE flow_id=$1 AND (enabled=TRUE OR subscription_token_hash IS NOT NULL)',
             [flow.id],
           );
+          await client.query('DELETE FROM fl_pinned_data WHERE flow_id=$1', [flow.id]);
+          await client.query('UPDATE fl_flows SET error_flow_id=NULL, updated_at=now() WHERE error_flow_id=$1', [flow.id]);
         }
         await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
         const explicitScheduleIds = new Set(scheduleOps.toDelete.map(del => del.scheduleId));
         targetScheduleIds = [
           ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
         ];
-      } else if (requestedStatus === 'active' && flow.active_version_id) {
+      } else if (normalizedStatus === 'active' && flow.active_version_id) {
         const versionRes = await client.query<{ definition_json: ObjectValue }>(
           'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
           [flow.id, flow.active_version_id],
         );
         const definition = versionRes.rows[0]?.definition_json;
         if (definition) {
+          const triggerKind = object(definition.trigger) && typeof definition.trigger.type === 'string'
+            ? definition.trigger.type
+            : null;
           const existingEnabled = await client.query<{ id: string }>(
             'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND schedule_id IS NULL AND enabled=TRUE LIMIT 1',
             [flow.id, flow.active_version_id],
           );
           if (existingEnabled.rows.length === 0) {
-            const disabledSub = await client.query<{ id: string }>(
-              'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND schedule_id IS NULL AND enabled=FALSE ORDER BY updated_at DESC, id DESC LIMIT 1 FOR UPDATE',
-              [flow.id, flow.active_version_id],
-            );
+            const disabledSub = triggerKind
+              ? await client.query<{ id: string }>(
+                  `SELECT id
+                   FROM fl_trigger_subscriptions
+                   WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind=$3 AND schedule_id IS NULL AND enabled=FALSE
+                   ORDER BY (subscription_token_hash IS NOT NULL) DESC, updated_at DESC, id DESC
+                   LIMIT 1 FOR UPDATE`,
+                  [flow.id, flow.active_version_id, triggerKind],
+                )
+              : { rows: [] as Array<{ id: string }> };
             if (disabledSub.rows[0]) {
               await client.query(
                 'UPDATE fl_trigger_subscriptions SET enabled=TRUE, updated_at=now() WHERE id=$1',
@@ -7469,11 +7489,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
       const auditAction =
-        requestedStatus === 'paused'
+        normalizedStatus === 'inactive'
           ? 'flow.paused'
-          : requestedStatus === 'active'
+          : normalizedStatus === 'active'
             ? 'flow.resumed'
-            : requestedStatus === 'archived'
+            : normalizedStatus === 'archived'
               ? 'flow.archived'
               : 'flow.updated';
       await recordAuditEvent(client, {
@@ -7500,6 +7520,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       };
     });
     if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.kind === 'flow_archived') return c.json({ ok: false, error: 'flow_archived' }, 409);
     if (outcome.kind === 'no_published_version') return c.json({ ok: false, error: 'no_published_version' }, 409);
     if (outcome.targetScheduleIds.length > 0) {
       await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
@@ -7507,14 +7528,14 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor' };
     let vendorWebhooksOut: readonly VendorWebhookStatusView[] | undefined;
     let vendorReconcile: string | undefined;
-    if (requestedStatus === 'paused' || requestedStatus === 'archived') {
+    if (normalizedStatus === 'inactive' || normalizedStatus === 'archived') {
       const cleanup = await vendorWebhooks.cleanup(identity.orgId, slug, actor).then(
         res => (res.kind === 'in_progress' ? { webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'in_progress' } : { webhooks: res.webhooks }),
         () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' }),
       );
       if (cleanup.webhooks.length > 0) vendorWebhooksOut = cleanup.webhooks;
       if ('reconcile' in cleanup && cleanup.reconcile) vendorReconcile = cleanup.reconcile;
-    } else if (requestedStatus === 'active') {
+    } else if (normalizedStatus === 'active') {
       const report = await vendorWebhooks.reconcile(identity.orgId, slug, actor).then(
         res => vendorWebhookReport(res),
         () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' as const }),

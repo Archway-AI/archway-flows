@@ -439,7 +439,7 @@ export function buildFlowsOpenApiSpec(baseUrl: string): Record<string, unknown> 
             type: 'object',
             additionalProperties: false,
             properties: {
-              status: { type: 'string', enum: ['paused', 'active', 'archived'] },
+              status: { type: 'string', enum: ['inactive', 'paused', 'active', 'archived'] },
               title: { type: 'string' },
               description: { type: ['string', 'null'] },
             },

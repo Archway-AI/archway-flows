@@ -161,6 +161,7 @@ const copilotProvider = resolveCopilotProviderFromEnv(process.env);
 const vendorRuntime = createVendorWebhookRuntime({
   pool,
   env: process.env,
+  ...(allowLoopbackConnectBindings ? { allowLoopbackConnectBroker: true } : {}),
   ...(callbackEncryptionKeyring ? { callbackEncryptionKeyring } : {}),
   fallbackWebhookSecretResolver: ref => resolveWebhookSecret(ref),
 });
