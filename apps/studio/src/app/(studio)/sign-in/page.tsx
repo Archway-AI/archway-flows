@@ -22,8 +22,18 @@ export default async function SignInPage({
   const params = await searchParams;
   const ctx = await readServerFrameContext();
 
+  const returnTo =
+    typeof params.returnTo === 'string' &&
+    params.returnTo.startsWith('/') &&
+    !params.returnTo.startsWith('//')
+      ? params.returnTo
+      : '/';
+  const error = typeof params.error === 'string' ? params.error : '';
+  if (ctx.consoleConfigured && ctx.authUnavailable && (!ctx.consoleUrl || !error)) {
+    return <ConsoleSignInGate frame={ctx} returnTo={returnTo} />;
+  }
+
   const plainVisit = ctx.consoleConfigured && Object.keys(params).length === 0;
-  if (plainVisit && ctx.authUnavailable) return <ConsoleSignInGate frame={ctx} returnTo="/" />;
   if (plainVisit && ctx.signedIn) {
     return (
       <LonePage>
@@ -37,7 +47,7 @@ export default async function SignInPage({
     );
   }
 
-  if (params.error === 'organization_mismatch' && ctx.consoleConfigured) {
+  if (error === 'organization_mismatch' && ctx.consoleConfigured) {
     if (!ctx.consoleUrl) return <ConsoleSignInGate frame={ctx} returnTo="/" />;
 
     return (
@@ -55,21 +65,11 @@ export default async function SignInPage({
     );
   }
 
-  const errorMessage =
-    typeof params.error === 'string' && params.error.length > 0
-      ? Object.hasOwn(ERROR_COPY, params.error)
-        ? ERROR_COPY[params.error]
-        : 'Sign-in could not be completed.'
-      : null;
-  const returnTo =
-    typeof params.returnTo === 'string' &&
-    params.returnTo.startsWith('/') &&
-    !params.returnTo.startsWith('//')
-      ? params.returnTo
-      : '/';
-
+  const errorMessage = error
+    ? Object.hasOwn(ERROR_COPY, error) ? ERROR_COPY[error] : 'Sign-in could not be completed.'
+    : null;
   const signIn = new URLSearchParams({ returnTo });
-  if (params.error === 'console_unavailable' || params.error === 'token_exchange_failed' || params.error === 'token_refused') {
+  if (error === 'console_unavailable' || error === 'token_exchange_failed' || error === 'token_refused') {
     if (isStudioSelection(params.retryOrg)) signIn.set('org_id', params.retryOrg);
     if (isStudioSelection(params.retryStore)) signIn.set('store_id', params.retryStore);
   }

@@ -556,6 +556,64 @@ it.each([
   expect(input.value).toContain('Additional automation');
 });
 
+it('keeps an unconfirmed save across Versions visits only in the same workspace', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  const flow: StudioFlow = { ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' } };
+  const ds = makeDataSource();
+  ds.listFlows = async () => [flow];
+  const save = vi.spyOn(ds, 'saveDraft').mockRejectedValueOnce(new FlowsApiError('Lost connection', 503, null));
+  const context = { ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId: 'a', replayScope: 'first' };
+  const visit = async (versions: boolean, replayScope = 'first', current = flow) => act(async () => root.render(
+    <StudioSessionBoundary initialContext={context}>
+      <FlowsAppFrame key={versions ? current.slug : 'canvas'} initialContext={{ ...context, replayScope }}>
+        {versions ? <GitOpsPanel flow={current} dataSource={ds} editable onChange={vi.fn()} onReplaceFlow={vi.fn()} /> : <p>Canvas</p>}
+      </FlowsAppFrame>
+    </StudioSessionBoundary>,
+  ));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+  const click = async (label: string) => act(async () => button(label).click());
+  const paste = async () => {
+    await click('Import a file');
+    const input = host.querySelector<HTMLTextAreaElement>('#import-version textarea')!;
+    expect(input.value).toBe('');
+    const { envelope } = exportStudioConfig({ ...flow, title: 'New title' });
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, JSON.stringify(envelope));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  await visit(true);
+  await paste();
+  await click('Apply to draft');
+  expect(save).toHaveBeenCalledTimes(1);
+  await visit(false);
+  expect(host.textContent).not.toContain('Check version history');
+  await visit(true);
+  expect(host.textContent).toContain('Check version history for ' + flow.slug);
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  await click('Apply to draft');
+  expect(save).toHaveBeenCalledTimes(1);
+  await visit(true, 'first', { ...flow, slug: 'unrelated-automation' });
+  expect(host.textContent).not.toContain('Check version history');
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  expect(host.textContent).toContain('Check version history for ' + flow.slug);
+  await visit(true, 'second');
+  expect(host.textContent).not.toContain('Check version history');
+  await visit(true);
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  await click('I checked the saved version');
+  expect(button('Apply to draft').disabled).toBe(false);
+  await visit(false);
+  await visit(true);
+  expect(host.textContent).not.toContain('Check version history');
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
 it('groups available actions under Do before typing', async () => {
   const actions = await studioSearch(makeDataSource(), true, vi.fn())('');
   expect(actions.find(action => action.label === 'New automation')?.group).toBe('Do');

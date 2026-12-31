@@ -59,7 +59,7 @@ export function ConsoleSignInGate({
   return (
     <LonePage>
       <section className={entryPanel} aria-label={unavailableTitle}>
-        <h1 className="text-center text-xl font-semibold">{unavailableTitle}</h1>
+        <h1 className="text-center text-2xl font-semibold tracking-tight">{unavailableTitle}</h1>
         <p className="text-ds-muted">{unavailableMessage}</p>
         <div className="grid gap-3">
           {/* Reload this document and its query without starting sign-in. */}

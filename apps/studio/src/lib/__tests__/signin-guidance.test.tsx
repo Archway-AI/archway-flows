@@ -85,11 +85,34 @@ describe('plain Automations sign-in', () => {
     expect(html).not.toContain('You’re signed in');
   });
 
-  it('keeps configuration guidance without a dead Console link', async () => {
+  it('keeps a return link and offers a reload when the session check fails', async () => {
+    const returnTo = '/flows/order-hold?mode=edit&tab=editor&node=get_order';
+    vi.mocked(readServerFrameContext).mockResolvedValueOnce({ ...signedIn, signedIn: false, authUnavailable: true });
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ returnTo }) }));
+    expect(html).toContain('Console temporarily unavailable');
+    expect(html).toContain('href="">Reload page</a>');
+    expect(html.indexOf('Reload page')).toBeLessThan(html.indexOf('Sign in with Archway Console'));
+    expect(html).toContain('href="/api/auth/sign-in?returnTo=' + encodeURIComponent(returnTo) + '"');
+    expect(html).not.toContain('Sign in to Automations');
+    expect(html).not.toContain('Example operator');
+    const headingClass = (page: string) => page.match(/<h1 class="([^"]+)"/)?.[1];
+    const ordinary = await page();
+    expect(headingClass(ordinary)).toBeDefined();
+    expect(headingClass(html)).toBe(headingClass(ordinary));
+  });
+
+  it('keeps the local fallback when the return address is not a Studio path', async () => {
+    vi.mocked(readServerFrameContext).mockResolvedValueOnce({ ...signedIn, signedIn: false, authUnavailable: true });
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ returnTo: '//other.example' }) }));
+    expect(html).toContain('href="/api/auth/sign-in?returnTo=%2F"');
+    expect(html).not.toContain('other.example');
+  });
+
+  it.each([{}, { error: 'console_unavailable', returnTo: '/runs' }])('keeps configuration guidance without a dead Console link for %j', async params => {
     vi.mocked(readServerFrameContext).mockResolvedValueOnce({
       appName: 'Automations', consoleConfigured: true, consoleState: 'unavailable', signedIn: false, authUnavailable: true,
     });
-    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({}) }));
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve(params) }));
     expect(html).toContain('Console connection needs attention');
     expect(html).toContain('Ask your administrator');
     expect(html).toContain('href="">Reload page</a>');

@@ -119,6 +119,14 @@ export function StudioSessionBoundary(props: FlowsAppFrameProps) {
   return <SessionOwner key={scope} scope={scope} {...props} />;
 }
 
+type ImportWarning = { readonly from: string; readonly target: string };
+
+export function useImportWarnings() {
+  const retained = useContext(RetainedSessionContext);
+  const local = useState<readonly ImportWarning[]>([]);
+  return retained?.workspace.importWarnings ?? local;
+}
+
 function useWorkspaceState(session: ReturnType<typeof createStudioSession>) {
   const [mode, setMode] = useState<'light' | 'dark'>('light');
 
@@ -148,7 +156,11 @@ function useWorkspaceState(session: ReturnType<typeof createStudioSession>) {
 
   const lists = useMemo(() => searchLists(session.dataSource), [session]);
   const [recent, setRecent] = useState<{ label: string; href: string }[]>([]);
-  return useMemo(() => ({ theme, setTheme, mode, recent, setRecent, lists }), [theme, mode, recent, lists]);
+  const [unconfirmed, setUnconfirmed] = useState<readonly ImportWarning[]>([]);
+  return useMemo(() => ({
+    theme, setTheme, mode, recent, setRecent, lists,
+    importWarnings: [unconfirmed, setUnconfirmed] as const,
+  }), [theme, mode, recent, lists, unconfirmed]);
 }
 
 function SessionOwner({ apiEnabled = false, initialContext, children, scope }: FlowsAppFrameProps & { scope: string }) {

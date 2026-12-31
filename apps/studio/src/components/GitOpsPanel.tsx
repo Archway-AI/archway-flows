@@ -3,6 +3,7 @@
 import { Upload } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import { FlowsApiError } from '../lib/api-client';
+import { useImportWarnings } from './FlowsAppFrame';
 import { SlowRetry } from './SlowRetry';
 import { canonicalizeJson } from '@archwayai/flows-config';
 import { DataTable, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Disclosure, SidePanel } from '@archwayai/ui/ui';
@@ -84,8 +85,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [workspaceFlows, setWorkspaceFlows] = useState<StudioFlow[]>([flow]);
   const [workspaceReady, setWorkspaceReady] = useState(false);
-  const [uncertainSave, setUncertainSave] = useState<string>();
-  useEffect(() => setUncertainSave(undefined), [dataSource, flow.slug]);
+  const [unconfirmed, setUnconfirmed] = useImportWarnings();
   const [source, setSource] = useState(''); const [error, setError] = useState(''); const [notice, setNotice] = useState('');
   const exported = useMemo(() => exportStudioConfig(flow), [flow]);
   const text = JSON.stringify(exported.envelope, null, 2);
@@ -95,8 +95,10 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     catch (reason) { return { plan: null, error: reason instanceof Error ? reason.message : 'Unable to plan config' }; }
   }, [flow, workspaceFlows, workspaceReady, source]);
   const { plan } = result;
-  const needsReview = !!uncertainSave && !!plan?.ok && plan.operations.some(operation =>
-    operation.resource === 'flow' && operation.slug === uncertainSave);
+  const blocked = plan?.ok ? unconfirmed.find(warning => plan.operations.some(operation =>
+    operation.resource === 'flow' && operation.slug === warning.target)) : undefined;
+  const needsReview = Boolean(blocked);
+  const warning = blocked ?? unconfirmed.find(item => item.from === flow.slug || item.target === flow.slug);
   const hasDeletes = !!plan?.ok && plan.operations.some(operation => operation.action === 'delete');
   useEffect(() => {
     setNotice('');
@@ -199,7 +201,10 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
       const problem = reason instanceof Error ? reason.message : 'Unable to apply plan';
       const saved = completed.length ? ` Saved before the error: ${completed.join(', ')}.` : '';
       const refused = reason instanceof FlowsApiError && reason.status >= 400 && reason.status < 500 && reason.status !== 408;
-      if (saving && !refused) setUncertainSave(saving);
+      if (saving && !refused) {
+        const warning = { from: flow.slug, target: saving };
+        setUnconfirmed(previous => [warning, ...previous.filter(item => item.target !== warning.target)]);
+      }
       setError(`${problem}${/[.!?]$/.test(problem) ? '' : '.'}${saved}`);
       setVersionRefresh(value => value + 1);
     } finally {
@@ -256,15 +261,13 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         {versionBusy ? 'Reloading…' : 'Reload automation'}
       </Button>
     </div>}
-    {importOpen && uncertainSave && <div role="alert" className="runs-notice">
-      The last save may have gone through.{' '}
-      <a className="underline" href={`/flows/${encodeURIComponent(uncertainSave)}?tab=gitops`} target="_blank" rel="noopener noreferrer">
-        Check version history for {uncertainSave} in a new tab
+    {warning && <div role="alert" className="runs-notice">
+      An import may have saved a draft.{' '}
+      <a className="underline" href={`/flows/${encodeURIComponent(warning.target)}?tab=gitops`} target="_blank" rel="noopener noreferrer">
+        Check version history for {warning.target} in a new tab
       </a>
-      {needsReview && <>
-        <p>Applying again could create another draft. Continue only if the change is missing.</p>
-        <Button onClick={() => setUncertainSave(undefined)}>I checked the saved version</Button>
-      </>}
+      {needsReview && <p>Applying again could create another draft. Continue only if the change is missing.</p>}
+      <Button onClick={() => setUnconfirmed(previous => previous.filter(item => item !== warning))}>I checked the saved version</Button>
     </div>}
     {workspaceFailure && <div role="alert" className="runs-notice">
       {workspaceFailure}<Button onClick={retryWorkspace}>Try again</Button>
