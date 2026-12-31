@@ -541,7 +541,9 @@ test('real Shopify .flow foreach/loop port variants and send_admin_api_request m
     assert.ok(loopNode, bodyPort);
     const gqlBodyNode = loopNode.body.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_graphql_request');
     assert.ok(gqlBodyNode, bodyPort);
-    assert.equal(gqlBodyNode.args.mutation_name, 'metafieldsSet');
+    assert.match(gqlBodyNode.args.query, /mutation metafieldsSet/);
+    assert.equal(gqlBodyNode.args.mutation_name, undefined);
+    assert.equal(gqlBodyNode.args.api_version, undefined);
     const liquidHelper = loopNode.body.nodes.find(n => n.type === 'code');
     assert.ok(liquidHelper, bodyPort);
     const rendered = await execCodeNode(liquidHelper, { trigger: EVENT_META, loop: { item: { sku: 'abc-1' } } });
@@ -619,6 +621,7 @@ test('all real Shopify .flow fixtures validate strictly against top25.ts schemas
       [],
     ),
     slack_post_message: strictObj({ channel: str(64), text: str(4000), thread_ts: str(64) }, ['channel', 'text']),
+    shopify_graphql_request: strictObj({ query: str(16000), variables: { type: 'object', additionalProperties: true } }, ['query']),
   };
   const strictDescriptors = DEFAULT_COMMERCE_TOOL_DESCRIPTORS.map(desc =>
     Object.hasOwn(strictSchemas, desc.name)
