@@ -43,10 +43,24 @@ function parseConnectBrokerEndpoint(rawUrl: string | undefined): string | null {
   } catch {
     return null;
   }
-  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username !== '' || parsed.password !== '') {
+  const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLoopback = bareHost === '127.0.0.1' || bareHost === 'localhost' || bareHost === '::1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
     return null;
   }
-  return `${trimmed.replace(/\/+$/, '')}/api/credentials/resolve`;
+  if (parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  const path = parsed.pathname.replace(/\/+$/, '');
+  const brokerPath = path.endsWith('/api/mcp')
+    ? `${path.slice(0, -'/api/mcp'.length)}/api/credentials/resolve`
+    : path === ''
+      ? '/api/credentials/resolve'
+      : `${path}/api/credentials/resolve`;
+  parsed.pathname = brokerPath;
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString();
 }
 
 function parseConnectSecrets(raw: string | undefined): ReadonlyMap<string, ReadonlyMap<string, string>> {
@@ -80,6 +94,7 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
   const resolveFromConnectBroker = async (
     request: Parameters<VendorCredentialResolver>[0],
     ref: string,
+    credentialKey: string,
   ): Promise<string | null> => {
     if (brokerResolveUrl === null || brokerToken === null) return null;
     try {
@@ -90,10 +105,12 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
           'content-type': 'application/json',
           accept: 'application/json',
           'x-archway-org-id': request.orgId,
+          'x-archway-connect-profile': request.profileSlug,
         },
         body: JSON.stringify({
           orgId: request.orgId,
           profileSlug: request.profileSlug,
+          credentialKey,
           credentialRef: ref,
           vendor: request.vendor,
           ...(request.account === undefined ? {} : { account: request.account }),
@@ -104,13 +121,15 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
       if (!response.ok) return null;
       const body: unknown = await response.json().catch(() => null);
       if (!isObject(body)) return null;
-      const candidate = typeof body.accessToken === 'string'
-        ? body.accessToken
-        : typeof body.token === 'string'
-          ? body.token
-          : typeof body.secret === 'string'
-            ? body.secret
-            : null;
+      const candidate = typeof body.value === 'string'
+        ? body.value
+        : typeof body.accessToken === 'string'
+          ? body.accessToken
+          : typeof body.token === 'string'
+            ? body.token
+            : typeof body.secret === 'string'
+              ? body.secret
+              : null;
       return candidate !== null && RESOLVED_TOKEN_RE.test(candidate) ? candidate : null;
     } catch {
       return null;
@@ -139,7 +158,7 @@ export function createVendorWebhookRuntime(options: VendorWebhookRuntimeOptions)
     if (connect === null || connect[1] !== request.profileSlug) return null;
     const staticSecret = connectSecrets.get(request.orgId)?.get(ref);
     if (staticSecret !== undefined) return { accessToken: staticSecret, credentialRef: ref };
-    const brokerSecret = await resolveFromConnectBroker(request, ref);
+    const brokerSecret = await resolveFromConnectBroker(request, ref, connect[2]!);
     return brokerSecret === null ? null : { accessToken: brokerSecret, credentialRef: ref };
   };
 

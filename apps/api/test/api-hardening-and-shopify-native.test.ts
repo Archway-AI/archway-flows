@@ -276,7 +276,7 @@ test('OpenAPI spec and llms.txt match runtime query params and config apply cont
   assert.equal((await app.request('/v1/runs?flow=a&flowSlug=b', { headers: bearer('reader') })).status, 400);
 });
 
-test('Connect binding health probe rejects 400/404/405 as non-connected and supports allowLoopbackConnectBindings opt-in', async () => {
+test('Connect binding health probe treats 405 as reachable, rejects 400/404, and gates env vendor refs to allowLoopbackConnectBindings', async () => {
   const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
   const probeStatus = (status: number) =>
     probeConnectBindingHealth('https://mcp.partner-tools.com/mcp', {
@@ -286,9 +286,9 @@ test('Connect binding health probe rejects 400/404/405 as non-connected and supp
 
   assert.deepEqual(await probeStatus(200), { status: 'connected' });
   assert.deepEqual(await probeStatus(204), { status: 'connected' });
+  assert.deepEqual(await probeStatus(405), { status: 'connected' });
   assert.deepEqual(await probeStatus(400), { status: 'degraded', error: 'http_400' });
   assert.deepEqual(await probeStatus(404), { status: 'unreachable', error: 'http_404' });
-  assert.deepEqual(await probeStatus(405), { status: 'unreachable', error: 'http_405' });
   assert.deepEqual(await probeStatus(401), { status: 'unauthorized', error: 'http_401' });
   assert.deepEqual(await probeStatus(500), { status: 'degraded', error: 'http_500' });
 
@@ -308,6 +308,14 @@ test('Connect binding health probe rejects 400/404/405 as non-connected and supp
     assert.equal(validateConnectBindingUrl(blocked, { allowLoopbackConnectBindings: true }), false, blocked);
   }
 
+  assert.deepEqual(
+    parseConnectBindingInput('store-primary', {
+      url: 'https://mcp.partner-tools.com/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
+    }),
+    { ok: false, error: 'invalid_credential_ref' },
+  );
   assert.equal(
     parseConnectBindingInput(
       'store-primary',
@@ -558,8 +566,8 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       orgId: headers.get('x-archway-org-id'),
       body,
     });
-    if (body.credentialRef === 'connect:broker-profile/shopify_admin') {
-      return Response.json({ accessToken: shopifyAdminToken });
+    if (body.credentialKey === 'shopify_admin' && body.credentialRef === 'connect:broker-profile/shopify_admin') {
+      return Response.json({ value: shopifyAdminToken, allowedHosts: ['myshopify.com'] });
     }
     return new Response('not found', { status: 404 });
   }) as unknown as typeof fetch;
@@ -568,11 +576,20 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
     pool,
     env: {
       ARCHWAY_FLOWS_VENDOR_SHOPIFY_MAIN: shopifyAdminToken,
-      ARCHWAY_CONNECT_URL: 'http://connect-broker:4105',
+      ARCHWAY_CONNECT_URL: 'http://127.0.0.1:4105/api/mcp',
       ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
     },
     fallbackWebhookSecretResolver: (ref) => (ref === 'env:ARCHWAY_FLOWS_WH_SHOPIFY' ? shopifyWebhookSecret : null),
     fetchImpl: brokerFetch,
+  });
+
+  const insecureBrokerRuntime = createVendorWebhookRuntime({
+    pool,
+    env: {
+      ARCHWAY_CONNECT_URL: 'http://external-broker.example.com/api/mcp',
+      ARCHWAY_CONNECT_TOKEN: 'broker-bearer-token-0123456789',
+    },
+    fetchImpl: (async () => { throw new Error('must not send bearer token over plaintext non-loopback HTTP'); }) as unknown as typeof fetch,
   });
 
   const app = createApp({
@@ -683,9 +700,19 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
     credentialRef: 'connect:broker-profile/shopify_admin',
   });
   assert.equal(brokerCalls.length, 1);
-  assert.equal(brokerCalls[0]?.url, 'http://connect-broker:4105/api/credentials/resolve');
+  assert.equal(brokerCalls[0]?.url, 'http://127.0.0.1:4105/api/credentials/resolve');
   assert.equal(brokerCalls[0]?.auth, 'Bearer broker-bearer-token-0123456789');
   assert.equal(brokerCalls[0]?.orgId, orgId);
+  assert.equal(
+    await insecureBrokerRuntime.credentialResolver({
+      orgId,
+      profileSlug: 'broker-profile',
+      vendor: 'shopify',
+      flowSlug: 'any-flow',
+      account: shopDomain,
+    }),
+    null,
+  );
 
   const manualSlug = `manual-flow-${suffix}`;
   const manualDef = {

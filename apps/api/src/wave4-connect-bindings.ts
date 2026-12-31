@@ -76,13 +76,17 @@ export function validateConnectBindingUrl(value: unknown, options: ConnectBindin
   return false;
 }
 
-function isAllowedBindingCredentialRef(profileSlug: string, credentialRef: unknown): credentialRef is string {
+function isAllowedBindingCredentialRef(
+  profileSlug: string,
+  credentialRef: unknown,
+  options: ConnectBindingValidationOptions = {},
+): credentialRef is string {
   if (typeof credentialRef !== 'string') return false;
   const connectPrefix = `connect:${profileSlug}/`;
   if (credentialRef.startsWith(connectPrefix) && isValidConnectSecretKey(credentialRef.slice(connectPrefix.length))) {
     return true;
   }
-  return VENDOR_CREDENTIAL_ENV_REF_RE.test(credentialRef);
+  return options.allowLoopbackConnectBindings === true && VENDOR_CREDENTIAL_ENV_REF_RE.test(credentialRef);
 }
 
 export function parseConnectBindingInput(
@@ -97,7 +101,7 @@ export function parseConnectBindingInput(
   if (!authKind) return { ok: false, error: 'invalid_auth_kind' };
   const credentialRef = body.credentialRef;
   if (credentialRef !== undefined) {
-    if (!isAllowedBindingCredentialRef(profileSlug, credentialRef)) {
+    if (!isAllowedBindingCredentialRef(profileSlug, credentialRef, options)) {
       return { ok: false, error: 'invalid_credential_ref' };
     }
   } else if (authKind === 'header_ref') {
@@ -213,9 +217,9 @@ export interface ConnectProbeResult {
 }
 
 function statusForHttp(status: number): ConnectProbeResult {
-  if (status >= 200 && status < 300) return { status: 'connected' };
+  if ((status >= 200 && status < 300) || status === 405) return { status: 'connected' };
   if (status === 401 || status === 403) return { status: 'unauthorized', error: `http_${status}` };
-  if (status === 404 || status === 405 || status === 410) return { status: 'unreachable', error: `http_${status}` };
+  if (status === 404 || status === 410) return { status: 'unreachable', error: `http_${status}` };
   if (status >= 400) return { status: 'degraded', error: `http_${status}` };
   return { status: 'unreachable', error: `http_${status}` };
 }
