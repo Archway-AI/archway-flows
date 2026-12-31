@@ -17,16 +17,70 @@ export const KERNEL_EXPR_FUNCTIONS = [
   'upper',
   'str',
   'int',
+  'trim',
+  'split',
+  'join',
+  'replace',
+  'slice',
+  'contains',
+  'starts_with',
+  'ends_with',
+  'at',
+  'add',
+  'sub',
+  'mul',
+  'div',
+  'round',
+  'parse_float',
+  'json_stringify',
 ] as const;
 
 type UnaryFn = 'len' | 'lower' | 'upper' | 'str' | 'int';
+
+export type KernelCallFn =
+  | 'trim'
+  | 'split'
+  | 'join'
+  | 'replace'
+  | 'slice'
+  | 'contains'
+  | 'starts_with'
+  | 'ends_with'
+  | 'at'
+  | 'add'
+  | 'sub'
+  | 'mul'
+  | 'div'
+  | 'round'
+  | 'parse_float'
+  | 'json_stringify';
+
+const KERNEL_CALL_ARITY: Readonly<Record<KernelCallFn, readonly [min: number, max: number]>> = {
+  trim: [1, 1],
+  split: [2, 2],
+  join: [2, 2],
+  replace: [3, 3],
+  slice: [2, 3],
+  contains: [2, 2],
+  starts_with: [2, 2],
+  ends_with: [2, 2],
+  at: [2, 2],
+  add: [2, 2],
+  sub: [2, 2],
+  mul: [2, 2],
+  div: [2, 2],
+  round: [1, 2],
+  parse_float: [1, 1],
+  json_stringify: [1, 1],
+};
 
 export type KernelExprTerm =
   | { kind: 'literal'; value: unknown; rawNumber?: string }
   | { kind: 'path'; segments: string[] }
   | { kind: 'concat'; args: KernelExprTerm[] }
   | { kind: 'coalesce'; args: KernelExprTerm[] }
-  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm };
+  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm }
+  | { kind: 'call'; fn: KernelCallFn; args: KernelExprTerm[] };
 
 type Term = KernelExprTerm;
 
@@ -175,6 +229,17 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
         term = { kind: token, args };
       } else if (token === 'len' || token === 'lower' || token === 'upper' || token === 'str' || token === 'int') {
         term = { kind: 'unary', fn: token, arg: firstArg };
+      } else if (Object.hasOwn(KERNEL_CALL_ARITY, token)) {
+        const fn = token as KernelCallFn;
+        const [minArgs, maxArgs] = KERNEL_CALL_ARITY[fn];
+        const args = [firstArg];
+        while (consume(',')) {
+          args.push(parseTerm(depth + 1));
+        }
+        if (args.length < minArgs || args.length > maxArgs) {
+          throw new Error(`invalid expression: wrong argument count for ${fn}`);
+        }
+        term = { kind: 'call', fn, args };
       } else {
         throw new Error('invalid expression: unknown function');
       }
@@ -215,6 +280,9 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
         return;
       case 'unary':
         collectStepRefs(term.arg, false);
+        return;
+      case 'call':
+        for (const arg of term.args) collectStepRefs(arg, false);
         return;
       case 'literal':
         return;
@@ -366,6 +434,183 @@ function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
           return { value: Number(bi), rawInt: bi.toString() };
         }
       }
+    }
+    case 'call':
+      return { value: evalKernelCall(term.fn, term.args.map(arg => evalTermRaw(arg, ctx))) };
+  }
+}
+
+function cleanKernelNumber(value: number): number {
+  if (!Number.isFinite(value)) throw new Error('invalid argument: numeric result is not finite');
+  if (Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Error('INVALID_CANONICAL_NUMBER: numeric result exceeds safe canonical range');
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function requireFiniteNumber(res: RawEvalResult, fn: string): number {
+  if (typeof res.value !== 'number' || !Number.isFinite(res.value)) {
+    throw new Error(`invalid argument: ${fn} requires finite numbers`);
+  }
+  return res.value;
+}
+
+function requireSafeIntArg(res: RawEvalResult, fn: string): number {
+  if (typeof res.value !== 'number' || !Number.isSafeInteger(res.value)) {
+    throw new Error(`invalid argument: ${fn} requires an integer`);
+  }
+  return Object.is(res.value, -0) ? 0 : res.value;
+}
+
+function assertBoundedString(text: string): string {
+  if (new TextEncoder().encode(text).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+    throw new Error('expression exceeds the string output limit');
+  }
+  return text;
+}
+
+function roundHalfAwayFromZero(value: number): number {
+  return value < 0 ? -Math.floor(-value + 0.5) : Math.floor(value + 0.5);
+}
+
+function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unknown {
+  switch (fn) {
+    case 'trim': {
+      const s = args[0]!.value;
+      if (typeof s !== 'string') throw new Error('invalid argument: trim requires a string');
+      return s.trim();
+    }
+    case 'split': {
+      const s = args[0]!.value;
+      const sep = args[1]!.value;
+      if (typeof s !== 'string' || typeof sep !== 'string') {
+        throw new Error('invalid argument: split requires string arguments');
+      }
+      return sep === '' ? [...s] : s.split(sep);
+    }
+    case 'join': {
+      const arr = args[0]!.value;
+      const sep = args[1]!.value;
+      if (!Array.isArray(arr) || typeof sep !== 'string') {
+        throw new Error('invalid argument: join requires an array and a string separator');
+      }
+      const encoder = new TextEncoder();
+      const sepBytes = encoder.encode(sep).byteLength;
+      let out = '';
+      let outBytes = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const piece = kernelStringify(arr[i]);
+        const pieceBytes = encoder.encode(piece).byteLength;
+        const delta = pieceBytes + (i > 0 ? sepBytes : 0);
+        if (delta > KERNEL_CANONICAL_MAX_BYTES - outBytes) {
+          throw new Error('expression exceeds the string output limit');
+        }
+        out += i > 0 ? sep + piece : piece;
+        outBytes += delta;
+      }
+      return out;
+    }
+    case 'replace': {
+      const s = args[0]!.value;
+      const search = args[1]!.value;
+      const replacement = args[2]!.value;
+      if (typeof s !== 'string' || typeof search !== 'string' || typeof replacement !== 'string') {
+        throw new Error('invalid argument: replace requires string arguments');
+      }
+      if (search === '') {
+        const chars = [...s];
+        const encoder = new TextEncoder();
+        const repBytes = encoder.encode(replacement).byteLength;
+        const estBytes = encoder.encode(s).byteLength + (chars.length + 1) * repBytes;
+        if (estBytes > KERNEL_CANONICAL_MAX_BYTES) throw new Error('expression exceeds the string output limit');
+        return replacement + chars.join(replacement) + replacement;
+      }
+      return assertBoundedString(s.split(search).join(replacement));
+    }
+    case 'slice': {
+      const target = args[0]!.value;
+      const start = requireSafeIntArg(args[1]!, 'slice');
+      const end = args.length === 3 ? requireSafeIntArg(args[2]!, 'slice') : undefined;
+      if (typeof target === 'string') {
+        return [...target].slice(start, end).join('');
+      }
+      if (Array.isArray(target)) {
+        return target.slice(start, end);
+      }
+      throw new Error('invalid argument: slice requires a string or array');
+    }
+    case 'contains': {
+      const haystack = args[0]!.value;
+      const needle = args[1]!.value;
+      if (typeof haystack === 'string') {
+        if (typeof needle !== 'string') throw new Error('invalid argument: contains on string requires a string needle');
+        return haystack.includes(needle);
+      }
+      if (Array.isArray(haystack)) {
+        const needleCanon = canonicalizeJson(needle);
+        return haystack.some(item => {
+          try { return canonicalizeJson(item) === needleCanon; } catch { return item === needle; }
+        });
+      }
+      throw new Error('invalid argument: contains requires a string or array');
+    }
+    case 'starts_with': {
+      const s = args[0]!.value;
+      const prefix = args[1]!.value;
+      if (typeof s !== 'string' || typeof prefix !== 'string') {
+        throw new Error('invalid argument: starts_with requires string arguments');
+      }
+      return s.startsWith(prefix);
+    }
+    case 'ends_with': {
+      const s = args[0]!.value;
+      const suffix = args[1]!.value;
+      if (typeof s !== 'string' || typeof suffix !== 'string') {
+        throw new Error('invalid argument: ends_with requires string arguments');
+      }
+      return s.endsWith(suffix);
+    }
+    case 'at': {
+      const collection = args[0]!.value;
+      const idx = requireSafeIntArg(args[1]!, 'at');
+      if (collection === null || collection === undefined) return null;
+      if (Array.isArray(collection)) return collection.at(idx) ?? null;
+      if (typeof collection === 'string') return [...collection].at(idx) ?? null;
+      throw new Error('invalid argument: at requires an array or string');
+    }
+    case 'add':
+      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'add') + requireFiniteNumber(args[1]!, 'add'));
+    case 'sub':
+      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'sub') - requireFiniteNumber(args[1]!, 'sub'));
+    case 'mul':
+      return cleanKernelNumber(requireFiniteNumber(args[0]!, 'mul') * requireFiniteNumber(args[1]!, 'mul'));
+    case 'div': {
+      const a = requireFiniteNumber(args[0]!, 'div');
+      const b = requireFiniteNumber(args[1]!, 'div');
+      if (b === 0) throw new Error('invalid argument: division by zero');
+      return cleanKernelNumber(a / b);
+    }
+    case 'round': {
+      const x = requireFiniteNumber(args[0]!, 'round');
+      const digits = args.length === 2 ? requireSafeIntArg(args[1]!, 'round') : 0;
+      if (digits < 0 || digits > 15) throw new Error('invalid argument: round precision must be between 0 and 15');
+      if (digits === 0) return cleanKernelNumber(roundHalfAwayFromZero(x));
+      const factor = 10 ** digits;
+      return cleanKernelNumber(roundHalfAwayFromZero(x * factor) / factor);
+    }
+    case 'parse_float': {
+      const raw = args[0]!.value;
+      if (typeof raw === 'number') return cleanKernelNumber(raw);
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+          return cleanKernelNumber(Number(trimmed));
+        }
+      }
+      throw new Error('invalid argument: parse_float requires a numeric value or decimal string');
+    }
+    case 'json_stringify': {
+      const raw = args[0]!.value;
+      assertCanonicalSafeNumbers(raw);
+      return assertBoundedString(canonicalizeJson(raw));
     }
   }
 }
@@ -691,6 +936,42 @@ function evalTermRuntimeIdentity(
         hasLocalLoop: child.hasLocalLoop && keepsIdentity,
         usedSyntheticStub: child.usedSyntheticStub,
       };
+    }
+    case 'call': {
+      const children: RuntimeIdentityEval[] = [];
+      for (const arg of term.args) {
+        const evaluated = evalTermRuntimeIdentity(arg, context, syntheticStepIds);
+        if (!evaluated) return null;
+        children.push(evaluated);
+      }
+      let value: unknown;
+      try {
+        value = evalKernelCall(term.fn, children.map(c => ({ value: c.value })));
+      } catch {
+        return null;
+      }
+      const identityPreserving =
+        term.fn === 'trim' ||
+        term.fn === 'replace' ||
+        term.fn === 'slice' ||
+        term.fn === 'join' ||
+        term.fn === 'json_stringify' ||
+        term.fn === 'at';
+      if (!identityPreserving) {
+        return {
+          value,
+          hasDynamic: false,
+          allDynamicResolved: true,
+          hasLocalLoop: false,
+          usedSyntheticStub: false,
+        };
+      }
+      const keepsIdentity = valueHasRuntimeIdentity(value);
+      const hasDynamic = children.some(c => c.hasDynamic);
+      const allDynamicResolved = children.every(c => c.allDynamicResolved) && (!hasDynamic || keepsIdentity);
+      const hasLocalLoop = children.some(c => c.hasLocalLoop) && keepsIdentity;
+      const usedSyntheticStub = children.some(c => c.usedSyntheticStub);
+      return { value, hasDynamic, allDynamicResolved, hasLocalLoop, usedSyntheticStub };
     }
   }
 }

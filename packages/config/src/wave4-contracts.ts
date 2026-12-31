@@ -487,6 +487,9 @@ function checkLlm(
         report('INVALID_LLM_CONFIG', `${path}.llm.${field}`, 'Set maxTokens and temperature on the agent_loop or on llm, never both.');
       }
     }
+    if (node.maxTokens === undefined && Object.hasOwn(llm, 'maxTokens') && !intIn(llm.maxTokens, 512, LLM_MAX_TOKENS)) {
+      report('INVALID_LLM_CONFIG', `${path}.llm.maxTokens`, 'maxTokens on an agent_loop llm config must be an integer between 512 and 128000.');
+    }
   }
 }
 

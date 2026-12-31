@@ -1,0 +1,936 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyN8nCredentialMappings,
+  evaluateKernelExpr,
+  importN8nWorkflow,
+  simulateFlowDryRun,
+  validateFlowDefinition,
+} from '../dist/index.js';
+import { validateFlow } from '../../kernel-wasm/dist/index.js';
+
+const main = (...outputs) => ({ main: outputs.map(group => group.map(node => ({ node, type: 'main', index: 0 }))) });
+const manual = { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} };
+const noop = name => ({ name, type: 'n8n-nodes-base.noOp', parameters: {} });
+
+function runGeneratedHelperCode(node, input) {
+  const source = String(node.code ?? '').replace(/export\s+default\s+function\s+run\s*\(/, 'function run(');
+  const fn = new Function('input', `${source}\nreturn run(input);`);
+  return fn(input);
+}
+
+async function assertStrictAndWasmParity(result) {
+  assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
+  const ts = validateFlowDefinition(result.definition, { strict: true });
+  assert.deepEqual(
+    ts.findings.filter(f => f.severity === 'error'),
+    [],
+    JSON.stringify(ts.findings),
+  );
+  const wasm = await validateFlow(result.definition);
+  assert.deepEqual(wasm.errors, [], JSON.stringify(wasm.errors));
+  assert.equal(wasm.valid, true);
+}
+
+test('set node preserves v1/v2 values, v3 assignments, raw JSON mode, and includeOtherFields without dummy output', async () => {
+  const v1Preserve = importN8nWorkflow({
+    name: 'Set V1 Preserve',
+    nodes: [
+      manual,
+      {
+        name: 'Enrich Order',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 2,
+        parameters: {
+          keepOnlySet: false,
+          values: {
+            string: [{ name: 'tag', value: '={{ $json.tier }}' }],
+            number: [{ name: 'priority', value: '3' }],
+            boolean: [{ name: 'vip', value: 'true' }],
+          },
+        },
+      },
+    ],
+    connections: { Start: main(['Enrich Order']) },
+  });
+  await assertStrictAndWasmParity(v1Preserve);
+  const simV1 = await simulateFlowDryRun(v1Preserve.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_1', tier: 'gold' },
+  });
+  assert.equal(simV1.ok, true, simV1.error);
+  assert.deepEqual(simV1.steps[0].output, {
+    orderId: 'ord_1',
+    tier: 'gold',
+    tag: 'gold',
+    priority: 3,
+    vip: true,
+  });
+
+  const v1DropOthers = importN8nWorkflow({
+    name: 'Set V1 KeepOnly',
+    nodes: [
+      manual,
+      {
+        name: 'Only Tag',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 2,
+        parameters: {
+          keepOnlySet: true,
+          values: { string: [{ name: 'tag', value: '={{ $json.tier }}' }] },
+        },
+      },
+    ],
+    connections: { Start: main(['Only Tag']) },
+  });
+  await assertStrictAndWasmParity(v1DropOthers);
+  const simDrop = await simulateFlowDryRun(v1DropOthers.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_1', tier: 'gold' },
+  });
+  assert.deepEqual(simDrop.steps[0].output, { tag: 'gold' });
+
+  const v3Except = importN8nWorkflow({
+    name: 'Set V3 Include Except',
+    nodes: [
+      manual,
+      {
+        name: 'Shape V3',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 3,
+        parameters: {
+          includeOtherFields: true,
+          include: 'except',
+          excludeFields: 'scratch',
+          assignments: {
+            assignments: [
+              { name: 'status', value: 'ready', type: 'string' },
+              { name: 'meta', value: '{"channel":"web"}', type: 'object' },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Start: main(['Shape V3']) },
+  });
+  await assertStrictAndWasmParity(v3Except);
+  const simV3 = await simulateFlowDryRun(v3Except.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_9', scratch: 'drop-me' },
+  });
+  assert.deepEqual(simV3.steps[0].output, {
+    orderId: 'ord_9',
+    status: 'ready',
+    meta: { channel: 'web' },
+  });
+
+  const v3Raw = importN8nWorkflow({
+    name: 'Set V3 Raw JSON',
+    nodes: [
+      manual,
+      {
+        name: 'Raw Payload',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 3,
+        parameters: {
+          mode: 'raw',
+          jsonOutput: '{"sku":"{{ $json.sku }}","totalCents":{{ $json.total * 100 }}}',
+        },
+      },
+    ],
+    connections: { Start: main(['Raw Payload']) },
+  });
+  await assertStrictAndWasmParity(v3Raw);
+  const simRaw = await simulateFlowDryRun(v3Raw.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { sku: 'SKU-42', total: 19.95 },
+    codeEvaluator: runGeneratedHelperCode,
+  });
+  assert.equal(simRaw.ok, true, simRaw.error);
+  const rawStep = simRaw.steps.find(s => s.nodeId === 'raw_payload');
+  assert.deepEqual(rawStep?.output, { sku: 'SKU-42', totalCents: 1995 });
+
+  const emptySet = importN8nWorkflow({
+    name: 'Empty Set',
+    nodes: [manual, { name: 'Blank', type: 'n8n-nodes-base.set', parameters: {} }],
+    connections: { Start: main(['Blank']) },
+  });
+  await assertStrictAndWasmParity(emptySet);
+  assert.deepEqual(emptySet.definition.nodes[0].fields, {});
+  assert.ok(emptySet.report.warnings.some(w => w.code === 'N8N_SET_EMPTY'));
+});
+
+test('sort, removeduplicates, comparedatasets, and merge translate real keys/modes and block unsupported modes honestly', async () => {
+  const sortRes = importN8nWorkflow({
+    name: 'Multi Key Sort',
+    nodes: [
+      manual,
+      {
+        name: 'Sort Orders',
+        type: 'n8n-nodes-base.sort',
+        parameters: {
+          sortFieldsUi: {
+            sortField: [
+              { fieldName: 'priority', order: 'descending' },
+              { fieldName: 'sku', order: 'ascending' },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Start: main(['Sort Orders']) },
+  });
+  await assertStrictAndWasmParity(sortRes);
+  assert.deepEqual(sortRes.definition.nodes[0].keys, [
+    { field: 'priority', direction: 'desc' },
+    { field: 'sku', direction: 'asc' },
+  ]);
+  const simSort = await simulateFlowDryRun(sortRes.definition, {
+    strictKernelExpr: true,
+    triggerPayload: [
+      { priority: 1, sku: 'B' },
+      { priority: 2, sku: 'C' },
+      { priority: 2, sku: 'A' },
+    ],
+  });
+  assert.deepEqual(simSort.steps[0].output, [
+    { priority: 2, sku: 'A' },
+    { priority: 2, sku: 'C' },
+    { priority: 1, sku: 'B' },
+  ]);
+
+  const badSort = importN8nWorkflow({
+    name: 'Random Sort',
+    nodes: [manual, { name: 'Shuffle', type: 'n8n-nodes-base.sort', parameters: { type: 'random' } }],
+    connections: { Start: main(['Shuffle']) },
+  });
+  assert.equal(badSort.ok, false);
+  assert.ok(badSort.report.validation.findings.some(f => f.rule === 'N8N_SORT_UNSUPPORTED'));
+
+  const dedupeAll = importN8nWorkflow({
+    name: 'Dedupe All Fields',
+    nodes: [
+      manual,
+      { name: 'Unique Rows', type: 'n8n-nodes-base.removeDuplicates', parameters: { compare: 'allFields' } },
+    ],
+    connections: { Start: main(['Unique Rows']) },
+  });
+  await assertStrictAndWasmParity(dedupeAll);
+  const simDedupeAll = await simulateFlowDryRun(dedupeAll.definition, {
+    strictKernelExpr: true,
+    triggerPayload: [
+      { a: 1, b: 2 },
+      { b: 2, a: 1 },
+      { a: 1, b: 3 },
+    ],
+  });
+  assert.equal(simDedupeAll.steps[0].output.length, 2);
+
+  const dedupeSelected = importN8nWorkflow({
+    name: 'Dedupe Composite',
+    nodes: [
+      manual,
+      {
+        name: 'Unique Pair',
+        type: 'n8n-nodes-base.removeDuplicates',
+        parameters: { compare: 'selectedFields', fieldsToCompare: 'customer, sku' },
+      },
+    ],
+    connections: { Start: main(['Unique Pair']) },
+  });
+  await assertStrictAndWasmParity(dedupeSelected);
+  const simDedupeComposite = await simulateFlowDryRun(dedupeSelected.definition, {
+    strictKernelExpr: true,
+    triggerPayload: [
+      { customer: 'a', sku: 'bc', n: 1 },
+      { customer: 'ab', sku: 'c', n: 2 },
+      { customer: 'a', sku: 'bc', n: 3 },
+    ],
+  });
+  assert.deepEqual(
+    simDedupeComposite.steps[0].output.map(r => r.n),
+    [1, 2],
+  );
+
+  const badDedupe = importN8nWorkflow({
+    name: 'Dedupe Missing Fields',
+    nodes: [
+      manual,
+      { name: 'Broken Dedupe', type: 'n8n-nodes-base.removeDuplicates', parameters: { compare: 'selectedFields' } },
+    ],
+    connections: { Start: main(['Broken Dedupe']) },
+  });
+  assert.equal(badDedupe.ok, false);
+  assert.ok(badDedupe.report.validation.findings.some(f => f.rule === 'N8N_DEDUPE_UNSUPPORTED'));
+
+  const cmpRes = importN8nWorkflow({
+    name: 'Compare By SKU',
+    nodes: [
+      manual,
+      { name: 'Left', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'rows', value: '={{ $json.left }}' }] } } },
+      { name: 'Right', type: 'n8n-nodes-base.set', parameters: { assignments: { assignments: [{ name: 'rows', value: '={{ $json.right }}' }] } } },
+      {
+        name: 'Diff Catalog',
+        type: 'n8n-nodes-base.compareDatasets',
+        parameters: { mergeByFields: { values: [{ field1: 'sku', field2: 'sku' }] } },
+      },
+    ],
+    connections: {
+      Start: main(['Left', 'Right']),
+      Left: main(['Diff Catalog']),
+      Right: main(['Diff Catalog']),
+    },
+  });
+  const cmpNode = cmpRes.definition.nodes.find(n => n.id === 'diff_catalog');
+  assert.equal(cmpNode?.type, 'compare_datasets');
+  assert.equal(cmpNode?.keyField, 'sku');
+
+  const mergeCombine = importN8nWorkflow({
+    name: 'Merge Combine',
+    nodes: [
+      manual,
+      noop('Branch A'),
+      noop('Branch B'),
+      {
+        name: 'Join Orders',
+        type: 'n8n-nodes-base.merge',
+        parameters: {
+          mode: 'combine',
+          combineBy: 'combineByFields',
+          mergeByFields: { values: [{ field1: 'order_id', field2: 'order_id' }] },
+        },
+      },
+    ],
+    connections: {
+      Start: main(['Branch A', 'Branch B']),
+      'Branch A': main(['Join Orders']),
+      'Branch B': main(['Join Orders']),
+    },
+  });
+  await assertStrictAndWasmParity(mergeCombine);
+  const joinNode = mergeCombine.definition.nodes.find(n => n.id === 'join_orders');
+  assert.equal(joinNode?.mode, 'join_by_key');
+  assert.equal(joinNode?.joinKey, 'order_id');
+
+  const mergeChoose = importN8nWorkflow({
+    name: 'Merge Choose Branch',
+    nodes: [
+      manual,
+      noop('Branch A'),
+      noop('Branch B'),
+      { name: 'Pick First', type: 'n8n-nodes-base.merge', parameters: { mode: 'chooseBranch' } },
+    ],
+    connections: {
+      Start: main(['Branch A', 'Branch B']),
+      'Branch A': main(['Pick First']),
+      'Branch B': main(['Pick First']),
+    },
+  });
+  await assertStrictAndWasmParity(mergeChoose);
+  assert.equal(mergeChoose.definition.nodes.find(n => n.id === 'pick_first')?.mode, 'first_completed');
+
+  const mergeSql = importN8nWorkflow({
+    name: 'Merge SQL',
+    nodes: [
+      manual,
+      noop('Branch A'),
+      noop('Branch B'),
+      { name: 'SQL Join', type: 'n8n-nodes-base.merge', parameters: { mode: 'sqlQuery', query: 'SELECT * FROM input1' } },
+    ],
+    connections: {
+      Start: main(['Branch A', 'Branch B']),
+      'Branch A': main(['SQL Join']),
+      'Branch B': main(['SQL Join']),
+    },
+  });
+  assert.equal(mergeSql.ok, false);
+  assert.ok(mergeSql.report.validation.findings.some(f => f.rule === 'N8N_MERGE_SQL_UNSUPPORTED'));
+});
+
+test('itemLists dispatches all five operations to native Flows nodes instead of defaulting to split_out', async () => {
+  const cases = [
+    {
+      name: 'splitOutItems',
+      params: { operation: 'splitOutItems', fieldToSplitOut: 'lines' },
+      expectedType: 'split_out',
+      payload: { lines: [{ sku: 'A' }, { sku: 'B' }] },
+      expectedOutput: [{ sku: 'A' }, { sku: 'B' }],
+    },
+    {
+      name: 'sort',
+      params: { operation: 'sort', sortFieldsUi: { sortField: [{ fieldName: 'price', order: 'descending' }] } },
+      expectedType: 'sort',
+      payload: [{ price: 10 }, { price: 30 }, { price: 20 }],
+      expectedOutput: [{ price: 30 }, { price: 20 }, { price: 10 }],
+    },
+    {
+      name: 'limit',
+      params: { operation: 'limit', maxItems: 2 },
+      expectedType: 'limit',
+      payload: [1, 2, 3, 4],
+      expectedOutput: [1, 2],
+    },
+    {
+      name: 'removeDuplicates',
+      params: { operation: 'removeDuplicates', compare: 'selectedFields', fieldsToCompare: 'sku' },
+      expectedType: 'dedupe',
+      payload: [{ sku: 'A' }, { sku: 'B' }, { sku: 'A' }],
+      expectedOutput: [{ sku: 'A' }, { sku: 'B' }],
+    },
+    {
+      name: 'concatenateItems',
+      params: { operation: 'concatenateItems', aggregate: 'aggregateAllItemData' },
+      expectedType: 'aggregate',
+      payload: [{ sku: 'A' }, { sku: 'B' }],
+      expectedOutput: [{ sku: 'A' }, { sku: 'B' }],
+    },
+    {
+      name: 'summarize',
+      params: { operation: 'summarize', fieldsToSummarize: { values: [{ aggregation: 'sum', field: 'qty' }] } },
+      expectedType: 'aggregate',
+      payload: [{ qty: 2 }, { qty: 5 }],
+      expectedOutput: 7,
+    },
+  ];
+  for (const tc of cases) {
+    const imported = importN8nWorkflow({
+      name: `ItemLists ${tc.name}`,
+      nodes: [manual, { name: 'Items Op', type: 'n8n-nodes-base.itemLists', parameters: tc.params }],
+      connections: { Start: main(['Items Op']) },
+    });
+    await assertStrictAndWasmParity(imported);
+    assert.equal(imported.definition.nodes[0].type, tc.expectedType, tc.name);
+    const sim = await simulateFlowDryRun(imported.definition, {
+      strictKernelExpr: true,
+      triggerPayload: tc.payload,
+    });
+    assert.equal(sim.ok, true, `${tc.name}: ${sim.error}`);
+    assert.deepEqual(sim.steps[0].output, tc.expectedOutput, tc.name);
+  }
+});
+
+test('Python code node blocks with N8N_PYTHON_CODE_UNSUPPORTED and disconnects downstream nodes', () => {
+  for (const params of [
+    { language: 'python', pythonCode: 'return [{"ok": True}]' },
+    { language: 'pythonNative', pythonCode: 'return items' },
+    { pythonCode: 'return [{"onlyPython": 1}]' },
+  ]) {
+    const imported = importN8nWorkflow({
+      name: 'Python Code Node',
+      nodes: [
+        manual,
+        { name: 'Py Script', type: 'n8n-nodes-base.code', parameters: params },
+        noop('After Py'),
+      ],
+      connections: { Start: main(['Py Script']), 'Py Script': main(['After Py']) },
+    });
+    assert.equal(imported.ok, false);
+    assert.ok(imported.report.validation.findings.some(f => f.rule === 'N8N_PYTHON_CODE_UNSUPPORTED'));
+    assert.equal(imported.definition.nodes.find(n => n.id === 'py_script')?.type, 'noop');
+    assert.equal(imported.definition.nodes.some(n => n.id === 'after_py'), false);
+  }
+});
+
+test('respondToWebhook preserves respondWith modes, dynamic body, status code, and safe response headers', async () => {
+  const jsonReply = importN8nWorkflow({
+    name: 'Webhook JSON Reply',
+    nodes: [
+      { name: 'Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+      {
+        name: 'Reply JSON',
+        type: 'n8n-nodes-base.respondToWebhook',
+        parameters: {
+          respondWith: 'json',
+          responseBody: '{"orderId":"{{ $json.id }}","totalCents":{{ $json.total * 100 }}}',
+          options: {
+            responseCode: 201,
+            responseHeaders: {
+              entries: [
+                { name: 'X-Correlation-Id', value: '={{ $json.id }}' },
+                { name: 'Set-Cookie', value: 'sid=forbidden' },
+              ],
+            },
+          },
+        },
+      },
+    ],
+    connections: { Hook: main(['Reply JSON']) },
+  });
+  await assertStrictAndWasmParity(jsonReply);
+  const replyNode = jsonReply.definition.nodes.find(n => n.id === 'reply_json');
+  assert.equal(replyNode.status, 201);
+  assert.deepEqual(replyNode.headers, { 'X-Correlation-Id': { $expr: 'trigger.id' } });
+  assert.ok(jsonReply.report.warnings.some(w => w.code === 'N8N_HTTP_INVALID_HEADER_NAME'));
+  const simJson = await simulateFlowDryRun(jsonReply.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { id: 'ord_77', total: 12.5 },
+    codeEvaluator: runGeneratedHelperCode,
+  });
+  assert.equal(simJson.ok, true, simJson.error);
+  assert.equal(simJson.webhookResponse?.status, 201);
+  assert.deepEqual(simJson.webhookResponse?.headers, { 'X-Correlation-Id': 'ord_77' });
+  assert.deepEqual(simJson.webhookResponse?.body, { orderId: 'ord_77', totalCents: 1250 });
+
+  const textReply = importN8nWorkflow({
+    name: 'Webhook Text Reply',
+    nodes: [
+      { name: 'Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+      {
+        name: 'Reply Text',
+        type: 'n8n-nodes-base.respondToWebhook',
+        parameters: { respondWith: 'text', responseBody: '=Hello {{ $json.name }}' },
+      },
+    ],
+    connections: { Hook: main(['Reply Text']) },
+  });
+  await assertStrictAndWasmParity(textReply);
+  const simText = await simulateFlowDryRun(textReply.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { name: 'Ada' },
+  });
+  assert.equal(simText.webhookResponse?.body, 'Hello Ada');
+
+  const noDataReply = importN8nWorkflow({
+    name: 'Webhook Empty Reply',
+    nodes: [
+      { name: 'Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+      {
+        name: 'Reply 204',
+        type: 'n8n-nodes-base.respondToWebhook',
+        parameters: { respondWith: 'noData', options: { responseCode: 204 } },
+      },
+    ],
+    connections: { Hook: main(['Reply 204']) },
+  });
+  await assertStrictAndWasmParity(noDataReply);
+  assert.equal(noDataReply.definition.nodes[0].status, 204);
+  assert.equal(noDataReply.definition.nodes[0].body, null);
+});
+
+test('scheduleTrigger reads workflow settings.timezone with fallback to options.timezone and UTC', async () => {
+  const fromSettings = importN8nWorkflow({
+    name: 'Chicago Schedule',
+    settings: { timezone: 'America/Chicago' },
+    nodes: [
+      {
+        name: 'Morning Run',
+        type: 'n8n-nodes-base.scheduleTrigger',
+        parameters: { rule: { interval: [{ field: 'hours', hoursInterval: 1 }] } },
+      },
+      noop('Done'),
+    ],
+    connections: { 'Morning Run': main(['Done']) },
+  });
+  await assertStrictAndWasmParity(fromSettings);
+  assert.equal(fromSettings.definition.trigger.timezone, 'America/Chicago');
+
+  const fromOptions = importN8nWorkflow(
+    {
+      name: 'London Schedule',
+      nodes: [
+        {
+          name: 'Morning Run',
+          type: 'n8n-nodes-base.scheduleTrigger',
+          parameters: { rule: { interval: [{ field: 'hours', hoursInterval: 1 }] } },
+        },
+        noop('Done'),
+      ],
+      connections: { 'Morning Run': main(['Done']) },
+    },
+    { timezone: 'Europe/London' },
+  );
+  await assertStrictAndWasmParity(fromOptions);
+  assert.equal(fromOptions.definition.trigger.timezone, 'Europe/London');
+
+  const fallbackUtc = importN8nWorkflow({
+    name: 'Default UTC Schedule',
+    nodes: [
+      {
+        name: 'Morning Run',
+        type: 'n8n-nodes-base.scheduleTrigger',
+        parameters: { rule: { interval: [{ field: 'hours', hoursInterval: 1 }] } },
+      },
+      noop('Done'),
+    ],
+    connections: { 'Morning Run': main(['Done']) },
+  });
+  await assertStrictAndWasmParity(fallbackUtc);
+  assert.equal(fallbackUtc.definition.trigger.timezone, 'UTC');
+});
+
+test('httpRequest preserves custom httpHeaderAuth header names, pagination modes, dynamic query params, and form/raw/JSON bodies', async () => {
+  const customHeader = importN8nWorkflow({
+    name: 'Shopify Custom Header',
+    nodes: [
+      manual,
+      {
+        name: 'Fetch Products',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'GET',
+          url: 'https://shop.example.com/admin/api/products.json',
+          authentication: 'genericCredentialType',
+          genericAuthType: 'httpHeaderAuth',
+          options: {
+            pagination: {
+              parameters: {
+                paginationMode: 'responseContainsNextURL',
+                nextURL: '={{ $response.headers.link }}',
+                maxRequests: 25,
+              },
+            },
+          },
+        },
+        credentials: {
+          httpHeaderAuth: { id: 'hdr_1', name: 'X-Shopify-Access-Token' },
+        },
+      },
+    ],
+    connections: { Start: main(['Fetch Products']) },
+  });
+  await assertStrictAndWasmParity(customHeader);
+  const fetchNode = customHeader.definition.nodes[0];
+  assert.ok(fetchNode.headers['X-Shopify-Access-Token']?.$secretRef);
+  assert.equal(fetchNode.headers.Authorization, undefined);
+  assert.deepEqual(fetchNode.pagination, { mode: 'link_header', maxPages: 10 });
+  assert.ok(customHeader.report.warnings.some(w => w.code === 'N8N_HTTP_PAGINATION_MAX_PAGES_CLAMPED'));
+
+  const rebound = applyN8nCredentialMappings(customHeader.definition, [
+    { ...customHeader.credentialMappings[0], connectProfile: 'store-primary', credentialKey: 'shopify_admin_token' },
+  ]);
+  assert.equal(rebound.nodes[0].headers['X-Shopify-Access-Token'].$secretRef, 'connect:store-primary/shopify_admin_token');
+
+  const cursorAndOffset = [
+    {
+      name: 'Cursor Pagination',
+      pagination: {
+        paginationMode: 'responseContainsNextURL',
+        nextURL: 'https://api.example.com/items?cursor={{ $response.body.meta.next_cursor }}',
+        maxRequests: 5,
+      },
+      expected: { mode: 'json_cursor', cursorPath: 'meta.next_cursor', queryParam: 'cursor', maxPages: 5 },
+    },
+    {
+      name: 'Offset Pagination',
+      pagination: {
+        paginationMode: 'updateParameterInEachRequest',
+        parameters: { parameters: [{ type: 'qs', name: 'offset', value: '={{ $pageCount * 50 }}' }] },
+        completeExpression: '={{ $response.body.items.length < 50 }}',
+        maxRequests: 4,
+      },
+      queryParameters: { parameters: [{ name: 'limit', value: '50' }] },
+      expected: { mode: 'offset', offsetParam: 'offset', limitParam: 'limit', limit: 50, startOffset: 0, itemsPath: 'items', maxPages: 4 },
+    },
+  ];
+  for (const tc of cursorAndOffset) {
+    const res = importN8nWorkflow({
+      name: tc.name,
+      nodes: [
+        manual,
+        {
+          name: 'List',
+          type: 'n8n-nodes-base.httpRequest',
+          parameters: {
+            method: 'GET',
+            url: 'https://api.example.com/items',
+            ...(tc.queryParameters ? { sendQuery: true, queryParameters: tc.queryParameters } : {}),
+            options: { pagination: { parameters: tc.pagination } },
+          },
+        },
+      ],
+      connections: { Start: main(['List']) },
+    });
+    await assertStrictAndWasmParity(res);
+    assert.deepEqual(res.definition.nodes[0].pagination, tc.expected, tc.name);
+  }
+
+  const dynamicQuerySecretGuard = importN8nWorkflow({
+    name: 'Dynamic Query And Secret Strip',
+    nodes: [
+      manual,
+      {
+        name: 'Search',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'GET',
+          url: 'https://api.example.com/orders',
+          sendQuery: true,
+          queryParameters: {
+            parameters: [
+              { name: 'status', value: '={{ $json.status }}' },
+              { name: 'api_key', value: '={{ $json.leakedKey }}' },
+              { name: 'limit', value: '25' },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Start: main(['Search']) },
+  });
+  await assertStrictAndWasmParity(dynamicQuerySecretGuard);
+  assert.ok(dynamicQuerySecretGuard.report.warnings.some(w => w.code === 'N8N_HTTP_SENSITIVE_FIELD_STRIPPED'));
+  const resolvedUrl = evaluateKernelExpr(dynamicQuerySecretGuard.definition.nodes[0].url.$expr, {
+    trigger: { status: 'paid', leakedKey: 'never-emit' },
+  });
+  assert.equal(resolvedUrl, 'https://api.example.com/orders?limit=25&status=paid');
+
+  const formWf = importN8nWorkflow({
+    name: 'HTTP Form Body',
+    nodes: [
+      manual,
+      {
+        name: 'Post Form',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'POST',
+          url: 'https://api.example.com/form',
+          sendBody: true,
+          contentType: 'form-urlencoded',
+          bodyParameters: {
+            parameters: [
+              { name: 'customer', value: '={{ $json.email }}' },
+              { name: 'source', value: 'checkout' },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Start: main(['Post Form']) },
+  });
+  await assertStrictAndWasmParity(formWf);
+  const formNode = formWf.definition.nodes.find(n => n.id === 'post_form');
+  assert.equal(formNode.headers['Content-Type'], 'application/x-www-form-urlencoded');
+  assert.deepEqual(formNode.body, { customer: { $expr: 'trigger.email' }, source: 'checkout' });
+
+  const rawWf = importN8nWorkflow({
+    name: 'HTTP Raw Body',
+    nodes: [
+      manual,
+      {
+        name: 'Post Raw',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'POST',
+          url: 'https://api.example.com/raw',
+          sendBody: true,
+          contentType: 'raw',
+          rawContentType: 'text/plain',
+          body: '=Order {{ $json.id }}',
+        },
+      },
+    ],
+    connections: { Start: main(['Post Raw']) },
+  });
+  await assertStrictAndWasmParity(rawWf);
+  const rawNode = rawWf.definition.nodes.find(n => n.id === 'post_raw');
+  assert.equal(rawNode.headers['Content-Type'], 'text/plain');
+  assert.equal(evaluateKernelExpr(rawNode.body.$expr, { trigger: { id: 'ord_5' } }), 'Order ord_5');
+
+  const jsonWf = importN8nWorkflow({
+    name: 'HTTP JSON Expr Body',
+    nodes: [
+      manual,
+      {
+        name: 'Post JSON Expr',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'POST',
+          url: 'https://api.example.com/orders',
+          sendBody: true,
+          contentType: 'json',
+          jsonBody: '{"id":"{{ $json.id }}","amountCents":{{ $json.total * 100 }}}',
+        },
+      },
+    ],
+    connections: { Start: main(['Post JSON Expr']) },
+  });
+  await assertStrictAndWasmParity(jsonWf);
+  const jsonNode = jsonWf.definition.nodes.find(n => n.id === 'post_json_expr');
+  assert.deepEqual(jsonNode.body.id, { $expr: 'trigger.id' });
+  const jsonHelper = jsonWf.definition.nodes.find(n => n.id === 'post_json_expr_expr');
+  assert.equal(jsonHelper?.type, 'code');
+  const helperVal = runGeneratedHelperCode(jsonHelper, { v0: 42.5 });
+  assert.equal(evaluateKernelExpr(jsonNode.body.amountCents.$expr, { steps: { post_json_expr_expr: { output: helperVal } } }), 4250);
+});
+
+test('executeWorkflow maps to subflow, core commerce SaaS nodes map to connect_tool, and multi-trigger workflows warn explicitly', async () => {
+  const hash = `sha256:${'a'.repeat(64)}`;
+  const toolDescriptors = {
+    shopify_get_order: { name: 'shopify_get_order', schemaHash: hash, readOnly: true },
+    slack_post_message: { name: 'slack_post_message', schemaHash: hash, nonIdempotent: true },
+    stripe_create_charge: { name: 'stripe_create_charge', schemaHash: hash, nonIdempotent: true },
+    klaviyo_create_event: { name: 'klaviyo_create_event', schemaHash: hash, nonIdempotent: true },
+    gorgias_create_ticket: { name: 'gorgias_create_ticket', schemaHash: hash, nonIdempotent: true },
+    zendesk_create_ticket: { name: 'zendesk_create_ticket', schemaHash: hash, nonIdempotent: true },
+    hubspot_upsert_contact: { name: 'hubspot_upsert_contact', schemaHash: hash, idempotent: true },
+    resend_send_email: { name: 'resend_send_email', schemaHash: hash, nonIdempotent: true },
+    google_sheets_append_row: { name: 'google_sheets_append_row', schemaHash: hash, nonIdempotent: true },
+  };
+
+  const saasWorkflow = importN8nWorkflow(
+    {
+      name: 'Commerce Ops Pipeline',
+      nodes: [
+        { name: 'Primary Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+        { name: 'Backup Schedule', type: 'n8n-nodes-base.scheduleTrigger', parameters: {} },
+        { name: 'Get Order', type: 'n8n-nodes-base.shopify', parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.orderId }}' } },
+        { name: 'Notify Slack', type: 'n8n-nodes-base.slack', parameters: { resource: 'message', operation: 'post', channel: '#ops', text: '=Order {{ $json.orderId }}' } },
+        { name: 'Charge Card', type: 'n8n-nodes-base.stripe', parameters: { resource: 'charge', operation: 'create', amount: 1500, currency: 'usd' } },
+        { name: 'Track Klaviyo', type: 'n8n-nodes-base.klaviyo', parameters: { resource: 'event', operation: 'create', metricName: 'Order Placed' } },
+        { name: 'Open Gorgias', type: 'n8n-nodes-base.gorgias', parameters: { resource: 'ticket', operation: 'create', subject: 'VIP Check' } },
+        { name: 'Open Zendesk', type: 'n8n-nodes-base.zendesk', parameters: { resource: 'ticket', operation: 'create', description: 'Follow up' } },
+        { name: 'Sync HubSpot', type: 'n8n-nodes-base.hubspot', parameters: { resource: 'contact', operation: 'upsert', email: '={{ $json.email }}' } },
+        { name: 'Send Resend', type: 'n8n-nodes-base.resend', parameters: { resource: 'email', operation: 'send', to: '={{ $json.email }}', subject: 'Receipt' } },
+        { name: 'Log Sheet', type: 'n8n-nodes-base.googleSheets', parameters: { resource: 'sheet', operation: 'append', documentId: { __rl: true, value: 'sheet_123', mode: 'id' }, sheetName: 'Orders' } },
+        {
+          name: 'Run Fulfillment',
+          type: 'n8n-nodes-base.executeWorkflow',
+          parameters: {
+            workflowId: { __rl: true, value: 'fulfill-order', mode: 'id' },
+            workflowInputs: { value: { orderId: '={{ $json.orderId }}' } },
+          },
+        },
+      ],
+      connections: {
+        'Primary Hook': main(['Get Order']),
+        'Get Order': main(['Notify Slack']),
+        'Notify Slack': main(['Charge Card']),
+        'Charge Card': main(['Track Klaviyo']),
+        'Track Klaviyo': main(['Open Gorgias']),
+        'Open Gorgias': main(['Open Zendesk']),
+        'Open Zendesk': main(['Sync HubSpot']),
+        'Sync HubSpot': main(['Send Resend']),
+        'Send Resend': main(['Log Sheet']),
+        'Log Sheet': main(['Run Fulfillment']),
+      },
+    },
+    { toolDescriptors },
+  );
+  await assertStrictAndWasmParity(saasWorkflow);
+  assert.ok(saasWorkflow.report.warnings.some(w => w.code === 'N8N_MULTIPLE_TRIGGERS' && w.message.includes('Backup Schedule')));
+  assert.ok(saasWorkflow.report.warnings.some(w => w.code === 'N8N_SUBFLOW_PIN_VERSION'));
+
+  const byId = new Map(saasWorkflow.definition.nodes.map(n => [n.id, n]));
+  assert.equal(byId.get('get_order').type, 'connect_tool');
+  assert.equal(byId.get('get_order').tool, 'shopify_get_order');
+  assert.equal(byId.get('get_order').sideEffects, 'none');
+  assert.equal(byId.get('notify_slack').tool, 'slack_post_message');
+  assert.equal(byId.get('notify_slack').sideEffects, 'non_idempotent');
+  assert.ok(byId.get('notify_slack').idempotencyKey?.$expr);
+  assert.equal(byId.get('sync_hubspot').sideEffects, 'idempotent');
+  assert.equal(byId.get('log_sheet').args.documentId, 'sheet_123');
+  assert.equal(byId.get('run_fulfillment').type, 'subflow');
+  assert.equal(byId.get('run_fulfillment').flowSlug, 'fulfill-order');
+
+  const strictMissing = importN8nWorkflow(
+    {
+      name: 'Strict Unmapped SaaS',
+      nodes: [manual, { name: 'Post Slack', type: 'n8n-nodes-base.slack', parameters: { channel: '#ops', text: 'hi' } }],
+      connections: { Start: main(['Post Slack']) },
+    },
+    { strictUnmappedSaas: true },
+  );
+  assert.equal(strictMissing.ok, false);
+  assert.ok(strictMissing.report.validation.findings.some(f => f.rule === 'N8N_SAAS_DESCRIPTOR_REQUIRED'));
+});
+
+test('expression compiler handles string templates, array indexing, arithmetic, ternary, nullish coalescing, string methods, and $now/$today in top-level and loop scopes', async () => {
+  const wf = importN8nWorkflow({
+    name: 'Expression Fidelity',
+    nodes: [
+      { name: 'Hook', type: 'n8n-nodes-base.webhook', parameters: {} },
+      {
+        name: 'Compute',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 3,
+        parameters: {
+          assignments: {
+            assignments: [
+              { name: 'greeting', value: '=Hello {{ $json.name }}' },
+              { name: 'orderUrl', value: '=https://api.example.com/orders/{{ $json.id }}' },
+              { name: 'firstSku', value: '={{ $json.items[0].sku }}' },
+              { name: 'totalCents', value: '={{ Math.round(($json.subtotal + $json.tax) * 100) }}' },
+              { name: 'tier', value: "={{ $json.subtotal >= 100 ? 'vip' : 'standard' }}" },
+              { name: 'displayName', value: '={{ $json.nickname ?? $json.name }}' },
+              { name: 'normalizedEmail', value: '={{ $json.email.trim().toLowerCase() }}' },
+              { name: 'eventDate', value: '={{ $now.toISODate() }}' },
+              { name: 'dayStart', value: '={{ $today.toISO() }}' },
+            ],
+          },
+        },
+      },
+    ],
+    connections: { Hook: main(['Compute']) },
+  });
+  await assertStrictAndWasmParity(wf);
+
+  const computeNode = wf.definition.nodes.find(n => n.id === 'compute');
+  assert.equal(
+    evaluateKernelExpr(computeNode.fields.greeting.$expr, { trigger: { name: 'Grace' } }),
+    'Hello Grace',
+  );
+  assert.equal(
+    evaluateKernelExpr(computeNode.fields.orderUrl.$expr, { trigger: { id: 'ord_99' } }),
+    'https://api.example.com/orders/ord_99',
+  );
+
+  const sim = await simulateFlowDryRun(wf.definition, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      id: 'ord_99',
+      name: 'Grace',
+      nickname: null,
+      email: '  Grace@Example.COM  ',
+      subtotal: 120.5,
+      tax: 9.75,
+      items: [{ sku: 'WIDGET-01' }, { sku: 'WIDGET-02' }],
+      receivedAt: '2026-04-15T18:30:00.000Z',
+    },
+    codeEvaluator: runGeneratedHelperCode,
+  });
+  assert.equal(sim.ok, true, sim.error);
+  const out = sim.steps.find(s => s.nodeId === 'compute')?.output;
+  assert.deepEqual(out, {
+    greeting: 'Hello Grace',
+    orderUrl: 'https://api.example.com/orders/ord_99',
+    firstSku: 'WIDGET-01',
+    totalCents: 13025,
+    tier: 'vip',
+    displayName: 'Grace',
+    normalizedEmail: 'grace@example.com',
+    eventDate: '2026-04-15',
+    dayStart: '2026-04-15T00:00:00.000Z',
+  });
+
+  const inLoop = importN8nWorkflow({
+    name: 'Loop Expression Helper',
+    nodes: [
+      manual,
+      { name: 'Split', type: 'n8n-nodes-base.splitOut', parameters: { fieldToSplitOut: 'items' } },
+      { name: 'Cap', type: 'n8n-nodes-base.limit', parameters: { maxItems: 100 } },
+      { name: 'Batch', type: 'n8n-nodes-base.splitInBatches', typeVersion: 3, parameters: { batchSize: 1 } },
+      {
+        name: 'Price Item',
+        type: 'n8n-nodes-base.set',
+        typeVersion: 3,
+        parameters: {
+          assignments: {
+            assignments: [{ name: 'cents', value: '={{ $json.price * 100 }}' }],
+          },
+        },
+      },
+      noop('After'),
+    ],
+    connections: {
+      Start: main(['Split']),
+      Split: main(['Cap']),
+      Cap: main(['Batch']),
+      Batch: main(['After'], ['Price Item']),
+      'Price Item': main(['Batch']),
+    },
+  });
+  await assertStrictAndWasmParity(inLoop);
+  const loopHelper = inLoop.definition.nodes.find(n => n.id === 'price_item_expr');
+  assert.equal(loopHelper?.type, 'code');
+  assert.deepEqual(loopHelper?.input, { v0: { $expr: 'loop.item.price' } });
+});

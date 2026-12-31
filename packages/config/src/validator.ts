@@ -5,7 +5,7 @@ import { findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, va
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
 import { isValidConnectSecretKey, validateWave4Contracts } from './wave4-contracts.js';
-import { parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
+import { KERNEL_EXPR_FUNCTIONS, parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
 export interface FlowValidationResult { readonly ok: boolean; readonly findings: readonly FlowValidationFinding[] }
@@ -53,7 +53,7 @@ function expressionPaths(source: string): string[][] {
       if (isLiteralToken(t)) return;
       if (!/^[A-Za-z_]/.test(t)) throw new Error('Invalid operand');
       if (accept('(')) {
-        if (!['concat', 'coalesce', 'len', 'lower', 'upper', 'str', 'int', 'length', 'string', 'number', 'contains', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
+        if (![...KERNEL_EXPR_FUNCTIONS, 'length', 'string', 'number', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
         if (!accept(')')) { do { expr(0); } while (accept(',')); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
         return;
       }
@@ -290,7 +290,10 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
     ['timeoutMs', AGENT_LOOP_LIMITS.timeoutMs, 'Expected an integer timeout from 1000 to 300000 milliseconds.'],
   ] as const;
   for (const [field, [min, max], message] of bounds) {
-    const bound = node[field];
+    const bound =
+      field === 'maxTokens' && node.maxTokens === undefined && isPlainRecord(node.llm) && Object.hasOwn(node.llm, 'maxTokens')
+        ? node.llm.maxTokens
+        : node[field];
     if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < min || bound > max) reject(field, message);
   }
   const [minOutput, maxOutput] = AGENT_LOOP_LIMITS.maxToolOutputBytes;
@@ -494,6 +497,8 @@ function isAlwaysNonNullTerm(term: KernelExprTerm): boolean {
     case 'concat':
     case 'unary':
       return true;
+    case 'call':
+      return term.fn !== 'at';
     case 'coalesce':
       return term.args.some(isAlwaysNonNullTerm);
   }
@@ -518,6 +523,19 @@ function isStaticallyNonStringTerm(term: KernelExprTerm): boolean {
     }
     case 'unary':
       return term.fn === 'len' || term.fn === 'int';
+    case 'call':
+      return (
+        term.fn === 'split' ||
+        term.fn === 'contains' ||
+        term.fn === 'starts_with' ||
+        term.fn === 'ends_with' ||
+        term.fn === 'add' ||
+        term.fn === 'sub' ||
+        term.fn === 'mul' ||
+        term.fn === 'div' ||
+        term.fn === 'round' ||
+        term.fn === 'parse_float'
+      );
   }
 }
 
@@ -541,6 +559,12 @@ function termGuarantees(term: KernelExprTerm, matcher: (segments: readonly strin
     }
     case 'unary':
       return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str') && termGuarantees(term.arg, matcher);
+    case 'call':
+      return (
+        (term.fn === 'trim' || term.fn === 'replace' || term.fn === 'slice' || term.fn === 'join' || term.fn === 'json_stringify' || term.fn === 'at') &&
+        term.args.length > 0 &&
+        termGuarantees(term.args[0]!, matcher)
+      );
   }
 }
 
@@ -2128,8 +2152,43 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           add('R07_PARALLEL_MERGE', path, 'Every parallel branch must reach the same valid merge');
         }
       }
+      if (n.type === 'switch') {
+        if (n.cases !== undefined && !Array.isArray(n.cases)) {
+          add('INVALID_CASE', `${path}.cases`, 'Switch cases must be an array.');
+        } else if (Array.isArray(n.cases)) {
+          const seenPorts = new Set<string>(['default', 'error']);
+          let portsValid = true;
+          for (let ci = 0; ci < n.cases.length; ci++) {
+            const entry = n.cases[ci];
+            const portName =
+              typeof entry === 'string'
+                ? entry
+                : isPlainRecord(entry)
+                  ? typeof entry.port === 'string'
+                    ? entry.port
+                    : typeof entry.name === 'string'
+                      ? entry.name
+                      : ''
+                  : '';
+            if (!portName.trim() || [...portName].length > 64 || seenPorts.has(portName)) {
+              portsValid = false;
+            } else {
+              seenPorts.add(portName);
+            }
+            if (isPlainRecord(entry)) {
+              const cond = entry.condition ?? entry.when;
+              if (cond !== undefined && !(isPlainRecord(cond) && Object.hasOwn(cond, '$expr')) && !validateFilterAst(cond)) {
+                add('R04_FILTER_AST', `${path}.cases.${ci}.condition`, 'Invalid filter');
+              }
+            }
+          }
+          if (!portsValid) {
+            add('INVALID_CASE', path, 'Switch ports must be distinct and cannot be default or error.');
+          }
+        }
+      }
       if (n.type === 'agent') {
-        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema)) {
+        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema) || Object.keys(n.outputSchema).length === 0) {
           add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
         } else if (!patternOpts.allowLegacyPatterns && !validJsonSchemaSubset(n.outputSchema, 0, false, patternOpts)) {
           const patternIssue = findSchemaPatternIssue(n.outputSchema, patternOpts);

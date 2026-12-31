@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -725,7 +725,7 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
     'coalesce("ok", concat())',
     'coalesce("ok", coalesce())',
     'coalesce("ok", vars)',
-    'coalesce("ok", length("hi"))',
+    'coalesce("ok", unknownFn("hi"))',
     'coalesce("ok", 01)',
     'coalesce("ok", 1e999)',
     `steps.${'a'.repeat(64)}.output`,
@@ -738,6 +738,13 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
     assert.equal(sim.ok, false, `Expected simulator to reject ${badExpr}`);
     assert.throws(() => evaluateKernelExpr(badExpr, {}), `Expected kernel-expr to reject ${badExpr}`);
   }
+  const strictLengthReject = await simulateFlowDryRun(wrap({
+    id: 'bad_strict_length',
+    type: 'transform',
+    output: { x: { $expr: 'coalesce("ok", length("hi"))' } },
+  }), { strictKernelExpr: true });
+  assert.equal(strictLengthReject.ok, false);
+  assert.throws(() => evaluateKernelExpr('coalesce("ok", length("hi"))', {}));
 
   const chainedBranchFlow = {
     schema: 'archway.flows.definition.v1',
@@ -1554,13 +1561,22 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
   }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
   assert.equal(badNullLimit.ok, false);
 
-  const strictAvgRejected = await simulateFlowDryRun(wrap({
-    id: 'bad_avg',
+  const strictAvgOk = await simulateFlowDryRun(wrap({
+    id: 'strict_avg',
     type: 'aggregate',
     items: { $expr: 'trigger.items' },
     op: 'avg',
   }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
-  assert.equal(strictAvgRejected.ok, false);
+  assert.equal(strictAvgOk.ok, true);
+  assert.equal(strictAvgOk.steps[0]?.output, 1.5);
+
+  const strictUnsupportedAgg = await simulateFlowDryRun(wrap({
+    id: 'bad_agg',
+    type: 'aggregate',
+    items: { $expr: 'trigger.items' },
+    op: 'median',
+  }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
+  assert.equal(strictUnsupportedAgg.ok, false);
 
   assert.throws(() => evaluateKernelExpr('-0', {}));
   assert.throws(() => evaluateKernelExpr('-0.0', {}));
@@ -2861,4 +2877,183 @@ test('parallel fork outputs, top-level null outputs, webhookResponse rollback, a
     maxTotalOutputBytes: 150,
   });
   assert.equal(firstCompletedSim.ok, true, JSON.stringify(firstCompletedSim));
+});
+
+test('commerce kernel-expr functions, simulator arity, filter bounds, switch/agent validation, data-shaping parity, and codeEvaluator', async () => {
+  const exprCtx = {
+    trigger: {
+      raw: '  Hello, World  ',
+      csv: 'red,green,blue',
+      items: ['first', 'second', 'third'],
+      amount: '12.345',
+      meta: { a: 1 },
+    },
+  };
+  assert.equal(evaluateKernelExpr('trim(trigger.raw)', exprCtx), 'Hello, World');
+  assert.deepEqual(evaluateKernelExpr('split(trigger.csv, ",")', exprCtx), ['red', 'green', 'blue']);
+  assert.equal(evaluateKernelExpr('join(trigger.items, "-")', exprCtx), 'first-second-third');
+  assert.equal(evaluateKernelExpr('replace(trim(trigger.raw), "World", "Flows")', exprCtx), 'Hello, Flows');
+  assert.equal(evaluateKernelExpr('slice(trim(trigger.raw), 0, 5)', exprCtx), 'Hello');
+  assert.equal(evaluateKernelExpr('contains(trigger.raw, "World")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('starts_with(trim(trigger.raw), "Hello")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('ends_with(trim(trigger.raw), "World")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('at(trigger.items, 1)', exprCtx), 'second');
+  assert.equal(evaluateKernelExpr('at(trigger.items, -1)', exprCtx), 'third');
+  assert.equal(evaluateKernelExpr('add(10, 5)', exprCtx), 15);
+  assert.equal(evaluateKernelExpr('sub(10, 3)', exprCtx), 7);
+  assert.equal(evaluateKernelExpr('mul(4, 2.5)', exprCtx), 10);
+  assert.equal(evaluateKernelExpr('div(9, 2)', exprCtx), 4.5);
+  assert.equal(evaluateKernelExpr('round(parse_float(trigger.amount), 2)', exprCtx), 12.35);
+  assert.equal(evaluateKernelExpr('json_stringify(trigger.meta)', exprCtx), '{"a":1}');
+
+  // Non-strict simulator supports length, string, number without validateCallArity drift
+  assert.equal(evaluateExpression('length(trigger.items)', exprCtx), 3);
+  assert.equal(evaluateExpression('string(42)', exprCtx), '42');
+  assert.equal(evaluateExpression('number("7.5")', exprCtx), 7.5);
+  assert.throws(() => evaluateExpression('length(trigger.items, 1)', exprCtx));
+
+  // Filter AST Rust parity bounds
+  assert.equal(validateFilterAst({ op: 'and', children: Array.from({ length: 32 }, () => ({ op: 'exists', path: 'trigger.a', value: true })) }), true);
+  assert.equal(validateFilterAst({ op: 'and', children: Array.from({ length: 33 }, () => ({ op: 'exists', path: 'trigger.a', value: true })) }), false);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', value: ['x'] }), false);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', values: Array.from({ length: 64 }, (_, i) => `v${i}`) }), true);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', values: Array.from({ length: 65 }, (_, i) => `v${i}`) }), false);
+  assert.equal(validateFilterAst({ op: 'gt', path: 'trigger.a', value: 10 }), true);
+  assert.equal(validateFilterAst({ op: 'gt', path: 'trigger.a', value: '10' }), false);
+  assert.equal(validateFilterAst({ op: 'contains', path: 'trigger.a', value: 'a'.repeat(256) }), true);
+  assert.equal(validateFilterAst({ op: 'contains', path: 'trigger.a', value: 'a'.repeat(257) }), false);
+  assert.equal(evaluateFilter({ op: 'contains', path: 'trigger.tags', value: '123' }, { trigger: { tags: [123] } }), false);
+  assert.equal(evaluateFilter({ op: 'contains', path: 'trigger.tags', value: 'vip' }, { trigger: { tags: ['vip'] } }), true);
+
+  // Switch duplicate/reserved ports and empty agent.outputSchema rejected
+  const badSwitch = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-switch',
+    title: 'Bad switch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'route',
+        type: 'switch',
+        cases: [
+          { port: 'default', condition: { op: 'eq', path: 'trigger.x', value: 1 } },
+          { port: 'vip', condition: { op: 'eq', path: 'trigger.x', value: 2 } },
+          { port: 'vip', condition: { op: 'eq', path: 'trigger.x', value: 3 } },
+        ],
+      },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'route' }, { from: 'route', port: 'vip', to: 'done' }],
+  };
+  const badSwitchRes = validateFlowDefinition(badSwitch, { strict: true });
+  assert.equal(badSwitchRes.ok, false);
+  assert.ok(badSwitchRes.findings.some(f => f.rule === 'INVALID_CASE'));
+
+  const emptySchemaAgent = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'empty-agent-schema',
+    title: 'Empty agent schema',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'ag', type: 'agent', allowedTools: ['orders_get'], maxSteps: 2, timeoutMs: 5000, outputSchema: {} },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'ag' }],
+  };
+  assert.equal(validateFlowDefinition(emptySchemaAgent, { strict: true }).ok, false);
+
+  // split_out ignoreMissing & parentPrefix + aggregate numeric strings/first/last/count_distinct + strict alias rejection
+  const splitOutFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'split-out-parity',
+    title: 'Split out parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'split_prefix', type: 'split_out', input: { $expr: 'trigger' }, path: 'items', includeParentFields: ['id'], parentPrefix: 'order_' },
+      { id: 'split_missing', type: 'split_out', input: { $expr: 'trigger' }, path: 'absent', ignoreMissing: true },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'split_prefix' }, { from: 'split_prefix', port: 'out', to: 'split_missing' }],
+  };
+  const simSplit = await simulateFlowDryRun(splitOutFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { id: 'o1', items: [{ sku: 'A' }] },
+  });
+  assert.equal(simSplit.ok, true, simSplit.error);
+  assert.deepEqual(simSplit.steps[0].output, [{ sku: 'A', order_id: 'o1' }]);
+  assert.deepEqual(simSplit.steps[1].output, []);
+
+  for (const [op, expected] of [
+    ['sum', 35],
+    ['avg', 17.5],
+    ['first', '10'],
+    ['last', '25'],
+    ['count_distinct', 2],
+  ]) {
+    const aggFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: `agg-${op.replace(/_/g, '-')}`,
+      title: `Agg ${op}`,
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'agg', type: 'aggregate', input: { $expr: 'trigger.rows' }, op, field: 'amt' }],
+      edges: [{ from: 'start', port: 'out', to: 'agg' }],
+    };
+    const simAgg = await simulateFlowDryRun(aggFlow, {
+      strictKernelExpr: true,
+      triggerPayload: { rows: [{ amt: '10' }, { amt: '25' }, ...(op === 'count_distinct' ? [{ amt: '10' }] : [])] },
+    });
+    assert.equal(simAgg.ok, true, `${op}: ${simAgg.error}`);
+    assert.equal(simAgg.steps[0].output, expected, op);
+  }
+
+  // Strict mode rejects non-canonical aliases on sort, aggregate, compare_datasets
+  const badSortAlias = await simulateFlowDryRun({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-sort-alias',
+    title: 'Bad sort alias',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 's', type: 'sort', input: { $expr: 'trigger.rows' }, by: 'id' }],
+    edges: [{ from: 'start', port: 'out', to: 's' }],
+  }, { strictKernelExpr: true, triggerPayload: { rows: [{ id: 1 }] } });
+  assert.equal(badSortAlias.ok, false);
+
+  const badCmpAlias = await simulateFlowDryRun({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-cmp-alias',
+    title: 'Bad cmp alias',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'c', type: 'compare_datasets', sourceA: { $expr: 'trigger.a' }, sourceB: { $expr: 'trigger.b' }, by: 'id' }],
+    edges: [{ from: 'start', port: 'out', to: 'c' }],
+  }, { strictKernelExpr: true, triggerPayload: { a: [], b: [] } });
+  assert.equal(badCmpAlias.ok, false);
+
+  // Simulator codeEvaluator runs JS code nodes and enforces secret scanning
+  const codeFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'code-eval-sim',
+    title: 'Code eval sim',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'calc', type: 'code', language: 'javascript', code: 'return { doubled: input.n * 2 };', input: { n: { $expr: 'trigger.n' } } }],
+    edges: [{ from: 'start', port: 'out', to: 'calc' }],
+  };
+  const simCode = await simulateFlowDryRun(codeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { n: 21 },
+    codeEvaluator: (_node, input) => ({ doubled: input.n * 2 }),
+  });
+  assert.equal(simCode.ok, true, simCode.error);
+  assert.deepEqual(simCode.steps[0].output, { doubled: 42 });
+
+  const simCodeSecret = await simulateFlowDryRun(codeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { n: 1 },
+    codeEvaluator: () => ({ token: ['sk', 'live', '0123456789abcdef0123456789abcdef'].join('_') }),
+  });
+  assert.equal(simCodeSecret.ok, false);
+  assert.equal(simCodeSecret.error, 'Raw secrets forbidden in code output');
 });

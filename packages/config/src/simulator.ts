@@ -17,6 +17,7 @@ export interface DryRunSimulationOptions {
   readonly triggerPayload?: unknown;
   readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
+  readonly codeEvaluator?: (node: Node, input: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
   readonly maxStepOutputBytes?: number;
   readonly maxTotalOutputBytes?: number;
@@ -233,13 +234,109 @@ function expression(source: string, context: RecordValue): unknown {
         throw new Error('int requires a whole number or boolean');
       }
       case 'number': return Number(unwrapSim(args[0]));
+      case 'trim': {
+        const v = unwrapSim(args[0]);
+        if (typeof v !== 'string') throw new Error('invalid argument: trim requires a string');
+        return v.trim();
+      }
+      case 'split': {
+        const s = unwrapSim(args[0]);
+        const sep = unwrapSim(args[1]);
+        if (typeof s !== 'string' || typeof sep !== 'string') throw new Error('invalid argument: split requires string arguments');
+        return sep === '' ? [...s] : s.split(sep);
+      }
+      case 'join': {
+        const arr = unwrapSim(args[0]);
+        const sep = unwrapSim(args[1]);
+        if (!Array.isArray(arr) || typeof sep !== 'string') throw new Error('invalid argument: join requires an array and string separator');
+        return arr.map(stringifyValue).join(sep);
+      }
+      case 'replace': {
+        const s = unwrapSim(args[0]);
+        const search = unwrapSim(args[1]);
+        const replacement = unwrapSim(args[2]);
+        if (typeof s !== 'string' || typeof search !== 'string' || typeof replacement !== 'string') {
+          throw new Error('invalid argument: replace requires string arguments');
+        }
+        return search === '' ? replacement + [...s].join(replacement) + replacement : s.split(search).join(replacement);
+      }
+      case 'slice': {
+        const target = unwrapSim(args[0]);
+        const start = Number(unwrapSim(args[1]));
+        const end = args.length === 3 ? Number(unwrapSim(args[2])) : undefined;
+        if (!Number.isSafeInteger(start) || (end !== undefined && !Number.isSafeInteger(end))) {
+          throw new Error('invalid argument: slice bounds must be integers');
+        }
+        if (typeof target === 'string') return [...target].slice(start, end).join('');
+        if (Array.isArray(target)) return target.slice(start, end);
+        throw new Error('invalid argument: slice requires a string or array');
+      }
       case 'contains': {
         const a = unwrapSim(args[0]);
         const b = unwrapSim(args[1]);
         return typeof a === 'string' ? a.includes(String(b)) : Array.isArray(a) && a.includes(b);
       }
-      case 'startsWith': return stringifyValue(args[0]).startsWith(stringifyValue(args[1]));
-      case 'endsWith': return stringifyValue(args[0]).endsWith(stringifyValue(args[1]));
+      case 'startsWith':
+      case 'starts_with':
+        return stringifyValue(args[0]).startsWith(stringifyValue(args[1]));
+      case 'endsWith':
+      case 'ends_with':
+        return stringifyValue(args[0]).endsWith(stringifyValue(args[1]));
+      case 'at': {
+        const collection = unwrapSim(args[0]);
+        const idx = Number(unwrapSim(args[1]));
+        if (!Number.isSafeInteger(idx)) throw new Error('invalid argument: at requires an integer index');
+        if (collection === null || collection === undefined) return null;
+        if (Array.isArray(collection)) return collection.at(idx) ?? null;
+        if (typeof collection === 'string') return [...collection].at(idx) ?? null;
+        throw new Error('invalid argument: at requires an array or string');
+      }
+      case 'add': {
+        const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
+        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: add requires numbers');
+        const sum = a + b;
+        return Object.is(sum, -0) ? 0 : sum;
+      }
+      case 'sub': {
+        const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
+        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: sub requires numbers');
+        const diff = a - b;
+        return Object.is(diff, -0) ? 0 : diff;
+      }
+      case 'mul': {
+        const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
+        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: mul requires numbers');
+        const prod = a * b;
+        return Object.is(prod, -0) ? 0 : prod;
+      }
+      case 'div': {
+        const a = unwrapSim(args[0]); const b = unwrapSim(args[1]);
+        if (typeof a !== 'number' || typeof b !== 'number') throw new Error('invalid argument: div requires numbers');
+        if (b === 0) throw new Error('invalid argument: division by zero');
+        const quot = a / b;
+        return Object.is(quot, -0) ? 0 : quot;
+      }
+      case 'round': {
+        const x = unwrapSim(args[0]);
+        const digits = args.length === 2 ? Number(unwrapSim(args[1])) : 0;
+        if (typeof x !== 'number' || !Number.isFinite(x) || !Number.isSafeInteger(digits) || digits < 0 || digits > 15) {
+          throw new Error('invalid argument: round requires a finite number and precision 0..=15');
+        }
+        const halfAway = (v: number) => (v < 0 ? -Math.floor(-v + 0.5) : Math.floor(v + 0.5));
+        const res = digits === 0 ? halfAway(x) : halfAway(x * 10 ** digits) / 10 ** digits;
+        return Object.is(res, -0) ? 0 : res;
+      }
+      case 'parse_float': {
+        const v = unwrapSim(args[0]);
+        if (typeof v === 'number' && Number.isFinite(v)) return Object.is(v, -0) ? 0 : v;
+        if (typeof v === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(v.trim())) {
+          const parsed = Number(v.trim());
+          if (Number.isFinite(parsed)) return Object.is(parsed, -0) ? 0 : parsed;
+        }
+        throw new Error('invalid argument: parse_float requires a numeric value or decimal string');
+      }
+      case 'json_stringify':
+        return canonicalizeJson(unwrapSim(args[0]));
       default: throw new Error('Unknown expression function');
     }
   };
@@ -252,14 +349,38 @@ function expression(source: string, context: RecordValue): unknown {
       case 'lower':
       case 'upper':
       case 'len':
+      case 'length':
       case 'str':
+      case 'string':
       case 'int':
+      case 'number':
+      case 'trim':
+      case 'parse_float':
+      case 'json_stringify':
         if (count !== 1) throw new Error(`${name} requires exactly 1 argument`);
         return;
       case 'contains':
       case 'startsWith':
       case 'endsWith':
+      case 'starts_with':
+      case 'ends_with':
+      case 'split':
+      case 'join':
+      case 'at':
+      case 'add':
+      case 'sub':
+      case 'mul':
+      case 'div':
         if (count !== 2) throw new Error(`${name} requires exactly 2 arguments`);
+        return;
+      case 'replace':
+        if (count !== 3) throw new Error(`${name} requires exactly 3 arguments`);
+        return;
+      case 'round':
+        if (count < 1 || count > 2) throw new Error(`${name} requires 1 or 2 arguments`);
+        return;
+      case 'slice':
+        if (count < 2 || count > 3) throw new Error(`${name} requires 2 or 3 arguments`);
         return;
       default:
         throw new Error('Unknown expression function');
@@ -1206,16 +1327,39 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           syntheticDryRunStepIds.delete(node.id);
         }
       } else if (external) {
+        const isJsCodeNode =
+          node.type === 'code' &&
+          typeof node.code === 'string' &&
+          (node.language === undefined ||
+            node.language === 'javascript' ||
+            node.language === 'js' ||
+            node.language === 'typescript' ||
+            node.language === 'ts');
         skippedWrite = !readOnly;
         validateExternalIdempotency(node);
         if (!hasPin) {
-          const externalBudget = readOnly && options.onReadOnlyTool ? undefined : createStepBudget(node.id);
+          const externalBudget =
+            (readOnly && options.onReadOnlyTool) || (isJsCodeNode && options.codeEvaluator)
+              ? undefined
+              : createStepBudget(node.id);
           const resolvedArgs = args(externalBudget);
           validateExternalWarrant(node, resolvedArgs, localNodes, localEdges);
           if (readOnly && options.onReadOnlyTool) {
             syntheticDryRunStepIds.delete(node.id);
             executedReadOnlyHooks++;
             output = await options.onReadOnlyTool(node, resolvedArgs);
+          } else if (isJsCodeNode && options.codeEvaluator) {
+            syntheticDryRunStepIds.delete(node.id);
+            skippedWrite = false;
+            const evaluated = await options.codeEvaluator(node, resolvedArgs);
+            if (scanRawSecrets(evaluated).length > 0) {
+              throw new UnsafeSimulationData('Raw secrets forbidden in code output');
+            }
+            if (strictKernelExpr) {
+              assertSafeCanonicalNumberTree(evaluated);
+              canonicalizeJson(evaluated);
+            }
+            output = evaluated;
           } else {
             syntheticDryRunStepIds.add(node.id);
             output = readOnly
@@ -1272,7 +1416,11 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       else if (node.type === 'split_out') { if (!hasPin) {
         if (node.input === undefined && node.source === undefined) throw new Error('InvalidConfig');
         if (node.includeParentFields !== undefined && !Array.isArray(node.includeParentFields)) throw new Error('InvalidConfig');
+        if (node.ignoreMissing !== undefined && typeof node.ignoreMissing !== 'boolean') throw new Error('InvalidConfig');
+        if (node.parentPrefix !== undefined && typeof node.parentPrefix !== 'string') throw new Error('InvalidConfig');
         if (typeof node.path !== 'string') throw new Error('InvalidConfig');
+        const ignoreMissing = node.ignoreMissing === true;
+        const parentPrefix = typeof node.parentPrefix === 'string' ? node.parentPrefix : '';
         let maxItems = 10_000;
         if (node.maxItems !== undefined && node.maxItems !== null) {
           if (typeof node.maxItems !== 'number' || !Number.isSafeInteger(node.maxItems) || node.maxItems < 0) throw new Error('InvalidConfig');
@@ -1343,60 +1491,72 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           ? resolveVal(node.input !== undefined ? node.input : node.source, context)
           : input(node.input ?? node.source);
         const rawList = readSplitPath(sourceValue, node.path);
-        if (rawList === undefined) throw new Error('MissingPath');
-        if (!Array.isArray(rawList)) throw new Error('NotAnArray');
-        const list = rawList;
-        if (list.length > maxItems) throw new Error('ItemLimitExceeded');
-        const parents: RecordValue = Object.create(null) as RecordValue;
-        let parentBytes = 2;
-        let parentCount = 0;
-        for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
-          if (typeof path !== 'string') throw new Error('InvalidConfig');
-          const parts = path.split('.');
-          for (const part of parts) validateSegment(part);
-          const value = readSplitPath(sourceValue, path);
-          if (value === undefined) throw new Error('MissingPath');
-          const name = parts.at(-1) ?? '';
-          const valBytes = boundedMeasure(value, MAX_SPLIT_OUT_BYTES);
-          if (valBytes < 0) throw new Error('ByteLimitExceeded');
-          const keyBytes = encoder.encode(JSON.stringify(name)).byteLength + 1 + (parentCount > 0 ? 1 : 0);
-          if (parentBytes + keyBytes + valBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
-          if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
-          parentBytes += keyBytes + valBytes;
-          parentCount++;
-          parents[name] = value;
-        }
-        if (parentCount > 0 && parentBytes * list.length > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
-        let totalBytes = 2;
-        const rows: unknown[] = [];
-        for (let i = 0; i < list.length; i++) {
-          const item = list[i];
-          const itemBytes = boundedMeasure(item, MAX_SPLIT_OUT_BYTES);
-          if (itemBytes < 0) throw new Error('ByteLimitExceeded');
-          let row: unknown;
-          let rowBytes: number;
-          if (parentCount === 0) {
-            row = item;
-            rowBytes = itemBytes;
+        if (rawList === undefined || rawList === null) {
+          if (ignoreMissing) {
+            output = [];
           } else {
-            const values = isRecord(item) ? item : { item };
-            if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
-            row = { ...parents, ...values };
-            const measured = boundedMeasure(row, MAX_SPLIT_OUT_BYTES - totalBytes - (i > 0 ? 1 : 0));
-            if (measured < 0) throw new Error('ByteLimitExceeded');
-            rowBytes = measured;
+            throw new Error(rawList === undefined ? 'MissingPath' : 'NotAnArray');
           }
-          totalBytes += rowBytes + (i > 0 ? 1 : 0);
-          if (totalBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
-          if (maxStepOutputBytes !== undefined && totalBytes > maxStepOutputBytes) {
-            throw new OutputBudgetExceededError('SIMULATION_STEP_OUTPUT_TOO_LARGE', node.id);
+        } else {
+          if (!Array.isArray(rawList)) throw new Error('NotAnArray');
+          const list = rawList;
+          if (list.length > maxItems) throw new Error('ItemLimitExceeded');
+          const parents: RecordValue = Object.create(null) as RecordValue;
+          let parentBytes = 2;
+          let parentCount = 0;
+          for (const path of Array.isArray(node.includeParentFields) ? node.includeParentFields : []) {
+            if (typeof path !== 'string') throw new Error('InvalidConfig');
+            const parts = path.split('.');
+            for (const part of parts) validateSegment(part);
+            const value = readSplitPath(sourceValue, path);
+            if (value === undefined) {
+              if (ignoreMissing) continue;
+              throw new Error('MissingPath');
+            }
+            const leafName = parts.at(-1) ?? '';
+            const name = parentPrefix ? `${parentPrefix}${leafName}` : leafName;
+            validateDataKey(name);
+            const valBytes = boundedMeasure(value, MAX_SPLIT_OUT_BYTES);
+            if (valBytes < 0) throw new Error('ByteLimitExceeded');
+            const keyBytes = encoder.encode(JSON.stringify(name)).byteLength + 1 + (parentCount > 0 ? 1 : 0);
+            if (parentBytes + keyBytes + valBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+            if (Object.hasOwn(parents, name)) throw new Error('DuplicateKey');
+            parentBytes += keyBytes + valBytes;
+            parentCount++;
+            parents[name] = value;
           }
-          if (maxTotalOutputBytes !== undefined && totalOutputBytes + totalBytes > maxTotalOutputBytes) {
-            throw new OutputBudgetExceededError('SIMULATION_TOTAL_OUTPUT_TOO_LARGE', node.id);
+          if (parentCount > 0 && parentBytes * list.length > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+          let totalBytes = 2;
+          const rows: unknown[] = [];
+          for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            const itemBytes = boundedMeasure(item, MAX_SPLIT_OUT_BYTES);
+            if (itemBytes < 0) throw new Error('ByteLimitExceeded');
+            let row: unknown;
+            let rowBytes: number;
+            if (parentCount === 0) {
+              row = item;
+              rowBytes = itemBytes;
+            } else {
+              const values = isRecord(item) ? item : { item };
+              if (Object.keys(values).some(name => Object.hasOwn(parents, name))) throw new Error('DuplicateKey');
+              row = { ...parents, ...values };
+              const measured = boundedMeasure(row, MAX_SPLIT_OUT_BYTES - totalBytes - (i > 0 ? 1 : 0));
+              if (measured < 0) throw new Error('ByteLimitExceeded');
+              rowBytes = measured;
+            }
+            totalBytes += rowBytes + (i > 0 ? 1 : 0);
+            if (totalBytes > MAX_SPLIT_OUT_BYTES) throw new Error('ByteLimitExceeded');
+            if (maxStepOutputBytes !== undefined && totalBytes > maxStepOutputBytes) {
+              throw new OutputBudgetExceededError('SIMULATION_STEP_OUTPUT_TOO_LARGE', node.id);
+            }
+            if (maxTotalOutputBytes !== undefined && totalOutputBytes + totalBytes > maxTotalOutputBytes) {
+              throw new OutputBudgetExceededError('SIMULATION_TOTAL_OUTPUT_TOO_LARGE', node.id);
+            }
+            rows.push(row);
           }
-          rows.push(row);
+          output = rows;
         }
-        output = rows;
       } }
       else if (node.type === 'sort') {
         if (!hasPin) {
@@ -1412,10 +1572,57 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               measureValueIntoBudget(list[i], sortBudget, 0);
             }
           }
-          const keys = Array.isArray(node.keys) && node.keys.length > 0
-            ? node.keys.filter(isRecord).map(entry => ({ by: entry.field ?? entry.by ?? entry.key, direction: entry.direction === 'desc' || entry.order === 'desc' ? -1 : 1 }))
-            : [{ by: node.by ?? node.field ?? node.key, direction: node.order === 'desc' || node.direction === 'desc' ? -1 : 1 }];
+          const parseSortKey = (entry: RecordValue): { by: unknown; direction: number } => {
+            if (strictKernelExpr) {
+              for (const k of Object.keys(entry)) {
+                if (k !== 'field' && k !== 'direction') throw new Error('DATA_ERROR');
+              }
+              if (entry.field !== undefined && entry.field !== null && typeof entry.field !== 'string') {
+                throw new Error('DATA_ERROR');
+              }
+              if (typeof entry.field === 'string') {
+                const segs = entry.field.split('.');
+                if (segs.some(seg => !seg || forbidden.has(seg))) throw new Error('DATA_ERROR');
+              }
+              if (entry.direction !== undefined && entry.direction !== 'asc' && entry.direction !== 'desc') {
+                throw new Error('DATA_ERROR');
+              }
+              return { by: entry.field, direction: entry.direction === 'desc' ? -1 : 1 };
+            }
+            if (entry.direction !== undefined && entry.direction !== 'asc' && entry.direction !== 'desc') {
+              throw new Error('InvalidConfig');
+            }
+            return {
+              by: entry.field ?? entry.by ?? entry.key,
+              direction: entry.direction === 'desc' || entry.order === 'desc' ? -1 : 1,
+            };
+          };
+          let keys: Array<{ by: unknown; direction: number }>;
+          if (node.keys !== undefined) {
+            if (!Array.isArray(node.keys) || node.keys.some(entry => !isRecord(entry))) {
+              throw new Error(strictKernelExpr ? 'DATA_ERROR' : 'InvalidConfig');
+            }
+            keys = (node.keys as RecordValue[]).map(parseSortKey);
+          } else {
+            if (strictKernelExpr && (node.by !== undefined || node.key !== undefined || node.order !== undefined || node.path !== undefined)) {
+              throw new Error('DATA_ERROR');
+            }
+            if (node.direction !== undefined && node.direction !== 'asc' && node.direction !== 'desc') {
+              throw new Error(strictKernelExpr ? 'DATA_ERROR' : 'InvalidConfig');
+            }
+            const topField = strictKernelExpr ? node.field : (node.by ?? node.field ?? node.key);
+            if (strictKernelExpr && topField !== undefined && topField !== null) {
+              if (typeof topField !== 'string' || topField.split('.').some(seg => !seg || forbidden.has(seg))) {
+                throw new Error('DATA_ERROR');
+              }
+            }
+            keys = [{ by: topField, direction: (strictKernelExpr ? node.direction === 'desc' : (node.order === 'desc' || node.direction === 'desc')) ? -1 : 1 }];
+          }
           output = list.map((value, index) => ({ value, index })).sort((a, b) => {
+            if (keys.length === 0) {
+              const cmp = compareJsonValues(a.value, b.value);
+              return cmp !== 0 ? cmp : a.index - b.index;
+            }
             for (const spec of keys) {
               const x = field(spec.by, a.value); const y = field(spec.by, b.value);
               const cmp = compareWithNullsLast(x, y, spec.direction);
@@ -1570,12 +1777,34 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           );
           const spec = isRecord(node.spec) ? node.spec : node;
           const aggBudget = createStepBudget(node.id);
+          const parseAggregateNumber = (raw: unknown): number | null => {
+            if (typeof raw === 'number') {
+              if (!Number.isFinite(raw)) throw new Error('NonFiniteNumber');
+              return raw;
+            }
+            if (typeof raw === 'string') {
+              const trimmed = raw.trim();
+              if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+                const parsed = Number(trimmed);
+                if (!Number.isFinite(parsed)) throw new Error('NonFiniteNumber');
+                return parsed;
+              }
+            }
+            return null;
+          };
           const computeAgg = (rows: unknown[], aggSpec: RecordValue, depth = 0): unknown => {
-            const op = String(aggSpec.op ?? aggSpec.operation ?? 'count');
-            const targetField = aggSpec.valueField ?? aggSpec.field;
-            if (op === 'group_by' || aggSpec.groupBy !== undefined) {
+            if (strictKernelExpr) {
+              if (aggSpec.operation !== undefined || aggSpec.valueField !== undefined || aggSpec.groupBy !== undefined) {
+                throw new Error('DATA_ERROR');
+              }
+              if (typeof aggSpec.op !== 'string') throw new Error('DATA_ERROR');
+            }
+            const op = String(strictKernelExpr ? aggSpec.op : (aggSpec.op ?? aggSpec.operation ?? 'count'));
+            const targetField = strictKernelExpr ? aggSpec.field : (aggSpec.valueField ?? aggSpec.field);
+            if (op === 'group_by' || (!strictKernelExpr && aggSpec.groupBy !== undefined)) {
               if (strictKernelExpr && depth >= 4) throw new Error('DATA_ERROR');
-              const groupField = aggSpec.groupBy ?? aggSpec.field;
+              const groupField = strictKernelExpr ? aggSpec.field : (aggSpec.groupBy ?? aggSpec.field);
+              if (strictKernelExpr && (typeof groupField !== 'string' || !groupField.trim())) throw new Error('DATA_ERROR');
               const buckets = new Map<string, unknown[]>();
               const bucketIsString = new Map<string, boolean>();
               for (const item of rows) {
@@ -1614,7 +1843,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
                     rowObj[name] = computeAgg(bucketRows, childSpec, depth + 1);
                   }
                   grouped[bucketKey] = rowObj;
-                } else if (aggSpec.groupBy !== undefined && op !== 'group_by') {
+                } else if (!strictKernelExpr && aggSpec.groupBy !== undefined && op !== 'group_by') {
                   grouped[bucketKey] = computeAgg(bucketRows, { ...aggSpec, groupBy: undefined }, depth + 1);
                 } else {
                   if (aggBudget) measureValueIntoBudget(bucketRows, aggBudget, 0);
@@ -1627,6 +1856,25 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             const nonNull = rawValues.filter(v => v !== null && v !== undefined);
             if (op === 'count') {
               const res = targetField === undefined ? rows.length : nonNull.length;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
+            if (op === 'count_distinct') {
+              const distinct = new Set<string>();
+              for (const v of nonNull) {
+                distinct.add(key(v));
+              }
+              const res = distinct.size;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
+            if (op === 'first') {
+              const res = nonNull.length > 0 ? nonNull[0] : null;
+              if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
+              return res;
+            }
+            if (op === 'last') {
+              const res = nonNull.length > 0 ? nonNull[nonNull.length - 1] : null;
               if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
               return res;
             }
@@ -1645,24 +1893,20 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               if (aggBudget) measureValueIntoBudget(res, aggBudget, 0);
               return res;
             }
-            if (op === 'sum' || (!strictKernelExpr && op === 'avg')) {
+            if (op === 'sum' || op === 'avg') {
               let intSum = 0n;
               const floats: number[] = [];
               let numCount = 0;
               for (const v of nonNull) {
-                if (typeof v !== 'number') {
+                const parsedNum = parseAggregateNumber(v);
+                if (parsedNum === null) {
                   if (strictKernelExpr) throw new Error('NotANumber');
-                  const coerced = Number(v);
-                  if (!Number.isFinite(coerced)) continue;
-                  floats.push(coerced);
-                  numCount += 1;
                   continue;
                 }
-                if (!Number.isFinite(v)) throw new Error('NonFiniteNumber');
-                if (Number.isInteger(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER) {
-                  intSum += BigInt(Object.is(v, -0) ? 0 : v);
+                if (Number.isInteger(parsedNum) && Math.abs(parsedNum) <= Number.MAX_SAFE_INTEGER) {
+                  intSum += BigInt(Object.is(parsedNum, -0) ? 0 : parsedNum);
                 } else {
-                  floats.push(v);
+                  floats.push(parsedNum);
                 }
                 numCount += 1;
               }
@@ -1692,9 +1936,21 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
       } else if (node.type === 'compare_datasets') {
         if (!hasPin) {
-          const left = requireStrictArray(node.a ?? node.left ?? node.datasetA ?? node.sourceA, 'DATA_ERROR');
-          const right = requireStrictArray(node.b ?? node.right ?? node.datasetB ?? node.sourceB, 'DATA_ERROR');
-          const by = node.keyField ?? node.key ?? node.by ?? node.joinKey;
+          if (strictKernelExpr && (node.sourceA !== undefined || node.sourceB !== undefined || node.by !== undefined || node.joinKey !== undefined)) {
+            throw new Error('DATA_ERROR');
+          }
+          const left = requireStrictArray(
+            strictKernelExpr ? (node.a ?? node.left ?? node.datasetA) : (node.a ?? node.left ?? node.datasetA ?? node.sourceA),
+            'DATA_ERROR',
+          );
+          const right = requireStrictArray(
+            strictKernelExpr ? (node.b ?? node.right ?? node.datasetB) : (node.b ?? node.right ?? node.datasetB ?? node.sourceB),
+            'DATA_ERROR',
+          );
+          const by = strictKernelExpr ? (node.keyField ?? node.key) : (node.keyField ?? node.key ?? node.by ?? node.joinKey);
+          if (strictKernelExpr && (typeof by !== 'string' || !by.trim() || by.split('.').some(seg => !seg || forbidden.has(seg)))) {
+            throw new Error('DATA_ERROR');
+          }
           const indexDataset = (rows: unknown[]) => {
             const indexed = new Map<string, { rawKey: unknown; item: unknown }>();
             for (const item of rows) {
