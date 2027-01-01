@@ -5,7 +5,7 @@ This guide takes a Shopify merchant or developer from a fresh clone to a live, v
 ## Prerequisites
 
 - Docker Compose v2 and `openssl` (for the one-command local stack)
-- Node.js 24+ and `pnpm` (for the `archway-flows` and `archway-commerce-mcp-seal` CLIs)
+- **Build-from-source prerequisites (for workspace CLIs):** **Node.js 24+**, **pnpm 10+**, and the **Rust toolchain** (`cargo` + `rustup`) with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), because `pnpm build` compiles the Rust WASM flow validator kernel (`crates/flows-kernel` -> `packages/kernel-wasm`)
 - A free [Shopify Partners](https://partners.shopify.com/) account
 - An HTTPS tunnel for local webhook delivery (such as `cloudflared tunnel --url http://127.0.0.1:4101` or `ngrok http 4101`)
 
@@ -15,9 +15,10 @@ Start the local stack once so PostgreSQL 18, Temporal, `commerce-mcp`, `flows-ap
 ./deploy/single-host/up.sh
 ```
 
-Build the workspace CLIs locally (or install `@archwayai/flows-cli` globally):
+Build the workspace CLIs from source (requires **Node.js 24+**, **pnpm 10+**, and **Rust with `wasm32-unknown-unknown`** to compile the Rust WASM flow validator kernel; skip this step if you install `@archwayai/flows-cli` and `@archwayai/flows-commerce-mcp` globally):
 
 ```sh
+rustup target add wasm32-unknown-unknown
 pnpm install && pnpm build
 ```
 
@@ -227,7 +228,7 @@ node packages/cli/dist/index.js test \
   --dry-run
 ```
 
-Confirm `"ok": true`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch. To dry-run with a custom order payload instead of static step `pinData` (for example, a `$10.00` order with a 64-bit Shopify ID preserved losslessly), pass `--input` with `--ignore-pins`:
+Confirm `"ok": true`, `"businessOutcomeVerified": true`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch. To dry-run with a custom order payload instead of static step `pinData` (for example, a `$10.00` order with a 64-bit Shopify ID preserved losslessly), pass `--input` with `--ignore-pins` (and add `--strict` in CI to exit `1` whenever `businessOutcomeVerified` is `false` due to unpinned lookups listed in `requiredFixtures`):
 
 ```sh
 node packages/cli/dist/index.js test \

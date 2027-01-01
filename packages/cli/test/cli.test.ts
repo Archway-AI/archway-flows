@@ -1305,6 +1305,7 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   assert.equal(await runCli(['test', '--help'], testHelp.io), 0);
   assert.match(testHelp.out(), /--input <file\|json>/);
   assert.match(testHelp.out(), /--ignore-pins/);
+  assert.match(testHelp.out(), /--strict/);
 
   const badHelp = capture();
   assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
@@ -1793,6 +1794,8 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
     assert.match(badRun.stderr, /\[quickstart-seal-cwd\]/);
     assert.match(badRun.stderr, /\[quickstart-all-60-live-tools\]/);
+    assert.match(badRun.stderr, /\[readme-rust-wasm-prereq\]/);
+    assert.match(badRun.stderr, /\[quickstart-rust-wasm-prereq\]/);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
@@ -1940,15 +1943,19 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   const customInputPath = join(workDir, 'custom-10.json');
   await writeFile(customInputPath, customInputRaw);
 
-  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings.
+  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings, businessOutcomeVerified=true.
   const defaultRun = capture();
   assert.equal(await runCli(['test', flowPath, '--dry-run'], defaultRun.io), 0);
   const defaultBody = JSON.parse(defaultRun.out()) as {
     ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean }>;
   };
   assert.equal(defaultBody.ok, true);
+  assert.equal(defaultBody.businessOutcomeVerified, true);
+  assert.deepEqual(defaultBody.requiredFixtures, []);
   assert.equal(defaultBody.pinWarnings, undefined);
   assert.equal(defaultRun.err(), '');
   assert.ok(defaultBody.steps.some(s => s.nodeId === 'tag_platinum'));
@@ -1958,10 +1965,14 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--dry-run'], shadowedRun.io), 0);
   const shadowedBody = JSON.parse(shadowedRun.out()) as {
     ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
   };
   assert.equal(shadowedBody.ok, true);
+  assert.equal(shadowedBody.businessOutcomeVerified, false);
+  assert.deepEqual(shadowedBody.requiredFixtures, []);
   const extractShadowed = shadowedBody.steps.find(s => s.nodeId === 'extract_order');
   assert.strictEqual(extractShadowed?.output?.order_id, '9007199254740993');
   assert.equal(shadowedBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, true);
@@ -1970,8 +1981,18 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.match(shadowedBody.pinWarnings[0]!, /get_order/);
   assert.match(shadowedBody.pinWarnings[0]!, /--ignore-pins/);
   assert.match(shadowedRun.err(), /Warning:.*get_order.*--ignore-pins/);
+  assert.match(shadowedRun.err(), /businessOutcomeVerified=false/);
 
-  // 3. Custom --input WITH --ignore-pins (inline JSON): preserves 64-bit ID verbatim and routes $10 order to standard (NOT pinned $610 platinum)!
+  // 2b. Custom --input WITHOUT --ignore-pins WITH --strict exits 1 due to pinWarnings.
+  const shadowedStrict = capture();
+  assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--strict', '--dry-run'], shadowedStrict.io), 1);
+  const shadowedStrictBody = JSON.parse(shadowedStrict.out()) as { ok: boolean; businessOutcomeVerified: boolean };
+  assert.equal(shadowedStrictBody.ok, true);
+  assert.equal(shadowedStrictBody.businessOutcomeVerified, false);
+  assert.match(shadowedStrict.err(), /Strict test failed: businessOutcomeVerified=false/);
+
+  // 3. Custom --input WITH --ignore-pins (inline JSON): preserves 64-bit ID verbatim, routes $10 order to standard,
+  // emits businessOutcomeVerified=false + requiredFixtures=['get_order'], and exits 0 by default!
   const ignoredInline = capture();
   assert.equal(
     await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--dry-run'], ignoredInline.io),
@@ -1979,18 +2000,45 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   );
   const ignoredBody = JSON.parse(ignoredInline.out()) as {
     ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
     provenance: DryRunProvenanceSummary;
   };
   assert.equal(ignoredBody.ok, true);
+  assert.equal(ignoredBody.businessOutcomeVerified, false);
+  assert.deepEqual(ignoredBody.requiredFixtures, ['get_order']);
   assert.equal(ignoredBody.pinWarnings, undefined);
-  assert.equal(ignoredInline.err(), '');
+  assert.equal(ignoredInline.err().includes('Warning:'), false);
+  assert.match(ignoredInline.err(), /businessOutcomeVerified=false/);
+  assert.match(ignoredInline.err(), /spend_tier/);
+  assert.match(ignoredInline.err(), /get_order/);
   assert.strictEqual(ignoredBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
   assert.equal(ignoredBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
   assert.equal(ignoredBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
   assert.ok(ignoredBody.steps.some(s => s.nodeId === 'tag_standard'));
   assert.strictEqual(ignoredBody.provenance.counts.pinned, 0);
+
+  // 3b. Same unpinned lookup flow WITH --ignore-pins AND --strict exits 1 with actionable message naming inconclusive & requiredFixtures!
+  const ignoredStrict = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--strict', '--dry-run'], ignoredStrict.io),
+    1,
+  );
+  const ignoredStrictBody = JSON.parse(ignoredStrict.out()) as {
+    ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(ignoredStrictBody.ok, true);
+  assert.equal(ignoredStrictBody.businessOutcomeVerified, false);
+  assert.deepEqual(ignoredStrictBody.requiredFixtures, ['get_order']);
+  assert.deepEqual(ignoredStrictBody.provenance.inconclusive, ['spend_tier']);
+  assert.match(ignoredStrict.err(), /Strict test failed: businessOutcomeVerified=false/);
+  assert.match(ignoredStrict.err(), /inconclusive=\[spend_tier\]/);
+  assert.match(ignoredStrict.err(), /requiredFixtures=\[get_order\]/);
 
   // 4. Custom --input from a file path WITH --ignore-pins also preserves 64-bit ID verbatim.
   const ignoredFile = capture();
@@ -2000,9 +2048,13 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   );
   const ignoredFileBody = JSON.parse(ignoredFile.out()) as {
     ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
     steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
   };
   assert.equal(ignoredFileBody.ok, true);
+  assert.equal(ignoredFileBody.businessOutcomeVerified, false);
+  assert.deepEqual(ignoredFileBody.requiredFixtures, ['get_order']);
   assert.strictEqual(ignoredFileBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
   assert.ok(ignoredFileBody.steps.some(s => s.nodeId === 'tag_standard'));
   assert.equal(ignoredFileBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
@@ -2023,6 +2075,7 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   for (const [argv, pattern] of [
     [['test', flowPath, '--trigger', customInputPath, '--input', customInputRaw], /--trigger cannot be combined with --input/],
     [['validate', flowPath, '--ignore-pins'], /--ignore-pins is only supported by test/],
+    [['validate', flowPath, '--strict'], /--strict is only supported by test/],
     [['validate', flowPath, '--input', customInputRaw], /--input is only supported by test/],
     [['validate', flowPath, '--trigger', customInputPath], /--trigger is only supported by test/],
   ] as Array<[string[], RegExp]>) {
@@ -2030,6 +2083,160 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
     assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
     assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
   }
+});
+
+test('test --strict succeeds (exit 0) with businessOutcomeVerified=true on a deterministic flow with 0 inconclusive steps and 0 pinWarnings', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-strict-pass-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const deterministicFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'deterministic-strict-pass',
+    title: 'Deterministic strict pass',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'calc',
+        type: 'transform',
+        input: {},
+        fields: {
+          order_id: { $expr: 'trigger.order_id' },
+          is_high: { $expr: 'trigger.total_cents >= 50000' },
+        },
+      },
+      {
+        id: 'check_high',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.calc.output.is_high', value: true },
+      },
+      { id: 'vip_done', type: 'noop', output: { tier: 'vip' } },
+      { id: 'std_done', type: 'noop', output: { tier: 'standard' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'calc' },
+      { from: 'calc', port: 'out', to: 'check_high' },
+      { from: 'check_high', port: 'true', to: 'vip_done' },
+      { from: 'check_high', port: 'false', to: 'std_done' },
+    ],
+  };
+  const flowPath = join(workDir, 'deterministic.flow.json');
+  await writeFile(flowPath, JSON.stringify(deterministicFlow));
+
+  const strictCap = capture();
+  assert.equal(
+    await runCli(
+      ['test', flowPath, '--input', '{"order_id":9007199254740993,"total_cents":61000}', '--strict', '--dry-run'],
+      strictCap.io,
+    ),
+    0,
+  );
+  assert.equal(strictCap.err(), '');
+  const body = JSON.parse(strictCap.out()) as {
+    ok: boolean;
+    businessOutcomeVerified: boolean;
+    requiredFixtures: string[];
+    provenance: DryRunProvenanceSummary;
+    steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.businessOutcomeVerified, true);
+  assert.deepEqual(body.requiredFixtures, []);
+  assert.deepEqual(body.provenance.inconclusive, []);
+  assert.strictEqual(body.steps.find(s => s.nodeId === 'calc')?.output?.order_id, '9007199254740993');
+  assert.ok(body.steps.some(s => s.nodeId === 'vip_done'));
+});
+
+test('CLI JSON boundaries preserve 64-bit integer IDs (9007199254740993) verbatim across trigger payload, plan/apply, and API/SSE responses', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-lossless-all-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  // 1. trigger --payload file preserves 9007199254740993 verbatim in the HTTP request body AND API response.
+  const triggerPayloadPath = join(workDir, 'large-id-payload.json');
+  await writeFile(
+    triggerPayloadPath,
+    '{"order":{"id":9007199254740993,"customer_id":820982911946154501},"amount":500}',
+  );
+  let capturedTriggerBody = '';
+  const trigCap = capture();
+  trigCap.io.fetch = async (_input, init) => {
+    capturedTriggerBody = typeof init?.body === 'string' ? init.body : '';
+    return new Response(
+      '{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"ok":true,"runRecordId":"run_big","providerOrderId":9007199254740993}}}',
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  assert.equal(
+    await runCli(
+      ['trigger', 'lookup-order', '--payload', triggerPayloadPath, '--mode', 'async', '--api', 'https://example.test', '--token', 'tok'],
+      trigCap.io,
+    ),
+    0,
+  );
+  assert.equal(capturedTriggerBody.includes('9007199254740993'), true);
+  assert.equal(capturedTriggerBody.includes('9007199254740992'), false);
+  assert.equal(capturedTriggerBody.includes('820982911946154501'), true);
+  const sentRpc = JSON.parse(capturedTriggerBody) as {
+    params: { arguments: { payload: { order: { id: unknown; customer_id: unknown }; amount: unknown } } };
+  };
+  assert.strictEqual(sentRpc.params.arguments.payload.order.id, '9007199254740993');
+  assert.strictEqual(sentRpc.params.arguments.payload.order.customer_id, '820982911946154501');
+  assert.strictEqual(sentRpc.params.arguments.payload.amount, 500);
+  const trigOut = JSON.parse(trigCap.out()) as { providerOrderId: unknown };
+  assert.strictEqual(trigOut.providerOrderId, '9007199254740993');
+
+  // 2. plan/apply JSON file loading preserves 9007199254740993 verbatim in the request body.
+  const planFlowPath = join(workDir, 'plan-large-id.flow.json');
+  await writeFile(
+    planFlowPath,
+    '{"schema":"archway.flows.definition.v1","slug":"large-id-plan","title":"Large ID","tenant":{"connectProfileSlug":"store-primary"},"trigger":{"id":"start","type":"manual"},"pinData":{"start":{"id":9007199254740993}},"nodes":[{"id":"done","type":"noop"}],"edges":[{"from":"start","port":"out","to":"done"}]}',
+  );
+  let capturedPlanBody = '';
+  const planCap = capture();
+  planCap.io.fetch = async (_input, init) => {
+    capturedPlanBody = typeof init?.body === 'string' ? init.body : '';
+    return new Response(
+      '{"ok":true,"before_revision":"cfg_1","plan_hash":"' + 'a'.repeat(64) + '","sampleId":9007199254740993}',
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  assert.equal(await runCli(['plan', planFlowPath, '--api', 'https://example.test'], planCap.io), 0);
+  assert.equal(capturedPlanBody.includes('9007199254740993'), true);
+  assert.equal(capturedPlanBody.includes('9007199254740992'), false);
+  assert.strictEqual((JSON.parse(planCap.out()) as { sampleId: unknown }).sampleId, '9007199254740993');
+
+  // 3. runs & approvals API responses preserve 9007199254740993 verbatim.
+  for (const cmd of [['runs'], ['approvals']] as const) {
+    const cap = capture();
+    cap.io.fetch = async () =>
+      new Response(
+        '{"ok":true,"runs":[{"id":"run_1","triggerPayload":{"orderId":9007199254740993}}]}',
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    assert.equal(await runCli([...cmd, '--api', 'https://example.test'], cap.io), 0, cmd[0]);
+    assert.equal(cap.out().includes('9007199254740993'), true, cmd[0]);
+    assert.equal(cap.out().includes('9007199254740992'), false, cmd[0]);
+    const parsed = JSON.parse(cap.out()) as { runs: Array<{ triggerPayload: { orderId: unknown } }> };
+    assert.strictEqual(parsed.runs[0]?.triggerPayload.orderId, '9007199254740993');
+  }
+
+  // 4. watch SSE stream preserves 9007199254740993 verbatim.
+  const watchCap = capture();
+  watchCap.io.fetch = async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: step\ndata: {"node_id":"extract","output":{"orderId":9007199254740993}}\n\n'));
+        controller.enqueue(encoder.encode('event: done\ndata: {"run":{"id":"run_big","status":"succeeded"},"reason":"terminal"}\n\n'));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_big', '--api', 'https://example.test'], watchCap.io), 0);
+  assert.equal(watchCap.out().includes('9007199254740993'), true);
+  assert.equal(watchCap.out().includes('9007199254740992'), false);
+  const watchEvents = watchCap.out().trim().split('\n').map(line => JSON.parse(line) as { event: string; data: { output?: { orderId: unknown } } });
+  assert.strictEqual(watchEvents[0]?.data.output?.orderId, '9007199254740993');
 });
 
 test('documented repo-root CLI invocations (node packages/cli/dist/index.js --version and pnpm run flows --version) exit 0', async () => {

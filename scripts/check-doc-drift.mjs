@@ -97,9 +97,20 @@ export function checkDocDrift(root = ROOT) {
     }
   }
 
+  // README.md build-from-source Rust WASM prerequisite
+  const readme = docs.get('README.md');
+  if (readme) {
+    if (!/wasm32-unknown-unknown/.test(readme) || !/\bRust\b/.test(readme)) {
+      errors.push('[readme-rust-wasm-prereq] README.md: must document the Rust toolchain + wasm32-unknown-unknown prerequisite alongside pnpm build.');
+    }
+  }
+
   // docs/SHOPIFY-QUICKSTART.md specific invariants
   const quickstart = docs.get('docs/SHOPIFY-QUICKSTART.md');
   if (quickstart) {
+    if (!/wasm32-unknown-unknown/.test(quickstart) || !/\bRust\b/.test(quickstart)) {
+      errors.push('[quickstart-rust-wasm-prereq] docs/SHOPIFY-QUICKSTART.md: must document the Rust toolchain + wasm32-unknown-unknown prerequisite alongside pnpm build.');
+    }
     const badTemplateMatch = /examples\/templates\/commerce-high-value-order-hold\.flow\.json/.exec(quickstart);
     if (badTemplateMatch) {
       const line = findLineNumber(quickstart, badTemplateMatch.index);

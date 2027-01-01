@@ -52,6 +52,7 @@ type Options = {
   dryRun: boolean;
   overridePolicy: boolean;
   ignorePins: boolean;
+  strict: boolean;
   refresh: boolean;
   json: boolean;
   allowUnsigned: boolean;
@@ -99,19 +100,20 @@ const COMMANDS: readonly CommandHelp[] = [
   {
     name: 'test',
     group: 'authoring',
-    usage: 'archway-flows test <file> [--input <file|json>] [--trigger <file>] [--ignore-pins] [--dry-run]',
+    usage: 'archway-flows test <file> [--input <file|json>] [--trigger <file>] [--ignore-pins] [--strict] [--dry-run]',
     summary: 'Simulate a flow locally with zero external writes and per-step provenance.',
     options: [
       ['<file>', 'Path to a flow definition JSON file'],
       ['--input <file|json>', 'Trigger payload JSON file or inline JSON (preserves 64-bit integer IDs losslessly)'],
       ['--trigger <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
       ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
+      ['--strict', 'Exit non-zero (1) when businessOutcomeVerified is false (inconclusive branches or pin warnings)'],
       ['--dry-run', 'Explicitly mark dry-run simulation mode'],
     ],
     examples: [
       'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
       'archway-flows test flow.json --input payload.json --ignore-pins',
-      'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins',
+      'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins --strict',
     ],
   },
   {
@@ -452,14 +454,14 @@ const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' 
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
   ['--descriptors', 'descriptors'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'refresh' | 'json' | 'allowUnsigned'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
-  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--refresh', 'refresh'],
+  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--strict', 'strict'], ['--refresh', 'refresh'],
   ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, refresh: false, json: false, allowUnsigned: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -577,24 +579,19 @@ export function parseJsonPreservingUnsafeIds(raw: string): unknown {
 
 async function readJson(path: string | undefined): Promise<unknown> {
   if (!path) throw new Error('A JSON file path is required');
-  return JSON.parse(await readFile(path, 'utf8')) as unknown;
-}
-
-async function readJsonPreservingUnsafeIds(path: string | undefined): Promise<unknown> {
-  if (!path) throw new Error('A JSON file path is required');
   return parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
 }
 
 async function readTestInput(options: Options): Promise<unknown> {
   if (options.trigger !== undefined) {
-    return readJsonPreservingUnsafeIds(options.trigger);
+    return readJson(options.trigger);
   }
   if (options.input !== undefined) {
     const trimmed = options.input.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       return parseJsonPreservingUnsafeIds(trimmed);
     }
-    return readJsonPreservingUnsafeIds(options.input);
+    return readJson(options.input);
   }
   return undefined;
 }
@@ -796,7 +793,7 @@ export function evaluateDryRunJsCode(node: Record<string, unknown>, input: unkno
   if (Buffer.byteLength(serializedOutput, 'utf8') > DRY_RUN_CODE_MAX_JSON_BYTES) {
     throw new Error(`Code node output exceeds ${DRY_RUN_CODE_MAX_JSON_BYTES} bytes`);
   }
-  const parsed = JSON.parse(serializedOutput) as unknown;
+  const parsed = parseJsonPreservingUnsafeIds(serializedOutput);
   if (scanRawSecrets(parsed).length > 0) {
     throw new Error('Raw secrets forbidden in code output');
   }
@@ -1307,9 +1304,30 @@ async function runCliDryRun(
   };
 }
 
+function computeRequiredFixtures(
+  provenance: DryRunProvenanceSummary,
+  steps: readonly DryRunStepTraceWithExecutionKind[],
+): string[] {
+  if (provenance.inconclusive.length === 0) return [];
+  const required = new Set<string>();
+  for (const step of provenance.steps) {
+    if (step.inconclusive && step.dependsOnSyntheticSteps) {
+      for (const depId of step.dependsOnSyntheticSteps) {
+        required.add(depId);
+      }
+    }
+  }
+  for (const step of steps) {
+    if (step.executionKind === 'simulated') {
+      required.add(step.nodeId);
+    }
+  }
+  return [...required];
+}
+
 async function responseBody(response: Response): Promise<unknown> {
   const text = await response.text();
-  try { return JSON.parse(text) as unknown; }
+  try { return parseJsonPreservingUnsafeIds(text); }
   catch {
     if (response.ok) throw new Error('Invalid JSON response');
     return { ok: false, status: response.status, error: text };
@@ -1463,7 +1481,7 @@ export async function loadToolDescriptors(path: string | undefined): Promise<Map
   if (info.size > DESCRIPTORS_MAX_FILE_BYTES) throw new Error(`Descriptors file exceeds ${DESCRIPTORS_MAX_FILE_BYTES} bytes`);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    parsed = parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
   } catch {
     throw new Error('Descriptors file is not valid JSON');
   }
@@ -1596,7 +1614,7 @@ async function verifyBundleFile(options: Options, io: CliIo): Promise<number> {
   if (!info.isFile()) throw new Error('Bundle path must be a file');
   if (info.size > BUNDLE_MAX_FILE_BYTES) throw new Error(`Bundle exceeds ${BUNDLE_MAX_FILE_BYTES} bytes`);
   let parsed: unknown;
-  try { parsed = JSON.parse(await readFile(options.path, 'utf8')) as unknown; }
+  try { parsed = parseJsonPreservingUnsafeIds(await readFile(options.path, 'utf8')); }
   catch { throw new Error('Bundle file is not valid JSON'); }
   const document = isRecord(parsed) && parsed.ok === true && isRecord(parsed.bundle) ? parsed.bundle : parsed;
   const hasSignature = isRecord(document) && document.signature !== undefined;
@@ -1720,7 +1738,7 @@ async function watchRunStream(
       }
       const rawData = currentData.join('\n');
       let parsed: unknown = rawData;
-      try { parsed = JSON.parse(rawData); } catch {}
+      try { parsed = parseJsonPreservingUnsafeIds(rawData); } catch {}
       io.stdout(`${JSON.stringify({ event: currentEvent, data: parsed })}\n`);
       if (currentEvent === 'done') {
         const reason = isRecord(parsed) && typeof parsed.reason === 'string' ? parsed.reason : undefined;
@@ -1857,6 +1875,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
     if (options.ignorePins && command !== 'test') throw new Error('--ignore-pins is only supported by test');
+    if (options.strict && command !== 'test') throw new Error('--strict is only supported by test');
     if (options.input !== undefined && command !== 'test') throw new Error('--input is only supported by test');
     if (options.trigger !== undefined && command !== 'test') throw new Error('--trigger is only supported by test');
     if (options.refresh && command !== 'discover-tools') throw new Error('--refresh is only supported by discover-tools');
@@ -1903,22 +1922,58 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       if (options.trigger !== undefined && options.input !== undefined) {
         throw new Error('--trigger cannot be combined with --input');
       }
-      const definition = await readJsonPreservingUnsafeIds(options.path);
+      const definition = await readJson(options.path);
       const triggerPayload = await readTestInput(options);
       const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload, {
         ignorePins: options.ignorePins,
       });
+      const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
+      const businessOutcomeVerified =
+        result.ok && provenance.inconclusive.length === 0 && pinWarnings.length === 0;
       if (pinWarnings.length > 0) {
         for (const warning of pinWarnings) {
           io.stderr(`Warning: ${warning}\n`);
         }
       }
+      if (result.ok && !businessOutcomeVerified) {
+        const details: string[] = [];
+        if (provenance.inconclusive.length > 0) {
+          details.push(`inconclusive=[${provenance.inconclusive.join(', ')}]`);
+        }
+        if (requiredFixtures.length > 0) {
+          details.push(`requiredFixtures=[${requiredFixtures.join(', ')}]`);
+        }
+        if (pinWarnings.length > 0) {
+          details.push(`pinWarnings=${pinWarnings.length}`);
+        }
+        if (options.strict) {
+          const hints: string[] = [];
+          if (requiredFixtures.length > 0) {
+            hints.push(`add pinData fixtures for [${requiredFixtures.join(', ')}]`);
+          }
+          if (pinWarnings.length > 0) {
+            hints.push('re-run with --ignore-pins or remove shadowing static pinData');
+          }
+          const actionHint = hints.length > 0 ? ` Next step: ${hints.join(' and ')}.` : '';
+          io.stderr(
+            `Strict test failed: businessOutcomeVerified=false (${details.join('; ')}).${actionHint}\n`,
+          );
+        } else {
+          io.stderr(
+            `Dry-run summary: businessOutcomeVerified=false (${details.join('; ')}). Pass --strict to fail CI when business outcomes are unverified.\n`,
+          );
+        }
+      }
       io.stdout(json({
         ...result,
+        businessOutcomeVerified,
+        requiredFixtures,
         provenance,
         ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
       }));
-      return result.ok ? 0 : 1;
+      if (!result.ok) return 1;
+      if (options.strict && !businessOutcomeVerified) return 1;
+      return 0;
     }
     if (command === 'import-n8n') {
       const raw = await readJson(options.path);
