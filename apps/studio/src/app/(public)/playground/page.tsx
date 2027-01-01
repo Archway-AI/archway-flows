@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export const metadata: Metadata = {
   title: 'Migration Playground | Archway Flows',
   description:
-    'Translate Shopify Flow (.flow) and n8n (.json) workflows into hash-pinned Archway Flows and run strict zero-write simulations in your browser.',
+    'Translate Shopify Flow (.flow) and n8n (.json) workflows into hash-pinned Archway Flows with stateless server-side validation and zero-write simulation.',
 };
 
 export default async function PublicPlaygroundPage() {

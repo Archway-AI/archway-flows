@@ -21,7 +21,8 @@ import {
   type DragEvent,
 } from 'react';
 import {
-  MAX_PLAYGROUND_PAYLOAD_BYTES,
+  MAX_PLAYGROUND_DECODED_SOURCE_BYTES,
+  MAX_PLAYGROUND_TRIGGER_BYTES,
   PLAYGROUND_SAMPLES,
   type PlaygroundEvaluationResponse,
   type PlaygroundFormat,
@@ -109,6 +110,11 @@ export function MigrationPlayground({
   const [selectedSampleId, setSelectedSampleId] = useState<string | null>(defaultSample.id);
   const [format, setFormat] = useState<PlaygroundFormat>('auto');
   const [source, setSource] = useState<string>(defaultSample.source);
+  const [stagedFile, setStagedFile] = useState<{
+    readonly filename: string;
+    readonly byteLength: number;
+    readonly isBinary: boolean;
+  } | null>(null);
   const [binaryUpload, setBinaryUpload] = useState<{
     readonly filename: string;
     readonly base64: string;
@@ -120,7 +126,7 @@ export function MigrationPlayground({
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<PlaygroundEvaluationResponse | null>(initialResult);
   const [activeTab, setActiveTab] = useState<ResultTab>('graph');
-  const [copiedState, setCopiedState] = useState<'cli' | 'json' | null>(null);
+  const [copiedState, setCopiedState] = useState<'cli' | 'json' | 'trigger' | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -132,8 +138,9 @@ export function MigrationPlayground({
 
   const sourceBytes = binaryUpload ? binaryUpload.byteLength : utf8Bytes(source);
   const triggerBytes = utf8Bytes(triggerInputJson);
-  const totalBytes = sourceBytes + triggerBytes;
-  const overPayloadCap = totalBytes > MAX_PLAYGROUND_PAYLOAD_BYTES;
+  const overSourceCap = sourceBytes > MAX_PLAYGROUND_DECODED_SOURCE_BYTES;
+  const overTriggerCap = triggerBytes > MAX_PLAYGROUND_TRIGGER_BYTES;
+  const overPayloadCap = overSourceCap || overTriggerCap;
 
   async function runEvaluation(overrides?: {
     readonly format?: PlaygroundFormat;
@@ -199,6 +206,7 @@ export function MigrationPlayground({
     setSelectedSampleId(sample.id);
     setFormat('auto');
     setSource(sample.source);
+    setStagedFile(null);
     setBinaryUpload(null);
     setUploadNotice(null);
     setTriggerInputJson(sample.triggerInputJson);
@@ -212,14 +220,15 @@ export function MigrationPlayground({
   }
 
   async function ingestFile(file: File): Promise<void> {
-    if (file.size > MAX_PLAYGROUND_PAYLOAD_BYTES) {
+    if (file.size > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
+      setStagedFile(null);
       setUploadNotice(
-        `${file.name} is ${formatKiB(file.size)}, which exceeds the 512 KiB playground cap.`,
+        `${file.name} is ${formatKiB(file.size)}, which exceeds the 512 KiB decoded source limit.`,
       );
       setResult({
         ok: false,
         errorCode: 'PAYLOAD_TOO_LARGE',
-        error: `Uploaded file "${file.name}" exceeds the 512 KiB playground limit.`,
+        error: `Selected file "${file.name}" exceeds the 512 KiB decoded source playground limit.`,
         executedExternalWrites: 0,
         liveProviderVerified: false,
         secretFindings: [],
@@ -231,30 +240,24 @@ export function MigrationPlayground({
     const bytes = new Uint8Array(buffer);
     setSelectedSampleId(null);
 
+    // Stage locally without auto-submitting; submission happens only on explicit Import & Simulate click.
     try {
       const decodedText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       setBinaryUpload(null);
       setSource(decodedText);
-      setUploadNotice(`Loaded ${file.name} (${formatKiB(bytes.byteLength)})`);
-      await runEvaluation({
-        format,
-        source: decodedText,
-        sourceBase64: null,
-        triggerInputJson,
-        ignorePins,
-      });
+      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: false });
+      setUploadNotice(
+        `Staged ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Review the server-side notice and click Import & Simulate to evaluate.`,
+      );
     } catch {
       const base64 = bytesToBase64(bytes);
+      setFormat('shopify_flow');
       setBinaryUpload({ filename: file.name, base64, byteLength: bytes.byteLength });
-      setSource(`[Binary .flow file loaded: ${file.name}, ${formatKiB(bytes.byteLength)}]`);
-      setUploadNotice(`Loaded binary Shopify .flow export ${file.name} (${formatKiB(bytes.byteLength)})`);
-      await runEvaluation({
-        format: 'shopify_flow',
-        source: '',
-        sourceBase64: base64,
-        triggerInputJson,
-        ignorePins,
-      });
+      setSource(`[Staged binary .flow file: ${file.name}, ${formatKiB(bytes.byteLength)} decoded]`);
+      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: true });
+      setUploadNotice(
+        `Staged binary Shopify .flow export ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Click Import & Simulate to evaluate.`,
+      );
     }
   }
 
@@ -275,20 +278,29 @@ export function MigrationPlayground({
     }
   }
 
-  function handleDownloadJson(): void {
-    if (!result || !result.ok) return;
-    const blob = new Blob([result.definitionJson], { type: 'application/json;charset=utf-8' });
+  function downloadTextFile(filename: string, contents: string): void {
+    const blob = new Blob([contents], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = result.exportFilename;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
   }
 
-  async function handleCopy(kind: 'cli' | 'json', text: string): Promise<void> {
+  function handleDownloadJson(): void {
+    if (!result || !result.ok) return;
+    downloadTextFile(result.exportFilename, result.definitionJson);
+  }
+
+  function handleDownloadTrigger(): void {
+    if (!result || !result.ok || !result.triggerFixtureJson) return;
+    downloadTextFile(result.exportTriggerFilename ?? 'trigger.json', result.triggerFixtureJson);
+  }
+
+  async function handleCopy(kind: 'cli' | 'json' | 'trigger', text: string): Promise<void> {
     try {
       await navigator.clipboard?.writeText(text);
       setCopiedState(kind);
@@ -336,10 +348,10 @@ export function MigrationPlayground({
       <section className="pg-intro">
         <h1 className="pg-intro-title">Shopify Flow &amp; n8n Migration Playground</h1>
         <p className="pg-intro-copy">
-          Drop or paste a Shopify <code>.flow</code> export or n8n <code>.json</code> workflow to
+          Stage or paste a Shopify <code>.flow</code> export or n8n <code>.json</code> workflow to
           translate it into a hash-pinned Archway Flow, inspect automatic post-wait{' '}
-          <code>refresh_entity</code> steps and manual-review blockers, and run a strict zero-write
-          simulation in your browser.
+          <code>refresh_entity</code> steps and manual-review blockers, and run a stateless
+          zero-write dry-run simulation on this Studio server.
         </p>
       </section>
 
@@ -384,6 +396,18 @@ export function MigrationPlayground({
             </select>
           </div>
 
+          <div className="pg-callout" data-tone="info" data-privacy-disclosure="true">
+            <p className="pg-callout-title">Stateless server-side evaluation notice</p>
+            <p className="pg-muted">
+              Selecting or dropping a file stages it locally without uploading. Clicking{' '}
+              <strong>Import &amp; Simulate</strong> sends your workflow and trigger JSON to this
+              Studio instance’s <code>/api/playground/evaluate</code> endpoint for stateless
+              validation and simulation with no database storage (<code>Cache-Control: no-store</code>
+              ), fail-closed secret rejection, and custom JavaScript <code>code</code> execution
+              disabled in public mode.
+            </p>
+          </div>
+
           <div
             className="pg-dropzone"
             data-dragging={dragging ? 'true' : 'false'}
@@ -395,9 +419,10 @@ export function MigrationPlayground({
             onDrop={handleDrop}
           >
             <div className="pg-dropzone-text">
-              <span className="pg-dropzone-title">Drop a .flow or .json export</span>
+              <span className="pg-dropzone-title">Stage a .flow or .json export</span>
               <span className="pg-dropzone-sub">
-                {uploadNotice ?? 'Supports checksum-prefixed Shopify .flow & n8n .json up to 512 KiB'}
+                {uploadNotice ??
+                  'Supports checksum-prefixed Shopify .flow & n8n .json up to 512 KiB decoded (staged locally until you click Import & Simulate)'}
               </span>
             </div>
             <label htmlFor={fileInputId} className="pg-secondary-btn">
@@ -414,11 +439,25 @@ export function MigrationPlayground({
             />
           </div>
 
+          {stagedFile && (
+            <div className="pg-callout" data-tone="warn" data-staged-file="true">
+              <p className="pg-callout-title">
+                Staged file: <code className="pg-mono">{stagedFile.filename}</code> (
+                {formatKiB(stagedFile.byteLength)} decoded
+                {stagedFile.isBinary ? ', binary .flow' : ''})
+              </p>
+              <p className="pg-muted">
+                Not yet submitted. Click <strong>Import &amp; Simulate</strong> below to send this
+                file to <code>/api/playground/evaluate</code>.
+              </p>
+            </div>
+          )}
+
           <div className="pg-field">
             <div className="pg-field-header">
               <label htmlFor={sourceTextareaId}>Workflow source (.flow or .json)</label>
-              <span className="pg-meta-counter" data-over={overPayloadCap ? 'true' : 'false'}>
-                {formatKiB(totalBytes)} / 512 KiB
+              <span className="pg-meta-counter" data-over={overSourceCap ? 'true' : 'false'}>
+                {formatKiB(sourceBytes)} / 512 KiB
               </span>
             </div>
             <textarea
@@ -428,6 +467,7 @@ export function MigrationPlayground({
               value={source}
               onChange={event => {
                 setSelectedSampleId(null);
+                setStagedFile(null);
                 setBinaryUpload(null);
                 setUploadNotice(null);
                 setSource(event.target.value);
@@ -437,7 +477,12 @@ export function MigrationPlayground({
           </div>
 
           <div className="pg-field">
-            <label htmlFor={triggerTextareaId}>Custom trigger JSON (optional)</label>
+            <div className="pg-field-header">
+              <label htmlFor={triggerTextareaId}>Custom trigger JSON (optional)</label>
+              <span className="pg-meta-counter" data-over={overTriggerCap ? 'true' : 'false'}>
+                {formatKiB(triggerBytes)} / 128 KiB
+              </span>
+            </div>
             <textarea
               id={triggerTextareaId}
               className="pg-textarea pg-textarea-compact"
@@ -464,7 +509,7 @@ export function MigrationPlayground({
             onClick={() => void runEvaluation()}
           >
             <Play size={15} aria-hidden="true" />
-            {loading ? 'Evaluating…' : 'Translate & Simulate (0 external writes)'}
+            {loading ? 'Evaluating…' : 'Import & Simulate (0 external writes)'}
           </button>
         </section>
 
@@ -472,8 +517,8 @@ export function MigrationPlayground({
           {!result && (
             <div className="pg-banner">
               <p className="pg-muted">
-                Choose a sample workflow or paste your own export, then press{' '}
-                <strong>Translate &amp; Simulate (0 external writes)</strong>.
+                Choose a sample workflow or stage your own export, then press{' '}
+                <strong>Import &amp; Simulate (0 external writes)</strong>.
               </p>
             </div>
           )}
@@ -568,20 +613,22 @@ export function MigrationPlayground({
 
                 <div className="pg-metrics-grid">
                   <div className="pg-metric">
-                    <span className="pg-metric-label">Translated steps</span>
+                    <span className="pg-metric-label">Translated source steps</span>
                     <span className="pg-metric-value">
-                      {result.assessment.translatedSteps} / {result.assessment.totalSteps}
+                      {result.assessment.translatedSteps} / {result.assessment.sourceStepCount}
                     </span>
                   </div>
                   <div className="pg-metric">
-                    <span className="pg-metric-label">Auto post-wait refresh</span>
+                    <span className="pg-metric-label">Generated helper steps</span>
                     <span className="pg-metric-value">
-                      {result.assessment.autoInsertedRefreshCount}
+                      {result.assessment.generatedHelperSteps}
                     </span>
                   </div>
                   <div className="pg-metric">
-                    <span className="pg-metric-label">Manual-review blockers</span>
-                    <span className="pg-metric-value">{result.assessment.blockerCount}</span>
+                    <span className="pg-metric-label">Manual review / Unsupported</span>
+                    <span className="pg-metric-value">
+                      {result.assessment.manualReviewSteps} / {result.assessment.unsupportedSteps}
+                    </span>
                   </div>
                   <div className="pg-metric">
                     <span className="pg-metric-label">External write steps</span>
@@ -590,6 +637,15 @@ export function MigrationPlayground({
                     </span>
                   </div>
                 </div>
+
+                {result.codeExecutionDisabled && result.simulation.codeExecutionWarning && (
+                  <div className="pg-callout" data-tone="warn" data-code-execution-disabled="true">
+                    <p className="pg-callout-title">
+                      Custom JavaScript code execution disabled in public playground
+                    </p>
+                    <p className="pg-muted">{result.simulation.codeExecutionWarning}</p>
+                  </div>
+                )}
 
                 {result.assessment.autoInsertedRefreshCount > 0 && (
                   <div className="pg-callout" data-tone="info">
@@ -932,6 +988,16 @@ export function MigrationPlayground({
                         <Download size={14} aria-hidden="true" />
                         Download {result.exportFilename}
                       </button>
+                      {result.triggerFixtureJson && (
+                        <button
+                          type="button"
+                          className="pg-secondary-btn"
+                          onClick={handleDownloadTrigger}
+                        >
+                          <Download size={14} aria-hidden="true" />
+                          Download {result.exportTriggerFilename ?? 'trigger.json'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="pg-secondary-btn"
@@ -944,6 +1010,20 @@ export function MigrationPlayground({
                         )}
                         {copiedState === 'json' ? 'Copied JSON' : 'Copy JSON'}
                       </button>
+                      {result.triggerFixtureJson && (
+                        <button
+                          type="button"
+                          className="pg-secondary-btn"
+                          onClick={() => void handleCopy('trigger', result.triggerFixtureJson!)}
+                        >
+                          {copiedState === 'trigger' ? (
+                            <Check size={14} aria-hidden="true" />
+                          ) : (
+                            <Copy size={14} aria-hidden="true" />
+                          )}
+                          {copiedState === 'trigger' ? 'Copied trigger JSON' : 'Copy trigger JSON'}
+                        </button>
+                      )}
                     </div>
 
                     <div className="pg-cli-box">

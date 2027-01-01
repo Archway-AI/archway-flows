@@ -81,25 +81,29 @@ describe('MigrationPlayground interactive UI', () => {
 
     const host = await mountPlayground(initial.body);
 
-    // 1. Initial SSR-hydrated Sample 1 assessment & honesty badges
+    // 1. Initial SSR-hydrated Sample 1 assessment, honesty badges, and server-side disclosure (no "in your browser" claim)
     expect(host.textContent).toContain('Archway Flows · Migration Playground');
     expect(host.textContent).toContain('Migration complete');
     expect(host.textContent).toContain('0 external writes performed');
-    expect(host.textContent).toContain('Simulated decision path: Verified');
+    expect(host.textContent).toContain('Simulated decision path: Unverified');
     expect(host.textContent).toContain('Live provider: Not verified');
+    expect(host.textContent?.toLowerCase()).not.toContain('in your browser');
+    expect(host.querySelector('[data-privacy-disclosure="true"]')?.textContent).toContain('/api/playground/evaluate');
+    expect(host.querySelector('[data-privacy-disclosure="true"]')?.textContent).toContain('Cache-Control: no-store');
 
-    // 2. Click Sample 2 (High-Value Hold + 60m Wait) -> auto-inserted post-wait refresh highlighted
+    // 2. Click Sample 2 (High-Value Hold + 60m Wait) -> auto-inserted post-wait refresh highlighted & helper steps reported separately
     const holdSampleBtn = findButtonByText(host, 'High-Value Hold + 60m Wait');
     expect(holdSampleBtn).toBeDefined();
     await click(holdSampleBtn);
 
     expect(host.textContent).toContain('Automatic post-wait refresh inserted');
     expect(host.textContent).toContain('Auto-inserted post-wait refresh');
+    expect(host.textContent).toContain('Generated helper steps');
     expect(host.querySelector('[data-role="refresh"]')?.textContent).toBe('Refresh');
     expect(host.querySelector('[data-role="wait"]')?.textContent).toBe('Wait');
     expect(host.textContent).toContain('Goes to:');
 
-    // 3. Click Sample 3 (Payment Capture Guard) -> durable manualReviewRequired activation blocker
+    // 3. Click Sample 3 (Payment Capture Guard) -> durable manualReviewRequired activation blocker & authoritative 3 / 4 translated count
     const captureSampleBtn = findButtonByText(host, 'Payment Capture Guard');
     expect(captureSampleBtn).toBeDefined();
     await click(captureSampleBtn);
@@ -107,24 +111,28 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent).toContain('Activation blocked');
     expect(host.textContent).toContain('SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW');
     expect(host.textContent).toContain('Manual review required');
+    expect(host.textContent).toContain('3 / 4');
 
-    // 4. Click Sample 4 (n8n Order Paid + Code) -> bounded JS execution & provenance trace
+    // 4. Click Sample 4 (n8n Order Paid + Code) -> public code execution disabled cleanly
     const n8nSampleBtn = findButtonByText(host, 'n8n Order Paid + Code');
     expect(n8nSampleBtn).toBeDefined();
     await click(n8nSampleBtn);
 
     expect(host.textContent).toContain('Order Paid -> Code Transform -> Slack + Klaviyo');
     expect(host.querySelector('[data-role="code"]')?.textContent).toBe('Code');
+    expect(host.querySelector('[data-code-execution-disabled="true"]')?.textContent).toContain(
+      'Custom JavaScript',
+    );
+    expect(host.textContent).toContain('Simulated decision path: Unverified');
 
     // Inspect Simulation Trace tab
     const traceTab = findButtonByText(host, 'Simulation Trace');
     expect(traceTab).toBeDefined();
     await click(traceTab);
 
-    expect(host.textContent).toContain('Executed');
+    expect(host.textContent).toContain('Simulated');
     expect(host.textContent).toContain('Suppressed');
-    expect(host.textContent).toContain('platinum');
-    expect(host.textContent).toContain('9007199254741888');
+    expect(host.textContent).toContain('code_execution_disabled_in_public_playground');
 
     // Inspect Pre-Activation Checklist tab
     const checklistTab = findButtonByText(host, 'Pre-Activation Checklist');
@@ -135,7 +143,7 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent).toContain('Klaviyo');
     expect(host.textContent).toContain('Slack');
 
-    // Inspect Export & Run Locally tab and exercise Download + Copy CLI actions
+    // Inspect Export & Run Locally tab and exercise Download (.flow.json + trigger.json) + Copy CLI actions
     const exportTab = findButtonByText(host, 'Export & Run Locally');
     expect(exportTab).toBeDefined();
     await click(exportTab);
@@ -150,16 +158,21 @@ describe('MigrationPlayground interactive UI', () => {
     expect(copyCliBtn).toBeDefined();
     await click(copyCliBtn);
     expect(writeText).toHaveBeenCalledWith(
-      expect.stringMatching(/^node packages\/cli\/dist\/index\.js test [a-z0-9-]+\.flow\.json --dry-run --strict$/),
+      expect.stringMatching(
+        /^node packages\/cli\/dist\/index\.js test [a-z0-9-]+\.flow\.json --trigger \.\/trigger\.json --dry-run --strict$/,
+      ),
     );
 
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:playground-test');
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 
-    const downloadBtn = findButtonByText(host, 'Download');
-    expect(downloadBtn).toBeDefined();
-    await click(downloadBtn);
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    const downloadFlowBtn = findButtonByText(host, '.flow.json');
+    expect(downloadFlowBtn).toBeDefined();
+    await click(downloadFlowBtn);
+    const downloadTriggerBtn = findButtonByText(host, 'Download trigger.json');
+    expect(downloadTriggerBtn).toBeDefined();
+    await click(downloadTriggerBtn);
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:playground-test');
   });
 
@@ -195,7 +208,7 @@ describe('MigrationPlayground interactive UI', () => {
     await click(ignorePinsCheckbox);
     expect(ignorePinsCheckbox.checked).toBe(true);
 
-    const evalBtn = findButtonByText(host, 'Translate & Simulate (0 external writes)');
+    const evalBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
     expect(evalBtn).toBeDefined();
     await click(evalBtn);
 
@@ -206,7 +219,8 @@ describe('MigrationPlayground interactive UI', () => {
     expect(alertBanner?.textContent).not.toContain(secretLiteral);
   });
 
-  it('supports uploading a .flow file via the file picker and evaluates immediately', async () => {
+  it('stages a chosen .flow file locally WITHOUT auto-submitting, and only submits after explicit Import & Simulate click', async () => {
+    const fetchSpy = installLivePlaygroundFetch();
     const host = await mountPlayground(null);
     const holdSample = getPlaygroundSample('shopify-high-value-hold-wait')!;
     const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
@@ -228,6 +242,19 @@ describe('MigrationPlayground interactive UI', () => {
       await Promise.resolve();
     });
 
+    // Must NOT have auto-submitted to /api/playground/evaluate
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const stagedNotice = host.querySelector('[data-staged-file="true"]');
+    expect(stagedNotice).not.toBeNull();
+    expect(stagedNotice?.textContent).toContain(holdSample.filename);
+    expect(stagedNotice?.textContent).toContain('Not yet submitted');
+
+    // Now deliberately click Import & Simulate
+    const submitBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
+    expect(submitBtn).toBeDefined();
+    await click(submitBtn);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('High-Value Order Hold + 60m Wait');
     expect(host.textContent).toContain('Automatic post-wait refresh inserted');
     expect(host.textContent).toContain('0 external writes performed');

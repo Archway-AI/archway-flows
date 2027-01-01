@@ -1,7 +1,14 @@
 import type { FlowValidationFinding } from '@archwayai/flows-config';
 import type { PreActivationSummary } from './merchant-config-checklist';
 
-export const MAX_PLAYGROUND_PAYLOAD_BYTES = 512 * 1024;
+export const MAX_PLAYGROUND_DECODED_SOURCE_BYTES = 512 * 1024;
+export const MAX_PLAYGROUND_TRIGGER_BYTES = 128 * 1024;
+export const MAX_PLAYGROUND_HTTP_BODY_BYTES =
+  Math.ceil((MAX_PLAYGROUND_DECODED_SOURCE_BYTES * 4) / 3) +
+  MAX_PLAYGROUND_TRIGGER_BYTES +
+  32 * 1024;
+/** Backward-compatible alias for the 512 KiB decoded workflow source limit. */
+export const MAX_PLAYGROUND_PAYLOAD_BYTES = MAX_PLAYGROUND_DECODED_SOURCE_BYTES;
 
 export type PlaygroundFormat = 'auto' | 'shopify_flow' | 'n8n';
 export type PlaygroundDetectedFormat = 'shopify_flow' | 'n8n';
@@ -112,6 +119,8 @@ export interface PlaygroundSimulationSummary {
   readonly executedExternalWrites: 0;
   readonly simulatedDecisionPathVerified: boolean;
   readonly liveProviderVerified: false;
+  readonly codeExecutionDisabled: boolean;
+  readonly codeExecutionWarning?: string;
   readonly inconclusiveSteps: readonly string[];
   readonly pinWarnings: readonly string[];
   readonly provenanceCounts: Readonly<Record<PlaygroundProvenanceKind, number>>;
@@ -128,8 +137,13 @@ export interface PlaygroundMigrationWarning {
 export interface PlaygroundMigrationAssessment {
   readonly status: PlaygroundAssessmentStatus;
   readonly label: 'Migration complete' | 'Needs review' | 'Activation blocked';
+  readonly sourceStepCount: number;
   readonly totalSteps: number;
   readonly translatedSteps: number;
+  readonly manualReviewSteps: number;
+  readonly unsupportedSteps: number;
+  readonly generatedHelperSteps: number;
+  readonly generatedHelperStepIds: readonly string[];
   readonly autoInsertedRefreshCount: number;
   readonly autoInsertedRefreshIds: readonly string[];
   readonly unresolvedPlaceholderCount: number;
@@ -150,6 +164,7 @@ export interface PlaygroundEvaluationSuccess {
   readonly executedExternalWrites: 0;
   readonly simulatedDecisionPathVerified: boolean;
   readonly liveProviderVerified: false;
+  readonly codeExecutionDisabled: boolean;
   readonly assessment: PlaygroundMigrationAssessment;
   readonly validation: PlaygroundValidationSummary;
   readonly secretFindings: readonly [];
@@ -159,6 +174,8 @@ export interface PlaygroundEvaluationSuccess {
   readonly definition: Record<string, unknown>;
   readonly definitionJson: string;
   readonly exportFilename: string;
+  readonly exportTriggerFilename?: string;
+  readonly triggerFixtureJson?: string;
   readonly cliCommand: string;
 }
 
@@ -171,7 +188,10 @@ export interface PlaygroundEvaluationError {
     | 'INVALID_REQUEST'
     | 'INVALID_TRIGGER_JSON'
     | 'RAW_SECRET_DETECTED'
-    | 'IMPORT_FAILED';
+    | 'IMPORT_FAILED'
+    | 'SERVICE_BUSY'
+    | 'RATE_LIMITED'
+    | 'EVALUATION_TIMEOUT';
   readonly error: string;
   readonly detectedFormat?: PlaygroundDetectedFormat;
   readonly executedExternalWrites: 0;
@@ -706,8 +726,8 @@ export const PLAYGROUND_SAMPLES: readonly PlaygroundSample[] = [
     format: 'n8n',
     badge: 'n8n .json',
     summary:
-      'Compiles n8n expressions to explicit steps.<id>.output references, executes JS in a bounded zero-network sandbox, and suppresses Slack + Klaviyo writes.',
-    highlight: 'Explicit context + sandboxed JS code',
+      'Compiles n8n expressions to explicit steps.<id>.output references, suppresses Slack + Klaviyo writes, and skips custom JS execution in public mode (run locally with CLI --dry-run --strict to execute code nodes).',
+    highlight: 'Explicit context + CLI JS dry-run',
     filename: 'n8n-order-paid-slack-klaviyo.json',
     source: SAMPLE_N8N_ORDER_PAID_SOURCE,
     triggerInputJson: SAMPLE_N8N_ORDER_PAID_TRIGGER,

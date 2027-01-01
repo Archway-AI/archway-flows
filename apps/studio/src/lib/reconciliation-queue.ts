@@ -1,17 +1,30 @@
 import { recordedOrder } from './display-values';
-import { isRunSimulated, isStepSimulated } from './run-provenance';
+import {
+  classifyRunProvenance,
+  isStepSimulated,
+  readRunReconciliationSummary,
+} from './run-provenance';
 import { runState, stepName, stoppedBecause } from './run-words';
-import type { StudioFlow, StudioNode, StudioRun, StudioRunStep } from './types';
+import type {
+  StudioFlow,
+  StudioNode,
+  StudioRun,
+  StudioRunReconciliationSummary,
+  StudioRunStep,
+} from './types';
 
 export type ReconciliationCategory =
   | 'capture_reconciliation'
   | 'truncated_fulfillment'
+  | 'mixed_provenance_run'
   | 'approval_attention'
   | 'routed_notification_failure'
+  | 'unknown_provenance_run'
   | 'simulated_demo_run'
   | 'failed_run';
 
 export type ReconciliationSeverity = 'critical' | 'attention' | 'info';
+export type ReconciliationEvidenceState = 'complete' | 'loading' | 'incomplete';
 
 export interface ReconciliationItem {
   readonly id: string;
@@ -50,6 +63,8 @@ export interface ReconciliationQueueSummary {
   readonly criticalCount: number;
   readonly attentionCount: number;
   readonly infoCount: number;
+  readonly evidenceState: ReconciliationEvidenceState;
+  readonly incompleteRunIds: readonly string[];
   readonly isHealthy: boolean;
 }
 
@@ -62,6 +77,7 @@ export interface ReconciliationScanInput {
     | ReadonlyMap<string, StudioFlow>
     | Readonly<Record<string, StudioFlow>>;
   readonly flowTitles?: ReadonlyMap<string, string>;
+  readonly loading?: boolean;
 }
 
 interface CategorySpec {
@@ -88,32 +104,46 @@ export const RECONCILIATION_CATEGORY_SPECS: readonly CategorySpec[] = [
     priority: 2,
   },
   {
-    category: 'approval_attention',
-    label: 'Approval attention',
-    chipLabel: 'Waiting approval',
+    category: 'mixed_provenance_run',
+    label: 'Mixed live & simulated run',
+    chipLabel: 'Mixed provenance',
     severity: 'attention',
     priority: 3,
   },
   {
-    category: 'routed_notification_failure',
-    label: 'Routed notification or tag failure',
-    chipLabel: 'Routed failure',
+    category: 'approval_attention',
+    label: 'Approval attention',
+    chipLabel: 'Waiting approval',
     severity: 'attention',
     priority: 4,
+  },
+  {
+    category: 'routed_notification_failure',
+    label: 'Routed step failure',
+    chipLabel: 'Routed failure',
+    severity: 'attention',
+    priority: 5,
+  },
+  {
+    category: 'unknown_provenance_run',
+    label: 'Incomplete provenance',
+    chipLabel: 'Provenance unknown',
+    severity: 'attention',
+    priority: 6,
   },
   {
     category: 'simulated_demo_run',
     label: 'Simulated demo run',
     chipLabel: 'Simulated',
     severity: 'info',
-    priority: 5,
+    priority: 7,
   },
   {
     category: 'failed_run',
     label: 'Failed run',
     chipLabel: 'Failed runs',
     severity: 'critical',
-    priority: 6,
+    priority: 8,
   },
 ] as const;
 
@@ -219,10 +249,16 @@ function collectDefinitionNodes(definition: StudioFlow | undefined): {
   return { nodesById, errorTargetsByFrom };
 }
 
-function hasOnErrorRoute(node: StudioNode | undefined): boolean {
+function isDisablingOnError(node: StudioNode | undefined): boolean {
   if (!node) return false;
-  if (node.onError === 'route') return true;
-  return isRecord(node.onError) && node.onError.strategy === 'route';
+  if (node.onError === 'fail' || node.onError === 'continue') return true;
+  if (!isRecord(node.onError)) return false;
+  return (
+    node.onError.strategy === 'fail' ||
+    node.onError.strategy === 'continue' ||
+    node.onError.mode === 'fail' ||
+    node.onError.mode === 'continue'
+  );
 }
 
 function isCaptureStep(step: StudioRunStep): boolean {
@@ -233,10 +269,23 @@ function isCaptureStep(step: StudioRunStep): boolean {
 function detectCaptureReconciliation(
   run: StudioRun,
   steps: readonly StudioRunStep[],
+  summary?: StudioRunReconciliationSummary,
 ): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
   for (const step of steps) {
     for (const container of collectContainers(step.output)) {
-      if (container.status === 'reconciliation_required') {
+      const settlementStatus =
+        typeof container.settlementStatus === 'string'
+          ? container.settlementStatus
+          : typeof container.settlement_status === 'string'
+            ? container.settlement_status
+            : undefined;
+      if (
+        container.status === 'reconciliation_required' ||
+        container.reconciliationRequired === true ||
+        container.reconciliation_required === true ||
+        settlementStatus === 'reconciliation_required' ||
+        settlementStatus === 'pending_reconciliation'
+      ) {
         const amount = typeof container.amount === 'string' || typeof container.amount === 'number'
           ? String(container.amount)
           : undefined;
@@ -244,7 +293,7 @@ function detectCaptureReconciliation(
         const amountNote = amount ? ` (${amount}${currency ? ` ${currency}` : ''})` : '';
         return {
           focusStepId: step.nodeId,
-          reason: `Payment capture at ${stepName(step.nodeId)} returned reconciliation_required${amountNote} with captured=false.`,
+          reason: `Payment capture at ${stepName(step.nodeId)} returned ${settlementStatus ?? 'reconciliation_required'}${amountNote} with captured=false.`,
           recoveryNextStep:
             'Verify recorded capture amount in Shopify Admin before any manual capture; do not auto-retry.',
         };
@@ -278,6 +327,22 @@ function detectCaptureReconciliation(
     };
   }
 
+  if (summary && summary.paymentReconciliationCount > 0) {
+    const stepLabel = summary.firstPaymentStepId
+      ? stepName(summary.firstPaymentStepId)
+      : 'payment capture';
+    const settlement = summary.firstPaymentSettlementStatus ?? 'reconciliation_required';
+    const receiptNote = summary.firstPaymentReceiptId
+      ? ` (receipt ${summary.firstPaymentReceiptId})`
+      : '';
+    return {
+      ...(summary.firstPaymentStepId ? { focusStepId: summary.firstPaymentStepId } : {}),
+      reason: `Payment capture at ${stepLabel} returned ${settlement}${receiptNote}.`,
+      recoveryNextStep:
+        'Verify recorded capture amount in Shopify Admin before any manual capture; do not auto-retry.',
+    };
+  }
+
   if (
     run.errorSummary &&
     (run.errorSummary.includes('reconciliation_required') ||
@@ -296,6 +361,7 @@ function detectCaptureReconciliation(
 function detectTruncatedFulfillment(
   run: StudioRun,
   steps: readonly StudioRunStep[],
+  summary?: StudioRunReconciliationSummary,
 ): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
   for (const step of steps) {
     for (const container of collectContainers(step.output)) {
@@ -325,6 +391,18 @@ function detectTruncatedFulfillment(
       reason: `Order was tagged ${HIGH_VALUE_MANUAL_REVIEW_TAG} during ${stepName(taggedStep.nodeId)}.`,
       recoveryNextStep:
         'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
+    };
+  }
+
+  if (summary && summary.truncatedFulfillmentCount > 0) {
+    const stepLabel = summary.firstTruncatedStepId
+      ? stepName(summary.firstTruncatedStepId)
+      : 'fulfillment lookup';
+    return {
+      ...(summary.firstTruncatedStepId ? { focusStepId: summary.firstTruncatedStepId } : {}),
+      reason: `${stepLabel} reported truncated fulfillment orders (fulfillment_orders_truncated=true).`,
+      recoveryNextStep:
+        'Inspect all fulfillment orders for this order in Shopify Admin and manually hold or route any remaining fulfillment orders beyond the pagination cap.',
     };
   }
 
@@ -414,47 +492,68 @@ function detectRoutedNotificationFailure(
   run: StudioRun,
   steps: readonly StudioRunStep[],
   definition?: StudioFlow,
-): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId: string } | null {
-  if (steps.length === 0) return null;
-  const { nodesById, errorTargetsByFrom } = collectDefinitionNodes(definition);
-  const executedNodeIds = new Set(steps.map(step => step.nodeId));
-  const runFailed = runState(run).filter === 'failed';
-  const terminalFailedIndex = runFailed
-    ? steps.findLastIndex(step => step.status === 'failed' || step.status === 'timed_out')
-    : -1;
+  summary?: StudioRunReconciliationSummary,
+): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
+  if (steps.length > 0) {
+    const { nodesById, errorTargetsByFrom } = collectDefinitionNodes(definition);
+    const executedNodeIds = new Set(steps.map(step => step.nodeId));
+    const runFailed = runState(run).filter === 'failed';
+    const terminalFailedIndex = runFailed
+      ? steps.findLastIndex(step => step.status === 'failed' || step.status === 'timed_out')
+      : -1;
 
-  for (let index = 0; index < steps.length; index += 1) {
-    const step = steps[index]!;
-    if (step.status !== 'failed' && step.status !== 'timed_out') continue;
-    // If this step was retried on a later attempt of the same node, it is a retry, not an onError route.
-    if (steps.slice(index + 1).some(later => later.nodeId === step.nodeId)) continue;
-    // If this is the terminal failure that stopped a failed run, classify under failed_run instead.
-    if (runFailed && index === terminalFailedIndex) continue;
+    for (let index = 0; index < steps.length; index += 1) {
+      const step = steps[index]!;
+      if (step.status !== 'failed' && step.status !== 'timed_out') continue;
+      // If this step was retried on a later attempt of the same node, it is a retry, not an onError route.
+      if (steps.slice(index + 1).some(later => later.nodeId === step.nodeId)) continue;
+      // If this is the terminal failure that stopped a failed run, classify under failed_run instead.
+      if (runFailed && index === terminalFailedIndex) continue;
 
-    const node = nodesById.get(step.nodeId);
-    const errorTargets = errorTargetsByFrom.get(step.nodeId);
-    const routedToExecutedTarget = Boolean(
-      errorTargets && [...errorTargets].some(target => executedNodeIds.has(target)),
-    );
-    const nextDifferentStep = steps.slice(index + 1).find(later => later.nodeId !== step.nodeId);
-    const output = isRecord(step.output) ? step.output : null;
-    const explicitlyRouted = output?.errorRouted === true || output?.routed === true;
-    const continuedAfterError =
-      routedToExecutedTarget ||
-      explicitlyRouted ||
-      Boolean(nextDifferentStep) ||
-      (!runFailed && hasOnErrorRoute(node)) ||
-      run.status === 'succeeded';
+      const node = nodesById.get(step.nodeId);
+      const errorTargets = errorTargetsByFrom.get(step.nodeId);
+      const routedToExecutedTarget = Boolean(
+        errorTargets &&
+          [...errorTargets].some(target => target !== step.nodeId && executedNodeIds.has(target)),
+      );
+      const output = isRecord(step.output) ? step.output : null;
+      const explicitRoutedTo =
+        typeof output?.errorRoutedToStepId === 'string' && output.errorRoutedToStepId.trim()
+          ? output.errorRoutedToStepId.trim()
+          : typeof output?.error_routed_to_step_id === 'string' && output.error_routed_to_step_id.trim()
+            ? output.error_routed_to_step_id.trim()
+            : undefined;
+      const validatedErrorRoute =
+        Boolean(explicitRoutedTo) || (routedToExecutedTarget && !isDisablingOnError(node));
 
-    if (!continuedAfterError) continue;
+      if (!validatedErrorRoute) continue;
 
-    const stepLabel = typeof node?.title === 'string' && node.title.trim() ? node.title.trim() : stepName(step.nodeId);
-    const errorReason = step.error ? ` ${stoppedBecause(step.error, step.status)}` : '';
+      const stepLabel =
+        typeof node?.title === 'string' && node.title.trim() ? node.title.trim() : stepName(step.nodeId);
+      const toolName =
+        step.toolName ??
+        (typeof node?.tool === 'string' && node.tool.trim() ? node.tool.trim() : undefined);
+      const operationRef = toolName ? `${stepLabel} (${toolName})` : stepLabel;
+      const errorReason = step.error ? ` ${stoppedBecause(step.error, step.status)}` : '';
+      return {
+        focusStepId: step.nodeId,
+        reason: `${operationRef} failed and routed via onError while the primary workflow continued.${errorReason}`,
+        recoveryNextStep: `Verify the primary workflow action completed, then reconcile or replay the failed ${operationRef} operation manually once the downstream dependency recovers.`,
+      };
+    }
+  }
+
+  if (summary && summary.routedErrorCount > 0) {
+    const stepLabel = summary.firstRoutedErrorStepId
+      ? stepName(summary.firstRoutedErrorStepId)
+      : 'Routed step';
+    const operationRef = summary.firstRoutedErrorToolName
+      ? `${stepLabel} (${summary.firstRoutedErrorToolName})`
+      : stepLabel;
     return {
-      focusStepId: step.nodeId,
-      reason: `${stepLabel} failed and routed via onError while the primary workflow continued.${errorReason}`,
-      recoveryNextStep:
-        'Verify the primary workflow action succeeded, then send the missed notification or apply the skipped order tag manually once the downstream service recovers.',
+      ...(summary.firstRoutedErrorStepId ? { focusStepId: summary.firstRoutedErrorStepId } : {}),
+      reason: `${operationRef} failed and routed via onError while the primary workflow continued.`,
+      recoveryNextStep: `Verify the primary workflow action completed, then reconcile or replay the failed ${operationRef} operation manually once the downstream dependency recovers.`,
     };
   }
 
@@ -488,17 +587,59 @@ function detectFailedRun(
   };
 }
 
-function detectSimulatedDemoRun(
+function detectMixedProvenanceRun(
   run: StudioRun,
   steps: readonly StudioRunStep[],
+  definition?: StudioFlow,
 ): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
-  if (!isRunSimulated(run, steps)) return null;
+  const provenance = classifyRunProvenance(run, steps, definition);
+  if (provenance.mode !== 'mixed') return null;
   const simulatedStep = steps.find(isStepSimulated);
   return {
     ...(simulatedStep ? { focusStepId: simulatedStep.nodeId } : {}),
-    reason: simulatedStep
-      ? `${stepName(simulatedStep.nodeId)} returned simulated demo fixture data (_meta.simulated=true); no live external write occurred.`
-      : 'One or more steps ran in demo mode (has_simulated_steps=true); no live external write occurred.',
+    reason: `This run executed both live (${provenance.liveStepCount}) and simulated (${provenance.simulatedStepCount}) external steps; live external writes may have occurred.`,
+    recoveryNextStep:
+      'Inspect each step’s individual operation receipt before replaying to prevent duplicate live writes.',
+  };
+}
+
+function detectUnknownProvenanceRun(
+  run: StudioRun,
+  steps: readonly StudioRunStep[],
+  definition?: StudioFlow,
+  hasRoutedOrFailedItem = false,
+): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
+  const provenance = classifyRunProvenance(run, steps, definition);
+  if (provenance.mode !== 'unknown') return null;
+  const shouldAlert =
+    provenance.hasSimulatedSignal ||
+    (provenance.unattestedExternalStepCount > 0 && !hasRoutedOrFailedItem);
+  if (!shouldAlert) return null;
+  const unattestedNote =
+    provenance.unattestedExternalStepCount > 0
+      ? ` (${provenance.unattestedExternalStepCount} unattested external ${provenance.unattestedExternalStepCount === 1 ? 'step' : 'steps'})`
+      : '';
+  return {
+    reason: `Provenance evidence is incomplete${unattestedNote}; zero live external writes cannot be confirmed.`,
+    recoveryNextStep:
+      'Inspect each step’s recorded output and external provider receipts before replaying to prevent duplicate live writes.',
+  };
+}
+
+function detectSimulatedDemoRun(
+  run: StudioRun,
+  steps: readonly StudioRunStep[],
+  definition?: StudioFlow,
+): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
+  const provenance = classifyRunProvenance(run, steps, definition);
+  if (provenance.mode !== 'fully_simulated' || !provenance.confirmsZeroLiveWrites) {
+    return null;
+  }
+  const simulatedStep = steps.find(isStepSimulated);
+  return {
+    ...(simulatedStep ? { focusStepId: simulatedStep.nodeId } : {}),
+    reason:
+      'All recorded external steps ran in simulated/demo mode; zero live external writes occurred.',
     recoveryNextStep:
       'Connect live credentials for this integration and re-run if a real external write is required.',
   };
@@ -540,10 +681,12 @@ export function buildReconciliationQueue(
     RECONCILIATION_CATEGORY_SPECS.map(spec => [spec.category, []]),
   );
   const affectedRunSet = new Set<string>();
+  const incompleteRunIds: string[] = [];
 
   for (const run of input.runs) {
     const steps = lookupMapOrRecord(input.stepsByRunId, run.id) ?? run.steps ?? [];
     const definition = lookupMapOrRecord(input.definitionsByRunId, run.id);
+    const summary = readRunReconciliationSummary(run);
     const flowTitle =
       run.flowTitle ??
       input.flowTitles?.get(run.flowSlug) ??
@@ -578,12 +721,22 @@ export function buildReconciliationQueue(
     };
 
     if (!run.dryRun) {
-      addItem('capture_reconciliation', detectCaptureReconciliation(run, steps));
-      addItem('truncated_fulfillment', detectTruncatedFulfillment(run, steps));
+      if (!summary && steps.length === 0) {
+        incompleteRunIds.push(run.id);
+      }
+      addItem('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
+      addItem('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
+      addItem('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
       addItem('approval_attention', detectApprovalAttention(run, steps));
-      addItem('routed_notification_failure', detectRoutedNotificationFailure(run, steps, definition));
-      addItem('simulated_demo_run', detectSimulatedDemoRun(run, steps));
-      addItem('failed_run', detectFailedRun(run, steps));
+      const routedMatch = detectRoutedNotificationFailure(run, steps, definition, summary);
+      addItem('routed_notification_failure', routedMatch);
+      const failedMatch = detectFailedRun(run, steps);
+      addItem('failed_run', failedMatch);
+      addItem(
+        'unknown_provenance_run',
+        detectUnknownProvenanceRun(run, steps, definition, Boolean(routedMatch || failedMatch)),
+      );
+      addItem('simulated_demo_run', detectSimulatedDemoRun(run, steps, definition));
     }
   }
 
@@ -606,8 +759,10 @@ export function buildReconciliationQueue(
   const counts: Record<ReconciliationCategory, number> = {
     capture_reconciliation: runIdsByCategory.get('capture_reconciliation')!.length,
     truncated_fulfillment: runIdsByCategory.get('truncated_fulfillment')!.length,
+    mixed_provenance_run: runIdsByCategory.get('mixed_provenance_run')!.length,
     approval_attention: runIdsByCategory.get('approval_attention')!.length,
     routed_notification_failure: runIdsByCategory.get('routed_notification_failure')!.length,
+    unknown_provenance_run: runIdsByCategory.get('unknown_provenance_run')!.length,
     simulated_demo_run: runIdsByCategory.get('simulated_demo_run')!.length,
     failed_run: runIdsByCategory.get('failed_run')!.length,
   };
@@ -621,6 +776,12 @@ export function buildReconciliationQueue(
     else infoCount += 1;
   }
 
+  const evidenceState: ReconciliationEvidenceState = input.loading
+    ? 'loading'
+    : incompleteRunIds.length > 0
+      ? 'incomplete'
+      : 'complete';
+
   return {
     items,
     totalItems: items.length,
@@ -631,6 +792,8 @@ export function buildReconciliationQueue(
     criticalCount,
     attentionCount,
     infoCount,
-    isHealthy: items.length === 0,
+    evidenceState,
+    incompleteRunIds,
+    isHealthy: items.length === 0 && evidenceState === 'complete',
   };
 }

@@ -1795,12 +1795,33 @@ function buildSyncHttpResponse(response: SyncWebhookResult): Response {
   const body = response.body === null || response.body === undefined ? null : typeof response.body === 'string' ? response.body : JSON.stringify(response.body);
   return new Response(body, { status: response.status, headers });
 }
+function isSimulatedRuntimeMode(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'demo' || normalized === 'simulated' || normalized === 'dry_run' || normalized === 'shadow';
+}
+
 function isSimulatedStepOutput(value: unknown): boolean {
-  return (
-    object(value) &&
-    value.simulated === true &&
-    (value.shadow === true || value.dryRun === true)
-  );
+  if (!object(value)) return false;
+  if (value.simulated === true || value.shadow === true || value.dryRun === true) return true;
+  if (isSimulatedRuntimeMode(value.runtimeMode) || isSimulatedRuntimeMode(value.runtime_mode)) return true;
+  if (
+    object(value._meta) &&
+    (value._meta.simulated === true ||
+      isSimulatedRuntimeMode(value._meta.runtimeMode) ||
+      isSimulatedRuntimeMode(value._meta.runtime_mode))
+  ) {
+    return true;
+  }
+  if (
+    object(value.meta) &&
+    (value.meta.simulated === true ||
+      isSimulatedRuntimeMode(value.meta.runtimeMode) ||
+      isSimulatedRuntimeMode(value.meta.runtime_mode))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function extractSimulatedStepIds(value: unknown): Set<string> {
@@ -2781,6 +2802,337 @@ function triggerSummary(row: ObjectValue): ObjectValue | null {
     type: row.trigger_type,
     ...(typeof row.trigger_event_name === 'string' ? { event_name: row.trigger_event_name } : {}),
     ...(typeof row.trigger_provider === 'string' ? { provider: row.trigger_provider } : {}),
+  };
+}
+
+type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
+
+interface RunReconciliationSummary {
+  payment_reconciliation_count: number;
+  first_payment_step_id: string | null;
+  first_payment_settlement_status: string | null;
+  first_payment_receipt_id: string | null;
+  truncated_fulfillment_count: number;
+  first_truncated_step_id: string | null;
+  routed_error_count: number;
+  first_routed_error_step_id: string | null;
+  first_routed_error_tool_name: string | null;
+  recorded_step_count: number;
+  simulated_step_count: number;
+  live_step_count: number;
+  unattested_external_step_count: number;
+  provenance_mode: RunProvenanceMode;
+}
+
+const RECONCILIATION_INTERNAL_STEP_TYPES = new Set([
+  'trigger', 'webhook', 'schedule', 'connections_event', 'manual', 'form', 'chat', 'email', 'poll',
+  'branch', 'switch', 'wait', 'hold_until', 'noop', 'stop_and_error', 'respond_to_webhook',
+  'transform', 'filter', 'for_each', 'parallel', 'merge', 'dedupe', 'limit', 'sort',
+  'split_out', 'aggregate', 'compare_datasets', 'code', 'file_transform',
+]);
+
+const RECONCILIATION_EXTERNAL_STEP_TYPES = new Set([
+  'connect_tool', 'refresh_entity', 'http_request', 'query', 'approval', 'subflow', 'llm', 'agent', 'agent_loop', 'cli',
+]);
+
+function collectDefinitionGraphFacts(definition: unknown): {
+  triggerId: string | null;
+  nodesById: Map<string, { type: string; tool: string | null; onError: unknown }>;
+  errorEdgesByFrom: Map<string, Set<string>>;
+} {
+  const nodesById = new Map<string, { type: string; tool: string | null; onError: unknown }>();
+  const errorEdgesByFrom = new Map<string, Set<string>>();
+  let triggerId: string | null = null;
+  if (!object(definition)) return { triggerId, nodesById, errorEdgesByFrom };
+
+  if (object(definition.trigger) && typeof definition.trigger.id === 'string' && definition.trigger.id.length > 0) {
+    triggerId = definition.trigger.id;
+    nodesById.set(triggerId, {
+      type: typeof definition.trigger.type === 'string' ? definition.trigger.type : 'trigger',
+      tool: null,
+      onError: undefined,
+    });
+  }
+
+  const recordEdges = (rawEdges: unknown) => {
+    if (!Array.isArray(rawEdges)) return;
+    for (const rawEdge of rawEdges) {
+      if (!object(rawEdge)) continue;
+      if (rawEdge.port !== 'error') continue;
+      if (typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string' || !rawEdge.from || !rawEdge.to) continue;
+      let targets = errorEdgesByFrom.get(rawEdge.from);
+      if (!targets) {
+        targets = new Set<string>();
+        errorEdgesByFrom.set(rawEdge.from, targets);
+      }
+      targets.add(rawEdge.to);
+    }
+  };
+
+  const visitNodes = (rawNodes: unknown) => {
+    if (!Array.isArray(rawNodes)) return;
+    for (const rawNode of rawNodes) {
+      if (!object(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
+      if (!nodesById.has(rawNode.id)) {
+        nodesById.set(rawNode.id, {
+          type: typeof rawNode.type === 'string' ? rawNode.type : '',
+          tool: typeof rawNode.tool === 'string' && rawNode.tool.trim().length > 0 ? rawNode.tool.trim() : null,
+          onError: rawNode.onError,
+        });
+      }
+      if (object(rawNode.body)) {
+        visitNodes(rawNode.body.nodes);
+        recordEdges(rawNode.body.edges);
+      } else if (Array.isArray(rawNode.body)) {
+        visitNodes(rawNode.body);
+      }
+      if (object(rawNode.subflow)) {
+        visitNodes(rawNode.subflow.nodes);
+        recordEdges(rawNode.subflow.edges);
+      }
+    }
+  };
+
+  visitNodes(definition.nodes);
+  recordEdges(definition.edges);
+  return { triggerId, nodesById, errorEdgesByFrom };
+}
+
+function isDisablingOnErrorConfig(onError: unknown): boolean {
+  if (onError === 'fail' || onError === 'continue') return true;
+  if (!object(onError)) return false;
+  return (
+    onError.strategy === 'fail' ||
+    onError.strategy === 'continue' ||
+    onError.mode === 'fail' ||
+    onError.mode === 'continue'
+  );
+}
+
+function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary {
+  const rawSteps = Array.isArray(fact.step_facts) ? (fact.step_facts as ObjectValue[]) : null;
+  if (rawSteps === null) {
+    return {
+      payment_reconciliation_count: 0,
+      first_payment_step_id: null,
+      first_payment_settlement_status: null,
+      first_payment_receipt_id: null,
+      truncated_fulfillment_count: 0,
+      first_truncated_step_id: null,
+      routed_error_count: 0,
+      first_routed_error_step_id: null,
+      first_routed_error_tool_name: null,
+      recorded_step_count: 0,
+      simulated_step_count: 0,
+      live_step_count: 0,
+      unattested_external_step_count: 0,
+      provenance_mode: 'unknown',
+    };
+  }
+
+  const simulatedStepIds = new Set<string>();
+  if (object(fact.simulated_step_ids)) {
+    for (const [nodeId, flag] of Object.entries(fact.simulated_step_ids)) {
+      if (flag === true && nodeId.length > 0) simulatedStepIds.add(nodeId);
+    }
+  }
+
+  const { triggerId, nodesById, errorEdgesByFrom } = collectDefinitionGraphFacts(fact.flow_definition_json);
+  const executedNodeIds = new Set<string>();
+  const latestByNodeId = new Map<string, ObjectValue>();
+
+  for (const step of rawSteps) {
+    const nodeId = typeof step.node_id === 'string' ? step.node_id : '';
+    if (!nodeId) continue;
+    executedNodeIds.add(nodeId);
+    const existing = latestByNodeId.get(nodeId);
+    const existingAttempt = typeof existing?.attempt === 'number' ? existing.attempt : 0;
+    const incomingAttempt = typeof step.attempt === 'number' ? step.attempt : 1;
+    if (!existing || incomingAttempt >= existingAttempt) {
+      latestByNodeId.set(nodeId, step);
+    }
+  }
+
+  let paymentReconciliationCount = 0;
+  let firstPaymentStepId: string | null = null;
+  let firstPaymentSettlementStatus: string | null = null;
+  let firstPaymentReceiptId: string | null = null;
+
+  let truncatedFulfillmentCount = 0;
+  let firstTruncatedStepId: string | null = null;
+
+  let routedErrorCount = 0;
+  let firstRoutedErrorStepId: string | null = null;
+  let firstRoutedErrorToolName: string | null = null;
+
+  let simulatedStepCount = 0;
+  let liveStepCount = 0;
+  let unattestedExternalStepCount = 0;
+
+  for (const [nodeId, step] of latestByNodeId) {
+    const defNode = nodesById.get(nodeId);
+    const outStatus = typeof step.out_status === 'string' ? step.out_status : null;
+    const outSettlementStatus = typeof step.out_settlement_status === 'string' ? step.out_settlement_status : null;
+    const outReceiptId =
+      typeof step.out_receipt_id === 'string' && step.out_receipt_id.trim().length > 0
+        ? step.out_receipt_id.trim()
+        : typeof step.ledger_receipt_id === 'string' && step.ledger_receipt_id.trim().length > 0
+          ? step.ledger_receipt_id.trim()
+          : null;
+    const outToolName =
+      typeof step.out_tool_name === 'string' && step.out_tool_name.trim().length > 0
+        ? step.out_tool_name.trim()
+        : null;
+
+    const needsPaymentReconciliation =
+      outStatus === 'reconciliation_required' ||
+      step.out_reconciliation_required === true ||
+      outSettlementStatus === 'reconciliation_required' ||
+      outSettlementStatus === 'pending_reconciliation' ||
+      step.out_nested_reconciliation === true ||
+      (step.out_captured === false && (step.out_pending === true || outStatus === 'pending')) ||
+      step.out_payment_pending_tag === true;
+
+    if (needsPaymentReconciliation) {
+      paymentReconciliationCount += 1;
+      if (firstPaymentStepId === null) {
+        firstPaymentStepId = nodeId;
+        firstPaymentSettlementStatus =
+          outSettlementStatus ??
+          (outStatus === 'reconciliation_required' ||
+          step.out_reconciliation_required === true ||
+          step.out_nested_reconciliation === true
+            ? 'reconciliation_required'
+            : step.out_pending === true || outStatus === 'pending'
+              ? 'pending'
+              : 'reconciliation_required');
+        firstPaymentReceiptId = outReceiptId;
+      }
+    }
+
+    const isFulfillmentNode =
+      nodeId.toLowerCase().includes('fulfillment') ||
+      (defNode?.tool?.toLowerCase().includes('fulfillment') ?? false) ||
+      (outToolName?.toLowerCase().includes('fulfillment') ?? false) ||
+      step.out_has_fulfillment_orders === true;
+
+    if (
+      step.out_fulfillment_truncated === true ||
+      (step.out_truncated === true && isFulfillmentNode) ||
+      step.out_manual_review_tag === true
+    ) {
+      truncatedFulfillmentCount += 1;
+      if (firstTruncatedStepId === null) {
+        firstTruncatedStepId = nodeId;
+      }
+    }
+
+    const stepSimulated = simulatedStepIds.has(nodeId) || step.out_simulated_marker === true;
+    const isExternal = defNode
+      ? RECONCILIATION_EXTERNAL_STEP_TYPES.has(defNode.type) || defNode.tool !== null
+      : nodeId !== triggerId;
+    const isInternalOnly = defNode
+      ? !isExternal && RECONCILIATION_INTERNAL_STEP_TYPES.has(defNode.type)
+      : nodeId === triggerId;
+
+    if (stepSimulated) {
+      simulatedStepCount += 1;
+    } else if (!isInternalOnly) {
+      const status = typeof step.status === 'string' ? step.status : '';
+      if (step.out_live_marker === true) {
+        liveStepCount += 1;
+      } else if (
+        status === 'waiting_approval' ||
+        status === 'skipped' ||
+        status === 'cancelled' ||
+        status === 'pending' ||
+        status === 'queued'
+      ) {
+        // Not executed as an external operation yet.
+      } else if (step.has_output_json === true) {
+        liveStepCount += 1;
+      } else {
+        unattestedExternalStepCount += 1;
+      }
+    }
+  }
+
+  for (const simNodeId of simulatedStepIds) {
+    if (!latestByNodeId.has(simNodeId)) {
+      simulatedStepCount += 1;
+    }
+  }
+
+  for (let index = 0; index < rawSteps.length; index += 1) {
+    const step = rawSteps[index]!;
+    const nodeId = typeof step.node_id === 'string' ? step.node_id : '';
+    const status = typeof step.status === 'string' ? step.status : '';
+    if (!nodeId || (status !== 'failed' && status !== 'timed_out')) continue;
+    if (rawSteps.slice(index + 1).some(later => later.node_id === nodeId)) continue;
+
+    const defNode = nodesById.get(nodeId);
+    const explicitRoutedTo =
+      typeof step.out_error_routed_to === 'string' && step.out_error_routed_to.trim().length > 0
+        ? step.out_error_routed_to.trim()
+        : null;
+    const errorTargets = errorEdgesByFrom.get(nodeId);
+    const reachedErrorTarget =
+      errorTargets !== undefined
+        ? [...errorTargets].find(target => target !== nodeId && executedNodeIds.has(target))
+        : undefined;
+    const graphValidatedRoute = Boolean(reachedErrorTarget) && !isDisablingOnErrorConfig(defNode?.onError);
+
+    if (explicitRoutedTo || graphValidatedRoute) {
+      routedErrorCount += 1;
+      if (firstRoutedErrorStepId === null) {
+        firstRoutedErrorStepId = nodeId;
+        const outTool =
+          typeof step.out_tool_name === 'string' && step.out_tool_name.trim().length > 0
+            ? step.out_tool_name.trim()
+            : null;
+        firstRoutedErrorToolName = defNode?.tool ?? outTool ?? null;
+      }
+    }
+  }
+
+  const recordedStepCount = latestByNodeId.size;
+  let provenanceMode: RunProvenanceMode;
+  if (simulatedStepCount > 0 && liveStepCount > 0) {
+    provenanceMode = 'mixed';
+  } else if (
+    simulatedStepCount > 0 &&
+    liveStepCount === 0 &&
+    unattestedExternalStepCount === 0 &&
+    recordedStepCount > 0
+  ) {
+    provenanceMode = 'fully_simulated';
+  } else if (
+    simulatedStepCount === 0 &&
+    liveStepCount > 0 &&
+    unattestedExternalStepCount === 0
+  ) {
+    provenanceMode = 'fully_live';
+  } else if (unattestedExternalStepCount > 0 || (simulatedStepCount > 0 && recordedStepCount === 0)) {
+    provenanceMode = 'unknown';
+  } else {
+    provenanceMode = 'none';
+  }
+
+  return {
+    payment_reconciliation_count: paymentReconciliationCount,
+    first_payment_step_id: firstPaymentStepId,
+    first_payment_settlement_status: firstPaymentSettlementStatus,
+    first_payment_receipt_id: firstPaymentReceiptId,
+    truncated_fulfillment_count: truncatedFulfillmentCount,
+    first_truncated_step_id: firstTruncatedStepId,
+    routed_error_count: routedErrorCount,
+    first_routed_error_step_id: firstRoutedErrorStepId,
+    first_routed_error_tool_name: firstRoutedErrorToolName,
+    recorded_step_count: recordedStepCount,
+    simulated_step_count: simulatedStepCount,
+    live_step_count: liveStepCount,
+    unattested_external_step_count: unattestedExternalStepCount,
+    provenance_mode: provenanceMode,
   };
 }
 
@@ -5544,10 +5896,138 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (runs.length === 0) return runs;
     const found = await withOrgTx(deps.pool, orgId, client =>
       client.query<ObjectValue>(
-        `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')}, EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
+        `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')},
+                v.definition_json AS flow_definition_json,
+                EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
                 (SELECT s.ledger_action_id FROM fl_run_steps s
                  WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval' AND s.ledger_action_id IS NOT NULL
                  ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id,
+                (SELECT sk.value_json->'step_ids'
+                 FROM fl_state_kv sk
+                 WHERE sk.org_id = r.org_id AND sk.namespace = $2 AND sk.key = r.id
+                   AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
+                 LIMIT 1) AS simulated_step_ids,
+                COALESCE((
+                  SELECT jsonb_agg(
+                    jsonb_build_object(
+                      'node_id', s.node_id,
+                      'attempt', s.attempt,
+                      'status', s.status,
+                      'error_summary', s.error_summary,
+                      'ledger_action_id', s.ledger_action_id,
+                      'ledger_receipt_id', s.ledger_receipt_id,
+                      'has_output_json', s.output_json IS NOT NULL,
+                      'has_output_blob', s.output_blob_ref IS NOT NULL,
+                      'has_output_sha256', s.output_sha256 IS NOT NULL,
+                      'out_status', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN s.output_json->>'status' ELSE NULL END,
+                      'out_reconciliation_required', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->'reconciliationRequired' = 'true'::jsonb
+                        OR s.output_json->'reconciliation_required' = 'true'::jsonb
+                      ) ELSE FALSE END,
+                      'out_settlement_status', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN COALESCE(
+                        s.output_json->>'settlementStatus',
+                        s.output_json->>'settlement_status',
+                        s.output_json->'data'->>'settlementStatus',
+                        s.output_json->'data'->>'settlement_status',
+                        s.output_json->'result'->>'settlementStatus',
+                        s.output_json->'result'->>'settlement_status'
+                      ) ELSE NULL END,
+                      'out_captured', CASE WHEN jsonb_typeof(s.output_json) = 'object' AND jsonb_typeof(s.output_json->'captured') = 'boolean' THEN (s.output_json->>'captured')::boolean ELSE NULL END,
+                      'out_pending', CASE WHEN jsonb_typeof(s.output_json) = 'object' AND jsonb_typeof(s.output_json->'pending') = 'boolean' THEN (s.output_json->>'pending')::boolean ELSE NULL END,
+                      'out_receipt_id', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN COALESCE(
+                        s.output_json->>'captureId', s.output_json->>'capture_id',
+                        s.output_json->>'transactionId', s.output_json->>'transaction_id',
+                        s.output_json->>'paymentId', s.output_json->>'payment_id',
+                        s.output_json->>'orderId', s.output_json->>'order_id',
+                        s.output_json->>'receiptId', s.output_json->>'receipt_id',
+                        s.output_json->'data'->>'captureId', s.output_json->'data'->>'transactionId',
+                        s.output_json->'result'->>'captureId', s.output_json->'result'->>'transactionId',
+                        s.output_json->'body'->>'captureId', s.output_json->'body'->>'transactionId',
+                        s.output_json->'receipt'->>'captureId', s.output_json->'receipt'->>'transactionId'
+                      ) ELSE NULL END,
+                      'out_nested_reconciliation', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        COALESCE(
+                          s.output_json->'data'->>'status',
+                          s.output_json->'result'->>'status',
+                          s.output_json->'body'->>'status',
+                          s.output_json->'receipt'->>'status'
+                        ) = 'reconciliation_required'
+                        OR s.output_json->'data'->'reconciliationRequired' = 'true'::jsonb
+                        OR s.output_json->'data'->'reconciliation_required' = 'true'::jsonb
+                        OR s.output_json->'result'->'reconciliationRequired' = 'true'::jsonb
+                        OR s.output_json->'result'->'reconciliation_required' = 'true'::jsonb
+                      ) ELSE FALSE END,
+                      'out_payment_pending_tag', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->>'tag' = 'payment-capture-pending-reconciliation'
+                        OR s.output_json->>'added_tag' = 'payment-capture-pending-reconciliation'
+                      ) ELSE FALSE END,
+                      'out_fulfillment_truncated', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->'fulfillment_orders_truncated' = 'true'::jsonb
+                        OR s.output_json->'fulfillmentOrdersTruncated' = 'true'::jsonb
+                        OR s.output_json->'data'->'fulfillment_orders_truncated' = 'true'::jsonb
+                        OR s.output_json->'result'->'fulfillment_orders_truncated' = 'true'::jsonb
+                        OR s.output_json->'body'->'fulfillment_orders_truncated' = 'true'::jsonb
+                      ) ELSE FALSE END,
+                      'out_truncated', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->'truncated' = 'true'::jsonb
+                        OR s.output_json->'data'->'truncated' = 'true'::jsonb
+                        OR s.output_json->'result'->'truncated' = 'true'::jsonb
+                        OR s.output_json->'body'->'truncated' = 'true'::jsonb
+                      ) ELSE FALSE END,
+                      'out_has_fulfillment_orders', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json ? 'fulfillment_orders'
+                        OR s.output_json ? 'fulfillmentOrders'
+                        OR (jsonb_typeof(s.output_json->'data') = 'object' AND (s.output_json->'data' ? 'fulfillment_orders' OR s.output_json->'data' ? 'fulfillmentOrders'))
+                      ) ELSE FALSE END,
+                      'out_manual_review_tag', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->>'tag' = 'high-value-routing-manual-review'
+                        OR s.output_json->>'added_tag' = 'high-value-routing-manual-review'
+                      ) ELSE FALSE END,
+                      'out_error_routed_to', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN COALESCE(
+                        s.output_json->>'errorRoutedToStepId',
+                        s.output_json->>'error_routed_to_step_id'
+                      ) ELSE NULL END,
+                      'out_tool_name', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN COALESCE(
+                        s.output_json->>'toolName',
+                        s.output_json->>'tool_name',
+                        s.output_json->>'tool'
+                      ) ELSE NULL END,
+                      'out_simulated_marker', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->'simulated' = 'true'::jsonb
+                        OR s.output_json->'shadow' = 'true'::jsonb
+                        OR s.output_json->'dryRun' = 'true'::jsonb
+                        OR s.output_json->'_meta'->'simulated' = 'true'::jsonb
+                        OR s.output_json->'meta'->'simulated' = 'true'::jsonb
+                        OR lower(COALESCE(
+                          s.output_json->'_meta'->>'runtimeMode',
+                          s.output_json->'_meta'->>'runtime_mode',
+                          s.output_json->'meta'->>'runtimeMode',
+                          s.output_json->'meta'->>'runtime_mode',
+                          s.output_json->>'runtimeMode',
+                          s.output_json->>'runtime_mode',
+                          ''
+                        )) IN ('demo', 'simulated', 'dry_run', 'shadow')
+                      ) ELSE FALSE END,
+                      'out_live_marker', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->'simulated' = 'false'::jsonb
+                        OR s.output_json->'_meta'->'simulated' = 'false'::jsonb
+                        OR s.output_json->'meta'->'simulated' = 'false'::jsonb
+                        OR lower(COALESCE(
+                          s.output_json->'_meta'->>'runtimeMode',
+                          s.output_json->'_meta'->>'runtime_mode',
+                          s.output_json->'meta'->>'runtimeMode',
+                          s.output_json->'meta'->>'runtime_mode',
+                          s.output_json->>'runtimeMode',
+                          s.output_json->>'runtime_mode',
+                          ''
+                        )) = 'live'
+                      ) ELSE FALSE END
+                    )
+                    ORDER BY s.started_at ASC NULLS LAST, s.attempt ASC, s.node_id ASC
+                  )
+                  FROM fl_run_steps s
+                  WHERE s.org_id = r.org_id AND s.run_record_id = r.id
+                ), '[]'::jsonb) AS step_facts,
                 (
                   EXISTS (
                     SELECT 1 FROM fl_state_kv sk
@@ -5559,8 +6039,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     SELECT 1 FROM fl_run_steps s
                     WHERE s.org_id = r.org_id AND s.run_record_id = r.id
                       AND jsonb_typeof(s.output_json) = 'object'
-                      AND s.output_json->'simulated' = 'true'::jsonb
-                      AND (s.output_json->'shadow' = 'true'::jsonb OR s.output_json->'dryRun' = 'true'::jsonb)
+                      AND (
+                        s.output_json->'simulated' = 'true'::jsonb
+                        OR s.output_json->'shadow' = 'true'::jsonb
+                        OR s.output_json->'dryRun' = 'true'::jsonb
+                        OR s.output_json->'_meta'->'simulated' = 'true'::jsonb
+                        OR s.output_json->'meta'->'simulated' = 'true'::jsonb
+                        OR lower(COALESCE(
+                          s.output_json->'_meta'->>'runtimeMode',
+                          s.output_json->'_meta'->>'runtime_mode',
+                          s.output_json->'meta'->>'runtimeMode',
+                          s.output_json->'meta'->>'runtime_mode',
+                          s.output_json->>'runtimeMode',
+                          s.output_json->>'runtime_mode',
+                          ''
+                        )) IN ('demo', 'simulated', 'dry_run', 'shadow')
+                      )
                   )
                 ) AS has_simulated_steps
          FROM fl_runs r
@@ -5574,13 +6068,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return runs.map(run => {
       const fact = facts.get(run.id) ?? {};
       const waits = awaitsApproval(run.status, fact.waiting_step);
+      const reconciliationSummary = summarizeRunReconciliation(fact);
       return {
         ...run,
         flow_title: fact.flow_title ?? null,
         trigger: triggerSummary(fact),
         awaiting_approval: waits,
         pending_action_id: waits ? fact.pending_action_id ?? null : null,
-        has_simulated_steps: fact.has_simulated_steps === true,
+        has_simulated_steps: fact.has_simulated_steps === true || reconciliationSummary.simulated_step_count > 0,
+        provenance_mode: reconciliationSummary.provenance_mode,
+        reconciliation_summary: reconciliationSummary,
       };
     });
   };

@@ -1,7 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  createDefaultBoundedCodeEvaluator,
   DEFAULT_COMMERCE_TOOL_DESCRIPTORS,
   findUnresolvedMigrationBlockers,
   importN8nWorkflow,
@@ -24,7 +23,10 @@ import { appName } from './app-names';
 import { DEFAULT_STUDIO_MANIFESTS } from './capabilities';
 import { buildPreActivationSummary } from './merchant-config-checklist';
 import {
+  MAX_PLAYGROUND_DECODED_SOURCE_BYTES,
+  MAX_PLAYGROUND_HTTP_BODY_BYTES,
   MAX_PLAYGROUND_PAYLOAD_BYTES,
+  MAX_PLAYGROUND_TRIGGER_BYTES,
   type PlaygroundAssessmentStatus,
   type PlaygroundBlockerItem,
   type PlaygroundDetectedFormat,
@@ -48,7 +50,16 @@ import {
 import { stepName } from './run-words';
 import type { StudioFlow } from './types';
 
-export { MAX_PLAYGROUND_PAYLOAD_BYTES };
+export {
+  MAX_PLAYGROUND_DECODED_SOURCE_BYTES,
+  MAX_PLAYGROUND_HTTP_BODY_BYTES,
+  MAX_PLAYGROUND_PAYLOAD_BYTES,
+  MAX_PLAYGROUND_TRIGGER_BYTES,
+};
+
+export const PUBLIC_PLAYGROUND_CODE_DISABLED_CODE = 'code_execution_disabled_in_public_playground';
+export const PUBLIC_PLAYGROUND_CODE_DISABLED_MESSAGE =
+  'Custom JavaScript `code` nodes are disabled in the public playground; run `flows dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.';
 
 export interface PlaygroundEvaluateRequest {
   readonly format?: PlaygroundFormat;
@@ -69,8 +80,6 @@ const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SHA256_HASH_RE = /^sha256:[0-9a-f]{64}$/;
-const PLAYGROUND_CODE_TIMEOUT_MS = 150;
-const PLAYGROUND_CODE_MAX_OUTPUT_BYTES = 256 * 1024;
 const MAX_WASM_INPUT_BYTES = 2 * 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -467,17 +476,20 @@ function makeErrorOutcome(
   };
 }
 
-function decodeBase64Strict(raw: string): Uint8Array | null {
+function decodeBase64Strict(
+  raw: string,
+): { readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly reason: 'invalid' | 'too_large' } {
   const cleaned = raw.replace(/\s+/g, '');
   if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
-  const estimatedBytes = Math.floor((cleaned.length * 3) / 4);
-  if (estimatedBytes > MAX_PLAYGROUND_PAYLOAD_BYTES + 4) {
-    return null;
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  const decodedByteLength = (cleaned.length / 4) * 3 - padding;
+  if (decodedByteLength > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
+    return { ok: false, reason: 'too_large' };
   }
   const buf = Buffer.from(cleaned, 'base64');
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  return { ok: true, bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
 }
 
 function portDisplayLabel(port: string): string {
@@ -585,7 +597,7 @@ function formatNodeSubtitle(node: Record<string, unknown>, isTrigger: boolean): 
     return `Wait ${sec}s`;
   }
   if (typeof node.tool === 'string' && node.tool.trim()) return node.tool.trim();
-  if (node.type === 'code') return 'Sandboxed JS (node:vm)';
+  if (node.type === 'code') return 'Custom JS code (disabled in public playground)';
   if (node.type === 'http_request' && typeof node.method === 'string') {
     return `${node.method.toUpperCase()} request`;
   }
@@ -809,8 +821,18 @@ function buildSimulationSummary(
 
   const inconclusiveSteps = [...inconclusiveSet];
   const pinWarnings = [...(sim.pinWarnings ?? [])];
+  const disabledCodeStepIds = steps
+    .filter(
+      step =>
+        step.type === 'code' &&
+        step.status !== 'unreached' &&
+        (!step.usedPinData ||
+          (isRecord(step.output) && step.output.codeExecutionDisabled === true)),
+    )
+    .map(step => step.nodeId);
+  const codeExecutionDisabled = disabledCodeStepIds.length > 0;
   const simulatedDecisionPathVerified =
-    sim.ok && inconclusiveSteps.length === 0 && pinWarnings.length === 0;
+    sim.ok && !codeExecutionDisabled && inconclusiveSteps.length === 0 && pinWarnings.length === 0;
 
   return {
     ok: sim.ok,
@@ -818,6 +840,10 @@ function buildSimulationSummary(
     executedExternalWrites: 0,
     simulatedDecisionPathVerified,
     liveProviderVerified: false,
+    codeExecutionDisabled,
+    ...(codeExecutionDisabled
+      ? { codeExecutionWarning: PUBLIC_PLAYGROUND_CODE_DISABLED_MESSAGE }
+      : {}),
     inconclusiveSteps,
     pinWarnings,
     provenanceCounts,
@@ -836,18 +862,18 @@ export async function evaluatePlaygroundWorkflow(
 
   let sourceBytes: Uint8Array | undefined = request.sourceBytes;
   if (!sourceBytes && typeof request.sourceBase64 === 'string' && request.sourceBase64.trim().length > 0) {
-    if (utf8ByteLength(request.sourceBase64) > Math.ceil((MAX_PLAYGROUND_PAYLOAD_BYTES * 4) / 3) + 64) {
-      return makeErrorOutcome(
-        413,
-        'PAYLOAD_TOO_LARGE',
-        'Workflow payload exceeds the 512 KiB playground limit.',
-      );
-    }
     const decoded = decodeBase64Strict(request.sourceBase64);
-    if (!decoded) {
+    if (!decoded.ok) {
+      if (decoded.reason === 'too_large') {
+        return makeErrorOutcome(
+          413,
+          'PAYLOAD_TOO_LARGE',
+          'Decoded workflow source exceeds the 512 KiB playground limit.',
+        );
+      }
       return makeErrorOutcome(400, 'INVALID_REQUEST', 'Encoded workflow file is not valid base64.');
     }
-    sourceBytes = decoded;
+    sourceBytes = decoded.bytes;
   }
 
   const rawSource = typeof request.source === 'string' ? request.source : '';
@@ -865,11 +891,18 @@ export async function evaluatePlaygroundWorkflow(
   const triggerText = typeof request.triggerInputJson === 'string' ? request.triggerInputJson : '';
   const triggerByteSize = utf8ByteLength(triggerText);
 
-  if (sourceByteSize > MAX_PLAYGROUND_PAYLOAD_BYTES || sourceByteSize + triggerByteSize > MAX_PLAYGROUND_PAYLOAD_BYTES) {
+  if (sourceByteSize > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
     return makeErrorOutcome(
       413,
       'PAYLOAD_TOO_LARGE',
-      'Workflow and trigger payload exceed the 512 KiB playground limit.',
+      'Decoded workflow source exceeds the 512 KiB playground limit.',
+    );
+  }
+  if (triggerByteSize > MAX_PLAYGROUND_TRIGGER_BYTES) {
+    return makeErrorOutcome(
+      413,
+      'PAYLOAD_TOO_LARGE',
+      'Trigger input JSON exceeds the 128 KiB playground limit.',
     );
   }
 
@@ -980,6 +1013,9 @@ export async function evaluatePlaygroundWorkflow(
   let importAssessmentBlocked = false;
   let importAssessmentTotalSteps = 0;
   let importAssessmentTranslatedSteps = 0;
+  let importAssessmentManualReviewSteps = 0;
+  let importAssessmentUnsupportedSteps = 0;
+  const mappedTargetNodeIds = new Set<string>();
   let importAssessmentStatus: PlaygroundAssessmentStatus = 'ready';
 
   try {
@@ -1005,6 +1041,17 @@ export async function evaluatePlaygroundWorkflow(
       importAssessmentBlocked = res.report.migrationAssessment.activationBlocked;
       importAssessmentTotalSteps = res.report.migrationAssessment.totalSteps;
       importAssessmentTranslatedSteps = res.report.migrationAssessment.translatedSteps;
+      importAssessmentManualReviewSteps = res.report.migrationAssessment.stepDiffs.filter(
+        diff => diff.status === 'manual_review',
+      ).length;
+      importAssessmentUnsupportedSteps = res.report.migrationAssessment.stepDiffs.filter(
+        diff => diff.status === 'placeholder' || diff.status === 'skipped',
+      ).length;
+      for (const diff of res.report.migrationAssessment.stepDiffs) {
+        if (typeof diff.targetNodeId === 'string' && diff.targetNodeId) {
+          mappedTargetNodeIds.add(diff.targetNodeId);
+        }
+      }
       importAssessmentStatus = res.report.migrationAssessment.status;
     } else {
       let parsedN8n: unknown;
@@ -1040,6 +1087,17 @@ export async function evaluatePlaygroundWorkflow(
       importAssessmentBlocked = res.report.migrationAssessment.activationBlocked;
       importAssessmentTotalSteps = res.report.migrationAssessment.totalSteps;
       importAssessmentTranslatedSteps = res.report.migrationAssessment.translatedSteps;
+      importAssessmentManualReviewSteps = res.report.migrationAssessment.stepDiffs.filter(
+        diff => diff.status === 'manual_review',
+      ).length;
+      importAssessmentUnsupportedSteps = res.report.migrationAssessment.stepDiffs.filter(
+        diff => diff.status === 'placeholder' || diff.status === 'dropped',
+      ).length;
+      for (const diff of res.report.migrationAssessment.stepDiffs) {
+        if (typeof diff.translatedId === 'string' && diff.translatedId) {
+          mappedTargetNodeIds.add(diff.translatedId);
+        }
+      }
       importAssessmentStatus = res.report.migrationAssessment.status;
     }
   } catch (error) {
@@ -1131,7 +1189,7 @@ export async function evaluatePlaygroundWorkflow(
   // Pre-Activation Merchant Checklist.
   const checklist = buildPreActivationSummary(definition as unknown as StudioFlow, null);
 
-  // Strict zero-write dry-run simulation with bounded node:vm code evaluator.
+  // Strict zero-write dry-run simulation with custom JavaScript execution disabled in public mode (no node:vm).
   const triggerPayload = normalizeTriggerPayloadForDefinition(definition, parsedTrigger);
   const definitionForSimulation =
     validatedPinData !== undefined ? { ...definition, pinData: validatedPinData } : definition;
@@ -1144,14 +1202,29 @@ export async function evaluatePlaygroundWorkflow(
     ...(triggerPayload !== undefined ? { triggerPayload } : {}),
     ignorePins: request.ignorePins === true,
     strictKernelExpr: true,
-    codeEvaluator: createDefaultBoundedCodeEvaluator({
-      timeoutMs: PLAYGROUND_CODE_TIMEOUT_MS,
-      maxOutputBytes: PLAYGROUND_CODE_MAX_OUTPUT_BYTES,
-    }),
+    allowCodeExecution: false,
+    disableDefaultCodeEvaluator: true,
   });
   const simulation = buildSimulationSummary(definition, simResult, graph);
 
-  // Final Migration Assessment.
+  if (simulation.codeExecutionDisabled) {
+    for (const step of simulation.steps) {
+      if (
+        step.type === 'code' &&
+        step.status !== 'unreached' &&
+        (!step.usedPinData ||
+          (isRecord(step.output) && step.output.codeExecutionDisabled === true))
+      ) {
+        rawWarnings.push({
+          code: PUBLIC_PLAYGROUND_CODE_DISABLED_CODE,
+          message: PUBLIC_PLAYGROUND_CODE_DISABLED_MESSAGE,
+          nodeId: step.nodeId,
+        });
+      }
+    }
+  }
+
+  // Final Migration Assessment preserving authoritative importer counts and separating generated helper steps.
   const placeholderBlockers = blockers.filter(item => item.kind === 'placeholder').length;
   const manualReviewBlockers = blockers.filter(item => item.kind === 'manual_review').length;
   const unresolvedPlaceholderCount = Math.max(importAssessmentPlaceholders, placeholderBlockers);
@@ -1176,18 +1249,32 @@ export async function evaluatePlaygroundWorkflow(
         ? 'Needs review'
         : 'Migration complete';
 
-  const nodeCount = Array.isArray(definition.nodes) ? definition.nodes.length : 0;
-  const totalSteps = Math.max(importAssessmentTotalSteps, nodeCount + (isRecord(definition.trigger) ? 1 : 0));
-  const translatedSteps = Math.max(
-    importAssessmentTranslatedSteps,
-    Math.max(0, totalSteps - unresolvedPlaceholderCount),
-  );
+  const generatedHelperStepIds: string[] = [];
+  if (Array.isArray(definition.nodes)) {
+    for (const rawNode of definition.nodes) {
+      if (!isRecord(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
+      if (autoInsertedRefreshIds.has(rawNode.id) || !mappedTargetNodeIds.has(rawNode.id)) {
+        generatedHelperStepIds.push(rawNode.id);
+      }
+    }
+  }
+
+  const sourceStepCount = importAssessmentTotalSteps;
+  const totalSteps = sourceStepCount;
+  const translatedSteps = importAssessmentTranslatedSteps;
+  const manualReviewSteps = importAssessmentManualReviewSteps;
+  const unsupportedSteps = importAssessmentUnsupportedSteps;
 
   const assessment: PlaygroundMigrationAssessment = {
     status: assessmentStatus,
     label: assessmentLabel,
+    sourceStepCount,
     totalSteps,
     translatedSteps,
+    manualReviewSteps,
+    unsupportedSteps,
+    generatedHelperSteps: generatedHelperStepIds.length,
+    generatedHelperStepIds,
     autoInsertedRefreshCount: autoInsertedRefreshIds.size,
     autoInsertedRefreshIds: [...autoInsertedRefreshIds],
     unresolvedPlaceholderCount,
@@ -1205,7 +1292,18 @@ export async function evaluatePlaygroundWorkflow(
       ? definition.slug
       : 'migrated-flow';
   const exportFilename = `${slug}.flow.json`;
-  const cliCommand = `node packages/cli/dist/index.js test ${exportFilename} --dry-run --strict`;
+  const triggerFixtureJson =
+    triggerPayload !== undefined ? JSON.stringify(triggerPayload, null, 2) : undefined;
+  const exportTriggerFilename = triggerFixtureJson !== undefined ? 'trigger.json' : undefined;
+  const cliParts = [`node packages/cli/dist/index.js test ${exportFilename}`];
+  if (exportTriggerFilename) {
+    cliParts.push(`--trigger ./${exportTriggerFilename}`);
+  }
+  if (request.ignorePins === true) {
+    cliParts.push('--ignore-pins');
+  }
+  cliParts.push('--dry-run --strict');
+  const cliCommand = cliParts.join(' ');
   const definitionJson = JSON.stringify(definition, null, 2);
 
   const body: PlaygroundEvaluationSuccess = {
@@ -1216,6 +1314,7 @@ export async function evaluatePlaygroundWorkflow(
     executedExternalWrites: 0,
     simulatedDecisionPathVerified: simulation.simulatedDecisionPathVerified,
     liveProviderVerified: false,
+    codeExecutionDisabled: simulation.codeExecutionDisabled,
     assessment,
     validation,
     secretFindings: [],
@@ -1225,6 +1324,8 @@ export async function evaluatePlaygroundWorkflow(
     definition,
     definitionJson,
     exportFilename,
+    ...(exportTriggerFilename ? { exportTriggerFilename } : {}),
+    ...(triggerFixtureJson !== undefined ? { triggerFixtureJson } : {}),
     cliCommand,
   };
 

@@ -4,11 +4,16 @@ import { SlowRetry } from './SlowRetry';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
 import { classifyDryRunStepProvenance, flattenResultRows } from '../lib/test-results';
 import {
+  classifyRunProvenance,
   extractOperationReceipt,
-  isRunSimulated,
+  FULLY_SIMULATED_RUN_EXPLANATION,
   isStepSimulated,
+  MIXED_PROVENANCE_BANNER_LABEL,
+  MIXED_PROVENANCE_EXPLANATION,
   SIMULATED_RUN_BANNER_LABEL,
   SIMULATED_STEP_EXPLANATION,
+  UNKNOWN_PROVENANCE_BANNER_LABEL,
+  UNKNOWN_PROVENANCE_EXPLANATION,
 } from '../lib/run-provenance';
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
@@ -148,9 +153,13 @@ function mergeStepUpdate(steps: readonly StudioRunStep[], incoming: StudioRunSte
 }
 
 function runLabel(run: StudioRun) {
-  const stateWord = !run.dryRun && isRunSimulated(run) && runState(run).tone === 'ok'
-    ? 'Simulated (Demo mode)'
-    : runState(run).word;
+  const provenance = classifyRunProvenance(run);
+  const stateWord =
+    !run.dryRun && provenance.mode === 'fully_simulated' && runState(run).tone === 'ok'
+      ? 'Simulated (Demo mode)'
+      : !run.dryRun && provenance.mode === 'mixed' && runState(run).tone === 'ok'
+        ? 'Mixed provenance'
+        : runState(run).word;
   return [run.startedAt ? whenText(run.startedAt) : 'No start time', stateWord].join(' · ');
 }
 
@@ -768,7 +777,23 @@ export function RunInspector({
     !steps.some(entry => entry.nodeId === node.id) &&
     !(node.type === 'noop' && !pinned.edges.some(edge => edge.from === node.id)));
   const stepTotal = missingSteps && new Set([...steps.map(entry => entry.nodeId), ...missingSteps.map(node => node.id)]).size;
-  const runIsSimulated = Boolean(runVerified && activeRun && isRunSimulated(activeRun, steps));
+  const runProvenance = runVerified && activeRun
+    ? classifyRunProvenance(activeRun, steps, pinned ?? null)
+    : null;
+  const runFullySimulated = runProvenance?.mode === 'fully_simulated';
+  const runMixedProvenance = runProvenance?.mode === 'mixed';
+  const runUnknownProvenance = Boolean(
+    runProvenance &&
+      runProvenance.mode === 'unknown' &&
+      (runProvenance.hasSimulatedSignal || runProvenance.unattestedExternalStepCount > 0),
+  );
+  const runProvenanceAttr = runFullySimulated
+    ? 'simulated'
+    : runMixedProvenance
+      ? 'mixed'
+      : runUnknownProvenance
+        ? 'unknown'
+        : undefined;
   const selectedStepNode = step
     ? pinned?.trigger.id === step.nodeId
       ? pinned.trigger
@@ -784,17 +809,35 @@ export function RunInspector({
     : null;
   const runTone = activeRun ? runState(activeRun).tone : 'neutral';
   const badge = runVerified && activeRun && (
-    <span className="studio-run-state" data-run-provenance={runIsSimulated ? 'simulated' : undefined}>
-      {runIsSimulated && runTone === 'ok' ? (
+    <span className="studio-run-state" data-run-provenance={runProvenanceAttr}>
+      {runFullySimulated && runTone === 'ok' ? (
         <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
           Simulated
+        </Badge>
+      ) : runMixedProvenance && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+          Mixed provenance
+        </Badge>
+      ) : runUnknownProvenance && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+          Provenance unknown
         </Badge>
       ) : (
         <>
           <StatusMark tone={runTone}>{runState(activeRun).word}</StatusMark>
-          {runIsSimulated && (
+          {runFullySimulated && (
             <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
               Simulated
+            </Badge>
+          )}
+          {runMixedProvenance && (
+            <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+              Mixed provenance
+            </Badge>
+          )}
+          {runUnknownProvenance && (
+            <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+              Provenance unknown
             </Badge>
           )}
         </>
@@ -846,16 +889,36 @@ export function RunInspector({
 
       <div className="studio-inspector-section" data-run-layout={besideCanvas ? 'panel' : 'full'}>
         {runVerified && activeRun && <div className="studio-run-summary">
-          {runIsSimulated && (
+          {runFullySimulated && (
             <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
               <TriangleAlert size={16} aria-hidden="true" />
               <div>
                 <Badge tone="warn" className="studio-provenance-badge is-simulated">
                   {SIMULATED_RUN_BANNER_LABEL}
                 </Badge>
-                <p className="studio-muted">
-                  One or more steps returned demo fixture data (<code>_meta.simulated: true</code>). No live external write was confirmed by a connected provider.
-                </p>
+                <p className="studio-muted">{FULLY_SIMULATED_RUN_EXPLANATION}</p>
+              </div>
+            </div>
+          )}
+          {runMixedProvenance && (
+            <div className="studio-run-provenance-banner is-mixed" data-run-provenance="mixed" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-mixed">
+                  {MIXED_PROVENANCE_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">{MIXED_PROVENANCE_EXPLANATION}</p>
+              </div>
+            </div>
+          )}
+          {runUnknownProvenance && (
+            <div className="studio-run-provenance-banner is-unknown" data-run-provenance="unknown" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-unknown">
+                  {UNKNOWN_PROVENANCE_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">{UNKNOWN_PROVENANCE_EXPLANATION}</p>
               </div>
             </div>
           )}
