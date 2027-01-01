@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, evaluateKernelExpr, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -2861,24 +2861,4 @@ test('parallel fork outputs, top-level null outputs, webhookResponse rollback, a
     maxTotalOutputBytes: 150,
   });
   assert.equal(firstCompletedSim.ok, true, JSON.stringify(firstCompletedSim));
-});
-
-test('kernel expressions support Rust-parity trim, split, at, contains, starts_with, and ends_with', () => {
-  const ctx = { trigger: { email: '  buyer@shop.test  ', empty: '' } };
-  assert.equal(evaluateKernelExpr('trim(trigger.email)', ctx), 'buyer@shop.test');
-  assert.deepEqual(evaluateKernelExpr('split(trim(trigger.email), "@")', ctx), ['buyer', 'shop.test']);
-  assert.equal(evaluateKernelExpr('len(split(trim(trigger.email), "@"))', ctx), 2);
-  assert.equal(evaluateKernelExpr('at(split(trim(trigger.email), "@"), 0)', ctx), 'buyer');
-  assert.equal(evaluateKernelExpr('at(split(trim(trigger.email), "@"), 1)', ctx), 'shop.test');
-  assert.equal(evaluateKernelExpr('at(split(trim(trigger.email), "@"), -1)', ctx), 'shop.test');
-  assert.equal(evaluateKernelExpr('at(split("no-at", "@"), 1)', ctx), null);
-  assert.equal(evaluateKernelExpr('str(at(split("no-at", "@"), 1))', ctx), '');
-  assert.equal(evaluateKernelExpr('at(null, 0)', ctx), null);
-  assert.equal(evaluateKernelExpr('contains("shop.test", ".")', ctx), true);
-  assert.equal(evaluateKernelExpr('contains("localhost", ".")', ctx), false);
-  assert.equal(evaluateKernelExpr('starts_with(".shop.test", ".")', ctx), true);
-  assert.equal(evaluateKernelExpr('ends_with("shop.test.", ".")', ctx), true);
-  assert.throws(() => evaluateKernelExpr('split("a@b")', ctx));
-  assert.throws(() => evaluateKernelExpr('trim(123)', ctx));
-  assert.throws(() => evaluateKernelExpr('at("not-an-array", 0)', ctx));
 });

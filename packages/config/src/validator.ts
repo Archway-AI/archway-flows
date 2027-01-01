@@ -494,8 +494,6 @@ function isAlwaysNonNullTerm(term: KernelExprTerm): boolean {
     case 'concat':
     case 'unary':
       return true;
-    case 'call':
-      return term.fn !== 'at';
     case 'coalesce':
       return term.args.some(isAlwaysNonNullTerm);
   }
@@ -520,8 +518,6 @@ function isStaticallyNonStringTerm(term: KernelExprTerm): boolean {
     }
     case 'unary':
       return term.fn === 'len' || term.fn === 'int';
-    case 'call':
-      return term.fn !== 'at';
   }
 }
 
@@ -544,9 +540,7 @@ function termGuarantees(term: KernelExprTerm, matcher: (segments: readonly strin
       return sawNonNull;
     }
     case 'unary':
-      return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str' || term.fn === 'trim') && termGuarantees(term.arg, matcher);
-    case 'call':
-      return false;
+      return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str') && termGuarantees(term.arg, matcher);
   }
 }
 
