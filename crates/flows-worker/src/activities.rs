@@ -72,6 +72,7 @@ pub use sandbox::SandboxRunInput;
 pub struct WorkerServices {
     pub worker_threads: Option<usize>,
     pub connect_schema_cache_ttl: Option<Duration>,
+    pub temporal_connect_timeout: Duration,
     pub agent_task_queue: Option<String>,
     pub org_runner_queues: std::collections::BTreeMap<String, String>,
     pub blob_store: Arc<dyn BlobStore>,
@@ -95,6 +96,7 @@ impl Default for WorkerServices {
         Self {
             worker_threads: None,
             connect_schema_cache_ttl: None,
+            temporal_connect_timeout: Duration::ZERO,
             agent_task_queue: None,
             org_runner_queues: Default::default(),
             sandbox: flows_sandbox::WasmSandbox::new(),

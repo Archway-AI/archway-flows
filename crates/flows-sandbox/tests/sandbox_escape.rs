@@ -118,13 +118,25 @@ async fn check_deadline() {
         timeout_ms: HARD_MAX_TIMEOUT_MS,
         ..Default::default()
     };
+    let complete_start = Instant::now();
     let complete = sandbox
         .execute(&wasm, json!(4), limits.clone())
         .await
         .unwrap();
+    let complete_elapsed = complete_start.elapsed();
     assert_eq!(complete.output, json!(4));
     assert!(complete.fuel_consumed > 100_000 && complete.fuel_consumed < HARD_MAX_FUEL);
-    limits.timeout_ms = 1;
+    let complete_ms = complete_elapsed.as_millis() as u64;
+    let timeout_ms = if complete_ms >= 45 {
+        (complete_ms / 3).clamp(15, 40)
+    } else {
+        (complete_ms / 3).max(1)
+    };
+    assert!(
+        complete_elapsed > Duration::from_millis(timeout_ms * 2),
+        "finite computation ({complete_elapsed:?}) must exceed 2x timeout ({timeout_ms}ms)"
+    );
+    limits.timeout_ms = timeout_ms;
     let start = Instant::now();
     let cached_loop = sandbox.execute(&wasm, json!(4), limits);
     tokio::pin!(cached_loop);
@@ -142,7 +154,10 @@ async fn check_deadline() {
     .expect("worker still busy")
     .unwrap();
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_millis(151), "{elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(timeout_ms + 150),
+        "{elapsed:?} (timeout_ms={timeout_ms}, complete_elapsed={complete_elapsed:?})"
+    );
     assert_eq!(sandbox.cache().hits(), 1);
 }
 

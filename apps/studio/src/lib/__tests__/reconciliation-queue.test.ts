@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { DELETE as proxyDelete, GET as proxyGet, POST as proxyPost } from '../../app/api/flows/[...path]/route';
-import { createApiDataSource, FlowsApiClient } from '../api-client';
+import { createApiDataSource, FlowsApiClient, FlowsApiError } from '../api-client';
 import { buildReconciliationQueue } from '../reconciliation-queue';
-import { classifyRunProvenance } from '../run-provenance';
+import { classifyRunProvenance, readRunReconciliationSummary } from '../run-provenance';
 import type { StudioFlow, StudioRun, StudioRunStep } from '../types';
 
 describe('buildReconciliationQueue', () => {
@@ -1963,14 +1963,102 @@ describe('buildReconciliationQueue', () => {
               resolvedItems: [{ ...baseItem, resolved: false, resolution: null }],
             }),
         },
+        {
+          label: 'cross-list contradiction: unresolved capture in items omitted from unresolved_items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: false, resolution: null }],
+              unresolved_items: [],
+              resolved_items: [],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: resolved capture in items omitted from resolved_items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+              unresolved_items: [],
+              resolved_items: [],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: unresolved_items contains issue missing from items',
+          response: () =>
+            wrapSummary({
+              items: [],
+              unresolved_items: [{ ...baseItem, resolved: false, resolution: null }],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: resolved_items contains issue missing from items',
+          response: () =>
+            wrapSummary({
+              items: [],
+              resolved_items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: items marks issue unresolved while resolved_items marks it resolved',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: false, resolution: null }],
+              unresolved_items: [{ ...baseItem, resolved: false, resolution: null }],
+              resolved_items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: items marks issue resolved while unresolved_items marks it unresolved',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+              unresolved_items: [{ ...baseItem, resolved: false, resolution: null }],
+              resolved_items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: camelCase unresolvedItems omits unresolved item from items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: false, resolution: null }],
+              unresolvedItems: [],
+            }),
+        },
+        {
+          label: 'cross-list contradiction: overlapping issue_key in unresolved_items and resolved_items without items',
+          response: () =>
+            wrapSummary({
+              unresolved_items: [{ ...baseItem, resolved: false, resolution: null }],
+              resolved_items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'duplicate issue_key inside items',
+          response: () =>
+            wrapSummary({
+              items: [
+                { ...baseItem, resolved: false, resolution: null },
+                { ...baseItem, resolved: true, resolution: validResolution },
+              ],
+            }),
+        },
       ];
+
+      const expectBadGateway = async (promise: Promise<unknown>, label: string) => {
+        try {
+          await promise;
+          expect.unreachable(`${label}: expected FlowsApiError(502)`);
+        } catch (err) {
+          expect(err, label).toBeInstanceOf(FlowsApiError);
+          expect((err as FlowsApiError).status, label).toBe(502);
+        }
+      };
 
       for (const testCase of rejectedCases) {
         const client = new FlowsApiClient({
           baseUrl: '/api/flows',
           fetch: vi.fn(async () => testCase.response()),
         });
-        await expect(client.listReconciliationRuns(), testCase.label).rejects.toThrow();
+        await expectBadGateway(client.listReconciliationRuns(), testCase.label);
 
         const ds = createApiDataSource(
           new FlowsApiClient({
@@ -1978,8 +2066,49 @@ describe('buildReconciliationQueue', () => {
             fetch: vi.fn(async () => testCase.response()),
           }),
         );
-        await expect(ds.listReconciliationRunsPage!(), testCase.label).rejects.toThrow();
+        await expectBadGateway(ds.listReconciliationRunsPage!(), testCase.label);
       }
+
+      // Verify readRunReconciliationSummary on raw snake_case summary never coerces contradictory items into resolved=true
+      const rawSummary = readRunReconciliationSummary({
+        reconciliation_summary: {
+          items: [
+            { ...baseItem, resolved: false, resolution: validResolution },
+            {
+              ...baseItem,
+              issue_key: 'capture_reconciliation:capture_null_res:2222bbbb3333cccc',
+              step_id: 'capture_null_res',
+              evidence_digest: '2222bbbb3333cccc',
+              resolved: true,
+              resolution: null,
+            },
+            {
+              ...baseItem,
+              issue_key: 'capture_reconciliation:capture_valid:3333cccc4444dddd',
+              step_id: 'capture_valid',
+              evidence_digest: '3333cccc4444dddd',
+              resolved: true,
+              resolution: validResolution,
+            },
+          ],
+        } as unknown as StudioRun['reconciliation_summary'],
+      });
+      expect(rawSummary?.items).toHaveLength(3);
+      expect(rawSummary?.items?.[0]?.resolved).toBe(false);
+      expect(rawSummary?.items?.[0]?.resolution).toBeNull();
+      expect(rawSummary?.items?.[1]?.resolved).toBe(false);
+      expect(rawSummary?.items?.[1]?.resolution).toBeNull();
+      expect(rawSummary?.items?.[2]?.resolved).toBe(true);
+      expect(rawSummary?.items?.[2]?.resolution).toEqual({
+        resolvedAt: '2027-01-01T12:00:00Z',
+        resolvedBy: 'operator',
+        note: null,
+      });
+      expect(rawSummary?.unresolvedItems?.map(item => item.issueKey)).toEqual([
+        baseItem.issue_key,
+        'capture_reconciliation:capture_null_res:2222bbbb3333cccc',
+      ]);
+      expect(rawSummary?.resolved).toBe(false);
 
       // Verify apiRun parser never coerces resolved: false into resolved: true when resolution is present
       const runListDs = createApiDataSource(

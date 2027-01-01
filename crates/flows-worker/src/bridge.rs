@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowCancelOptions,
     WorkflowHandle, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
-    errors::WorkflowStartError,
+    errors::{ClientConnectError, WorkflowStartError},
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::{net::TcpListener, sync::oneshot, task::LocalSet};
@@ -1057,10 +1057,139 @@ pub async fn start_worker_and_bridge(config: WorkerConfig) -> Result<WorkerHandl
     }
 }
 
+const TEMPORAL_CONNECT_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+const TEMPORAL_CONNECT_MIN_ATTEMPT_WINDOW: Duration = Duration::from_millis(50);
+
+fn is_retryable_temporal_connect_error(error: &ClientConnectError) -> bool {
+    use temporalio_client::tonic::Code;
+    match error {
+        ClientConnectError::TonicTransportError(_)
+        | ClientConnectError::DnsResolutionError { .. } => true,
+        ClientConnectError::SystemInfoCallError(status) => matches!(
+            status.code(),
+            Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::Unknown
+                | Code::Aborted
+                | Code::Internal
+                | Code::ResourceExhausted
+        ),
+        _ => false,
+    }
+}
+
+async fn retry_startup_connect<T, E, F, Fut>(
+    timeout: Duration,
+    shutdown: &mut oneshot::Receiver<()>,
+    mut is_retryable: impl FnMut(&E) -> bool,
+    mut attempt_fn: F,
+) -> Result<T, Error>
+where
+    E: std::error::Error + Send + Sync + 'static,
+    F: FnMut(Option<Duration>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
+        let per_attempt_timeout = deadline.map(|d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let connect_future = attempt_fn(per_attempt_timeout);
+        let result = if let Some(d) = deadline {
+            tokio::select! {
+                biased;
+                _ = &mut *shutdown => {
+                    return Err("worker stopped while connecting to Temporal".into());
+                }
+                outcome = tokio::time::timeout_at(d, connect_future) => match outcome {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(format!(
+                            "timed out connecting to Temporal after {}ms",
+                            timeout.as_millis()
+                        )
+                        .into());
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut *shutdown => {
+                    return Err("worker stopped while connecting to Temporal".into());
+                }
+                res = connect_future => res,
+            }
+        };
+        match result {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                let Some(d) = deadline else {
+                    return Err(err.into());
+                };
+                if !is_retryable(&err) {
+                    return Err(err.into());
+                }
+                let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+                let max_delay = remaining.saturating_sub(TEMPORAL_CONNECT_MIN_ATTEMPT_WINDOW);
+                if max_delay.is_zero() {
+                    return Err(err.into());
+                }
+                let backoff = TEMPORAL_CONNECT_BACKOFFS
+                    [(attempt - 1).min(TEMPORAL_CONNECT_BACKOFFS.len() - 1)];
+                let delay = backoff.min(max_delay);
+                tracing::warn!(
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    remaining_ms = remaining.as_millis() as u64,
+                    error = %err,
+                    "Temporal connection failed during startup; retrying"
+                );
+                tokio::select! {
+                    biased;
+                    _ = &mut *shutdown => {
+                        return Err("worker stopped while connecting to Temporal".into());
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn connect_temporal_with_retry(
+    url: Url,
+    timeout: Duration,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> Result<Connection, Error> {
+    retry_startup_connect(
+        timeout,
+        shutdown,
+        is_retryable_temporal_connect_error,
+        move |attempt_timeout| {
+            let options = match attempt_timeout {
+                Some(limit) => ConnectionOptions::new(url.clone())
+                    .connect_timeout(limit)
+                    .build(),
+                None => ConnectionOptions::new(url.clone()).build(),
+            };
+            async move { Connection::connect(options).await }
+        },
+    )
+    .await
+}
+
 async fn run(
     config: WorkerConfig,
     ready: oneshot::Sender<(SocketAddr, Client)>,
-    shutdown: oneshot::Receiver<()>,
+    mut shutdown: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
     if config.bridge_secret.is_empty() || config.internal_secret.is_empty() {
         return Err("missing worker authentication settings".into());
@@ -1097,9 +1226,10 @@ async fn run(
     } else {
         format!("http://{}", config.temporal_address)
     };
+    let url = Url::parse(&address)?;
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let connection =
-        Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
+        connect_temporal_with_retry(url, services.temporal_connect_timeout, &mut shutdown).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
     let ledger_client =
         ActionLedgerClient::from_optional(&config.ledger_url, &config.ledger_token)?;
@@ -1954,6 +2084,116 @@ mod tests {
         assert!(query_count.load(Ordering::Relaxed) >= MAX_CONSECUTIVE_QUERY_ERRORS);
         assert!(t_err.elapsed() >= MIN_QUERY_ERROR_WINDOW);
         assert!(t_err.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_connect_retry_waits_for_delayed_tcp_listener() -> Result<(), Error> {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpStream;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = probe.local_addr()?;
+        drop(probe);
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let listener = TcpListener::bind(addr).await?;
+            let (_stream, _) = listener.accept().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let (_stop, mut shutdown) = oneshot::channel();
+        let stream = retry_startup_connect(
+            Duration::from_secs(2),
+            &mut shutdown,
+            |err: &std::io::Error| err.kind() == ErrorKind::ConnectionRefused,
+            move |_| {
+                attempts_ref.fetch_add(1, Ordering::Relaxed);
+                TcpStream::connect(addr)
+            },
+        )
+        .await?;
+        drop(stream);
+        server.await??;
+        assert!(
+            attempts.load(Ordering::Relaxed) >= 2,
+            "expected at least one ConnectionRefused retry before listener bound"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn temporal_connect_respects_zero_and_bounded_timeout() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::init_crypto_provider();
+        let probe = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = probe.local_addr()?;
+        drop(probe);
+        let url = Url::parse(&format!("http://{addr}"))?;
+
+        let (_stop_zero, mut shutdown_zero) = oneshot::channel();
+        let zero_start = tokio::time::Instant::now();
+        let zero_err = connect_temporal_with_retry(url.clone(), Duration::ZERO, &mut shutdown_zero)
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            zero_err
+                .downcast_ref::<ClientConnectError>()
+                .is_some_and(|e| matches!(e, ClientConnectError::TonicTransportError(_))),
+            "unexpected error: {zero_err}"
+        );
+        assert!(
+            zero_start.elapsed() < Duration::from_secs(1),
+            "Duration::ZERO should fail fast without backoff"
+        );
+
+        let (_stop_bounded, mut shutdown_bounded) = oneshot::channel();
+        let bounded_start = tokio::time::Instant::now();
+        let bounded_err =
+            connect_temporal_with_retry(url, Duration::from_millis(350), &mut shutdown_bounded)
+                .await
+                .expect_err("closed port must fail after deadline");
+        let bounded_elapsed = bounded_start.elapsed();
+        assert!(
+            bounded_err
+                .downcast_ref::<ClientConnectError>()
+                .is_some_and(|e| matches!(e, ClientConnectError::TonicTransportError(_))),
+            "unexpected error: {bounded_err}"
+        );
+        assert!(
+            bounded_elapsed >= Duration::from_millis(180),
+            "expected startup retry backoff before failing, elapsed={bounded_elapsed:?}"
+        );
+        assert!(
+            bounded_elapsed < Duration::from_secs(2),
+            "startup retry exceeded bounded deadline, elapsed={bounded_elapsed:?}"
+        );
+
+        let permanent_attempts = Arc::new(AtomicUsize::new(0));
+        let permanent_attempts_ref = Arc::clone(&permanent_attempts);
+        let (_stop_perm, mut shutdown_perm) = oneshot::channel();
+        let perm_err = retry_startup_connect(
+            Duration::from_secs(2),
+            &mut shutdown_perm,
+            is_retryable_temporal_connect_error,
+            move |_| {
+                permanent_attempts_ref.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err::<(), ClientConnectError>(ClientConnectError::SystemInfoCallError(
+                        temporalio_client::tonic::Status::unauthenticated("bad token"),
+                    ))
+                }
+            },
+        )
+        .await
+        .expect_err("non-retryable error must fail");
+        assert!(perm_err.to_string().contains("bad token"));
+        assert_eq!(permanent_attempts.load(Ordering::Relaxed), 1);
         Ok(())
     }
 }
