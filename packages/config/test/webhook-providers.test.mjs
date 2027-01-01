@@ -51,6 +51,15 @@ test('webhook provider catalog exposes all 17 providers with complete metadata',
   assert.equal(recharge?.signatureHeader, 'X-Recharge-Hmac-Sha256');
   assert.equal(recharge?.eventTypeHeader, 'X-Recharge-Topic');
   assert.equal(recharge?.requiresSecretRef, true);
+  const linear = getWebhookProvider('linear');
+  assert.equal(linear?.samplePayload?.data?.identifier, 'DEMO-101');
+  for (const provider of WEBHOOK_PROVIDERS) {
+    assert.doesNotMatch(
+      JSON.stringify(provider.samplePayload),
+      /\bARC-\d+\b/,
+      `${provider.id} samplePayload must not embed internal ARC-* ticket prefixes`,
+    );
+  }
   assert.equal(isWebhookProviderId('unknown_vendor'), false);
   assert.equal(getWebhookProvider('unknown_vendor'), undefined);
 });

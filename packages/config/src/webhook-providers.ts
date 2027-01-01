@@ -145,7 +145,7 @@ export const WEBHOOK_PROVIDERS: readonly WebhookProviderDescriptor[] = [
     commonEventTypes: ['Issue.create', 'Issue.update', 'Comment.create', 'Project.update', 'Cycle.update'],
     sampleEventType: 'Issue.create',
     setupSummary: 'Verify Linear webhook signing secret with optional webhookTimestamp replay check.',
-    samplePayload: { action: 'create', type: 'Issue', webhookId: 'wh_linear_01', data: { id: 'iss_1', identifier: 'ARC-101', title: 'Investigate checkout latency', priority: 1 } },
+    samplePayload: { action: 'create', type: 'Issue', webhookId: 'wh_linear_01', data: { id: 'iss_1', identifier: 'DEMO-101', title: 'Investigate checkout latency', priority: 1 } },
   },
   {
     id: 'gorgias',

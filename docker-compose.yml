@@ -8,7 +8,7 @@ services:
     ports:
       - "127.0.0.1:5439:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U flows_admin -d archway_flows_dev"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U flows_admin -d archway_flows_dev"]
       interval: 2s
       timeout: 3s
       retries: 15
