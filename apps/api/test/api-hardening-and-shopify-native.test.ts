@@ -13,11 +13,14 @@ import {
   type ShopifyRecipe,
 } from '@archwayai/flows-extensions';
 import {
+  DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES,
+  DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS,
   SHOPIFY_ADMIN_API_VERSION,
   TenantRateLimiter,
   VENDOR_WEBHOOK_VENDORS,
   VendorWebhookError,
   classifySimulationStepExecutionKind,
+  createApiBoundedCodeEvaluator,
   createApp,
   createIngressOnlyRateLimiters,
   createStaticTokenAuthResolver,
@@ -2202,6 +2205,7 @@ test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, supp
       suppressed: number;
       skipped: number;
       executed_external_writes: number;
+      inconclusive: string[];
     };
   };
 
@@ -2233,9 +2237,10 @@ test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, supp
     suppressed: 1,
     skipped: 2,
     executed_external_writes: 0,
+    inconclusive: [],
   });
 
-  // Prefers PR #90 result.provenanceSummary and entry.executionKind when provided
+  // Prefers PR #90 result.provenanceSummary (including inconclusive) and entry.executionKind when provided
   const pr90Style = enrichSimulationResponse({
     ok: true,
     dryRun: true as const,
@@ -2253,6 +2258,7 @@ test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, supp
       suppressed: 0,
       skipped: 0,
       executedExternalWrites: 0,
+      inconclusive: ['branch_from_pr90'],
     },
   });
   assert.equal(pr90Style.steps[0]?.execution_kind, 'executed');
@@ -2264,6 +2270,38 @@ test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, supp
     suppressed: 0,
     skipped: 0,
     executed_external_writes: 0,
+    inconclusive: ['branch_from_pr90'],
+  });
+
+  // Also preserves PR #90 string-array provenanceSummary.inconclusive while deriving counts from steps
+  const pr90ArraySummary = enrichSimulationResponse({
+    ok: true,
+    dryRun: true as const,
+    executedExternalWrites: 0 as const,
+    executedReadOnlyHooks: 0,
+    finalStatus: 'succeeded' as const,
+    steps: [
+      { nodeId: 'tool_stub', type: 'connect_tool', status: 'succeeded' as const, usedPinData: false, executionKind: 'suppressed' as const },
+      { nodeId: 'branch_guard', type: 'branch', status: 'succeeded' as const, usedPinData: false, executionKind: 'executed' as const },
+    ],
+    provenanceSummary: {
+      executed: ['branch_guard'],
+      simulated: [],
+      pinned: [],
+      suppressed: ['tool_stub'],
+      skipped: [],
+      executedExternalWrites: 0,
+      inconclusive: ['branch_guard'],
+    },
+  });
+  assert.deepEqual(pr90ArraySummary.provenance_summary, {
+    executed: 1,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 1,
+    skipped: 0,
+    executed_external_writes: 0,
+    inconclusive: ['branch_guard'],
   });
 
   // Derives cleanly from result.trace as well when running against trace-shaped payloads
@@ -2291,9 +2329,583 @@ test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, supp
     suppressed: 1,
     skipped: 1,
     executed_external_writes: 0,
+    inconclusive: [],
   });
   assert.equal(
     classifySimulationStepExecutionKind({ nodeId: 'failed_step', type: 'stop_and_error', status: 'failed', usedPinData: false, error: 'STOP_AND_ERROR' }),
     'executed',
+  );
+});
+
+test('POST /v1/flows/:slug/simulate evaluates deterministic JS code nodes so $785 VIP order routes to VIP branch with empty inconclusive', async () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyAddTag = top25.find(t => t.name === 'shopify_add_order_tag');
+  assert.ok(shopifyAddTag, 'shopify_add_order_tag descriptor must exist');
+
+  // Reproduces Astra 6.3 v2 VIP order repro: Shopify Flow generated JS code parser + branch -> VIP vs Standard
+  const vipOrderFlowDef = {
+    schema: SCHEMA,
+    slug: 'shopify-vip-order-repro',
+    title: 'Shopify VIP Order Routing ($500+)',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'order_created', type: 'manual' },
+    nodes: [
+      {
+        id: 'parse_order_fields',
+        type: 'code',
+        language: 'javascript',
+        sideEffects: 'none',
+        input: { m0: { $expr: 'trigger.total_price' }, t0: { $expr: 'trigger.tags' } },
+        code: [
+          'export default function run(input) {',
+          '  const parse = raw => (typeof raw === "number" && Number.isFinite(raw) ? raw : typeof raw === "string" && /^-?\\d+(?:\\.\\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : null);',
+          '  const split = raw => (Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : []).map(tag => String(tag).trim().toLowerCase()).filter(Boolean);',
+          '  const values = {};',
+          '  const lists = {};',
+          '  for (const key of Object.keys(input)) {',
+          '    if (key.startsWith("t")) lists[key] = split(input[key]);',
+          '    else { const n = parse(input[key]); values[key] = n; values[`ok_${key}`] = n !== null; }',
+          '  }',
+          '  return { values, lists, is_vip: values.m0 !== null && values.m0 >= 500 };',
+          '}',
+        ].join('\n'),
+      },
+      {
+        id: 'check_vip_tier',
+        type: 'branch',
+        condition: {
+          op: 'and',
+          children: [
+            { op: 'eq', path: 'steps.parse_order_fields.output.values.ok_m0', value: true },
+            { op: 'gte', path: 'steps.parse_order_fields.output.values.m0', value: 500 },
+          ],
+        },
+      },
+      {
+        id: 'tag_vip',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.order_id' }, tag: 'vip' },
+      },
+      {
+        id: 'tag_standard',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.order_id' }, tag: 'standard' },
+      },
+    ],
+    edges: [
+      { from: 'order_created', port: 'out', to: 'parse_order_fields' },
+      { from: 'parse_order_fields', port: 'out', to: 'check_vip_tier' },
+      { from: 'check_vip_tier', port: 'true', to: 'tag_vip' },
+      { from: 'check_vip_tier', port: 'false', to: 'tag_standard' },
+    ],
+  };
+
+  const flowDefsBySlug = new Map<string, Json>([
+    ['shopify-vip-order-repro', vipOrderFlowDef],
+    [
+      'code-formats-repro',
+      {
+        schema: SCHEMA,
+        slug: 'code-formats-repro',
+        title: 'All JS code node entry conventions',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          {
+            id: 'fn_run_step',
+            type: 'code',
+            language: 'javascript',
+            sideEffects: 'none',
+            input: { amount: { $expr: 'trigger.amount' } },
+            code: 'function run(input) { return { doubled: input.amount * 2 }; }',
+          },
+          {
+            id: 'cjs_exports_step',
+            type: 'code',
+            language: 'javascript',
+            sideEffects: 'none',
+            input: { doubled: { $expr: 'steps.fn_run_step.output.doubled' } },
+            code: 'module.exports = (input) => ({ plusTen: input.doubled + 10 });',
+          },
+          {
+            id: 'top_return_step',
+            type: 'code',
+            language: 'javascript',
+            sideEffects: 'none',
+            input: { total: { $expr: 'steps.cjs_exports_step.output.plusTen' } },
+            code: 'const tier = input.total >= 500 ? "vip" : "standard"; return { tier, total: input.total };',
+          },
+          {
+            id: 'route_tier',
+            type: 'branch',
+            condition: { op: 'eq', path: 'steps.top_return_step.output.tier', value: 'vip' },
+          },
+          { id: 'vip_done', type: 'noop' },
+          { id: 'standard_done', type: 'noop' },
+        ],
+        edges: [
+          { from: 'start', port: 'out', to: 'fn_run_step' },
+          { from: 'fn_run_step', port: 'out', to: 'cjs_exports_step' },
+          { from: 'cjs_exports_step', port: 'out', to: 'top_return_step' },
+          { from: 'top_return_step', port: 'out', to: 'route_tier' },
+          { from: 'route_tier', port: 'true', to: 'vip_done' },
+          { from: 'route_tier', port: 'false', to: 'standard_done' },
+        ],
+      },
+    ],
+  ]);
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          const slug = String(params?.[0] ?? '');
+          const def = flowDefsBySlug.get(slug);
+          return def ? { rows: [{ id: `flow_${slug}`, definition_json: def }] } : { rows: [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_vip_sim', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-vip-sim-00000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  // 1. $785 VIP order -> code executes real JS, VIP branch runs (NOT Standard), inconclusive is []
+  const vipRes = await app.request('/v1/flows/shopify-vip-order-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      triggerPayload: { order_id: 'ord_785', total_price: '785.00', tags: 'repeat, high-ltv' },
+    }),
+  });
+  assert.equal(vipRes.status, 200, await vipRes.clone().text());
+  const vipBody = (await vipRes.json()) as Json;
+  assert.equal(vipBody.ok, true);
+  assert.equal(vipBody.finalStatus, 'succeeded');
+  assert.equal(vipBody.executedExternalWrites, 0);
+
+  const vipSteps = new Map<string, Json>(vipBody.steps.map((s: Json) => [s.nodeId, s]));
+  assert.equal(vipSteps.get('parse_order_fields')?.execution_kind, 'executed');
+  assert.equal(vipSteps.get('parse_order_fields')?.usedPinData, false);
+  assert.deepEqual(vipSteps.get('parse_order_fields')?.output, {
+    values: { m0: 785, ok_m0: true },
+    lists: { t0: ['repeat', 'high-ltv'] },
+    is_vip: true,
+  });
+  assert.equal(vipSteps.get('check_vip_tier')?.execution_kind, 'executed');
+  assert.deepEqual(vipSteps.get('check_vip_tier')?.output, { result: true });
+  assert.ok(vipSteps.has('tag_vip'), 'VIP branch must execute for $785 order');
+  assert.equal(vipSteps.get('tag_vip')?.execution_kind, 'suppressed');
+  assert.equal(vipSteps.has('tag_standard'), false, 'Standard branch must NOT run for $785 VIP order');
+  assert.deepEqual(vipBody.provenance_summary, {
+    executed: 2,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 1,
+    skipped: 0,
+    executed_external_writes: 0,
+    inconclusive: [],
+  });
+
+  // 2. $120 Standard order -> Standard branch runs (NOT VIP), inconclusive is []
+  const stdRes = await app.request('/v1/flows/shopify-vip-order-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      triggerPayload: { order_id: 'ord_120', total_price: '120.00', tags: '' },
+    }),
+  });
+  assert.equal(stdRes.status, 200, await stdRes.clone().text());
+  const stdBody = (await stdRes.json()) as Json;
+  const stdSteps = new Map<string, Json>(stdBody.steps.map((s: Json) => [s.nodeId, s]));
+  assert.equal(stdSteps.get('parse_order_fields')?.execution_kind, 'executed');
+  assert.equal(stdSteps.has('tag_standard'), true, 'Standard branch must execute for $120 order');
+  assert.equal(stdSteps.has('tag_vip'), false, 'VIP branch must NOT execute for $120 order');
+  assert.deepEqual(stdBody.provenance_summary.inconclusive, []);
+
+  // 3. Chained function run(input) -> module.exports -> top-level return -> branch
+  const chainRes = await app.request('/v1/flows/code-formats-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ triggerPayload: { amount: 300 } }),
+  });
+  assert.equal(chainRes.status, 200, await chainRes.clone().text());
+  const chainBody = (await chainRes.json()) as Json;
+  const chainSteps = new Map<string, Json>(chainBody.steps.map((s: Json) => [s.nodeId, s]));
+  assert.equal(chainSteps.get('fn_run_step')?.execution_kind, 'executed');
+  assert.deepEqual(chainSteps.get('fn_run_step')?.output, { doubled: 600 });
+  assert.equal(chainSteps.get('cjs_exports_step')?.execution_kind, 'executed');
+  assert.deepEqual(chainSteps.get('cjs_exports_step')?.output, { plusTen: 610 });
+  assert.equal(chainSteps.get('top_return_step')?.execution_kind, 'executed');
+  assert.deepEqual(chainSteps.get('top_return_step')?.output, { tier: 'vip', total: 610 });
+  assert.ok(chainSteps.has('vip_done'));
+  assert.equal(chainSteps.has('standard_done'), false);
+  assert.deepEqual(chainBody.provenance_summary.inconclusive, []);
+
+  // 4. Custom deps.codeEvaluator override is respected when explicitly supplied
+  const customCalls: Array<{ nodeId: unknown; input: unknown }> = [];
+  const customApp = createApp({
+    pool: mockPool,
+    codeEvaluator: (node, input) => {
+      customCalls.push({ nodeId: node.id, input });
+      return { values: { m0: 999, ok_m0: true }, lists: { t0: [] }, is_vip: true };
+    },
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_vip_sim', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-vip-sim-00000002',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+  const overrideRes = await customApp.request('/v1/flows/shopify-vip-order-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ triggerPayload: { order_id: 'ord_1', total_price: '10.00', tags: '' } }),
+  });
+  assert.equal(overrideRes.status, 200);
+  const overrideBody = (await overrideRes.json()) as Json;
+  assert.equal(customCalls.length, 1);
+  assert.equal(customCalls[0]?.nodeId, 'parse_order_fields');
+  assert.ok(overrideBody.steps.some((s: Json) => s.nodeId === 'tag_vip'));
+  assert.deepEqual(overrideBody.provenance_summary.inconclusive, []);
+});
+
+test('POST /v1/flows/:slug/simulate marks branches and switches depending on stubbed connect_tool steps as inconclusive', async () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  const shopifyAddTag = top25.find(t => t.name === 'shopify_add_order_tag');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+  assert.ok(shopifyAddTag, 'shopify_add_order_tag descriptor must exist');
+
+  const flowDef = {
+    schema: SCHEMA,
+    slug: 'inconclusive-branch-repro',
+    title: 'Branch reading from stubbed connect_tool',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'fetch_order_tool',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash: shopifyGetOrder.schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.order_id' } },
+      },
+      {
+        id: 'check_trigger_only',
+        type: 'branch',
+        condition: { op: 'gte', path: 'trigger.total_cents', value: 50000 },
+      },
+      {
+        id: 'check_stubbed_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.fetch_order_tool.output.tier', value: 'vip' },
+      },
+      {
+        id: 'shape_from_stub',
+        type: 'transform',
+        fields: {
+          sla: { $expr: 'steps.fetch_order_tool.output.sla' },
+        },
+      },
+      {
+        id: 'switch_sla_transitive',
+        type: 'switch',
+        cases: [
+          { port: 'priority', condition: { op: 'eq', path: 'steps.shape_from_stub.output.sla', value: 'priority' } },
+        ],
+      },
+      {
+        id: 'tag_priority',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.order_id' }, tag: 'priority' },
+      },
+      { id: 'done_default', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'fetch_order_tool' },
+      { from: 'fetch_order_tool', port: 'out', to: 'check_trigger_only' },
+      { from: 'check_trigger_only', port: 'true', to: 'check_stubbed_vip' },
+      { from: 'check_trigger_only', port: 'false', to: 'done_default' },
+      { from: 'check_stubbed_vip', port: 'true', to: 'shape_from_stub' },
+      { from: 'check_stubbed_vip', port: 'false', to: 'shape_from_stub' },
+      { from: 'shape_from_stub', port: 'out', to: 'switch_sla_transitive' },
+      { from: 'switch_sla_transitive', port: 'priority', to: 'tag_priority' },
+      { from: 'switch_sla_transitive', port: 'default', to: 'done_default' },
+    ],
+  };
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          return { rows: [{ id: 'flow_inc_1', definition_json: flowDef }] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_inc', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-inc-test-0000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  // 1. Unpinned connect_tool stub -> direct branch AND transitive switch are listed in provenance_summary.inconclusive; trigger-only branch is NOT
+  const stubbedRes = await app.request('/v1/flows/inconclusive-branch-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ triggerPayload: { order_id: 'ord_785', total_cents: 78500 } }),
+  });
+  assert.equal(stubbedRes.status, 200, await stubbedRes.clone().text());
+  const stubbedBody = (await stubbedRes.json()) as Json;
+  assert.equal(stubbedBody.ok, true);
+  assert.deepEqual(stubbedBody.provenance_summary.inconclusive, ['check_stubbed_vip', 'switch_sla_transitive']);
+
+  // 2. Pinning the upstream connect_tool clears inconclusive completely and routes down the priority branch
+  const pinnedRes = await app.request('/v1/flows/inconclusive-branch-repro/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      triggerPayload: { order_id: 'ord_785', total_cents: 78500 },
+      pinData: { fetch_order_tool: { tier: 'vip', sla: 'priority' } },
+    }),
+  });
+  assert.equal(pinnedRes.status, 200, await pinnedRes.clone().text());
+  const pinnedBody = (await pinnedRes.json()) as Json;
+  assert.equal(pinnedBody.ok, true);
+  assert.deepEqual(pinnedBody.provenance_summary.inconclusive, []);
+  assert.ok(pinnedBody.steps.some((s: Json) => s.nodeId === 'tag_priority'));
+});
+
+test('POST /v1/flows/:slug/simulate times out runaway while(true){} code nodes safely within 150ms and enforces node:vm sandbox caps', async () => {
+  assert.equal(DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS, 150);
+  assert.equal(DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES, 256 * 1024);
+
+  const runawayFlowDef = {
+    schema: SCHEMA,
+    slug: 'runaway-code-loop',
+    title: 'Runaway infinite loop code node',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'infinite_loop',
+        type: 'code',
+        language: 'javascript',
+        sideEffects: 'none',
+        input: { $expr: 'trigger' },
+        code: 'export default function run() { while (true) {} }',
+      },
+      { id: 'after_loop_noop', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'infinite_loop' },
+      { from: 'infinite_loop', port: 'out', to: 'after_loop_noop' },
+    ],
+  };
+
+  const healthyFlowDef = {
+    schema: SCHEMA,
+    slug: 'healthy-after-timeout',
+    title: 'Healthy code node after timeout',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'ok_code',
+        type: 'code',
+        language: 'javascript',
+        sideEffects: 'none',
+        input: { amount: { $expr: 'trigger.amount' } },
+        code: 'export default function run(input) { return { ok: true, amount: input.amount }; }',
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'ok_code' }],
+  };
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          const slug = String(params?.[0] ?? '');
+          if (slug === 'runaway-code-loop') return { rows: [{ id: 'flow_loop', definition_json: runawayFlowDef }] };
+          if (slug === 'healthy-after-timeout') return { rows: [{ id: 'flow_ok', definition_json: healthyFlowDef }] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_timeout', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-timeout-00000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  // 1. Runaway while(true){} times out safely around 150ms and fails closed without crashing the API
+  const startedAt = Date.now();
+  const timeoutRes = await app.request('/v1/flows/runaway-code-loop/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ triggerPayload: { ok: true } }),
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(timeoutRes.status, 200, await timeoutRes.clone().text());
+  const timeoutBody = (await timeoutRes.json()) as Json;
+  assert.equal(timeoutBody.ok, false);
+  assert.equal(timeoutBody.finalStatus, 'failed');
+  assert.equal(timeoutBody.error, 'CODE_EVALUATION_TIMEOUT');
+  assert.equal(timeoutBody.steps.length, 1);
+  assert.equal(timeoutBody.steps[0]?.nodeId, 'infinite_loop');
+  assert.equal(timeoutBody.steps[0]?.status, 'failed');
+  assert.equal(timeoutBody.steps[0]?.error, 'CODE_EVALUATION_TIMEOUT');
+  assert.ok(elapsedMs >= 100 && elapsedMs < 2_000, `expected bounded timeout near 150ms, got ${elapsedMs}ms`);
+
+  // 2. API remains healthy immediately after timeout
+  const healthyRes = await app.request('/v1/flows/healthy-after-timeout/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ triggerPayload: { amount: 42 } }),
+  });
+  assert.equal(healthyRes.status, 200);
+  const healthyBody = (await healthyRes.json()) as Json;
+  assert.equal(healthyBody.ok, true);
+  assert.deepEqual(healthyBody.steps[0]?.output, { ok: true, amount: 42 });
+
+  // 3. Direct bounded evaluator isolation, frozen cloned input, and 256 KiB JSON output cap
+  const evaluator = createApiBoundedCodeEvaluator();
+
+  const globalsProbe = await evaluator(
+    {
+      id: 'probe',
+      type: 'code',
+      language: 'javascript',
+      code: [
+        'export default function run() {',
+        '  return {',
+        '    process: typeof process,',
+        '    require: typeof require,',
+        '    globalThis: typeof globalThis,',
+        '    fetch: typeof fetch,',
+        '    Buffer: typeof Buffer,',
+        '    eval: typeof eval,',
+        '    WebAssembly: typeof WebAssembly,',
+        '  };',
+        '}',
+      ].join('\n'),
+    },
+    {},
+  );
+  assert.deepEqual(globalsProbe, {
+    process: 'undefined',
+    require: 'undefined',
+    globalThis: 'undefined',
+    fetch: 'undefined',
+    Buffer: 'undefined',
+    eval: 'undefined',
+    WebAssembly: 'undefined',
+  });
+
+  // Code generation from strings and Function constructor escape are blocked
+  for (const escapeCode of [
+    'export default function run() { return ({}).constructor.constructor("return 1")(); }',
+    'export default function run() { return Function("return 1")(); }',
+    'import fs from "node:fs"; export default function run() { return {}; }',
+  ]) {
+    assert.throws(() => evaluator({ id: 'esc', type: 'code', language: 'javascript', code: escapeCode }, {}));
+  }
+
+  // Input is deeply frozen and cloned so mutation fails closed and never touches host object
+  const hostInput = { nested: { total: 785 } };
+  assert.throws(
+    () =>
+      evaluator(
+        {
+          id: 'mutate',
+          type: 'code',
+          language: 'javascript',
+          code: 'export default function run(input) { input.nested.total = 0; return input; }',
+        },
+        hostInput,
+      ),
+    /CODE_RUNTIME_ERROR/,
+  );
+  assert.equal(hostInput.nested.total, 785);
+
+  // 256 KiB JSON output cap fails closed cleanly
+  assert.throws(
+    () =>
+      evaluator(
+        {
+          id: 'huge',
+          type: 'code',
+          language: 'javascript',
+          code: 'export default function run() { return { blob: "a".repeat(270000) }; }',
+        },
+        {},
+      ),
+    /CODE_OUTPUT_TOO_LARGE/,
+  );
+
+  // Unbalanced closing brace cannot escape wrapper scope
+  assert.throws(
+    () =>
+      evaluator(
+        {
+          id: 'breakout',
+          type: 'code',
+          language: 'javascript',
+          code: '})()); return "pwned"; (function () {',
+        },
+        {},
+      ),
+    /CODE_COMPILATION_FAILED/,
   );
 });
