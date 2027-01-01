@@ -16,7 +16,12 @@ import { buildActionLedgerUrl, FlowsApiError, ReplayConflictError } from '../../
 import { StepIcon, classifyFlowStep } from '../../components/FlowNodeCard';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
-import { buildReconciliationQueue, type ReconciliationCategory } from '../../lib/reconciliation-queue';
+import {
+  buildReconciliationQueue,
+  type ReconciliationCategory,
+  type ReconciliationDiscoveryState,
+  type ReconciliationItem,
+} from '../../lib/reconciliation-queue';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { classifyDryRunStepProvenance } from '../../lib/test-results';
@@ -33,7 +38,12 @@ import {
   UNKNOWN_PROVENANCE_EXPLANATION,
 } from '../../lib/run-provenance';
 import { useStudioDataSource } from '../../lib/studio-session';
-import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
+import type {
+  StudioDataSource,
+  StudioReconciliationPage,
+  StudioRun,
+  StudioRunStep,
+} from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
 
 ensureBrowserBuffer();
@@ -75,20 +85,65 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const linkedFailure = linked.state === 'ready' && linked.data && runState(linked.data).filter === 'failed';
   const filter = runState({ status: search.get('status') ?? (linkedFailure ? 'failed' : '') }).filter;
   const [resource, retry] = useResource(useCallback(() => loadRuns(dataSource, flow, filter), [dataSource, flow, filter]));
+  const supportsServerDiscovery = Boolean(
+    dataSource.listReconciliationRunsPage || dataSource.listReconciliationRuns,
+  );
   const [reconciliationResource, retryReconciliation] = useResource(
-    useCallback(async () => {
-      if (!dataSource.listReconciliationRuns) return undefined;
-      try {
-        return await dataSource.listReconciliationRuns({
+    useCallback(async (): Promise<StudioReconciliationPage | undefined> => {
+      if (dataSource.listReconciliationRunsPage) {
+        return await dataSource.listReconciliationRunsPage({
+          ...(flow ? { flow } : {}),
+          limit: 200,
+          priority: 'financial',
+        });
+      }
+      if (dataSource.listReconciliationRuns) {
+        const runs = await dataSource.listReconciliationRuns({
           ...(flow ? { flow } : {}),
           limit: 200,
         });
-      } catch {
-        return undefined;
+        return {
+          runs,
+          hasMore: false,
+          scanTruncated: false,
+          nextCursor: null,
+          priority: 'financial',
+        };
       }
+      return undefined;
     }, [dataSource, flow]),
   );
+  const [extraReconciliationState, setExtraReconciliationState] = useState<{
+    readonly basePage: StudioReconciliationPage | undefined;
+    readonly runs: readonly StudioRun[];
+    readonly hasMore: boolean;
+    readonly scanTruncated: boolean;
+    readonly nextCursor: string | null;
+    readonly error: string | null;
+  }>({
+    basePage: undefined,
+    runs: [],
+    hasMore: false,
+    scanTruncated: false,
+    nextCursor: null,
+    error: null,
+  });
+  const [loadingMoreReconciliation, setLoadingMoreReconciliation] = useState(false);
+  const baseReconciliationPage =
+    reconciliationResource.state === 'ready' ? reconciliationResource.data : undefined;
+  const activeExtraReconciliation =
+    extraReconciliationState.basePage === baseReconciliationPage
+      ? extraReconciliationState
+      : null;
   const refreshAll = useCallback(() => {
+    setExtraReconciliationState({
+      basePage: undefined,
+      runs: [],
+      hasMore: false,
+      scanTruncated: false,
+      nextCursor: null,
+      error: null,
+    });
     retry();
     retryReconciliation();
   }, [retry, retryReconciliation]);
@@ -109,7 +164,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
   const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
-  const [resolvingRunId, setResolvingRunId] = useState<string | null>(null);
+  const [resolvingItemKey, setResolvingItemKey] = useState<string | null>(null);
   const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
   const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
@@ -186,13 +241,104 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
     [wanted, automations, query],
   );
   const matchedBySearch = useMemo(() => loaded?.filter(matchesQuery), [loaded, matchesQuery]);
-  const serverReconciliationRuns = useMemo(
-    () =>
-      reconciliationResource.state === 'ready' && reconciliationResource.data
-        ? reconciliationResource.data
-        : [],
-    [reconciliationResource],
-  );
+  const serverReconciliationRuns = useMemo(() => {
+    const baseRuns = baseReconciliationPage?.runs ?? [];
+    const extraRuns = activeExtraReconciliation?.runs ?? [];
+    if (extraRuns.length === 0) return baseRuns;
+    const byId = new Map<string, StudioRun>();
+    for (const run of baseRuns) byId.set(run.id, run);
+    for (const run of extraRuns) {
+      if (!byId.has(run.id)) byId.set(run.id, run);
+    }
+    return [...byId.values()];
+  }, [baseReconciliationPage, activeExtraReconciliation]);
+
+  const reconciliationHasMore = activeExtraReconciliation
+    ? activeExtraReconciliation.hasMore
+    : baseReconciliationPage?.hasMore === true;
+  const reconciliationScanTruncated = activeExtraReconciliation
+    ? activeExtraReconciliation.scanTruncated
+    : baseReconciliationPage?.scanTruncated === true;
+  const reconciliationNextCursor = activeExtraReconciliation
+    ? activeExtraReconciliation.nextCursor
+    : baseReconciliationPage?.nextCursor ?? null;
+
+  const discoveryState: ReconciliationDiscoveryState = useMemo(() => {
+    if (!supportsServerDiscovery) {
+      return resource.state === 'loading' && !last ? 'loading' : 'ready';
+    }
+    if (reconciliationResource.state === 'loading') return 'loading';
+    if (reconciliationResource.state === 'error' || activeExtraReconciliation?.error) {
+      return 'unavailable';
+    }
+    if (reconciliationHasMore || reconciliationScanTruncated) return 'partial';
+    return 'ready';
+  }, [
+    supportsServerDiscovery,
+    resource.state,
+    last,
+    reconciliationResource.state,
+    activeExtraReconciliation,
+    reconciliationHasMore,
+    reconciliationScanTruncated,
+  ]);
+
+  const discoveryError = useMemo(() => {
+    if (reconciliationResource.state === 'error') {
+      return reconciliationResource.message || 'Unable to load server-side reconciliation discovery.';
+    }
+    if (activeExtraReconciliation?.error) return activeExtraReconciliation.error;
+    return null;
+  }, [reconciliationResource, activeExtraReconciliation]);
+
+  const handleLoadMoreReconciliation = useCallback(async () => {
+    if (!dataSource.listReconciliationRunsPage || !reconciliationNextCursor || loadingMoreReconciliation) {
+      return;
+    }
+    setLoadingMoreReconciliation(true);
+    try {
+      const nextPage = await dataSource.listReconciliationRunsPage({
+        ...(flow ? { flow } : {}),
+        limit: 200,
+        priority: baseReconciliationPage?.priority ?? 'financial',
+        cursor: reconciliationNextCursor,
+      });
+      setExtraReconciliationState(prev => {
+        const priorRuns = prev.basePage === baseReconciliationPage ? prev.runs : [];
+        return {
+          basePage: baseReconciliationPage,
+          runs: [...priorRuns, ...nextPage.runs],
+          hasMore: nextPage.hasMore,
+          scanTruncated: nextPage.scanTruncated,
+          nextCursor: nextPage.nextCursor,
+          error: null,
+        };
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to load additional unresolved runs.';
+      setExtraReconciliationState(prev => ({
+        basePage: baseReconciliationPage,
+        runs: prev.basePage === baseReconciliationPage ? prev.runs : [],
+        hasMore: reconciliationHasMore,
+        scanTruncated: reconciliationScanTruncated,
+        nextCursor: reconciliationNextCursor,
+        error: message,
+      }));
+    } finally {
+      setLoadingMoreReconciliation(false);
+    }
+  }, [
+    dataSource,
+    flow,
+    baseReconciliationPage,
+    reconciliationNextCursor,
+    reconciliationHasMore,
+    reconciliationScanTruncated,
+    loadingMoreReconciliation,
+  ]);
   const queueRuns = useMemo(() => {
     const byId = new Map<string, StudioRun>();
     for (const run of matchedBySearch ?? []) {
@@ -224,8 +370,22 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         stepsByRunId: loadedStepsByRunId,
         flowTitles: titles,
         loading: resource.state === 'loading' && !last,
+        discoveryState,
+        discoveryError,
+        hasMore: reconciliationHasMore,
+        scanTruncated: reconciliationScanTruncated,
       }),
-    [queueRuns, loadedStepsByRunId, titles, resource.state, last],
+    [
+      queueRuns,
+      loadedStepsByRunId,
+      titles,
+      resource.state,
+      last,
+      discoveryState,
+      discoveryError,
+      reconciliationHasMore,
+      reconciliationScanTruncated,
+    ],
   );
   const activeQueueCategory =
     queueCategory && reconciliationQueue.counts[queueCategory] > 0 ? queueCategory : null;
@@ -275,17 +435,20 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   }
 
   async function resolveReconciliationItem(
-    item: { readonly runId: string; readonly focusStepId?: string; readonly category: ReconciliationCategory },
+    item: ReconciliationItem,
     note?: string,
   ): Promise<boolean> {
-    if (!dataSource.resolveReconciliation || resolvingRunId) return false;
-    setResolvingRunId(item.runId);
+    if (!dataSource.resolveReconciliation || resolvingItemKey) return false;
+    const itemKey = item.issueKey ?? item.id;
+    setResolvingItemKey(itemKey);
     setProblem('');
     try {
+      const targetStepId = item.stepId ?? item.focusStepId;
       await dataSource.resolveReconciliation(item.runId, {
         ...(note ? { note } : {}),
-        ...(item.focusStepId ? { stepId: item.focusStepId } : {}),
+        ...(targetStepId ? { stepId: targetStepId } : {}),
         category: item.category,
+        ...(item.evidenceDigest ? { evidenceDigest: item.evidenceDigest } : {}),
       });
       setNotice('Run marked reconciled.');
       refreshAll();
@@ -294,7 +457,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       setNotice(reason instanceof Error ? reason.message : 'Unable to mark run reconciled.');
       return false;
     } finally {
-      setResolvingRunId(null);
+      setResolvingItemKey(null);
     }
   }
 
@@ -403,7 +566,28 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
               ? (item, note) => resolveReconciliationItem(item, note)
               : undefined
           }
-          resolvingRunId={resolvingRunId}
+          resolvingItemKey={resolvingItemKey}
+          onRetryDiscovery={
+            supportsServerDiscovery
+              ? () => {
+                  setExtraReconciliationState({
+                    basePage: undefined,
+                    runs: [],
+                    hasMore: false,
+                    scanTruncated: false,
+                    nextCursor: null,
+                    error: null,
+                  });
+                  retryReconciliation();
+                }
+              : undefined
+          }
+          onLoadMore={
+            reconciliationNextCursor && dataSource.listReconciliationRunsPage
+              ? handleLoadMoreReconciliation
+              : undefined
+          }
+          loadingMore={loadingMoreReconciliation}
         />
       )}
 
@@ -722,7 +906,7 @@ function RunDetail({
                 note: run.reconciliationSummary.resolutionNote ?? null,
               }
             : null);
-        const provenance = classifyRunProvenance(run, steps, snapshot.version?.definition ?? null);
+        const provenance = classifyRunProvenance(run, rows, snapshot.version?.definition ?? null);
         const runFullySimulated = provenance.mode === 'fully_simulated';
         const runMixedProvenance = provenance.mode === 'mixed';
         const runUnknownProvenance =

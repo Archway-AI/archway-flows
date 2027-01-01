@@ -58,7 +58,10 @@ export interface ValidationSummary {
   globalFindings: FlowValidationFinding[];
 }
 export type StudioRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'waiting_approval' | 'cancelled' | 'skipped' | string;
+export type PersistedStepProvenance = 'simulated' | 'live' | 'unattested' | 'internal';
+
 export interface StudioRunStep {
+  id?: string;
   nodeId: string;
   attempt?: number;
   flowVersionId?: string;
@@ -68,6 +71,7 @@ export interface StudioRunStep {
   skippedWrite?: boolean;
   paused?: boolean;
   simulated?: boolean;
+  provenance?: PersistedStepProvenance;
   outputTruncated?: boolean;
   outputCleared?: boolean;
   outputBlobRef?: string;
@@ -96,12 +100,40 @@ export interface StudioLastRun {
 }
 export type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
 
+export type ReconciliationPriority = 'financial' | 'recent';
+
+export interface StudioRunReconciliationItemResolution {
+  readonly resolvedAt: string;
+  readonly resolvedBy: string;
+  readonly note: string | null;
+}
+
+export interface StudioRunReconciliationIssueItem {
+  readonly issueKey: string;
+  readonly category: string;
+  readonly stepId: string;
+  readonly nodeId: string | null;
+  readonly stepRecordId: string | null;
+  readonly ledgerActionId: string | null;
+  readonly evidenceDigest: string;
+  readonly detailKind?: string | null;
+  readonly settlementStatus?: string | null;
+  readonly receiptId?: string | null;
+  readonly toolName?: string | null;
+  readonly errorSummary?: string | null;
+  readonly resolved: boolean;
+  readonly resolution: StudioRunReconciliationItemResolution | null;
+}
+
 export interface StudioRunReconciliationResolution {
+  readonly issueKey?: string | null;
+  readonly evidenceDigest?: string | null;
   readonly resolvedAt: string;
   readonly resolvedBy: string;
   readonly note: string | null;
   readonly stepId: string | null;
   readonly category: string | null;
+  readonly alreadyResolved?: boolean;
 }
 
 export interface StudioRunReconciliationSummary {
@@ -125,10 +157,23 @@ export interface StudioRunReconciliationSummary {
   readonly liveStepCount: number;
   readonly unattestedExternalStepCount: number;
   readonly provenanceMode: RunProvenanceMode;
+  readonly items?: readonly StudioRunReconciliationIssueItem[];
+  readonly unresolvedItems?: readonly StudioRunReconciliationIssueItem[];
+  readonly resolvedItems?: readonly StudioRunReconciliationIssueItem[];
+  readonly unresolvedCount?: number;
+  readonly resolvedCount?: number;
   readonly resolved?: boolean;
   readonly resolvedAt?: string | null;
   readonly resolvedBy?: string | null;
   readonly resolutionNote?: string | null;
+}
+
+export interface StudioReconciliationPage {
+  readonly runs: StudioRun[];
+  readonly hasMore: boolean;
+  readonly scanTruncated: boolean;
+  readonly nextCursor: string | null;
+  readonly priority: ReconciliationPriority;
 }
 
 export interface StudioRun {
@@ -316,10 +361,23 @@ export interface StudioDataSource {
   createFlowFromTemplate?(templateSlug: string, newSlug: string, title: string): Promise<StudioFlow>;
   setPinData?(slug: string, nodeId: string, payload: unknown | null): Promise<void>;
   listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
-  listReconciliationRuns?(filters?: { flow?: string; limit?: number; includeResolved?: boolean }): Promise<StudioRun[]>;
+  listReconciliationRuns?(filters?: {
+    flow?: string;
+    limit?: number;
+    includeResolved?: boolean;
+    cursor?: string;
+    priority?: ReconciliationPriority;
+  }): Promise<StudioRun[]>;
+  listReconciliationRunsPage?(filters?: {
+    flow?: string;
+    limit?: number;
+    includeResolved?: boolean;
+    cursor?: string;
+    priority?: ReconciliationPriority;
+  }): Promise<StudioReconciliationPage>;
   resolveReconciliation?(
     runId: string,
-    input?: { note?: string; stepId?: string; category?: string },
+    input?: { note?: string; stepId?: string; category?: string; evidenceDigest?: string },
   ): Promise<StudioRunReconciliationResolution>;
   loadRunRecord?(id: string): Promise<import('./wave5c-api').ProvenanceView>;
   stopRun?(id: string): Promise<{ ok: boolean; error?: string }>;

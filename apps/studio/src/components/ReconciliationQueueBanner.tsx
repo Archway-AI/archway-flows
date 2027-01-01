@@ -19,7 +19,11 @@ export interface ReconciliationQueueBannerProps {
   readonly onInspectItem?: (item: ReconciliationItem) => void;
   readonly buildInspectHref?: (item: ReconciliationItem) => string | null;
   readonly onResolveItem?: (item: ReconciliationItem, note?: string) => Promise<boolean | void> | boolean | void;
+  readonly resolvingItemKey?: string | null;
   readonly resolvingRunId?: string | null;
+  readonly onRetryDiscovery?: () => void;
+  readonly onLoadMore?: () => Promise<void> | void;
+  readonly loadingMore?: boolean;
 }
 
 const DEFAULT_VISIBLE_ITEMS = 3;
@@ -43,14 +47,56 @@ export function ReconciliationQueueBanner({
   onInspectItem,
   buildInspectHref,
   onResolveItem,
+  resolvingItemKey,
   resolvingRunId,
+  onRetryDiscovery,
+  onLoadMore,
+  loadingMore = false,
 }: ReconciliationQueueBannerProps) {
   const [expanded, setExpanded] = useState(false);
-  const [notesByRunId, setNotesByRunId] = useState<Readonly<Record<string, string>>>({});
+  const [notesByItemKey, setNotesByItemKey] = useState<Readonly<Record<string, string>>>({});
 
   if (queue.isHealthy) return null;
 
-  if (queue.items.length === 0 && queue.evidenceState === 'loading') {
+  if (queue.items.length === 0 && queue.discoveryState === 'unavailable') {
+    return (
+      <section
+        className="studio-reconciliation-banner"
+        data-reconciliation-queue="unavailable"
+        aria-label="Operator reconciliation queue"
+        role="alert"
+      >
+        <div className="studio-reconciliation-head">
+          <div className="studio-reconciliation-title">
+            <TriangleAlert size={16} aria-hidden="true" />
+            <strong>Reconciliation discovery unavailable</strong>
+            <span className="studio-muted">
+              {queue.discoveryError ??
+                'Older unresolved runs could not be checked right now. Recent runs remain visible below.'}
+            </span>
+          </div>
+          <div className="studio-reconciliation-counts">
+            <Badge tone="warn">Discovery unavailable</Badge>
+            {onRetryDiscovery && (
+              <button
+                type="button"
+                className="studio-button"
+                data-reconciliation-retry="true"
+                onClick={onRetryDiscovery}
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (
+    queue.items.length === 0 &&
+    (queue.evidenceState === 'loading' || queue.discoveryState === 'loading')
+  ) {
     return (
       <section
         className="studio-reconciliation-banner"
@@ -65,6 +111,41 @@ export function ReconciliationQueueBanner({
             <span className="studio-muted">
               Loading persisted reconciliation and provenance summaries…
             </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (queue.items.length === 0 && queue.discoveryState === 'partial') {
+    return (
+      <section
+        className="studio-reconciliation-banner"
+        data-reconciliation-queue="partial"
+        aria-label="Operator reconciliation queue"
+        role="status"
+      >
+        <div className="studio-reconciliation-head">
+          <div className="studio-reconciliation-title">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <strong>More unresolved runs may exist</strong>
+            <span className="studio-muted">
+              The current reconciliation scan reached its batch limit before checking all older runs.
+            </span>
+          </div>
+          <div className="studio-reconciliation-counts">
+            <Badge tone="warn">Partial scan</Badge>
+            {onLoadMore && (
+              <button
+                type="button"
+                className="studio-button"
+                data-reconciliation-load-more="true"
+                disabled={loadingMore}
+                onClick={() => void onLoadMore()}
+              >
+                {loadingMore ? 'Loading more…' : 'Load more unresolved runs'}
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -124,6 +205,9 @@ export function ReconciliationQueueBanner({
             {queue.evidenceState === 'incomplete'
               ? ` · ${queue.incompleteRunIds.length} run${queue.incompleteRunIds.length === 1 ? '' : 's'} missing summary evidence`
               : ''}
+            {queue.hasMore || queue.scanTruncated || queue.discoveryState === 'partial'
+              ? ' · Additional unresolved runs exist beyond this page'
+              : ''}
           </span>
         </div>
         <div className="studio-reconciliation-counts">
@@ -141,6 +225,32 @@ export function ReconciliationQueueBanner({
           )}
         </div>
       </div>
+
+      {queue.discoveryState === 'unavailable' && (
+        <div
+          className="studio-reconciliation-head"
+          data-reconciliation-discovery="unavailable"
+          role="alert"
+        >
+          <div className="studio-reconciliation-title">
+            <ShieldAlert size={14} aria-hidden="true" />
+            <strong>Reconciliation discovery unavailable</strong>
+            <span className="studio-muted">
+              {queue.discoveryError ?? 'Older unresolved runs could not be checked right now.'}
+            </span>
+          </div>
+          {onRetryDiscovery && (
+            <button
+              type="button"
+              className="studio-button"
+              data-reconciliation-retry="true"
+              onClick={onRetryDiscovery}
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       <div
         className="studio-reconciliation-chips"
@@ -170,11 +280,17 @@ export function ReconciliationQueueBanner({
         <ul className="studio-reconciliation-list" aria-label="Prioritized reconciliation items">
           {visibleItems.map(item => {
             const href = buildInspectHref ? buildInspectHref(item) : null;
+            const itemKey = item.issueKey ?? item.id;
+            const isItemBusy =
+              (resolvingItemKey !== undefined && resolvingItemKey !== null
+                ? resolvingItemKey === itemKey
+                : resolvingRunId === item.runId);
             return (
               <li
                 key={item.id}
                 className="studio-reconciliation-item"
                 data-reconciliation-item={item.category}
+                data-reconciliation-issue-key={item.issueKey}
                 data-severity={item.severity}
               >
                 <div className="studio-reconciliation-item-body">
@@ -193,40 +309,45 @@ export function ReconciliationQueueBanner({
                 </div>
                 <div className="studio-reconciliation-item-actions">
                   {onResolveItem && (
-                    <div className="studio-reconciliation-resolve" data-reconciliation-resolve={item.runId}>
+                    <div
+                      className="studio-reconciliation-resolve"
+                      data-reconciliation-resolve={item.runId}
+                      data-reconciliation-resolve-issue={item.issueKey}
+                    >
                       <input
                         type="text"
                         className="studio-input studio-reconciliation-note-input"
                         aria-label={`Reconciliation note for ${item.title}`}
                         placeholder="Optional operator note"
-                        disabled={resolvingRunId === item.runId}
-                        value={notesByRunId[item.runId] ?? ''}
+                        disabled={isItemBusy}
+                        value={notesByItemKey[itemKey] ?? ''}
                         onChange={event => {
                           const value = event.target.value;
-                          setNotesByRunId(prev => ({ ...prev, [item.runId]: value }));
+                          setNotesByItemKey(prev => ({ ...prev, [itemKey]: value }));
                         }}
                       />
                       <button
                         type="button"
                         className="studio-button studio-reconciliation-resolve-btn"
                         data-reconciliation-resolve-btn={item.runId}
-                        disabled={resolvingRunId === item.runId}
+                        data-reconciliation-resolve-issue-btn={item.issueKey}
+                        disabled={isItemBusy}
                         onClick={() => {
-                          const noteText = (notesByRunId[item.runId] ?? '').trim();
+                          const noteText = (notesByItemKey[itemKey] ?? '').trim();
                           void Promise.resolve(onResolveItem(item, noteText || undefined))
                             .then(outcome => {
                               if (outcome === false) return;
-                              setNotesByRunId(prev => {
-                                if (!(item.runId in prev)) return prev;
+                              setNotesByItemKey(prev => {
+                                if (!(itemKey in prev)) return prev;
                                 const next = { ...prev };
-                                delete next[item.runId];
+                                delete next[itemKey];
                                 return next;
                               });
                             })
                             .catch(() => {});
                         }}
                       >
-                        {resolvingRunId === item.runId ? 'Reconciling…' : 'Mark reconciled'}
+                        {isItemBusy ? 'Reconciling…' : 'Mark reconciled'}
                         <span className="studio-sr-only">: {item.title}</span>
                       </button>
                     </div>
@@ -260,26 +381,41 @@ export function ReconciliationQueueBanner({
         </ul>
       )}
 
-      {hiddenCount > 0 && (
+      {(hiddenCount > 0 ||
+        (expanded && activeCategory === null && matchingItems.length > DEFAULT_VISIBLE_ITEMS) ||
+        queue.hasMore ||
+        queue.scanTruncated ||
+        queue.discoveryState === 'partial') && (
         <div className="studio-reconciliation-foot">
-          <button
-            type="button"
-            className="studio-link-btn"
-            onClick={() => setExpanded(true)}
-          >
-            Show {hiddenCount} more {hiddenCount === 1 ? 'item' : 'items'}
-          </button>
-        </div>
-      )}
-      {expanded && activeCategory === null && matchingItems.length > DEFAULT_VISIBLE_ITEMS && (
-        <div className="studio-reconciliation-foot">
-          <button
-            type="button"
-            className="studio-link-btn"
-            onClick={() => setExpanded(false)}
-          >
-            Show fewer items
-          </button>
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className="studio-link-btn"
+              onClick={() => setExpanded(true)}
+            >
+              Show {hiddenCount} more {hiddenCount === 1 ? 'item' : 'items'}
+            </button>
+          )}
+          {expanded && activeCategory === null && matchingItems.length > DEFAULT_VISIBLE_ITEMS && (
+            <button
+              type="button"
+              className="studio-link-btn"
+              onClick={() => setExpanded(false)}
+            >
+              Show fewer items
+            </button>
+          )}
+          {(queue.hasMore || queue.scanTruncated || queue.discoveryState === 'partial') && onLoadMore && (
+            <button
+              type="button"
+              className="studio-button"
+              data-reconciliation-load-more="true"
+              disabled={loadingMore}
+              onClick={() => void onLoadMore()}
+            >
+              {loadingMore ? 'Loading more…' : 'Load more unresolved runs'}
+            </button>
+          )}
         </div>
       )}
     </section>

@@ -9,6 +9,8 @@ import type {
   StudioFlow,
   StudioNode,
   StudioRun,
+  StudioRunReconciliationIssueItem,
+  StudioRunReconciliationItemResolution,
   StudioRunReconciliationSummary,
   StudioRunStep,
 } from './types';
@@ -25,9 +27,11 @@ export type ReconciliationCategory =
 
 export type ReconciliationSeverity = 'critical' | 'attention' | 'info';
 export type ReconciliationEvidenceState = 'complete' | 'loading' | 'incomplete';
+export type ReconciliationDiscoveryState = 'loading' | 'ready' | 'partial' | 'unavailable';
 
 export interface ReconciliationItem {
   readonly id: string;
+  readonly issueKey?: string;
   readonly runId: string;
   readonly flowSlug: string;
   readonly flowTitle: string;
@@ -38,7 +42,13 @@ export interface ReconciliationItem {
   readonly title: string;
   readonly reason: string;
   readonly recoveryNextStep: string;
+  readonly stepId?: string;
   readonly focusStepId?: string;
+  readonly stepRecordId?: string;
+  readonly ledgerActionId?: string;
+  readonly evidenceDigest?: string;
+  readonly resolved?: boolean;
+  readonly resolution?: StudioRunReconciliationItemResolution | null;
   readonly startedAt?: string;
   readonly orderLabel?: string;
 }
@@ -65,6 +75,10 @@ export interface ReconciliationQueueSummary {
   readonly infoCount: number;
   readonly evidenceState: ReconciliationEvidenceState;
   readonly incompleteRunIds: readonly string[];
+  readonly discoveryState: ReconciliationDiscoveryState;
+  readonly discoveryError: string | null;
+  readonly hasMore: boolean;
+  readonly scanTruncated: boolean;
   readonly isHealthy: boolean;
 }
 
@@ -79,6 +93,10 @@ export interface ReconciliationScanInput {
   readonly flowTitles?: ReadonlyMap<string, string>;
   readonly loading?: boolean;
   readonly includeResolved?: boolean;
+  readonly discoveryState?: ReconciliationDiscoveryState;
+  readonly discoveryError?: string | null;
+  readonly hasMore?: boolean;
+  readonly scanTruncated?: boolean;
 }
 
 interface CategorySpec {
@@ -445,96 +463,175 @@ function detectTruncatedFulfillment(
   return null;
 }
 
-function detectApprovalAttention(
+interface DetectedAttentionMatch {
+  readonly reason: string;
+  readonly recoveryNextStep: string;
+  readonly stepId?: string;
+  readonly focusStepId?: string;
+  readonly stepRecordId?: string;
+  readonly ledgerActionId?: string;
+  readonly issueKey?: string;
+  readonly evidenceDigest?: string;
+  readonly resolved?: boolean;
+  readonly resolution?: StudioRunReconciliationItemResolution | null;
+}
+
+function detectApprovalAttentions(
   run: StudioRun,
   steps: readonly StudioRunStep[],
   summary?: StudioRunReconciliationSummary,
-): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
-  const waitingStep = steps.findLast(step => step.status === 'waiting_approval');
-  if (runState(run).filter === 'waiting_approval' || waitingStep) {
-    const focusStepId =
-      waitingStep?.nodeId ??
-      (run.pendingActionId
-        ? steps.findLast(step => step.actionId === run.pendingActionId)?.nodeId
-        : undefined);
-    return {
-      ...(focusStepId ? { focusStepId } : {}),
+): DetectedAttentionMatch[] {
+  const matches: DetectedAttentionMatch[] = [];
+  const approvalInstances = new Map<string, StudioRunStep>();
+
+  for (let idx = 0; idx < steps.length; idx += 1) {
+    const step = steps[idx]!;
+    const output = isRecord(step.output) ? step.output : null;
+    const warrant = output && isRecord(output.warrant) ? output.warrant : null;
+    const outActionId =
+      typeof output?.actionId === 'string' && output.actionId.trim()
+        ? output.actionId.trim()
+        : typeof output?.action_id === 'string' && output.action_id.trim()
+          ? output.action_id.trim()
+          : typeof warrant?.actionId === 'string' && warrant.actionId.trim()
+            ? warrant.actionId.trim()
+            : undefined;
+    const effectiveActionId = step.actionId ?? outActionId;
+    const isApprovalLike =
+      step.type === 'approval' ||
+      step.status === 'waiting_approval' ||
+      step.status === 'expired' ||
+      Boolean(effectiveActionId) ||
+      warrant !== null;
+    if (!isApprovalLike) continue;
+    const key = effectiveActionId
+      ? `action:${effectiveActionId}`
+      : step.id
+        ? `step:${step.nodeId}:${step.id}`
+        : `step:${step.nodeId}:${step.attempt ?? idx + 1}`;
+    const existing = approvalInstances.get(key);
+    if (!existing || (step.attempt ?? 1) >= (existing.attempt ?? 0)) {
+      approvalInstances.set(key, step);
+    }
+  }
+
+  let hasWaiting = false;
+  let hasTerminalDecision = false;
+  const multiInstances = approvalInstances.size > 1;
+
+  for (const step of approvalInstances.values()) {
+    const output = isRecord(step.output) ? step.output : null;
+    const warrant = output && isRecord(output.warrant) ? output.warrant : null;
+    const rawDecision =
+      typeof output?.decision === 'string' ? output.decision.toLowerCase() : '';
+    const effectiveActionId =
+      step.actionId ??
+      (typeof output?.actionId === 'string' ? output.actionId : undefined) ??
+      (typeof output?.action_id === 'string' ? output.action_id : undefined) ??
+      (typeof warrant?.actionId === 'string' ? warrant.actionId : undefined);
+    const actionSuffix = multiInstances && effectiveActionId ? ` (${effectiveActionId})` : '';
+    const instanceStepId = multiInstances
+      ? effectiveActionId ?? step.id ?? `${step.nodeId}:${step.attempt ?? 1}`
+      : step.nodeId;
+
+    if (step.status === 'waiting_approval') {
+      hasWaiting = true;
+      matches.push({
+        stepId: instanceStepId,
+        focusStepId: step.nodeId,
+        ...(step.id ? { stepRecordId: step.id } : {}),
+        ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        reason: `Paused at ${stepName(step.nodeId)}${actionSuffix} waiting for human approval.`,
+        recoveryNextStep:
+          'Review the approval request details and approve or decline it in Studio or Action Ledger before it expires.',
+      });
+    } else if (step.status === 'expired' || rawDecision === 'expired') {
+      hasTerminalDecision = true;
+      matches.push({
+        stepId: instanceStepId,
+        focusStepId: step.nodeId,
+        ...(step.id ? { stepRecordId: step.id } : {}),
+        ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        reason: `Approval at ${stepName(step.nodeId)}${actionSuffix} expired without a decision.`,
+        recoveryNextStep:
+          'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
+      });
+    } else if (rawDecision === 'rejected' || rawDecision === 'declined') {
+      hasTerminalDecision = true;
+      matches.push({
+        stepId: instanceStepId,
+        focusStepId: step.nodeId,
+        ...(step.id ? { stepRecordId: step.id } : {}),
+        ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        reason: `Approval at ${stepName(step.nodeId)}${actionSuffix} was declined.`,
+        recoveryNextStep:
+          'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
+      });
+    }
+  }
+
+  if (!hasWaiting && runState(run).filter === 'waiting_approval') {
+    const focusStepId = run.pendingActionId
+      ? steps.findLast(step => step.actionId === run.pendingActionId)?.nodeId
+      : undefined;
+    matches.push({
+      ...(focusStepId ? { focusStepId, stepId: focusStepId } : run.pendingActionId ? { stepId: run.pendingActionId } : {}),
+      ...(run.pendingActionId ? { ledgerActionId: run.pendingActionId } : {}),
       reason: focusStepId
         ? `Paused at ${stepName(focusStepId)} waiting for human approval.`
         : 'Paused waiting for human approval before executing a governed action.',
       recoveryNextStep:
         'Review the approval request details and approve or decline it in Studio or Action Ledger before it expires.',
-    };
+    });
   }
 
-  for (let idx = steps.length - 1; idx >= 0; idx -= 1) {
-    const step = steps[idx]!;
-    const output = isRecord(step.output) ? step.output : null;
-    const rawDecision =
-      typeof output?.decision === 'string' ? output.decision.toLowerCase() : '';
-    const isApprovalLike =
-      step.type === 'approval' ||
-      Boolean(step.actionId) ||
-      (output !== null && isRecord(output.warrant));
-
-    if (step.status === 'expired' || (isApprovalLike && rawDecision === 'expired')) {
-      return {
-        focusStepId: step.nodeId,
-        reason: `Approval at ${stepName(step.nodeId)} expired without a decision.`,
+  if (!hasTerminalDecision && matches.length === 0) {
+    if (summary && (summary.expiredApprovalCount ?? 0) > 0) {
+      const stepLabel = summary.firstExpiredApprovalStepId
+        ? stepName(summary.firstExpiredApprovalStepId)
+        : 'approval step';
+      matches.push({
+        ...(summary.firstExpiredApprovalStepId
+          ? { focusStepId: summary.firstExpiredApprovalStepId, stepId: summary.firstExpiredApprovalStepId }
+          : {}),
+        reason: `Approval at ${stepLabel} expired without a decision.`,
         recoveryNextStep:
           'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
-      };
+      });
     }
-
-    if (isApprovalLike && (rawDecision === 'rejected' || rawDecision === 'declined')) {
-      return {
-        focusStepId: step.nodeId,
-        reason: `Approval at ${stepName(step.nodeId)} was declined.`,
+    if (summary && (summary.declinedApprovalCount ?? 0) > 0) {
+      const stepLabel = summary.firstDeclinedApprovalStepId
+        ? stepName(summary.firstDeclinedApprovalStepId)
+        : 'approval step';
+      matches.push({
+        ...(summary.firstDeclinedApprovalStepId
+          ? { focusStepId: summary.firstDeclinedApprovalStepId, stepId: summary.firstDeclinedApprovalStepId }
+          : {}),
+        reason: `Approval at ${stepLabel} was declined.`,
         recoveryNextStep:
           'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
-      };
+      });
     }
   }
 
-  if (summary && (summary.expiredApprovalCount ?? 0) > 0) {
-    const stepLabel = summary.firstExpiredApprovalStepId
-      ? stepName(summary.firstExpiredApprovalStepId)
-      : 'approval step';
-    return {
-      ...(summary.firstExpiredApprovalStepId ? { focusStepId: summary.firstExpiredApprovalStepId } : {}),
-      reason: `Approval at ${stepLabel} expired without a decision.`,
-      recoveryNextStep:
-        'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
-    };
+  if (matches.length === 0) {
+    const declinedTagStep = steps.find(step =>
+      [...DECLINED_FALLBACK_TAGS].some(
+        tag => containsTag(step.input, tag) || containsTag(step.output, tag),
+      ),
+    );
+    if (declinedTagStep) {
+      matches.push({
+        stepId: declinedTagStep.nodeId,
+        focusStepId: declinedTagStep.nodeId,
+        reason: `Approval was declined and fallback step ${stepName(declinedTagStep.nodeId)} ran.`,
+        recoveryNextStep:
+          'Verify the declined order in Shopify Admin and confirm whether follow-up merchant review is required.',
+      });
+    }
   }
 
-  if (summary && (summary.declinedApprovalCount ?? 0) > 0) {
-    const stepLabel = summary.firstDeclinedApprovalStepId
-      ? stepName(summary.firstDeclinedApprovalStepId)
-      : 'approval step';
-    return {
-      ...(summary.firstDeclinedApprovalStepId ? { focusStepId: summary.firstDeclinedApprovalStepId } : {}),
-      reason: `Approval at ${stepLabel} was declined.`,
-      recoveryNextStep:
-        'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
-    };
-  }
-
-  const declinedTagStep = steps.find(step =>
-    [...DECLINED_FALLBACK_TAGS].some(
-      tag => containsTag(step.input, tag) || containsTag(step.output, tag),
-    ),
-  );
-  if (declinedTagStep) {
-    return {
-      focusStepId: declinedTagStep.nodeId,
-      reason: `Approval was declined and fallback step ${stepName(declinedTagStep.nodeId)} ran.`,
-      recoveryNextStep:
-        'Verify the declined order in Shopify Admin and confirm whether follow-up merchant review is required.',
-    };
-  }
-
-  return null;
+  return matches;
 }
 
 function detectRoutedNotificationFailure(
@@ -660,9 +757,27 @@ function detectUnknownProvenanceRun(
 ): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
   const provenance = classifyRunProvenance(run, steps, definition);
   if (provenance.mode !== 'unknown') return null;
+
+  const onlySupersededRetries =
+    !provenance.hasSimulatedSignal &&
+    steps.length > 0 &&
+    steps.every((step, idx) => {
+      if (step.provenance === 'unattested') return false;
+      if (step.status !== 'failed' && step.status !== 'timed_out') return true;
+      const hasNonNullOutput = step.output !== undefined && step.output !== null;
+      if (hasNonNullOutput || Boolean(step.receiptId)) return true;
+      return steps.slice(idx + 1).some(
+        later =>
+          later.nodeId === step.nodeId &&
+          (later.attempt ?? 1) > (step.attempt ?? 1) &&
+          later.status === 'succeeded' &&
+          !isStepSimulated(later),
+      );
+    });
+
   const shouldAlert =
     provenance.hasSimulatedSignal ||
-    (provenance.unattestedExternalStepCount > 0 && !hasRoutedOrFailedItem);
+    (provenance.unattestedExternalStepCount > 0 && !hasRoutedOrFailedItem && !onlySupersededRetries);
   if (!shouldAlert) return null;
   const unattestedNote =
     provenance.unattestedExternalStepCount > 0
@@ -722,6 +837,142 @@ function extractOrderLabel(steps: readonly StudioRunStep[]): string | undefined 
   return orders.size === 1 ? `Order #${[...orders][0]}` : undefined;
 }
 
+function isKnownReconciliationCategory(value: string): value is ReconciliationCategory {
+  return SPEC_BY_CATEGORY.has(value as ReconciliationCategory);
+}
+
+function describePersistedIssueItem(
+  issue: StudioRunReconciliationIssueItem,
+  run: StudioRun,
+  summary: StudioRunReconciliationSummary,
+  multiApprovalOnRun: boolean,
+): DetectedAttentionMatch | null {
+  if (!isKnownReconciliationCategory(issue.category)) return null;
+  const focusStepId =
+    issue.nodeId ?? (issue.stepId && issue.stepId !== '__run__' ? issue.stepId : undefined);
+  const stepLabel = focusStepId ? stepName(focusStepId) : undefined;
+  const base: Pick<
+    DetectedAttentionMatch,
+    'issueKey' | 'stepId' | 'focusStepId' | 'stepRecordId' | 'ledgerActionId' | 'evidenceDigest' | 'resolved' | 'resolution'
+  > = {
+    issueKey: issue.issueKey,
+    stepId: issue.stepId,
+    ...(focusStepId ? { focusStepId } : {}),
+    ...(issue.stepRecordId ? { stepRecordId: issue.stepRecordId } : {}),
+    ...(issue.ledgerActionId ? { ledgerActionId: issue.ledgerActionId } : {}),
+    evidenceDigest: issue.evidenceDigest,
+    resolved: issue.resolved,
+    resolution: issue.resolution,
+  };
+
+  switch (issue.category) {
+    case 'capture_reconciliation': {
+      const settlement = issue.settlementStatus ?? 'reconciliation_required';
+      const receiptNote = issue.receiptId ? ` (receipt ${issue.receiptId})` : '';
+      return {
+        ...base,
+        reason: `Payment capture at ${stepLabel ?? 'payment capture'} returned ${settlement}${receiptNote}.`,
+        recoveryNextStep:
+          'Verify recorded capture amount in Shopify Admin before any manual capture; do not auto-retry.',
+      };
+    }
+    case 'truncated_fulfillment': {
+      if (issue.detailKind === 'manual_review_routing') {
+        return {
+          ...base,
+          reason: `Order was routed for manual fulfillment review (${HIGH_VALUE_MANUAL_REVIEW_TAG}) during ${stepLabel ?? 'manual routing review'}.`,
+          recoveryNextStep:
+            'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
+        };
+      }
+      return {
+        ...base,
+        reason: `${stepLabel ?? 'Fulfillment lookup'} reported truncated fulfillment orders (fulfillment_orders_truncated=true).`,
+        recoveryNextStep:
+          'Inspect all fulfillment orders for this order in Shopify Admin and manually hold or route any remaining fulfillment orders beyond the pagination cap.',
+      };
+    }
+    case 'approval_attention': {
+      const actionSuffix =
+        multiApprovalOnRun && issue.ledgerActionId ? ` (${issue.ledgerActionId})` : '';
+      if (issue.detailKind === 'waiting_approval') {
+        return {
+          ...base,
+          reason: stepLabel
+            ? `Paused at ${stepLabel}${actionSuffix} waiting for human approval.`
+            : `Paused waiting for human approval${actionSuffix} before executing a governed action.`,
+          recoveryNextStep:
+            'Review the approval request details and approve or decline it in Studio or Action Ledger before it expires.',
+        };
+      }
+      if (issue.detailKind === 'expired_approval') {
+        return {
+          ...base,
+          reason: `Approval at ${stepLabel ?? 'approval step'}${actionSuffix} expired without a decision.`,
+          recoveryNextStep:
+            'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
+        };
+      }
+      return {
+        ...base,
+        reason: `Approval at ${stepLabel ?? 'approval step'}${actionSuffix} was declined.`,
+        recoveryNextStep:
+          'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
+      };
+    }
+    case 'routed_notification_failure': {
+      const operationRef = issue.toolName
+        ? `${stepLabel ?? 'Routed step'} (${issue.toolName})`
+        : stepLabel ?? 'Routed step';
+      const errorReason = issue.errorSummary ? ` ${stoppedBecause(issue.errorSummary, 'failed')}` : '';
+      return {
+        ...base,
+        reason: `${operationRef} failed and routed via onError while the primary workflow continued.${errorReason}`,
+        recoveryNextStep: `Verify the primary workflow action completed, then reconcile or replay the failed ${operationRef} operation manually once the downstream dependency recovers.`,
+      };
+    }
+    case 'mixed_provenance_run':
+      return {
+        ...base,
+        reason: `This run executed both live (${summary.liveStepCount}) and simulated (${summary.simulatedStepCount}) external steps; live external writes may have occurred.`,
+        recoveryNextStep:
+          'Inspect each step’s individual operation receipt before replaying to prevent duplicate live writes.',
+      };
+    case 'unknown_provenance_run': {
+      const unattestedNote =
+        summary.unattestedExternalStepCount > 0
+          ? ` (${summary.unattestedExternalStepCount} unattested external ${summary.unattestedExternalStepCount === 1 ? 'step' : 'steps'})`
+          : '';
+      return {
+        ...base,
+        reason: `Provenance evidence is incomplete${unattestedNote}; zero live external writes cannot be confirmed.`,
+        recoveryNextStep:
+          'Inspect each step’s recorded output and external provider receipts before replaying to prevent duplicate live writes.',
+      };
+    }
+    case 'simulated_demo_run':
+      return {
+        ...base,
+        reason:
+          'All recorded external steps ran in simulated/demo mode; zero live external writes occurred.',
+        recoveryNextStep:
+          'Connect live credentials for this integration and re-run if a real external write is required.',
+      };
+    case 'failed_run': {
+      const code = issue.errorSummary ?? run.errorSummary;
+      const stopReason = stoppedBecause(code, run.status);
+      const uncertain = Boolean(code && UNCERTAIN_FAILURE_CODES.has(code));
+      return {
+        ...base,
+        reason: stepLabel ? `Stopped at ${stepLabel}. ${stopReason}` : stopReason,
+        recoveryNextStep: uncertain
+          ? 'External action outcome is unconfirmed. Verify external systems before replaying; replay stays on this run’s pinned version and asks confirmation before repeating non-idempotent writes.'
+          : 'Inspect the failed step and confirm whether any prior write completed before replaying. Replay runs on this run’s pinned version and blocks non-idempotent steps until explicitly confirmed.',
+      };
+    }
+  }
+}
+
 export function buildReconciliationQueue(
   input: ReconciliationScanInput,
 ): ReconciliationQueueSummary {
@@ -741,18 +992,27 @@ export function buildReconciliationQueue(
       input.flowTitles?.get(run.flowSlug) ??
       stepName(run.flowSlug || run.id);
     const orderLabel = extractOrderLabel(steps);
+    const runItemCountByCategory = new Map<ReconciliationCategory, number>();
 
     const addItem = (
       category: ReconciliationCategory,
-      match: { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null,
+      match: DetectedAttentionMatch | null,
     ) => {
       if (!match) return;
       const spec = SPEC_BY_CATEGORY.get(category)!;
       const list = runIdsByCategory.get(category)!;
       if (!list.includes(run.id)) list.push(run.id);
       affectedRunSet.add(run.id);
+      const seq = (runItemCountByCategory.get(category) ?? 0) + 1;
+      runItemCountByCategory.set(category, seq);
+      const itemId = match.issueKey
+        ? `${run.id}:${match.issueKey}`
+        : seq === 1
+          ? `${run.id}:${category}`
+          : `${run.id}:${category}:${match.stepId ?? seq}`;
       items.push({
-        id: `${run.id}:${category}`,
+        id: itemId,
+        ...(match.issueKey ? { issueKey: match.issueKey } : {}),
         runId: run.id,
         flowSlug: run.flowSlug,
         flowTitle,
@@ -763,35 +1023,89 @@ export function buildReconciliationQueue(
         title: orderLabel ? `${flowTitle} · ${orderLabel}` : flowTitle,
         reason: match.reason,
         recoveryNextStep: match.recoveryNextStep,
+        ...(match.stepId ? { stepId: match.stepId } : match.focusStepId ? { stepId: match.focusStepId } : {}),
         ...(match.focusStepId ? { focusStepId: match.focusStepId } : {}),
+        ...(match.stepRecordId ? { stepRecordId: match.stepRecordId } : {}),
+        ...(match.ledgerActionId ? { ledgerActionId: match.ledgerActionId } : {}),
+        ...(match.evidenceDigest ? { evidenceDigest: match.evidenceDigest } : {}),
+        ...(match.resolved !== undefined ? { resolved: match.resolved } : {}),
+        ...(match.resolution !== undefined ? { resolution: match.resolution } : {}),
         ...(run.startedAt ? { startedAt: run.startedAt } : {}),
         ...(orderLabel ? { orderLabel } : {}),
       });
     };
 
     if (!run.dryRun) {
-      const isResolved =
-        summary?.resolved === true ||
-        Boolean(run.reconciliationResolution ?? run.reconciliation_resolution);
-      if (isResolved && input.includeResolved !== true) {
-        continue;
-      }
       if (!summary && steps.length === 0) {
         incompleteRunIds.push(run.id);
       }
-      addItem('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
-      addItem('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
-      addItem('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
-      addItem('approval_attention', detectApprovalAttention(run, steps, summary));
+
+      // Per-issue path: when server emitted structured per-issue reconciliation items, suppress ONLY
+      // the specific resolved items (by issue_key), NEVER the entire run.
+      if (summary?.items && summary.items.length > 0) {
+        const approvalItemCount = summary.items.filter(
+          issue => issue.category === 'approval_attention',
+        ).length;
+        for (const issue of summary.items) {
+          if (issue.resolved && input.includeResolved !== true) continue;
+          if (!isKnownReconciliationCategory(issue.category)) continue;
+          const described = describePersistedIssueItem(issue, run, summary, approvalItemCount > 1);
+          addItem(issue.category, described);
+        }
+        continue;
+      }
+
+      // Fallback path for local/mock runs without server `summary.items`:
+      // If a single-issue resolution is attached with a category, suppress ONLY matching items,
+      // NEVER unrelated items on the same run.
+      const legacyResolution = run.reconciliationResolution ?? run.reconciliation_resolution ?? null;
+      const legacyWholeRunResolved =
+        summary?.resolved === true && !legacyResolution?.category;
+      if (legacyWholeRunResolved && input.includeResolved !== true) {
+        continue;
+      }
+
+      const isSuppressedByLegacyResolution = (
+        category: ReconciliationCategory,
+        match: DetectedAttentionMatch | null,
+      ): boolean => {
+        if (!match || input.includeResolved === true || !legacyResolution) return false;
+        if (!legacyResolution.category) return false;
+        if (legacyResolution.category !== category) return false;
+        if (!legacyResolution.stepId) return true;
+        const candidateStepIds = [
+          match.stepId,
+          match.focusStepId,
+          match.stepRecordId,
+          match.ledgerActionId,
+        ].filter((v): v is string => typeof v === 'string' && v.length > 0);
+        if (candidateStepIds.length === 0) return true;
+        return candidateStepIds.includes(legacyResolution.stepId);
+      };
+
+      const addIfUnresolved = (
+        category: ReconciliationCategory,
+        match: DetectedAttentionMatch | null,
+      ) => {
+        if (!match || isSuppressedByLegacyResolution(category, match)) return;
+        addItem(category, match);
+      };
+
+      addIfUnresolved('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
+      addIfUnresolved('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
+      addIfUnresolved('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
+      for (const approvalMatch of detectApprovalAttentions(run, steps, summary)) {
+        addIfUnresolved('approval_attention', approvalMatch);
+      }
       const routedMatch = detectRoutedNotificationFailure(run, steps, definition, summary);
-      addItem('routed_notification_failure', routedMatch);
+      addIfUnresolved('routed_notification_failure', routedMatch);
       const failedMatch = detectFailedRun(run, steps);
-      addItem('failed_run', failedMatch);
-      addItem(
+      addIfUnresolved('failed_run', failedMatch);
+      addIfUnresolved(
         'unknown_provenance_run',
         detectUnknownProvenanceRun(run, steps, definition, Boolean(routedMatch || failedMatch)),
       );
-      addItem('simulated_demo_run', detectSimulatedDemoRun(run, steps, definition));
+      addIfUnresolved('simulated_demo_run', detectSimulatedDemoRun(run, steps, definition));
     }
   }
 
@@ -837,6 +1151,24 @@ export function buildReconciliationQueue(
       ? 'incomplete'
       : 'complete';
 
+  const hasMore = input.hasMore === true;
+  const scanTruncated = input.scanTruncated === true;
+  const discoveryState: ReconciliationDiscoveryState = input.discoveryState
+    ? input.discoveryState === 'ready' && (hasMore || scanTruncated)
+      ? 'partial'
+      : input.discoveryState
+    : input.loading
+      ? 'loading'
+      : hasMore || scanTruncated
+        ? 'partial'
+        : 'ready';
+  const discoveryError =
+    discoveryState === 'unavailable'
+      ? typeof input.discoveryError === 'string' && input.discoveryError.trim().length > 0
+        ? input.discoveryError.trim()
+        : 'Unable to load server-side reconciliation discovery.'
+      : null;
+
   return {
     items,
     totalItems: items.length,
@@ -849,6 +1181,10 @@ export function buildReconciliationQueue(
     infoCount,
     evidenceState,
     incompleteRunIds,
-    isHealthy: items.length === 0 && evidenceState === 'complete',
+    discoveryState,
+    discoveryError,
+    hasMore,
+    scanTruncated,
+    isHealthy: items.length === 0 && evidenceState === 'complete' && discoveryState === 'ready',
   };
 }

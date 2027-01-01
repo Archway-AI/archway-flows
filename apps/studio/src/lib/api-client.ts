@@ -21,13 +21,17 @@ import type {
   StudioFlowVersion,
   StudioObservedSchemas,
   StudioLastRun,
+  StudioReconciliationPage,
   StudioRun,
+  StudioRunReconciliationIssueItem,
   StudioRunReconciliationResolution,
   StudioRunReconciliationSummary,
   StudioRunStep,
   StudioRunStreamHandlers,
   StudioTriggerSummary,
   TriggerEndpointKind,
+  PersistedStepProvenance,
+  ReconciliationPriority,
   RunProvenanceMode,
 } from './types';
 
@@ -144,26 +148,101 @@ function nonNegInt(value: unknown): number {
 function nullableStr(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
 }
+function apiStepProvenance(value: unknown): PersistedStepProvenance | undefined {
+  if (
+    value === 'simulated' ||
+    value === 'live' ||
+    value === 'unattested' ||
+    value === 'internal'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+function apiReconciliationIssueItem(value: unknown): StudioRunReconciliationIssueItem | null {
+  if (!object(value)) return null;
+  const issueKey = nullableStr(value.issue_key ?? value.issueKey);
+  const category = nullableStr(value.category);
+  const stepId = nullableStr(value.step_id ?? value.stepId);
+  const evidenceDigest = nullableStr(value.evidence_digest ?? value.evidenceDigest);
+  if (!issueKey || !category || !stepId || !evidenceDigest) return null;
+  const rawRes = value.resolution;
+  let resolution: StudioRunReconciliationIssueItem['resolution'] = null;
+  if (object(rawRes)) {
+    const resolvedAt = nullableStr(rawRes.resolved_at ?? rawRes.resolvedAt);
+    const resolvedBy = nullableStr(rawRes.resolved_by ?? rawRes.resolvedBy);
+    if (resolvedAt && resolvedBy) {
+      resolution = {
+        resolvedAt,
+        resolvedBy,
+        note: nullableStr(rawRes.note),
+      };
+    }
+  }
+  return {
+    issueKey,
+    category,
+    stepId,
+    nodeId: nullableStr(value.node_id ?? value.nodeId),
+    stepRecordId: nullableStr(value.step_record_id ?? value.stepRecordId),
+    ledgerActionId: nullableStr(value.ledger_action_id ?? value.ledgerActionId),
+    evidenceDigest,
+    detailKind: nullableStr(value.detail_kind ?? value.detailKind),
+    settlementStatus: nullableStr(value.settlement_status ?? value.settlementStatus),
+    receiptId: nullableStr(value.receipt_id ?? value.receiptId),
+    toolName: nullableStr(value.tool_name ?? value.toolName),
+    errorSummary: nullableStr(value.error_summary ?? value.errorSummary),
+    resolved: value.resolved === true || resolution !== null,
+    resolution,
+  };
+}
 function apiReconciliationResolution(value: unknown): StudioRunReconciliationResolution | null | undefined {
   if (value === null) return null;
   if (!object(value)) return undefined;
   const resolvedAt = nullableStr(value.resolvedAt ?? value.resolved_at);
   const resolvedBy = nullableStr(value.resolvedBy ?? value.resolved_by);
   if (!resolvedAt || !resolvedBy) return undefined;
+  const issueKey = nullableStr(value.issueKey ?? value.issue_key);
+  const evidenceDigest = nullableStr(value.evidenceDigest ?? value.evidence_digest);
   return {
+    ...(issueKey ? { issueKey } : {}),
+    ...(evidenceDigest ? { evidenceDigest } : {}),
     resolvedAt,
     resolvedBy,
     note: nullableStr(value.note ?? value.resolution_note),
     stepId: nullableStr(value.stepId ?? value.step_id),
     category: nullableStr(value.category),
+    ...(typeof value.already_resolved === 'boolean' ? { alreadyResolved: value.already_resolved } : {}),
   };
 }
 function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummary | undefined {
   if (!object(value)) return undefined;
   const provenanceMode = apiProvenanceMode(value.provenance_mode ?? value.provenanceMode) ?? 'unknown';
+  const rawItems = Array.isArray(value.items) ? value.items : null;
+  const items = rawItems
+    ? rawItems.map(apiReconciliationIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : undefined;
+  const rawUnresolved = Array.isArray(value.unresolved_items ?? value.unresolvedItems)
+    ? ((value.unresolved_items ?? value.unresolvedItems) as unknown[])
+    : null;
+  const unresolvedItems = rawUnresolved
+    ? rawUnresolved.map(apiReconciliationIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : items
+      ? items.filter(item => !item.resolved)
+      : undefined;
+  const rawResolved = Array.isArray(value.resolved_items ?? value.resolvedItems)
+    ? ((value.resolved_items ?? value.resolvedItems) as unknown[])
+    : null;
+  const resolvedItems = rawResolved
+    ? rawResolved.map(apiReconciliationIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : items
+      ? items.filter(item => item.resolved)
+      : undefined;
   const resolvedAt = nullableStr(value.resolved_at ?? value.resolvedAt);
   const resolvedBy = nullableStr(value.resolved_by ?? value.resolvedBy);
-  const resolved = value.resolved === true || Boolean(resolvedAt && resolvedBy);
+  const resolved = items
+    ? items.length > 0 && (unresolvedItems?.length ?? 0) === 0
+    : value.resolved === true || Boolean(resolvedAt && resolvedBy);
   return {
     paymentReconciliationCount: nonNegInt(value.payment_reconciliation_count ?? value.paymentReconciliationCount),
     firstPaymentStepId: nullableStr(value.first_payment_step_id ?? value.firstPaymentStepId),
@@ -197,6 +276,11 @@ function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummar
       value.unattested_external_step_count ?? value.unattestedExternalStepCount,
     ),
     provenanceMode,
+    ...(items ? { items } : {}),
+    ...(unresolvedItems ? { unresolvedItems } : {}),
+    ...(resolvedItems ? { resolvedItems } : {}),
+    ...(unresolvedItems ? { unresolvedCount: unresolvedItems.length } : {}),
+    ...(resolvedItems ? { resolvedCount: resolvedItems.length } : {}),
     resolved,
     resolvedAt,
     resolvedBy,
@@ -256,13 +340,15 @@ function apiStep(row: ApiRecord): StudioRunStep {
       ? Number(row.attempt)
       : undefined;
   const rawOutput = row.output_json !== undefined ? row.output_json : row.output;
+  const provenance = apiStepProvenance(row.provenance);
   const simulated =
-    row.simulated === true || hasSimulatedOutputMarker(rawOutput)
+    provenance === 'simulated' || row.simulated === true || hasSimulatedOutputMarker(rawOutput)
       ? true
-      : row.simulated === false
+      : provenance === 'live' || row.simulated === false
         ? false
         : undefined;
   return {
+    ...(str(row.id) ? { id: String(row.id) } : {}),
     nodeId: String(row.node_id ?? ''),
     ...(parsedAttempt !== undefined ? { attempt: parsedAttempt } : {}),
     ...(str(row.flow_version_id) ? { flowVersionId: String(row.flow_version_id) } : {}),
@@ -270,6 +356,7 @@ function apiStep(row: ApiRecord): StudioRunStep {
     ...(str(row.type) ? { type: String(row.type) } : {}),
     status: String(row.status ?? ''),
     ...(simulated !== undefined ? { simulated } : {}),
+    ...(provenance ? { provenance } : {}),
     ...(row.output_truncated === true ? { outputTruncated: true } : {}),
     ...(row.output_cleared === true ? { outputCleared: true } : {}),
     ...(str(row.output_blob_ref) ? { outputBlobRef: String(row.output_blob_ref) } : {}),
@@ -351,18 +438,38 @@ export class FlowsApiClient {
   setPinData(slug: string, nodeId: string, payload: unknown | null) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'PUT', payload); }
   deletePinData(slug: string, nodeId: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'DELETE'); }
   listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.toString().length > 0 ? `?${query}` : ''}`); }
-  listReconciliationRuns(filters: { flow?: string; limit?: number; includeResolved?: boolean } = {}) {
+  listReconciliationRuns(
+    filters: {
+      flow?: string;
+      limit?: number;
+      includeResolved?: boolean;
+      cursor?: string;
+      priority?: ReconciliationPriority;
+    } = {},
+  ) {
     const query = new URLSearchParams();
     if (filters.flow) query.set('flow', filters.flow);
     if (typeof filters.limit === 'number' && Number.isInteger(filters.limit) && filters.limit > 0) {
       query.set('limit', String(filters.limit));
     }
     if (filters.includeResolved === true) query.set('include_resolved', 'true');
-    return this.request<{ runs: ApiRecord[]; include_resolved?: boolean }>(
+    if (filters.priority) query.set('priority', filters.priority);
+    if (filters.cursor) query.set('cursor', filters.cursor);
+    return this.request<{
+      runs: ApiRecord[];
+      include_resolved?: boolean;
+      priority?: ReconciliationPriority;
+      has_more?: boolean;
+      scan_truncated?: boolean;
+      next_cursor?: string | null;
+    }>(
       `/v1/runs/reconciliation${query.toString().length > 0 ? `?${query}` : ''}`,
     );
   }
-  resolveRunReconciliation(id: string, body: { note?: string; stepId?: string; category?: string } = {}) {
+  resolveRunReconciliation(
+    id: string,
+    body: { note?: string; stepId?: string; category?: string; evidenceDigest?: string } = {},
+  ) {
     return this.request<ApiRecord>(
       `/v1/runs/${safeSegment(id, 'runId')}/reconciliation/resolve`,
       'POST',
@@ -370,6 +477,7 @@ export class FlowsApiClient {
         ...(body.note ? { note: body.note } : {}),
         ...(body.stepId ? { stepId: body.stepId } : {}),
         ...(body.category ? { category: body.category } : {}),
+        ...(body.evidenceDigest ? { evidenceDigest: body.evidenceDigest } : {}),
       },
     );
   }
@@ -817,20 +925,38 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
     },
     async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const statuses = filters.status?.split(','); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!statuses || statuses.includes(item.status))); return [...local.reverse(), ...live]; },
+    async listReconciliationRunsPage(filters = {}): Promise<StudioReconciliationPage> {
+      const res = await client.listReconciliationRuns(filters);
+      return {
+        runs: Array.isArray(res.runs) ? res.runs.map(apiRun) : [],
+        hasMore: res.has_more === true,
+        scanTruncated: res.scan_truncated === true,
+        nextCursor: nullableStr(res.next_cursor),
+        priority: res.priority === 'recent' ? 'recent' : 'financial',
+      };
+    },
     async listReconciliationRuns(filters = {}) {
       return (await client.listReconciliationRuns(filters)).runs.map(apiRun);
     },
     async resolveReconciliation(runId, input = {}) {
       const res = await client.resolveRunReconciliation(runId, input);
       const parsed = apiReconciliationResolution(res.reconciliation_resolution ?? res);
+      const alreadyResolved = res.already_resolved === true;
       return (
-        parsed ?? {
-          resolvedAt: str(res.resolved_at) ?? new Date().toISOString(),
-          resolvedBy: str(res.resolved_by) ?? 'operator',
-          note: nullableStr(res.note),
-          stepId: nullableStr(res.step_id ?? input.stepId),
-          category: nullableStr(res.category ?? input.category),
-        }
+        parsed
+          ? { ...parsed, ...(alreadyResolved ? { alreadyResolved: true } : {}) }
+          : {
+              ...(nullableStr(res.issue_key) ? { issueKey: nullableStr(res.issue_key) } : {}),
+              ...(nullableStr(res.evidence_digest ?? input.evidenceDigest)
+                ? { evidenceDigest: nullableStr(res.evidence_digest ?? input.evidenceDigest) }
+                : {}),
+              resolvedAt: str(res.resolved_at) ?? new Date().toISOString(),
+              resolvedBy: str(res.resolved_by) ?? 'operator',
+              note: nullableStr(res.note),
+              stepId: nullableStr(res.step_id ?? input.stepId),
+              category: nullableStr(res.category ?? input.category),
+              ...(alreadyResolved ? { alreadyResolved: true } : {}),
+            }
       );
     },
     loadRunRecord: id => client.loadRunRecord(id),
