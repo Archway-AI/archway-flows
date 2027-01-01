@@ -1,0 +1,94 @@
+a0e043fe867b39c5677e8a51ce682db0a492beba900e9f10ab72c4eeff2b0349
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Cancelled Order Support Ticket Escalation"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "66666666-6666-4666-8666-666666666601",
+        "task_id": "shopify::admin::order_cancelled",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order cancelled",
+        "config_field_values": []
+      },
+      {
+        "step_id": "66666666-6666-4666-8666-666666666602",
+        "task_id": "shopify::admin::add_order_tags",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Tag cancelled order",
+        "config_field_values": [
+          {
+            "config_field_id": "tags",
+            "value": "[\"cancelled-follow-up\"]"
+          }
+        ]
+      },
+      {
+        "step_id": "66666666-6666-4666-8666-666666666603",
+        "task_id": "shopify::admin::send_internal_email",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Open support inbox ticket",
+        "config_field_values": [
+          {
+            "config_field_id": "from",
+            "value": "ops@example.com"
+          },
+          {
+            "config_field_id": "to",
+            "value": "support-tickets@example.com"
+          },
+          {
+            "config_field_id": "subject",
+            "value": "Cancelled order {{ order.name }} follow-up"
+          },
+          {
+            "config_field_id": "body",
+            "value": "Order {{ order.name }} for {{ customer.email }} was cancelled. Verify refund and restock."
+          }
+        ]
+      },
+      {
+        "step_id": "66666666-6666-4666-8666-666666666604",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Notify support triage",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#support-cancellations"
+          },
+          {
+            "config_field_id": "message",
+            "value": "Cancelled order {{ order.name }} queued for support follow-up"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "66666666-6666-4666-8666-666666666601",
+        "from_port_id": "output",
+        "to_step_id": "66666666-6666-4666-8666-666666666602",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "66666666-6666-4666-8666-666666666602",
+        "from_port_id": "output",
+        "to_step_id": "66666666-6666-4666-8666-666666666603",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "66666666-6666-4666-8666-666666666603",
+        "from_port_id": "output",
+        "to_step_id": "66666666-6666-4666-8666-666666666604",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "name": "JS Code Node Margin and Tier Scoring",
+  "nodes": [
+    {
+      "id": "c1",
+      "name": "Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "path": "order-score",
+        "httpMethod": "POST"
+      }
+    },
+    {
+      "id": "c2",
+      "name": "Score Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const total = Number(input.total_price ?? 0);\nconst tier = total >= 500 ? \"platinum\" : total >= 200 ? \"gold\" : \"standard\";\nreturn { order_name: input.name, total, tier };"
+      }
+    },
+    {
+      "id": "c3",
+      "name": "Is Platinum",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "leftValue": "={{ $json.tier }}",
+              "rightValue": "platinum",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c4",
+      "name": "Alert Ops",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "#platinum-orders",
+        "text": "={{ \"Platinum order \" + $json.order_name }}"
+      }
+    }
+  ],
+  "connections": {
+    "Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Score Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Order": {
+      "main": [
+        [
+          {
+            "node": "Is Platinum",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Platinum": {
+      "main": [
+        [
+          {
+            "node": "Alert Ops",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  }
+}

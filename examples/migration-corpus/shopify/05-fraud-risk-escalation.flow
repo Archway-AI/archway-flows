@@ -1,0 +1,82 @@
+776bafc21fbbcb069a24fd96825f4044e65bd59456f7b3c602e2543359552bdd
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Fraud Risk Analysis Escalation"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "55555555-5555-4555-8555-555555555501",
+        "task_id": "shopify::admin::order_risk_analyzed",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order risk analyzed",
+        "config_field_values": []
+      },
+      {
+        "step_id": "55555555-5555-4555-8555-555555555502",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "High fraud risk",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"field\":\"order.riskLevel\",\"operator\":\"EQUAL_TO\",\"value\":\"HIGH\"}"
+          }
+        ]
+      },
+      {
+        "step_id": "55555555-5555-4555-8555-555555555503",
+        "task_id": "shopify::admin::add_order_tags",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Tag high risk order",
+        "config_field_values": [
+          {
+            "config_field_id": "tags",
+            "value": "[\"fraud-review\",\"high-risk\"]"
+          }
+        ]
+      },
+      {
+        "step_id": "55555555-5555-4555-8555-555555555504",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Alert risk team",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#fraud-ops"
+          },
+          {
+            "config_field_id": "message",
+            "value": "High risk order {{ order.name }} flagged for review"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "55555555-5555-4555-8555-555555555501",
+        "from_port_id": "output",
+        "to_step_id": "55555555-5555-4555-8555-555555555502",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "55555555-5555-4555-8555-555555555502",
+        "from_port_id": "then",
+        "to_step_id": "55555555-5555-4555-8555-555555555503",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "55555555-5555-4555-8555-555555555503",
+        "from_port_id": "output",
+        "to_step_id": "55555555-5555-4555-8555-555555555504",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

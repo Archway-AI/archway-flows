@@ -1,0 +1,283 @@
+{
+  "schema": "archway.flows.migration-corpus.v1",
+  "version": 1,
+  "fixtures": [
+    {
+      "id": "shopify-01-vip-order-tag-and-slack",
+      "source": "shopify-flow",
+      "file": "shopify/01-vip-order-tag-and-slack.flow",
+      "binary": false,
+      "title": "VIP order tag and Slack alert",
+      "category": "vip-tagging",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "id": "820982911946154501",
+          "name": "#1001",
+          "total_price": "320.00",
+          "currency": "USD",
+          "note": "Rush delivery",
+          "customer": {
+            "id": "70001",
+            "email": "vip@example.com",
+            "tags": "VIP,repeat"
+          }
+        }
+      }
+    },
+    {
+      "id": "shopify-02-high-value-hold-wait-refresh",
+      "source": "shopify-flow",
+      "file": "shopify/02-high-value-hold-wait-refresh.flow",
+      "binary": false,
+      "title": "High-value order hold with 48h wait and auto-inserted refresh",
+      "category": "wait-and-refresh",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": true,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "id": "820982911946154502",
+          "name": "#1002",
+          "total_price": "640.00",
+          "currency": "USD",
+          "fulfillment_status": "UNFULFILLED"
+        }
+      },
+      "dryRunPinData": {
+        "step_2222_4222_8222_222222222203_refresh": {
+          "order_id": "820982911946154502",
+          "name": "#1002",
+          "fulfillment_status": "unfulfilled",
+          "display_fulfillment_status": "UNFULFILLED",
+          "total_price": "640.00",
+          "currency": "USD"
+        }
+      }
+    },
+    {
+      "id": "shopify-03-payment-capture-shop-money-blocker",
+      "source": "shopify-flow",
+      "file": "shopify/03-payment-capture-shop-money-blocker.flow",
+      "binary": false,
+      "title": "Payment capture using shop money (fail-closed review blocker)",
+      "category": "payment-blocker",
+      "expectedOk": true,
+      "expectedMigrationStatus": "partial",
+      "expectedBlockerCount": 1,
+      "expectedBlockerCodes": [
+        "SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW"
+      ],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": false
+    },
+    {
+      "id": "shopify-04-low-stock-inventory-alert",
+      "source": "shopify-flow",
+      "file": "shopify/04-low-stock-inventory-alert.flow",
+      "binary": false,
+      "title": "Low-stock warehouse inventory alert",
+      "category": "inventory-alert",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "inventory_item_id": "4400112233",
+          "location_id": "990011",
+          "available": 3
+        }
+      }
+    },
+    {
+      "id": "shopify-05-fraud-risk-escalation",
+      "source": "shopify-flow",
+      "file": "shopify/05-fraud-risk-escalation.flow",
+      "binary": false,
+      "title": "Fraud risk escalation on derived order_risk_analyzed trigger",
+      "category": "fraud-escalation",
+      "expectedOk": true,
+      "expectedMigrationStatus": "partial",
+      "expectedBlockerCount": 1,
+      "expectedBlockerCodes": [
+        "SHOPIFY_TRIGGER_APPROXIMATION"
+      ],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": false
+    },
+    {
+      "id": "shopify-06-cancelled-order-ticket",
+      "source": "shopify-flow",
+      "file": "shopify/06-cancelled-order-ticket.flow",
+      "binary": false,
+      "title": "Cancelled order support ticket and Slack escalation",
+      "category": "cancelled-order",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "id": "820982911946154506",
+          "name": "#1006",
+          "customer": {
+            "email": "buyer@example.com"
+          }
+        }
+      }
+    },
+    {
+      "id": "shopify-07-binary-digest-prefixed",
+      "source": "shopify-flow",
+      "file": "shopify/07-binary-digest-prefixed.flow",
+      "binary": true,
+      "title": "Binary-digest-prefixed .flow export with lossless 64-bit IDs",
+      "category": "binary-prefix-64bit",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectLossless64BitId": "9007199254740993",
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "id": "9007199254740993",
+          "name": "#1007"
+        }
+      }
+    },
+    {
+      "id": "shopify-08-liquid-control-tags-64bit-ids",
+      "source": "shopify-flow",
+      "file": "shopify/08-liquid-control-tags-64bit-ids.flow",
+      "binary": false,
+      "title": "Liquid control tags and lossless 64-bit order IDs",
+      "category": "liquid-and-64bit",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectLossless64BitId": "820982911946154501",
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "payload": {
+          "id": "820982911946154501",
+          "name": "#1008",
+          "currency": "USD",
+          "total_price": "149.50",
+          "line_items": [
+            {
+              "sku": "SKU-ALPHA",
+              "title": "<b>Merino Hoodie</b>",
+              "quantity": 2,
+              "price": "50.00"
+            },
+            {
+              "sku": "SKU-BETA",
+              "title": "Canvas Cap",
+              "quantity": 1,
+              "price": "49.50"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "n8n-09-order-slack-klaviyo",
+      "source": "n8n",
+      "file": "n8n/09-order-slack-klaviyo.json",
+      "binary": false,
+      "title": "n8n Order webhook to Slack and Klaviyo event sync",
+      "category": "order-slack-klaviyo",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "name": "#2009",
+        "total_price": 340,
+        "customer_email": "vip@example.com",
+        "order_id": "ord_2009"
+      }
+    },
+    {
+      "id": "n8n-10-explicit-foreach-batch-loop",
+      "source": "n8n",
+      "file": "n8n/10-explicit-foreach-batch-loop.json",
+      "binary": false,
+      "title": "n8n splitInBatches flattened into explicit for_each batch loop",
+      "category": "foreach-batch-loop",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectForEach": true,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "items": [
+          {
+            "id": "item_1",
+            "sku": "A1"
+          },
+          {
+            "id": "item_2",
+            "sku": "B2"
+          }
+        ]
+      }
+    },
+    {
+      "id": "n8n-11-js-code-node-transform",
+      "source": "n8n",
+      "file": "n8n/11-js-code-node-transform.json",
+      "binary": false,
+      "title": "n8n JS Code node transform into isolated QuickJS-NG step",
+      "category": "js-code-transform",
+      "expectedOk": true,
+      "expectedMigrationStatus": "complete",
+      "expectedBlockerCount": 0,
+      "expectedBlockerCodes": [],
+      "expectPostWaitRefresh": false,
+      "expectCodeNode": true,
+      "expectDryRunStrict": true,
+      "dryRunInput": {
+        "name": "#2011",
+        "total_price": 625
+      }
+    },
+    {
+      "id": "n8n-12-unsupported-node-durable-blocker",
+      "source": "n8n",
+      "file": "n8n/12-unsupported-node-durable-blocker.json",
+      "binary": false,
+      "title": "n8n unsupported custom ERP node emits durable review blocker",
+      "category": "unsupported-node-blocker",
+      "expectedOk": true,
+      "expectedMigrationStatus": "partial",
+      "expectedBlockerCount": 1,
+      "expectedBlockerCodes": [
+        "N8N_UNSUPPORTED_NODE"
+      ],
+      "expectPostWaitRefresh": false,
+      "expectDryRunStrict": false
+    }
+  ]
+}

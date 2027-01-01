@@ -2565,3 +2565,51 @@ test('documented repo-root CLI invocations (node packages/cli/dist/index.js --ve
   assert.equal(pnpmRun.status, 0, `pnpm run flows --version failed: ${pnpmRun.stderr}`);
   assert.match(pnpmRun.stdout, new RegExp(`\\b${pkg.version.replace(/\./g, '\\.')}\\b`));
 });
+
+test('scripts/check-doc-drift.mjs guards docs/PRODUCTION-READINESS.md Developer preview framing and required ops anchors', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-prod-readiness-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    for (const relPath of [
+      'README.md',
+      'docs/MIGRATING-FROM-N8N.md',
+      'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+      'docs/ESTATE-COMPATIBILITY.md',
+      'docs/SHOPIFY-QUICKSTART.md',
+    ]) {
+      await writeFile(join(syntheticRoot, relPath), await readFile(join(repoRoot, relPath), 'utf8'));
+    }
+
+    await writeFile(
+      join(syntheticRoot, 'docs/PRODUCTION-READINESS.md'),
+      '# Ops Guide\n\nArchway Flows is production-ready out of the box.\n',
+    );
+    const badRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(badRun.status, 0, 'Expected check-doc-drift.mjs to reject premature production-ready wording and missing anchors');
+    assert.match(badRun.stderr, /\[premature-production-ready\]/);
+    assert.match(badRun.stderr, /\[prod-readiness-developer-preview\]/);
+    assert.match(badRun.stderr, /\[prod-readiness-backup-drill\]/);
+    assert.match(badRun.stderr, /\[prod-readiness-soak\]/);
+    assert.match(badRun.stderr, /\[prod-readiness-replay\]/);
+    assert.match(badRun.stderr, /\[prod-readiness-qualify-shopify\]/);
+
+    await writeFile(
+      join(syntheticRoot, 'docs/PRODUCTION-READINESS.md'),
+      await readFile(join(repoRoot, 'docs/PRODUCTION-READINESS.md'), 'utf8'),
+    );
+    const okRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.equal(okRun.status, 0, `Expected clean docs/PRODUCTION-READINESS.md to pass: ${okRun.stderr}`);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});

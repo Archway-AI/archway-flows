@@ -1,0 +1,45 @@
+%6GXiz‹œ­¾Ïàñ$5FWhyŠ›¬½Îßð{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Binary Digest Prefixed Order Sync"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "77777777-7777-4777-8777-777777777701",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777702",
+        "task_id": "shopify::admin::add_order_tags",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Tag exact 64-bit order",
+        "config_field_values": [
+          { "config_field_id": "order_id", "value": 9007199254740993 },
+          { "config_field_id": "tags", "value": "[\"binary-import\", \"vip-sync\"]" }
+        ]
+      },
+      {
+        "step_id": "77777777-7777-4777-8777-777777777703",
+        "task_id": "shopify::admin::create_draft_order",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Create replacement draft order",
+        "config_field_values": [
+          { "config_field_id": "customer_id", "value": 9007199254740993 },
+          { "config_field_id": "line_items", "value": "[{\"variant_id\": 9007199254740993, \"quantity\": 1}]" },
+          { "config_field_id": "note", "value": "Replacement for order {{ order.name }}" }
+        ]
+      }
+    ],
+    "links": [
+      { "from_step_id": "77777777-7777-4777-8777-777777777701", "from_port_id": "output", "to_step_id": "77777777-7777-4777-8777-777777777702", "to_port_id": "input" },
+      { "from_step_id": "77777777-7777-4777-8777-777777777702", "from_port_id": "output", "to_step_id": "77777777-7777-4777-8777-777777777703", "to_port_id": "input" }
+    ]
+  }
+}
