@@ -23,6 +23,7 @@ export interface DryRunSimulationOptions {
   readonly validator?: FlowValidatorPort;
   readonly pinData?: RecordValue;
   readonly triggerPayload?: unknown;
+  readonly ignorePins?: boolean;
   readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly codeEvaluator?: (node: Node, input: unknown) => unknown | Promise<unknown>;
@@ -71,7 +72,93 @@ export interface DryRunProvenanceSummary {
 }
 export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly executionKind?: DryRunStepExecutionKind; readonly inconclusive?: boolean; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
-export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly provenanceSummary?: DryRunProvenanceSummary; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
+export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly provenanceSummary?: DryRunProvenanceSummary; readonly pinWarnings?: string[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
+const PIN_SHADOW_CHECK_NODE_TYPES = new Set([
+  'connect_tool',
+  'query',
+  'refresh_entity',
+  'http_request',
+  'subflow',
+  'agent',
+  'agent_loop',
+  'llm',
+  'cli',
+]);
+function safeCanonicalEqual(a: unknown, b: unknown): boolean {
+  try {
+    return canonicalizeJson(a) === canonicalizeJson(b);
+  } catch {
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch {
+      return Object.is(a, b);
+    }
+  }
+}
+function normalizeEntityIdScalar(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+function sanitizeWarningId(raw: string): string {
+  if (scanRawSecrets(raw).length > 0) return '[REDACTED]';
+  return raw.length > 128 ? `${raw.slice(0, 125)}...` : raw;
+}
+function expandEntityIdVariants(raw: string): Set<string> {
+  const variants = new Set<string>([raw]);
+  const gidMatch = /^gid:\/\/[^/]+\/[^/]+\/([^/?#]+)$/.exec(raw);
+  if (gidMatch?.[1]) {
+    variants.add(gidMatch[1]);
+  }
+  return variants;
+}
+interface ExtractedEntityId {
+  readonly field: string;
+  readonly value: string;
+}
+function extractTriggerEntityIds(triggerVal: unknown): ExtractedEntityId[] {
+  if (!isRecord(triggerVal)) return [];
+  const found: ExtractedEntityId[] = [];
+  const seenValues = new Set<string>();
+  const addFrom = (obj: RecordValue, prefix: string) => {
+    for (const key of ['admin_graphql_api_id', 'id', 'order_id']) {
+      const scalar = normalizeEntityIdScalar(obj[key]);
+      if (scalar !== null && !seenValues.has(scalar)) {
+        seenValues.add(scalar);
+        found.push({ field: `${prefix}${key}`, value: scalar });
+      }
+    }
+  };
+  if (isRecord(triggerVal.payload)) {
+    addFrom(triggerVal.payload, 'trigger.payload.');
+  }
+  addFrom(triggerVal, 'trigger.');
+  return found;
+}
+function extractPinnedStepEntityIds(output: unknown): ExtractedEntityId[] {
+  if (!isRecord(output)) return [];
+  const found: ExtractedEntityId[] = [];
+  const seenValues = new Set<string>();
+  const addFrom = (obj: RecordValue, prefix: string) => {
+    for (const key of ['order_id', 'id', 'admin_graphql_api_id']) {
+      const scalar = normalizeEntityIdScalar(obj[key]);
+      if (scalar !== null && !seenValues.has(scalar)) {
+        seenValues.add(scalar);
+        found.push({ field: `${prefix}${key}`, value: scalar });
+      }
+    }
+  };
+  addFrom(output, '');
+  if (isRecord(output.body)) {
+    addFrom(output.body, 'body.');
+  }
+  return found;
+}
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 class UnsafeSimulationData extends Error {}
@@ -1550,25 +1637,99 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       executedExternalWrites: 0,
     };
   };
-  const result = (error?: string): DryRunSimulationResult => ({
-    ok: !error,
-    dryRun: true,
-    executedExternalWrites: 0,
-    executedReadOnlyHooks,
-    finalStatus: error ? 'failed' : 'succeeded',
-    steps,
-    provenanceSummary: buildProvenanceSummary(),
-    ...(error ? { error } : {}),
-    ...(webhookResponse ? { webhookResponse } : {}),
-  });
+  let buildPinWarnings: () => string[] = () => [];
+  const result = (error?: string): DryRunSimulationResult => {
+    const pinWarnings = buildPinWarnings();
+    return {
+      ok: !error,
+      dryRun: true,
+      executedExternalWrites: 0,
+      executedReadOnlyHooks,
+      finalStatus: error ? 'failed' : 'succeeded',
+      steps,
+      provenanceSummary: buildProvenanceSummary(),
+      ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
+      ...(error ? { error } : {}),
+      ...(webhookResponse ? { webhookResponse } : {}),
+    };
+  };
   try {
     if (!isRecord(definition) || !isRecord(definition.trigger) || typeof definition.trigger.id !== 'string' || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) throw new Error('Invalid flow definition');
     allDefinitionNodes = definition.nodes as Node[];
     const nodes = new Map((definition.nodes as Node[]).map(node => [node.id, node]));
     const edges = definition.edges as Edge[];
-    const pins = { ...(isRecord(definition.pinData) ? definition.pinData : {}), ...options.pinData };
-    if (scanRawSecrets(pins).length) throw new Error('Raw secrets forbidden in pin data');
-    const context: RecordValue = { trigger: options.triggerPayload ?? pins[definition.trigger.id] ?? {}, steps: Object.create(null) as RecordValue, vars: {}, loop: {} };
+    const definitionPins = isRecord(definition.pinData) ? definition.pinData : {};
+    const optionPins = isRecord(options.pinData) ? options.pinData : {};
+    const ignorePins = options.ignorePins === true;
+    const mergedPins = { ...definitionPins, ...optionPins };
+    if (scanRawSecrets(mergedPins).length) throw new Error('Raw secrets forbidden in pin data');
+    const triggerId = definition.trigger.id;
+    const triggerPin = Object.hasOwn(optionPins, triggerId)
+      ? optionPins[triggerId]
+      : Object.hasOwn(definitionPins, triggerId)
+        ? definitionPins[triggerId]
+        : undefined;
+    const pins: RecordValue = ignorePins
+      ? (triggerPin !== undefined ? { [triggerId]: triggerPin } : {})
+      : mergedPins;
+    const hasCustomTriggerInput =
+      options.triggerPayload !== undefined &&
+      (!Object.hasOwn(definitionPins, triggerId) || !safeCanonicalEqual(options.triggerPayload, definitionPins[triggerId]));
+    const usedStaticDefinitionPin = (nodeId: string): boolean => {
+      if (ignorePins || !Object.hasOwn(definitionPins, nodeId)) return false;
+      if (!Object.hasOwn(optionPins, nodeId)) return true;
+      return safeCanonicalEqual(optionPins[nodeId], definitionPins[nodeId]);
+    };
+    buildPinWarnings = (): string[] => {
+      if (ignorePins || !hasCustomTriggerInput) return [];
+      const shadowedSteps: Array<{ readonly nodeId: string; readonly output: unknown }> = [];
+      const seenShadowedIds = new Set<string>();
+      for (const step of steps) {
+        if (
+          step.usedPinData &&
+          PIN_SHADOW_CHECK_NODE_TYPES.has(step.type) &&
+          usedStaticDefinitionPin(step.nodeId) &&
+          !seenShadowedIds.has(step.nodeId)
+        ) {
+          seenShadowedIds.add(step.nodeId);
+          shadowedSteps.push({ nodeId: step.nodeId, output: step.output });
+        }
+      }
+      if (shadowedSteps.length === 0) return [];
+      const warningsOut: string[] = [
+        `Static definition.pinData shadowed custom triggerPayload on step(s): ${shadowedSteps.map(s => s.nodeId).join(', ')}. Pass ignorePins: true (or update pinData) to simulate against the custom trigger input instead of saved fixtures.`,
+      ];
+      const triggerIds = extractTriggerEntityIds(options.triggerPayload);
+      if (triggerIds.length > 0) {
+        const triggerVariants = new Set<string>();
+        for (const entry of triggerIds) {
+          for (const v of expandEntityIdVariants(entry.value)) triggerVariants.add(v);
+        }
+        const triggerIdSummary = triggerIds
+          .map(entry => `${entry.field}=${JSON.stringify(sanitizeWarningId(entry.value))}`)
+          .join(', ');
+        for (const shadowed of shadowedSteps) {
+          const pinnedIds = extractPinnedStepEntityIds(shadowed.output);
+          if (pinnedIds.length === 0) continue;
+          const hasOverlap = pinnedIds.some(entry => {
+            for (const v of expandEntityIdVariants(entry.value)) {
+              if (triggerVariants.has(v)) return true;
+            }
+            return false;
+          });
+          if (!hasOverlap) {
+            const pinnedSummary = pinnedIds
+              .map(entry => `${entry.field}=${JSON.stringify(sanitizeWarningId(entry.value))}`)
+              .join(', ');
+            warningsOut.push(
+              `Pin ID mismatch on step "${shadowed.nodeId}": custom trigger supplied ${triggerIdSummary}, but static pinData returned ${pinnedSummary}.`,
+            );
+          }
+        }
+      }
+      return warningsOut;
+    };
+    const context: RecordValue = { trigger: options.triggerPayload ?? triggerPin ?? {}, steps: Object.create(null) as RecordValue, vars: {}, loop: {} };
     const maxSteps = Math.max(1, Math.min(options.maxSteps ?? 10_000, 100_000));
     const maxStepOutputBytes =
       typeof options.maxStepOutputBytes === 'number' && Number.isFinite(options.maxStepOutputBytes) && options.maxStepOutputBytes > 0

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyN8nCredentialMappings,
   evaluateKernelExpr,
+  findUnresolvedMigrationBlockers,
   importN8nWorkflow,
   simulateFlowDryRun,
   validateFlowDefinition,
@@ -2328,4 +2329,329 @@ test('P0-3: Shopify customer/product aliases, email->customer_email fallback on 
     }),
     'Order ord_1 (vip@example.com) cust cus_2 prod prod_3',
   );
+});
+
+test('Astra 6.3 v4 P0-1: durable migration blocker markers on imported n8n definitions + findUnresolvedMigrationBlockers across n8n, Shopify Flow, for_each bodies, and embedded subflows', async () => {
+  const hash = `sha256:${'a'.repeat(64)}`;
+  const descriptors = [
+    {
+      name: 'shopify_list_orders',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cursor: { type: 'string' },
+          limit: { type: 'integer', minimum: 1 },
+          status: { type: 'string' },
+          financial_status: { type: 'string' },
+          fulfillment_status: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'shopify_get_order',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { order_id: { type: 'string', minLength: 1 } },
+        required: ['order_id'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string' },
+          order_number: { type: 'string' },
+          total_price: { type: 'string' },
+          currency: { type: 'string' },
+        },
+        required: ['order_id', 'order_number'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'slack_post_message',
+      schemaHash: hash,
+      sideEffects: 'non_idempotent',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1 },
+        },
+        required: ['channel', 'text'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  // 1. n8n order:getAll -> Slack (N8N_PARAMETER_DROPPED + N8N_COLLECTION_CARDINALITY_MISMATCH)
+  const getAllImported = importN8nWorkflow(
+    {
+      name: 'P0-1 Orders GetAll Slack',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get All Orders',
+          type: 'n8n-nodes-base.shopify',
+          parameters: {
+            resource: 'order',
+            operation: 'getAll',
+            returnAll: true,
+            options: { financialStatus: 'paid' },
+          },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#orders',
+            text: '=Paid order {{ $json.name }}',
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['Get All Orders']),
+        'Get All Orders': main(['Notify Slack']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+  await assertStrictAndWasmParity(getAllImported);
+  assert.equal(getAllImported.report.migrationAssessment.activationBlocked, true);
+
+  const persistedGetAllDef = JSON.parse(JSON.stringify(getAllImported.definition));
+  const listNode = persistedGetAllDef.nodes.find(n => n.tool === 'shopify_list_orders');
+  const getAllSlackNode = persistedGetAllDef.nodes.find(n => n.tool === 'slack_post_message');
+  assert.equal(listNode.manualReviewRequired, true);
+  assert.equal(listNode.config?.manualReviewRequired, true);
+  assert.ok(Array.isArray(listNode.config?.manualReviewReasons) && listNode.config.manualReviewReasons.length > 0);
+  assert.equal(getAllSlackNode.manualReviewRequired, true);
+  assert.equal(getAllSlackNode.config?.manualReviewRequired, true);
+  assert.ok(Array.isArray(getAllSlackNode.config?.manualReviewReasons) && getAllSlackNode.config.manualReviewReasons.length > 0);
+
+  const getAllBlockers = findUnresolvedMigrationBlockers(persistedGetAllDef);
+  assert.equal(getAllBlockers.length, 2);
+  const listBlocker = getAllBlockers.find(b => b.nodeId === listNode.id);
+  const slackBlocker = getAllBlockers.find(b => b.nodeId === getAllSlackNode.id);
+  assert.ok(listBlocker);
+  assert.equal(listBlocker.scope, 'node');
+  assert.equal(listBlocker.kind, 'manual_review');
+  assert.ok(listBlocker.reasons.some(r => r.includes('returnAll')));
+  assert.ok(slackBlocker);
+  assert.equal(slackBlocker.scope, 'node');
+  assert.equal(slackBlocker.kind, 'manual_review');
+  assert.ok(slackBlocker.reasons.some(r => r.includes('name')));
+
+  // 2. n8n order:get -> Slack with unknown output field (N8N_UNKNOWN_OUTPUT_FIELD)
+  const unknownFieldImported = importN8nWorkflow(
+    {
+      name: 'P0-1 Unknown Output Field',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get Order',
+          type: 'n8n-nodes-base.shopify',
+          parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.id }}' },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#orders',
+            text: '=Paid order {{ $json.nonexistent_shopify_prop }}',
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['Get Order']),
+        'Get Order': main(['Notify Slack']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+  await assertStrictAndWasmParity(unknownFieldImported);
+  assert.equal(unknownFieldImported.report.migrationAssessment.activationBlocked, true);
+  const persistedUnknownDef = JSON.parse(JSON.stringify(unknownFieldImported.definition));
+  const unknownSlack = persistedUnknownDef.nodes.find(n => n.tool === 'slack_post_message');
+  assert.equal(unknownSlack.manualReviewRequired, true);
+  assert.equal(unknownSlack.config?.manualReviewRequired, true);
+  assert.ok(unknownSlack.config?.manualReviewReasons.some(r => r.includes('nonexistent_shopify_prop')));
+
+  const unknownBlockers = findUnresolvedMigrationBlockers(persistedUnknownDef);
+  assert.equal(unknownBlockers.length, 1);
+  assert.equal(unknownBlockers[0].scope, 'node');
+  assert.equal(unknownBlockers[0].nodeId, unknownSlack.id);
+  assert.equal(unknownBlockers[0].kind, 'manual_review');
+  assert.ok(unknownBlockers[0].reasons.some(r => r.includes('nonexistent_shopify_prop')));
+
+  // 3. Clean n8n order:get -> Slack with known field ($json.name) returns []
+  const cleanImported = importN8nWorkflow(
+    {
+      name: 'P0-1 Clean Order Slack',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get Order',
+          type: 'n8n-nodes-base.shopify',
+          parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.id }}' },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#orders',
+            text: '=Paid order {{ $json.name }}',
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['Get Order']),
+        'Get Order': main(['Notify Slack']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+  await assertStrictAndWasmParity(cleanImported);
+  assert.equal(cleanImported.report.migrationAssessment.activationBlocked, false);
+  assert.deepEqual(findUnresolvedMigrationBlockers(cleanImported.definition), []);
+
+  // 4. Trigger-level manual review (unresolved Shopify trigger topic) stamps definition.trigger.manualReviewRequired
+  const unresolvedTriggerImported = importN8nWorkflow({
+    name: 'P0-1 Unresolved Trigger Topic',
+    nodes: [
+      { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: '={{ $env.TOPIC }}' } },
+      noop('Done'),
+    ],
+    connections: { 'Shopify Trigger': main(['Done']) },
+  });
+  await assertStrictAndWasmParity(unresolvedTriggerImported);
+  assert.equal(unresolvedTriggerImported.definition.trigger.manualReviewRequired, true);
+  assert.ok(Array.isArray(unresolvedTriggerImported.definition.trigger.manualReviewReasons));
+  const triggerBlockers = findUnresolvedMigrationBlockers(unresolvedTriggerImported.definition);
+  assert.equal(triggerBlockers.length, 1);
+  assert.equal(triggerBlockers[0].scope, 'trigger');
+  assert.equal(triggerBlockers[0].nodeId, unresolvedTriggerImported.definition.trigger.id);
+  assert.equal(triggerBlockers[0].kind, 'manual_review');
+  assert.ok(triggerBlockers[0].reasons.length > 0);
+
+  // 5. Shopify Flow definition with trigger: { manualReviewRequired: true } (PR #88 shape) is also caught
+  const shopifyTriggerBlockerDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'shopify-trigger-review',
+    title: 'Shopify Trigger Review',
+    tenant: { connectProfileSlug: 'shopify' },
+    trigger: {
+      id: 'start',
+      type: 'webhook',
+      provider: 'shopify',
+      manualReviewRequired: true,
+      manualReviewReason: 'Shopify Flow trigger requires manual webhook topic mapping.',
+    },
+    nodes: [{ id: 'placeholder_step', type: 'noop', title: 'Unsupported Action', config: { migrationPlaceholder: true } }],
+    edges: [{ from: 'start', port: 'out', to: 'placeholder_step' }],
+  };
+  const shopifyBlockers = findUnresolvedMigrationBlockers(shopifyTriggerBlockerDef);
+  assert.equal(shopifyBlockers.length, 2);
+  assert.deepEqual(shopifyBlockers[0], {
+    scope: 'trigger',
+    nodeId: 'start',
+    kind: 'manual_review',
+    reasons: ['Shopify Flow trigger requires manual webhook topic mapping.'],
+  });
+  assert.equal(shopifyBlockers[1].scope, 'node');
+  assert.equal(shopifyBlockers[1].nodeId, 'placeholder_step');
+  assert.equal(shopifyBlockers[1].kind, 'placeholder');
+  assert.ok(shopifyBlockers[1].reasons.length > 0);
+
+  // Minimal PR #88 trigger shape without id or explicit reason
+  const minimalTriggerBlockers = findUnresolvedMigrationBlockers({
+    trigger: { manualReviewRequired: true },
+    nodes: [],
+    edges: [],
+  });
+  assert.equal(minimalTriggerBlockers.length, 1);
+  assert.equal(minimalTriggerBlockers[0].scope, 'trigger');
+  assert.equal(minimalTriggerBlockers[0].nodeId, 'trigger');
+  assert.equal(minimalTriggerBlockers[0].kind, 'manual_review');
+  assert.ok(minimalTriggerBlockers[0].reasons.length > 0);
+
+  // 6. Recursive walk across for_each.body.nodes, for_each sequence body, and embedded subflow definitions
+  const nestedDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'nested-blockers',
+    title: 'Nested Blockers',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_graph',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: {
+          nodes: [
+            { id: 'inner_placeholder', type: 'noop', config: { migrationPlaceholder: true, placeholderReason: 'Replace inner step.' } },
+          ],
+          edges: [],
+        },
+      },
+      {
+        id: 'loop_seq',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [
+          { id: 'seq_review', type: 'code', config: { manualReviewRequired: true, manualReviewReasons: ['Adapt loop helper'] } },
+        ],
+      },
+      {
+        id: 'child_subflow',
+        type: 'subflow',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-subflow',
+          title: 'Child Subflow',
+          tenant: { connectProfileSlug: 'default' },
+          trigger: { id: 'sub_start', type: 'subflow', manualReviewRequired: true },
+          nodes: [
+            { id: 'sub_node', type: 'noop', migrationPlaceholder: true, placeholderReason: 'Subflow placeholder' },
+          ],
+          edges: [{ from: 'sub_start', port: 'out', to: 'sub_node' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'loop_graph' },
+      { from: 'loop_graph', port: 'after_loop', to: 'loop_seq' },
+      { from: 'loop_seq', port: 'after_loop', to: 'child_subflow' },
+    ],
+  };
+  const nestedBlockers = findUnresolvedMigrationBlockers(nestedDef);
+  assert.deepEqual(
+    nestedBlockers.map(b => [b.scope, b.nodeId, b.kind]),
+    [
+      ['node', 'inner_placeholder', 'placeholder'],
+      ['node', 'seq_review', 'manual_review'],
+      ['trigger', 'sub_start', 'manual_review'],
+      ['node', 'sub_node', 'placeholder'],
+    ],
+  );
+  assert.deepEqual(nestedBlockers[0].reasons, ['Replace inner step.']);
+  assert.deepEqual(nestedBlockers[1].reasons, ['Adapt loop helper']);
+  assert.deepEqual(nestedBlockers[3].reasons, ['Subflow placeholder']);
+
+  // Defensive checks for null/primitive/cyclic inputs
+  assert.deepEqual(findUnresolvedMigrationBlockers(null), []);
+  assert.deepEqual(findUnresolvedMigrationBlockers(undefined), []);
+  const cyclic = { trigger: { id: 'start', type: 'manual' }, nodes: [], edges: [] };
+  cyclic.nodes.push({ id: 'self_subflow', type: 'subflow', definition: cyclic });
+  assert.deepEqual(findUnresolvedMigrationBlockers(cyclic), []);
 });

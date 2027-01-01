@@ -3786,16 +3786,48 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   }
 
   const manualReviewNodeIds = new Set<string>();
-  const markManualReview = (node: RecordValue, nodeId: string, reason: string): void => {
-    manualReviewNodeIds.add(nodeId);
-    node.manualReviewRequired = true;
-    if (typeof node.manualReviewReason === 'string' && node.manualReviewReason.trim().length > 0) {
-      if (!node.manualReviewReason.includes(reason)) {
-        node.manualReviewReason = `${node.manualReviewReason} ${reason}`;
+  const appendManualReviewReason = (target: RecordValue, reason: string): void => {
+    const safeReason = safeLabel(reason).trim();
+    if (!safeReason) return;
+    if (typeof target.manualReviewReason === 'string' && target.manualReviewReason.trim().length > 0) {
+      if (!target.manualReviewReason.includes(safeReason)) {
+        target.manualReviewReason = `${target.manualReviewReason} ${safeReason}`;
       }
     } else {
-      node.manualReviewReason = reason;
+      target.manualReviewReason = safeReason;
     }
+  };
+  const markManualReview = (node: RecordValue, nodeId: string, reason: string): void => {
+    manualReviewNodeIds.add(nodeId);
+    const safeReason = safeLabel(reason).trim();
+    node.manualReviewRequired = true;
+    appendManualReviewReason(node, safeReason);
+    const cfg: RecordValue = isRecord(node.config) ? { ...node.config } : {};
+    cfg.manualReviewRequired = true;
+    const reasons = Array.isArray(cfg.manualReviewReasons)
+      ? cfg.manualReviewReasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    if (safeReason && !reasons.includes(safeReason)) {
+      reasons.push(safeReason);
+    }
+    cfg.manualReviewReasons = reasons;
+    node.config = cfg;
+  };
+  const stampTriggerManualReview = (target: RecordValue, reason: string): void => {
+    const safeReason = safeLabel(reason).trim();
+    target.manualReviewRequired = true;
+    appendManualReviewReason(target, safeReason);
+    const reasons = Array.isArray(target.manualReviewReasons)
+      ? target.manualReviewReasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    if (safeReason && !reasons.includes(safeReason)) {
+      reasons.push(safeReason);
+    }
+    target.manualReviewReasons = reasons;
+  };
+  const markTriggerManualReview = (target: RecordValue, reason: string): void => {
+    manualReviewNodeIds.add('trigger');
+    stampTriggerManualReview(target, reason);
   };
 
   let trigger: RecordValue;
@@ -3803,10 +3835,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   if (!triggerRaw) {
     trigger = { id: triggerId, type: 'manual' };
     if (disabledTriggerNode) {
+      const disabledReason = `Trigger "${disabledTriggerNode.name}" is disabled in n8n and cannot be imported as an active trigger; enable it or replace the trigger in Studio.`;
+      stampTriggerManualReview(trigger, disabledReason);
       pushImportError(
         'N8N_DISABLED_TRIGGER',
         '$.trigger',
-        `Trigger "${disabledTriggerNode.name}" is disabled in n8n and cannot be imported as an active trigger; enable it or replace the trigger in Studio.`,
+        disabledReason,
         disabledTriggerNode.name,
         triggerId,
       );
@@ -3830,12 +3864,13 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           ...(topicCheck.eventTypes.length > 0 ? { eventTypes: topicCheck.eventTypes } : {}),
         };
         if (topicCheck.unresolvedReason !== undefined) {
-          manualReviewNodeIds.add('trigger');
+          const topicReason = `Shopify trigger "${triggerRaw.name}" topic could not be resolved statically (${topicCheck.unresolvedReason}); configure eventTypes explicitly in Studio before activation.`;
+          markTriggerManualReview(trigger, topicReason);
           warnings.push({
             nodeName: triggerRaw.name,
             nodeId: triggerId,
             code: 'N8N_TRIGGER_TOPIC_UNRESOLVED',
-            message: `Shopify trigger "${triggerRaw.name}" topic could not be resolved statically (${topicCheck.unresolvedReason}); configure eventTypes explicitly in Studio before activation.`,
+            message: topicReason,
           });
         }
       } else {
@@ -3868,10 +3903,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       }
       trigger = { id: triggerId, type: 'schedule', cron: derived.cron, timezone: resolvedTimezone };
       if (!derived.supported) {
+        const schedReason = `Schedule trigger "${triggerRaw.name}" could not be converted accurately (${derived.reason ?? 'unsupported schedule'}); configure a 5-field cron expression in Studio.`;
+        stampTriggerManualReview(trigger, schedReason);
         pushImportError(
           'N8N_SCHEDULE_UNSUPPORTED',
           '$.trigger.cron',
-          `Schedule trigger "${triggerRaw.name}" could not be converted accurately (${derived.reason ?? 'unsupported schedule'}); configure a 5-field cron expression in Studio.`,
+          schedReason,
           triggerRaw.name,
           triggerId,
         );
@@ -5693,10 +5730,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           language: 'javascript',
           code: safeCode,
           input: { $expr: resolveDataSourceBase(nodeId) },
-          ...(manualReviewReason !== undefined
-            ? { manualReviewRequired: true, manualReviewReason }
-            : {}),
         };
+        if (manualReviewReason !== undefined) {
+          markManualReview(converted, nodeId, manualReviewReason);
+        }
       }
     } else if (lower === 'n8n-nodes-base.httprequest') {
       mappedNodes += 1;
@@ -8022,6 +8059,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   if (pendingManualReviewReasons.size > 0) {
     const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));
     for (const [targetId, reasons] of pendingManualReviewReasons) {
+      if (targetId === 'trigger' || targetId === triggerId) {
+        for (const reason of reasons) {
+          markTriggerManualReview(trigger, reason);
+        }
+        continue;
+      }
       const targetNode = convertedById.get(targetId);
       if (!targetNode || isMigrationPlaceholderNode(targetNode)) continue;
       for (const reason of reasons) {
@@ -8064,12 +8107,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           const pairKey = `${splitId}->${targetId}`;
           if (flaggedFanoutPairs.has(pairKey)) continue;
           flaggedFanoutPairs.add(pairKey);
-          manualReviewNodeIds.add(targetId);
           const targetTitle = String(targetNode.title ?? targetId);
-          targetNode.manualReviewRequired = true;
-          if (typeof targetNode.manualReviewReason !== 'string') {
-            targetNode.manualReviewReason = `Split Out "${splitTitle}" feeds "${targetTitle}" directly without a for_each loop; wrap in a for_each node over steps.${splitId}.output before activation.`;
-          }
+          const fanoutReason = `Split Out "${splitTitle}" feeds "${targetTitle}" directly without a for_each loop; wrap in a for_each node over steps.${splitId}.output before activation.`;
+          markManualReview(targetNode, targetId, fanoutReason);
           warnings.push({
             nodeName: targetTitle,
             nodeId: targetId,
@@ -8504,6 +8544,39 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     );
   }
   if (rejectedLoopIds.size > rejectedBeforeSizing) pruneUnreachable();
+
+  {
+    const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));
+    const warningMessageByNodeId = new Map<string, string>();
+    for (const w of warnings) {
+      if (w.nodeId && !warningMessageByNodeId.has(w.nodeId)) {
+        warningMessageByNodeId.set(w.nodeId, w.message);
+      }
+    }
+    for (const reviewId of manualReviewNodeIds) {
+      if (reviewId === 'trigger' || reviewId === triggerId) {
+        if (trigger.manualReviewRequired !== true) {
+          stampTriggerManualReview(
+            trigger,
+            warningMessageByNodeId.get(triggerId) ?? 'Trigger requires manual review before activation.',
+          );
+        }
+        continue;
+      }
+      const node = convertedById.get(reviewId);
+      if (!node || isMigrationPlaceholderNode(node)) continue;
+      const cfg = isRecord(node.config) ? node.config : null;
+      if (node.manualReviewRequired !== true || cfg?.manualReviewRequired !== true) {
+        markManualReview(
+          node,
+          reviewId,
+          typeof node.manualReviewReason === 'string' && node.manualReviewReason.trim().length > 0
+            ? node.manualReviewReason
+            : (warningMessageByNodeId.get(reviewId) ?? 'Step requires manual review before activation.'),
+        );
+      }
+    }
+  }
 
   const ui: RecordValue = {};
   if (Object.keys(positions).length > 0) ui.positions = positions;
