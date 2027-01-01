@@ -7,6 +7,16 @@ const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const FORBIDDEN_FORM_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS = ['loop_returns', 'recharge'] as const;
+const NATIVE_EXTENDED_WEBHOOK_PROVIDER_SET: ReadonlySet<string> = new Set(NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS);
+
+export type NativeWebhookProviderId =
+  | WebhookProviderId
+  | (typeof NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS)[number];
+
+function isSupportedWebhookProviderId(value: unknown): value is NativeWebhookProviderId {
+  return isWebhookProviderId(value) || (typeof value === 'string' && NATIVE_EXTENDED_WEBHOOK_PROVIDER_SET.has(value));
+}
 
 function isJsonWhitespace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13;
@@ -112,7 +122,7 @@ export function parseJsonPreservingUnsafeIds(rawText: string): unknown {
 }
 
 export interface ProviderWebhookInput {
-  readonly provider: WebhookProviderId;
+  readonly provider: NativeWebhookProviderId;
   readonly rawBody: Buffer;
   readonly headers: Headers;
   readonly secret: string | null;
@@ -134,7 +144,7 @@ export type ProviderWebhookVerification =
   | {
       readonly ok: true;
       readonly kind: 'event';
-      readonly provider: WebhookProviderId;
+      readonly provider: NativeWebhookProviderId;
       readonly eventType: string;
       readonly eventTypes?: readonly string[];
       readonly deliveryId: string | null;
@@ -159,7 +169,7 @@ function decodeBase64Strict(raw: string, expectedBytes: number): Buffer | null {
   const trimmed = raw.trim();
   if (!trimmed || !/^[A-Za-z0-9+/]+=*$/.test(trimmed)) return null;
   const decoded = Buffer.from(trimmed, 'base64');
-  if (decoded.length !== expectedBytes) return null;
+  if (decoded.length !== expectedBytes || decoded.toString('base64') !== trimmed) return null;
   return decoded;
 }
 
@@ -273,13 +283,13 @@ function normalizeHubspotUri(uri: string): string {
 
 export function resolveTriggerWebhookProvider(definition: Record<string, unknown>): {
   readonly explicit: boolean;
-  readonly provider: WebhookProviderId;
+  readonly provider: NativeWebhookProviderId;
   readonly eventTypes: readonly string[] | null;
 } {
   const trigger = isPlainObject(definition.trigger) ? definition.trigger : null;
   const rawProvider = trigger?.provider;
   const explicit = rawProvider !== undefined;
-  const provider: WebhookProviderId = isWebhookProviderId(rawProvider) ? rawProvider : 'archway';
+  const provider: NativeWebhookProviderId = isSupportedWebhookProviderId(rawProvider) ? rawProvider : 'archway';
   const eventTypes =
     Array.isArray(trigger?.eventTypes) && trigger.eventTypes.every(v => typeof v === 'string')
       ? (trigger.eventTypes as string[])
@@ -578,6 +588,32 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       verifiedSigHex = digest.toString('hex');
       break;
     }
+    case 'loop_returns': {
+      const digest = verifyBase64HmacSha256(rawBody, secret, headers.get('x-loop-signature'));
+      if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
+      verifiedSigHex = digest.toString('hex');
+      headerDeliveryId = cleanString(headers.get('x-loop-delivery-id'));
+      headerEventType =
+        cleanString(headers.get('x-loop-trigger')) ??
+        cleanString(headers.get('x-loop-topic')) ??
+        cleanString(headers.get('x-loop-event'));
+      break;
+    }
+    case 'recharge': {
+      const sigHeader = headers.get('x-recharge-hmac-sha256')?.trim();
+      if (!sigHeader || !HEX_64_RE.test(sigHeader)) return { ok: false, status: 401, error: 'unauthorized' };
+      const digest = verifyHexHmacSha256(rawBody, secret, sigHeader);
+      if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
+      verifiedSigHex = digest.toString('hex');
+      headerDeliveryId = cleanString(headers.get('x-recharge-delivery-id'));
+      headerEventType = cleanString(headers.get('x-recharge-topic'));
+      break;
+    }
+    default: {
+      const _exhaustive: never = provider;
+      void _exhaustive;
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
   }
 
   const parsed = parseJsonBody(rawBody);
@@ -712,6 +748,17 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     case 'postmark': {
       eventType = cleanString(payload.RecordType) ?? 'webhook';
       deliveryId = null;
+      break;
+    }
+    case 'loop_returns': {
+      eventType = cleanString(payload.trigger) ?? cleanString(payload.topic) ?? headerEventType ?? 'webhook';
+      deliveryId = headerDeliveryId ?? cleanId(payload.id);
+      break;
+    }
+    case 'recharge': {
+      const charge = isPlainObject(payload.charge) ? payload.charge : null;
+      eventType = headerEventType ?? cleanString(payload.topic) ?? 'webhook';
+      deliveryId = headerDeliveryId ?? cleanId(charge?.id) ?? cleanId(payload.id);
       break;
     }
   }
