@@ -3253,6 +3253,13 @@ function parseTimestampMicros(value: unknown): bigint | null {
   return Number.isFinite(parsedMs) ? BigInt(parsedMs) * 1000n : null;
 }
 
+function selectRunTimestampIso(sqlMicros: unknown, fallbackValue: unknown): string | null {
+  const precise = nonEmptyTrimmed(sqlMicros);
+  if (precise) return precise;
+  if (fallbackValue instanceof Date) return fallbackValue.toISOString();
+  return nonEmptyTrimmed(fallbackValue);
+}
+
 function readObservedTimestamp(record: ObjectValue | null | undefined): unknown {
   if (!record) return null;
   return record.finished_at ?? record.started_at ?? record.updated_at ?? null;
@@ -3412,14 +3419,16 @@ export function summarizeRunReconciliation(
   const awaitingApproval = runCtx.awaitingApproval === true;
   const pendingActionId = nonEmptyTrimmed(runCtx.pendingActionId ?? fact.pending_action_id);
   const runObservedAt =
+    nonEmptyTrimmed(fact.run_finished_at) ??
+    nonEmptyTrimmed(fact.finished_at_iso) ??
     runCtx.finishedAt ??
-    fact.run_finished_at ??
     fact.finished_at ??
+    nonEmptyTrimmed(fact.run_started_at) ??
+    nonEmptyTrimmed(fact.started_at_iso) ??
     runCtx.startedAt ??
-    fact.run_started_at ??
     fact.started_at ??
+    nonEmptyTrimmed(fact.run_updated_at) ??
     runCtx.updatedAt ??
-    fact.run_updated_at ??
     fact.updated_at ??
     null;
 
@@ -7579,18 +7588,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         errorSummary: typeof run.error_summary === 'string' ? run.error_summary : null,
         awaitingApproval: waits,
         pendingActionId: waits && typeof fact.pending_action_id === 'string' ? fact.pending_action_id : null,
-        startedAt:
-          run.started_at instanceof Date
-            ? run.started_at.toISOString()
-            : typeof run.started_at === 'string'
-              ? run.started_at
-              : null,
-        finishedAt:
-          run.finished_at instanceof Date
-            ? run.finished_at.toISOString()
-            : typeof run.finished_at === 'string'
-              ? run.finished_at
-              : null,
+        startedAt: selectRunTimestampIso(fact.run_started_at ?? fact.started_at_iso, run.started_at),
+        finishedAt: selectRunTimestampIso(fact.run_finished_at ?? fact.finished_at_iso, run.finished_at),
       });
       return {
         ...run,
@@ -15663,18 +15662,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         errorSummary: typeof maskedRun.error_summary === 'string' ? maskedRun.error_summary : null,
         awaitingApproval: waits,
         pendingActionId: waits && typeof fact.pending_action_id === 'string' ? fact.pending_action_id : null,
-        startedAt:
-          maskedRun.started_at instanceof Date
-            ? maskedRun.started_at.toISOString()
-            : typeof maskedRun.started_at === 'string'
-              ? maskedRun.started_at
-              : null,
-        finishedAt:
-          maskedRun.finished_at instanceof Date
-            ? maskedRun.finished_at.toISOString()
-            : typeof maskedRun.finished_at === 'string'
-              ? maskedRun.finished_at
-              : null,
+        startedAt: selectRunTimestampIso(fact.run_started_at ?? fact.started_at_iso, maskedRun.started_at),
+        finishedAt: selectRunTimestampIso(fact.run_finished_at ?? fact.finished_at_iso, maskedRun.finished_at),
       });
 
       // Match across the ENTIRE set of current issues (both resolved and unresolved) so a bare retry
@@ -15735,6 +15724,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       const nextItems: Record<string, StoredReconciliationIssueResolution> = {};
       for (const [k, v] of existingParsed.byIssueKey) {
         nextItems[k] = v;
+      }
+      if (existingParsed.legacyScoped !== null) {
+        for (const resolvedItem of summary.resolved_items) {
+          if (nextItems[resolvedItem.issue_key] || !resolvedItem.resolution) continue;
+          nextItems[resolvedItem.issue_key] = {
+            issue_key: resolvedItem.issue_key,
+            category: resolvedItem.category,
+            step_id: resolvedItem.step_id,
+            evidence_digest: resolvedItem.evidence_digest,
+            resolved_at: resolvedItem.resolution.resolved_at,
+            resolved_by: resolvedItem.resolution.resolved_by,
+            note: resolvedItem.resolution.note,
+          };
+        }
       }
       nextItems[entry.issue_key] = entry;
       const nextPayload: StoredReconciliationResolutionMapV2 = {

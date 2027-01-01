@@ -1525,6 +1525,167 @@ describe('buildReconciliationQueue', () => {
               headers: { 'Content-Type': 'application/json' },
             }),
         },
+        {
+          label: 'P2-16-04: malformed nested reconciliation item missing issue_key/step_id/evidence_digest/resolved',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    id: 'run_1',
+                    status: 'succeeded',
+                    reconciliation_summary: {
+                      items: [{ category: 'capture_reconciliation' }],
+                    },
+                  },
+                ],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: malformed entry in unresolved_items missing boolean resolved',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    id: 'run_1',
+                    status: 'succeeded',
+                    reconciliation_summary: {
+                      unresolved_items: [
+                        {
+                          issue_key: 'capture_reconciliation:capture_payment:abcd1234abcd1234',
+                          category: 'capture_reconciliation',
+                          step_id: 'capture_payment',
+                          evidence_digest: 'abcd1234abcd1234',
+                        },
+                      ],
+                    },
+                  },
+                ],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: malformed entry in resolved_items',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    id: 'run_1',
+                    status: 'succeeded',
+                    reconciliation_summary: {
+                      resolved_items: [{ category: 'capture_reconciliation', resolved: true }],
+                    },
+                  },
+                ],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: run missing non-empty id',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [{ id: '   ', status: 'succeeded' }],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: run missing non-empty status',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [{ id: 'run_1' }],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: null reconciliation_summary on discovery run',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [{ id: 'run_1', status: 'succeeded', reconciliation_summary: null }],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: non-array items in reconciliation_summary',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [{ id: 'run_1', status: 'succeeded', reconciliation_summary: { items: {} } }],
+                has_more: false,
+                scan_truncated: false,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: contradictory pagination scan_truncated=true with has_more=false and next_cursor=null',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: false,
+                scan_truncated: true,
+                next_cursor: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: contradictory pagination scan_truncated=true with has_more=false and cursor',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: false,
+                scan_truncated: true,
+                next_cursor: 'cur_orphan',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+        {
+          label: 'P2-16-04: contradictory pagination scan_truncated=true with has_more=true and empty cursor',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: true,
+                scan_truncated: true,
+                next_cursor: '  ',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
       ];
 
       for (const testCase of malformedCases) {
@@ -1568,6 +1729,81 @@ describe('buildReconciliationQueue', () => {
         scan_truncated: false,
         next_cursor: null,
       });
+
+      // Compatibility fixture: older run with aggregate reconciliation_summary (no nested items array)
+      // plus a modern run with structured items and valid truncated continuation cursor.
+      const compatEnvelope = {
+        runs: [
+          {
+            id: 'run_legacy_summary_only',
+            flow_slug: 'high-risk-capture',
+            status: 'succeeded',
+            reconciliation_summary: {
+              payment_reconciliation_count: 1,
+              first_payment_step_id: 'capture_payment',
+              first_payment_settlement_status: 'reconciliation_required',
+              first_payment_receipt_id: 'tx_compat_1',
+              truncated_fulfillment_count: 0,
+              first_truncated_step_id: null,
+              routed_error_count: 0,
+              first_routed_error_step_id: null,
+              first_routed_error_tool_name: null,
+              recorded_step_count: 1,
+              simulated_step_count: 0,
+              live_step_count: 1,
+              unattested_external_step_count: 0,
+              provenance_mode: 'fully_live',
+              resolved: false,
+            },
+          },
+          {
+            id: 'run_modern_structured',
+            flow_slug: 'high-risk-capture',
+            status: 'succeeded',
+            reconciliation_summary: {
+              payment_reconciliation_count: 1,
+              provenance_mode: 'fully_live',
+              items: [
+                {
+                  issue_key: 'capture_reconciliation:capture_payment:1111aaaa2222bbbb',
+                  category: 'capture_reconciliation',
+                  step_id: 'capture_payment',
+                  evidence_digest: '1111aaaa2222bbbb',
+                  resolved: false,
+                  resolution: null,
+                },
+              ],
+              unresolved_items: [
+                {
+                  issue_key: 'capture_reconciliation:capture_payment:1111aaaa2222bbbb',
+                  category: 'capture_reconciliation',
+                  step_id: 'capture_payment',
+                  evidence_digest: '1111aaaa2222bbbb',
+                  resolved: false,
+                  resolution: null,
+                },
+              ],
+              resolved_items: [],
+              resolved: false,
+            },
+          },
+        ],
+        include_resolved: false,
+        priority: 'financial',
+        has_more: true,
+        scan_truncated: true,
+        next_cursor: 'cur_compat_next',
+      };
+      const compatClient = new FlowsApiClient({
+        baseUrl: '/api/flows',
+        fetch: vi.fn(async () =>
+          new Response(JSON.stringify(compatEnvelope), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ),
+      });
+      await expect(compatClient.listReconciliationRuns()).resolves.toEqual(compatEnvelope);
     });
 
     it('P1-14-01 Residual A (client fallback): legacy resolution on shared approve_hold alias suppresses NEITHER of 2 independent approvals', () => {

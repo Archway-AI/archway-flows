@@ -2092,6 +2092,273 @@ test('Astra v15 P1-14-01 Residuals A & B, P1-15-02, and P2-14-01/P2-15-04: legac
     assert.equal(page2.scan_truncated, false);
     assert.equal(page2.has_more, false);
     assert.equal(page2.next_cursor, null);
+
+    // =========================================================================
+    // 6. P2-16-02 — Preserve PostgreSQL microsecond precision on run-level
+    //    legacy v1 timestamps in BOTH read (describeRuns) and resolve paths
+    // =========================================================================
+    await withOrgTx(pool, orgA, async client => {
+      await insertRunAt(
+        client,
+        'run_v16_micros_unresolved',
+        flowPayId,
+        verPayId,
+        'succeeded',
+        '2027-01-01T12:00:00.000000Z',
+        '2027-01-01T12:00:00.123600Z',
+      );
+      await client.query(
+        `UPDATE fl_runs SET error_summary = 'reconciliation_required: capture unconfirmed' WHERE id = 'run_v16_micros_unresolved'`,
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v16_micros_unresolved', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'capture_reconciliation',
+            step_id: '__run__',
+            resolved_at: '2027-01-01T12:00:00.123000Z',
+            resolved_by: 'legacy_micros_op',
+            note: 'Legacy v1 ack 600 microseconds earlier',
+          }),
+        ],
+      );
+
+      // Companion boundary check: exact equal microsecond timestamp IS safely bound
+      await insertRunAt(
+        client,
+        'run_v16_micros_exact_bound',
+        flowPayId,
+        verPayId,
+        'succeeded',
+        '2027-01-01T12:00:00.000000Z',
+        '2027-01-01T12:00:00.123000Z',
+      );
+      await client.query(
+        `UPDATE fl_runs SET error_summary = 'reconciliation_required: capture unconfirmed' WHERE id = 'run_v16_micros_exact_bound'`,
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v16_micros_exact_bound', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'capture_reconciliation',
+            step_id: '__run__',
+            resolved_at: '2027-01-01T12:00:00.123000Z',
+            resolved_by: 'legacy_micros_op',
+            note: 'Legacy v1 ack at exact completion microsecond',
+          }),
+        ],
+      );
+    });
+
+    const microsRead = (await (await app.request('/v1/runs/run_v16_micros_unresolved', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const microsSummary = microsRead.reconciliation_summary as Json;
+    assert.equal(
+      microsSummary.resolved,
+      false,
+      'run-level capture at .123600Z must NOT be suppressed by legacy v1 ack at .123000Z',
+    );
+    assert.equal(microsSummary.unresolved_count, 1);
+    assert.equal((microsSummary.unresolved_items as Json[])[0]?.category, 'capture_reconciliation');
+
+    const microsRecon = (await (await app.request('/v1/runs/reconciliation?flow=v15-pay-rank', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    assert.equal(
+      microsRecon.runs.some(r => r.id === 'run_v16_micros_unresolved'),
+      true,
+      '600us-newer run-level capture must remain active in /v1/runs/reconciliation',
+    );
+    assert.equal(
+      microsRecon.runs.some(r => r.id === 'run_v16_micros_exact_bound'),
+      false,
+      'exact-microsecond bound legacy ack should remain resolved',
+    );
+
+    // Resolve path MUST also see the 600us gap (already_resolved: false, NOT suppressed by legacy ack)
+    const microsResolveRes = await app.request('/v1/runs/run_v16_micros_unresolved/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'capture_reconciliation',
+        stepId: '__run__',
+        note: 'Explicit v2 resolution after 600us gap',
+      }),
+    });
+    assert.equal(microsResolveRes.status, 200);
+    const microsResolveBody = (await microsResolveRes.json()) as Json;
+    assert.equal(
+      microsResolveBody.already_resolved,
+      false,
+      'resolve endpoint must preserve microsecond precision and not treat .123600Z as already resolved by .123000Z ack',
+    );
+
+    // =========================================================================
+    // 7. P2-16-03 — Preserve safely bound legacy v1 acknowledgements when
+    //    migrating to v2 map on sibling issue resolution (and NEVER promote
+    //    ambiguous or out-of-window legacy acknowledgements)
+    // =========================================================================
+    await withOrgTx(pool, orgA, async client => {
+      // Safely bound Capture A + unresolved Failed-Run Issue B
+      await insertRunAt(
+        client,
+        'run_v16_legacy_migrate',
+        flowPayId,
+        verPayId,
+        'failed',
+        '2027-01-01T11:54:00.000000Z',
+        '2027-01-01T11:56:00.000000Z',
+      );
+      await client.query(
+        `UPDATE fl_runs SET error_summary = 'DOWNSTREAM_ERROR' WHERE id = 'run_v16_legacy_migrate'`,
+      );
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, output_json, started_at, finished_at)
+         VALUES ('step_v16_mig_cap', $1, 'run_v16_legacy_migrate', 'capture_payment', 1, 'succeeded', $2::jsonb, '2027-01-01T11:54:30.000000Z'::timestamptz, '2027-01-01T11:55:00.000000Z'::timestamptz)`,
+        [orgA, JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_mig_A', captured: false })],
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v16_legacy_migrate', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'capture_reconciliation',
+            step_id: 'capture_payment',
+            resolved_at: '2027-01-01T12:00:00.000000Z',
+            resolved_by: 'legacy_finance_op',
+            note: 'Verified Capture A in Shopify Admin (v1)',
+          }),
+        ],
+      );
+
+      // Out-of-window Capture A (finished AFTER legacy ack) + unresolved Failed-Run Issue B
+      await insertRunAt(
+        client,
+        'run_v16_legacy_oow_no_promote',
+        flowPayId,
+        verPayId,
+        'failed',
+        '2027-01-01T12:04:00.000000Z',
+        '2027-01-01T12:06:00.000000Z',
+      );
+      await client.query(
+        `UPDATE fl_runs SET error_summary = 'DOWNSTREAM_OOW_ERROR' WHERE id = 'run_v16_legacy_oow_no_promote'`,
+      );
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, output_json, started_at, finished_at)
+         VALUES ('step_v16_oow_cap', $1, 'run_v16_legacy_oow_no_promote', 'capture_payment', 1, 'succeeded', $2::jsonb, '2027-01-01T12:04:30.000000Z'::timestamptz, '2027-01-01T12:05:00.000000Z'::timestamptz)`,
+        [orgA, JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_oow_A', captured: false })],
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v16_legacy_oow_no_promote', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'capture_reconciliation',
+            step_id: 'capture_payment',
+            resolved_at: '2027-01-01T12:00:00.000000Z',
+            resolved_by: 'legacy_finance_op',
+            note: 'Out-of-window v1 ack must never be promoted',
+          }),
+        ],
+      );
+    });
+
+    // Before resolving B: Capture A is resolved, Failed-Run Issue B is unresolved
+    const migBefore = (await (await app.request('/v1/runs/run_v16_legacy_migrate', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const migBeforeSummary = migBefore.reconciliation_summary as Json;
+    assert.equal(migBeforeSummary.resolved_count, 1);
+    assert.equal(migBeforeSummary.unresolved_count, 1);
+    const migCaptureA = (migBeforeSummary.resolved_items as Json[])[0]!;
+    const migFailedB = (migBeforeSummary.unresolved_items as Json[])[0]!;
+    assert.equal(migCaptureA.category, 'capture_reconciliation');
+    assert.equal(migFailedB.category, 'failed_run');
+
+    // Retry Capture A by issue_key -> idempotent already_resolved: true
+    const retryCaptureA = await app.request('/v1/runs/run_v16_legacy_migrate/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({ issue_key: migCaptureA.issue_key }),
+    });
+    assert.equal(retryCaptureA.status, 200);
+    assert.equal(((await retryCaptureA.json()) as Json).already_resolved, true);
+
+    // Resolve sibling Failed-Run Issue B -> writes v2 map, MUST preserve Capture A!
+    const resolveFailedB = await app.request('/v1/runs/run_v16_legacy_migrate/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        issue_key: migFailedB.issue_key,
+        note: 'Resolved failed run issue B',
+      }),
+    });
+    assert.equal(resolveFailedB.status, 200);
+    assert.equal(((await resolveFailedB.json()) as Json).already_resolved, false);
+
+    // Reload via GET /v1/runs AND GET /v1/runs/reconciliation -> BOTH Capture A (original metadata!) and Issue B stay resolved!
+    const runsListAfterMig = (await (await app.request('/v1/runs?flow=v15-pay-rank', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    const migFromRuns = runsListAfterMig.runs.find(r => r.id === 'run_v16_legacy_migrate')!;
+    assert.ok(migFromRuns);
+    const migFromRunsSummary = migFromRuns.reconciliation_summary as Json;
+    assert.equal(migFromRunsSummary.resolved, true, 'Capture A must stay resolved after resolving sibling Issue B');
+    assert.equal(migFromRunsSummary.unresolved_count, 0);
+    assert.equal(migFromRunsSummary.resolved_count, 2);
+    const preservedCaptureA = (migFromRunsSummary.resolved_items as Json[]).find(
+      item => item.issue_key === migCaptureA.issue_key,
+    )!;
+    assert.ok(preservedCaptureA, 'Capture A must be present in resolved_items');
+    assert.deepEqual(preservedCaptureA.resolution, {
+      resolved_at: '2027-01-01T12:00:00.000000Z',
+      resolved_by: 'legacy_finance_op',
+      note: 'Verified Capture A in Shopify Admin (v1)',
+    });
+
+    const reconDefaultAfterMig = (await (await app.request('/v1/runs/reconciliation?flow=v15-pay-rank', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    assert.equal(
+      reconDefaultAfterMig.runs.some(r => r.id === 'run_v16_legacy_migrate'),
+      false,
+      'fully resolved run after legacy-to-v2 migration must not reappear as unresolved',
+    );
+
+    const reconAllAfterMig = (await (await app.request('/v1/runs/reconciliation?flow=v15-pay-rank&include_resolved=true', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    const migFromRecon = reconAllAfterMig.runs.find(r => r.id === 'run_v16_legacy_migrate')!;
+    assert.ok(migFromRecon);
+    assert.equal((migFromRecon.reconciliation_summary as Json).resolved_count, 2);
+    assert.equal((migFromRecon.reconciliation_summary as Json).unresolved_count, 0);
+
+    // Negative check: resolving failed_run on run_v16_legacy_oow_no_promote MUST NEVER promote the out-of-window capture!
+    const resolveOowFailed = await app.request('/v1/runs/run_v16_legacy_oow_no_promote/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'failed_run',
+        stepId: '__run__',
+        note: 'Resolved failed run only',
+      }),
+    });
+    assert.equal(resolveOowFailed.status, 200);
+    const oowAfter = (await (await app.request('/v1/runs/run_v16_legacy_oow_no_promote', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const oowAfterSummary = oowAfter.reconciliation_summary as Json;
+    assert.equal(oowAfterSummary.resolved, false);
+    assert.equal(oowAfterSummary.unresolved_count, 1);
+    assert.equal((oowAfterSummary.unresolved_items as Json[])[0]?.category, 'capture_reconciliation');
   } finally {
     await close();
   }
