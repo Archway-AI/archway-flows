@@ -1175,9 +1175,28 @@ test('high-intent handoff exits before the wait unless the consent person key is
       valid: false, customer_id: '', session_id: '', visitor_id: '', abandoned_funnel_step: '', person_key: '', deal_key: '', activity_key: '', enroll_key: '',
     });
   }
-  const unpinned = await simulateFlowDryRun({ ...flow, pinData: { [flow.trigger.id]: event } });
-  assert.ok(unpinned.ok, unpinned.error);
-  assert.deepEqual(unpinned.steps.map(s => s.nodeId), [guard.id, 'identity_is_valid', exit.id]);
+  // Without default code evaluation (e.g. browser fallback), unpinned code fails closed and flags the branch inconclusive
+  const unpinnedDisabled = await simulateFlowDryRun(
+    { ...flow, pinData: { [flow.trigger.id]: event } },
+    { disableDefaultCodeEvaluator: true },
+  );
+  assert.ok(unpinnedDisabled.ok, unpinnedDisabled.error);
+  assert.deepEqual(unpinnedDisabled.steps.map(s => s.nodeId), [guard.id, 'identity_is_valid', exit.id]);
+  assert.equal(unpinnedDisabled.steps.find(s => s.nodeId === 'identity_is_valid')?.inconclusive, true);
+
+  // With default bounded JS code evaluation, an anonymous event evaluates validate_identity directly and exits cleanly
+  const unpinnedInvalid = await simulateFlowDryRun({ ...flow, pinData: { [flow.trigger.id]: anonymous } });
+  assert.ok(unpinnedInvalid.ok, unpinnedInvalid.error);
+  assert.equal(unpinnedInvalid.steps.find(s => s.nodeId === guard.id)?.executionKind, 'executed');
+  assert.deepEqual(unpinnedInvalid.steps.map(s => s.nodeId), [guard.id, 'identity_is_valid', exit.id]);
+  assert.equal(unpinnedInvalid.steps.find(s => s.nodeId === 'identity_is_valid')?.inconclusive, undefined);
+
+  // And a valid trigger event evaluates validate_identity directly and passes identity_is_valid
+  const unpinnedValid = await simulateFlowDryRun({ ...flow, pinData: { [flow.trigger.id]: event } });
+  assert.ok(unpinnedValid.ok, unpinnedValid.error);
+  assert.equal(unpinnedValid.steps.find(s => s.nodeId === guard.id)?.executionKind, 'executed');
+  assert.equal((unpinnedValid.steps.find(s => s.nodeId === guard.id)?.output as { valid?: boolean })?.valid, true);
+  assert.equal(unpinnedValid.steps.some(s => s.nodeId === 'wait_for_return'), true);
 });
 
 test('a newer checkout session started during the wait gets no deal and no journey from the older run', async () => {

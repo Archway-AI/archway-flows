@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  evaluateKernelExpr,
   importN8nWorkflow,
   isN8nWorkflowDocument,
   scanRawSecrets,
@@ -169,7 +170,7 @@ test('simulateSingleStep runs a single step against upstream pinData, ignores ta
   assert.equal(untaken.status, 'not_reached');
 });
 
-test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust aggregate op, form/chat keys, branch passthrough $json, cycle order independence, and rejects array index paths', async () => {
+test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust aggregate op, form/chat keys, branch passthrough $json, cycle order independence, and compiles array index paths via QuickJS helper', async () => {
   const wf = {
     name: 'Form Order Pipeline',
     nodes: [
@@ -200,6 +201,7 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
               { name: 'amountCopy', value: '={{ $json.amount }}' },
               { name: 'namedFromWait', value: '={{ $("Cool Down").item.json.amount }}' },
               { name: 'indexedVal', value: '={{ $json.items[0].name }}' },
+              { name: 'unsupportedRuntime', value: '={{ $execution.id }}' },
             ],
           },
         },
@@ -266,7 +268,9 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
   const shape = nodesById.get('shape_after_if');
   assert.deepEqual(shape.fields.amountCopy, { $expr: 'trigger.fields.amount' });
   assert.deepEqual(shape.fields.namedFromWait, { $expr: 'trigger.fields.amount' });
-  assert.equal(typeof shape.fields.indexedVal, 'string');
+  assert.deepEqual(shape.fields.indexedVal, { $expr: 'steps.shape_after_if_expr.output.e0' });
+  assert.equal(nodesById.get('shape_after_if_expr')?.type, 'code');
+  assert.equal(typeof shape.fields.unsupportedRuntime, 'string');
 
   const httpNode = nodesById.get('send_order');
   assert.deepEqual(httpNode.headers, { 'X-Tenant-Hint': 'vip' });
@@ -304,7 +308,7 @@ test('importN8nWorkflow preserves multi-condition IF, HTTP bodies/headers, Rust 
   assert.equal(simEmptyString.steps.find(s => s.nodeId === 'shape_after_if'), undefined);
 });
 
-test('importN8nWorkflow rejects dynamic IF right-hand expressions, dynamic HTTP queries, and flags unsupported aggregate ops', () => {
+test('importN8nWorkflow rejects dynamic IF right-hand expressions, compiles dynamic HTTP query values, rejects dynamic query keys, and flags unsupported aggregate ops', () => {
   const badIf = importN8nWorkflow({
     name: 'Dynamic IF',
     nodes: [
@@ -343,8 +347,32 @@ test('importN8nWorkflow rejects dynamic IF right-hand expressions, dynamic HTTP 
     ],
     connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
   });
-  assert.equal(dynQuery.ok, false);
-  assert.ok(dynQuery.report.validation.findings.some(f => f.rule === 'N8N_HTTP_QUERY_UNSUPPORTED'));
+  assert.equal(dynQuery.ok, true, JSON.stringify(dynQuery.report.validation.findings));
+  assert.equal(typeof dynQuery.definition.nodes[0].url?.$expr, 'string');
+  assert.equal(
+    evaluateKernelExpr(dynQuery.definition.nodes[0].url.$expr, { trigger: { query: 'shoes' } }),
+    'https://ops.example.com/search?q=shoes',
+  );
+
+  const dynQueryKey = importN8nWorkflow({
+    name: 'Dynamic Query Key',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Fetch',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'GET',
+          url: 'https://ops.example.com/search',
+          sendQuery: true,
+          queryParameters: { parameters: [{ name: '={{ $json.key }}', value: '1' }] },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(dynQueryKey.ok, false);
+  assert.ok(dynQueryKey.report.validation.findings.some(f => f.rule === 'N8N_HTTP_QUERY_UNSUPPORTED'));
 
   const unsupportedAgg = importN8nWorkflow({
     name: 'Avg Summarize',
@@ -448,8 +476,33 @@ test('importN8nWorkflow blocks disabled/orphan execution, URL secrets, dynamic/j
   assert.equal(urlCreds.definition.nodes[0].url, 'https://ops.example.com/items?page=2');
   assert.ok(urlCreds.report.strippedCredentials >= 2);
 
+  const computedQuery = importN8nWorkflow({
+    name: 'Computed Dynamic Query',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Fetch',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: {
+          method: 'GET',
+          url: 'https://ops.example.com/items',
+          sendQuery: true,
+          queryParameters: { parameters: [{ name: 'page', value: '={{ $json.page + 1 }}' }] },
+        },
+      },
+    ],
+    connections: { Start: { main: [[{ node: 'Fetch', type: 'main', index: 0 }]] } },
+  });
+  assert.equal(computedQuery.ok, true, JSON.stringify(computedQuery.report.validation.findings));
+  assert.equal(computedQuery.definition.nodes.some(n => n.id === 'fetch_expr' && n.type === 'code'), true);
+  const fetchUrlExpr = computedQuery.definition.nodes.find(n => n.id === 'fetch')?.url?.$expr;
+  assert.equal(typeof fetchUrlExpr, 'string');
+  assert.equal(
+    evaluateKernelExpr(fetchUrlExpr, { trigger: { page: 2 }, steps: { fetch_expr: { output: { e0: 3 } } } }),
+    'https://ops.example.com/items?page=3',
+  );
+
   for (const queryParams of [
-    { sendQuery: true, queryParameters: { parameters: [{ name: 'page', value: '={{ $json.page + 1 }}' }] } },
     { sendQuery: true, queryParameters: { parameters: [{ name: '={{ $json.key }}', value: '1' }] } },
     { sendQuery: true, specifyQuery: 'json', jsonQuery: '={{ $json }}' },
   ]) {

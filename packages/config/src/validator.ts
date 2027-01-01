@@ -4,16 +4,27 @@ import { canonicalizeJson } from './canonical-json.js';
 import { findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
-import { isValidConnectSecretKey, validateWave4Contracts } from './wave4-contracts.js';
-import { parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
+import {
+  isPublicHttpsUrl,
+  isValidConnectCredentialRef,
+  isValidConnectSecretKey,
+  isValidEnvCredentialRef,
+  isValidLlmModelName,
+  isValidLlmResponseSchema,
+  LLM_MAX_COST_USD,
+  LLM_MAX_TOKENS,
+  LLM_PROVIDERS,
+  validateWave4Contracts,
+} from './wave4-contracts.js';
+import { KERNEL_EXPR_FUNCTIONS, parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
 export interface FlowValidationResult { readonly ok: boolean; readonly findings: readonly FlowValidationFinding[] }
 export interface FlowValidatorPort { validateFlow(definition: unknown): FlowValidationResult }
 const id = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/);
 const slug = z.string().regex(/^[a-z][a-z0-9-]{1,62}$/);
-const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email'] as const;
-const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'file_transform'] as const;
+const triggerTypes = ['connections_event', 'webhook', 'schedule', 'manual', 'subflow', 'mcp_tool', 'poll', 'form', 'chat', 'email', 'error'] as const;
+const nodeTypes = ['branch', 'switch', 'connect_tool', 'query', 'refresh_entity', 'approval', 'wait', 'hold_until', 'transform', 'http_request', 'for_each', 'parallel', 'merge', 'subflow', 'code', 'agent', 'agent_loop', 'llm', 'cli', 'respond_to_webhook', 'stop_and_error', 'noop', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets', 'file_transform'] as const;
 const record = z.record(z.unknown());
 export const flowDefinitionSchema = z.object({
   schema: z.literal('archway.flows.definition.v1'), slug, title: z.string().min(1).max(160),
@@ -53,7 +64,7 @@ function expressionPaths(source: string): string[][] {
       if (isLiteralToken(t)) return;
       if (!/^[A-Za-z_]/.test(t)) throw new Error('Invalid operand');
       if (accept('(')) {
-        if (!['concat', 'coalesce', 'len', 'lower', 'upper', 'str', 'int', 'length', 'string', 'number', 'contains', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
+        if (![...KERNEL_EXPR_FUNCTIONS, 'length', 'string', 'number', 'startsWith', 'endsWith'].includes(t)) throw new Error('Unknown function');
         if (!accept(')')) { do { expr(0); } while (accept(',')); if (!accept(')')) throw new Error('Missing closing parenthesis'); }
         return;
       }
@@ -290,7 +301,10 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
     ['timeoutMs', AGENT_LOOP_LIMITS.timeoutMs, 'Expected an integer timeout from 1000 to 300000 milliseconds.'],
   ] as const;
   for (const [field, [min, max], message] of bounds) {
-    const bound = node[field];
+    const bound =
+      field === 'maxTokens' && node.maxTokens === undefined && isPlainRecord(node.llm) && Object.hasOwn(node.llm, 'maxTokens')
+        ? node.llm.maxTokens
+        : node[field];
     if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < min || bound > max) reject(field, message);
   }
   const [minOutput, maxOutput] = AGENT_LOOP_LIMITS.maxToolOutputBytes;
@@ -339,6 +353,198 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
   } else if (stop !== undefined && !validateKernelFilter(stop).ok) {
     reject('stopCondition', 'Expected a stop phrase of 1 to 256 characters or a filter.');
   }
+  if (!agentLoopExprsParse(node)) reject('$expr', 'Expected valid expression strings.');
+  return issues;
+}
+
+export const LLM_NODE_LIMITS = {
+  maxInstructionChars: 16_000,
+  maxSystemChars: 16_000,
+  maxTokens: [1, LLM_MAX_TOKENS],
+  temperature: [0, 2],
+  maxCostUsd: [0, LLM_MAX_COST_USD],
+  timeoutMs: [1_000, 300_000],
+} as const;
+const LLM_NODE_NESTED_KEYS: ReadonlySet<string> = new Set([
+  'provider',
+  'model',
+  'credentialRef',
+  'endpointUrl',
+  'baseUrl',
+  'systemPrompt',
+  'system',
+  'maxTokens',
+  'maxCostUsd',
+  'temperature',
+  'responseSchema',
+]);
+export interface LlmNodeIssue { readonly field: string; readonly message: string }
+
+function validLlmCredentialRef(value: unknown, connectProfileSlug: string): boolean {
+  if (isValidEnvCredentialRef(value)) return true;
+  if (connectProfileSlug.trim()) return isValidConnectCredentialRef(value, connectProfileSlug);
+  if (typeof value !== 'string' || !value.startsWith('connect:')) return false;
+  const rest = value.slice('connect:'.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return false;
+  const profile = rest.slice(0, slash);
+  return /^[a-z][a-z0-9_-]{1,62}$/.test(profile) && isValidConnectCredentialRef(value, profile);
+}
+
+export function llmNodeIssues(
+  node: Record<string, unknown>,
+  connectProfileSlug = '',
+  options: SchemaPatternOptions = {},
+): LlmNodeIssue[] {
+  const issues: LlmNodeIssue[] = [];
+  const reject = (field: string, message: string): void => { issues.push({ field, message }); };
+
+  if (node.allowedTools !== undefined) {
+    reject('allowedTools', 'type: "llm" nodes are single-shot LLM calls without tools; use type: "agent" or type: "agent_loop" when tool calling is needed.');
+  }
+  if (node.mutationPolicy !== undefined) {
+    reject('mutationPolicy', 'type: "llm" nodes cannot declare mutationPolicy; use type: "agent" or type: "agent_loop" when tool calling or governed mutations are needed.');
+  }
+  if (node.warrants !== undefined) {
+    reject('warrants', 'type: "llm" nodes cannot declare warrants; use type: "agent_loop" when governed tool mutations are needed.');
+  }
+  if (node.sideEffects !== undefined && node.sideEffects !== 'none') {
+    reject('sideEffects', 'type: "llm" nodes are strictly pure LLM calls and only allow sideEffects: "none".');
+  }
+  if (!agentLoopText(node.instructions, LLM_NODE_LIMITS.maxInstructionChars)) {
+    reject('instructions', 'Expected non-empty instructions of at most 16000 characters or one $expr.');
+  }
+
+  const hasNestedLlm = node.llm !== undefined;
+  let llmObj: Record<string, unknown> | null = null;
+  if (hasNestedLlm) {
+    if (!isPlainRecord(node.llm)) {
+      reject('llm', 'llm must be an object.');
+    } else {
+      llmObj = node.llm;
+      if (Object.keys(llmObj).some(key => !LLM_NODE_NESTED_KEYS.has(key))) {
+        reject('llm', 'llm contains an unsupported key.');
+      }
+      if (node.provider !== undefined) {
+        reject('provider', 'Set provider either at top-level or inside llm, not both.');
+      }
+      if (node.model !== undefined) {
+        reject('model', 'Set model either at top-level or inside llm, not both.');
+      }
+      for (const field of ['credentialRef', 'maxTokens', 'temperature', 'maxCostUsd'] as const) {
+        if (llmObj[field] !== undefined && node[field] !== undefined) {
+          reject(`llm.${field}`, `Set ${field} either at top-level or inside llm, not both.`);
+        }
+      }
+    }
+  }
+
+  if (!(hasNestedLlm && llmObj === null)) {
+    const provider = llmObj !== null ? llmObj.provider : node.provider;
+    const providerField = llmObj !== null ? 'llm.provider' : 'provider';
+    if (typeof provider !== 'string' || !(LLM_PROVIDERS as readonly string[]).includes(provider)) {
+      reject(providerField, `Expected provider to be one of: ${LLM_PROVIDERS.join(', ')}.`);
+    }
+    const model = llmObj !== null ? llmObj.model : node.model;
+    const modelField = llmObj !== null ? 'llm.model' : 'model';
+    if (!isValidLlmModelName(model)) {
+      reject(modelField, 'Expected a non-empty valid model name (1..=128 safe characters).');
+    }
+
+    const endpointEntries: Array<readonly [string, unknown]> = [];
+    if (node.endpointUrl !== undefined) endpointEntries.push(['endpointUrl', node.endpointUrl]);
+    if (node.baseUrl !== undefined) endpointEntries.push(['baseUrl', node.baseUrl]);
+    if (llmObj?.endpointUrl !== undefined) endpointEntries.push(['llm.endpointUrl', llmObj.endpointUrl]);
+    if (llmObj?.baseUrl !== undefined) endpointEntries.push(['llm.baseUrl', llmObj.baseUrl]);
+    if (endpointEntries.length > 1) {
+      reject(endpointEntries[endpointEntries.length - 1]![0], 'Specify only one of endpointUrl or baseUrl (either at top-level or inside llm).');
+    } else if (provider === 'gateway') {
+      if (endpointEntries.length === 0) {
+        reject(llmObj !== null ? 'llm.endpointUrl' : 'endpointUrl', 'The gateway provider requires a public https endpointUrl or baseUrl.');
+      } else if (!isPublicHttpsUrl(endpointEntries[0]![1])) {
+        reject(endpointEntries[0]![0], 'endpointUrl/baseUrl must be a public https URL without credentials or secret query parameters.');
+      }
+    } else if (endpointEntries.length === 1) {
+      reject(endpointEntries[0]![0], 'endpointUrl/baseUrl is only allowed with the gateway provider.');
+    }
+  }
+
+  const systemEntries: Array<readonly [string, unknown]> = [];
+  if (node.system !== undefined) systemEntries.push(['system', node.system]);
+  if (node.systemPrompt !== undefined) systemEntries.push(['systemPrompt', node.systemPrompt]);
+  if (llmObj?.system !== undefined) systemEntries.push(['llm.system', llmObj.system]);
+  if (llmObj?.systemPrompt !== undefined) systemEntries.push(['llm.systemPrompt', llmObj.systemPrompt]);
+  if (systemEntries.length > 1) {
+    reject(systemEntries[systemEntries.length - 1]![0], 'Specify only one of system or systemPrompt (either at top-level or inside llm).');
+  } else if (systemEntries.length === 1) {
+    const [sysField, sysVal] = systemEntries[0]!;
+    const validSystem =
+      (typeof sysVal === 'string' && [...sysVal].length <= LLM_NODE_LIMITS.maxSystemChars)
+      || kernelExprSource(sysVal) !== null;
+    if (!validSystem) {
+      reject(sysField, 'Expected system prompt string of at most 16000 characters or one $expr.');
+    }
+  }
+
+  const [credVal, credField] = llmObj?.credentialRef !== undefined
+    ? [llmObj.credentialRef, 'llm.credentialRef']
+    : [node.credentialRef, 'credentialRef'];
+  if (credVal !== undefined && !validLlmCredentialRef(credVal, connectProfileSlug)) {
+    reject(credField, 'credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
+  }
+
+  const [maxTokensVal, maxTokensField] = llmObj?.maxTokens !== undefined
+    ? [llmObj.maxTokens, 'llm.maxTokens']
+    : [node.maxTokens, 'maxTokens'];
+  if (maxTokensVal !== undefined
+    && (typeof maxTokensVal !== 'number' || !Number.isSafeInteger(maxTokensVal) || Object.is(maxTokensVal, -0)
+      || maxTokensVal < LLM_NODE_LIMITS.maxTokens[0] || maxTokensVal > LLM_NODE_LIMITS.maxTokens[1])) {
+    reject(maxTokensField, `Expected an integer maxTokens from ${LLM_NODE_LIMITS.maxTokens[0]} to ${LLM_NODE_LIMITS.maxTokens[1]}.`);
+  }
+
+  const [tempVal, tempField] = llmObj?.temperature !== undefined
+    ? [llmObj.temperature, 'llm.temperature']
+    : [node.temperature, 'temperature'];
+  if (tempVal !== undefined
+    && (typeof tempVal !== 'number' || !Number.isFinite(tempVal)
+      || tempVal < LLM_NODE_LIMITS.temperature[0] || tempVal > LLM_NODE_LIMITS.temperature[1])) {
+    reject(tempField, 'Expected a finite temperature from 0 to 2.');
+  }
+
+  const [costVal, costField] = llmObj?.maxCostUsd !== undefined
+    ? [llmObj.maxCostUsd, 'llm.maxCostUsd']
+    : [node.maxCostUsd, 'maxCostUsd'];
+  if (costVal !== undefined
+    && (typeof costVal !== 'number' || !Number.isFinite(costVal)
+      || costVal <= LLM_NODE_LIMITS.maxCostUsd[0] || costVal > LLM_NODE_LIMITS.maxCostUsd[1])) {
+    reject(costField, `Expected a positive finite maxCostUsd up to ${LLM_NODE_LIMITS.maxCostUsd[1]}.`);
+  }
+
+  if (node.timeoutMs !== undefined
+    && (typeof node.timeoutMs !== 'number' || !Number.isSafeInteger(node.timeoutMs) || Object.is(node.timeoutMs, -0)
+      || node.timeoutMs < LLM_NODE_LIMITS.timeoutMs[0] || node.timeoutMs > LLM_NODE_LIMITS.timeoutMs[1])) {
+    reject('timeoutMs', `Expected an integer timeout from ${LLM_NODE_LIMITS.timeoutMs[0]} to ${LLM_NODE_LIMITS.timeoutMs[1]} milliseconds.`);
+  }
+
+  if (node.outputSchema !== undefined && llmObj?.responseSchema !== undefined) {
+    reject('llm.responseSchema', 'Set either outputSchema or llm.responseSchema, not both.');
+  } else {
+    const schemaEntry = node.outputSchema !== undefined
+      ? (['outputSchema', node.outputSchema] as const)
+      : llmObj?.responseSchema !== undefined
+        ? (['llm.responseSchema', llmObj.responseSchema] as const)
+        : null;
+    if (schemaEntry !== null && !isValidLlmResponseSchema(schemaEntry[1], options)) {
+      const patternIssue = findSchemaPatternIssue(schemaEntry[1], options);
+      reject(
+        schemaEntry[0],
+        patternIssue
+          ? formatSchemaPatternIssue(patternIssue)
+          : 'Expected an object schema in the safe Connect JSON Schema subset.',
+      );
+    }
+  }
+
   if (!agentLoopExprsParse(node)) reject('$expr', 'Expected valid expression strings.');
   return issues;
 }
@@ -494,6 +700,8 @@ function isAlwaysNonNullTerm(term: KernelExprTerm): boolean {
     case 'concat':
     case 'unary':
       return true;
+    case 'call':
+      return term.fn !== 'at';
     case 'coalesce':
       return term.args.some(isAlwaysNonNullTerm);
   }
@@ -518,6 +726,19 @@ function isStaticallyNonStringTerm(term: KernelExprTerm): boolean {
     }
     case 'unary':
       return term.fn === 'len' || term.fn === 'int';
+    case 'call':
+      return (
+        term.fn === 'split' ||
+        term.fn === 'contains' ||
+        term.fn === 'starts_with' ||
+        term.fn === 'ends_with' ||
+        term.fn === 'add' ||
+        term.fn === 'sub' ||
+        term.fn === 'mul' ||
+        term.fn === 'div' ||
+        term.fn === 'round' ||
+        term.fn === 'parse_float'
+      );
   }
 }
 
@@ -541,6 +762,12 @@ function termGuarantees(term: KernelExprTerm, matcher: (segments: readonly strin
     }
     case 'unary':
       return (term.fn === 'lower' || term.fn === 'upper' || term.fn === 'str') && termGuarantees(term.arg, matcher);
+    case 'call':
+      return (
+        (term.fn === 'trim' || term.fn === 'json_stringify') &&
+        term.args.length > 0 &&
+        termGuarantees(term.args[0]!, matcher)
+      );
   }
 }
 
@@ -2128,8 +2355,43 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           add('R07_PARALLEL_MERGE', path, 'Every parallel branch must reach the same valid merge');
         }
       }
+      if (n.type === 'switch') {
+        if (n.cases !== undefined && !Array.isArray(n.cases)) {
+          add('INVALID_CASE', `${path}.cases`, 'Switch cases must be an array.');
+        } else if (Array.isArray(n.cases)) {
+          const seenPorts = new Set<string>(['default', 'error']);
+          let portsValid = true;
+          for (let ci = 0; ci < n.cases.length; ci++) {
+            const entry = n.cases[ci];
+            const portName =
+              typeof entry === 'string'
+                ? entry
+                : isPlainRecord(entry)
+                  ? typeof entry.port === 'string'
+                    ? entry.port
+                    : typeof entry.name === 'string'
+                      ? entry.name
+                      : ''
+                  : '';
+            if (!portName.trim() || [...portName].length > 64 || seenPorts.has(portName)) {
+              portsValid = false;
+            } else {
+              seenPorts.add(portName);
+            }
+            if (isPlainRecord(entry)) {
+              const cond = entry.condition ?? entry.when;
+              if (cond !== undefined && !(isPlainRecord(cond) && Object.hasOwn(cond, '$expr')) && !validateFilterAst(cond)) {
+                add('R04_FILTER_AST', `${path}.cases.${ci}.condition`, 'Invalid filter');
+              }
+            }
+          }
+          if (!portsValid) {
+            add('INVALID_CASE', path, 'Switch ports must be distinct and cannot be default or error.');
+          }
+        }
+      }
       if (n.type === 'agent') {
-        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema)) {
+        if (!Array.isArray(n.allowedTools) || n.allowedTools.length === 0 || n.allowedTools.some(t => typeof t !== 'string' || !t.trim()) || typeof n.maxSteps !== 'number' || !Number.isFinite(n.maxSteps) || n.maxSteps <= 0 || typeof (n.timeoutMs ?? n.timeout) !== 'number' || !Number.isFinite(n.timeoutMs ?? n.timeout) || Number(n.timeoutMs ?? n.timeout) <= 0 || !n.outputSchema || typeof n.outputSchema !== 'object' || Array.isArray(n.outputSchema) || Object.keys(n.outputSchema).length === 0) {
           add('R08_AGENT_BOUNDS', path, 'Agent requires tool, step, timeout and output bounds');
         } else if (!patternOpts.allowLegacyPatterns && !validJsonSchemaSubset(n.outputSchema, 0, false, patternOpts)) {
           const patternIssue = findSchemaPatternIssue(n.outputSchema, patternOpts);
@@ -2148,6 +2410,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           candidate.type === 'approval' && setsEqual(possibleLoopBindings.get(candidate.id) ?? new Set<string>(), loopScope));
         const approvals: ApprovalNodes = new Map(inScope.map(candidate => [candidate.id, candidate as Record<string, unknown>]));
         for (const issue of agentLoopIssues(n, approvals, patternOpts)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
+      }
+      if (n.type === 'llm') {
+        for (const issue of llmNodeIssues(n, flow.tenant.connectProfileSlug, patternOpts)) {
+          add('INVALID_LLM_CONFIG', `${path}.${issue.field}`, issue.message);
+        }
       }
       if (n.type === 'cli' && (typeof n.runnerQueue !== 'string' || !/^flows-runner-[a-z0-9-]+$/.test(n.runnerQueue) || n.risk !== 'high')) add('R09_CLI_ISOLATION', path, 'CLI requires an isolated runner and high risk');
     }

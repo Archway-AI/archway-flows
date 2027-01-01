@@ -142,6 +142,7 @@ export const COPILOT_PURE_NODE_TYPES: readonly string[] = [
   'stop_and_error',
   'respond_to_webhook',
   'code',
+  'llm',
 ];
 export const COPILOT_CATALOG_NODE_TYPES: readonly string[] = ['connect_tool', 'query', 'refresh_entity'];
 
