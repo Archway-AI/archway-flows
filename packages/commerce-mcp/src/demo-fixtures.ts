@@ -18,9 +18,11 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
     case 'shopify_get_order': {
       const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
       const suffix = orderId.slice(-4) || '4821';
+      const orderNumber = `#${suffix}`;
       return {
         order_id: orderId,
-        order_number: `#${suffix}`,
+        order_number: orderNumber,
+        name: orderNumber,
         total_cents: 78500,
         total_price: '785.00',
         currency: 'USD',
@@ -33,6 +35,9 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
         customer_email: 'demo-buyer@example.com',
         customer_id: '88001234',
         fulfillment_orders: [
+          { id: `9900${suffix}`, status: 'open' },
+        ],
+        holdable_fulfillment_orders: [
           { id: `9900${suffix}`, status: 'open' },
         ],
       };
@@ -176,13 +181,16 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
       };
     case 'shopify_capture_payment': {
       const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
-      const rawAmt = args.amount;
-      const amount = typeof rawAmt === 'number' && Number.isFinite(rawAmt)
-        ? rawAmt.toFixed(2)
-        : typeof rawAmt === 'string' && /^\d+(?:\.\d+)?$/.test(rawAmt.trim())
-          ? Number(rawAmt.trim()).toFixed(2)
-          : '785.00';
       const currency = strArg(args, 'currency', 'USD').toUpperCase();
+      const zeroDecimal = new Set(['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF']);
+      const threeDecimal = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
+      const decimals = zeroDecimal.has(currency) ? 0 : threeDecimal.has(currency) ? 3 : 2;
+      const rawAmt = args.amount;
+      const amount = typeof rawAmt === 'string' && /^\d+(?:\.\d+)?$/.test(rawAmt.trim())
+        ? rawAmt.trim()
+        : typeof rawAmt === 'number' && Number.isFinite(rawAmt)
+          ? (decimals === 0 && Number.isInteger(rawAmt) ? String(rawAmt) : rawAmt.toFixed(decimals))
+          : (decimals === 0 ? '78500' : (785).toFixed(decimals));
       return {
         order_id: orderId,
         transaction_id: `demo_tx_${stableHex(`${orderId}:${amount}`)}`,

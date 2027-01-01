@@ -47,23 +47,86 @@ function parseBoundedIntArg(
   return parsed;
 }
 
-function parsePositiveAmountString(raw: unknown, field: string): string {
-  let num: number;
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+]);
+const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
+const HOLDABLE_FULFILLMENT_ORDER_STATUSES = new Set(['open', 'in_progress', 'scheduled']);
+
+function getIsoCurrencyDecimals(currency?: string): number {
+  const code = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+  return 2;
+}
+
+function parsePositiveAmountString(raw: unknown, field: string, currency?: string): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+        provider: 'shopify',
+      });
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+        provider: 'shopify',
+      });
+    }
+    return trimmed;
+  }
   if (typeof raw === 'number') {
-    num = raw;
-  } else if (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())) {
-    num = Number(raw.trim());
-  } else {
-    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
-      provider: 'shopify',
-    });
+    if (!Number.isFinite(raw) || raw <= 0) {
+      throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+        provider: 'shopify',
+      });
+    }
+    const decimals = getIsoCurrencyDecimals(currency);
+    return decimals === 0 && Number.isInteger(raw) ? String(raw) : raw.toFixed(decimals);
   }
-  if (!Number.isFinite(num) || num <= 0) {
-    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
-      provider: 'shopify',
-    });
+  throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+    provider: 'shopify',
+  });
+}
+
+function formatExactMoney(raw: unknown, currency?: string): string {
+  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) {
+    return raw.trim();
   }
-  return num.toFixed(2);
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const decimals = getIsoCurrencyDecimals(currency);
+    return decimals === 0 && Number.isInteger(raw) ? String(raw) : raw.toFixed(decimals);
+  }
+  return (0).toFixed(getIsoCurrencyDecimals(currency));
+}
+
+function selectMoneyFromBag(bag: unknown): { readonly amount?: unknown; readonly currencyCode?: string } | undefined {
+  if (!isObject(bag)) return undefined;
+  const presentment = isObject(bag.presentmentMoney) ? bag.presentmentMoney : undefined;
+  const shop = isObject(bag.shopMoney) ? bag.shopMoney : undefined;
+  const shopCurrency = typeof shop?.currencyCode === 'string' && shop.currencyCode.trim()
+    ? shop.currencyCode.trim().toUpperCase()
+    : undefined;
+  if (presentment && presentment.amount !== undefined && presentment.amount !== null) {
+    const presentmentCurrency = typeof presentment.currencyCode === 'string' && presentment.currencyCode.trim()
+      ? presentment.currencyCode.trim().toUpperCase()
+      : shopCurrency;
+    return { amount: presentment.amount, currencyCode: presentmentCurrency };
+  }
+  if (shop && shop.amount !== undefined && shop.amount !== null) {
+    return { amount: shop.amount, currencyCode: shopCurrency };
+  }
+  return undefined;
+}
+
+function isSuccessfulAuthorization(tx: Record<string, unknown>): boolean {
+  return (
+    typeof tx.id === 'string' &&
+    tx.id.trim().length > 0 &&
+    String(tx.kind ?? '').trim().toUpperCase() === 'AUTHORIZATION' &&
+    String(tx.status ?? '').trim().toUpperCase() === 'SUCCESS'
+  );
 }
 
 function extractConnectionNodes(conn: unknown): Record<string, unknown>[] {
@@ -546,7 +609,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             id name email note tags displayFulfillmentStatus displayFinancialStatus
             currentTotalPriceSet { shopMoney { amount currencyCode } }
             customer { id }
-            fulfillmentOrders(first: 10) { nodes { id status } }
+            fulfillmentOrders(first: 50) { nodes { id status } }
           }
         }`,
         { id: gid },
@@ -582,10 +645,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           id: stripGid(String(node.id).trim()),
           status: String(node.status ?? 'OPEN').trim().toLowerCase() || 'open',
         }));
+      const holdableFulfillmentOrders = fulfillmentOrders.filter(fo =>
+        HOLDABLE_FULFILLMENT_ORDER_STATUSES.has(fo.status),
+      );
+      const orderNumber = String(order.name ?? args.order_id);
 
       return {
         order_id: stripGid(String(order.id ?? args.order_id)),
-        order_number: String(order.name ?? args.order_id),
+        order_number: orderNumber,
+        name: orderNumber,
         total_cents: totalCents,
         total_price: totalPrice,
         currency: String(shopMoney.currencyCode ?? 'USD'),
@@ -598,13 +666,36 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ...(email ? { customer_email: email } : {}),
         customer_id: customerId,
         fulfillment_orders: fulfillmentOrders,
+        holdable_fulfillment_orders: holdableFulfillmentOrders,
       };
     },
 
     async shopify_list_orders(args, ctx) {
-      const first = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 100) : 25;
-      const after = typeof args.cursor === 'string' && args.cursor ? args.cursor : undefined;
-      const queryFilter = typeof args.status === 'string' && args.status ? `status:${args.status}` : undefined;
+      const first = parseBoundedIntArg(args.limit, 'limit', 25, 1, 250);
+      const after = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
+      const filterParts: string[] = [];
+      if (typeof args.query === 'string' && args.query.trim()) {
+        filterParts.push(args.query.trim());
+      }
+      const appendFilterToken = (field: 'status' | 'financial_status' | 'fulfillment_status', raw: unknown): void => {
+        if (raw === undefined || raw === null) return;
+        if (typeof raw !== 'string' || !raw.trim()) {
+          throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a non-empty string`, {
+            provider: 'shopify',
+          });
+        }
+        const value = raw.trim();
+        if (!/^[A-Za-z0-9_-]+$/.test(value)) {
+          throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} contains invalid filter characters`, {
+            provider: 'shopify',
+          });
+        }
+        filterParts.push(`${field}:${value}`);
+      };
+      appendFilterToken('status', args.status);
+      appendFilterToken('financial_status', args.financial_status);
+      appendFilterToken('fulfillment_status', args.fulfillment_status);
+      const queryFilter = filterParts.length > 0 ? filterParts.join(' ') : undefined;
       const data = await runGraphql(
         `query ListOrders($first: Int!, $after: String, $query: String) {
           orders(first: $first, after: $after, query: $query) {
@@ -1156,22 +1247,35 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       let parentTransactionId = typeof args.parent_transaction_id === 'string' && args.parent_transaction_id.trim()
         ? toShopifyGid('OrderTransaction', args.parent_transaction_id)
         : undefined;
-      let captureAmount = args.amount !== undefined && args.amount !== null
-        ? parsePositiveAmountString(args.amount, 'amount')
-        : undefined;
       let captureCurrency = typeof args.currency === 'string' && args.currency.trim()
         ? args.currency.trim().toUpperCase()
         : undefined;
+      const hasExplicitAmount = args.amount !== undefined && args.amount !== null;
+      if (hasExplicitAmount) {
+        // Fail fast on invalid amounts before querying upstream
+        parsePositiveAmountString(args.amount, 'amount', captureCurrency);
+      }
+      let captureAmount = hasExplicitAmount && captureCurrency
+        ? parsePositiveAmountString(args.amount, 'amount', captureCurrency)
+        : undefined;
 
-      if (!parentTransactionId || !captureAmount) {
+      if (!parentTransactionId || !hasExplicitAmount || !captureCurrency) {
         const txData = await runGraphql(
           `query GetOrderTransactions($id: ID!) {
             order(id: $id) {
               id
               currencyCode
-              transactions(first: 20, capturable: true) {
+              presentmentCurrencyCode
+              transactions(first: 20) {
                 id kind status
-                amountSet { shopMoney { amount currencyCode } }
+                amountSet {
+                  presentmentMoney { amount currencyCode }
+                  shopMoney { amount currencyCode }
+                }
+                totalUnsettledSet {
+                  presentmentMoney { amount currencyCode }
+                  shopMoney { amount currencyCode }
+                }
               }
             }
           }`,
@@ -1186,42 +1290,76 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         const rawTxs = Array.isArray(order.transactions)
           ? order.transactions.filter(isObject)
           : extractConnectionNodes(order.transactions);
-        const capturableTx =
-          rawTxs.find(
-            tx => typeof tx.id === 'string' && tx.id.trim().length > 0 &&
-              String(tx.kind ?? '').toUpperCase() === 'AUTHORIZATION' &&
-              String(tx.status ?? '').toUpperCase() === 'SUCCESS',
-          ) ?? rawTxs.find(tx => typeof tx.id === 'string' && tx.id.trim().length > 0);
-        if (!parentTransactionId) {
-          if (!capturableTx || typeof capturableTx.id !== 'string') {
+
+        let selectedTx: Record<string, unknown>;
+        if (parentTransactionId) {
+          const requestedNumeric = stripGid(parentTransactionId);
+          const matched = rawTxs.find(tx => {
+            if (typeof tx.id !== 'string' || !tx.id.trim()) return false;
+            const txId = tx.id.trim();
+            return (
+              toShopifyGid('OrderTransaction', txId) === parentTransactionId ||
+              stripGid(txId) === requestedNumeric
+            );
+          });
+          if (!matched || !isSuccessfulAuthorization(matched)) {
             throw new CommerceMcpError(
-              'UPSTREAM_GRAPHQL_ERROR',
-              'shopify shopify_capture_payment: no capturable authorization transaction found for order',
+              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+              `shopify shopify_capture_payment: successful authorization transaction "${requestedNumeric}" not found for order`,
               { provider: 'shopify' },
             );
           }
-          parentTransactionId = toShopifyGid('OrderTransaction', capturableTx.id);
-        }
-        const txMoney = capturableTx && isObject(capturableTx.amountSet) && isObject(capturableTx.amountSet.shopMoney)
-          ? capturableTx.amountSet.shopMoney
-          : {};
-        if (!captureAmount) {
-          if (txMoney.amount === undefined || txMoney.amount === null) {
+          selectedTx = matched;
+          parentTransactionId = toShopifyGid('OrderTransaction', String(matched.id).trim());
+        } else {
+          const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+          if (successfulAuths.length === 0) {
             throw new CommerceMcpError(
-              'UPSTREAM_GRAPHQL_ERROR',
-              'shopify shopify_capture_payment: capturable transaction is missing amount',
+              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+              'shopify shopify_capture_payment: no successful authorization transaction found for order',
               { provider: 'shopify' },
             );
           }
-          captureAmount = parsePositiveAmountString(txMoney.amount, 'amount');
+          if (successfulAuths.length > 1) {
+            throw new CommerceMcpError(
+              'SHOPIFY_AMBIGUOUS_AUTHORIZATION',
+              'Multiple successful authorizations exist; specify parent_transaction_id explicitly',
+              { provider: 'shopify' },
+            );
+          }
+          selectedTx = successfulAuths[0]!;
+          parentTransactionId = toShopifyGid('OrderTransaction', String(selectedTx.id).trim());
         }
+
+        const txMoney = selectMoneyFromBag(selectedTx.totalUnsettledSet) ?? selectMoneyFromBag(selectedTx.amountSet);
         if (!captureCurrency) {
-          const fallbackCurrency = typeof txMoney.currencyCode === 'string' && txMoney.currencyCode.trim()
-            ? txMoney.currencyCode.trim()
-            : typeof order.currencyCode === 'string' && order.currencyCode.trim()
-              ? order.currencyCode.trim()
-              : undefined;
-          if (fallbackCurrency) captureCurrency = fallbackCurrency.toUpperCase();
+          const fallbackCurrency = txMoney?.currencyCode ??
+            (typeof order.presentmentCurrencyCode === 'string' && order.presentmentCurrencyCode.trim()
+              ? order.presentmentCurrencyCode.trim().toUpperCase()
+              : typeof order.currencyCode === 'string' && order.currencyCode.trim()
+                ? order.currencyCode.trim().toUpperCase()
+                : undefined);
+          if (fallbackCurrency) captureCurrency = fallbackCurrency;
+        }
+        if (hasExplicitAmount) {
+          captureAmount = parsePositiveAmountString(args.amount, 'amount', captureCurrency);
+        } else {
+          if (!txMoney || txMoney.amount === undefined || txMoney.amount === null) {
+            throw new CommerceMcpError(
+              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+              'shopify shopify_capture_payment: selected authorization transaction is missing amount',
+              { provider: 'shopify' },
+            );
+          }
+          const numericDerived = Number(typeof txMoney.amount === 'string' ? txMoney.amount.trim() : txMoney.amount);
+          if (Number.isFinite(numericDerived) && numericDerived <= 0) {
+            throw new CommerceMcpError(
+              'SHOPIFY_PAYMENT_FAILED',
+              'shopify shopify_capture_payment: selected authorization has no unsettled balance to capture',
+              { provider: 'shopify' },
+            );
+          }
+          captureAmount = parsePositiveAmountString(txMoney.amount, 'amount', captureCurrency);
         }
       }
 
@@ -1230,7 +1368,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           orderCapture(input: $input) {
             transaction {
               id status errorCode
-              amountSet { shopMoney { amount currencyCode } }
+              amountSet {
+                presentmentMoney { amount currencyCode }
+                shopMoney { amount currencyCode }
+              }
             }
             userErrors { field message }
           }
@@ -1274,8 +1415,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           { provider: 'shopify' },
         );
       }
-      const txMoney = isObject(tx.amountSet) && isObject(tx.amountSet.shopMoney) ? tx.amountSet.shopMoney : {};
-      const finalAmountRaw = txMoney.amount ?? captureAmount;
+      const txMoney = selectMoneyFromBag(tx.amountSet);
+      const resolvedCurrency = String(txMoney?.currencyCode ?? captureCurrency ?? 'USD').trim().toUpperCase() || 'USD';
+      const finalAmountRaw = txMoney?.amount ?? captureAmount;
       const isPending = rawStatus === 'PENDING' || rawStatus === 'AWAITING_RESPONSE';
       return {
         order_id: stripGid(orderGid),
@@ -1283,8 +1425,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         status: isPending ? 'pending' : 'success',
         captured: !isPending,
         pending: isPending,
-        amount: formatDecimalMoney(finalAmountRaw, moneyAmountToCents(finalAmountRaw)),
-        currency: String(txMoney.currencyCode ?? captureCurrency ?? 'USD').trim().toUpperCase() || 'USD',
+        amount: formatExactMoney(finalAmountRaw, resolvedCurrency),
+        currency: resolvedCurrency,
       };
     },
 

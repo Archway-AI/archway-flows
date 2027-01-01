@@ -823,3 +823,64 @@ test('AES-256-GCM credentials vault loads SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SEC
   assert.equal(res.json.result.structuredContent.order_id, '9009');
   assert.equal(calls.length, 2);
 });
+
+test('P0-7 loop_returns_get_return never fabricates order_id from return_id, order_name, or order_number', async (t) => {
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    assert.equal(parsed.pathname, '/api/v1/warehouse/return/details');
+    const id = parsed.searchParams.get('return_id');
+    if (id === '44') {
+      return { body: { id: 44, state: 'open' } };
+    }
+    if (id === '45') {
+      return { body: { id: 45, state: 'open', order_name: '#999', order_number: 999 } };
+    }
+    if (id === '46') {
+      return { body: { id: 46, state: 'open', provider_order_id: '5678901234' } };
+    }
+    if (id === '47') {
+      return { body: { id: 47, state: 'open', shopify_order_id: '5678905678' } };
+    }
+    throw new Error(`Unexpected return_id: ${id}`);
+  });
+
+  const token = 'p0-7-loop-returns-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    LOOP_RETURNS_API_KEY: 'loop_key_p07',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const schema = top25ByName.get('loop_returns_get_return')!.outputSchema as JsonSchema;
+
+  const callGet = async (returnId: string) => {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `lr-${returnId}`,
+      method: 'tools/call',
+      params: { name: 'loop_returns_get_return', arguments: { return_id: returnId } },
+    });
+    assert.equal(res.json.result.isError, false, JSON.stringify(res.json.result));
+    const out = res.json.result.structuredContent;
+    assert.equal(matchesJsonSchema(out, schema), true, JSON.stringify(out));
+    return out;
+  };
+
+  // Exact P0-7 probe: { id: 44, state: 'open' } -> return_id === '44' and order_id === null (NEVER '44')
+  const noOrder = await callGet('44');
+  assert.deepEqual(noOrder, { return_id: '44', order_id: null, state: 'open' });
+
+  // order_name / order_number must NEVER be fabricated into order_id
+  const nameOnly = await callGet('45');
+  assert.deepEqual(nameOnly, { return_id: '45', order_id: null, state: 'open' });
+
+  // Explicit provider_order_id and shopify_order_id ARE populated accurately
+  const withProvider = await callGet('46');
+  assert.deepEqual(withProvider, { return_id: '46', order_id: '5678901234', state: 'open' });
+
+  const withShopify = await callGet('47');
+  assert.deepEqual(withShopify, { return_id: '47', order_id: '5678905678', state: 'open' });
+});

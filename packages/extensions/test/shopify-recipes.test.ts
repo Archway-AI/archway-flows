@@ -118,6 +118,7 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
     payload,
   });
 
+  const holdableStatuses = new Set(['open', 'in_progress', 'scheduled']);
   const makeOrderOutput = (
     orderId: string,
     totalPrice: string,
@@ -126,6 +127,7 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
   ) => ({
     order_id: orderId,
     order_number: `#${orderId}`,
+    name: `#${orderId}`,
     total_cents: totalCents,
     total_price: totalPrice,
     currency: 'USD',
@@ -138,6 +140,7 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
     customer_email: 'vip@shop.test',
     customer_id: '501',
     fulfillment_orders: fulfillmentOrders,
+    holdable_fulfillment_orders: fulfillmentOrders.filter(fo => holdableStatuses.has(fo.status.toLowerCase())),
   });
 
   // 1. shopify-webhook-vip-order-tag (unpinned, exact API envelope)
@@ -187,9 +190,11 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
   assert.equal(missingOrderIdRun.ok, false);
   assert.equal(missingOrderIdRun.error, 'STOP_AND_ERROR');
 
-  // 2. shopify-webhook-high-value-hold-slack (unpinned, real fulfillment_orders[0].id & empty FO skip)
+  // 2. shopify-webhook-high-value-hold-slack (unpinned, multi-location holdable FOs, skips closed/empty FOs)
   const holdSlack = stripPins(getStandaloneShopifyRecipe('shopify-webhook-high-value-hold-slack')!.buildDefinition());
-  const holdRun = await simulateFlowDryRun(holdSlack, {
+
+  // 2a. Closed FO 111 + Open FO 222 -> ONLY Open FO 222 is held (NEVER Closed 111)
+  const closedAndOpenRun = await simulateFlowDryRun(holdSlack, {
     strictKernelExpr: true,
     triggerPayload: makeEnvelope('orders/create', {
       id: 101,
@@ -201,44 +206,158 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
     }),
     onReadOnlyTool: (_node, args) =>
       makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, [
-        { id: '9900101', status: 'open' },
-        { id: '9900102', status: 'scheduled' },
+        { id: '111', status: 'closed' },
+        { id: '222', status: 'open' },
       ]),
   });
-  assert.equal(holdRun.ok, true, JSON.stringify(holdRun));
-  assert.deepEqual(holdRun.steps.map(s => s.nodeId), [
-    'extract_order',
-    'has_order_id',
-    'get_order',
-    'is_high_value',
-    'first_fulfillment_order',
-    'resolve_fulfillment_order_id',
-    'has_fulfillment_order',
-    'notify_slack',
-    'approve_hold',
-    'hold_fulfillment',
-  ]);
-  const holdStepArgs = (holdRun.steps.find(s => s.nodeId === 'hold_fulfillment')!.output as { args: Record<string, unknown> }).args;
-  assert.equal(holdStepArgs.fulfillment_order_id, '9900101');
-  assert.notEqual(holdStepArgs.fulfillment_order_id, '101');
+  assert.equal(closedAndOpenRun.ok, true, JSON.stringify(closedAndOpenRun));
+  const heldFromClosedAndOpen = closedAndOpenRun.steps
+    .filter(s => s.nodeId === 'hold_fulfillment')
+    .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
+  assert.deepEqual(heldFromClosedAndOpen, ['222']);
 
-  // Empty fulfillment_orders must skip cleanly instead of falling back to order_id
-  const noFoRun = await simulateFlowDryRun(holdSlack, {
+  // 2b. Open FO 111 + Open FO 222 -> BOTH Open FOs are held across locations
+  const multiOpenRun = await simulateFlowDryRun(holdSlack, {
     strictKernelExpr: true,
-    triggerPayload: makeEnvelope('orders/create', { id: 101, name: '#101', total_price: '785.00', currency: 'USD' }),
-    onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, []),
+    triggerPayload: makeEnvelope('orders/create', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      email: 'vip@shop.test',
+    }),
+    onReadOnlyTool: (_node, args) =>
+      makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, [
+        { id: '111', status: 'open' },
+        { id: '222', status: 'open' },
+      ]),
   });
-  assert.equal(noFoRun.ok, true, JSON.stringify(noFoRun));
-  assert.deepEqual(noFoRun.steps.map(s => s.nodeId), [
-    'extract_order',
-    'has_order_id',
-    'get_order',
-    'is_high_value',
-    'first_fulfillment_order',
-    'resolve_fulfillment_order_id',
-    'has_fulfillment_order',
-    'skip_no_fulfillment_order',
-  ]);
+  assert.equal(multiOpenRun.ok, true, JSON.stringify(multiOpenRun));
+  const heldFromMultiOpen = multiOpenRun.steps
+    .filter(s => s.nodeId === 'hold_fulfillment')
+    .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
+  assert.deepEqual(heldFromMultiOpen, ['111', '222']);
+
+  // 2c. Closed-only or empty fulfillment_orders must skip cleanly with zero holds or Slack alerts
+  for (const nonHoldableFos of [[], [{ id: '111', status: 'closed' }, { id: '333', status: 'on_hold' }]]) {
+    const noFoRun = await simulateFlowDryRun(holdSlack, {
+      strictKernelExpr: true,
+      triggerPayload: makeEnvelope('orders/create', { id: 101, name: '#101', total_price: '785.00', currency: 'USD' }),
+      onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, nonHoldableFos),
+    });
+    assert.equal(noFoRun.ok, true, JSON.stringify(noFoRun));
+    assert.deepEqual(noFoRun.steps.map(s => s.nodeId), [
+      'extract_order',
+      'has_order_id',
+      'get_order',
+      'is_high_value',
+      'count_holdable_fulfillment_orders',
+      'has_fulfillment_order',
+      'skip_no_fulfillment_order',
+    ]);
+  }
+
+  // 2d. 64-bit admin_graphql_api_id is preserved losslessly ahead of precision-truncated numeric id across all 4 standalone starters
+  const bigOrderGid = 'gid://shopify/Order/820982911946154501';
+  const bigCustomerGid = 'gid://shopify/Customer/820982911946154509';
+  const bigTagQueries: Array<{ tool: string; args: unknown }> = [];
+  const bigVipTagRun = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 820982911946154500,
+      admin_graphql_api_id: bigOrderGid,
+      name: '#9001',
+      total_price: '785.00',
+      currency: 'USD',
+    }),
+    onReadOnlyTool: (node, args) => {
+      bigTagQueries.push({ tool: String(node.tool), args });
+      return makeOrderOutput('820982911946154501', '785.00', 78500);
+    },
+  });
+  assert.equal(bigVipTagRun.ok, true, JSON.stringify(bigVipTagRun));
+  assert.deepEqual(bigTagQueries, [{ tool: 'shopify_get_order', args: { order_id: bigOrderGid } }]);
+
+  const bigHoldQueries: Array<{ tool: string; args: unknown }> = [];
+  const bigHoldRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/create', {
+      id: 820982911946154500,
+      admin_graphql_api_id: bigOrderGid,
+      name: '#9001',
+      total_price: '785.00',
+      currency: 'USD',
+    }),
+    onReadOnlyTool: (node, args) => {
+      bigHoldQueries.push({ tool: String(node.tool), args });
+      return makeOrderOutput('820982911946154501', '785.00', 78500, [{ id: '222', status: 'open' }]);
+    },
+  });
+  assert.equal(bigHoldRun.ok, true, JSON.stringify(bigHoldRun));
+  assert.deepEqual(bigHoldQueries, [{ tool: 'shopify_get_order', args: { order_id: bigOrderGid } }]);
+
+  const bigVipCustQueries: Array<{ tool: string; args: unknown }> = [];
+  const bigVipCustRun = await simulateFlowDryRun(
+    stripPins(getStandaloneShopifyRecipe('shopify-webhook-customer-vip-klaviyo')!.buildDefinition()),
+    {
+      strictKernelExpr: true,
+      triggerPayload: makeEnvelope('orders/paid', {
+        id: 820982911946154500,
+        admin_graphql_api_id: bigOrderGid,
+        name: '#9001',
+        total_price: '785.00',
+        currency: 'USD',
+        email: 'vip@shop.test',
+        customer: {
+          id: 820982911946154500,
+          admin_graphql_api_id: bigCustomerGid,
+          email: 'vip@shop.test',
+        },
+      }),
+      onReadOnlyTool: (node, args) => {
+        bigVipCustQueries.push({ tool: String(node.tool), args });
+        return {
+          customer_id: '820982911946154509',
+          email: 'vip@shop.test',
+          first_name: 'Maya',
+          last_name: 'Chen',
+          state: 'enabled',
+          tags: ['repeat'],
+          orders_count: 5,
+          total_spent: '2400.00',
+          currency: 'USD',
+          email_marketing_consent: 'subscribed',
+        };
+      },
+    },
+  );
+  assert.equal(bigVipCustRun.ok, true, JSON.stringify(bigVipCustRun));
+  assert.deepEqual(bigVipCustQueries, [{ tool: 'shopify_get_customer', args: { customer_id: bigCustomerGid } }]);
+  assert.equal(
+    (bigVipCustRun.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: Record<string, unknown> }).args.event_id,
+    `vip-order:${bigOrderGid}`,
+  );
+
+  const bigCancelRun = await simulateFlowDryRun(
+    stripPins(getStandaloneShopifyRecipe('shopify-webhook-order-cancel-triage')!.buildDefinition()),
+    {
+      strictKernelExpr: true,
+      triggerPayload: makeEnvelope('orders/cancelled', {
+        id: 820982911946154500,
+        admin_graphql_api_id: bigOrderGid,
+        name: '#9001',
+        total_price: '785.00',
+        currency: 'USD',
+        email: 'vip@shop.test',
+        cancel_reason: 'inventory',
+      }),
+    },
+  );
+  assert.equal(bigCancelRun.ok, true, JSON.stringify(bigCancelRun));
+  assert.match(
+    String((bigCancelRun.steps.find(s => s.nodeId === 'open_gorgias_ticket')!.output as { args: Record<string, unknown> }).args.body),
+    new RegExp(bigOrderGid.replace(/\//g, '\\/')),
+  );
 
   // 3. shopify-webhook-customer-vip-klaviyo (unpinned, exact API envelope)
   const vipKlaviyo = stripPins(getStandaloneShopifyRecipe('shopify-webhook-customer-vip-klaviyo')!.buildDefinition());

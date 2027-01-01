@@ -14,6 +14,17 @@ function nonEmptyStr(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function nonEmptyId(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
 function parseRefundCents(ret: Record<string, unknown>): number | undefined {
   if (typeof ret.refund_cents === 'number' && Number.isSafeInteger(ret.refund_cents) && ret.refund_cents >= 0) {
     return ret.refund_cents;
@@ -63,9 +74,11 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
       const returnId = ret.id !== undefined && ret.id !== null
         ? String(ret.id)
         : nonEmptyStr(ret.return_id) ?? rawId;
-      const orderId = (ret.order_id !== undefined && ret.order_id !== null && String(ret.order_id).trim())
-        ? String(ret.order_id).trim()
-        : nonEmptyStr(ret.order_name) ?? (ret.order_number !== undefined && ret.order_number !== null ? String(ret.order_number).trim() : rawId);
+      const orderId =
+        nonEmptyId(ret.provider_order_id) ??
+        nonEmptyId(ret.shopify_order_id) ??
+        nonEmptyId(ret.order_id) ??
+        null;
       const state = nonEmptyStr(ret.state) ?? nonEmptyStr(ret.status) ?? 'open';
       const refundCents = parseRefundCents(ret);
       return {

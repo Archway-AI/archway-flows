@@ -1,0 +1,322 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-high-value-hold-slack",
+  "title": "Hold high-value Shopify orders and notify Slack",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_created",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/create"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_order",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        }
+      }
+    },
+    {
+      "id": "has_order_id",
+      "type": "branch",
+      "condition": {
+        "op": "neq",
+        "path": "steps.extract_order.output.order_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "missing_order_id",
+      "type": "stop_and_error",
+      "message": "Shopify orders/create webhook payload is missing an order ID."
+    },
+    {
+      "id": "get_order",
+      "type": "query",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:6825df40b1fe6d20b899cdca0a6d62872d836db74fb38b8e64f45dd53b2f99ea",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "is_high_value",
+      "type": "branch",
+      "condition": {
+        "op": "gte",
+        "path": "steps.get_order.output.total_cents",
+        "value": 50000
+      }
+    },
+    {
+      "id": "count_holdable_fulfillment_orders",
+      "type": "transform",
+      "output": {
+        "count": {
+          "$expr": "len(steps.get_order.output.holdable_fulfillment_orders)"
+        }
+      }
+    },
+    {
+      "id": "has_fulfillment_order",
+      "type": "branch",
+      "condition": {
+        "op": "gt",
+        "path": "steps.count_holdable_fulfillment_orders.output.count",
+        "value": 0
+      }
+    },
+    {
+      "id": "notify_slack",
+      "type": "connect_tool",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"shopify-hold-review:\", steps.get_order.output.order_id)"
+      },
+      "args": {
+        "channel": "#ops-orders",
+        "text": {
+          "$expr": "concat(\"High-value Shopify order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \") queued for fulfillment hold approval across \", str(steps.count_holdable_fulfillment_orders.output.count), \" eligible fulfillment order(s).\")"
+        }
+      }
+    },
+    {
+      "id": "hold_each_fulfillment_order",
+      "type": "for_each",
+      "items": {
+        "$expr": "steps.get_order.output.holdable_fulfillment_orders"
+      },
+      "maxItems": 50,
+      "body": {
+        "entry": "approve_hold",
+        "nodes": [
+          {
+            "id": "approve_hold",
+            "type": "approval",
+            "ledgerAction": "shopify.fulfillment_order.hold",
+            "governedTool": "shopify_hold_fulfillment_order",
+            "governedSchemaHash": "sha256:b70779d483e34474703b366a87f6f668f1393106725a126a35e46aa2d25930dc",
+            "governedArgs": {
+              "fulfillment_order_id": {
+                "$expr": "loop.item.id"
+              },
+              "reason": "HIGH_RISK_OF_FRAUD",
+              "reason_notes": "Order exceeded $500 review threshold."
+            },
+            "risk": "standard",
+            "target": {
+              "$expr": "concat(steps.get_order.output.order_id, \":\", loop.item.id)"
+            },
+            "amountCents": {
+              "$expr": "steps.get_order.output.total_cents"
+            },
+            "currency": {
+              "$expr": "steps.get_order.output.currency"
+            },
+            "expiresInSec": 3600,
+            "input": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "order_number": {
+                "$expr": "steps.get_order.output.order_number"
+              },
+              "fulfillment_order_id": {
+                "$expr": "loop.item.id"
+              },
+              "fulfillment_order_status": {
+                "$expr": "loop.item.status"
+              },
+              "total_cents": {
+                "$expr": "steps.get_order.output.total_cents"
+              }
+            }
+          },
+          {
+            "id": "hold_fulfillment",
+            "type": "connect_tool",
+            "tool": "shopify_hold_fulfillment_order",
+            "schemaHash": "sha256:b70779d483e34474703b366a87f6f668f1393106725a126a35e46aa2d25930dc",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat(steps.approve_hold.output.warrant.actionId, \":\", loop.item.id)"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_hold.output.warrant"
+            },
+            "args": {
+              "fulfillment_order_id": {
+                "$expr": "loop.item.id"
+              },
+              "reason": "HIGH_RISK_OF_FRAUD",
+              "reason_notes": "Order exceeded $500 review threshold."
+            }
+          },
+          {
+            "id": "tag_declined",
+            "type": "connect_tool",
+            "tool": "shopify_add_order_tag",
+            "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+            "sideEffects": "idempotent",
+            "args": {
+              "order_id": {
+                "$expr": "steps.get_order.output.order_id"
+              },
+              "tag": "hold-not-approved"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "approve_hold",
+            "port": "approved",
+            "to": "hold_fulfillment"
+          },
+          {
+            "from": "approve_hold",
+            "port": "rejected",
+            "to": "tag_declined"
+          },
+          {
+            "from": "approve_hold",
+            "port": "expired",
+            "to": "tag_declined"
+          }
+        ]
+      }
+    },
+    {
+      "id": "skip_standard_order",
+      "type": "noop"
+    },
+    {
+      "id": "skip_no_fulfillment_order",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_created",
+      "port": "out",
+      "to": "extract_order"
+    },
+    {
+      "from": "extract_order",
+      "port": "out",
+      "to": "has_order_id"
+    },
+    {
+      "from": "has_order_id",
+      "port": "true",
+      "to": "get_order"
+    },
+    {
+      "from": "has_order_id",
+      "port": "false",
+      "to": "missing_order_id"
+    },
+    {
+      "from": "get_order",
+      "port": "out",
+      "to": "is_high_value"
+    },
+    {
+      "from": "is_high_value",
+      "port": "true",
+      "to": "count_holdable_fulfillment_orders"
+    },
+    {
+      "from": "is_high_value",
+      "port": "false",
+      "to": "skip_standard_order"
+    },
+    {
+      "from": "count_holdable_fulfillment_orders",
+      "port": "out",
+      "to": "has_fulfillment_order"
+    },
+    {
+      "from": "has_fulfillment_order",
+      "port": "true",
+      "to": "notify_slack"
+    },
+    {
+      "from": "has_fulfillment_order",
+      "port": "false",
+      "to": "skip_no_fulfillment_order"
+    },
+    {
+      "from": "notify_slack",
+      "port": "out",
+      "to": "hold_each_fulfillment_order"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_created": {
+      "provider": "shopify",
+      "eventType": "orders/create",
+      "deliveryId": "del_4821_create",
+      "verified": true,
+      "receivedAt": "2026-01-01T00:00:00.000Z",
+      "payload": {
+        "id": 5678904821,
+        "admin_graphql_api_id": "gid://shopify/Order/5678904821",
+        "name": "#4821",
+        "order_number": 4821,
+        "total_price": "785.00",
+        "currency": "USD",
+        "email": "buyer@shop.test",
+        "line_items": [
+          {
+            "sku": "ESPRESSO-PRO",
+            "quantity": 1,
+            "price": "785.00"
+          }
+        ]
+      }
+    },
+    "get_order": {
+      "order_id": "5678904821",
+      "order_number": "#4821",
+      "name": "#4821",
+      "total_cents": 78500,
+      "total_price": "785.00",
+      "currency": "USD",
+      "fulfillment_status": "unfulfilled",
+      "display_fulfillment_status": "UNFULFILLED",
+      "financial_status": "paid",
+      "tags": [],
+      "note": null,
+      "email": "buyer@shop.test",
+      "customer_email": "buyer@shop.test",
+      "customer_id": "88001234",
+      "fulfillment_orders": [
+        {
+          "id": "99004821",
+          "status": "open"
+        }
+      ],
+      "holdable_fulfillment_orders": [
+        {
+          "id": "99004821",
+          "status": "open"
+        }
+      ]
+    }
+  }
+}
