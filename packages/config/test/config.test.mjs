@@ -3365,6 +3365,8 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
   assert.equal(disabledCodeStep?.inconclusive, true);
   assert.equal(disabledCodeStep?.output?.codeExecutionDisabled, true);
   assert.equal(disabledCodeStep?.output?.reason, 'code_execution_disabled_in_public_playground');
+  assert.match(String(disabledCodeStep?.output?.message ?? ''), /archway-flows test <file> --dry-run --strict/);
+  assert.doesNotMatch(String(disabledCodeStep?.output?.message ?? ''), /\bflows dry-run\b/);
   assert.deepEqual(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.output, {
     event_id: 'evt_1',
     items: [{ id: 1 }],

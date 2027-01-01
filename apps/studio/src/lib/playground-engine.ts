@@ -2,19 +2,11 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_COMMERCE_TOOL_DESCRIPTORS,
-  findUnresolvedMigrationBlockers,
-  importN8nWorkflow,
-  importShopifyFlow,
   isN8nWorkflowDocument,
   parseJsonPreservingUnsafeIds,
-  PureTsFlowValidator,
-  scanRawSecrets,
-  simulateFlowDryRun,
-  validateFlowDefinition,
+  type DryRunSimulationResult,
   type DryRunStepExecutionKind,
   type DryRunStepTrace,
-  type FlowValidationFinding,
-  type SecretFinding,
   type ShopifyToolDescriptorPin,
   type ToolSchemaPinDescriptor,
 } from '@archwayai/flows-config';
@@ -30,7 +22,6 @@ import {
   type PlaygroundAssessmentStatus,
   type PlaygroundBlockerItem,
   type PlaygroundDetectedFormat,
-  type PlaygroundEvaluationError,
   type PlaygroundEvaluationResponse,
   type PlaygroundEvaluationSuccess,
   type PlaygroundFormat,
@@ -41,12 +32,10 @@ import {
   type PlaygroundMigrationWarning,
   type PlaygroundNodeRole,
   type PlaygroundProvenanceKind,
-  type PlaygroundSecretFinding,
   type PlaygroundSimulationSummary,
   type PlaygroundTraceStep,
-  type PlaygroundValidationSummary,
-  type PlaygroundWasmValidationIssue,
 } from './playground-samples';
+import { runPlaygroundCoreInWorker } from './playground-worker-runner';
 import { stepName } from './run-words';
 import type { StudioFlow } from './types';
 
@@ -59,7 +48,9 @@ export {
 
 export const PUBLIC_PLAYGROUND_CODE_DISABLED_CODE = 'code_execution_disabled_in_public_playground';
 export const PUBLIC_PLAYGROUND_CODE_DISABLED_MESSAGE =
-  'Custom JavaScript `code` nodes are disabled in the public playground; run `flows dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.';
+  'Custom JavaScript `code` nodes are disabled in the public playground; run `archway-flows test <file> --dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.';
+export const PUBLIC_PLAYGROUND_LOCAL_CLI_EXECUTION_NOTE =
+  'Custom JavaScript `code` nodes are disabled fail-closed in the public playground. Running `archway-flows test <file> --dry-run --strict` locally executes `code` nodes in a local bounded JS evaluator, so local branch decisions may differ from this public simulation.';
 
 export interface PlaygroundEvaluateRequest {
   readonly format?: PlaygroundFormat;
@@ -71,33 +62,21 @@ export interface PlaygroundEvaluateRequest {
   readonly ignorePins?: boolean;
 }
 
+export interface PlaygroundEvaluateOptions {
+  readonly timeoutMs?: number;
+}
+
 export interface PlaygroundEvaluateOutcome {
   readonly httpStatus: number;
   readonly body: PlaygroundEvaluationResponse;
 }
 
-const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SHA256_HASH_RE = /^sha256:[0-9a-f]{64}$/;
-const MAX_WASM_INPUT_BYTES = 2 * 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function utf8ByteLength(value: string): number {
-  return UTF8_ENCODER.encode(value).byteLength;
-}
-
-function containsForbiddenKey(value: unknown, depth = 0): boolean {
-  if (depth > 32 || !value || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some(item => containsForbiddenKey(item, depth + 1));
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (FORBIDDEN_KEYS.has(key)) return true;
-    if (containsForbiddenKey(child, depth + 1)) return true;
-  }
-  return false;
 }
 
 function normalizeSchemaObj(raw: unknown): Record<string, unknown> {
@@ -179,13 +158,6 @@ function getPlaygroundDescriptorCatalog(): DescriptorCatalog {
   return cachedCatalog;
 }
 
-interface WasmKernelExports {
-  memory: WebAssembly.Memory;
-  alloc(len: number): number;
-  dealloc(ptr: number, len: number): void;
-  validate_flow_json(ptr: number, len: number): bigint;
-}
-
 interface CachedWasmModule {
   readonly filePath: string;
   readonly mtimeMs: number;
@@ -244,150 +216,6 @@ async function loadWasmModule(): Promise<WebAssembly.Module | null> {
     }
   }
   return null;
-}
-
-async function runWasmFlowValidation(
-  definition: unknown,
-): Promise<PlaygroundValidationSummary['wasm']> {
-  const unavailable: PlaygroundValidationSummary['wasm'] = {
-    available: false,
-    valid: null,
-    errorCount: 0,
-    warningCount: 0,
-    errors: [],
-    warnings: [],
-  };
-  try {
-    const wasmModule = await loadWasmModule();
-    if (!wasmModule) return unavailable;
-    const instance = await WebAssembly.instantiate(wasmModule, {});
-    const exports = instance.exports as unknown as WasmKernelExports;
-    if (
-      typeof exports.alloc !== 'function' ||
-      typeof exports.dealloc !== 'function' ||
-      typeof exports.validate_flow_json !== 'function' ||
-      !(exports.memory instanceof WebAssembly.Memory)
-    ) {
-      return unavailable;
-    }
-
-    const serialized = JSON.stringify(definition);
-    if (!serialized) return unavailable;
-    const inputBytes = UTF8_ENCODER.encode(serialized);
-    if (inputBytes.byteLength > MAX_WASM_INPUT_BYTES) return unavailable;
-
-    const ptr = exports.alloc(inputBytes.byteLength) >>> 0;
-    if (!ptr) return unavailable;
-    let outPtr = 0;
-    let outLen = 0;
-    try {
-      new Uint8Array(exports.memory.buffer, ptr, inputBytes.byteLength).set(inputBytes);
-      const packed = BigInt.asUintN(64, exports.validate_flow_json(ptr, inputBytes.byteLength));
-      outPtr = Number(packed >> 32n);
-      outLen = Number(packed & 0xffffffffn);
-    } finally {
-      exports.dealloc(ptr, inputBytes.byteLength);
-    }
-
-    if (!outPtr || !outLen) return unavailable;
-    let responseText: string;
-    try {
-      const slice = new Uint8Array(exports.memory.buffer, outPtr, outLen);
-      responseText = UTF8_DECODER.decode(slice);
-    } finally {
-      exports.dealloc(outPtr, outLen);
-    }
-
-    const envelope = JSON.parse(responseText) as
-      | { ok: true; value: { valid?: boolean; errors?: unknown[]; warnings?: unknown[] } }
-      | { ok: false; error?: { code?: string; message?: string } };
-    if (!envelope || envelope.ok !== true || !isRecord(envelope.value)) {
-      const errCode = envelope && 'error' in envelope && isRecord(envelope.error) && typeof envelope.error.code === 'string'
-        ? envelope.error.code
-        : 'WASM_VALIDATION_ERROR';
-      const errMsg = envelope && 'error' in envelope && isRecord(envelope.error) && typeof envelope.error.message === 'string'
-        ? envelope.error.message
-        : 'WASM kernel validation failed.';
-      return {
-        available: true,
-        valid: false,
-        errorCount: 1,
-        warningCount: 0,
-        errors: [{ code: errCode, path: '$', message: errMsg }],
-        warnings: [],
-      };
-    }
-
-    const normalizeIssues = (rawList: unknown): PlaygroundWasmValidationIssue[] => {
-      if (!Array.isArray(rawList)) return [];
-      const out: PlaygroundWasmValidationIssue[] = [];
-      for (const item of rawList) {
-        if (!isRecord(item)) continue;
-        const code = typeof item.code === 'string' ? item.code : 'WASM_ISSUE';
-        const issuePath = typeof item.path === 'string' ? item.path : '$';
-        const message = typeof item.message === 'string' ? item.message : 'Validation issue';
-        out.push({ code, path: issuePath, message });
-      }
-      return out;
-    };
-
-    const errors = normalizeIssues(envelope.value.errors);
-    const warnings = normalizeIssues(envelope.value.warnings);
-    const valid = envelope.value.valid === true && errors.length === 0;
-    return {
-      available: true,
-      valid,
-      errorCount: errors.length,
-      warningCount: warnings.length,
-      errors,
-      warnings,
-    };
-  } catch {
-    return unavailable;
-  }
-}
-
-function sanitizeSecretFindings(findings: readonly SecretFinding[]): PlaygroundSecretFinding[] {
-  const seen = new Set<string>();
-  const out: PlaygroundSecretFinding[] = [];
-  for (const finding of findings) {
-    const key = `${finding.path}\u0000${finding.message}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ path: finding.path, message: finding.message });
-  }
-  return out;
-}
-
-function scanSourceForRawSecrets(
-  sourceText: string | null,
-  parsedJson: unknown,
-  binaryPrefixBytes?: Uint8Array,
-): PlaygroundSecretFinding[] {
-  const collected: SecretFinding[] = [];
-  if (parsedJson !== undefined) {
-    collected.push(...scanRawSecrets(parsedJson));
-  }
-  if (sourceText !== null) {
-    // Also scan raw text (covers checksum-prefixed .flow files, non-JSON strings, and embedded literals).
-    collected.push(...scanRawSecrets(sourceText));
-  } else if (binaryPrefixBytes) {
-    const braceIdx = binaryPrefixBytes.indexOf(0x7b);
-    if (braceIdx >= 0) {
-      try {
-        const jsonPart = UTF8_DECODER.decode(binaryPrefixBytes.subarray(braceIdx));
-        collected.push(...scanRawSecrets(jsonPart));
-        try {
-          collected.push(...scanRawSecrets(parseJsonPreservingUnsafeIds(jsonPart)));
-        } catch {
-          // Raw text scan already covered.
-        }
-      } catch {
-        // Non-UTF8 payload fails later during import parsing.
-      }
-    }
-  }
-  return sanitizeSecretFindings(collected);
 }
 
 function tryExtractJsonObjectForDetection(
@@ -451,45 +279,6 @@ export function detectPlaygroundFormat(input: {
     }
   }
   return 'shopify_flow';
-}
-
-function makeErrorOutcome(
-  httpStatus: number,
-  errorCode: PlaygroundEvaluationError['errorCode'],
-  error: string,
-  extra?: {
-    readonly detectedFormat?: PlaygroundDetectedFormat;
-    readonly secretFindings?: readonly PlaygroundSecretFinding[];
-  },
-): PlaygroundEvaluateOutcome {
-  return {
-    httpStatus,
-    body: {
-      ok: false,
-      errorCode,
-      error,
-      ...(extra?.detectedFormat ? { detectedFormat: extra.detectedFormat } : {}),
-      executedExternalWrites: 0,
-      liveProviderVerified: false,
-      secretFindings: extra?.secretFindings ?? [],
-    },
-  };
-}
-
-function decodeBase64Strict(
-  raw: string,
-): { readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly reason: 'invalid' | 'too_large' } {
-  const cleaned = raw.replace(/\s+/g, '');
-  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
-    return { ok: false, reason: 'invalid' };
-  }
-  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
-  const decodedByteLength = (cleaned.length / 4) * 3 - padding;
-  if (decodedByteLength > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
-    return { ok: false, reason: 'too_large' };
-  }
-  const buf = Buffer.from(cleaned, 'base64');
-  return { ok: true, bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
 }
 
 function portDisplayLabel(port: string): string {
@@ -698,35 +487,6 @@ function buildPlaygroundGraph(
   return { nodes, edges };
 }
 
-function normalizeTriggerPayloadForDefinition(
-  definition: Record<string, unknown>,
-  parsedTrigger: unknown,
-): unknown {
-  if (parsedTrigger === undefined) return undefined;
-  const trigger = isRecord(definition.trigger) ? definition.trigger : null;
-  if (!trigger || trigger.type !== 'webhook') return parsedTrigger;
-  if (!isRecord(parsedTrigger)) return parsedTrigger;
-
-  if (isRecord(parsedTrigger.payload)) {
-    return {
-      deliveryId:
-        typeof parsedTrigger.deliveryId === 'string' && parsedTrigger.deliveryId.trim()
-          ? parsedTrigger.deliveryId
-          : 'playground-dry-run-1',
-      receivedAt:
-        typeof parsedTrigger.receivedAt === 'string' && parsedTrigger.receivedAt.trim()
-          ? parsedTrigger.receivedAt
-          : '2026-12-27T12:00:00.000Z',
-      ...parsedTrigger,
-    };
-  }
-  return {
-    deliveryId: 'playground-dry-run-1',
-    receivedAt: '2026-12-27T12:00:00.000Z',
-    payload: parsedTrigger,
-  };
-}
-
 function mapExecutionKindToProvenance(
   step: DryRunStepTrace,
   nodeDef: Record<string, unknown> | undefined,
@@ -748,7 +508,7 @@ function mapExecutionKindToProvenance(
 
 function buildSimulationSummary(
   definition: Record<string, unknown>,
-  sim: Awaited<ReturnType<typeof simulateFlowDryRun>>,
+  sim: DryRunSimulationResult,
   graph: PlaygroundGraph,
 ): PlaygroundSimulationSummary {
   const graphById = new Map(graph.nodes.map(node => [node.id, node]));
@@ -854,318 +614,29 @@ function buildSimulationSummary(
 
 export async function evaluatePlaygroundWorkflow(
   request: PlaygroundEvaluateRequest,
+  options?: PlaygroundEvaluateOptions,
 ): Promise<PlaygroundEvaluateOutcome> {
-  const format: PlaygroundFormat = request.format ?? 'auto';
-  if (format !== 'auto' && format !== 'shopify_flow' && format !== 'n8n') {
-    return makeErrorOutcome(400, 'INVALID_FORMAT', 'Format must be "auto", "shopify_flow", or "n8n".');
-  }
-
-  let sourceBytes: Uint8Array | undefined = request.sourceBytes;
-  if (!sourceBytes && typeof request.sourceBase64 === 'string' && request.sourceBase64.trim().length > 0) {
-    const decoded = decodeBase64Strict(request.sourceBase64);
-    if (!decoded.ok) {
-      if (decoded.reason === 'too_large') {
-        return makeErrorOutcome(
-          413,
-          'PAYLOAD_TOO_LARGE',
-          'Decoded workflow source exceeds the 512 KiB playground limit.',
-        );
-      }
-      return makeErrorOutcome(400, 'INVALID_REQUEST', 'Encoded workflow file is not valid base64.');
-    }
-    sourceBytes = decoded.bytes;
-  }
-
-  const rawSource = typeof request.source === 'string' ? request.source : '';
-  const hasSourceBytes = sourceBytes !== undefined && sourceBytes.byteLength > 0;
-  const hasSourceText = rawSource.trim().length > 0;
-  if (!hasSourceBytes && !hasSourceText) {
-    return makeErrorOutcome(
-      400,
-      'EMPTY_SOURCE',
-      'Paste or drop a Shopify Flow (.flow) or n8n (.json) workflow to evaluate.',
-    );
-  }
-
-  const sourceByteSize = hasSourceBytes ? sourceBytes!.byteLength : utf8ByteLength(rawSource);
-  const triggerText = typeof request.triggerInputJson === 'string' ? request.triggerInputJson : '';
-  const triggerByteSize = utf8ByteLength(triggerText);
-
-  if (sourceByteSize > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
-    return makeErrorOutcome(
-      413,
-      'PAYLOAD_TOO_LARGE',
-      'Decoded workflow source exceeds the 512 KiB playground limit.',
-    );
-  }
-  if (triggerByteSize > MAX_PLAYGROUND_TRIGGER_BYTES) {
-    return makeErrorOutcome(
-      413,
-      'PAYLOAD_TOO_LARGE',
-      'Trigger input JSON exceeds the 128 KiB playground limit.',
-    );
-  }
-
-  const detectedFormat: PlaygroundDetectedFormat =
-    format === 'auto'
-      ? detectPlaygroundFormat({
-          ...(hasSourceBytes ? { sourceBytes } : { source: rawSource }),
-        })
-      : format;
-
-  // Fail closed on malformed trigger JSON or raw secrets in trigger payload.
-  let parsedTrigger: unknown = undefined;
-  if (triggerText.trim().length > 0) {
-    const rawTriggerSecrets = sanitizeSecretFindings(scanRawSecrets(triggerText));
-    if (rawTriggerSecrets.length > 0) {
-      return makeErrorOutcome(
-        400,
-        'RAW_SECRET_DETECTED',
-        'Trigger payload contains a raw secret literal. Remove secrets or replace them with placeholder test data before simulating.',
-        { detectedFormat, secretFindings: rawTriggerSecrets },
-      );
-    }
-    try {
-      parsedTrigger = parseJsonPreservingUnsafeIds(triggerText);
-    } catch (error) {
-      return makeErrorOutcome(
-        400,
-        'INVALID_TRIGGER_JSON',
-        `Trigger JSON is invalid: ${error instanceof Error ? error.message : 'Unable to parse JSON.'}`,
-        { detectedFormat },
-      );
-    }
-    if (containsForbiddenKey(parsedTrigger)) {
-      return makeErrorOutcome(
-        400,
-        'INVALID_TRIGGER_JSON',
-        'Trigger JSON contains a forbidden property key (__proto__, prototype, or constructor).',
-        { detectedFormat },
-      );
-    }
-    const parsedTriggerSecrets = sanitizeSecretFindings(scanRawSecrets(parsedTrigger));
-    if (parsedTriggerSecrets.length > 0) {
-      return makeErrorOutcome(
-        400,
-        'RAW_SECRET_DETECTED',
-        'Trigger payload contains a raw secret literal. Remove secrets before simulating.',
-        { detectedFormat, secretFindings: parsedTriggerSecrets },
-      );
-    }
-  }
-
-  let validatedPinData: Record<string, unknown> | undefined;
-  if (request.pinData !== undefined) {
-    if (!isRecord(request.pinData) || containsForbiddenKey(request.pinData)) {
-      return makeErrorOutcome(400, 'INVALID_REQUEST', 'Field "pinData" must be a safe JSON object.', {
-        detectedFormat,
-      });
-    }
-    const pinSecrets = sanitizeSecretFindings(scanRawSecrets(request.pinData));
-    if (pinSecrets.length > 0) {
-      return makeErrorOutcome(
-        400,
-        'RAW_SECRET_DETECTED',
-        'Pinned fixture data contains raw secret literal(s). Remove secrets before simulating.',
-        { detectedFormat, secretFindings: pinSecrets },
-      );
-    }
-    validatedPinData = { ...request.pinData };
-  }
-
-  // Scan raw workflow input for embedded secrets BEFORE translation/simulation (fail closed without echoing values).
-  const parsedForPreScan = tryExtractJsonObjectForDetection(
-    hasSourceBytes ? null : rawSource,
-    hasSourceBytes ? sourceBytes : undefined,
-  );
-  if (parsedForPreScan !== undefined && containsForbiddenKey(parsedForPreScan)) {
-    return makeErrorOutcome(
-      400,
-      'INVALID_REQUEST',
-      'Workflow document contains a forbidden property key (__proto__, prototype, or constructor).',
-      { detectedFormat },
-    );
-  }
-  const inputSecretFindings = scanSourceForRawSecrets(
-    hasSourceBytes ? null : rawSource,
-    parsedForPreScan,
-    hasSourceBytes ? sourceBytes : undefined,
-  );
-  if (inputSecretFindings.length > 0) {
-    return makeErrorOutcome(
-      400,
-      'RAW_SECRET_DETECTED',
-      'Workflow input contains raw secret literal(s). Archway Flows never stores credentials inline; strip secrets and use Connect profiles or $secretRef instead.',
-      { detectedFormat, secretFindings: inputSecretFindings },
-    );
-  }
-
   const catalog = getPlaygroundDescriptorCatalog();
+  const wasmModule = await loadWasmModule();
 
-  let importOk = false;
-  let sourceName = '';
-  let definition: Record<string, unknown> | null = null;
-  let strippedCredentials = 0;
-  let translatedExpressions = 0;
-  let rawWarnings: PlaygroundMigrationWarning[] = [];
-  let importAssessmentPlaceholders = 0;
-  let importAssessmentManualReview = 0;
-  let importAssessmentBlocked = false;
-  let importAssessmentTotalSteps = 0;
-  let importAssessmentTranslatedSteps = 0;
-  let importAssessmentManualReviewSteps = 0;
-  let importAssessmentUnsupportedSteps = 0;
-  const mappedTargetNodeIds = new Set<string>();
-  let importAssessmentStatus: PlaygroundAssessmentStatus = 'ready';
-
-  try {
-    if (detectedFormat === 'shopify_flow') {
-      const shopifyInput = hasSourceBytes ? sourceBytes! : rawSource;
-      const res = importShopifyFlow(shopifyInput, {
-        toolDescriptors: catalog.shopifyList,
-        useDefaultCommerceDescriptors: true,
-        autoRefreshAfterWait: true,
-      });
-      importOk = res.ok;
-      sourceName = res.report.sourceName;
-      definition = res.definition;
-      strippedCredentials = res.report.strippedCredentials;
-      translatedExpressions = res.report.translatedExpressions;
-      rawWarnings = res.report.warnings.map(warning => ({
-        code: warning.code,
-        message: warning.message,
-        ...(warning.nodeId ? { nodeId: warning.nodeId } : {}),
-      }));
-      importAssessmentPlaceholders = res.report.migrationAssessment.unresolvedPlaceholderCount;
-      importAssessmentManualReview = res.report.migrationAssessment.manualReviewCount;
-      importAssessmentBlocked = res.report.migrationAssessment.activationBlocked;
-      importAssessmentTotalSteps = res.report.migrationAssessment.totalSteps;
-      importAssessmentTranslatedSteps = res.report.migrationAssessment.translatedSteps;
-      importAssessmentManualReviewSteps = res.report.migrationAssessment.stepDiffs.filter(
-        diff => diff.status === 'manual_review',
-      ).length;
-      importAssessmentUnsupportedSteps = res.report.migrationAssessment.stepDiffs.filter(
-        diff => diff.status === 'placeholder' || diff.status === 'skipped',
-      ).length;
-      for (const diff of res.report.migrationAssessment.stepDiffs) {
-        if (typeof diff.targetNodeId === 'string' && diff.targetNodeId) {
-          mappedTargetNodeIds.add(diff.targetNodeId);
-        }
-      }
-      importAssessmentStatus = res.report.migrationAssessment.status;
-    } else {
-      let parsedN8n: unknown;
-      if (parsedForPreScan !== undefined) {
-        parsedN8n = parsedForPreScan;
-      } else {
-        const text = hasSourceBytes ? UTF8_DECODER.decode(sourceBytes!) : rawSource;
-        parsedN8n = parseJsonPreservingUnsafeIds(text);
-      }
-      if (!isRecord(parsedN8n) || !Array.isArray(parsedN8n.nodes)) {
-        return makeErrorOutcome(
-          400,
-          'IMPORT_FAILED',
-          'Expected an n8n workflow JSON object with a nodes array.',
-          { detectedFormat },
-        );
-      }
-      const res = importN8nWorkflow(parsedN8n, {
-        toolDescriptors: catalog.byName,
-      });
-      importOk = res.ok;
-      sourceName = res.report.sourceName;
-      definition = res.definition;
-      strippedCredentials = res.report.strippedCredentials;
-      translatedExpressions = res.report.translatedExpressions;
-      rawWarnings = res.report.warnings.map(warning => ({
-        code: warning.code,
-        message: warning.message,
-        ...(warning.nodeId ? { nodeId: warning.nodeId } : {}),
-      }));
-      importAssessmentPlaceholders = res.report.migrationAssessment.unresolvedPlaceholderCount;
-      importAssessmentManualReview = res.report.migrationAssessment.manualReviewCount;
-      importAssessmentBlocked = res.report.migrationAssessment.activationBlocked;
-      importAssessmentTotalSteps = res.report.migrationAssessment.totalSteps;
-      importAssessmentTranslatedSteps = res.report.migrationAssessment.translatedSteps;
-      importAssessmentManualReviewSteps = res.report.migrationAssessment.stepDiffs.filter(
-        diff => diff.status === 'manual_review',
-      ).length;
-      importAssessmentUnsupportedSteps = res.report.migrationAssessment.stepDiffs.filter(
-        diff => diff.status === 'placeholder' || diff.status === 'dropped',
-      ).length;
-      for (const diff of res.report.migrationAssessment.stepDiffs) {
-        if (typeof diff.translatedId === 'string' && diff.translatedId) {
-          mappedTargetNodeIds.add(diff.translatedId);
-        }
-      }
-      importAssessmentStatus = res.report.migrationAssessment.status;
-    }
-  } catch (error) {
-    return makeErrorOutcome(
-      400,
-      'IMPORT_FAILED',
-      error instanceof Error ? error.message : 'Unable to parse or translate this workflow.',
-      { detectedFormat },
-    );
-  }
-
-  if (!definition || !isRecord(definition)) {
-    return makeErrorOutcome(400, 'IMPORT_FAILED', 'Importer did not produce a workflow definition.', {
-      detectedFormat,
-    });
-  }
-
-  // Defense-in-depth secret check on the translated definition.
-  const defSecretFindings = sanitizeSecretFindings(scanRawSecrets(definition));
-  if (defSecretFindings.length > 0) {
-    return makeErrorOutcome(
-      400,
-      'RAW_SECRET_DETECTED',
-      'Translated workflow contained raw secret literal(s) and was rejected.',
-      { detectedFormat, secretFindings: defSecretFindings },
-    );
-  }
-
-  // TS + WASM validation.
-  const profileSlug =
-    isRecord(definition.tenant) && typeof definition.tenant.connectProfileSlug === 'string'
-      ? definition.tenant.connectProfileSlug
-      : 'default';
-  const toolSchemasByProfile = new Map<string, ReadonlyMap<string, ToolSchemaPinDescriptor>>([
-    [profileSlug, catalog.schemaMap],
-    ['default', catalog.schemaMap],
-  ]);
-
-  const tsValidation = validateFlowDefinition(definition, {
-    strict: true,
-    toolSchemasByProfile,
+  const core = await runPlaygroundCoreInWorker({
+    request,
+    catalogByName: catalog.byName,
+    wasmModule,
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
-  const wasmValidation = await runWasmFlowValidation(definition);
 
-  const tsErrors = tsValidation.findings.filter(f => f.severity === 'error');
-  const tsWarnings = tsValidation.findings.filter(f => f.severity === 'warning');
-  const validationOk =
-    tsValidation.ok && (!wasmValidation.available || wasmValidation.valid === true);
+  if (core.kind === 'error') {
+    return {
+      httpStatus: core.httpStatus,
+      body: core.body,
+    };
+  }
 
-  const validation: PlaygroundValidationSummary = {
-    ok: validationOk,
-    errorCount: tsErrors.length + (wasmValidation.available ? wasmValidation.errorCount : 0),
-    warningCount: tsWarnings.length + (wasmValidation.available ? wasmValidation.warningCount : 0),
-    findings: tsValidation.findings as readonly FlowValidationFinding[],
-    wasm: wasmValidation,
-  };
-
-  // Durable migration blockers.
-  const blockers: PlaygroundBlockerItem[] = findUnresolvedMigrationBlockers(definition).map(
-    blocker => ({
-      scope: blocker.scope,
-      nodeId: blocker.nodeId,
-      kind: blocker.kind,
-      reasons: [...blocker.reasons],
-    }),
-  );
+  const effectiveDefinition = core.effectiveDefinition;
+  const rawWarnings: PlaygroundMigrationWarning[] = [...core.rawWarnings];
   const blockersByNodeId = new Map<string, PlaygroundBlockerItem>(
-    blockers.map(blocker => [blocker.nodeId, blocker]),
+    core.blockers.map(blocker => [blocker.nodeId, blocker]),
   );
 
   // Auto-inserted post-wait refresh_entity tracking.
@@ -1175,37 +646,17 @@ export async function evaluatePlaygroundWorkflow(
       autoInsertedRefreshIds.add(warning.nodeId);
     }
   }
-  if (Array.isArray(definition.nodes)) {
-    for (const rawNode of definition.nodes) {
+  if (Array.isArray(effectiveDefinition.nodes)) {
+    for (const rawNode of effectiveDefinition.nodes) {
       if (isRecord(rawNode) && rawNode.type === 'refresh_entity' && typeof rawNode.id === 'string') {
         autoInsertedRefreshIds.add(rawNode.id);
       }
     }
   }
 
-  // Visual graph.
-  const graph = buildPlaygroundGraph(definition, autoInsertedRefreshIds, blockersByNodeId);
-
-  // Pre-Activation Merchant Checklist.
-  const checklist = buildPreActivationSummary(definition as unknown as StudioFlow, null);
-
-  // Strict zero-write dry-run simulation with custom JavaScript execution disabled in public mode (no node:vm).
-  const triggerPayload = normalizeTriggerPayloadForDefinition(definition, parsedTrigger);
-  const definitionForSimulation =
-    validatedPinData !== undefined ? { ...definition, pinData: validatedPinData } : definition;
-  const simValidator = new PureTsFlowValidator({
-    strict: true,
-    toolSchemasByProfile,
-  });
-  const simResult = await simulateFlowDryRun(definitionForSimulation, {
-    validator: simValidator,
-    ...(triggerPayload !== undefined ? { triggerPayload } : {}),
-    ignorePins: request.ignorePins === true,
-    strictKernelExpr: true,
-    allowCodeExecution: false,
-    disableDefaultCodeEvaluator: true,
-  });
-  const simulation = buildSimulationSummary(definition, simResult, graph);
+  const graph = buildPlaygroundGraph(effectiveDefinition, autoInsertedRefreshIds, blockersByNodeId);
+  const checklist = buildPreActivationSummary(effectiveDefinition as unknown as StudioFlow, null);
+  const simulation = buildSimulationSummary(effectiveDefinition, core.simResult, graph);
 
   if (simulation.codeExecutionDisabled) {
     for (const step of simulation.steps) {
@@ -1224,22 +675,20 @@ export async function evaluatePlaygroundWorkflow(
     }
   }
 
-  // Final Migration Assessment preserving authoritative importer counts and separating generated helper steps.
-  const placeholderBlockers = blockers.filter(item => item.kind === 'placeholder').length;
-  const manualReviewBlockers = blockers.filter(item => item.kind === 'manual_review').length;
-  const unresolvedPlaceholderCount = Math.max(importAssessmentPlaceholders, placeholderBlockers);
-  const manualReviewCount = Math.max(importAssessmentManualReview, manualReviewBlockers);
+  const placeholderBlockers = core.blockers.filter(item => item.kind === 'placeholder').length;
+  const manualReviewBlockers = core.blockers.filter(item => item.kind === 'manual_review').length;
+  const unresolvedPlaceholderCount = Math.max(core.importAssessmentPlaceholders, placeholderBlockers);
+  const manualReviewCount = Math.max(core.importAssessmentManualReview, manualReviewBlockers);
   const activationBlocked =
-    !importOk ||
-    !validationOk ||
-    blockers.length > 0 ||
+    !core.importOk ||
+    !core.validation.ok ||
+    core.blockers.length > 0 ||
     unresolvedPlaceholderCount > 0 ||
-    importAssessmentBlocked;
+    core.importAssessmentBlocked;
 
-  // Trust the importer's authoritative migrationAssessment.status, upgrading only for blocking validation/migration findings.
   const assessmentStatus: PlaygroundAssessmentStatus = activationBlocked
     ? 'blocked'
-    : manualReviewCount > 0 || importAssessmentStatus === 'needs_review'
+    : manualReviewCount > 0 || core.importAssessmentStatus === 'needs_review'
       ? 'needs_review'
       : 'ready';
   const assessmentLabel: PlaygroundMigrationAssessment['label'] =
@@ -1249,9 +698,10 @@ export async function evaluatePlaygroundWorkflow(
         ? 'Needs review'
         : 'Migration complete';
 
+  const mappedTargetNodeIds = new Set(core.mappedTargetNodeIds);
   const generatedHelperStepIds: string[] = [];
-  if (Array.isArray(definition.nodes)) {
-    for (const rawNode of definition.nodes) {
+  if (Array.isArray(effectiveDefinition.nodes)) {
+    for (const rawNode of effectiveDefinition.nodes) {
       if (!isRecord(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id) continue;
       if (autoInsertedRefreshIds.has(rawNode.id) || !mappedTargetNodeIds.has(rawNode.id)) {
         generatedHelperStepIds.push(rawNode.id);
@@ -1259,44 +709,51 @@ export async function evaluatePlaygroundWorkflow(
     }
   }
 
-  const sourceStepCount = importAssessmentTotalSteps;
-  const totalSteps = sourceStepCount;
-  const translatedSteps = importAssessmentTranslatedSteps;
-  const manualReviewSteps = importAssessmentManualReviewSteps;
-  const unsupportedSteps = importAssessmentUnsupportedSteps;
-
+  const sourceStepCount = core.importAssessmentTotalSteps;
   const assessment: PlaygroundMigrationAssessment = {
     status: assessmentStatus,
     label: assessmentLabel,
     sourceStepCount,
-    totalSteps,
-    translatedSteps,
-    manualReviewSteps,
-    unsupportedSteps,
+    totalSteps: sourceStepCount,
+    translatedSteps: core.importAssessmentTranslatedSteps,
+    manualReviewSteps: core.importAssessmentManualReviewSteps,
+    unsupportedSteps: core.importAssessmentUnsupportedSteps,
     generatedHelperSteps: generatedHelperStepIds.length,
     generatedHelperStepIds,
     autoInsertedRefreshCount: autoInsertedRefreshIds.size,
     autoInsertedRefreshIds: [...autoInsertedRefreshIds],
     unresolvedPlaceholderCount,
     manualReviewCount,
-    blockerCount: blockers.length,
+    blockerCount: core.blockers.length,
     activationBlocked,
-    blockers,
+    blockers: core.blockers,
     warnings: rawWarnings,
-    strippedCredentials,
-    translatedExpressions,
+    strippedCredentials: core.strippedCredentials,
+    translatedExpressions: core.translatedExpressions,
   };
 
   const slug =
-    typeof definition.slug === 'string' && /^[a-z][a-z0-9-]{1,62}$/.test(definition.slug)
-      ? definition.slug
+    typeof effectiveDefinition.slug === 'string' && /^[a-z][a-z0-9-]{1,62}$/.test(effectiveDefinition.slug)
+      ? effectiveDefinition.slug
       : 'migrated-flow';
   const exportFilename = `${slug}.flow.json`;
   const triggerFixtureJson =
-    triggerPayload !== undefined ? JSON.stringify(triggerPayload, null, 2) : undefined;
+    core.triggerPayload !== undefined ? JSON.stringify(core.triggerPayload, null, 2) : undefined;
   const exportTriggerFilename = triggerFixtureJson !== undefined ? 'trigger.json' : undefined;
+  const effectiveTriggerId =
+    isRecord(effectiveDefinition.trigger) && typeof effectiveDefinition.trigger.id === 'string'
+      ? effectiveDefinition.trigger.id
+      : undefined;
+  const effectivePins = isRecord(effectiveDefinition.pinData) ? effectiveDefinition.pinData : undefined;
+  const hasEmbeddedTriggerAndStepPins =
+    request.ignorePins !== true &&
+    effectiveTriggerId !== undefined &&
+    effectivePins !== undefined &&
+    Object.hasOwn(effectivePins, effectiveTriggerId) &&
+    Object.keys(effectivePins).some(id => id !== effectiveTriggerId) &&
+    simulation.pinWarnings.length === 0;
   const cliParts = [`node packages/cli/dist/index.js test ${exportFilename}`];
-  if (exportTriggerFilename) {
+  if (exportTriggerFilename && !hasEmbeddedTriggerAndStepPins) {
     cliParts.push(`--trigger ./${exportTriggerFilename}`);
   }
   if (request.ignorePins === true) {
@@ -1304,29 +761,35 @@ export async function evaluatePlaygroundWorkflow(
   }
   cliParts.push('--dry-run --strict');
   const cliCommand = cliParts.join(' ');
-  const definitionJson = JSON.stringify(definition, null, 2);
+
+  // Export the effective simulated definition (including any request-supplied pinData) so local CLI runs reproduce this simulation.
+  const definitionJson = JSON.stringify(effectiveDefinition, null, 2);
 
   const body: PlaygroundEvaluationSuccess = {
     ok: true,
-    detectedFormat,
-    sourceName: sourceName || (typeof definition.title === 'string' ? definition.title : slug),
+    detectedFormat: core.detectedFormat,
+    sourceName:
+      core.sourceName || (typeof effectiveDefinition.title === 'string' ? effectiveDefinition.title : slug),
     slug,
     executedExternalWrites: 0,
     simulatedDecisionPathVerified: simulation.simulatedDecisionPathVerified,
     liveProviderVerified: false,
     codeExecutionDisabled: simulation.codeExecutionDisabled,
     assessment,
-    validation,
+    validation: core.validation,
     secretFindings: [],
     graph,
     simulation,
     checklist,
-    definition,
+    definition: effectiveDefinition,
     definitionJson,
     exportFilename,
     ...(exportTriggerFilename ? { exportTriggerFilename } : {}),
     ...(triggerFixtureJson !== undefined ? { triggerFixtureJson } : {}),
     cliCommand,
+    ...(simulation.codeExecutionDisabled
+      ? { localCliExecutionNote: PUBLIC_PLAYGROUND_LOCAL_CLI_EXECUTION_NOTE }
+      : {}),
   };
 
   return { httpStatus: 200, body };

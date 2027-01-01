@@ -2633,7 +2633,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               codeExecutionDisabled: true,
               reason: 'code_execution_disabled_in_public_playground',
               message:
-                'Custom JavaScript `code` nodes are disabled in the public playground; run `flows dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.',
+                'Custom JavaScript `code` nodes are disabled in the public playground; run `archway-flows test <file> --dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.',
               nodeId: node.id,
             };
           } else {

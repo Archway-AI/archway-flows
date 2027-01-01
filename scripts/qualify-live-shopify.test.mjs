@@ -57,6 +57,8 @@ test('qualify-live-shopify --plan documents exact >= $500.00 platinum boundary c
   const plan = JSON.parse(runJson.stdout);
 
   assert.equal(plan.steps.length, 6);
+  assert.equal(plan.receiptSchema.schema, 'archway.flows.live-shopify-qualification-receipt.v2');
+  assert.equal(GATE_A_QUALIFICATION_PLAN.receiptSchema.schema, 'archway.flows.live-shopify-qualification-receipt.v2');
 
   const step1 = plan.steps[0];
   assert.equal(step1.id, 'paid-order-spend-tiers');
@@ -206,6 +208,7 @@ test('runLiveShopifyQualification redacts raw shopDomain by default, marks empty
         },
       });
 
+      assert.equal(receipt.schema, 'archway.flows.live-shopify-qualification-receipt.v2');
       assert.equal(receipt.qualificationScope, 'connectivity_and_read_only_prerequisite');
       assert.equal(receipt.gateAComplete, false);
       assert.equal(receipt.prerequisiteReadCoverage, 'partial_empty_store');
@@ -320,6 +323,7 @@ test('runLiveShopifyQualification verifies oauth_client_credentials, passed orde
 
       assert.equal(receipt.authMode, 'oauth_client_credentials');
       assert.equal(receipt.checks.auth.oauthTokenEndpointVerified, true);
+      assert.equal(receipt.schema, 'archway.flows.live-shopify-qualification-receipt.v2');
       assert.equal(receipt.checks.orderReadCheck.status, 'passed');
       assert.equal(receipt.checks.orderReadCheck.currency, 'USD');
       assert.equal(receipt.prerequisiteReadCoverage, 'full');

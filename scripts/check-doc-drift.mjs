@@ -19,6 +19,7 @@ export const OPTIONAL_DOC_FILES = [
   'examples/standalone/README.md',
   'docs/PRODUCTION-READINESS.md',
   'docs/CONNECTOR-AUTHORING.md',
+  'DESIGN.md',
 ];
 
 const GLOBAL_FORBIDDEN_RULES = [
@@ -66,6 +67,11 @@ const GLOBAL_FORBIDDEN_RULES = [
     id: 'stale-playground-browser-claim',
     pattern: /(?:\/playground[^\n]{0,180}\b(?:in\s+(?:the|your)\s+browser|browser-only)\b|\b(?:in\s+(?:the|your)\s+browser|browser-only)\b[^\n]{0,180}\/playground)/i,
     message: 'Do not describe /playground as running purely "in your browser" / "in the browser" / "browser-only"; disclose that /playground is a stateless Studio playground evaluated server-side at /api/playground/evaluate with Cache-Control: no-store.',
+  },
+  {
+    id: 'unsupported-cli-flows-dry-run',
+    pattern: /\bflows\s+dry-run\b/,
+    message: 'Unsupported CLI command "flows dry-run"; use "archway-flows test <file> --dry-run --strict" (or "node packages/cli/dist/index.js test <file> --dry-run --strict").',
   },
 ];
 
