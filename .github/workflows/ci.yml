@@ -169,7 +169,7 @@ jobs:
       - name: Run commerce-mcp typecheck and tests (when present)
         run: |
           if [ -d packages/commerce-mcp ]; then pnpm --filter @archwayai/flows-commerce-mcp run typecheck && pnpm --filter @archwayai/flows-commerce-mcp test; fi
-      - name: Run all 15 CLI starter dry-runs and Phase 2 soak script
+      - name: Run all 21 CLI starter dry-runs and Phase 2 soak script
         run: |
           for flow in \
             examples/extensions/commerce-unfulfilled-order-followup.flow.json \
@@ -260,6 +260,7 @@ jobs:
           cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
           cargo test -p flows-worker --test wave5_3_triggers -- --nocapture
           cargo test -p flows-worker --test standalone_approval_e2e -- --nocapture
+          cargo test -p flows-worker --test merchant_workflows_e2e -- --nocapture
           cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
 
