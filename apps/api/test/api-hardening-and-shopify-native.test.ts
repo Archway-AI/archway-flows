@@ -29,6 +29,7 @@ import {
   deleteWebhook,
   enrichSimulationResponse,
   ensureWebhook,
+  findUnresolvedMigrationBlockers,
   findUnresolvedMigrationPlaceholders,
   listRemoteVendorWebhooks,
   normalizeShopifyEventPayload,
@@ -1555,6 +1556,71 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
     body: JSON.stringify({ flow_version_id: migVer2.id }),
   });
   assert.equal(migPubOk.status, 200);
+
+  // Real PG18 Astra 6.3 v4 P0-1: trigger.manualReviewRequired blocks publish & PATCH active until resolved
+  const reviewSlug = `mig-review-${suffix}`;
+  const reviewBlockedDef = {
+    schema: SCHEMA,
+    slug: reviewSlug,
+    title: 'Shopify Derived Trigger Review Flow',
+    tenant: { connectProfileSlug: 'shopify-env' },
+    trigger: {
+      id: 'on_order_risk',
+      type: 'webhook',
+      provider: 'shopify',
+      topic: 'orders/updated',
+      eventTypes: ['orders/updated'],
+      manualReviewRequired: true,
+      triggerApproximation: true,
+      triggerFidelity: 'derived',
+      sourceTrigger: 'order_risk_analyzed',
+    },
+    nodes: [{ id: 'check_risk', type: 'noop', title: 'Check Risk' }],
+    edges: [{ from: 'on_order_risk', port: 'out', to: 'check_risk' }],
+  };
+  const reviewCreate = await app.request('/v1/flows', {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ slug: reviewSlug, title: reviewBlockedDef.title, definition: reviewBlockedDef }),
+  });
+  assert.equal(reviewCreate.status, 201);
+  const reviewVer1 = ((await reviewCreate.json()) as Json).version as Json;
+  assert.equal(
+    (await app.request(`/v1/flows/${reviewSlug}/simulate`, {
+      method: 'POST',
+      headers: bearer(tokEditor),
+      body: JSON.stringify({ flow_version_id: reviewVer1.id, triggerPayload: { id: 'ord_1' } }),
+    })).status,
+    200,
+  );
+  const reviewPubBlocked = await app.request(`/v1/flows/${reviewSlug}/publish`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ flow_version_id: reviewVer1.id }),
+  });
+  assert.equal(reviewPubBlocked.status, 422);
+  assert.equal(((await reviewPubBlocked.json()) as Json).error, 'unresolved_migration_review');
+
+  const reviewPatchBlocked = await app.request(`/v1/flows/${reviewSlug}`, {
+    method: 'PATCH',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(reviewPatchBlocked.status, 422);
+  assert.equal(((await reviewPatchBlocked.json()) as Json).error, 'unresolved_migration_review');
+
+  const { manualReviewRequired: _cleared, ...resolvedPgTrigger } = reviewBlockedDef.trigger;
+  const reviewCleanVer = (await (await app.request(`/v1/flows/${reviewSlug}/versions`, {
+    method: 'POST',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ definition: { ...reviewBlockedDef, trigger: resolvedPgTrigger } }),
+  })).json()) as Json;
+  const reviewPubOk = await app.request(`/v1/flows/${reviewSlug}/publish`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ flow_version_id: reviewCleanVer.id }),
+  });
+  assert.equal(reviewPubOk.status, 200);
 });
 
 test('publishing a draft with unresolved migrationPlaceholder nodes (top-level, for_each, and embedded subflow) returns 422 while draft save succeeds', async () => {
@@ -3591,4 +3657,631 @@ test('worker step callbacks persist simulated: true provenance and expose simula
   const liveRunRes = await app.request('/v1/runs/run_live', { headers: bearer('viewer') });
   assert.equal(liveRunRes.status, 200);
   assert.equal(((await liveRunRes.json()) as Json).has_simulated_steps, false);
+});
+
+function createMigrationBlockerMockPool() {
+  const flowsBySlug = new Map<string, { id: string; slug: string; title: string; description: string | null; status: string; active_version_id: string | null }>();
+  const versionsByFlowId = new Map<string, Array<{ id: string; flow_id: string; version_num: number; definition_json: Json; content_sha256: string }>>();
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (
+          sql.startsWith('BEGIN') ||
+          sql.startsWith('COMMIT') ||
+          sql.startsWith('ROLLBACK') ||
+          sql.includes('set_config') ||
+          sql.includes('pg_advisory_xact_lock')
+        ) {
+          return { rows: [] };
+        }
+        if (sql.includes('INSERT INTO fl_state_kv') && sql.includes('RETURNING key')) {
+          return { rows: [{ key: 'lock' }], rowCount: 1 };
+        }
+        if (sql.includes('INSERT INTO fl_flows')) {
+          const [id, _orgId, slug, title, description] = params as [string, string, string, string, string | null];
+          const row = { id, slug, title, description, status: 'draft', active_version_id: null };
+          flowsBySlug.set(slug, row);
+          versionsByFlowId.set(id, []);
+          return { rows: [row] };
+        }
+        if (sql.includes('INSERT INTO fl_flow_versions')) {
+          const [id, _orgId, flowId, defStr, contentSha256] = params as [string, string, string, string, string];
+          const list = versionsByFlowId.get(flowId) ?? [];
+          const row = {
+            id,
+            flow_id: flowId,
+            version_num: list.length + 1,
+            definition_json: JSON.parse(defStr) as Json,
+            content_sha256: contentSha256,
+          };
+          list.push(row);
+          versionsByFlowId.set(flowId, list);
+          return { rows: [row] };
+        }
+        if (sql.includes('UPDATE fl_flows SET active_version_id=$2')) {
+          const [flowId, versionId] = params as [string, string];
+          for (const flow of flowsBySlug.values()) {
+            if (flow.id === flowId) {
+              flow.active_version_id = versionId;
+              flow.status = 'active';
+            }
+          }
+          return { rows: [] };
+        }
+        if (sql.includes("UPDATE fl_flows SET title=$2, description=$3, status='active'")) {
+          const [flowId, title, description, versionId] = params as [string, string, string | null, string];
+          for (const flow of flowsBySlug.values()) {
+            if (flow.id === flowId) {
+              flow.title = title;
+              flow.description = description;
+              flow.status = 'active';
+              flow.active_version_id = versionId;
+            }
+          }
+          return { rows: [] };
+        }
+        if (sql.includes('SELECT f.slug,v.definition_json FROM fl_flows f JOIN fl_flow_versions v')) {
+          const rows: Array<{ slug: string; definition_json: Json }> = [];
+          for (const flow of flowsBySlug.values()) {
+            if (flow.status !== 'active' || !flow.active_version_id) continue;
+            const ver = (versionsByFlowId.get(flow.id) ?? []).find(v => v.id === flow.active_version_id);
+            if (ver) rows.push({ slug: flow.slug, definition_json: ver.definition_json });
+          }
+          return { rows };
+        }
+        if (sql.includes('SELECT f.id, v.definition_json') && sql.includes('FROM fl_flows f')) {
+          const [slug, versionId] = params as [string, string | null];
+          const flow = flowsBySlug.get(slug);
+          if (!flow) return { rows: [] };
+          const list = versionsByFlowId.get(flow.id) ?? [];
+          const targetId = versionId ?? flow.active_version_id;
+          const matched = targetId ? list.find(v => v.id === targetId) : list[list.length - 1];
+          return matched ? { rows: [{ id: flow.id, definition_json: matched.definition_json }] } : { rows: [] };
+        }
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v') && Array.isArray(params)) {
+          const [slug, versionId] = params as [string, string | null];
+          const flow = flowsBySlug.get(slug);
+          if (!flow) return { rows: [] };
+          const list = versionsByFlowId.get(flow.id) ?? [];
+          const matched = versionId ? list.find(v => v.id === versionId) : list[list.length - 1];
+          if (!matched) return { rows: [] };
+          return {
+            rows: [{
+              flow_id: flow.id,
+              id: matched.id,
+              definition_json: matched.definition_json,
+              version_num: matched.version_num,
+              active_version_id: flow.active_version_id,
+              active_version_num: null,
+            }],
+          };
+        }
+        if (sql.includes('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2')) {
+          const [flowId, versionId] = params as [string, string];
+          const matched = (versionsByFlowId.get(flowId) ?? []).find(v => v.id === versionId);
+          return matched ? { rows: [{ definition_json: matched.definition_json }] } : { rows: [] };
+        }
+        if (sql.includes('SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1')) {
+          const [flowId] = params as [string];
+          const list = versionsByFlowId.get(flowId) ?? [];
+          const latest = list[list.length - 1];
+          return latest ? { rows: [{ definition_json: latest.definition_json }] } : { rows: [] };
+        }
+        if (sql.includes('FROM fl_flow_versions WHERE flow_id=$1')) {
+          const [flowId, versionId] = params as [string, string | null];
+          const list = versionsByFlowId.get(flowId) ?? [];
+          const matched = versionId ? list.find(v => v.id === versionId) : list[list.length - 1];
+          return matched ? { rows: [matched] } : { rows: [] };
+        }
+        if (sql.includes('FROM fl_flows WHERE slug=$1') || sql.includes('FROM fl_flows WHERE slug = $1')) {
+          const slug = params?.[0] as string;
+          const flow = flowsBySlug.get(slug);
+          return { rows: flow ? [flow] : [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  return { mockPool, flowsBySlug, versionsByFlowId };
+}
+
+test('Astra 6.3 v4 P0-1: Shopify Flow derived trigger (trigger.manualReviewRequired) allows draft save/validate/simulate but blocks publish, PATCH active/resume, config/plan, and config/apply with 422 until resolved', async () => {
+  const { mockPool, flowsBySlug } = createMigrationBlockerMockPool();
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId: 'org_shopify_p0', actorId: 'adm_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      editor: { orgId: 'org_shopify_p0', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-shopify-p0-0000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const slug = 'shopify-order-risk-derived';
+  const blockedDef = {
+    schema: SCHEMA,
+    slug,
+    title: 'High Risk Order Review',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: {
+      id: 'on_order_risk',
+      type: 'webhook',
+      provider: 'shopify',
+      topic: 'orders/updated',
+      eventTypes: ['orders/updated'],
+      manualReviewRequired: true,
+      triggerApproximation: true,
+      triggerFidelity: 'derived',
+      sourceTrigger: 'order_risk_analyzed',
+      approximationReason:
+        'Shopify Flow trigger "order_risk_analyzed" was approximated via orders/updated webhook; verify risk-level filter before activation.',
+    },
+    nodes: [{ id: 'log_risk', type: 'noop', title: 'Record Risk Check' }],
+    edges: [{ from: 'on_order_risk', port: 'out', to: 'log_risk' }],
+  };
+
+  // Direct helper check
+  const directBlockers = findUnresolvedMigrationBlockers(blockedDef);
+  assert.deepEqual(directBlockers.nodeIds, ['on_order_risk']);
+  assert.equal(directBlockers.blockers.length, 1);
+  assert.equal(directBlockers.blockers[0]!.scope, 'trigger');
+  assert.equal(directBlockers.blockers[0]!.kind, 'manual_review');
+  assert.equal(directBlockers.blockers[0]!.path, '$.trigger');
+  assert.match(directBlockers.blockers[0]!.reasons[0]!, /order_risk_analyzed/);
+
+  // 1. Draft save via POST /v1/flows (with definition) succeeds (201)
+  const createRes = await app.request('/v1/flows', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ slug, title: blockedDef.title, definition: blockedDef }),
+  });
+  assert.equal(createRes.status, 201, await createRes.clone().text());
+  const created = (await createRes.json()) as Json;
+  const blockedVersionId = created.version.id as string;
+
+  // 2. MCP validate & save_draft succeed
+  const mcpValRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'archway_flows_validate', arguments: { definition: blockedDef } },
+    }),
+  });
+  assert.equal(mcpValRes.status, 200);
+  const mcpValBody = (await mcpValRes.json()) as Json;
+  assert.equal(mcpValBody.result.isError, false);
+  assert.equal(mcpValBody.result.structuredContent.ok, true);
+
+  // 3. Simulation succeeds (200) so merchant can test the blocked migration
+  const simRes = await app.request(`/v1/flows/${slug}/simulate`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      flow_version_id: blockedVersionId,
+      triggerPayload: { id: 'ord_1001', risk_level: 'HIGH' },
+    }),
+  });
+  assert.equal(simRes.status, 200, await simRes.clone().text());
+  const simBody = (await simRes.json()) as Json;
+  assert.equal(simBody.ok, true);
+
+  // 4. REST POST /v1/flows/:slug/publish returns HTTP 422 with structured blocker
+  const pubBlocked = await app.request(`/v1/flows/${slug}/publish`, {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ flow_version_id: blockedVersionId }),
+  });
+  assert.equal(pubBlocked.status, 422);
+  const pubBlockedBody = (await pubBlocked.json()) as Json;
+  assert.equal(pubBlockedBody.ok, false);
+  assert.equal(pubBlockedBody.error, 'unresolved_migration_review');
+  assert.deepEqual(pubBlockedBody.node_ids, ['on_order_risk']);
+  assert.equal(pubBlockedBody.blockers.length, 1);
+  assert.equal(pubBlockedBody.blockers[0].nodeId, 'on_order_risk');
+  assert.equal(pubBlockedBody.blockers[0].scope, 'trigger');
+  assert.equal(pubBlockedBody.blockers[0].kind, 'manual_review');
+  assert.match(String(pubBlockedBody.blockers[0].reasons[0]), /order_risk_analyzed/);
+
+  // 5. MCP archway_flows_publish returns error with structured blocker
+  const mcpPubBlocked = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'archway_flows_publish', arguments: { slug, flowVersionId: blockedVersionId, confirm: true } },
+    }),
+  });
+  assert.equal(mcpPubBlocked.status, 200);
+  const mcpPubBlockedBody = (await mcpPubBlocked.json()) as Json;
+  assert.equal(mcpPubBlockedBody.result.isError, true);
+  assert.equal(mcpPubBlockedBody.result.structuredContent.error, 'unresolved_migration_review');
+  assert.equal(mcpPubBlockedBody.result.structuredContent.blockers[0].scope, 'trigger');
+
+  // 6. PATCH /v1/flows/:slug { status: 'active' } on unpublished blocked draft returns HTTP 422
+  const patchDraftActive = await app.request(`/v1/flows/${slug}`, {
+    method: 'PATCH',
+    headers: bearer('editor'),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(patchDraftActive.status, 422);
+  const patchDraftBody = (await patchDraftActive.json()) as Json;
+  assert.equal(patchDraftBody.ok, false);
+  assert.equal(patchDraftBody.error, 'unresolved_migration_review');
+  assert.equal(patchDraftBody.blockers[0].nodeId, 'on_order_risk');
+
+  // 7. PATCH /v1/flows/:slug { status: 'active' } resuming a paused flow whose pinned active_version_id is blocked ALSO returns HTTP 422
+  const flowRec = flowsBySlug.get(slug)!;
+  flowRec.status = 'inactive';
+  flowRec.active_version_id = blockedVersionId;
+  const patchResumeActive = await app.request(`/v1/flows/${slug}`, {
+    method: 'PATCH',
+    headers: bearer('editor'),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(patchResumeActive.status, 422);
+  const patchResumeBody = (await patchResumeActive.json()) as Json;
+  assert.equal(patchResumeBody.error, 'unresolved_migration_review');
+  assert.equal(patchResumeBody.blockers[0].scope, 'trigger');
+  assert.equal(flowRec.status, 'inactive', 'blocked resume must not activate the flow');
+  // Reset back to draft for subsequent publish test
+  flowRec.status = 'draft';
+  flowRec.active_version_id = null;
+
+  // 8. POST /v1/config/plan surfaces blocking diagnostic (422) AND POST /v1/config/apply refuses to activate (422)
+  const blockedEnvelope = buildFlowsConfigEnvelope({ flows: [blockedDef] });
+  const planBlocked = await app.request('/v1/config/plan', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: blockedEnvelope }),
+  });
+  assert.equal(planBlocked.status, 422);
+  const planBlockedBody = (await planBlocked.json()) as Json;
+  assert.equal(planBlockedBody.ok, false);
+  assert.equal(planBlockedBody.code, 'VALIDATION_ERROR');
+  assert.equal(planBlockedBody.error, 'unresolved_migration_review');
+  assert.equal(planBlockedBody.blockers[0].nodeId, 'on_order_risk');
+  assert.equal(planBlockedBody.blockers[0].scope, 'trigger');
+
+  const exportRes = await app.request('/v1/config/export', { headers: bearer('admin') });
+  assert.equal(exportRes.status, 200);
+  const exported = (await exportRes.json()) as Json;
+  const currentRevision = `cfg_${String(exported.content_sha256).slice(0, 16)}`;
+
+  const applyBlocked = await app.request('/v1/config/apply', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: blockedEnvelope, dry_run: false, expected_revision: currentRevision }),
+  });
+  assert.equal(applyBlocked.status, 422);
+  const applyBlockedBody = (await applyBlocked.json()) as Json;
+  assert.equal(applyBlockedBody.ok, false);
+  assert.equal(applyBlockedBody.code, 'VALIDATION_ERROR');
+  assert.equal(applyBlockedBody.error, 'unresolved_migration_review');
+  assert.equal(flowsBySlug.get(slug)!.status, 'draft', 'config/apply must not activate a blocked flow');
+
+  // 9. After explicitly removing manualReviewRequired, publish succeeds (200) and config plan/apply succeed (200)
+  const { manualReviewRequired: _resolved, ...resolvedTrigger } = blockedDef.trigger;
+  const resolvedDef = { ...blockedDef, trigger: resolvedTrigger };
+  assert.equal(findUnresolvedMigrationBlockers(resolvedDef).blockers.length, 0);
+
+  const ver2Res = await app.request(`/v1/flows/${slug}/versions`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ definition: resolvedDef }),
+  });
+  assert.equal(ver2Res.status, 201, await ver2Res.clone().text());
+  const ver2 = (await ver2Res.json()) as Json;
+
+  const pubOk = await app.request(`/v1/flows/${slug}/publish`, {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ flow_version_id: ver2.id }),
+  });
+  assert.equal(pubOk.status, 200, await pubOk.clone().text());
+  assert.equal(((await pubOk.json()) as Json).ok, true);
+  assert.equal(flowsBySlug.get(slug)!.status, 'active');
+
+  const resolvedEnvelope = buildFlowsConfigEnvelope({ flows: [resolvedDef] });
+  const planOk = await app.request('/v1/config/plan', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: resolvedEnvelope }),
+  });
+  assert.equal(planOk.status, 200, await planOk.clone().text());
+  assert.equal(((await planOk.json()) as Json).ok, true);
+});
+
+test('Astra 6.3 v4 P0-1: n8n node manualReviewRequired (top-level, config, for_each.body.nodes, embedded subflow, and external subflow) allows draft save & simulate but blocks activation with 422 until resolved', async () => {
+  const { mockPool, flowsBySlug } = createMigrationBlockerMockPool();
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId: 'org_n8n_p0', actorId: 'adm_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      editor: { orgId: 'org_n8n_p0', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-n8n-p0-00000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const slug = 'n8n-review-blockers';
+  const n8nBlockedDef = {
+    schema: SCHEMA,
+    slug,
+    title: 'Imported n8n Workflow With Manual Review Markers',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'map_unknown_field',
+        type: 'noop',
+        title: 'Map Order Payload',
+        config: {
+          manualReviewRequired: true,
+          manualReviewReasons: ['N8N_UNKNOWN_OUTPUT_FIELD'],
+        },
+      },
+      {
+        id: 'dropped_param_step',
+        type: 'noop',
+        title: 'Filtered Sync',
+        manualReviewRequired: true,
+        manualReviewReason: 'N8N_PARAMETER_DROPPED: unsupported filter parameter was dropped.',
+      },
+      {
+        id: 'loop_lines',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        maxIterations: 20,
+        body: {
+          nodes: [
+            {
+              id: 'loop_cardinality_review',
+              type: 'noop',
+              title: 'Line Item Enrichment',
+              config: {
+                manualReviewRequired: true,
+                manualReviewReasons: ['N8N_COLLECTION_CARDINALITY_MISMATCH'],
+              },
+            },
+          ],
+          edges: [],
+        },
+      },
+      {
+        id: 'embedded_review_subflow',
+        type: 'subflow',
+        definition: {
+          schema: SCHEMA,
+          slug: 'embedded-review-child',
+          title: 'Embedded Review Child',
+          tenant: { connectProfileSlug: 'default' },
+          trigger: {
+            id: 'sub_trigger',
+            type: 'subflow',
+            manualReviewRequired: true,
+            manualReviewReasons: ['N8N_TRIGGER_APPROXIMATION'],
+          },
+          nodes: [
+            {
+              id: 'sub_review_node',
+              type: 'noop',
+              title: 'Subflow Field Check',
+              config: {
+                manualReviewRequired: true,
+                manualReviewReasons: ['N8N_UNKNOWN_OUTPUT_FIELD'],
+              },
+            },
+          ],
+          edges: [{ from: 'sub_trigger', port: 'out', to: 'sub_review_node' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'map_unknown_field' },
+      { from: 'map_unknown_field', port: 'out', to: 'dropped_param_step' },
+      { from: 'dropped_param_step', port: 'out', to: 'loop_lines' },
+      { from: 'loop_lines', port: 'after_loop', to: 'embedded_review_subflow' },
+    ],
+  };
+
+  // Verify external subflow review blockers are also detected by helper
+  const externalCheck = findUnresolvedMigrationBlockers(
+    {
+      schema: SCHEMA,
+      slug: 'parent-clean',
+      title: 'Parent Clean',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'done', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'done' }],
+    },
+    {
+      'child-review:ver_1': {
+        trigger: { id: 'ext_trig', type: 'subflow', manualReviewRequired: true },
+        nodes: [{ id: 'ext_node', type: 'noop', config: { manualReviewRequired: true, manualReviewReasons: ['N8N_PARAMETER_DROPPED'] } }],
+      },
+    },
+  );
+  assert.deepEqual(externalCheck.nodeIds, ['ext_trig', 'ext_node']);
+  assert.equal(externalCheck.blockers[0]!.scope, 'trigger');
+  assert.equal(externalCheck.blockers[1]!.scope, 'node');
+
+  // 1. Draft save (POST /v1/flows + POST /v1/flows/:slug/versions) succeeds (201)
+  assert.equal(
+    (await app.request('/v1/flows', {
+      method: 'POST',
+      headers: bearer('editor'),
+      body: JSON.stringify({ slug, title: n8nBlockedDef.title }),
+    })).status,
+    201,
+  );
+  const saveRes = await app.request(`/v1/flows/${slug}/versions`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ definition: n8nBlockedDef }),
+  });
+  assert.equal(saveRes.status, 201, await saveRes.clone().text());
+  const savedVersion = (await saveRes.json()) as Json;
+
+  // 2. Simulation succeeds (200)
+  const simRes = await app.request(`/v1/flows/${slug}/simulate`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      flow_version_id: savedVersion.id,
+      triggerPayload: { items: [{ sku: 'SKU-1' }] },
+    }),
+  });
+  assert.equal(simRes.status, 200, await simRes.clone().text());
+  const simBody = (await simRes.json()) as Json;
+  assert.equal(simBody.ok, true);
+
+  // 3. Publish returns HTTP 422 with structured blocker details across top-level, for_each, and embedded subflow
+  const pubBlocked = await app.request(`/v1/flows/${slug}/publish`, {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ flow_version_id: savedVersion.id }),
+  });
+  assert.equal(pubBlocked.status, 422);
+  const pubBody = (await pubBlocked.json()) as Json;
+  assert.equal(pubBody.ok, false);
+  assert.equal(pubBody.error, 'unresolved_migration_review');
+  assert.deepEqual(pubBody.node_ids, [
+    'map_unknown_field',
+    'dropped_param_step',
+    'loop_cardinality_review',
+    'sub_trigger',
+    'sub_review_node',
+  ]);
+  assert.equal(pubBody.blockers.length, 5);
+  assert.deepEqual(
+    pubBody.blockers.map((b: Json) => ({ nodeId: b.nodeId, scope: b.scope, kind: b.kind })),
+    [
+      { nodeId: 'map_unknown_field', scope: 'node', kind: 'manual_review' },
+      { nodeId: 'dropped_param_step', scope: 'node', kind: 'manual_review' },
+      { nodeId: 'loop_cardinality_review', scope: 'node', kind: 'manual_review' },
+      { nodeId: 'sub_trigger', scope: 'trigger', kind: 'manual_review' },
+      { nodeId: 'sub_review_node', scope: 'node', kind: 'manual_review' },
+    ],
+  );
+  assert.deepEqual(pubBody.blockers[0].reasons, ['N8N_UNKNOWN_OUTPUT_FIELD']);
+  assert.deepEqual(pubBody.blockers[2].reasons, ['N8N_COLLECTION_CARDINALITY_MISMATCH']);
+  assert.deepEqual(pubBody.blockers[3].reasons, ['N8N_TRIGGER_APPROXIMATION']);
+  assert.deepEqual(pubBody.blockers[4].reasons, ['N8N_UNKNOWN_OUTPUT_FIELD']);
+
+  // 4. PATCH status: 'active' and /v1/config/apply also refuse with 422
+  const patchBlocked = await app.request(`/v1/flows/${slug}`, {
+    method: 'PATCH',
+    headers: bearer('editor'),
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(patchBlocked.status, 422);
+  assert.equal(((await patchBlocked.json()) as Json).error, 'unresolved_migration_review');
+
+  const n8nEnvelope = buildFlowsConfigEnvelope({ flows: [n8nBlockedDef] });
+  const exportRes = await app.request('/v1/config/export', { headers: bearer('admin') });
+  const exported = (await exportRes.json()) as Json;
+  const currentRevision = `cfg_${String(exported.content_sha256).slice(0, 16)}`;
+
+  const applyBlocked = await app.request('/v1/config/apply', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: n8nEnvelope, dry_run: false, expected_revision: currentRevision }),
+  });
+  assert.equal(applyBlocked.status, 422);
+  const applyBody = (await applyBlocked.json()) as Json;
+  assert.equal(applyBody.error, 'unresolved_migration_review');
+  assert.equal(applyBody.blockers.length, 5);
+
+  // 5. Mixed placeholders + manualReviewRequired preserves backward-compatible 'unresolved_migration_placeholders' error while reporting all blockers
+  const mixedDef = {
+    ...n8nBlockedDef,
+    nodes: [
+      ...n8nBlockedDef.nodes,
+      { id: 'unmapped_placeholder', type: 'noop', title: 'Unmapped', config: { migrationPlaceholder: true } },
+    ],
+    edges: [
+      ...n8nBlockedDef.edges,
+      { from: 'embedded_review_subflow', port: 'out', to: 'unmapped_placeholder' },
+    ],
+  };
+  const mixedPlan = await app.request('/v1/config/plan', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: buildFlowsConfigEnvelope({ flows: [mixedDef] }) }),
+  });
+  assert.equal(mixedPlan.status, 422);
+  const mixedPlanBody = (await mixedPlan.json()) as Json;
+  assert.equal(mixedPlanBody.error, 'unresolved_migration_placeholders');
+  assert.equal(mixedPlanBody.blockers.length, 6);
+  assert.ok(mixedPlanBody.blockers.some((b: Json) => b.kind === 'migration_placeholder' && b.nodeId === 'unmapped_placeholder'));
+  assert.ok(mixedPlanBody.blockers.some((b: Json) => b.kind === 'manual_review' && b.nodeId === 'map_unknown_field'));
+
+  // 6. After resolving all manualReviewRequired markers (both deletion and explicit false), publish succeeds (200)
+  const resolvedDef = {
+    ...n8nBlockedDef,
+    nodes: [
+      { id: 'map_unknown_field', type: 'noop', title: 'Map Order Payload', config: { manualReviewRequired: false } },
+      { id: 'dropped_param_step', type: 'noop', title: 'Filtered Sync' },
+      {
+        id: 'loop_lines',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        maxIterations: 20,
+        body: {
+          nodes: [{ id: 'loop_cardinality_review', type: 'noop', title: 'Line Item Enrichment' }],
+          edges: [],
+        },
+      },
+      {
+        id: 'embedded_review_subflow',
+        type: 'subflow',
+        definition: {
+          schema: SCHEMA,
+          slug: 'embedded-review-child',
+          title: 'Embedded Review Child',
+          tenant: { connectProfileSlug: 'default' },
+          trigger: { id: 'sub_trigger', type: 'subflow', manualReviewRequired: false },
+          nodes: [{ id: 'sub_review_node', type: 'noop', title: 'Subflow Field Check' }],
+          edges: [{ from: 'sub_trigger', port: 'out', to: 'sub_review_node' }],
+        },
+      },
+    ],
+  };
+  const resolvedSave = await app.request(`/v1/flows/${slug}/versions`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ definition: resolvedDef }),
+  });
+  assert.equal(resolvedSave.status, 201, await resolvedSave.clone().text());
+  const resolvedVer = (await resolvedSave.json()) as Json;
+
+  const pubOk = await app.request(`/v1/flows/${slug}/publish`, {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ flow_version_id: resolvedVer.id }),
+  });
+  assert.equal(pubOk.status, 200, await pubOk.clone().text());
+  assert.equal(((await pubOk.json()) as Json).ok, true);
+  assert.equal(flowsBySlug.get(slug)!.status, 'active');
 });

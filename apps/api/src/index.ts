@@ -178,6 +178,31 @@ export {
 export { DEFAULT_LINK_LIMITS, effectiveLinkLimits, type LinkLimits } from './link-limits.js';
 export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
 import {
+  findUnresolvedMigrationBlockers,
+  findUnresolvedMigrationBlockersInConfigFlows,
+  findUnresolvedMigrationPlaceholders,
+  unresolvedMigrationBlockersResponse,
+  type MigrationBlocker,
+  type MigrationBlockerFinding,
+  type MigrationBlockerKind,
+  type MigrationBlockerScope,
+  type MigrationPlaceholderFinding,
+  type UnresolvedMigrationBlockersResponse,
+  type UnresolvedMigrationBlockersResult,
+} from './migration-blockers.js';
+export {
+  findUnresolvedMigrationBlockers,
+  findUnresolvedMigrationPlaceholders,
+  unresolvedMigrationBlockersResponse,
+  type MigrationBlocker,
+  type MigrationBlockerFinding,
+  type MigrationBlockerKind,
+  type MigrationBlockerScope,
+  type MigrationPlaceholderFinding,
+  type UnresolvedMigrationBlockersResponse,
+  type UnresolvedMigrationBlockersResult,
+};
+import {
   DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES,
   DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS,
   createApiBoundedCodeEvaluator,
@@ -465,14 +490,6 @@ export type N8nWorkflowImporter = (
   options?: N8nImportOptionsWithTools,
 ) => ReturnType<typeof importN8nWorkflow>;
 
-export interface MigrationPlaceholderFinding {
-  readonly rule: 'UNRESOLVED_MIGRATION_PLACEHOLDER';
-  readonly severity: 'error';
-  readonly path: string;
-  readonly nodeId: string;
-  readonly message: string;
-}
-
 export interface ApiDependencies {
   readonly pool: Pool;
   readonly extensionRegistry?: ExtensionRegistry;
@@ -610,81 +627,6 @@ function loadStandaloneShopifyRecipes(): readonly ShopifyRecipe[] {
     Array.isArray(item.requiredModules) &&
     typeof item.buildDefinition === 'function',
   );
-}
-
-function isMigrationPlaceholderNode(node: ObjectValue): boolean {
-  if (node.migrationPlaceholder === true || node.placeholder === true) return true;
-  const cfg = node.config;
-  return object(cfg) && (cfg.migrationPlaceholder === true || cfg.placeholder === true);
-}
-
-export function findUnresolvedMigrationPlaceholders(
-  definition: unknown,
-  externalSubflows?: Readonly<Record<string, ObjectValue>>,
-): { readonly nodeIds: string[]; readonly findings: MigrationPlaceholderFinding[] } {
-  const nodeIds: string[] = [];
-  const seenNodeIds = new Set<string>();
-  const findings: MigrationPlaceholderFinding[] = [];
-  const visitNodes = (nodes: unknown, pathPrefix: string, depth: number): void => {
-    if (!Array.isArray(nodes) || depth > 16) return;
-    nodes.forEach((raw, index) => {
-      if (!object(raw)) return;
-      const nodeId = typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id : `node_${index}`;
-      const nodePath = `${pathPrefix}.${index}`;
-      if (isMigrationPlaceholderNode(raw)) {
-        if (!seenNodeIds.has(nodeId)) {
-          seenNodeIds.add(nodeId);
-          nodeIds.push(nodeId);
-        }
-        const title = typeof raw.title === 'string' && raw.title.trim().length > 0 ? raw.title.trim() : nodeId;
-        findings.push({
-          rule: 'UNRESOLVED_MIGRATION_PLACEHOLDER',
-          severity: 'error',
-          path: nodePath,
-          nodeId,
-          message: `Imported placeholder step "${title}" (${nodeId}) must be replaced or removed before activating this flow.`,
-        });
-      }
-      if (raw.type === 'for_each') {
-        if (Array.isArray(raw.body)) {
-          visitNodes(raw.body, `${nodePath}.body`, depth + 1);
-        } else if (object(raw.body) && Array.isArray(raw.body.nodes)) {
-          visitNodes(raw.body.nodes, `${nodePath}.body.nodes`, depth + 1);
-        }
-      } else if (raw.type === 'subflow' && object(raw.definition) && Array.isArray(raw.definition.nodes)) {
-        visitNodes(raw.definition.nodes, `${nodePath}.definition.nodes`, depth + 1);
-      }
-    });
-  };
-  if (object(definition)) {
-    visitNodes(definition.nodes, '$.nodes', 0);
-  }
-  if (externalSubflows) {
-    for (const [pin, sub] of Object.entries(externalSubflows)) {
-      const displaySlug = pin.split(':')[0] ?? pin;
-      if (object(sub)) {
-        visitNodes(sub.nodes, `subflow:${displaySlug}:$.nodes`, 0);
-      }
-    }
-  }
-  return { nodeIds, findings };
-}
-
-function unresolvedMigrationPlaceholdersResponse(
-  placeholders: { readonly nodeIds: readonly string[]; readonly findings: readonly MigrationPlaceholderFinding[] },
-) {
-  const count = placeholders.nodeIds.length;
-  const list = placeholders.nodeIds.join(', ');
-  return {
-    ok: false as const,
-    error: 'unresolved_migration_placeholders' as const,
-    node_ids: [...placeholders.nodeIds],
-    message:
-      count === 1
-        ? `Flow contains 1 unresolved migration placeholder step (${list}). Unresolved imported steps must be replaced or removed before activating.`
-        : `Flow contains ${count} unresolved migration placeholder steps (${list}). Unresolved imported steps must be replaced or removed before activating.`,
-    findings: [...placeholders.findings],
-  };
 }
 export type SimulationExecutionKind =
   | 'executed'
@@ -8365,25 +8307,41 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (flow.status === 'archived' && nextStatus !== 'archived') {
         return { kind: 'flow_archived' as const };
       }
-      if (normalizedStatus === 'active' && !flow.active_version_id) {
-        return { kind: 'no_published_version' as const };
-      }
       let activeVersionDefinition: ObjectValue | undefined;
-      if (normalizedStatus === 'active' && flow.active_version_id) {
-        const versionRes = await client.query<{ definition_json: ObjectValue }>(
-          'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
-          [flow.id, flow.active_version_id],
-        );
-        activeVersionDefinition = versionRes.rows[0]?.definition_json;
-        if (activeVersionDefinition) {
-          const subflowPool = await resolveSubflowSnapshotsBatch(client, [activeVersionDefinition]);
-          const placeholders = findUnresolvedMigrationPlaceholders(
-            activeVersionDefinition,
-            selectSubflowsForDefinition(activeVersionDefinition, subflowPool),
+      if (normalizedStatus === 'active') {
+        if (flow.active_version_id) {
+          const versionRes = await client.query<{ definition_json: ObjectValue }>(
+            'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
+            [flow.id, flow.active_version_id],
           );
-          if (placeholders.nodeIds.length > 0) {
-            return { kind: 'unresolved_migration_placeholders' as const, placeholders };
+          activeVersionDefinition = versionRes.rows[0]?.definition_json;
+          if (activeVersionDefinition) {
+            const subflowPool = await resolveSubflowSnapshotsBatch(client, [activeVersionDefinition]);
+            const blockers = findUnresolvedMigrationBlockers(
+              activeVersionDefinition,
+              selectSubflowsForDefinition(activeVersionDefinition, subflowPool),
+            );
+            if (blockers.blockers.length > 0) {
+              return { kind: 'unresolved_migration_blockers' as const, blockers };
+            }
           }
+        } else {
+          const draftVersionRes = await client.query<{ definition_json: ObjectValue }>(
+            'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1',
+            [flow.id],
+          );
+          const draftDefinition = draftVersionRes.rows[0]?.definition_json;
+          if (draftDefinition) {
+            const subflowPool = await resolveSubflowSnapshotsBatch(client, [draftDefinition]);
+            const blockers = findUnresolvedMigrationBlockers(
+              draftDefinition,
+              selectSubflowsForDefinition(draftDefinition, subflowPool),
+            );
+            if (blockers.blockers.length > 0) {
+              return { kind: 'unresolved_migration_blockers' as const, blockers };
+            }
+          }
+          return { kind: 'no_published_version' as const };
         }
       }
       const nextTitle = typeof requestedTitle === 'string' ? requestedTitle.trim() : flow.title;
@@ -8511,8 +8469,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
     if (outcome.kind === 'flow_archived') return c.json({ ok: false, error: 'flow_archived' }, 409);
     if (outcome.kind === 'no_published_version') return c.json({ ok: false, error: 'no_published_version' }, 409);
-    if (outcome.kind === 'unresolved_migration_placeholders') {
-      return c.json(unresolvedMigrationPlaceholdersResponse(outcome.placeholders), 422);
+    if (outcome.kind === 'unresolved_migration_blockers') {
+      return c.json(unresolvedMigrationBlockersResponse(outcome.blockers), 422);
     }
     if (outcome.targetScheduleIds.length > 0) {
       await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
@@ -9743,9 +9701,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         : {};
       if (candidate) {
         const def = candidate.definition_json;
-        const earlyPlaceholders = findUnresolvedMigrationPlaceholders(def, pubSubflows);
-        if (earlyPlaceholders.nodeIds.length > 0) {
-          return c.json(unresolvedMigrationPlaceholdersResponse(earlyPlaceholders), 422);
+        const earlyBlockers = findUnresolvedMigrationBlockers(def, pubSubflows);
+        if (earlyBlockers.blockers.length > 0) {
+          return c.json(unresolvedMigrationBlockersResponse(earlyBlockers), 422);
         }
         const earlyAccountCheck = await withOrgTx(deps.pool, identity.orgId, async (earlyClient) => {
           return findPublishAccountFindings(earlyClient, def, pubSubflows);
@@ -9839,9 +9797,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
         const secrets = scanRawSecrets(version.definition_json);
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
-        const placeholders = findUnresolvedMigrationPlaceholders(version.definition_json, pubSubflows);
-        if (placeholders.nodeIds.length > 0) {
-          return { findings: unresolvedMigrationPlaceholdersResponse(placeholders) };
+        const blockers = findUnresolvedMigrationBlockers(version.definition_json, pubSubflows);
+        if (blockers.blockers.length > 0) {
+          return { findings: unresolvedMigrationBlockersResponse(blockers) };
         }
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
@@ -10136,6 +10094,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let preloadedChangedScheduleSlugs = initialPreload.changedScheduleTargetSlugs;
     let result:
       | (ReturnType<typeof planApply> & { warnings?: Array<{ rule: string; path: string; message: string }> })
+      | (UnresolvedMigrationBlockersResponse & { conflict: false; code: 'VALIDATION_ERROR' })
       | { ok: false; conflict: false; code: 'VALIDATION_ERROR'; error: string; findings: Array<{ rule: string; severity: 'error'; path: string; message: string }> }
       | { ok: false; conflict: true; code: 'CONFIG_TARGET_FLOW_CHANGED'; error: string }
       | { retryDiscovery: true }
@@ -10158,20 +10117,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       const requiredBaseDefs: unknown[] = [...desiredFlows, ...explicitReferencedDefs];
       const requiredSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, requiredBaseDefs);
-      for (const desiredFlow of desiredFlows) {
-        if (!object(desiredFlow)) continue;
-        const ownSubflows = selectSubflowsForDefinition(desiredFlow, requiredSubflows);
-        const placeholders = findUnresolvedMigrationPlaceholders(desiredFlow, ownSubflows);
-        if (placeholders.nodeIds.length > 0) {
-          return c.json(
-            {
-              ...unresolvedMigrationPlaceholdersResponse(placeholders),
-              conflict: false,
-              code: 'VALIDATION_ERROR',
-            },
-            422,
-          );
-        }
+      const desiredBlockers = findUnresolvedMigrationBlockersInConfigFlows(
+        desiredFlows,
+        flow => selectSubflowsForDefinition(flow, requiredSubflows),
+      );
+      if (desiredBlockers.blockers.length > 0) {
+        return c.json(
+          {
+            ...unresolvedMigrationBlockersResponse(desiredBlockers),
+            conflict: false,
+            code: 'VALIDATION_ERROR',
+          },
+          422,
+        );
       }
       const defRequiresV2InBatch = (def: unknown): boolean => {
         if (!object(def)) return false;
@@ -10531,6 +10489,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const effectiveSubflowPool = effectiveFlows.length > 0
           ? await resolveSubflowSnapshotsBatch(client, effectiveFlows)
           : {};
+        const effectiveTargetFlows = effectiveFlows.filter(
+          flow => typeof flow.slug === 'string' && (desiredFlowSlugSet.has(flow.slug) || reconcileFlowSlugs.includes(flow.slug)),
+        );
+        const txBlockers = findUnresolvedMigrationBlockersInConfigFlows(
+          effectiveTargetFlows,
+          flow => selectSubflowsForDefinition(flow, effectiveSubflowPool),
+        );
+        if (txBlockers.blockers.length > 0) {
+          return {
+            ...unresolvedMigrationBlockersResponse(txBlockers),
+            conflict: false as const,
+            code: 'VALIDATION_ERROR' as const,
+          };
+        }
         for (const flow of effectiveFlows) {
           const flowSlug = typeof flow.slug === 'string' ? flow.slug : '';
           const isSkippedPoll = flowSlug ? skipLegacyUpgradePollScheduleIds.has(`${POLL_SCHEDULE_PREFIX}${flowSlug}`) : false;
