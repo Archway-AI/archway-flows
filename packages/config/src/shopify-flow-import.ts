@@ -13,7 +13,10 @@ import {
 
 export {
   LIQUID_MAX_FILTERS,
+  LIQUID_MAX_LOOP_ITEMS,
   LIQUID_MAX_OUTPUTS,
+  LIQUID_MAX_TAG_DEPTH,
+  LIQUID_MAX_TAGS,
   LIQUID_MAX_TEMPLATE_CHARS,
   LIQUID_MAX_VARIABLES,
   LIQUID_SUPPORTED_FILTERS,
@@ -49,13 +52,16 @@ const SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 
 
 function explicitCombinatorOf(node: Record<string, unknown>): string | undefined {
-  return [node.combinator, node.logic, node.conjunction, node.match, node.mode, node.operator].find(
+  return [node.combinator, node.logic, node.conjunction, node.match, node.mode, node.operator, node.operation].find(
     (v): v is string => typeof v === 'string',
   );
 }
 
 const KEY_EXPR =
-  "coalesce(trigger.deliveryId, trigger.event_id, trigger.webhook_id, trigger.executionId, concat(trigger.receivedAt, ':', coalesce(trigger.payload.id, trigger.id)))";
+  "coalesce(trigger.deliveryId, trigger.event_id, trigger.webhook_id, trigger.executionId, concat(trigger.receivedAt, ':', coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id, trigger.id)))";
+const CANONICAL_PAYLOAD_ID_EXPR = 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))';
+const CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR =
+  'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))';
 const FAMILY_ROOTS: Readonly<Record<string, readonly string[]>> = {
   order: ['order'],
   customer: ['customer'],
@@ -75,17 +81,53 @@ const RESERVED_RESOURCE_ROOTS: ReadonlySet<string> = new Set([
 ]);
 const REST_MULTI_SEGMENT_FIELDS: Readonly<Record<string, string>> = {
   'totalPriceSet.shopMoney.amount': 'total_price',
+  'totalPriceSet.shopMoney.currencyCode': 'currency',
+  'totalPriceSet.presentmentMoney.amount': 'total_price_set.presentment_money.amount',
+  'totalPriceSet.presentmentMoney.currencyCode': 'total_price_set.presentment_money.currency_code',
   'currentTotalPriceSet.shopMoney.amount': 'current_total_price',
+  'currentTotalPriceSet.shopMoney.currencyCode': 'currency',
+  'currentTotalPriceSet.presentmentMoney.amount': 'current_total_price_set.presentment_money.amount',
+  'currentTotalPriceSet.presentmentMoney.currencyCode': 'current_total_price_set.presentment_money.currency_code',
   'subtotalPriceSet.shopMoney.amount': 'subtotal_price',
+  'subtotalPriceSet.presentmentMoney.amount': 'subtotal_price_set.presentment_money.amount',
+  'subtotalPriceSet.presentmentMoney.currencyCode': 'subtotal_price_set.presentment_money.currency_code',
+  'currentSubtotalPriceSet.shopMoney.amount': 'current_subtotal_price',
+  'currentSubtotalPriceSet.presentmentMoney.amount': 'current_subtotal_price_set.presentment_money.amount',
+  'currentSubtotalPriceSet.presentmentMoney.currencyCode': 'current_subtotal_price_set.presentment_money.currency_code',
   'totalTaxSet.shopMoney.amount': 'total_tax',
+  'totalTaxSet.presentmentMoney.amount': 'total_tax_set.presentment_money.amount',
+  'totalTaxSet.presentmentMoney.currencyCode': 'total_tax_set.presentment_money.currency_code',
+  'currentTotalTaxSet.shopMoney.amount': 'current_total_tax',
+  'currentTotalTaxSet.presentmentMoney.amount': 'current_total_tax_set.presentment_money.amount',
+  'currentTotalTaxSet.presentmentMoney.currencyCode': 'current_total_tax_set.presentment_money.currency_code',
   'totalDiscountsSet.shopMoney.amount': 'total_discounts',
+  'totalDiscountsSet.presentmentMoney.amount': 'total_discounts_set.presentment_money.amount',
+  'totalDiscountsSet.presentmentMoney.currencyCode': 'total_discounts_set.presentment_money.currency_code',
+  'currentTotalDiscountsSet.shopMoney.amount': 'current_total_discounts',
+  'currentTotalDiscountsSet.presentmentMoney.amount': 'current_total_discounts_set.presentment_money.amount',
+  'currentTotalDiscountsSet.presentmentMoney.currencyCode': 'current_total_discounts_set.presentment_money.currency_code',
+  'totalShippingPriceSet.shopMoney.amount': 'total_shipping_price',
+  'totalShippingPriceSet.presentmentMoney.amount': 'total_shipping_price_set.presentment_money.amount',
+  'totalShippingPriceSet.presentmentMoney.currencyCode': 'total_shipping_price_set.presentment_money.currency_code',
+  'originalTotalPriceSet.shopMoney.amount': 'total_price',
+  'originalTotalPriceSet.presentmentMoney.amount': 'total_price_set.presentment_money.amount',
+  'originalTotalPriceSet.presentmentMoney.currencyCode': 'total_price_set.presentment_money.currency_code',
+  'originalUnitPriceSet.shopMoney.amount': 'price',
+  'discountedUnitPriceSet.shopMoney.amount': 'price',
+  'discountedTotalSet.shopMoney.amount': 'price',
   'amountSpent.amount': 'total_spent',
+  'amountSpent.currencyCode': 'currency',
+  'shopMoney.amount': 'amount',
+  'shopMoney.currencyCode': 'currency',
+  'presentmentMoney.amount': 'presentment_money.amount',
+  'presentmentMoney.currencyCode': 'presentment_money.currency_code',
 };
 const REST_FIELDS: Readonly<Record<string, string>> = {
   lineItems: 'line_items',
   totalPrice: 'total_price',
   subtotalPrice: 'subtotal_price',
   currencyCode: 'currency',
+  presentmentCurrencyCode: 'presentment_currency',
   financialStatus: 'financial_status',
   displayFinancialStatus: 'financial_status',
   fulfillmentStatus: 'fulfillment_status',
@@ -98,6 +140,8 @@ const REST_FIELDS: Readonly<Record<string, string>> = {
   publishedAt: 'published_at',
   shippingAddress: 'shipping_address',
   billingAddress: 'billing_address',
+  shippingLines: 'shipping_lines',
+  shippingLine: 'shipping_line',
   countryCodeV2: 'country_code',
   countryCode: 'country_code',
   provinceCode: 'province_code',
@@ -116,9 +160,44 @@ const REST_FIELDS: Readonly<Record<string, string>> = {
   trackingCompany: 'tracking_company',
   trackingUrl: 'tracking_url',
   inventoryItemId: 'inventory_item_id',
+  inventoryQuantity: 'inventory_quantity',
+  inventoryPolicy: 'inventory_policy',
+  inventoryManagement: 'inventory_management',
+  compareAtPrice: 'compare_at_price',
+  requiresShipping: 'requires_shipping',
+  fulfillmentService: 'fulfillment_service',
+  fulfillmentOrders: 'fulfillment_orders',
   locationId: 'location_id',
   orderId: 'order_id',
   customerId: 'customer_id',
+  riskLevel: 'risk_level',
+  paymentGatewayNames: 'payment_gateway_names',
+  discountCodes: 'discount_codes',
+  discountCode: 'discount_code',
+  customAttributes: 'note_attributes',
+  myshopifyDomain: 'myshopify_domain',
+  cancelReason: 'cancel_reason',
+  taxExempt: 'tax_exempt',
+  taxesIncluded: 'taxes_included',
+  acceptsMarketing: 'accepts_marketing',
+  emailMarketingConsent: 'email_marketing_consent',
+  smsMarketingConsent: 'sms_marketing_consent',
+  defaultAddress: 'default_address',
+  sourceName: 'source_name',
+  sourceIdentifier: 'source_identifier',
+  landingSite: 'landing_site',
+  referringSite: 'referring_site',
+  totalWeight: 'total_weight',
+  totalOutstanding: 'total_outstanding',
+  totalTipReceived: 'total_tip_received',
+  orderNumber: 'order_number',
+  confirmationNumber: 'confirmation_number',
+  legacyResourceId: 'id',
+  displayName: 'name',
+  displayAddress: 'address1',
+  formattedArea: 'formatted_area',
+  zipCode: 'zip',
+  postalCode: 'zip',
 };
 const STATUS_ENUM: Readonly<Record<string, string | null>> = {
   ACTIVE: 'active',
@@ -144,14 +223,44 @@ const REST_STATUS_ENUMS: Readonly<Record<string, Readonly<Record<string, string 
     PARTIAL: 'partial',
     PARTIALLY_FULFILLED: 'partial',
     RESTOCKED: 'restocked',
+    ON_HOLD: 'on_hold',
+    IN_PROGRESS: 'in_progress',
+    SCHEDULED: 'scheduled',
+    OPEN: 'open',
+    PENDING_FULFILLMENT: 'pending_fulfillment',
+    REQUEST_DECLINED: 'request_declined',
     UNFULFILLED: null,
   },
   status: STATUS_ENUM,
   state: STATUS_ENUM,
 };
-const KNOWN_ACTION_NAMESPACES = new Set(['shopify', 'flow', 'shopify_flow', 'slack', 'google_sheets', 'google-sheets', 'resend', 'internal', 'http']);
+const KNOWN_ACTION_NAMESPACES = new Set([
+  'shopify',
+  'admin',
+  'shopify::admin',
+  'shopify::flow',
+  'shopify_admin',
+  'flow',
+  'shopify_flow',
+  'slack',
+  'google_sheets',
+  'google-sheets',
+  'resend',
+  'internal',
+  'http',
+]);
 const SENSITIVE_QUERY_KEY_RE = /^(api[_-]?key|apikey|key|token|access[_-]?token|secret|client[_-]?secret|password|passwd|auth|authorization|signature|sig|credential|bearer)$/i;
-const MONEY_FIELDS = new Set(['total_price', 'current_total_price', 'subtotal_price', 'current_subtotal_price', 'total_tax', 'total_discounts', 'price', 'total_spent']);
+const MONEY_FIELDS = new Set([
+  'total_price',
+  'current_total_price',
+  'subtotal_price',
+  'current_subtotal_price',
+  'total_tax',
+  'total_discounts',
+  'total_shipping_price',
+  'price',
+  'total_spent',
+]);
 const PARSE_CODE = [
   'export default function run(input) {',
   '  const parse = raw => (typeof raw === \'number\' && Number.isFinite(raw) ? raw : typeof raw === \'string\' && /^-?\\d+(?:\\.\\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : null);',
@@ -222,8 +331,9 @@ const MUTABLE_PAYLOAD_FIELDS = new Set([
 ]);
 
 const IMMUTABLE_PAYLOAD_PATHS: ReadonlySet<string> = new Set([
-  'id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'event_id', 'shop_domain', 'store_id',
-  'customer.id', 'customer.created_at', 'product.id', 'variant.id', 'fulfillment.id', 'inventory_item.id', 'draft_order.id',
+  'id', 'admin_graphql_api_id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'presentment_currency', 'event_id', 'shop_domain', 'store_id',
+  'customer.id', 'customer.admin_graphql_api_id', 'customer.created_at', 'product.id', 'product.admin_graphql_api_id', 'variant.id', 'variant.admin_graphql_api_id',
+  'fulfillment.id', 'fulfillment.admin_graphql_api_id', 'inventory_item.id', 'draft_order.id', 'draft_order.admin_graphql_api_id', 'fulfillment_order.id', 'fulfillment_order.admin_graphql_api_id',
 ]);
 
 const IMMUTABLE_LOOP_PATHS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -261,7 +371,7 @@ function idForms(raw: unknown, expectedType: string | null): unknown[] {
   if (typeof text === 'string' && /^(?:0|[1-9]\d*)$/.test(text) && Number.isSafeInteger(Number(text))) return [Number(text), text];
   return [raw];
 }
-const CONDITION_CHILD_KEYS = ['conditions', 'rules', 'children', 'groups', 'items', 'conditionGroups'] as const;
+const CONDITION_CHILD_KEYS = ['conditions', 'rules', 'children', 'groups', 'items', 'conditionGroups', 'operands', 'criteria'] as const;
 const RESERVED_EXPRESSION_KEYS = ['$expr', '$secretRef'];
 const COMBINATORS: Readonly<Record<string, 'and' | 'or' | 'not'>> = { AND: 'and', ALL: 'and', OR: 'or', ANY: 'or', NOT: 'not' };
 function freshSentinelPrefix(...sources: string[]): string {
@@ -358,7 +468,128 @@ export interface ShopifyToolDescriptorPin {
   readonly readOnly?: boolean;
   readonly idempotent?: boolean;
   readonly nonIdempotent?: boolean;
+  readonly sideEffects?: 'none' | 'idempotent' | 'non_idempotent';
+  readonly annotations?: {
+    readonly readOnlyHint?: boolean;
+    readonly idempotentHint?: boolean;
+    readonly destructiveHint?: boolean;
+  };
 }
+
+export type ShopifyMigrationStatus = 'complete' | 'partial' | 'blocked';
+
+export type ShopifyMigrationAssessmentStatus = 'ready' | 'needs_review' | 'blocked';
+
+export type ShopifyMigrationStepDiffStatus = 'translated' | 'manual_review' | 'placeholder' | 'skipped';
+
+export interface ShopifyMigrationStepDiff {
+  readonly sourceStepId: string;
+  readonly sourceTitle: string;
+  readonly sourceNodeType: string;
+  readonly targetNodeId?: string;
+  readonly targetNodeType?: string;
+  readonly status: ShopifyMigrationStepDiffStatus;
+  readonly reason?: string;
+  readonly suggestedConnectTool?: string;
+}
+
+export interface ShopifyMigrationAssessment {
+  readonly status: ShopifyMigrationAssessmentStatus;
+  readonly totalSteps: number;
+  readonly translatedSteps: number;
+  readonly unresolvedPlaceholderCount: number;
+  readonly manualReviewCount: number;
+  readonly accountsRequired: readonly string[];
+  readonly activationBlocked: boolean;
+  readonly stepDiffs: readonly ShopifyMigrationStepDiff[];
+}
+
+const makeDefaultDescriptor = (
+  name: string,
+  mode: 'readOnly' | 'idempotent' | 'nonIdempotent',
+  inputSchema: Record<string, unknown> = { type: 'object', additionalProperties: true },
+): ShopifyToolDescriptorPin => {
+  const flags =
+    mode === 'readOnly'
+      ? { readOnly: true as const, idempotent: true as const }
+      : mode === 'idempotent'
+        ? { idempotent: true as const }
+        : { nonIdempotent: true as const };
+  const schemaHash = `sha256:${sha256Hex(JSON.stringify({ name, ...flags, inputSchema }))}`;
+  return { name, schemaHash, inputSchema, ...flags };
+};
+
+export const DEFAULT_COMMERCE_TOOL_DESCRIPTORS: readonly ShopifyToolDescriptorPin[] = [
+  makeDefaultDescriptor('shopify_add_order_tag', 'idempotent'),
+  makeDefaultDescriptor('shopify_remove_order_tags', 'idempotent'),
+  makeDefaultDescriptor('shopify_add_customer_tags', 'idempotent'),
+  makeDefaultDescriptor('shopify_remove_customer_tags', 'idempotent'),
+  makeDefaultDescriptor('shopify_add_product_tags', 'idempotent'),
+  makeDefaultDescriptor('shopify_remove_product_tags', 'idempotent'),
+  makeDefaultDescriptor('shopify_update_order_note', 'idempotent'),
+  makeDefaultDescriptor('shopify_hold_fulfillment_order', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_release_fulfillment_order_hold', 'idempotent'),
+  makeDefaultDescriptor('shopify_cancel_order', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_create_draft_order', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_send_order_invoice', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_set_metafield', 'idempotent'),
+  makeDefaultDescriptor('shopify_archive_order', 'idempotent'),
+  makeDefaultDescriptor('shopify_capture_payment', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_add_order_line_item', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_publish_product', 'idempotent'),
+  makeDefaultDescriptor('shopify_hide_product', 'idempotent'),
+  makeDefaultDescriptor('shopify_graphql_request', 'nonIdempotent'),
+  makeDefaultDescriptor('shopify_get_order', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_customer', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_product', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_draft_order', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_fulfillment_order', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_order_data', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_customer_data', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_product_data', 'readOnly'),
+  makeDefaultDescriptor('shopify_get_inventory_data', 'readOnly'),
+  makeDefaultDescriptor('slack_post_message', 'idempotent'),
+  makeDefaultDescriptor('resend_send_email', 'nonIdempotent'),
+  makeDefaultDescriptor('google_sheets_append_row', 'nonIdempotent'),
+];
+
+const REFRESH_ENTITY_BY_FAMILY: Readonly<Record<string, { readonly tool: string; readonly idArg: string }>> = {
+  order: { tool: 'shopify_get_order', idArg: 'order_id' },
+  customer: { tool: 'shopify_get_customer', idArg: 'customer_id' },
+  product: { tool: 'shopify_get_product', idArg: 'product_id' },
+  draftOrder: { tool: 'shopify_get_draft_order', idArg: 'draft_order_id' },
+  fulfillmentOrder: { tool: 'shopify_get_fulfillment_order', idArg: 'fulfillment_order_id' },
+};
+
+export const SHOPIFY_REFRESHED_RESOURCE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  shopify_get_order: new Set([
+    'order_id',
+    'order_number',
+    'total_cents',
+    'total_price',
+    'currency',
+    'fulfillment_status',
+    'display_fulfillment_status',
+    'financial_status',
+    'tags',
+    'note',
+    'email',
+    'customer_id',
+    'fulfillment_orders',
+  ]),
+  shopify_get_customer: new Set([
+    'customer_id',
+    'email',
+    'first_name',
+    'last_name',
+    'state',
+    'tags',
+    'orders_count',
+    'total_spent',
+    'currency',
+    'email_marketing_consent',
+  ]),
+};
 
 export interface ShopifyFlowImportOptions {
   readonly slug?: string;
@@ -366,7 +597,12 @@ export interface ShopifyFlowImportOptions {
   readonly connectProfileSlug?: string;
   readonly timezone?: string;
   readonly now?: string | number;
-  readonly toolDescriptors?: ReadonlyMap<string, ShopifyToolDescriptorPin> | ReadonlyArray<ShopifyToolDescriptorPin>;
+  readonly toolDescriptors?:
+    | ReadonlyMap<string, ShopifyToolDescriptorPin>
+    | Readonly<Record<string, ShopifyToolDescriptorPin>>
+    | ReadonlyArray<ShopifyToolDescriptorPin>;
+  readonly useDefaultCommerceDescriptors?: boolean;
+  readonly autoRefreshAfterWait?: boolean;
 }
 
 export interface ShopifyFlowImportWarning {
@@ -387,6 +623,10 @@ export interface ShopifyFlowImportReport {
   readonly droppedCycles: number;
   readonly warnings: readonly ShopifyFlowImportWarning[];
   readonly validation: FlowValidationResult;
+  readonly migrationStatus: ShopifyMigrationStatus;
+  readonly unresolvedPlaceholderIds: readonly string[];
+  readonly manualReviewNodeIds: readonly string[];
+  readonly migrationAssessment: ShopifyMigrationAssessment;
 }
 
 export interface ShopifyFlowImportResult {
@@ -397,7 +637,7 @@ export interface ShopifyFlowImportResult {
 }
 
 type StepKind = 'TRIGGER' | 'CONDITION' | 'ACTION' | 'FOR_EACH' | 'WAIT' | 'UNKNOWN';
-type SideEffects = 'idempotent' | 'non_idempotent';
+type SideEffects = 'none' | 'idempotent' | 'non_idempotent';
 
 interface StepRec {
   readonly sourceId: string;
@@ -417,6 +657,7 @@ interface RawEdge {
   readonly branch?: boolean;
   readonly sibling?: boolean;
   readonly invalidLabel?: string;
+  readonly loopPort?: 'body' | 'done';
 }
 
 interface ConditionContext {
@@ -471,6 +712,7 @@ interface StepLiquid {
 
 interface ActionSpec {
   readonly tool: string;
+  readonly nodeType?: 'connect_tool' | 'query';
   readonly sideEffects: SideEffects;
   readonly governed?: boolean;
   readonly resource: 'order' | 'customer' | 'product' | 'fulfillment_order' | 'none';
@@ -488,6 +730,7 @@ interface ActionReader {
   readonly optionalTags: (...names: string[]) => unknown;
   readonly literal: (label: string, ...names: string[]) => unknown;
   readonly cells: (label: string, ...names: string[]) => unknown[];
+  readonly structured: (label: string, ...names: string[]) => unknown;
 }
 
 const HOLD_REASONS = new Set(['AWAITING_PAYMENT', 'AWAITING_RETURN_ITEMS', 'HIGH_RISK_OF_FRAUD', 'INCORRECT_ADDRESS', 'INVENTORY_OUT_OF_STOCK', 'OTHER', 'UNKNOWN_DELIVERY_DATE']);
@@ -589,9 +832,113 @@ function rejectSecretPrefix(prefix: string): void {
   }
 }
 
+const MAX_SAFE_INTEGER_DIGITS = String(Number.MAX_SAFE_INTEGER);
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isUnsafeIntegerDigits(digits: string): boolean {
+  if (digits.length !== MAX_SAFE_INTEGER_DIGITS.length) {
+    return digits.length > MAX_SAFE_INTEGER_DIGITS.length;
+  }
+  return digits > MAX_SAFE_INTEGER_DIGITS;
+}
+
+function quoteUnsafeJsonIntegers(text: string): string | null {
+  const len = text.length;
+  let i = 0;
+  let lastCopy = 0;
+  let chunks: string[] | null = null;
+
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22) {
+      i += 1;
+      while (i < len) {
+        const sc = text.charCodeAt(i);
+        if (sc === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (sc === 0x22) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (code === 0x2d || isAsciiDigit(code)) {
+      const start = i;
+      if (code === 0x2d) i += 1;
+      if (i >= len || !isAsciiDigit(text.charCodeAt(i))) {
+        continue;
+      }
+
+      const intStart = i;
+      if (text.charCodeAt(i) === 0x30) {
+        i += 1;
+        if (i < len && isAsciiDigit(text.charCodeAt(i))) {
+          while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+          continue;
+        }
+      } else {
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+      const intEnd = i;
+
+      let hasFracOrExp = false;
+      if (i < len && text.charCodeAt(i) === 0x2e) {
+        hasFracOrExp = true;
+        i += 1;
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+      if (i < len && (text.charCodeAt(i) === 0x65 || text.charCodeAt(i) === 0x45)) {
+        hasFracOrExp = true;
+        i += 1;
+        if (i < len && (text.charCodeAt(i) === 0x2b || text.charCodeAt(i) === 0x2d)) {
+          i += 1;
+        }
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+
+      if (!hasFracOrExp) {
+        const digitCount = intEnd - intStart;
+        if (
+          digitCount > MAX_SAFE_INTEGER_DIGITS.length ||
+          (digitCount === MAX_SAFE_INTEGER_DIGITS.length &&
+            isUnsafeIntegerDigits(text.slice(intStart, intEnd)))
+        ) {
+          if (chunks === null) chunks = [];
+          chunks.push(text.slice(lastCopy, start), '"', text.slice(start, intEnd), '"');
+          lastCopy = intEnd;
+        }
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (chunks === null) return null;
+  chunks.push(text.slice(lastCopy));
+  return chunks.join('');
+}
+
+export function parseShopifyFlowJsonPreservingUnsafeIds(text: string): unknown {
+  const rewritten = quoteUnsafeJsonIntegers(text);
+  if (rewritten === null) {
+    return JSON.parse(text);
+  }
+  JSON.parse(text);
+  return JSON.parse(rewritten);
+}
+
 function parseAfterPrefix(rest: string): unknown {
   try {
-    return JSON.parse(rest);
+    return parseShopifyFlowJsonPreservingUnsafeIds(rest);
   } catch {
     throw new Error('Shopify Flow document is not valid JSON.');
   }
@@ -599,7 +946,7 @@ function parseAfterPrefix(rest: string): unknown {
 
 function parseTextBody(text: string): unknown {
   try {
-    return JSON.parse(text);
+    return parseShopifyFlowJsonPreservingUnsafeIds(text);
   } catch {
     let brace = text.indexOf('{');
     while (brace > 0) {
@@ -673,9 +1020,13 @@ function parseInput(input: unknown): unknown {
 
 function unwrapEnvelope(root: unknown): RecordValue {
   if (!isRecord(root)) throw new Error('Expected a Shopify Flow JSON object.');
-  for (const key of ['workflow', 'flow']) {
+  for (const key of ['workflow', 'flow', 'root']) {
     const inner = root[key];
-    if (isRecord(inner)) return { ...root, ...inner };
+    if (isRecord(inner)) {
+      const merged = { ...root, ...inner };
+      if (key !== 'root' && isRecord(merged.root)) return { ...merged, ...merged.root };
+      return merged;
+    }
   }
   return root;
 }
@@ -689,13 +1040,26 @@ function firstArray(source: RecordValue, ...keys: string[]): unknown[] | null {
 }
 
 function normalizeKind(raw: RecordValue): StepKind {
-  const label = [raw.type, raw.kind, raw.stepType, raw.nodeType].find((v): v is string => typeof v === 'string');
+  const label = [raw.type, raw.kind, raw.stepType, raw.nodeType, raw.task_type, raw.taskType].find(
+    (v): v is string => typeof v === 'string',
+  );
   const key = (label ?? '').toUpperCase().replace(/[^A-Z]+/g, '_');
   if (key === 'TRIGGER' || key === 'EVENT') return 'TRIGGER';
   if (key === 'CONDITION' || key === 'IF' || key === 'BRANCH') return 'CONDITION';
-  if (key === 'ACTION') return 'ACTION';
   if (key === 'FOR_EACH' || key === 'FOREACH' || key === 'LOOP') return 'FOR_EACH';
   if (key === 'WAIT' || key === 'DELAY') return 'WAIT';
+  const taskIdRaw = [raw.task_id, raw.taskId, raw.action, raw.actionId].find((v): v is string => typeof v === 'string');
+  if (taskIdRaw !== undefined) {
+    const ns = splitActionNamespace(taskIdRaw);
+    const tail = normalizeActionKey(taskIdRaw);
+    const flowNs = ns.length === 0 || ns.every(seg => ['shopify', 'flow', 'admin', 'shopify_flow'].includes(seg));
+    if (flowNs) {
+      if (tail === 'wait' || tail === 'wait_step' || tail === 'delay') return 'WAIT';
+      if (tail === 'for_each' || tail === 'foreach' || tail === 'loop') return 'FOR_EACH';
+      if (tail === 'condition') return 'CONDITION';
+    }
+  }
+  if (key === 'ACTION') return 'ACTION';
   return 'UNKNOWN';
 }
 
@@ -721,10 +1085,108 @@ function idList(value: unknown): string[] {
   return [];
 }
 
-function canonicalTopic(raw: string): string | null {
-  const tokens = raw
+export type ShopifyTriggerFidelity = 'exact' | 'derived';
+
+export interface ShopifyTriggerMapping {
+  readonly triggerType: 'webhook' | 'schedule';
+  readonly topic?: string;
+  readonly fidelity: ShopifyTriggerFidelity;
+  readonly approximationReason?: string;
+}
+
+export const SHOPIFY_TRIGGER_MAPPINGS: Readonly<Record<string, ShopifyTriggerMapping>> = {
+  // Exact 1:1 Shopify webhook & schedule triggers
+  order_created: { triggerType: 'webhook', topic: 'orders/create', fidelity: 'exact' },
+  order_paid: { triggerType: 'webhook', topic: 'orders/paid', fidelity: 'exact' },
+  order_cancelled: { triggerType: 'webhook', topic: 'orders/cancelled', fidelity: 'exact' },
+  order_canceled: { triggerType: 'webhook', topic: 'orders/cancelled', fidelity: 'exact' },
+  order_fulfilled: { triggerType: 'webhook', topic: 'orders/fulfilled', fidelity: 'exact' },
+  order_updated: { triggerType: 'webhook', topic: 'orders/updated', fidelity: 'exact' },
+  order_edited: { triggerType: 'webhook', topic: 'orders/edited', fidelity: 'exact' },
+  order_partially_fulfilled: { triggerType: 'webhook', topic: 'orders/partially_fulfilled', fidelity: 'exact' },
+  order_deleted: { triggerType: 'webhook', topic: 'orders/delete', fidelity: 'exact' },
+  customer_created: { triggerType: 'webhook', topic: 'customers/create', fidelity: 'exact' },
+  customer_updated: { triggerType: 'webhook', topic: 'customers/update', fidelity: 'exact' },
+  customer_deleted: { triggerType: 'webhook', topic: 'customers/delete', fidelity: 'exact' },
+  product_created: { triggerType: 'webhook', topic: 'products/create', fidelity: 'exact' },
+  product_updated: { triggerType: 'webhook', topic: 'products/update', fidelity: 'exact' },
+  product_deleted: { triggerType: 'webhook', topic: 'products/delete', fidelity: 'exact' },
+  inventory_quantity_changed: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  product_variant_inventory_quantity_changed: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  inventory_level_updated: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  inventory_level_connected: { triggerType: 'webhook', topic: 'inventory_levels/connect', fidelity: 'exact' },
+  inventory_level_disconnected: { triggerType: 'webhook', topic: 'inventory_levels/disconnect', fidelity: 'exact' },
+  refund_created: { triggerType: 'webhook', topic: 'refunds/create', fidelity: 'exact' },
+  fulfillment_created: { triggerType: 'webhook', topic: 'fulfillments/create', fidelity: 'exact' },
+  fulfillment_updated: { triggerType: 'webhook', topic: 'fulfillments/update', fidelity: 'exact' },
+  draft_order_created: { triggerType: 'webhook', topic: 'draft_orders/create', fidelity: 'exact' },
+  draft_order_updated: { triggerType: 'webhook', topic: 'draft_orders/update', fidelity: 'exact' },
+  draft_order_deleted: { triggerType: 'webhook', topic: 'draft_orders/delete', fidelity: 'exact' },
+  scheduled_time: { triggerType: 'schedule', fidelity: 'exact' },
+  // Derived / approximate webhook substitutions — Shopify fires the mapped webhook on unrelated events (or misses events)
+  order_risk_analyzed: {
+    triggerType: 'webhook',
+    topic: 'orders/updated',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_risk_analyzed" fires only when Shopify fraud risk analysis completes, whereas webhook "orders/updated" fires on every order mutation (tag edits, notes, refunds, fulfillments). Add a guard condition verifying order risk state and preventing repeat runs before activating.',
+  },
+  order_ready_to_fulfill: {
+    triggerType: 'webhook',
+    topic: 'orders/updated',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_ready_to_fulfill" fires only when a fulfillment order becomes ready to fulfill, whereas webhook "orders/updated" fires on every order update regardless of fulfillment readiness. Add a guard condition checking fulfillment readiness/status and guarding against duplicate runs before activating.',
+  },
+  order_transaction_created: {
+    triggerType: 'webhook',
+    topic: 'orders/paid',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_transaction_created" fires on every order transaction (authorizations, captures, voids, refunds, and failed attempts), whereas webhook "orders/paid" fires only when an order becomes paid and misses non-paid, failed, or refund transactions. Review the trigger and add an explicit transaction/financial-status guard condition before activating.',
+  },
+  product_status_updated: {
+    triggerType: 'webhook',
+    topic: 'products/update',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "product_status_updated" fires only when product status changes, whereas webhook "products/update" fires on any product edit (title, tags, variants, images, metafields). Add a guard condition checking trigger.payload.status before activating.',
+  },
+  fulfillment_event_created: {
+    triggerType: 'webhook',
+    topic: 'fulfillments/update',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "fulfillment_event_created" fires on shipment tracking events, whereas webhook "fulfillments/update" fires on any fulfillment update. Add a guard condition checking shipment status before activating.',
+  },
+  inventory_item_created: {
+    triggerType: 'webhook',
+    topic: 'inventory_levels/connect',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "inventory_item_created" fires when a new inventory item is created, whereas webhook "inventory_levels/connect" fires whenever any inventory item (new or existing) is connected to a location. Add a guard condition before activating.',
+  },
+};
+
+function stripShopifyPrefix(raw: string): string {
+  return raw
     .toLowerCase()
-    .replace(/^shopify[/:.\s_-]+/, '')
+    .replace(/^shopify(?:::(?:admin|flow))?[/:.\s_-]+/, '')
+    .replace(/^(?:admin|flow)::+/, '');
+}
+
+type WebhookTriggerMapping = ShopifyTriggerMapping & { readonly triggerType: 'webhook'; readonly topic: string };
+
+function canonicalTopicMapping(raw: string): WebhookTriggerMapping | null {
+  const stripped = stripShopifyPrefix(raw);
+  const directKey = stripped.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const special = own(SHOPIFY_TRIGGER_MAPPINGS, directKey);
+  if (special !== undefined) {
+    return special.triggerType === 'webhook' && typeof special.topic === 'string'
+      ? (special as WebhookTriggerMapping)
+      : null;
+  }
+  const tokens = stripped
     .replace(/partially[\s_.:-]*fulfilled/g, 'partiallyfulfilled')
     .split(/[/\s_.:-]+/)
     .filter(Boolean);
@@ -753,8 +1215,12 @@ function canonicalTopic(raw: string): string | null {
   const resourceTokens = tokens.slice(0, -1);
   const resourceBase = resourceTokens.join('_');
   const resource = resourceBase.endsWith('s') ? resourceBase : `${resourceBase}s`;
-  if (resource === 'orders' && verb === 'update') return 'orders/updated';
-  return `${resource}/${verb}`;
+  if (resource === 'orders' && verb === 'update') return { triggerType: 'webhook', topic: 'orders/updated', fidelity: 'exact' };
+  return { triggerType: 'webhook', topic: `${resource}/${verb}`, fidelity: 'exact' };
+}
+
+function canonicalTopic(raw: string): string | null {
+  return canonicalTopicMapping(raw)?.topic ?? null;
 }
 
 function resourceFamily(topic: string | null): string | null {
@@ -775,7 +1241,7 @@ function resourceFamily(topic: string | null): string | null {
 
 function isScheduleLabel(raw: string): boolean {
   return ['scheduled', 'schedule', 'scheduled_time', 'scheduledtime', 'recurring', 'time', 'cron'].includes(
-    raw.toLowerCase().replace(/^shopify[/:.\s_-]+/, '').replace(/[^a-z]+/g, '_'),
+    stripShopifyPrefix(raw).replace(/[^a-z]+/g, '_'),
   );
 }
 
@@ -807,7 +1273,7 @@ function toRestPath(segments: readonly string[]): string[] | null {
     for (const length of [3, 2]) {
       const mapped = own(REST_MULTI_SEGMENT_FIELDS, segments.slice(index, index + length).join('.'));
       if (mapped !== undefined) {
-        out.push(mapped);
+        out.push(...mapped.split('.'));
         index += length;
         matched = true;
         break;
@@ -918,26 +1384,187 @@ function parseDurationSeconds(raw: unknown, unitRaw: unknown): number | null {
   return null;
 }
 
-const DRAFT_ORDER_CONTENT_FIELDS = [
-  'lineItems', 'line_items', 'lineItem', 'items', 'products', 'variants', 'variantId', 'variant_id', 'variantIds', 'productId', 'product_id',
-  'quantity', 'quantities', 'shippingAddress', 'shipping_address', 'billingAddress', 'billing_address', 'shippingLine', 'shipping_line',
-  'discount', 'discounts', 'appliedDiscount', 'applied_discount', 'discountCode', 'customAttributes', 'custom_attributes', 'metafields',
-  'customer', 'customerId', 'customer_id', 'phone', 'currency', 'currencyCode', 'taxExempt', 'tax_exempt', 'taxLines', 'paymentTerms',
-  'purchasingEntity', 'sourceName', 'reserveInventoryUntil', 'presentmentCurrencyCode', 'locale',
-];
+const DRAFT_ORDER_UNSUPPORTED_FIELDS = [
+  'billingAddress',
+  'billing_address',
+  'shippingLine',
+  'shipping_line',
+  'discountCode',
+  'discount_code',
+  'metafields',
+  'taxLines',
+  'tax_lines',
+  'paymentTerms',
+  'payment_terms',
+  'purchasingEntity',
+  'purchasing_entity',
+  'products',
+  'variants',
+  'variantId',
+  'variant_id',
+  'variantIds',
+  'variant_ids',
+  'productId',
+  'product_id',
+  'quantity',
+  'quantities',
+  'phone',
+  'currency',
+  'currencyCode',
+  'currency_code',
+  'taxExempt',
+  'tax_exempt',
+  'sourceName',
+  'source_name',
+  'reserveInventoryUntil',
+  'reserve_inventory_until',
+  'presentmentCurrencyCode',
+  'presentment_currency_code',
+  'locale',
+] as const;
 
-const PROP_CONTAINER_KEYS = ['properties', 'params', 'parameters', 'args', 'input', 'inputs', 'settings', 'fields', 'configuration', 'config'] as const;
+const DRAFT_ORDER_LINE_ITEM_KEYS: Readonly<Record<string, string>> = {
+  variantId: 'variant_id',
+  originalUnitPrice: 'original_unit_price',
+  price: 'original_unit_price',
+  requiresShipping: 'requires_shipping',
+  appliedDiscount: 'applied_discount',
+  customAttributes: 'custom_attributes',
+};
+
+const DRAFT_ORDER_ADDRESS_KEYS: Readonly<Record<string, string>> = {
+  firstName: 'first_name',
+  lastName: 'last_name',
+  provinceCode: 'province_code',
+  countryCode: 'country_code',
+};
+
+function normalizeDraftOrderDiscount(raw: unknown): unknown {
+  const source = Array.isArray(raw) && raw.length === 1 && isRecord(raw[0]) ? raw[0] : raw;
+  if (!isRecord(source)) return source;
+  const out: RecordValue = {};
+  for (const [key, value] of Object.entries(source)) {
+    const target = key === 'valueType' ? 'value_type' : key;
+    if (!(target in out) || key === target) out[target] = value;
+  }
+  return out;
+}
+
+function normalizeDraftOrderCustomAttributes(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map(entry => {
+    if (!isRecord(entry)) return entry;
+    const out: RecordValue = {};
+    if (entry.key !== undefined) out.key = typeof entry.key === 'number' || typeof entry.key === 'boolean' ? String(entry.key) : entry.key;
+    if (entry.value !== undefined) {
+      out.value = entry.value === null ? '' : typeof entry.value === 'number' || typeof entry.value === 'boolean' ? String(entry.value) : entry.value;
+    }
+    return out;
+  });
+}
+
+function normalizeDraftOrderAddress(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const out: RecordValue = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const target = own(DRAFT_ORDER_ADDRESS_KEYS, key) ?? key;
+    if (!(target in out) || key === target) out[target] = value;
+  }
+  return out;
+}
+
+function normalizeDraftOrderLineItems(raw: unknown, stringifyIdFn: (v: unknown) => unknown): unknown {
+  const list = isRecord(raw) ? [raw] : Array.isArray(raw) ? raw : null;
+  if (!list) return raw;
+  return list.map(entry => {
+    if (!isRecord(entry)) return entry;
+    const out: RecordValue = {};
+    for (const [key, value] of Object.entries(entry)) {
+      const target = own(DRAFT_ORDER_LINE_ITEM_KEYS, key) ?? key;
+      let normalized: unknown = value;
+      if (target === 'variant_id') {
+        normalized = typeof value === 'number' ? String(value) : stringifyIdFn(value);
+      } else if (target === 'applied_discount') {
+        normalized = normalizeDraftOrderDiscount(value);
+      } else if (target === 'custom_attributes') {
+        normalized = normalizeDraftOrderCustomAttributes(value);
+      }
+      if (!(target in out) || key === target) out[target] = normalized;
+    }
+    return out;
+  });
+}
+
+const PROP_CONTAINER_KEYS = [
+  'properties',
+  'params',
+  'parameters',
+  'args',
+  'input',
+  'inputs',
+  'settings',
+  'fields',
+  'configuration',
+  'config',
+  'config_field_values',
+  'configFieldValues',
+] as const;
+
+const CONFIG_FIELD_BOOL_KEYS = new Set([
+  'restock',
+  'restockItems',
+  'notifyCustomer',
+  'notify_customer',
+  'notify',
+  'sendNotification',
+  'taxExempt',
+  'tax_exempt',
+  'reverse',
+  'allowDuplicates',
+  'allow_duplicates',
+  'releaseAll',
+  'release_all',
+]);
+
+function decodeConfigFieldValue(key: string, value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return value;
+  if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+    try {
+      const parsed: unknown = parseShopifyFlowJsonPreservingUnsafeIds(trimmed);
+      if (Array.isArray(parsed) || isRecord(parsed)) {
+        assertSafeTree(parsed, 0);
+        return parsed;
+      }
+    } catch (error) {
+      if (error instanceof Error && (error.message.includes('forbidden key') || error.message.includes('maximum nesting depth'))) {
+        throw error;
+      }
+    }
+  }
+  if (CONFIG_FIELD_BOOL_KEYS.has(key) && (trimmed === 'true' || trimmed === 'false')) {
+    return trimmed === 'true';
+  }
+  return value;
+}
+
+function arrayParamEntryKey(entry: RecordValue): string | null {
+  const key = entry.config_field_id ?? entry.configFieldId ?? entry.name ?? entry.key ?? entry.id;
+  return typeof key === 'string' && !FORBIDDEN_KEYS.has(key) ? key : null;
+}
 
 function propContainerRecords(step: RecordValue): RecordValue[] {
   const out: RecordValue[] = [];
   for (const name of PROP_CONTAINER_KEYS) {
     const source = step[name];
     if (Array.isArray(source)) {
+      const isConfigField = name === 'config_field_values' || name === 'configFieldValues';
       const record: RecordValue = {};
       for (const entry of source) {
         if (!isRecord(entry)) continue;
-        const key = entry.name ?? entry.key ?? entry.id;
-        if (typeof key === 'string' && !FORBIDDEN_KEYS.has(key)) record[key] = entry.value;
+        const key = arrayParamEntryKey(entry);
+        if (key !== null) record[key] = isConfigField ? decodeConfigFieldValue(key, entry.value) : entry.value;
       }
       out.push(record);
     } else if (isRecord(source)) {
@@ -981,10 +1608,11 @@ function propContainerEntryRecords(step: RecordValue, containerKeys: ReadonlyArr
   for (const name of containerKeys) {
     const source = step[name];
     if (Array.isArray(source)) {
+      const isConfigField = name === 'config_field_values' || name === 'configFieldValues';
       for (const entry of source) {
         if (!isRecord(entry)) continue;
-        const key = entry.name ?? entry.key ?? entry.id;
-        if (typeof key === 'string' && !FORBIDDEN_KEYS.has(key)) out.push({ [key]: entry.value });
+        const key = arrayParamEntryKey(entry);
+        if (key !== null) out.push({ [key]: isConfigField ? decodeConfigFieldValue(key, entry.value) : entry.value });
       }
     } else if (isRecord(source)) {
       out.push(source);
@@ -1000,8 +1628,8 @@ function duplicateArrayParamKey(step: RecordValue, containerKeys: ReadonlyArray<
     const seen = new Set<string>();
     for (const entry of source) {
       if (!isRecord(entry)) continue;
-      const key = entry.name ?? entry.key ?? entry.id;
-      if (typeof key !== 'string' || FORBIDDEN_KEYS.has(key)) continue;
+      const key = arrayParamEntryKey(entry);
+      if (key === null) continue;
       if (seen.has(key)) return key;
       seen.add(key);
     }
@@ -1043,10 +1671,11 @@ function normalizeProps(step: RecordValue): RecordValue {
 }
 
 const WAIT_PARAM_ALIASES: ReadonlyMap<string, string> = new Map([
-  ['until', 'until'], ['waitUntil', 'until'], ['datetime', 'until'], ['dateTime', 'until'], ['at', 'until'],
+  ['until', 'until'], ['waitUntil', 'until'], ['wait_until', 'until'], ['datetime', 'until'], ['dateTime', 'until'], ['at', 'until'],
   ['timestamp', 'until'], ['resumeAt', 'until'], ['date', 'until'],
-  ['duration', 'duration'], ['amount', 'duration'], ['delay', 'duration'], ['time', 'duration'], ['value', 'duration'],
-  ['unit', 'unit'], ['units', 'unit'], ['timezone', 'timezone'], ['timeZone', 'timezone'],
+  ['duration', 'duration'], ['wait_duration', 'duration'], ['duration_value', 'duration'], ['amount', 'duration'], ['delay', 'duration'], ['time', 'duration'], ['value', 'duration'],
+  ['unit', 'unit'], ['units', 'unit'], ['duration_unit', 'unit'], ['time_unit', 'unit'],
+  ['timezone', 'timezone'], ['timeZone', 'timezone'], ['time_zone', 'timezone'],
 ]);
 
 function mergeWaitProps(step: RecordValue): { props: RecordValue; conflict: string | null } {
@@ -1070,9 +1699,9 @@ function mergeWaitProps(step: RecordValue): { props: RecordValue; conflict: stri
 }
 
 const LOOP_PARAM_CANONICAL: ReadonlyMap<string, string> = new Map([
-  ['variable', 'variable'], ['variableName', 'variable'], ['itemName', 'variable'], ['as', 'variable'], ['alias', 'variable'], ['item', 'variable'],
-  ['list', 'list'], ['items', 'list'], ['collection', 'list'], ['path', 'list'], ['source', 'list'],
-  ['maxItems', 'limit'], ['limit', 'limit'],
+  ['variable', 'variable'], ['variableName', 'variable'], ['variable_name', 'variable'], ['itemName', 'variable'], ['item_name', 'variable'], ['as', 'variable'], ['alias', 'variable'], ['item', 'variable'],
+  ['list', 'list'], ['list_field', 'list'], ['listField', 'list'], ['items', 'list'], ['collection', 'list'], ['array', 'list'], ['path', 'list'], ['source', 'list'],
+  ['maxItems', 'limit'], ['max_items', 'limit'], ['limit', 'limit'],
 ]);
 const LOOP_CONTAINER_KEYS: ReadonlyArray<string> = [...PROP_CONTAINER_KEYS, 'data'];
 
@@ -1097,10 +1726,12 @@ function mergeLoopProps(step: RecordValue): { props: RecordValue; conflict: stri
 }
 
 const STRUCTURAL_ACTION_KEYS: ReadonlySet<string> = new Set([
-  'id', 'stepId', 'name', 'label', 'title', 'type', 'kind', 'action', 'actionId', 'action_id', 'operation',
+  'id', 'step_id', 'stepId', 'task_id', 'taskId', 'task_type', 'taskType', 'task_version', 'taskVersion',
+  'name', 'label', 'title', 'description', 'type', 'kind', 'action', 'actionId', 'action_id', 'operation',
   'properties', 'params', 'parameters', 'args', 'input', 'inputs', 'settings', 'fields', 'configuration', 'config',
-  'next', 'nextStepId', 'next_step_id', 'then', 'else', 'onTrue', 'onFalse', 'edges', 'steps', 'children',
-  'position', 'ui',
+  'config_field_values', 'configFieldValues',
+  'next', 'nextStepId', 'next_step_id', 'then', 'else', 'onTrue', 'onFalse', 'edges', 'links', 'steps', 'children',
+  'position', 'ui', 'ports', 'metadata', '__metadata',
 ]);
 
 function normalizeActionProps(step: RecordValue): RecordValue {
@@ -1176,6 +1807,306 @@ const SUGGESTED_TOOLS: Readonly<Record<string, string>> = {
   send_postmark_email: 'postmark_send_email',
 };
 
+const KNOWN_CONNECTOR_PREFIXES: ReadonlyArray<readonly [string, string]> = [
+  ['google_sheets_', 'google_sheets'],
+  ['loop_returns_', 'loop_returns'],
+  ['http_webhook_', 'http_webhook'],
+  ['shopify_', 'shopify'],
+  ['slack_', 'slack'],
+  ['resend_', 'resend'],
+  ['stripe_', 'stripe'],
+  ['gorgias_', 'gorgias'],
+  ['zendesk_', 'zendesk'],
+  ['klaviyo_', 'klaviyo'],
+  ['postmark_', 'postmark'],
+  ['linear_', 'linear'],
+  ['github_', 'github'],
+  ['hubspot_', 'hubspot'],
+  ['postgres_', 'postgres'],
+  ['airtable_', 'airtable'],
+  ['twilio_', 'twilio'],
+  ['intercom_', 'intercom'],
+  ['notion_', 'notion'],
+  ['jira_', 'jira'],
+  ['salesforce_', 'salesforce'],
+  ['shipstation_', 'shipstation'],
+  ['recharge_', 'recharge'],
+  ['attentive_', 'attentive'],
+  ['segment_', 'segment'],
+];
+
+const MANUAL_REVIEW_WARNING_CODES: ReadonlySet<string> = new Set([
+  'SHOPIFY_ADMIN_API_HTTP_FALLBACK',
+  'SHOPIFY_SECRET_STRIPPED',
+  'SHOPIFY_TRIGGER_APPROXIMATION',
+  'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+  'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
+]);
+
+const ACTIVATION_BLOCKING_MANUAL_REVIEW_CODES: ReadonlySet<string> = new Set([
+  'SHOPIFY_TRIGGER_APPROXIMATION',
+  'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+  'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
+]);
+
+const SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS: ReadonlySet<string> = new Set([
+  'shopMoney',
+  'shop_money',
+]);
+
+const SHOPIFY_PRESENTMENT_MONEY_SEGMENTS: ReadonlySet<string> = new Set([
+  'presentmentMoney',
+  'presentment_money',
+]);
+
+const SHOPIFY_PRESENTMENT_CURRENCY_SEGMENTS: ReadonlySet<string> = new Set([
+  'presentmentCurrencyCode',
+  'presentmentCurrency',
+  'presentment_currency',
+  'presentment_currency_code',
+]);
+
+const SHOPIFY_SHOP_MONEY_FIELD_SEGMENTS: ReadonlySet<string> = new Set([
+  'currency',
+  'currencyCode',
+  'currency_code',
+  'total_price',
+  'totalPrice',
+  'current_total_price',
+  'currentTotalPrice',
+  'subtotal_price',
+  'subtotalPrice',
+  'current_subtotal_price',
+  'currentSubtotalPrice',
+  'total_tax',
+  'totalTax',
+  'current_total_tax',
+  'currentTotalTax',
+  'total_discounts',
+  'totalDiscounts',
+  'current_total_discounts',
+  'currentTotalDiscounts',
+  'total_shipping_price',
+  'totalShippingPrice',
+  'total_outstanding',
+  'totalOutstanding',
+  'total_spent',
+  'totalSpent',
+  'original_total_price',
+  'originalTotalPrice',
+]);
+
+function extractLiquidCapturePaths(raw: unknown): string[][] {
+  if (typeof raw !== 'string' || (!raw.includes('{{') && !raw.includes('{%'))) return [];
+  const paths: string[][] = [];
+  const tagRe = /\{\{([\s\S]*?)\}\}|\{%([\s\S]*?)%\}/g;
+  for (const match of raw.matchAll(tagRe)) {
+    const body = (match[1] ?? match[2] ?? '')
+      .replace(/\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]/g, '.$1')
+      .replace(/'[^']*'|"[^"]*"/g, ' ')
+      .replace(/\|\s*[A-Za-z_][A-Za-z0-9_]*/g, ' ');
+    for (const token of body.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
+      paths.push(token[0].split('.'));
+    }
+  }
+  return paths;
+}
+
+function extractExprCapturePaths(translated: unknown): string[][] {
+  if (!isRecord(translated) || typeof translated.$expr !== 'string') return [];
+  const cleaned = translated.$expr
+    .replace(/'[^']*'|"[^"]*"/g, ' ')
+    .replace(/\b[A-Za-z_][A-Za-z0-9_]*\s*(?=\()/g, ' ');
+  const paths: string[][] = [];
+  for (const token of cleaned.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
+    paths.push(token[0].split('.'));
+  }
+  return paths;
+}
+
+function isExplicitPresentmentPath(segments: readonly string[]): boolean {
+  if (segments.length === 0) return false;
+  if (segments.some(seg => SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS.has(seg))) return false;
+  if (segments.some(seg => SHOPIFY_PRESENTMENT_MONEY_SEGMENTS.has(seg))) return true;
+  return SHOPIFY_PRESENTMENT_CURRENCY_SEGMENTS.has(segments[segments.length - 1]!);
+}
+
+function isShopMoneyPath(segments: readonly string[]): boolean {
+  if (segments.length === 0) return false;
+  if (segments.some(seg => SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS.has(seg))) return true;
+  if (isExplicitPresentmentPath(segments)) return false;
+  return SHOPIFY_SHOP_MONEY_FIELD_SEGMENTS.has(segments[segments.length - 1]!);
+}
+
+function capturePaymentNeedsShopCurrencyReview(
+  rawAmount: unknown,
+  rawCurrency: unknown,
+  translatedAmount: unknown,
+  translatedCurrency: unknown,
+): boolean {
+  const amountSupplied = translatedAmount !== undefined || (rawAmount !== undefined && rawAmount !== null);
+  const currencySupplied = translatedCurrency !== undefined || (rawCurrency !== undefined && rawCurrency !== null);
+  if (!amountSupplied && !currencySupplied) return false;
+
+  if (amountSupplied) {
+    const amountPaths = [...extractLiquidCapturePaths(rawAmount), ...extractExprCapturePaths(translatedAmount)];
+    if (amountPaths.some(isShopMoneyPath)) return true;
+  }
+
+  if (currencySupplied) {
+    const currencyPaths = [...extractLiquidCapturePaths(rawCurrency), ...extractExprCapturePaths(translatedCurrency)];
+    if (currencyPaths.some(isShopMoneyPath)) return true;
+    if (!currencyPaths.some(isExplicitPresentmentPath)) return true;
+  }
+
+  return false;
+}
+
+function normalizeToolDescriptor(desc: ShopifyToolDescriptorPin): ShopifyToolDescriptorPin {
+  if (desc.readOnly !== undefined || desc.idempotent !== undefined || desc.nonIdempotent !== undefined) {
+    return desc;
+  }
+  if (desc.sideEffects === 'none') {
+    return { ...desc, readOnly: true, idempotent: true };
+  }
+  if (desc.sideEffects === 'idempotent') {
+    return { ...desc, idempotent: true };
+  }
+  if (desc.sideEffects === 'non_idempotent') {
+    return { ...desc, nonIdempotent: true };
+  }
+  if (desc.annotations) {
+    if (desc.annotations.readOnlyHint === true) {
+      return { ...desc, readOnly: true, idempotent: true };
+    }
+    if (desc.annotations.idempotentHint === true && desc.annotations.destructiveHint !== true) {
+      return { ...desc, idempotent: true };
+    }
+    if (desc.annotations.idempotentHint === false || desc.annotations.destructiveHint === true) {
+      return { ...desc, nonIdempotent: true };
+    }
+  }
+  return desc;
+}
+
+function parsePositiveIntArg(value: unknown): unknown {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^[1-9]\d*$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed)) return parsed;
+    }
+  }
+  return value;
+}
+
+function adaptQueryArgsForSchema(toolArgs: RecordValue, desc: ShopifyToolDescriptorPin | undefined): RecordValue {
+  if (!desc || !isRecord(desc.inputSchema) || !isRecord(desc.inputSchema.properties)) return toolArgs;
+  const schemaProps = desc.inputSchema.properties;
+  const adapted: RecordValue = { ...toolArgs };
+  if (adapted.limit !== undefined && !Object.hasOwn(schemaProps, 'limit')) {
+    if (Object.hasOwn(schemaProps, 'first')) {
+      adapted.first = adapted.limit;
+      delete adapted.limit;
+    } else if (Object.hasOwn(schemaProps, 'max_items')) {
+      adapted.max_items = adapted.limit;
+      delete adapted.limit;
+    }
+  }
+  if (adapted.sort_by !== undefined && !Object.hasOwn(schemaProps, 'sort_by')) {
+    if (Object.hasOwn(schemaProps, 'sort_key')) {
+      adapted.sort_key = adapted.sort_by;
+      delete adapted.sort_by;
+    }
+  }
+  return adapted;
+}
+
+function safePlaceholderText(text: string, maxLen: number): string {
+  const trimmed = text.trim().slice(0, maxLen);
+  return scanRawSecrets(trimmed).length > 0 ? '[REDACTED]' : trimmed;
+}
+
+function sourceNodeTypeOf(rec: StepRec): string {
+  const raw = rec.raw;
+  const props = normalizeProps(raw);
+  const candidate = [
+    raw.task_id,
+    raw.taskId,
+    raw.action,
+    raw.actionId,
+    raw.handle,
+    raw.actionType,
+    props !== raw ? props.action : undefined,
+    raw.type,
+    raw.kind,
+    raw.stepType,
+    raw.nodeType,
+    raw.task_type,
+    raw.taskType,
+  ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  return safePlaceholderText(candidate ?? rec.kind, 160);
+}
+
+function buildMigrationPlaceholderNode(
+  id: string,
+  title: unknown,
+  sourceNodeType: string,
+  placeholderReason: string,
+  extraConfig?: RecordValue,
+): RecordValue {
+  const safeType = safePlaceholderText(sourceNodeType, 160);
+  const safeReason = safePlaceholderText(placeholderReason, 512);
+  const config: RecordValue = {
+    migrationPlaceholder: true,
+    placeholderReason: safeReason,
+    sourceNodeType: safeType,
+    ...(extraConfig ?? {}),
+  };
+  return {
+    id,
+    type: 'noop',
+    title,
+    migrationPlaceholder: true,
+    placeholderReason: safeReason,
+    sourceNodeType: safeType,
+    config,
+  };
+}
+
+function isMigrationPlaceholderNode(node: RecordValue): boolean {
+  if (node.type !== 'noop') return false;
+  if (node.migrationPlaceholder === true || node.placeholder === true) return true;
+  if (isRecord(node.config)) {
+    return node.config.migrationPlaceholder === true || node.config.placeholder === true;
+  }
+  return false;
+}
+
+function connectorAccountFromTool(toolName: string): string | null {
+  const trimmed = toolName.trim().toLowerCase();
+  if (!trimmed) return null;
+  for (const [prefix, account] of KNOWN_CONNECTOR_PREFIXES) {
+    if (trimmed.startsWith(prefix)) return account;
+  }
+  const underscore = trimmed.indexOf('_');
+  return underscore > 0 ? trimmed.slice(0, underscore) : trimmed;
+}
+
+function collectSecretRefs(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 32 || value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const entry of value) collectSecretRefs(entry, out, depth + 1);
+    return;
+  }
+  const rec = value as RecordValue;
+  if (typeof rec.$secretRef === 'string' && rec.$secretRef.trim().length > 0) {
+    out.add(rec.$secretRef.trim());
+  }
+  for (const child of Object.values(rec)) collectSecretRefs(child, out, depth + 1);
+}
+
 export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOptions = {}): ShopifyFlowImportResult {
   const envelope = unwrapEnvelope(parseInput(input));
   const warnings: ShopifyFlowImportWarning[] = [];
@@ -1184,6 +2115,23 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     importErrorFindings.push({ rule, severity: 'error', path, message });
     warnings.push({ ...(stepId ? { stepId } : {}), ...(nodeId ? { nodeId } : {}), code: rule, message });
   };
+  const placeholderStep = (
+    rec: StepRec,
+    placeholderReason: string,
+    opts: { readonly id?: string; readonly severed?: boolean; readonly extraConfig?: RecordValue } = {},
+  ): EmittedStep => {
+    const id = opts.id ?? rec.nodeId;
+    const node = buildMigrationPlaceholderNode(id, rec.title, sourceNodeTypeOf(rec), placeholderReason, opts.extraConfig);
+    return {
+      entry: id,
+      exit: id,
+      nodes: [node],
+      edges: [],
+      exitPort: 'out',
+      placeholder: true,
+      ...(opts.severed ? { severed: true } : {}),
+    };
+  };
   const liquidTranslations: LiquidTranslation[] = [];
   let translatedExpressions = 0;
   let strippedCredentials = 0;
@@ -1191,8 +2139,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   let mappedNodes = 0;
   let fallbackNodes = 0;
 
+  const metadata = isRecord(envelope.__metadata) ? envelope.__metadata : {};
   const sourceName =
-    [envelope.name, envelope.title].find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim().slice(0, 160) ??
+    [envelope.name, envelope.title, metadata.name, metadata.title].find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim().slice(0, 160) ??
     'Imported Shopify Flow';
   const title = options.title?.trim() ? options.title.trim().slice(0, 160) : sourceName;
   const slug = options.slug?.trim() ? toSafeSlug(options.slug.trim()) : toSafeSlug(sourceName);
@@ -1200,17 +2149,25 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const workflowSecretTag = `${slug.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 16)}_${sha256Hex(`${slug}\0${sourceName}\0${workflowIdentity}`).slice(0, 8)}`.replace(/^_+/, 'w');
   const connectProfileSlug =
     options.connectProfileSlug && /^[a-z][a-z0-9_-]{1,62}$/.test(options.connectProfileSlug) ? options.connectProfileSlug : 'default';
-  const descriptorList: ReadonlyArray<ShopifyToolDescriptorPin> = Array.isArray(options.toolDescriptors)
+  const explicitDescriptors: ReadonlyArray<ShopifyToolDescriptorPin> = Array.isArray(options.toolDescriptors)
     ? options.toolDescriptors
     : options.toolDescriptors instanceof Map
       ? [...options.toolDescriptors.values()]
-      : [];
-  const descriptors = new Map<string, ShopifyToolDescriptorPin>(
-    descriptorList.filter(desc => /^sha256:[0-9a-f]{64}$/.test(desc.schemaHash)).map(desc => [desc.name, desc]),
-  );
+      : isRecord(options.toolDescriptors)
+        ? Object.values(options.toolDescriptors as Record<string, ShopifyToolDescriptorPin>)
+        : [];
+  const descriptors = new Map<string, ShopifyToolDescriptorPin>();
+  if (options.useDefaultCommerceDescriptors === true) {
+    for (const desc of DEFAULT_COMMERCE_TOOL_DESCRIPTORS) descriptors.set(desc.name, desc);
+  }
+  for (const desc of explicitDescriptors) {
+    if (desc && typeof desc.name === 'string' && typeof desc.schemaHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(desc.schemaHash)) {
+      descriptors.set(desc.name, normalizeToolDescriptor(desc));
+    }
+  }
 
   const stepInputs = firstArray(envelope, 'steps', 'nodes', 'actions') ?? [];
-  const edgeInputs = firstArray(envelope, 'edges', 'transitions', 'connections') ?? [];
+  const edgeInputs = firstArray(envelope, 'edges', 'transitions', 'connections', 'links') ?? [];
   const triggerInput = isRecord(envelope.trigger) ? envelope.trigger : null;
   if (stepInputs.length === 0 && !triggerInput) {
     throw new Error('Shopify Flow document contains no trigger or steps.');
@@ -1249,7 +2206,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       return;
     }
     if (!isRecord(value)) return;
-    const id = [value.id, value.key, value.handle].find(isIdValue);
+    const id = [value.id, value.step_id, value.stepId, value.key, value.handle].find(isIdValue);
     if (id !== undefined) reservedIds.add(String(id));
     for (const field of ['body', 'steps', 'nodes', 'actions', 'then', 'thenSteps', 'onTrue', 'ifTrue', 'trueSteps', 'else', 'elseSteps', 'onFalse', 'ifFalse', 'falseSteps', 'otherwise']) {
       reserveExplicit(value[field], depth + 1);
@@ -1266,7 +2223,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const register = (raw: unknown, scope: string | null, chainable: boolean): StepRec | null => {
     if (!isRecord(raw)) return null;
     countStep();
-    const explicitId = [raw.id, raw.key, raw.handle].find(isIdValue);
+    const explicitId = [raw.id, raw.step_id, raw.stepId, raw.key, raw.handle].find(isIdValue);
     const nameId = explicitId === undefined ? [raw.name].find(isIdValue) : undefined;
     const rawId = explicitId ?? nameId;
     const baseId = rawId === undefined ? `step_${order.length + 1}` : String(rawId);
@@ -1374,20 +2331,31 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
 
   const collectEdge = (edge: unknown): void => {
     if (!isRecord(edge)) return;
-    const from = [edge.from, edge.source, edge.sourceId, edge.fromId, edge.src].find(v => typeof v === 'string' || typeof v === 'number');
-    const to = [edge.to, edge.target, edge.targetId, edge.toId, edge.dst].find(v => typeof v === 'string' || typeof v === 'number');
+    const from = [edge.from, edge.from_step_id, edge.fromStepId, edge.source, edge.sourceId, edge.fromId, edge.src].find(
+      v => typeof v === 'string' || typeof v === 'number',
+    );
+    const to = [edge.to, edge.to_step_id, edge.toStepId, edge.target, edge.targetId, edge.toId, edge.dst].find(
+      v => typeof v === 'string' || typeof v === 'number',
+    );
     if (from === undefined || to === undefined) return;
     noteRef(from);
     noteRef(to);
-    const label = [edge.port, edge.label, edge.branch, edge.handle, edge.condition, edge.when, edge.outcome].find(
+    const label = [edge.port, edge.from_port_id, edge.fromPortId, edge.label, edge.branch, edge.handle, edge.condition, edge.when, edge.outcome].find(
       v => typeof v === 'string' || typeof v === 'boolean',
     );
     const port = normalizePortLabel(label);
+    const loopPortKey = typeof label === 'string' ? label.trim().toLowerCase() : '';
+    const loopPort: 'body' | 'done' | undefined = ['do', 'foreach', 'for_each', 'loop', 'body', 'item'].includes(loopPortKey)
+      ? 'body'
+      : ['done', 'after', 'after_loop'].includes(loopPortKey)
+        ? 'done'
+        : undefined;
     rawEdges.push({
       from: String(from),
       to: String(to),
       port,
       explicit: true,
+      ...(loopPort !== undefined ? { loopPort } : {}),
       ...(label !== undefined && port === null ? { invalidLabel: String(label).slice(0, 64) } : {}),
     });
   };
@@ -1398,6 +2366,72 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (rec?.kind === 'TRIGGER') triggerSteps.push(rec);
   }
   for (const edge of edgeInputs) collectEdge(edge);
+
+  {
+    const flatLoops = order.filter(
+      rec => rec.kind === 'FOR_EACH' && rawEdges.some(edge => edge.from === rec.sourceId && edge.loopPort === 'body'),
+    );
+    if (flatLoops.length > 0) {
+      const bodySets = new Map<string, Set<string>>();
+      const entryLists = new Map<string, string[]>();
+      const outEdgesByFrom = new Map<string, RawEdge[]>();
+      for (const edge of rawEdges) {
+        const list = outEdgesByFrom.get(edge.from) ?? [];
+        list.push(edge);
+        outEdgesByFrom.set(edge.from, list);
+      }
+      for (const loop of flatLoops) {
+        const loopId = loop.sourceId;
+        const doneSeeds = (outEdgesByFrom.get(loopId) ?? []).filter(e => e.loopPort !== 'body').map(e => e.to);
+        const doneReach = new Set<string>();
+        const doneQueue = [...doneSeeds];
+        while (doneQueue.length > 0) {
+          const cur = doneQueue.pop()!;
+          if (doneReach.has(cur) || cur === loopId) continue;
+          doneReach.add(cur);
+          for (const e of outEdgesByFrom.get(cur) ?? []) doneQueue.push(e.to);
+        }
+        const entries = (outEdgesByFrom.get(loopId) ?? []).filter(e => e.loopPort === 'body').map(e => e.to);
+        entryLists.set(loopId, entries);
+        const bodySet = new Set<string>();
+        const queue = [...entries];
+        while (queue.length > 0) {
+          const cur = queue.pop()!;
+          if (bodySet.has(cur) || cur === loopId || doneReach.has(cur)) continue;
+          if (!steps.has(cur)) {
+            pendingMoves.push({ sourceId: cur, scope: loopId });
+            continue;
+          }
+          bodySet.add(cur);
+          for (const e of outEdgesByFrom.get(cur) ?? []) queue.push(e.to);
+        }
+        bodySets.set(loopId, bodySet);
+      }
+      for (const loop of flatLoops) {
+        const loopId = loop.sourceId;
+        const ownSet = bodySets.get(loopId)!;
+        const directMembers: string[] = [];
+        const entries = entryLists.get(loopId) ?? [];
+        const orderedCandidates = [...new Set([...entries, ...ownSet])];
+        for (const memberId of orderedCandidates) {
+          if (!ownSet.has(memberId)) continue;
+          const ownedByInner = flatLoops.some(
+            other => other.sourceId !== loopId && ownSet.has(other.sourceId) && (bodySets.get(other.sourceId)?.has(memberId) ?? false),
+          );
+          if (ownedByInner) continue;
+          pendingMoves.push({ sourceId: memberId, scope: loopId });
+          directMembers.push(memberId);
+        }
+        const existing = loopBodyOrder.get(loopId) ?? [];
+        loopBodyOrder.set(loopId, [...new Set([...existing, ...directMembers])]);
+      }
+      const flatLoopIds = new Set(flatLoops.map(loop => loop.sourceId));
+      replaceItems(
+        rawEdges,
+        rawEdges.filter(edge => !(flatLoopIds.has(edge.from) && edge.loopPort === 'body')),
+      );
+    }
+  }
 
   const ambiguousConditions = new Set<string>();
   const siblingKept: RawEdge[] = [];
@@ -1427,6 +2461,8 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (!triggerRaw) return null;
     const settings = isRecord(triggerRaw.settings) ? triggerRaw.settings : {};
     const candidates = [
+      triggerRaw.task_id,
+      triggerRaw.taskId,
       triggerRaw.topic,
       triggerRaw.event,
       triggerRaw.eventType,
@@ -1459,7 +2495,15 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const triggerIdentity = (raw: RecordValue): string => {
     const label = triggerLabelOf(raw);
     if (label === null) return 'unmapped';
-    if (!isScheduleLabel(label)) return `topic:${canonicalTopic(label)}`;
+    if (!isScheduleLabel(label)) {
+      const mapping = canonicalTopicMapping(label);
+      if (mapping === null) return 'unmapped';
+      if (mapping.fidelity === 'derived') {
+        const directKey = stripShopifyPrefix(label).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+        return `derived:${directKey}:${mapping.topic}`;
+      }
+      return `topic:${mapping.topic}`;
+    }
     return `schedule:${stableJson([raw.cron, raw.cronExpression, raw.schedule, raw.settings, raw.timezone, raw.timeZone])}`;
   };
   const allTriggerRecs = order.filter(rec => rec.kind === 'TRIGGER');
@@ -1626,20 +2670,21 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       triggerId,
     );
   } else if (isScheduleLabel(triggerLabel)) {
+    const triggerProps = normalizeProps(triggerRaw);
     const settings = isRecord(triggerRaw.settings) ? triggerRaw.settings : {};
-    const schedule = isRecord(triggerRaw.schedule) ? triggerRaw.schedule : settings;
-    const cronRaw = [triggerRaw.cron, triggerRaw.cronExpression, schedule.cron, schedule.cronExpression].find(
+    const schedule = isRecord(triggerRaw.schedule) ? triggerRaw.schedule : isRecord(triggerProps.schedule) ? triggerProps.schedule : { ...triggerProps, ...settings };
+    const cronRaw = [triggerRaw.cron, triggerRaw.cronExpression, triggerProps.cron, triggerProps.cronExpression, schedule.cron, schedule.cronExpression].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
-    const zoneRaw = [triggerRaw.timezone, triggerRaw.timeZone, schedule.timezone, schedule.timeZone].find(
+    const zoneRaw = [triggerRaw.timezone, triggerRaw.timeZone, triggerProps.timezone, triggerProps.timeZone, triggerProps.time_zone, schedule.timezone, schedule.timeZone, schedule.time_zone].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
     const zoneValid = zoneRaw === undefined || (zoneRaw.trim().length <= 64 && isValidIanaTimezone(zoneRaw));
     const scheduleEnvelopeSettings = isRecord(envelope.settings) ? envelope.settings : {};
     const inheritedZone = [scheduleEnvelopeSettings.timezone, envelope.timezone, envelope.timeZone, options.timezone].find(isValidIanaTimezone)?.trim();
     const invalidFields: string[] = [];
-    const scheduleField = (key: string, min: number, max: number, fallback: number): number => {
-      const raw = schedule[key];
+    const scheduleField = (key: string, min: number, max: number, fallback: number, altKey?: string): number => {
+      const raw = schedule[key] ?? (altKey !== undefined ? schedule[altKey] : undefined);
       if (raw === undefined || raw === null) return fallback;
       const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d{1,4}$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
       if (Number.isInteger(parsed) && parsed >= min && parsed <= max) return parsed;
@@ -1652,7 +2697,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       const frequency = typeof schedule.frequency === 'string' ? schedule.frequency.toLowerCase() : '';
       const hour = scheduleField('hour', 0, 23, 0);
       const minute = scheduleField('minute', 0, 59, 0);
-      const day = scheduleField('dayOfWeek', 0, 6, 1);
+      const day = scheduleField('dayOfWeek', 0, 6, 1, 'day_of_week');
       scheduleField('interval', 1, 1, 1);
       scheduleField('every', 1, 1, 1);
       if (invalidFields.length > 0) cron = null;
@@ -1697,8 +2742,33 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
     }
   } else {
-    triggerTopic = canonicalTopic(triggerLabel);
-    trigger = { id: triggerId, type: 'webhook', provider: 'shopify', topic: triggerTopic, eventTypes: [triggerTopic] };
+    const triggerMapping = canonicalTopicMapping(triggerLabel);
+    triggerTopic = triggerMapping?.topic ?? null;
+    if (triggerMapping?.fidelity === 'derived') {
+      const approximationReason =
+        triggerMapping.approximationReason ??
+        `Shopify Flow trigger "${safePlaceholderText(triggerLabel, 120)}" is an approximate substitution mapped to webhook topic "${triggerTopic}"; add an explicit guard condition before activating.`;
+      trigger = {
+        id: triggerId,
+        type: 'webhook',
+        provider: 'shopify',
+        topic: triggerTopic,
+        eventTypes: [triggerTopic],
+        manualReviewRequired: true,
+        triggerApproximation: true,
+        triggerFidelity: 'derived',
+        sourceTrigger: safePlaceholderText(triggerLabel, 160),
+        approximationReason: safePlaceholderText(approximationReason, 512),
+      };
+      warnings.push({
+        ...(triggerRec?.sourceId ? { stepId: triggerRec.sourceId } : {}),
+        nodeId: triggerId,
+        code: 'SHOPIFY_TRIGGER_APPROXIMATION',
+        message: approximationReason,
+      });
+    } else {
+      trigger = { id: triggerId, type: 'webhook', provider: 'shopify', topic: triggerTopic, eventTypes: [triggerTopic] };
+    }
     if (triggerTopic && !KNOWN_TOPICS.has(triggerTopic)) {
       warnings.push({
         stepId: triggerRec?.sourceId,
@@ -1758,8 +2828,48 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   };
 
   let stalePathProbe: Set<string> | null = null;
+  let unrefreshedFieldProbe: Map<string, { readonly field: string; readonly tool: string }> | null = null;
   const loopResourceKinds = new Map<string, string>();
   let outerLoopAliasProbe: Set<string> | null = null;
+  const refreshNodeIds = new Set<string>();
+  let activeRefreshTarget: { readonly nodeId: string; readonly tool: string; readonly markUsed: () => void } | null = null;
+
+  const actionKeyOfStep = (rec: StepRec): string => {
+    const props = normalizeActionProps(rec.raw);
+    const label = [rec.raw.task_id, rec.raw.taskId, rec.raw.action, rec.raw.actionId, rec.raw.handle, rec.raw.actionType, rec.raw.app, props.action, rec.raw.name].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    return label ? normalizeActionKey(label) : '';
+  };
+
+  const ACTION_ALIAS_KEYS: Readonly<Record<string, string>> = {
+    runCode: 'run_code',
+    run_code: 'run_code',
+    getOrderData: 'get_order_data',
+    get_order_data: 'get_order_data',
+    getCustomerData: 'get_customer_data',
+    get_customer_data: 'get_customer_data',
+    getProductData: 'get_product_data',
+    get_product_data: 'get_product_data',
+    getInventoryData: 'get_inventory_data',
+    get_inventory_data: 'get_inventory_data',
+    holdFulfillmentOrder: 'hold_fulfillment_order',
+    hold_fulfillment_order: 'hold_fulfillment_order',
+  };
+
+  const resolveActionAliasStep = (root: string, scope: string | null): StepRec | null => {
+    const direct = steps.get(root);
+    if (direct?.kind === 'ACTION' && !RESERVED_RESOURCE_ROOTS.has(root) && (direct.scope === scope || direct.scope === null || ancestorScopes(scope).includes(direct.scope))) {
+      return direct;
+    }
+    const targetActionKey = own(ACTION_ALIAS_KEYS, root);
+    if (targetActionKey === undefined) return null;
+    const allowedScopes = new Set<string | null>([scope, null, ...ancestorScopes(scope)]);
+    const matches = order.filter(
+      rec => rec.kind === 'ACTION' && allowedScopes.has(rec.scope) && actionKeyOfStep(rec) === targetActionKey,
+    );
+    return matches.length === 1 ? matches[0]! : null;
+  };
 
   const translatePath = (raw: string, scope: string | null): string | null => {
     const cleaned = raw
@@ -1781,6 +2891,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       const outerLoop = steps.get(outerId);
       if (outerLoop?.kind === 'FOR_EACH') enclosingLoopAliases.add(loopVariableOf(outerLoop));
     }
+    const actionTarget = resolveActionAliasStep(root, scope);
     if (loop && loopVariableOf(loop) !== root && enclosingLoopAliases.has(root)) {
       outerLoopAliasProbe?.add(root);
       return 'loop.item';
@@ -1789,20 +2900,22 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       const restRest = isWebhookTrigger ? toRestPath(rest) : rest;
       if (restRest === null) return null;
       path = ['loop', 'item', ...restRest].join('.');
+    } else if (actionTarget !== null) {
+      const normalizedRest =
+        actionKeyOfStep(actionTarget) === 'hold_fulfillment_order' &&
+        ((rest.length === 1 && rest[0] === 'holdId') ||
+          (rest.length === 2 && (rest[0] === 'fulfillmentHold' || rest[0] === 'fulfillment_hold') && rest[1] === 'id'))
+          ? ['hold_id']
+          : rest;
+      path = ['steps', actionTarget.nodeId, 'output', ...normalizedRest].join('.');
     } else if (isWebhookTrigger && root === 'order' && rest.length === 1 && rest[0] === 'id' && (family === 'fulfillment' || family === 'refund' || family === 'draftOrder')) {
       path = 'trigger.payload.order_id';
     } else if (isWebhookTrigger && family !== null && (own(FAMILY_ROOTS, family))?.includes(root) === true) {
       const mappedRest = toRestPath(rest);
       if (mappedRest === null) return null;
       path = ['trigger', 'payload', ...mappedRest].join('.');
-    } else if (steps.get(root)?.kind === 'ACTION' && steps.get(root)!.scope === scope && !RESERVED_RESOURCE_ROOTS.has(root)) {
-      path = ['steps', steps.get(root)!.nodeId, 'output', ...rest].join('.');
     } else if (!isWebhookTrigger) {
       return null;
-    } else if (family !== null && (own(FAMILY_ROOTS, family))?.includes(root) === true) {
-      const mappedRest = toRestPath(rest);
-      if (mappedRest === null) return null;
-      path = ['trigger', 'payload', ...mappedRest].join('.');
     } else {
       const mappedAll = toRestPath(segments);
       if (mappedAll === null) return null;
@@ -1810,7 +2923,26 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     }
     if (!isValidKernelPath(path)) return null;
     translatedExpressions += 1;
-    if (stalePathProbe !== null && isMutablePayloadPath(path, loop ? loopResourceKinds.get(loop.sourceId) : undefined)) stalePathProbe.add(path);
+    if (stalePathProbe !== null && isMutablePayloadPath(path, loop ? loopResourceKinds.get(loop.sourceId) : undefined)) {
+      if (activeRefreshTarget !== null && (path === 'trigger.payload' || path.startsWith('trigger.payload.'))) {
+        const allowedFields = own(SHOPIFY_REFRESHED_RESOURCE_FIELDS, activeRefreshTarget.tool);
+        if (path === 'trigger.payload') {
+          activeRefreshTarget.markUsed();
+          path = `steps.${activeRefreshTarget.nodeId}.output`;
+        } else {
+          const relPath = path.slice('trigger.payload.'.length);
+          const topField = relPath.split('.')[0]!;
+          if (allowedFields !== undefined && !allowedFields.has(topField)) {
+            unrefreshedFieldProbe?.set(path, { field: topField, tool: activeRefreshTarget.tool });
+          } else {
+            activeRefreshTarget.markUsed();
+            path = `steps.${activeRefreshTarget.nodeId}.output.${relPath}`;
+          }
+        }
+      } else {
+        stalePathProbe.add(path);
+      }
+    }
     return path;
   };
 
@@ -1823,7 +2955,12 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     for (const match of matches) {
       const index = match.index ?? 0;
       if (index > cursor) parts.push(quoteLiteral(raw.slice(cursor, index)));
-      const path = translatePath(match[1] ?? '', scope);
+      const inner = (match[1] ?? '').trim();
+      const innerSegments = inner.replace(/\[['"]([^'"]+)['"]\]/g, '.$1').split('.').filter(Boolean);
+      if (innerSegments.length > 1 && innerSegments.slice(1).some(seg => seg === 'size' || seg === 'first' || seg === 'last')) {
+        return null;
+      }
+      const path = translatePath(inner, scope);
       if (path === null) return null;
       parts.push(path);
       cursor = index + match[0].length;
@@ -1849,19 +2986,20 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const countAfter = translatedExpressions;
     translatedExpressions = countBefore;
     const nowPath = trigger.type === 'webhook' ? 'trigger.receivedAt' : trigger.type === 'schedule' ? 'trigger.scheduledAt' : null;
+    const isCommaTagPath = (resolved: string): boolean => {
+      if (/^trigger\.payload\.(?:.*\.)?tags$/.test(resolved)) return true;
+      const segs = resolved.split('.');
+      return segs[0] === 'steps' && segs[2] === 'output' && refreshNodeIds.has(segs[1]!) && segs.at(-1) === 'tags';
+    };
     const translated = translateLiquidTemplate(raw, {
       resolvePath: path => {
         const resolved = translatePath(path, scope);
-        return resolved !== null && /^trigger\.payload\.(?:.*\.)?tags$/.test(resolved) ? { path: resolved, commaSeparatedList: true } : resolved;
+        return resolved !== null && isCommaTagPath(resolved) ? { path: resolved, commaSeparatedList: true } : resolved;
       },
       nowPath: stalePathProbe === null ? nowPath : null,
+      normalizePropertyPath: segments => (isWebhookTrigger ? toRestPath(segments) : segments),
     });
     const translation = translated.liquidTranslations[0]!;
-    if (translated.mode === 'quickjs' && scope !== null) {
-      translatedExpressions = countAfter;
-      liquid.translations.set(raw, { source: translation.source, targetKind: 'unsupported', warnings: ['Liquid filters inside a for_each step are not translated'] });
-      return null;
-    }
     liquid.translations.set(raw, translation);
     if (translated.mode === 'unsupported') {
       translatedExpressions = countAfter;
@@ -1935,10 +3073,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const filterFailClosed: RecordValue = { op: 'exists', path: 'trigger', value: false };
 
   const buildLeaf = (leaf: RecordValue, scope: string | null, reasons: string[], context: ConditionContext): RecordValue | null => {
-    const fieldRaw = [leaf.field, leaf.path, leaf.left, leaf.leftOperand, leaf.property, leaf.variable, leaf.subject].find(
+    const lhsUnwrapped = isRecord(leaf.lhs) ? (leaf.lhs.value ?? leaf.lhs.path ?? leaf.lhs.field ?? leaf.lhs.variable) : leaf.lhs;
+    const fieldRaw = [leaf.field, leaf.path, leaf.left, leaf.leftOperand, lhsUnwrapped, leaf.property, leaf.variable, leaf.subject].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
-    const opRaw = [leaf.operator, leaf.comparator, leaf.op, leaf.condition, leaf.comparison, leaf.type].find(
+    const opRaw = [leaf.operator, leaf.comparator, leaf.op, leaf.condition, leaf.comparison, leaf.operation, leaf.type].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
     if (!fieldRaw || !opRaw) {
@@ -1951,12 +3090,26 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       return null;
     }
     const op = normalizeOperator(opRaw);
-    const valueRaw = leaf.value ?? leaf.right ?? leaf.rightOperand ?? leaf.operand ?? leaf.values;
+    const rhsUnwrapped = isRecord(leaf.rhs) && Object.hasOwn(leaf.rhs, 'value') ? leaf.rhs.value : leaf.rhs;
+    const valueRaw = leaf.value ?? leaf.right ?? leaf.rightOperand ?? rhsUnwrapped ?? leaf.operand ?? leaf.values;
     const segments = path.split('.');
     const lastSegment = segments[segments.length - 1]!;
-    const inPayload = path.startsWith('trigger.payload.') || path.startsWith('loop.item.');
+    const isRefreshedOutput = segments[0] === 'steps' && segments[2] === 'output' && refreshNodeIds.has(segments[1]!);
+    const inPayload = path.startsWith('trigger.payload.') || path.startsWith('loop.item.') || isRefreshedOutput;
     const enumTable = inPayload ? own(REST_STATUS_ENUMS, lastSegment) : undefined;
-    const enumValue = (raw: unknown): unknown => (typeof raw === 'string' && enumTable !== undefined && Object.hasOwn(enumTable, raw) ? enumTable[raw] : raw);
+    const enumValue = (raw: unknown): unknown => {
+      if (typeof raw !== 'string' || enumTable === undefined) return raw;
+      const key = raw.trim().toUpperCase();
+      return Object.hasOwn(enumTable, key) ? enumTable[key] : raw;
+    };
+    const presenceGuard = (): RecordValue => {
+      let key = context.presence.get(path);
+      if (key === undefined) {
+        key = context.presenceId(context.presence.size);
+        context.presence.set(path, key);
+      }
+      return { op: 'eq', path: `steps.${key}.output.present`, value: true };
+    };
     const emptyNode = (): RecordValue => ({
       op: 'or',
       children: [
@@ -1965,8 +3118,8 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         { op: 'none', path, where: { op: 'or', children: [{ op: 'exists', path: 'id', value: true }, { op: 'exists', path: 'id', value: false }] } },
       ],
     });
-    if (['isempty', 'empty', 'isblank', 'isnotset'].includes(op)) return emptyNode();
-    if (['isnotempty', 'notempty', 'isnotblank', 'isset'].includes(op)) return { op: 'not', child: emptyNode() };
+    if (['isempty', 'empty', 'isblank', 'isnotset', 'doesnotexist'].includes(op)) return emptyNode();
+    if (['isnotempty', 'notempty', 'isnotblank', 'isset', 'exists'].includes(op)) return { op: 'not', child: emptyNode() };
     if (typeof valueRaw === 'string' && /\{\{|\{%/.test(valueRaw)) {
       context.dynamicValues.push(valueRaw);
       reasons.push(`comparison against dynamic value "${valueRaw}" for operator "${opRaw}"`);
@@ -1982,6 +3135,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         const tail = list.replace(/[{}\s]/g, '').split('.').pop() ?? '';
         const snake = tail.replace(/[A-Z]/g, ch => `_${ch.toLowerCase()}`);
         return own(LOOP_ITEM_GID_TYPES, snake) ?? null;
+      }
+      if (isRefreshedOutput && lastSegment === 'id' && segments.length === 4) {
+        return own(GID_RESOURCE_TYPES, (triggerTopic ?? '').split('/')[0] ?? '') ?? null;
       }
       return expectedGidType(segments, triggerTopic);
     };
@@ -2021,8 +3177,42 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       }
       const listValues = valueRaw.map(enumValue);
       if (listValues.includes(null)) {
-        reasons.push(`operator "${opRaw}" cannot match an unfulfilled status because the REST payload delivers it as null`);
-        return null;
+        if (lastSegment !== 'fulfillment_status') {
+          reasons.push(`operator "${opRaw}" cannot match a null status value`);
+          return null;
+        }
+        const seenValues = new Set<string>();
+        const nonNullValues: unknown[] = [];
+        for (const entry of listValues) {
+          const normalized = entry === null ? 'unfulfilled' : entry;
+          const dedupeKey = `${typeof normalized}:${String(normalized)}`;
+          if (seenValues.has(dedupeKey)) continue;
+          seenValues.add(dedupeKey);
+          nonNullValues.push(normalized);
+        }
+        const guard = presenceGuard();
+        const isNotList = op.includes('not');
+        if (isNotList) {
+          const notInCore: RecordValue =
+            nonNullValues.length === 1
+              ? { op: 'neq', path, value: nonNullValues[0] }
+              : choiceNode('not_in', path, nonNullValues);
+          const core: RecordValue = { op: 'and', children: [notInCore, { op: 'neq', path, value: null }] };
+          const node: RecordValue = { ...core };
+          context.guarded.set(node, { guards: [guard], core });
+          return node;
+        }
+        const inCore: RecordValue =
+          nonNullValues.length === 1
+            ? { op: 'eq', path, value: nonNullValues[0] }
+            : choiceNode('in', path, nonNullValues);
+        const core: RecordValue = { op: 'or', children: [inCore, { op: 'eq', path, value: null }] };
+        const node: RecordValue = {
+          op: 'or',
+          children: [inCore, { op: 'and', children: [guard, { op: 'eq', path, value: null }] }],
+        };
+        context.guarded.set(node, { guards: [guard], core });
+        return node;
       }
       if (isIdField) {
         const idType = gidType();
@@ -2071,16 +3261,37 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if ((isEqual || isNotEqual) && enumTable !== undefined && typeof valueRaw === 'string') {
       const mapped = enumValue(valueRaw);
       if (mapped !== null) return { op: isEqual ? 'eq' : 'neq', path, value: mapped };
-      let key = context.presence.get(path);
-      if (key === undefined) {
-        key = context.presenceId(context.presence.size);
-        context.presence.set(path, key);
+      const guard = presenceGuard();
+      if (lastSegment === 'fulfillment_status') {
+        if (isNotEqual) {
+          const core: RecordValue = {
+            op: 'and',
+            children: [
+              { op: 'neq', path, value: 'unfulfilled' },
+              { op: 'neq', path, value: null },
+            ],
+          };
+          const node: RecordValue = { ...core };
+          context.guarded.set(node, { guards: [guard], core });
+          return node;
+        }
+        const core: RecordValue = {
+          op: 'or',
+          children: [
+            { op: 'eq', path, value: 'unfulfilled' },
+            { op: 'eq', path, value: null },
+          ],
+        };
+        const node: RecordValue = {
+          op: 'or',
+          children: [
+            { op: 'eq', path, value: 'unfulfilled' },
+            { op: 'and', children: [guard, { op: 'eq', path, value: null }] },
+          ],
+        };
+        context.guarded.set(node, { guards: [guard], core });
+        return node;
       }
-      warnings.push({
-        code: 'SHOPIFY_NULL_STATUS_PRESENCE_CHECKED',
-        message: `Status check "${fieldRaw}" ${isEqual ? 'equal to' : 'not equal to'} "${valueRaw}" matches the REST null value only when the field is present in the payload; a missing field fails closed.`,
-      });
-      const guard: RecordValue = { op: 'eq', path: `steps.${key}.output.present`, value: true };
       const core: RecordValue = { op: isEqual ? 'eq' : 'neq', path, value: null };
       const node: RecordValue = { op: 'and', children: [guard, core] };
       context.guarded.set(node, { guards: [guard], core });
@@ -2140,7 +3351,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       return { op: 'not', child: isTags ? tagMembership(valueRaw) : { op: 'contains', path, value: valueRaw } };
     }
     if (['startswith', 'beginswith'].includes(op) && typeof valueRaw === 'string') return { op: 'starts_with', path, value: valueRaw };
+    if (['doesnotstartwith', 'doesnotstartswith', 'notstartswith'].includes(op) && typeof valueRaw === 'string') return { op: 'not', child: { op: 'starts_with', path, value: valueRaw } };
     if (['endswith'].includes(op) && typeof valueRaw === 'string') return { op: 'ends_with', path, value: valueRaw };
+    if (['doesnotendwith', 'doesnotendswith', 'notendswith'].includes(op) && typeof valueRaw === 'string') return { op: 'not', child: { op: 'ends_with', path, value: valueRaw } };
     reasons.push(`operator "${opRaw}" is not supported for the provided value`);
     return null;
   };
@@ -2155,6 +3368,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (!isRecord(node)) {
       reasons.push('condition is not an object');
       return null;
+    }
+    if (Array.isArray(node.and)) return buildCondition({ combinator: 'AND', conditions: node.and }, scope, reasons, budget);
+    if (Array.isArray(node.or)) return buildCondition({ combinator: 'OR', conditions: node.or }, scope, reasons, budget);
+    if (node.not !== undefined && (Array.isArray(node.not) || isRecord(node.not))) {
+      return buildCondition({ combinator: 'NOT', conditions: Array.isArray(node.not) ? node.not : [node.not] }, scope, reasons, budget);
     }
     const children = firstArray(node, ...CONDITION_CHILD_KEYS);
     if (children === null) return buildLeaf(node, scope, reasons, budget);
@@ -2188,7 +3406,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         const info = budget.guarded.get(value);
         if (info) {
           for (const guard of info.guards) if (!guards.some(existing => existing.path === guard.path)) guards.push(guard);
-          return stripGuards(info.core);
+          return info.core === value ? value : stripGuards(info.core);
         }
         if (Array.isArray(value.children)) return { ...value, children: value.children.map(child => stripGuards(child as RecordValue)) };
         if (isRecord(value.child)) return { ...value, child: stripGuards(value.child) };
@@ -2233,30 +3451,76 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
 
   const defaultResourceId = (resource: ActionSpec['resource']): string | null => {
     if (resource === 'order') {
-      if (family === 'order') return 'trigger.payload.id';
+      if (family === 'order') return CANONICAL_PAYLOAD_ID_EXPR;
       if (family === 'fulfillment' || family === 'refund' || family === 'draftOrder') return 'trigger.payload.order_id';
       return null;
     }
     if (resource === 'customer') {
-      if (family === 'customer') return 'trigger.payload.id';
-      if (family === 'order' || family === 'draftOrder') return 'trigger.payload.customer.id';
+      if (family === 'customer') return CANONICAL_PAYLOAD_ID_EXPR;
+      if (family === 'order' || family === 'draftOrder') return CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR;
       return null;
     }
-    if (resource === 'product') return family === 'product' ? 'trigger.payload.id' : null;
-    if (resource === 'fulfillment_order') return family === 'fulfillmentOrder' ? 'trigger.payload.id' : null;
+    if (resource === 'product') return family === 'product' ? CANONICAL_PAYLOAD_ID_EXPR : null;
+    if (resource === 'fulfillment_order') return family === 'fulfillmentOrder' ? CANONICAL_PAYLOAD_ID_EXPR : null;
     return null;
   };
 
   const stringifyId = (value: unknown): unknown => {
     if (!isRecord(value) || typeof value.$expr !== 'string') return value;
     const expr = value.$expr;
+    if (expr === 'trigger.payload.id' || expr === 'str(trigger.payload.id)') {
+      return { $expr: CANONICAL_PAYLOAD_ID_EXPR };
+    }
+    if (expr === 'trigger.payload.customer.id' || expr === 'str(trigger.payload.customer.id)') {
+      return { $expr: CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR };
+    }
     if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(expr)) return value;
     const last = expr.split('.').pop()!;
+    if (last === 'admin_graphql_api_id') return value;
     return last === 'id' || last.endsWith('_id') ? { $expr: `str(${expr})` } : value;
   };
 
   const asStringExpr = (value: unknown): unknown =>
-    isRecord(value) && typeof value.$expr === 'string' && !/^(?:concat|str)\(/.test(value.$expr) ? { $expr: `str(${value.$expr})` } : value;
+    isRecord(value) &&
+    typeof value.$expr === 'string' &&
+    !/^(?:concat|str)\(/.test(value.$expr) &&
+    value.$expr !== CANONICAL_PAYLOAD_ID_EXPR &&
+    value.$expr !== CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR
+      ? { $expr: `str(${value.$expr})` }
+      : value;
+
+  const metafieldOwnerId = (
+    gidType: 'Order' | 'Customer' | 'Product' | 'Shop' | 'Company',
+    rawId: unknown,
+  ): unknown => {
+    if (rawId === undefined || rawId === null) return undefined;
+    if (typeof rawId === 'number' && Number.isFinite(rawId)) return `gid://shopify/${gidType}/${String(rawId)}`;
+    if (typeof rawId === 'string') {
+      const trimmed = rawId.trim();
+      if (!trimmed) return undefined;
+      return trimmed.startsWith('gid://shopify/') ? trimmed : `gid://shopify/${gidType}/${trimmed}`;
+    }
+    if (isRecord(rawId) && typeof rawId.$expr === 'string') {
+      const expr = rawId.$expr;
+      if (expr === CANONICAL_PAYLOAD_ID_EXPR) {
+        return {
+          $expr: `coalesce(trigger.payload.admin_graphql_api_id, concat('gid://shopify/${gidType}/', str(trigger.payload.id)))`,
+        };
+      }
+      if (expr === CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR) {
+        return {
+          $expr: `coalesce(trigger.payload.customer.admin_graphql_api_id, concat('gid://shopify/${gidType}/', str(trigger.payload.customer.id)))`,
+        };
+      }
+      if (expr.includes('gid://shopify/') || expr.includes('admin_graphql_api_id')) return rawId;
+      if (/^(?:str\()?(?:trigger\.payload\.(?:id|order_id|customer\.id)|steps\.[A-Za-z0-9_]+\.output\.id)\)?$/.test(expr)) {
+        const strExpr = expr.startsWith('str(') ? expr : `str(${expr})`;
+        return { $expr: `concat('gid://shopify/${gidType}/', ${strExpr})` };
+      }
+      return rawId;
+    }
+    return rawId;
+  };
 
   const tagsOf = (value: unknown, scope: string | null, isSafe: (translated: unknown) => boolean): unknown[] | null | 'too_large' | 'secret' => {
     const list = Array.isArray(value)
@@ -2338,6 +3602,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       tool: 'shopify_release_fulfillment_order_hold',
       sideEffects: 'idempotent',
       resource: 'fulfillment_order',
+      aliases: [
+        ['holdId', 'hold_id', 'fulfillmentHoldId', 'fulfillment_hold_id', 'fulfillmentOrderHoldId', 'fulfillment_order_hold_id'],
+        ['holdIds', 'hold_ids', 'fulfillmentHoldIds', 'fulfillment_hold_ids', 'fulfillmentOrderHoldIds', 'fulfillment_order_hold_ids'],
+        ['releaseAll', 'release_all'],
+      ],
       build: (_r, id) => ({ fulfillment_order_id: id }),
     },
     cancel_order: {
@@ -2356,7 +3625,241 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       tool: 'shopify_create_draft_order',
       sideEffects: 'non_idempotent',
       resource: 'none',
-      build: r => ({ email: r.text('email', 'email'), note: r.text('note', 'note'), tags: r.optionalTags('tags') }),
+      aliases: [
+        ['lineItems', 'line_items', 'lineItem', 'items'],
+        ['customerId', 'customer_id'],
+        ['shippingAddress', 'shipping_address'],
+        ['appliedDiscount', 'applied_discount', 'discount', 'discounts'],
+        ['customAttributes', 'custom_attributes'],
+      ],
+      build: r => {
+        const out: RecordValue = {
+          email: r.text('email', 'email'),
+          note: r.text('note', 'note'),
+          tags: r.optionalTags('tags'),
+        };
+        const explicitCustomerId = r.text('customer id', 'customerId', 'customer_id');
+        if (explicitCustomerId !== undefined) {
+          out.customer_id =
+            typeof explicitCustomerId === 'number'
+              ? String(explicitCustomerId)
+              : asStringExpr(stringifyId(explicitCustomerId));
+        }
+        const rawCustomer = r.get('customer');
+        if (rawCustomer !== undefined && rawCustomer !== null) {
+          if (typeof rawCustomer === 'string' || typeof rawCustomer === 'number') {
+            const customerText = r.text('customer id', 'customer');
+            if (out.customer_id === undefined && customerText !== undefined) {
+              out.customer_id =
+                typeof customerText === 'number' ? String(customerText) : asStringExpr(stringifyId(customerText));
+            }
+          } else {
+            const customerObj = r.structured('customer', 'customer');
+            if (isRecord(customerObj)) {
+              if (out.customer_id === undefined && customerObj.id !== undefined && customerObj.id !== null) {
+                out.customer_id =
+                  typeof customerObj.id === 'number'
+                    ? String(customerObj.id)
+                    : asStringExpr(stringifyId(customerObj.id));
+              }
+              if (out.email === undefined && customerObj.email !== undefined && customerObj.email !== null) {
+                out.email = asStringExpr(customerObj.email);
+              }
+            }
+          }
+        }
+        const lineItems = r.structured('line_items', 'lineItems', 'line_items', 'lineItem', 'items');
+        if (lineItems !== undefined) out.line_items = normalizeDraftOrderLineItems(lineItems, value => asStringExpr(stringifyId(value)));
+        const shippingAddress = r.structured('shipping_address', 'shippingAddress', 'shipping_address');
+        if (shippingAddress !== undefined) out.shipping_address = normalizeDraftOrderAddress(shippingAddress);
+        const appliedDiscount = r.structured('applied_discount', 'appliedDiscount', 'applied_discount', 'discount', 'discounts');
+        if (appliedDiscount !== undefined) out.applied_discount = normalizeDraftOrderDiscount(appliedDiscount);
+        const customAttributes = r.structured('custom_attributes', 'customAttributes', 'custom_attributes');
+        if (customAttributes !== undefined) out.custom_attributes = normalizeDraftOrderCustomAttributes(customAttributes);
+        return out;
+      },
+    },
+    archive_order: {
+      tool: 'shopify_archive_order',
+      sideEffects: 'idempotent',
+      resource: 'order',
+      build: (_r, id) => ({ order_id: id }),
+    },
+    capture_payment: {
+      tool: 'shopify_capture_payment',
+      sideEffects: 'non_idempotent',
+      resource: 'order',
+      aliases: [['currency', 'currencyCode', 'currency_code']],
+      build: (r, id) => ({
+        order_id: id,
+        amount: r.text('amount', 'amount'),
+        currency: r.text('currency', 'currency', 'currencyCode', 'currency_code'),
+      }),
+    },
+    add_order_line_item: {
+      tool: 'shopify_add_order_line_item',
+      sideEffects: 'non_idempotent',
+      resource: 'order',
+      aliases: [['variantId', 'variant_id'], ['quantity', 'qty'], ['allowDuplicates', 'allow_duplicates']],
+      build: (r, id) => ({
+        order_id: id,
+        variant_id: r.required('variant id', 'variantId', 'variant_id'),
+        quantity: parsePositiveIntArg(r.structured('quantity', 'quantity', 'qty') ?? 1),
+        allow_duplicates: r.get('allowDuplicates', 'allow_duplicates'),
+      }),
+    },
+    publish_product: {
+      tool: 'shopify_publish_product',
+      sideEffects: 'idempotent',
+      resource: 'product',
+      aliases: [['publicationId', 'publication_id', 'channel', 'channelId']],
+      build: (r, id) => ({
+        product_id: id,
+        publication_id: r.text('publication id', 'publicationId', 'publication_id', 'channel', 'channelId'),
+      }),
+    },
+    hide_product: {
+      tool: 'shopify_hide_product',
+      sideEffects: 'idempotent',
+      resource: 'product',
+      aliases: [['publicationId', 'publication_id', 'channel', 'channelId']],
+      build: (r, id) => ({
+        product_id: id,
+        publication_id: r.text('publication id', 'publicationId', 'publication_id', 'channel', 'channelId'),
+      }),
+    },
+    update_order_metafield: {
+      tool: 'shopify_set_metafield',
+      sideEffects: 'idempotent',
+      resource: 'order',
+      aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
+      build: (r, id) => ({
+        owner_id: metafieldOwnerId('Order', id),
+        namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
+        key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
+        type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
+        value: r.required('value', 'value', 'metafield_value', 'metafieldValue'),
+      }),
+    },
+    update_customer_metafield: {
+      tool: 'shopify_set_metafield',
+      sideEffects: 'idempotent',
+      resource: 'customer',
+      aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
+      build: (r, id) => ({
+        owner_id: metafieldOwnerId('Customer', id),
+        namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
+        key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
+        type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
+        value: r.required('value', 'value', 'metafield_value', 'metafieldValue'),
+      }),
+    },
+    update_product_metafield: {
+      tool: 'shopify_set_metafield',
+      sideEffects: 'idempotent',
+      resource: 'product',
+      aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
+      build: (r, id) => ({
+        owner_id: metafieldOwnerId('Product', id),
+        namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
+        key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
+        type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
+        value: r.required('value', 'value', 'metafield_value', 'metafieldValue'),
+      }),
+    },
+    update_shop_metafield: {
+      tool: 'shopify_set_metafield',
+      sideEffects: 'idempotent',
+      resource: 'none',
+      aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
+      build: r => ({
+        owner_id: metafieldOwnerId('Shop', r.text('shop id', 'shopId', 'shop_id', 'ownerId', 'owner_id')) ?? 'gid://shopify/Shop/current',
+        namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
+        key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
+        type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
+        value: r.required('value', 'value', 'metafield_value', 'metafieldValue'),
+      }),
+    },
+    update_company_metafield: {
+      tool: 'shopify_set_metafield',
+      sideEffects: 'idempotent',
+      resource: 'none',
+      aliases: [['namespace', 'metafield_namespace', 'metafieldNamespace'], ['key', 'metafield_key', 'metafieldKey'], ['value', 'metafield_value', 'metafieldValue'], ['type', 'value_type', 'valueType', 'metafield_type', 'metafieldType']],
+      build: r => ({
+        owner_id: metafieldOwnerId('Company', r.required('company id', 'companyId', 'company_id', 'ownerId', 'owner_id')),
+        namespace: r.required('namespace', 'namespace', 'metafield_namespace', 'metafieldNamespace'),
+        key: r.required('key', 'key', 'metafield_key', 'metafieldKey'),
+        type: r.text('metafield type', 'type', 'value_type', 'valueType', 'metafield_type', 'metafieldType') ?? 'single_line_text_field',
+        value: r.required('value', 'value', 'metafield_value', 'metafieldValue'),
+      }),
+    },
+    get_order_data: {
+      tool: 'shopify_get_order_data',
+      nodeType: 'query',
+      sideEffects: 'none',
+      resource: 'none',
+      aliases: [
+        ['query', 'filter', 'search'],
+        ['limit', 'first', 'max_items', 'maxItems', 'max_root_records'],
+        ['sort_by', 'sortBy', 'sort_key', 'sortKey'],
+      ],
+      build: r => ({
+        query: r.text('query', 'query', 'filter', 'search'),
+        limit: parsePositiveIntArg(r.structured('limit', 'limit', 'first', 'max_items', 'maxItems', 'max_root_records')),
+        sort_by: r.text('sort by', 'sort_by', 'sortBy', 'sort_key', 'sortKey'),
+        reverse: r.get('reverse'),
+      }),
+    },
+    get_customer_data: {
+      tool: 'shopify_get_customer_data',
+      nodeType: 'query',
+      sideEffects: 'none',
+      resource: 'none',
+      aliases: [
+        ['query', 'filter', 'search'],
+        ['limit', 'first', 'max_items', 'maxItems', 'max_root_records'],
+        ['sort_by', 'sortBy', 'sort_key', 'sortKey'],
+      ],
+      build: r => ({
+        query: r.text('query', 'query', 'filter', 'search'),
+        limit: parsePositiveIntArg(r.structured('limit', 'limit', 'first', 'max_items', 'maxItems', 'max_root_records')),
+        sort_by: r.text('sort by', 'sort_by', 'sortBy', 'sort_key', 'sortKey'),
+        reverse: r.get('reverse'),
+      }),
+    },
+    get_product_data: {
+      tool: 'shopify_get_product_data',
+      nodeType: 'query',
+      sideEffects: 'none',
+      resource: 'none',
+      aliases: [
+        ['query', 'filter', 'search'],
+        ['limit', 'first', 'max_items', 'maxItems', 'max_root_records'],
+        ['sort_by', 'sortBy', 'sort_key', 'sortKey'],
+      ],
+      build: r => ({
+        query: r.text('query', 'query', 'filter', 'search'),
+        limit: parsePositiveIntArg(r.structured('limit', 'limit', 'first', 'max_items', 'maxItems', 'max_root_records')),
+        sort_by: r.text('sort by', 'sort_by', 'sortBy', 'sort_key', 'sortKey'),
+        reverse: r.get('reverse'),
+      }),
+    },
+    get_inventory_data: {
+      tool: 'shopify_get_inventory_data',
+      nodeType: 'query',
+      sideEffects: 'none',
+      resource: 'none',
+      aliases: [
+        ['query', 'filter', 'search'],
+        ['limit', 'first', 'max_items', 'maxItems', 'max_root_records'],
+        ['sort_by', 'sortBy', 'sort_key', 'sortKey'],
+      ],
+      build: r => ({
+        query: r.text('query', 'query', 'filter', 'search'),
+        limit: parsePositiveIntArg(r.structured('limit', 'limit', 'first', 'max_items', 'maxItems', 'max_root_records')),
+        sort_by: r.text('sort by', 'sort_by', 'sortBy', 'sort_key', 'sortKey'),
+        reverse: r.get('reverse'),
+      }),
     },
     send_order_invoice: {
       tool: 'shopify_send_order_invoice',
@@ -2372,7 +3875,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     },
     send_slack_message: {
       tool: 'slack_post_message',
-      sideEffects: 'non_idempotent',
+      sideEffects: 'idempotent',
       resource: 'none',
       aliases: [['channel', 'channelId'], ['message', 'text', 'body']],
       build: r => ({ channel: r.text('channel', 'channel', 'channelId'), text: r.text('message', 'message', 'text', 'body') }),
@@ -2429,18 +3932,50 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const duplicateKey = duplicateArrayParamKey(rec.raw);
     if (duplicateKey !== null) {
       pushImportError('SHOPIFY_PARAMS_DUPLICATE_KEY', `$.nodes.${nodeId}.args`, `Action "${rec.title}" declares the parameter "${duplicateKey.slice(0, 64)}" more than once in one parameter list; it was replaced with a noop placeholder and the steps after it were disconnected instead of letting a later entry overwrite an earlier one.`, rec.sourceId, nodeId);
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Action declares a duplicate parameter key.', { severed: true });
     }
     const conflictingKey = propContainerConflict(rec.raw);
     if (conflictingKey !== null) {
       pushImportError('SHOPIFY_ACTION_PARAMS_AMBIGUOUS', `$.nodes.${nodeId}.args`, `Action "${rec.title}" supplies conflicting values for "${conflictingKey}" across its parameter containers; it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which value applies.`, rec.sourceId, nodeId);
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Action supplies conflicting values across parameter containers.', { severed: true });
     }
-    const actionLabel = [rec.raw.action, rec.raw.actionId, rec.raw.handle, rec.raw.actionType, rec.raw.app, props.action, rec.raw.name].find(
+    const actionLabel = [rec.raw.task_id, rec.raw.taskId, rec.raw.action, rec.raw.actionId, rec.raw.handle, rec.raw.actionType, rec.raw.app, props.action, rec.raw.name].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
     const actionKey = actionLabel ? normalizeActionKey(actionLabel) : '';
     const nestedProps = props !== rec.raw;
+    const translateStructuredArg = (value: unknown, label: string, depth: number): { ok: true; value: unknown } | { ok: false } => {
+      if (depth > 16) return { ok: false };
+      if (typeof value === 'string') {
+        if (!value.includes('{{') && !value.includes('{%')) return { ok: true, value };
+        const translated = translateText(value, scope);
+        return translated === null ? { ok: false } : { ok: true, value: translated };
+      }
+      if (Array.isArray(value)) {
+        const out: unknown[] = [];
+        for (const entry of value) {
+          const item = translateStructuredArg(entry, label, depth + 1);
+          if (!item.ok) return item;
+          out.push(item.value);
+        }
+        return { ok: true, value: out };
+      }
+      if (isRecord(value)) {
+        const out: RecordValue = {};
+        for (const [key, entry] of Object.entries(value)) {
+          if (RESERVED_EXPRESSION_KEYS.includes(key)) {
+            pushImportError('SHOPIFY_RESERVED_EXPRESSION_KEY', `$.nodes.${nodeId}.args`, `Action "${rec.title}" ${label} contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`, rec.sourceId, nodeId);
+            return { ok: false };
+          }
+          if (FORBIDDEN_KEYS.has(key) || key.includes('{{')) return { ok: false };
+          const item = translateStructuredArg(entry, label, depth + 1);
+          if (!item.ok) return item;
+          out[key] = item.value;
+        }
+        return { ok: true, value: out };
+      }
+      return { ok: true, value };
+    };
     const reader: ActionReader = {
       get: (...names) => {
         for (const name of names) if (props[name] !== undefined) return props[name];
@@ -2515,6 +4050,21 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         if (typeof raw !== 'string' || !/^[A-Za-z0-9_ -]{1,64}$/.test(raw)) return undefined;
         return secretSafe(raw, label, rec.sourceId, nodeId) ? raw : undefined;
       },
+      structured: (label, ...names) => {
+        const raw = names.map(name => props[name]).find(v => v !== undefined);
+        if (raw === undefined || raw === null) return undefined;
+        if (hasReservedKey(raw)) {
+          pushImportError('SHOPIFY_RESERVED_EXPRESSION_KEY', `$.nodes.${nodeId}.args`, `Action "${rec.title}" ${label} contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`, rec.sourceId, nodeId);
+          return undefined;
+        }
+        const translated = translateStructuredArg(raw, label, 0);
+        if (!translated.ok) {
+          pushImportError('SHOPIFY_TEMPLATE_UNSUPPORTED', `$.nodes.${nodeId}.args`, `Action "${rec.title}" ${label} uses an expression that cannot be translated safely.`, rec.sourceId, nodeId);
+          return undefined;
+        }
+        if (!secretSafe(translated.value, label, rec.sourceId, nodeId)) return undefined;
+        return translated.value;
+      },
     };
 
     const namespaceSegments = actionLabel ? splitActionNamespace(actionLabel) : [];
@@ -2525,6 +4075,14 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (namespaceKnown && (actionKey === 'send_http_request' || actionKey === 'send_http' || actionKey === 'http_request')) {
       mappedNodes += 1;
       return convertHttp(rec, props);
+    }
+    if (namespaceKnown && actionKey === 'run_code') {
+      mappedNodes += 1;
+      return convertRunCode(rec, props, reader);
+    }
+    if (namespaceKnown && (actionKey === 'send_admin_api_request' || actionKey === 'send_shopify_admin_api_request' || actionKey === 'admin_api_request')) {
+      mappedNodes += 1;
+      return convertAdminApiRequest(rec, props, reader);
     }
     const spec = namespaceKnown ? own(ACTIONS, actionKey) : undefined;
     if (!spec) {
@@ -2540,14 +4098,18 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         message: `Action "${actionLabel ?? rec.sourceId}" has no direct mapping and was converted to a noop placeholder. Replace with Connect tool "${suggested}".`,
         suggestedConnectTool: suggested,
       });
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title }], edges: [], exitPort: 'out', placeholder: true };
+      return placeholderStep(
+        rec,
+        `Unsupported Shopify Flow action; replace with Connect tool "${suggested}".`,
+        { extraConfig: { suggestedConnectTool: suggested } },
+      );
     }
     const resourceIdGroup = { order: 'orderId', customer: 'customerId', product: 'productId', fulfillment_order: 'fulfillmentOrderId', none: undefined }[spec.resource];
     const resourceConflict = propContainerConflict(rec.raw, resourceIdGroup, spec.aliases);
     if (resourceConflict !== null) {
       pushImportError('SHOPIFY_ACTION_PARAMS_AMBIGUOUS', `$.nodes.${nodeId}.args`, `Action "${rec.title}" supplies conflicting values for "${resourceConflict}" across its parameter containers; it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which value applies.`, rec.sourceId, nodeId);
       fallbackNodes += 1;
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Action supplies conflicting parameter values.', { severed: true });
     }
     mappedNodes += 1;
     let resourceId: unknown;
@@ -2575,7 +4137,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         );
         mappedNodes -= 1;
         fallbackNodes += 1;
-        return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+        return placeholderStep(rec, 'Action explicit resource identifier could not be preserved.', { severed: true });
       } else if (fallback !== null) {
         resourceId = stringifyId({ $expr: fallback });
         translatedExpressions += 1;
@@ -2609,7 +4171,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         );
         mappedNodes -= 1;
         fallbackNodes += 1;
-        return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+        return placeholderStep(rec, 'Fulfillment hold reason is not a supported static enum value.', { severed: true });
       }
     }
     if (spec.tool === 'shopify_cancel_order') {
@@ -2630,57 +4192,240 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         );
         mappedNodes -= 1;
         fallbackNodes += 1;
-        return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+        return placeholderStep(rec, 'Order cancellation arguments cannot be preserved safely.', { severed: true });
       }
     }
     if (spec.tool === 'shopify_create_draft_order') {
-      const dropped = DRAFT_ORDER_CONTENT_FIELDS.filter(name => props[name] !== undefined && props[name] !== null);
+      const dropped: string[] = DRAFT_ORDER_UNSUPPORTED_FIELDS.filter(name => props[name] !== undefined && props[name] !== null);
+      const rawCustomer = props.customer;
+      if (rawCustomer !== undefined && rawCustomer !== null && typeof rawCustomer !== 'string' && typeof rawCustomer !== 'number') {
+        if (!isRecord(rawCustomer)) {
+          dropped.push('customer');
+        } else {
+          const customerKeys = Object.entries(rawCustomer)
+            .filter(([, value]) => value !== undefined && value !== null)
+            .map(([key]) => key);
+          if (customerKeys.length === 0 || customerKeys.some(key => key !== 'id' && key !== 'email')) {
+            dropped.push('customer');
+          }
+        }
+      }
       if (dropped.length > 0) {
         pushImportError(
           'SHOPIFY_DRAFT_ORDER_FIELDS_UNSUPPORTED',
           `$.nodes.${nodeId}.args`,
-          `Draft order "${rec.title}" supplied ${dropped.join(', ')}, which the Connect draft-order tool cannot carry (it accepts only email, note and tags); it was replaced with a noop placeholder and the steps after it were disconnected instead of creating a draft order without its line items and order contents.`,
+          `Draft order "${rec.title}" supplied ${dropped.join(', ')}, which the Connect draft-order tool cannot carry (supported fields: email, customer_id, note, tags, line_items, shipping_address, applied_discount, custom_attributes); it was replaced with a noop placeholder and the steps after it were disconnected instead of creating a draft order without those fields.`,
           rec.sourceId,
           nodeId,
         );
         mappedNodes -= 1;
         fallbackNodes += 1;
-        return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+        return placeholderStep(rec, 'Draft order supplies unsupported fields not carried by the Connect tool.', { severed: true });
       }
     }
     const built = spec.build(reader, resourceId);
     const args: RecordValue = {};
     for (const [key, value] of Object.entries(built)) if (value !== undefined) args[key] = value;
+    if (spec.tool === 'shopify_release_fulfillment_order_hold') {
+      const holdIdKeys = ['holdId', 'hold_id', 'fulfillmentHoldId', 'fulfillment_hold_id', 'fulfillmentOrderHoldId', 'fulfillment_order_hold_id'] as const;
+      const holdIdsKeys = ['holdIds', 'hold_ids', 'fulfillmentHoldIds', 'fulfillment_hold_ids', 'fulfillmentOrderHoldIds', 'fulfillment_order_hold_ids'] as const;
+      const rawHoldId = reader.get(...holdIdKeys);
+      if (rawHoldId !== undefined && rawHoldId !== null) {
+        if (typeof rawHoldId === 'number' && Number.isFinite(rawHoldId)) {
+          args.hold_id = String(rawHoldId);
+        } else if (typeof rawHoldId === 'string') {
+          const translatedHoldId = reader.text('hold id', ...holdIdKeys);
+          if (typeof translatedHoldId === 'string') {
+            const trimmed = translatedHoldId.trim();
+            if (trimmed.length > 0) args.hold_id = trimmed;
+          } else if (isRecord(translatedHoldId) && typeof translatedHoldId.$expr === 'string') {
+            args.hold_id = asStringExpr(stringifyId(translatedHoldId));
+          }
+        } else if (hasReservedKey(rawHoldId)) {
+          pushImportError(
+            'SHOPIFY_RESERVED_EXPRESSION_KEY',
+            `$.nodes.${nodeId}.args.hold_id`,
+            `Action "${rec.title}" hold id contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.hold_id`,
+            `Action "${rec.title}" supplied a hold_id value that is not a string or expression.`,
+            rec.sourceId,
+            nodeId,
+          );
+        }
+      }
+      const rawHoldIds = reader.get(...holdIdsKeys);
+      if (rawHoldIds !== undefined && rawHoldIds !== null) {
+        if (hasReservedKey(rawHoldIds)) {
+          pushImportError(
+            'SHOPIFY_RESERVED_EXPRESSION_KEY',
+            `$.nodes.${nodeId}.args.hold_ids`,
+            `Action "${rec.title}" hold_ids contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else if (Array.isArray(rawHoldIds) || typeof rawHoldIds === 'string') {
+          const entries = Array.isArray(rawHoldIds) ? rawHoldIds : splitTagList(rawHoldIds);
+          const resolvedHoldIds: unknown[] = [];
+          let holdIdsValid = true;
+          for (const entry of entries) {
+            if (typeof entry === 'number' && Number.isFinite(entry)) {
+              resolvedHoldIds.push(String(entry));
+              continue;
+            }
+            if (typeof entry !== 'string') {
+              holdIdsValid = false;
+              pushImportError(
+                'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+                `$.nodes.${nodeId}.args.hold_ids`,
+                `Action "${rec.title}" hold_ids must contain string or numeric hold identifiers.`,
+                rec.sourceId,
+                nodeId,
+              );
+              break;
+            }
+            const trimmed = entry.trim();
+            if (!trimmed) continue;
+            const translated = translateText(trimmed, scope);
+            if (translated === null) {
+              holdIdsValid = false;
+              pushImportError(
+                'SHOPIFY_TEMPLATE_UNSUPPORTED',
+                `$.nodes.${nodeId}.args.hold_ids`,
+                `Action "${rec.title}" hold_ids uses a Liquid expression that cannot be translated; rewrite it with plain variable paths.`,
+                rec.sourceId,
+                nodeId,
+              );
+              break;
+            }
+            if (!secretSafe(translated, 'hold id', rec.sourceId, nodeId)) {
+              holdIdsValid = false;
+              break;
+            }
+            resolvedHoldIds.push(asStringExpr(stringifyId(translated)));
+          }
+          if (holdIdsValid && resolvedHoldIds.length > 50) {
+            pushImportError(
+              'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+              `$.nodes.${nodeId}.args.hold_ids`,
+              `Action "${rec.title}" specifies more than 50 hold_ids; split into multiple release actions.`,
+              rec.sourceId,
+              nodeId,
+            );
+          } else if (holdIdsValid && resolvedHoldIds.length > 0) {
+            args.hold_ids = resolvedHoldIds;
+          }
+        } else {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.hold_ids`,
+            `Action "${rec.title}" supplied a hold_ids value that is not an array or string list.`,
+            rec.sourceId,
+            nodeId,
+          );
+        }
+      }
+      const rawReleaseAll = reader.get('releaseAll', 'release_all');
+      if (rawReleaseAll !== undefined && rawReleaseAll !== null) {
+        if (typeof rawReleaseAll !== 'boolean') {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.release_all`,
+            `Action "${rec.title}" release_all must be a boolean.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else if (rawReleaseAll === true) {
+          args.release_all = true;
+        }
+      }
+      if (args.hold_id === undefined && args.hold_ids === undefined) {
+        warnings.push({
+          stepId: rec.sourceId,
+          nodeId,
+          code: 'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+          message: `Action "${rec.title}" releases fulfillment holds without specifying hold_id or hold_ids. Releasing without a specific hold_id requires release_all: true and removes ALL holds on the fulfillment order (including unrelated fraud, payment, or manual holds). Set hold_id/hold_ids or explicitly enable release_all: true after manual review.`,
+        });
+      }
+    }
+    const manualReviewReasons: string[] = [];
+    if (spec.tool === 'shopify_capture_payment') {
+      const rawAmount = reader.get('amount');
+      const rawCurrency = reader.get('currency', 'currencyCode', 'currency_code');
+      if (capturePaymentNeedsShopCurrencyReview(rawAmount, rawCurrency, args.amount, args.currency)) {
+        manualReviewReasons.push('SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW');
+        warnings.push({
+          stepId: rec.sourceId,
+          nodeId,
+          code: 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
+          message: `Action "${rec.title}" captures payment using shop money or a currency not explicitly sourced from presentmentMoney/presentment_currency. Shopify OrderCaptureInput requires customer presentment currency and an explicit authorization transaction rather than shop money; omit amount/currency so the connector resolves the unambiguous presentment authorization, or switch to presentmentMoney / presentment_currency before activating.`,
+        });
+      }
+    }
     const descriptor = descriptors.get(spec.tool);
-    const emitTool = (id: string, toolArgs: RecordValue): EmittedStep => {
+    const emitTool = (id: string, rawToolArgs: RecordValue): EmittedStep => {
+      const toolArgs = spec.nodeType === 'query' ? adaptQueryArgsForSchema(rawToolArgs, descriptor) : rawToolArgs;
       if (!descriptor) {
         warnings.push({
           stepId: rec.sourceId,
           nodeId: id,
           code: 'SHOPIFY_CONNECT_TOOL_PIN_REQUIRED',
-          message: `Connect tool "${spec.tool}" for "${rec.title}" has no live descriptor, so a noop placeholder was emitted; pass options.toolDescriptors with the live Connect descriptor to emit a pinned connect_tool.`,
+          message: `Connect tool "${spec.tool}" for "${rec.title}" has no live descriptor, so a noop placeholder was emitted; pass options.toolDescriptors with the live Connect descriptor to emit a pinned ${spec.nodeType ?? 'connect_tool'}.`,
           suggestedConnectTool: spec.tool,
         });
-        const placeholder: RecordValue = {
-          id,
-          type: 'noop',
-          title: rec.title,
-          config: {
-            migrationPlaceholder: true,
-            suggestedConnectTool: spec.tool,
-            suggestedArgs: toolArgs,
-            suggestedSideEffects: spec.sideEffects,
-            suggestedGovernance: spec.governed
-              ? { required: true, risk: 'high', ledgerAction: 'shopify.order.cancel' }
-              : { required: false },
+        return placeholderStep(
+          rec,
+          `Missing Connect tool descriptor for "${spec.tool}"; pass toolDescriptors to emit a pinned ${spec.nodeType ?? 'connect_tool'}.`,
+          {
+            id,
+            extraConfig: {
+              suggestedConnectTool: spec.tool,
+              ...(spec.nodeType === 'query' ? { suggestedNodeType: 'query' } : {}),
+              suggestedArgs: toolArgs,
+              suggestedSideEffects: spec.sideEffects,
+              suggestedGovernance: spec.governed
+                ? { required: true, risk: 'high', ledgerAction: 'shopify.order.cancel' }
+                : { required: false },
+            },
           },
+        );
+      }
+      const schemaHash = descriptor.schemaHash;
+      if (spec.nodeType === 'query') {
+        if (descriptor.readOnly === true) {
+          const queryNode: RecordValue = {
+            id,
+            type: 'query',
+            title: rec.title,
+            tool: spec.tool,
+            schemaHash,
+            sideEffects: 'none',
+            args: toolArgs,
+          };
+          return { entry: id, exit: id, nodes: [queryNode], edges: [], exitPort: 'out' };
+        }
+        const permitsIdempotent = descriptor.nonIdempotent !== true && descriptor.idempotent === true;
+        const fallbackSideEffects: SideEffects = permitsIdempotent ? 'idempotent' : 'non_idempotent';
+        const fallbackNode: RecordValue = {
+          id,
+          type: 'connect_tool',
+          title: rec.title,
+          tool: spec.tool,
+          schemaHash,
+          sideEffects: fallbackSideEffects,
+          args: toolArgs,
+          ...(fallbackSideEffects === 'non_idempotent' ? { idempotencyKey: idempotencyFor(id, scope) } : {}),
         };
-        return { entry: id, exit: id, nodes: [placeholder], edges: [], exitPort: 'out', placeholder: true };
+        return { entry: id, exit: id, nodes: [fallbackNode], edges: [], exitPort: 'out' };
       }
       const permitsIdempotent =
         descriptor.nonIdempotent !== true && (descriptor.idempotent === true || (descriptor.idempotent === undefined && descriptor.readOnly === true));
       const sideEffects: SideEffects = spec.sideEffects === 'idempotent' && !permitsIdempotent ? 'non_idempotent' : spec.sideEffects;
-      const schemaHash = descriptor.schemaHash;
       if (spec.governed) {
         const approvalId = toSafeNodeId(`${id}_approval`, usedIds);
         const declinedId = toSafeNodeId(`${id}_declined`, usedIds);
@@ -2742,6 +4487,15 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         sideEffects,
         args: toolArgs,
         ...(sideEffects === 'non_idempotent' ? { idempotencyKey: idempotencyFor(id, scope) } : {}),
+        ...(manualReviewReasons.length > 0
+          ? {
+              manualReviewRequired: true,
+              config: {
+                manualReviewRequired: true,
+                manualReviewReasons: [...manualReviewReasons],
+              },
+            }
+          : {}),
       };
       return { entry: id, exit: id, nodes: [node], edges: [], exitPort: 'out' };
     };
@@ -2761,6 +4515,170 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     }
     if (spec.perTag !== undefined) delete args.tags;
     return emitTool(nodeId, args);
+  };
+
+  const adaptRunCodeEntrypoint = (rawCode: string): string => {
+    const trimmed = rawCode.trim();
+    if (/\bexport\s+default\s+(?:async\s+)?function\s+run\b/.test(trimmed)) return trimmed;
+    if (/\bexport\s+default\s+async\s+function\s+main\b/.test(trimmed)) {
+      return trimmed.replace(/\bexport\s+default\s+async\s+function\s+main\b/, 'export default async function run');
+    }
+    if (/\bexport\s+default\s+function\s+main\b/.test(trimmed)) {
+      return trimmed.replace(/\bexport\s+default\s+function\s+main\b/, 'export default function run');
+    }
+    if (/\bexport\s+default\b/.test(trimmed)) return trimmed;
+    if (/\b(?:async\s+)?function\s+main\s*\(/.test(trimmed)) {
+      return `${trimmed}\nexport default function run(input) { return main(input); }`;
+    }
+    return `export default function run(input) {\n${trimmed}\n}`;
+  };
+
+  const convertRunCode = (rec: StepRec, props: RecordValue, reader: ActionReader): EmittedStep => {
+    const nodeId = rec.nodeId;
+    const scope = rec.scope;
+    const codeRaw = [props.code, props.script, props.source, props.jsCode, props.js_code].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    if (codeRaw === undefined) {
+      pushImportError(
+        'SHOPIFY_RUN_CODE_UNSUPPORTED',
+        `$.nodes.${nodeId}.code`,
+        `Run code step "${rec.title}" has no JavaScript code; it was replaced with a noop placeholder and downstream steps were disconnected.`,
+        rec.sourceId,
+        nodeId,
+      );
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+      return placeholderStep(rec, 'Run code step has no JavaScript source.', { severed: true });
+    }
+    if (new TextEncoder().encode(codeRaw).byteLength > 524_288) {
+      pushImportError(
+        'SHOPIFY_RUN_CODE_UNSUPPORTED',
+        `$.nodes.${nodeId}.code`,
+        `Run code step "${rec.title}" exceeds the 512 KiB inline code limit; it was replaced with a noop placeholder.`,
+        rec.sourceId,
+        nodeId,
+      );
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+      return placeholderStep(rec, 'Run code step exceeds the 512 KiB inline code limit.', { severed: true });
+    }
+    if (!secretSafe(codeRaw, 'run_code script', rec.sourceId, nodeId)) {
+      pushImportError(
+        'SHOPIFY_RUN_CODE_CONTAINS_SECRET',
+        `$.nodes.${nodeId}.code`,
+        `Run code step "${rec.title}" contains a raw credential in its JavaScript source; it was replaced with a noop placeholder. Store credentials in Archway Connect.`,
+        rec.sourceId,
+        nodeId,
+      );
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+      return placeholderStep(rec, 'Run code step contained a raw credential and was replaced with a placeholder.', { severed: true });
+    }
+    const explicitInput = reader.structured('input', 'input_data', 'inputData', 'variables');
+    let inputObj: RecordValue = {};
+    if (isRecord(explicitInput)) {
+      inputObj = explicitInput;
+    } else {
+      const loop = scope ? steps.get(scope) : undefined;
+      if (loop && loop.kind === 'FOR_EACH') {
+        inputObj[loopVariableOf(loop)] = { $expr: 'loop.item' };
+      }
+      if (isWebhookTrigger && family !== null) {
+        const rootName = FAMILY_ROOTS[family]?.[0] ?? family;
+        const payloadPath = translatePath(rootName, scope);
+        if (payloadPath !== null) inputObj[rootName] = { $expr: payloadPath };
+      }
+    }
+    const codeNode: RecordValue = {
+      id: nodeId,
+      type: 'code',
+      title: rec.title,
+      language: 'javascript',
+      code: adaptRunCodeEntrypoint(codeRaw),
+      input: inputObj,
+      limits: PARSE_CODE_LIMITS,
+      sideEffects: 'none',
+    };
+    return { entry: nodeId, exit: nodeId, nodes: [codeNode], edges: [], exitPort: 'out' };
+  };
+
+  const convertAdminApiRequest = (rec: StepRec, props: RecordValue, reader: ActionReader): EmittedStep => {
+    const nodeId = rec.nodeId;
+    const scope = rec.scope;
+    const queryTranslated = reader.text('GraphQL query', 'query', 'mutation', 'graphql', 'document');
+    const mutationNameTranslated = reader.text('mutation name', 'mutation_name', 'mutationName');
+    const variablesTranslated = reader.structured('variables', 'variables', 'mutation_input', 'mutationInput', 'payload', 'body');
+    const apiVersionRaw = [props.api_version, props.apiVersion].find((v): v is string => typeof v === 'string' && /^\d{4}-\d{2}$/.test(v.trim()));
+    const apiVersion = apiVersionRaw?.trim() ?? '2026-10';
+    const hasQuery = queryTranslated !== undefined && queryTranslated !== '';
+    const hasMutationName = typeof mutationNameTranslated === 'string' && mutationNameTranslated.trim().length > 0;
+    if (!hasQuery && !hasMutationName) {
+      pushImportError(
+        'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+        `$.nodes.${nodeId}.args`,
+        `Action "${rec.title}" requires a GraphQL query/mutation or mutation_name.`,
+        rec.sourceId,
+        nodeId,
+      );
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+      return placeholderStep(rec, 'Admin API request requires a GraphQL query, mutation, or mutation_name.', { severed: true });
+    }
+    const effectiveQuery = hasQuery
+      ? queryTranslated
+      : `mutation ${String(mutationNameTranslated).trim()}($input: JSON!) { ${String(mutationNameTranslated).trim()}(input: $input) { userErrors { field message } } }`;
+    const descriptor = descriptors.get('shopify_graphql_request');
+    if (descriptor) {
+      const permitsIdempotent =
+        descriptor.nonIdempotent !== true && (descriptor.idempotent === true || (descriptor.idempotent === undefined && descriptor.readOnly === true));
+      const isReadOnlyQuery = typeof effectiveQuery === 'string' && /^\s*query\b/i.test(effectiveQuery) && descriptor.readOnly === true;
+      const sideEffects: SideEffects = isReadOnlyQuery ? 'none' : permitsIdempotent ? 'idempotent' : 'non_idempotent';
+      const args: RecordValue = {
+        query: effectiveQuery,
+        ...(variablesTranslated !== undefined ? { variables: variablesTranslated } : {}),
+      };
+      const node: RecordValue = {
+        id: nodeId,
+        type: 'connect_tool',
+        title: rec.title,
+        tool: 'shopify_graphql_request',
+        schemaHash: descriptor.schemaHash,
+        sideEffects,
+        args,
+        ...(sideEffects === 'non_idempotent' ? { idempotencyKey: idempotencyFor(nodeId, scope) } : {}),
+      };
+      return { entry: nodeId, exit: nodeId, nodes: [node], edges: [], exitPort: 'out' };
+    }
+    const explicitUrl = [props.url, props.endpoint].find((v): v is string => typeof v === 'string' && isSafeHttpUrl(v.trim()));
+    const url = explicitUrl ? explicitUrl.trim() : `https://store.myshopify.com/admin/api/${apiVersion}/graphql.json`;
+    const secretPath = `connect:${connectProfileSlug}/shopify_admin_api_token`;
+    warnings.push({
+      stepId: rec.sourceId,
+      nodeId,
+      code: 'SHOPIFY_ADMIN_API_HTTP_FALLBACK',
+      message: `Mapped "${rec.title}" to http_request with $secretRef ${secretPath} because no shopify_graphql_request descriptor was provided; pass useDefaultCommerceDescriptors or live toolDescriptors to emit a pinned connect_tool.`,
+      suggestedConnectTool: 'shopify_graphql_request',
+    });
+    const body: RecordValue = {
+      query: effectiveQuery,
+      ...(variablesTranslated !== undefined ? { variables: variablesTranslated } : {}),
+    };
+    const httpNode: RecordValue = {
+      id: nodeId,
+      type: 'http_request',
+      title: rec.title,
+      method: 'POST',
+      url,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': { $secretRef: secretPath },
+      },
+      body,
+      sideEffects: 'non_idempotent',
+      idempotencyKey: idempotencyFor(nodeId, scope),
+    };
+    return { entry: nodeId, exit: nodeId, nodes: [httpNode], edges: [], exitPort: 'out' };
   };
 
   const convertHttp = (rec: StepRec, props: RecordValue): EmittedStep => {
@@ -2869,7 +4787,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       pushImportError('SHOPIFY_HTTP_HEADERS_TOO_MANY', `$.nodes.${nodeId}.headers`, `HTTP action "${rec.title}" declares ${headerList.length} headers, more than the 32 the Archway HTTP step accepts; it was replaced with a noop placeholder and the steps after it were disconnected instead of silently dropping headers.`, rec.sourceId, nodeId);
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'HTTP action exceeds the 32-header limit.', { severed: true });
     }
     const seenHeaderNames = new Set<string>();
     for (const [rawName, rawValue] of headerList) {
@@ -2984,7 +4902,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         let parsed: unknown;
         let parsedOk = false;
         try {
-          parsed = JSON.parse(sentinelized);
+          parsed = parseShopifyFlowJsonPreservingUnsafeIds(sentinelized);
           parsedOk = true;
         } catch {
           parsedOk = false;
@@ -3040,7 +4958,14 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       pushImportError('SHOPIFY_HTTP_BODY_CONTAINS_SECRET', `$.nodes.${nodeId}.body`, `HTTP action "${rec.title}" request body contains a raw credential; it was not imported and the step is a noop placeholder. Store the secret in Archway Connect and reference it with a $secretRef.`, rec.sourceId, nodeId);
     }
     if (credentialUrl || bodyHasSecret || url === null || httpBlocked) {
-      return { entry: nodeId, exit: nodeId, nodes: [{ id: nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, ...(httpBlocked ? { severed: true } : {}) };
+      const httpReason = credentialUrl
+        ? 'HTTP action URL contained an embedded credential.'
+        : bodyHasSecret
+          ? 'HTTP action request body contained a raw credential.'
+          : url === null
+            ? 'HTTP action URL is missing or unsupported.'
+            : 'HTTP action configuration failed import safety checks.';
+      return placeholderStep(rec, httpReason, { severed: httpBlocked });
     }
     const node: RecordValue = {
       id: nodeId,
@@ -3059,19 +4984,38 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const convertCondition = (rec: StepRec): EmittedStep => {
     if (ambiguousConditions.has(rec.sourceId)) {
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Condition has ambiguous or conflicting branch wiring.', { severed: true });
     }
     mappedNodes += 1;
-    const source = [rec.raw.conditions, rec.raw.condition, rec.raw.rules, rec.raw.rule, rec.raw.group, isRecord(rec.raw.settings) ? rec.raw.settings.conditions : undefined].find(
-      v => v !== undefined,
-    );
+    const condProps = normalizeProps(rec.raw);
+    let source = [
+      rec.raw.conditions,
+      rec.raw.condition,
+      rec.raw.rules,
+      rec.raw.rule,
+      rec.raw.group,
+      condProps !== rec.raw ? condProps.condition : undefined,
+      condProps !== rec.raw ? condProps.conditions : undefined,
+      condProps !== rec.raw ? condProps.criteria : undefined,
+      condProps !== rec.raw ? condProps.rules : undefined,
+      condProps !== rec.raw ? condProps.rule : undefined,
+      isRecord(rec.raw.settings) ? rec.raw.settings.conditions : undefined,
+    ].find(v => v !== undefined);
+    if (typeof source === 'string' && /^[\[{]/.test(source.trim())) {
+      try {
+        const parsed: unknown = parseShopifyFlowJsonPreservingUnsafeIds(source.trim());
+        assertSafeTree(parsed, 0);
+        source = parsed;
+      } catch {
+      }
+    }
     const reasons: string[] = [];
     const settings = isRecord(rec.raw.settings) ? rec.raw.settings : {};
-    const stepCombinator = [explicitCombinatorOf(rec.raw), explicitCombinatorOf(settings)].find(
+    const stepCombinator = [explicitCombinatorOf(rec.raw), explicitCombinatorOf(settings), condProps !== rec.raw ? explicitCombinatorOf(condProps) : undefined].find(
       (v): v is string => v !== undefined && v.trim().length > 0,
     );
     const hasOwnCombinator = (value: RecordValue): boolean =>
-      [value.combinator, value.logic, value.conjunction, value.match, value.mode, value.operator, value.type].some(v => typeof v === 'string');
+      [value.combinator, value.logic, value.conjunction, value.match, value.mode, value.operator, value.operation, value.type].some(v => typeof v === 'string');
     let effective: unknown = source;
     if (stepCombinator !== undefined) {
       if (Array.isArray(source)) effective = { combinator: stepCombinator, conditions: source };
@@ -3122,20 +5066,31 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return {
-        entry: rec.nodeId,
-        exit: rec.nodeId,
-        nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }],
-        edges: [],
-        exitPort: 'out',
-        placeholder: true,
-        severed: true,
-      };
+      const condReason = context.filterTooLarge
+        ? 'Condition exceeds maximum supported filter complexity.'
+        : context.moneyInvalid
+          ? 'Condition compares a money field against an invalid numeric value.'
+          : context.unsupportedGroupTypes.length > 0
+            ? 'Condition uses an unsupported group type.'
+            : context.unsupportedCombinators.length > 0
+              ? 'Condition uses an unsupported boolean combinator.'
+              : context.dynamicValues.length > 0
+                ? 'Condition compares against an unsupported dynamic value.'
+                : 'Condition cannot be represented exactly in Archway Flows.';
+      return placeholderStep(rec, condReason, { severed: true });
     }
     const branchNode: RecordValue = { id: rec.nodeId, type: 'branch', title: rec.title, condition };
     const chain: RecordValue[] = [];
+    const conditionJson = JSON.stringify(condition);
     for (const [path, presenceId] of context.presence) {
+      if (!conditionJson.includes(`steps.${presenceId}.output.present`)) continue;
       const cut = path.lastIndexOf('.');
+      warnings.push({
+        stepId: rec.sourceId,
+        nodeId: presenceId,
+        code: 'SHOPIFY_NULL_STATUS_PRESENCE_CHECKED',
+        message: `Status check on "${path}" matches both normalized "unfulfilled" and REST null only when the field is present; a missing field fails closed.`,
+      });
       chain.push({
         id: presenceId,
         type: 'code',
@@ -3174,34 +5129,34 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
 
   const convertWait = (rec: StepRec): EmittedStep => {
     mappedNodes += 1;
-    const severedWait = (rule: string, path: string, message: string): EmittedStep => {
+    const severedWait = (rule: string, path: string, message: string, reason: string): EmittedStep => {
       pushImportError(rule, path, message, rec.sourceId, rec.nodeId);
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, reason, { severed: true });
     };
     const plan = planWait(rec);
     switch (plan.kind) {
       case 'conflict':
-        return severedWait('SHOPIFY_WAIT_PARAMS_AMBIGUOUS', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" supplies conflicting values for "${plan.key}" across its top-level and nested parameter containers or its aliases; it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which value applies.`);
+        return severedWait('SHOPIFY_WAIT_PARAMS_AMBIGUOUS', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" supplies conflicting values for "${plan.key}" across its top-level and nested parameter containers or its aliases; it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which value applies.`, 'Wait step supplies conflicting parameter values.');
       case 'duplicate_key':
-        return severedWait('SHOPIFY_PARAMS_DUPLICATE_KEY', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" declares the parameter "${plan.key.slice(0, 64)}" more than once in one parameter list; it was replaced with a noop placeholder and the steps after it were disconnected instead of letting a later entry overwrite an earlier one.`);
+        return severedWait('SHOPIFY_PARAMS_DUPLICATE_KEY', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" declares the parameter "${plan.key.slice(0, 64)}" more than once in one parameter list; it was replaced with a noop placeholder and the steps after it were disconnected instead of letting a later entry overwrite an earlier one.`, 'Wait step declares a duplicate parameter key.');
       case 'mixed_modes':
-        return severedWait('SHOPIFY_WAIT_PARAMS_AMBIGUOUS', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" supplies both an absolute time (until, waitUntil or datetime) and a relative duration (duration, amount, delay or time); it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which one applies.`);
+        return severedWait('SHOPIFY_WAIT_PARAMS_AMBIGUOUS', `$.nodes.${rec.nodeId}`, `Wait "${rec.title}" supplies both an absolute time (until, waitUntil or datetime) and a relative duration (duration, amount, delay or time); it was replaced with a noop placeholder and the steps after it were disconnected instead of guessing which one applies.`, 'Wait step supplies both an absolute timestamp and a relative duration.');
       case 'timezone_invalid':
-        return severedWait('SHOPIFY_WAIT_TIMEZONE_INVALID', `$.nodes.${rec.nodeId}.timezone`, `Wait "${rec.title}" declares timezone "${plan.zone.slice(0, 64)}", which is not a valid IANA timezone; it was replaced with a noop placeholder and the steps after it were disconnected instead of falling back to the workflow or import timezone.`);
+        return severedWait('SHOPIFY_WAIT_TIMEZONE_INVALID', `$.nodes.${rec.nodeId}.timezone`, `Wait "${rec.title}" declares timezone "${plan.zone.slice(0, 64)}", which is not a valid IANA timezone; it was replaced with a noop placeholder and the steps after it were disconnected instead of falling back to the workflow or import timezone.`, 'Wait step declares an invalid IANA timezone.');
       case 'timezone_required':
-        return severedWait('SHOPIFY_WAIT_TIMEZONE_AMBIGUOUS', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time has no UTC offset and no IANA timezone is configured (step timezone, workflow settings.timezone or import options.timezone); it was replaced with a noop placeholder and the steps after it were disconnected. Add an explicit offset or a timezone instead of relying on the host timezone.`);
+        return severedWait('SHOPIFY_WAIT_TIMEZONE_AMBIGUOUS', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time has no UTC offset and no IANA timezone is configured (step timezone, workflow settings.timezone or import options.timezone); it was replaced with a noop placeholder and the steps after it were disconnected. Add an explicit offset or a timezone instead of relying on the host timezone.`, 'Wait step target time requires an explicit UTC offset or IANA timezone.');
       case 'until_unparseable':
-        return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time could not be parsed; it was replaced with a noop placeholder and the steps after it were disconnected instead of waiting a default delay.`);
+        return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time could not be parsed; it was replaced with a noop placeholder and the steps after it were disconnected instead of waiting a default delay.`, 'Wait step target time could not be parsed.');
       case 'duration_unparseable':
-        return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.durationSec`, `Wait "${rec.title}" duration could not be parsed; it was replaced with a noop placeholder and the steps after it were disconnected instead of waiting a default delay.`);
+        return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.durationSec`, `Wait "${rec.title}" duration could not be parsed; it was replaced with a noop placeholder and the steps after it were disconnected instead of waiting a default delay.`, 'Wait step duration could not be parsed.');
       case 'duration_too_long':
-        return severedWait('SHOPIFY_DURATION_EXCEEDS_MAX', `$.nodes.${rec.nodeId}.durationSec`, `Wait "${rec.title}" lasts ${plan.seconds} seconds, which exceeds the maximum supported wait of ${MAX_WAIT_SECONDS} seconds (365 days); it was replaced with a noop placeholder and the steps after it were disconnected instead of shortening the wait.`);
+        return severedWait('SHOPIFY_DURATION_EXCEEDS_MAX', `$.nodes.${rec.nodeId}.durationSec`, `Wait "${rec.title}" lasts ${plan.seconds} seconds, which exceeds the maximum supported wait of ${MAX_WAIT_SECONDS} seconds (365 days); it was replaced with a noop placeholder and the steps after it were disconnected instead of shortening the wait.`, 'Wait step duration exceeds the maximum supported limit.');
       case 'templated': {
         const translated = translateTemplate(plan.raw, rec.scope);
         if (!isRecord(translated)) {
-          return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time could not be translated; it was replaced with a noop placeholder and the steps after it were disconnected.`);
+          return severedWait('SHOPIFY_WAIT_UNSUPPORTED', `$.nodes.${rec.nodeId}.waitUntil`, `Wait "${rec.title}" target time could not be translated; it was replaced with a noop placeholder and the steps after it were disconnected.`, 'Wait step templated target time could not be translated.');
         }
         return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'wait', title: rec.title, waitUntil: translated }], edges: [], exitPort: 'out' };
       }
@@ -3230,7 +5185,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'For-each loop declares a duplicate parameter key.', { severed: true });
     }
     const loopParamConflict = loopPropsOf(rec).conflict;
     if (loopParamConflict !== null) {
@@ -3243,7 +5198,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'For-each loop supplies conflicting parameter values.', { severed: true });
     }
     const listValue = loopPropsOf(rec).props.list;
     const listRaw = typeof listValue === 'string' && listValue.trim().length > 0 ? listValue : undefined;
@@ -3273,7 +5228,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (conflictedLoops.has(rec.sourceId)) {
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, ...(cyclicLoops.has(rec.sourceId) ? { severed: true } : {}) };
+      return placeholderStep(rec, 'For-each loop has conflicting or cyclic body membership.', { severed: cyclicLoops.has(rec.sourceId) });
     }
     const body = buildScope(rec.sourceId, loopEntries(rec.sourceId));
     const unreachableMembers = scopeMembers(rec.sourceId).filter(member => !body.reachable.has(member.sourceId));
@@ -3287,7 +5242,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true };
+      return placeholderStep(rec, 'For-each loop body contains unreachable or cyclic steps.');
     }
     const missingBody = unresolvedLoopBodies.get(rec.sourceId) ?? [];
     if (missingBody.length > 0) {
@@ -3311,7 +5266,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'For-each loop has no importable body steps.', { severed: true });
     }
     const entry = body.entry ?? String(body.nodes[0]!.id);
     const bodyNodes = [...body.nodes.filter(n => n.id === entry), ...body.nodes.filter(n => n.id !== entry)];
@@ -3336,7 +5291,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
       mappedNodes -= 1;
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'For-each loop body exceeds the maximum serialized size limit.', { severed: true });
     }
     if (isRecord(items) && typeof items.$expr === 'string' && (items.$expr === 'trigger.payload' || items.$expr.startsWith('trigger.payload.'))) {
       warnings.push({
@@ -3813,29 +5768,157 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     for (const [id, value] of incoming) waitBefore.set(id, value);
   }
 
+  const refreshSpec = family ? own(REFRESH_ENTITY_BY_FAMILY, family) : undefined;
+  const refreshDesc = refreshSpec ? descriptors.get(refreshSpec.tool) : undefined;
+  const canAutoRefresh =
+    isWebhookTrigger &&
+    options.autoRefreshAfterWait !== false &&
+    refreshSpec !== undefined &&
+    refreshDesc !== undefined &&
+    refreshDesc.readOnly === true;
+
+  const dominatingWaitAnchor = new Map<string, string>();
+  if (canAutoRefresh) {
+    const scopes = new Set<string | null>([...steps.values()].map(rec => rec.scope));
+    const isWaitAnchor = (rec: StepRec): boolean => rec.kind === 'WAIT' || (rec.kind === 'FOR_EACH' && waitingLoops.has(rec.sourceId));
+    const computeScopeDominators = (scope: string | null): Map<string, Set<string>> => {
+      const members = [...steps.values()].filter(rec => rec.scope === scope);
+      const memberIds = new Set(members.map(rec => rec.sourceId));
+      const preds = new Map<string, string[]>();
+      for (const id of memberIds) preds.set(id, []);
+      for (const edge of usableEdges) {
+        if (memberIds.has(edge.from) && memberIds.has(edge.to)) preds.get(edge.to)!.push(edge.from);
+      }
+      const entries = new Set(members.filter(rec => (preds.get(rec.sourceId)?.length ?? 0) === 0).map(rec => rec.sourceId));
+      const dom = new Map<string, Set<string>>();
+      for (const id of memberIds) dom.set(id, entries.has(id) ? new Set([id]) : new Set(memberIds));
+      for (let pass = 0; pass <= memberIds.size; pass += 1) {
+        let changed = false;
+        for (const id of memberIds) {
+          if (entries.has(id)) continue;
+          const ps = preds.get(id)!;
+          if (ps.length === 0) continue;
+          const next = new Set(dom.get(ps[0]!)!);
+          for (let i = 1; i < ps.length; i += 1) {
+            const pDom = dom.get(ps[i]!)!;
+            for (const x of [...next]) if (!pDom.has(x)) next.delete(x);
+          }
+          next.add(id);
+          const prev = dom.get(id)!;
+          if (next.size !== prev.size || [...next].some(x => !prev.has(x))) {
+            dom.set(id, next);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+      return dom;
+    };
+    const domByScope = new Map<string | null, Map<string, Set<string>>>();
+    for (const scope of scopes) domByScope.set(scope, computeScopeDominators(scope));
+    for (const rec of steps.values()) {
+      if (!postWaitSources.has(rec.sourceId)) continue;
+      let cursor: StepRec | undefined = rec;
+      while (cursor !== undefined) {
+        const dom = domByScope.get(cursor.scope);
+        const myDom = dom?.get(cursor.sourceId);
+        if (dom && myDom) {
+          const candidates = [...myDom].filter(id => id !== cursor!.sourceId && isWaitAnchor(steps.get(id)!));
+          if (candidates.length > 0) {
+            const nearest = candidates.find(cand =>
+              candidates.every(other => other === cand || (dom.get(cand)?.has(other) ?? false)),
+            );
+            if (nearest !== undefined) {
+              dominatingWaitAnchor.set(rec.sourceId, nearest);
+              break;
+            }
+          }
+        }
+        cursor = cursor.scope === null ? undefined : steps.get(cursor.scope);
+      }
+    }
+  }
+
+  const anchorRefreshNodeId = new Map<string, string>();
+  const anchorRefreshConsumers = new Map<string, Set<string>>();
+  const getAnchorRefreshId = (anchorSourceId: string): string => {
+    let id = anchorRefreshNodeId.get(anchorSourceId);
+    if (id === undefined) {
+      const anchorRec = steps.get(anchorSourceId)!;
+      id = toSafeNodeId(`${anchorRec.nodeId}_refresh`, usedIds);
+      anchorRefreshNodeId.set(anchorSourceId, id);
+      refreshNodeIds.add(id);
+    }
+    return id;
+  };
+  const buildRefreshEntityNode = (refreshId: string, label: string): RecordValue => ({
+    id: refreshId,
+    type: 'refresh_entity',
+    title: `Refresh ${family ?? 'entity'} after ${label}`.slice(0, 160),
+    tool: refreshSpec!.tool,
+    schemaHash: refreshDesc!.schemaHash,
+    sideEffects: 'none',
+    args: { [refreshSpec!.idArg]: { $expr: CANONICAL_PAYLOAD_ID_EXPR } },
+  });
+
   const convertGuardedStep = (rec: StepRec, convert: (rec: StepRec) => EmittedStep): EmittedStep => {
     if (conflictedConditions.has(rec.sourceId)) {
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Condition assigns conflicting inline and explicit branches.', { severed: true });
     }
     const probe = new Set<string>();
+    const unrefreshedProbe = new Map<string, { readonly field: string; readonly tool: string }>();
     const aliasProbe = new Set<string>();
     const outer = stalePathProbe;
+    const outerUnrefreshed = unrefreshedFieldProbe;
     const outerAlias = outerLoopAliasProbe;
     const outerLiquid = stepLiquid;
+    const outerRefresh = activeRefreshTarget;
     const liquid: StepLiquid = { nodeId: rec.nodeId, title: rec.title, translations: new Map(), helpers: new Map() };
     stepLiquid = liquid;
-    stalePathProbe = postWaitSources.has(rec.sourceId) ? probe : null;
+    const isPostWait = postWaitSources.has(rec.sourceId);
+    stalePathProbe = isPostWait ? probe : null;
+    unrefreshedFieldProbe = isPostWait ? unrefreshedProbe : null;
     outerLoopAliasProbe = aliasProbe;
+    let selfRefreshId: string | null = null;
+    let selfRefreshUsed = false;
+    let anchorIdUsed: string | null = null;
+    if (isPostWait && canAutoRefresh && rec.kind !== 'WAIT') {
+      const anchorId = dominatingWaitAnchor.get(rec.sourceId);
+      if (anchorId !== undefined) {
+        const refreshId = getAnchorRefreshId(anchorId);
+        activeRefreshTarget = {
+          nodeId: refreshId,
+          tool: refreshSpec!.tool,
+          markUsed: () => {
+            anchorIdUsed = anchorId;
+          },
+        };
+      } else {
+        selfRefreshId = toSafeNodeId(`${rec.nodeId}_refresh`, usedIds);
+        refreshNodeIds.add(selfRefreshId);
+        activeRefreshTarget = {
+          nodeId: selfRefreshId,
+          tool: refreshSpec!.tool,
+          markUsed: () => {
+            selfRefreshUsed = true;
+          },
+        };
+      }
+    } else {
+      activeRefreshTarget = null;
+    }
     let result: EmittedStep;
     try {
       result = convert(rec);
     } finally {
       stalePathProbe = outer;
+      unrefreshedFieldProbe = outerUnrefreshed;
       outerLoopAliasProbe = outerAlias;
       stepLiquid = outerLiquid;
+      activeRefreshTarget = outerRefresh;
     }
-    const placeholder = (): EmittedStep => ({ entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true });
+    const placeholder = (reason: string): EmittedStep => placeholderStep(rec, reason, { severed: true });
     if (aliasProbe.size > 0) {
       pushImportError(
         'SHOPIFY_OUTER_LOOP_VAR_UNSUPPORTED',
@@ -3848,9 +5931,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         mappedNodes -= 1;
         fallbackNodes += 1;
       }
-      return withLiquidHelpers(rec, placeholder(), liquid);
+      return withLiquidHelpers(rec, placeholder('Nested for-each step references an outer loop variable.'), liquid);
     }
-    const staleHit = probe.size > 0 && (liquid.helpers.size > 0 || !(result.placeholder === true && result.nodes.every(node => node.type === 'noop')));
+    const hasConvertedWork = liquid.helpers.size > 0 || !(result.placeholder === true && result.nodes.every(node => node.type === 'noop'));
+    const staleHit = probe.size > 0 && hasConvertedWork;
+    const unrefreshedHit = unrefreshedProbe.size > 0 && hasConvertedWork;
     const waitedSeconds = waitBefore.get(rec.sourceId) ?? 0;
     const windowHit = rec.kind === 'ACTION' && result.placeholder !== true && waitedSeconds >= HTTP_IDEMPOTENCY_WINDOW_SECONDS && result.nodes.some(needsHttpIdempotencyKey);
     if (windowHit) {
@@ -3859,6 +5944,19 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         'SHOPIFY_WAIT_EXCEEDS_IDEMPOTENCY_WINDOW',
         `$.nodes.${rec.nodeId}`,
         `Step "${rec.title}" performs an HTTP write that needs an idempotency key after ${waited}, which can reach the ${HTTP_IDEMPOTENCY_WINDOW_SECONDS} second (360 day) idempotency window the worker enforces, so the write would fail with IDEMPOTENCY_WINDOW_EXCEEDED; it was replaced with a noop placeholder and the steps after it were disconnected. Shorten the wait or split the flow.`,
+        rec.sourceId,
+        rec.nodeId,
+      );
+    }
+    if (unrefreshedHit) {
+      const entries = [...unrefreshedProbe.entries()];
+      const tool = entries[0]![1].tool;
+      const allowed = [...(own(SHOPIFY_REFRESHED_RESOURCE_FIELDS, tool) ?? [])].join(', ');
+      const missingPaths = entries.map(([p, info]) => `"${p}" (field "${info.field}")`).join(', ');
+      pushImportError(
+        'SHOPIFY_POST_WAIT_UNREFRESHED_FIELD',
+        `$.nodes.${rec.nodeId}`,
+        `Step "${rec.title}" runs after a wait and reads ${missingPaths}, which "${tool}" does not return in its refreshed output (${allowed}); it was replaced with a noop placeholder and the steps after it were disconnected instead of silently reading undefined. Read a field returned by ${tool} or fetch the missing data explicitly (for example via shopify_graphql_request).`,
         rec.sourceId,
         rec.nodeId,
       );
@@ -3872,16 +5970,49 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         rec.nodeId,
       );
     }
-    if (!staleHit && !windowHit) return withLiquidHelpers(rec, result, liquid);
-    mappedNodes -= 1;
-    fallbackNodes += 1;
-    return withLiquidHelpers(rec, placeholder(), liquid);
+    if (!staleHit && !unrefreshedHit && !windowHit) {
+      const withLiquid = withLiquidHelpers(rec, result, liquid);
+      if (anchorIdUsed !== null && hasConvertedWork) {
+        let consumers = anchorRefreshConsumers.get(anchorIdUsed);
+        if (!consumers) {
+          consumers = new Set<string>();
+          anchorRefreshConsumers.set(anchorIdUsed, consumers);
+        }
+        consumers.add(rec.sourceId);
+      }
+      if (selfRefreshUsed && selfRefreshId !== null && hasConvertedWork) {
+        const refreshNode = buildRefreshEntityNode(selfRefreshId, rec.title);
+        warnings.push({
+          stepId: rec.sourceId,
+          nodeId: selfRefreshId,
+          code: 'SHOPIFY_POST_WAIT_REFRESH_INSERTED',
+          message: `Automatically inserted refresh_entity step "${selfRefreshId}" (${refreshSpec!.tool}) before "${rec.title}" so it reads fresh ${family} state after a wait.`,
+        });
+        return {
+          ...withLiquid,
+          entry: selfRefreshId,
+          nodes: [refreshNode, ...withLiquid.nodes],
+          edges: [{ from: selfRefreshId, port: 'out', to: withLiquid.entry }, ...withLiquid.edges],
+        };
+      }
+      return withLiquid;
+    }
+    if (result.placeholder !== true) {
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+    }
+    const guardPlaceholderReason = windowHit
+      ? 'HTTP write follows a wait that can exceed the 360-day idempotency window.'
+      : unrefreshedHit
+        ? 'Post-wait step reads fields not returned by the resource refresh tool.'
+        : 'Post-wait step reads mutable fields from the pre-wait webhook snapshot.';
+    return withLiquidHelpers(rec, placeholder(guardPlaceholderReason), liquid);
   };
 
   const convertStep = (rec: StepRec): EmittedStep => {
     if (duplicateSourceIds.has(rec.sourceId)) {
       fallbackNodes += 1;
-      return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
+      return placeholderStep(rec, 'Step shares a duplicate explicit step id.', { severed: true });
     }
     if (rec.kind === 'CONDITION') return convertGuardedStep(rec, convertCondition);
     if (rec.kind === 'WAIT') return convertGuardedStep(rec, convertWait);
@@ -3894,7 +6025,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       code: 'SHOPIFY_STEP_UNSUPPORTED',
       message: `Step "${rec.title}" has an unrecognized kind and was converted to a noop placeholder.`,
     });
-    return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title }], edges: [], exitPort: 'out', placeholder: true };
+    return placeholderStep(rec, 'Shopify Flow step has an unrecognized kind.');
   };
 
   interface ScopeResult {
@@ -4006,6 +6137,38 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
           message: `Step "${rec.title}" only runs after a disconnected condition or wait placeholder, so it was not imported.`,
         });
         continue;
+      }
+      if (canAutoRefresh && !severedSources.has(rec.sourceId)) {
+        const consumers = anchorRefreshConsumers.get(rec.sourceId);
+        const refreshId = anchorRefreshNodeId.get(rec.sourceId);
+        const hasLiveConsumer =
+          consumers !== undefined &&
+          [...consumers].some(consumerId => {
+            const consumer = steps.get(consumerId);
+            if (!consumer) return false;
+            if (consumer.scope === scope) return live.has(consumerId);
+            return ancestorScopes(consumer.scope).some(anc => steps.get(anc)?.scope === scope && live.has(anc));
+          });
+        if (hasLiveConsumer && refreshId !== undefined) {
+          const current = emitted.get(rec.sourceId)!;
+          if (current.placeholder !== true) {
+            const refreshNode = buildRefreshEntityNode(refreshId, rec.title);
+            const spliced: EmittedStep = {
+              ...current,
+              exit: refreshId,
+              exitPort: 'out',
+              nodes: [...current.nodes, refreshNode],
+              edges: [...current.edges, { from: current.exit, port: current.exitPort, to: refreshId }],
+            };
+            emitted.set(rec.sourceId, spliced);
+            warnings.push({
+              stepId: rec.sourceId,
+              nodeId: refreshId,
+              code: 'SHOPIFY_POST_WAIT_REFRESH_INSERTED',
+              message: `Automatically inserted refresh_entity step "${refreshId}" (${refreshSpec!.tool}) after "${rec.title}" so downstream steps read fresh ${family} state instead of the pre-wait webhook snapshot.`,
+            });
+          }
+        }
       }
       const result = emitted.get(rec.sourceId)!;
       nodes.push(...result.nodes);
@@ -4369,7 +6532,14 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         const rec = steps.get(owner);
         if (rec === undefined || placed.has(rec.nodeId)) continue;
         placed.add(rec.nodeId);
-        rewritten.push({ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } });
+        const hit = hits.get(owner);
+        const guardReason =
+          hit && hit.window !== null && hit.stale.size > 0
+            ? 'Step reads stale post-wait fields and exceeds the 360-day HTTP idempotency window.'
+            : hit && hit.window !== null
+              ? 'HTTP write follows a wait that can exceed the 360-day idempotency window.'
+              : 'Post-wait step reads mutable fields from the pre-wait webhook snapshot.';
+        rewritten.push(buildMigrationPlaceholderNode(rec.nodeId, rec.title, sourceNodeTypeOf(rec), guardReason));
       }
       const seenEdges = new Set<string>();
       const rewrittenEdges: FinalEdge[] = [];
@@ -4431,6 +6601,207 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     findings: [...baseValidation.findings, ...importErrorFindings],
   };
 
+  const finalNodesById = new Map<string, RecordValue>();
+  const unresolvedPlaceholderIds: string[] = [];
+  const accountsRequiredSet = new Set<string>();
+  if (isRecord(trigger) && trigger.type === 'webhook' && typeof trigger.provider === 'string' && trigger.provider.trim()) {
+    accountsRequiredSet.add(trigger.provider.trim().toLowerCase());
+  }
+  collectSecretRefs(trigger, accountsRequiredSet);
+
+  const visitFinalNodes = (nodesList: readonly unknown[], depth = 0): void => {
+    if (depth > 16) return;
+    for (const entry of nodesList) {
+      if (!isRecord(entry)) continue;
+      const id = typeof entry.id === 'string' ? entry.id : '';
+      if (id) finalNodesById.set(id, entry);
+      if (isMigrationPlaceholderNode(entry)) {
+        if (id && !unresolvedPlaceholderIds.includes(id)) unresolvedPlaceholderIds.push(id);
+        if (isRecord(entry.config) && typeof entry.config.suggestedConnectTool === 'string') {
+          const account = connectorAccountFromTool(entry.config.suggestedConnectTool);
+          if (account) accountsRequiredSet.add(account);
+        }
+      } else if (
+        (entry.type === 'connect_tool' || entry.type === 'query' || entry.type === 'refresh_entity') &&
+        typeof entry.tool === 'string'
+      ) {
+        const account = connectorAccountFromTool(entry.tool);
+        if (account) accountsRequiredSet.add(account);
+      }
+      const { body, ...ownFields } = entry;
+      collectSecretRefs(ownFields, accountsRequiredSet);
+      if (Array.isArray(body)) {
+        visitFinalNodes(body, depth + 1);
+      } else if (isRecord(body) && Array.isArray(body.nodes)) {
+        visitFinalNodes(body.nodes, depth + 1);
+      }
+    }
+  };
+  visitFinalNodes(convertedNodes);
+
+  const manualReviewReasonByNodeId = new Map<string, string>();
+  let hasActivationBlockingManualReview = false;
+  for (const w of warnings) {
+    if (!w.nodeId || !MANUAL_REVIEW_WARNING_CODES.has(w.code)) continue;
+    const isTriggerWarning = w.nodeId === triggerId;
+    const liveNode = isTriggerWarning ? trigger : finalNodesById.get(w.nodeId);
+    if (!liveNode || (!isTriggerWarning && isMigrationPlaceholderNode(liveNode))) continue;
+    if (!manualReviewReasonByNodeId.has(w.nodeId)) {
+      manualReviewReasonByNodeId.set(w.nodeId, safePlaceholderText(w.message, 512));
+    }
+    if (ACTIVATION_BLOCKING_MANUAL_REVIEW_CODES.has(w.code)) {
+      hasActivationBlockingManualReview = true;
+    }
+  }
+  const manualReviewNodeIds = [...manualReviewReasonByNodeId.keys()];
+
+  const warningByStepId = new Map<string, ShopifyFlowImportWarning[]>();
+  for (const w of warnings) {
+    if (!w.stepId) continue;
+    const list = warningByStepId.get(w.stepId);
+    if (list) list.push(w);
+    else warningByStepId.set(w.stepId, [w]);
+  }
+
+  const stepDiffs: ShopifyMigrationStepDiff[] = [];
+  if (triggerInput && !triggerRec) {
+    const triggerTypeLabel =
+      [triggerInput.task_id, triggerInput.taskId, triggerInput.type, triggerInput.kind, triggerInput.topic].find(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      ) ?? 'TRIGGER';
+    const triggerTitle =
+      [triggerInput.title, triggerInput.label, triggerInput.name].find(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      ) ?? 'Trigger';
+    const triggerError = importErrorFindings.find(f => f.path.startsWith('$.trigger'));
+    const triggerReviewReason = triggerError
+      ? safePlaceholderText(triggerError.message, 512)
+      : manualReviewReasonByNodeId.get(triggerId);
+    stepDiffs.push({
+      sourceStepId: 'trigger',
+      sourceTitle: safePlaceholderText(triggerTitle, 160),
+      sourceNodeType: safePlaceholderText(triggerTypeLabel, 160),
+      targetNodeId: triggerId,
+      targetNodeType: String(trigger.type),
+      status: triggerReviewReason ? 'manual_review' : 'translated',
+      ...(triggerReviewReason ? { reason: triggerReviewReason } : {}),
+    });
+  }
+
+  for (const rec of order) {
+    if (consolidatedTriggerIds.has(rec.sourceId)) continue;
+    if (rec.kind === 'TRIGGER') {
+      const triggerError = importErrorFindings.find(f => f.path.startsWith('$.trigger'));
+      const triggerReviewReason = triggerError
+        ? safePlaceholderText(triggerError.message, 512)
+        : manualReviewReasonByNodeId.get(triggerId);
+      stepDiffs.push({
+        sourceStepId: rec.sourceId,
+        sourceTitle: safePlaceholderText(rec.title, 160),
+        sourceNodeType: sourceNodeTypeOf(rec),
+        targetNodeId: triggerId,
+        targetNodeType: String(trigger.type),
+        status: triggerReviewReason ? 'manual_review' : 'translated',
+        ...(triggerReviewReason ? { reason: triggerReviewReason } : {}),
+      });
+      continue;
+    }
+    const stepEmit = emitted.get(rec.sourceId);
+    const liveNodes: RecordValue[] = [];
+    if (stepEmit) {
+      for (const emittedNode of stepEmit.nodes) {
+        const id = typeof emittedNode.id === 'string' ? emittedNode.id : '';
+        const live = id ? finalNodesById.get(id) : undefined;
+        if (live) liveNodes.push(live);
+      }
+    }
+    if (liveNodes.length === 0) {
+      const directLive = finalNodesById.get(rec.nodeId);
+      if (directLive) liveNodes.push(directLive);
+    }
+    const placeholderNode = liveNodes.find(isMigrationPlaceholderNode);
+    if (placeholderNode) {
+      const reason =
+        typeof placeholderNode.placeholderReason === 'string'
+          ? placeholderNode.placeholderReason
+          : 'Step was converted to a migration placeholder.';
+      const suggested =
+        isRecord(placeholderNode.config) && typeof placeholderNode.config.suggestedConnectTool === 'string'
+          ? placeholderNode.config.suggestedConnectTool
+          : undefined;
+      stepDiffs.push({
+        sourceStepId: rec.sourceId,
+        sourceTitle: safePlaceholderText(rec.title, 160),
+        sourceNodeType: sourceNodeTypeOf(rec),
+        targetNodeId: String(placeholderNode.id),
+        targetNodeType: 'noop',
+        status: 'placeholder',
+        reason,
+        ...(suggested ? { suggestedConnectTool: suggested } : {}),
+      });
+      continue;
+    }
+    if (liveNodes.length === 0) {
+      const stepWarn = (warningByStepId.get(rec.sourceId) ?? []).find(
+        w => w.code === 'SHOPIFY_ORPHAN_SKIPPED' || w.code === 'SHOPIFY_BRANCH_PRUNED',
+      );
+      stepDiffs.push({
+        sourceStepId: rec.sourceId,
+        sourceTitle: safePlaceholderText(rec.title, 160),
+        sourceNodeType: sourceNodeTypeOf(rec),
+        status: 'skipped',
+        reason: safePlaceholderText(stepWarn?.message ?? 'Step was not included in the imported flow graph.', 512),
+      });
+      continue;
+    }
+    const primaryNode = liveNodes.find(n => n.id === rec.nodeId) ?? liveNodes[liveNodes.length - 1]!;
+    const reviewNode = liveNodes.find(n => typeof n.id === 'string' && manualReviewReasonByNodeId.has(n.id));
+    if (reviewNode && typeof reviewNode.id === 'string') {
+      stepDiffs.push({
+        sourceStepId: rec.sourceId,
+        sourceTitle: safePlaceholderText(rec.title, 160),
+        sourceNodeType: sourceNodeTypeOf(rec),
+        targetNodeId: String(reviewNode.id),
+        targetNodeType: String(reviewNode.type),
+        status: 'manual_review',
+        reason: manualReviewReasonByNodeId.get(reviewNode.id)!,
+      });
+      continue;
+    }
+    stepDiffs.push({
+      sourceStepId: rec.sourceId,
+      sourceTitle: safePlaceholderText(rec.title, 160),
+      sourceNodeType: sourceNodeTypeOf(rec),
+      targetNodeId: String(primaryNode.id),
+      targetNodeType: String(primaryNode.type),
+      status: 'translated',
+    });
+  }
+
+  const migrationStatus: ShopifyMigrationStatus = !validation.ok
+    ? 'blocked'
+    : unresolvedPlaceholderIds.length > 0 || manualReviewNodeIds.length > 0
+      ? 'partial'
+      : 'complete';
+
+  const activationBlocked = !validation.ok || unresolvedPlaceholderIds.length > 0 || hasActivationBlockingManualReview;
+  const assessmentStatus: ShopifyMigrationAssessmentStatus = activationBlocked
+    ? 'blocked'
+    : manualReviewNodeIds.length > 0
+      ? 'needs_review'
+      : 'ready';
+
+  const migrationAssessment: ShopifyMigrationAssessment = {
+    status: assessmentStatus,
+    totalSteps: stepDiffs.length,
+    translatedSteps: stepDiffs.filter(diff => diff.status === 'translated').length,
+    unresolvedPlaceholderCount: unresolvedPlaceholderIds.length,
+    manualReviewCount: manualReviewNodeIds.length,
+    accountsRequired: [...accountsRequiredSet].sort(),
+    activationBlocked,
+    stepDiffs,
+  };
+
   return {
     ok: validation.ok,
     definition,
@@ -4444,6 +6815,10 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       droppedCycles,
       warnings,
       validation,
+      migrationStatus,
+      unresolvedPlaceholderIds,
+      manualReviewNodeIds,
+      migrationAssessment,
     },
     liquidTranslations,
   };

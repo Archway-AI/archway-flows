@@ -1,0 +1,121 @@
+2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Customer Post-Wait Loyalty Tier Refresh"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "99999999-9999-4999-8999-999999999901",
+        "task_id": "shopify::admin::customer_updated",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Customer updated",
+        "config_field_values": []
+      },
+      {
+        "step_id": "99999999-9999-4999-8999-999999999902",
+        "task_id": "shopify::flow::wait",
+        "task_type": "WAIT",
+        "task_version": "0.1",
+        "name": "Wait 24 hours",
+        "config_field_values": [
+          {
+            "config_field_id": "duration",
+            "value": "24"
+          },
+          {
+            "config_field_id": "unit",
+            "value": "HOURS"
+          }
+        ]
+      },
+      {
+        "step_id": "99999999-9999-4999-8999-999999999903",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Loyalty gold threshold",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"operator\":\"AND\",\"conditions\":[{\"field\":\"customer.amountSpent.amount\",\"operator\":\"GREATER_THAN_OR_EQUAL_TO\",\"value\":\"1000\"},{\"field\":\"customer.tags\",\"operator\":\"INCLUDES\",\"value\":\"loyalty\"}]}"
+          }
+        ]
+      },
+      {
+        "step_id": "99999999-9999-4999-8999-999999999904",
+        "task_id": "shopify::admin::update_customer_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Set customer tier metafield",
+        "config_field_values": [
+          {
+            "config_field_id": "namespace",
+            "value": "loyalty"
+          },
+          {
+            "config_field_id": "key",
+            "value": "tier"
+          },
+          {
+            "config_field_id": "value",
+            "value": "gold-{{ customer.amountSpent.amount | round }}"
+          }
+        ]
+      },
+      {
+        "step_id": "99999999-9999-4999-8999-999999999905",
+        "task_id": "shopify::admin::update_company_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Set company tier metafield",
+        "config_field_values": [
+          {
+            "config_field_id": "company_id",
+            "value": "gid://shopify/Company/42"
+          },
+          {
+            "config_field_id": "namespace",
+            "value": "b2b"
+          },
+          {
+            "config_field_id": "key",
+            "value": "account_tier"
+          },
+          {
+            "config_field_id": "value",
+            "value": "gold"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "99999999-9999-4999-8999-999999999901",
+        "from_port_id": "output",
+        "to_step_id": "99999999-9999-4999-8999-999999999902",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "99999999-9999-4999-8999-999999999902",
+        "from_port_id": "output",
+        "to_step_id": "99999999-9999-4999-8999-999999999903",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "99999999-9999-4999-8999-999999999903",
+        "from_port_id": "then",
+        "to_step_id": "99999999-9999-4999-8999-999999999904",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "99999999-9999-4999-8999-999999999904",
+        "from_port_id": "output",
+        "to_step_id": "99999999-9999-4999-8999-999999999905",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

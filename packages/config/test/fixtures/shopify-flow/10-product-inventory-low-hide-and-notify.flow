@@ -1,0 +1,140 @@
+0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Inventory Low Hide and Product Sync"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+        "task_id": "shopify::admin::product_variant_inventory_quantity_changed",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Product variant inventory quantity changed",
+        "config_field_values": []
+      },
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02",
+        "task_id": "shopify::admin::get_product_data",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Query matching products",
+        "config_field_values": [
+          {
+            "config_field_id": "query",
+            "value": "status:active"
+          },
+          {
+            "config_field_id": "max_root_records",
+            "value": "10"
+          }
+        ]
+      },
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03",
+        "task_id": "shopify::admin::get_inventory_data",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Query inventory levels",
+        "config_field_values": [
+          {
+            "config_field_id": "query",
+            "value": "sku:SKU-100"
+          }
+        ]
+      },
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa04",
+        "task_id": "shopify::admin::hide_product",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Hide out of stock product",
+        "config_field_values": [
+          {
+            "config_field_id": "product_id",
+            "value": "gid://shopify/Product/777"
+          },
+          {
+            "config_field_id": "publication_id",
+            "value": "gid://shopify/Publication/1"
+          }
+        ]
+      },
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05",
+        "task_id": "shopify::admin::publish_product",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Publish backup product",
+        "config_field_values": [
+          {
+            "config_field_id": "product_id",
+            "value": "gid://shopify/Product/778"
+          },
+          {
+            "config_field_id": "publication_id",
+            "value": "gid://shopify/Publication/1"
+          }
+        ]
+      },
+      {
+        "step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa06",
+        "task_id": "shopify::admin::update_product_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Mark product stock status",
+        "config_field_values": [
+          {
+            "config_field_id": "product_id",
+            "value": "gid://shopify/Product/777"
+          },
+          {
+            "config_field_id": "namespace",
+            "value": "inventory"
+          },
+          {
+            "config_field_id": "key",
+            "value": "visibility"
+          },
+          {
+            "config_field_id": "value",
+            "value": "hidden"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+        "from_port_id": "output",
+        "to_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02",
+        "from_port_id": "output",
+        "to_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03",
+        "from_port_id": "output",
+        "to_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa04",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa04",
+        "from_port_id": "output",
+        "to_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa05",
+        "from_port_id": "output",
+        "to_step_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa06",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

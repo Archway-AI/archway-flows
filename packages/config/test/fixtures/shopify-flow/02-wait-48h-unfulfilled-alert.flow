@@ -1,0 +1,117 @@
+7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Wait 48h Unfulfilled SLA Alert"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "22222222-2222-4222-8222-222222222201",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222202",
+        "task_id": "shopify::flow::wait",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Wait 48 hours",
+        "config_field_values": [
+          {
+            "config_field_id": "duration",
+            "value": "48"
+          },
+          {
+            "config_field_id": "unit",
+            "value": "HOURS"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222203",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Still unfulfilled",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"lhs\":{\"type\":\"variable\",\"value\":\"order.displayFulfillmentStatus\"},\"operator\":\"EQUAL_TO\",\"rhs\":{\"type\":\"literal\",\"value\":\"UNFULFILLED\"}}"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222204",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Escalate SLA breach",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#fulfillment-sla"
+          },
+          {
+            "config_field_id": "message",
+            "value": "Order {{ order.name }} ({{ order.totalPriceSet.shopMoney.amount | money }}) still unfulfilled after 48h. Tags: {{ order.tags | join: ', ' }}"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222205",
+        "task_id": "shopify::admin::update_order_metafield",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Record SLA breach metafield",
+        "config_field_values": [
+          {
+            "config_field_id": "namespace",
+            "value": "ops"
+          },
+          {
+            "config_field_id": "key",
+            "value": "sla_breach"
+          },
+          {
+            "config_field_id": "type",
+            "value": "single_line_text_field"
+          },
+          {
+            "config_field_id": "value",
+            "value": "breached:{{ order.note | default: 'none' }}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222201",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222202",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222202",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222203",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222203",
+        "from_port_id": "then",
+        "to_step_id": "22222222-2222-4222-8222-222222222204",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222204",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222205",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

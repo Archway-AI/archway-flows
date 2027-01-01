@@ -72,6 +72,14 @@ function replaceText(value: string, search: string, replacement: string): string
   return pieces.join(replacement);
 }
 
+function replaceFirstText(value: string, search: string, replacement: string): string {
+  if (search === '' || replacement.includes('\\')) return failAtRuntime();
+  const index = value.indexOf(search);
+  if (index === -1) return value;
+  checkExpansion(value.length + replacement.length - search.length);
+  return `${value.slice(0, index)}${replacement}${value.slice(index + search.length)}`;
+}
+
 function splitText(value: string, separator: string): string[] {
   if (separator === ' ') return value.split(/[\0\t\n\v\f\r ]+/).filter(item => item !== '');
   const items = separator === '' ? [...value] : value.split(separator);
@@ -118,6 +126,16 @@ function decimalOf(value: LiquidConstant): Decimal {
   return { digits: exact(Number(/^[+-]?\d+/.exec(raw)?.[0] ?? 0)), scale: 0, isFloat: false };
 }
 
+function decimalToNumber(dec: Decimal): number {
+  return dec.scale === 0 ? dec.digits : Number(`${dec.digits}e-${dec.scale}`);
+}
+
+function formatFloat(result: number): string {
+  if (result === 0) return '0.0';
+  if (Math.abs(result) < 0.0001 || Math.abs(result) >= 1e16) return failAtRuntime();
+  return Number.isInteger(result) ? `${result}.0` : String(result);
+}
+
 function calculate(leftValue: LiquidConstant, name: string, rightValue: LiquidConstant): string {
   const left = decimalOf(leftValue);
   const right = decimalOf(rightValue);
@@ -140,9 +158,171 @@ function calculate(leftValue: LiquidConstant, name: string, rightValue: LiquidCo
   }
   if (!isFloat) return String(digits);
   const result = places === 0 ? digits : Number(`${digits}e-${places}`);
-  if (result === 0) return '0.0';
-  if (Math.abs(result) < 0.0001 || Math.abs(result) >= 1e16) return failAtRuntime();
-  return Number.isInteger(result) ? `${result}.0` : String(result);
+  return formatFloat(result);
+}
+
+const CURRENCY_SYMBOLS: Readonly<Record<string, string>> = {
+  USD: '$',
+  CAD: '$',
+  AUD: '$',
+  NZD: '$',
+  MXN: '$',
+  EUR: '€',
+  GBP: '£',
+  JPY: '¥',
+  INR: '₹',
+};
+
+function formatMoney(value: LiquidConstant, mode: 'money' | 'money_with_currency' | 'money_without_currency', currencyArg?: LiquidConstant): string {
+  if (value === null || value === '') return '';
+  const raw = textOf(value).trim();
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) return failAtRuntime();
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.abs(parsed) >= 1e15) return failAtRuntime();
+  const fixed = Math.abs(parsed).toFixed(2);
+  const [intPart = '0', fracPart = '00'] = fixed.split('.');
+  const formatted = `${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${fracPart}`;
+  const sign = parsed < 0 && fixed !== '0.00' ? '-' : '';
+  if (mode === 'money_without_currency') return `${sign}${formatted}`;
+  const rawCur = currencyArg !== undefined && currencyArg !== null ? textOf(currencyArg).trim() : '';
+  const code = rawCur === '' ? 'USD' : rawCur.toUpperCase();
+  const symbol = Object.hasOwn(CURRENCY_SYMBOLS, code)
+    ? CURRENCY_SYMBOLS[code]!
+    : /^[A-Z]{3}$/.test(code)
+      ? '$'
+      : rawCur;
+  if (mode === 'money') return `${sign}${symbol}${formatted}`;
+  const suffix = /^[A-Z]{3}$/.test(code) ? code : 'USD';
+  return `${sign}${symbol}${formatted} ${suffix}`;
+}
+
+function roundNumber(value: LiquidConstant, placesArg?: LiquidConstant): string {
+  const dec = decimalOf(value);
+  const num = decimalToNumber(dec);
+  const places = placesArg === undefined ? 0 : Math.max(0, Math.min(12, Math.trunc(decimalToNumber(decimalOf(placesArg)))));
+  const factor = 10 ** places;
+  const shifted = Math.abs(num) * factor;
+  const rounded = (num < 0 ? -1 : 1) * Math.round(shifted + 1e-12) / factor;
+  if (places === 0) return String(rounded === 0 ? 0 : rounded);
+  return formatFloat(rounded);
+}
+
+function absNumber(value: LiquidConstant): string {
+  const dec = decimalOf(value);
+  const num = Math.abs(decimalToNumber(dec));
+  return dec.isFloat ? formatFloat(num) : String(num);
+}
+
+function clampNumber(value: LiquidConstant, bound: LiquidConstant, mode: 'min' | 'max'): string {
+  const left = decimalOf(value);
+  const right = decimalOf(bound);
+  const a = decimalToNumber(left);
+  const b = decimalToNumber(right);
+  const chosen = mode === 'max' ? Math.max(a, b) : Math.min(a, b);
+  return left.isFloat || right.isFloat ? formatFloat(chosen) : String(chosen);
+}
+
+function sliceValue(value: LiquidConstant, offsetArg: LiquidConstant, lengthArg?: LiquidConstant): LiquidConstant {
+  const offset = Math.trunc(decimalToNumber(decimalOf(offsetArg)));
+  const length = lengthArg === undefined ? 1 : Math.trunc(decimalToNumber(decimalOf(lengthArg)));
+  if (value !== null && typeof value === 'object') {
+    if (length <= 0) return [];
+    const start = offset < 0 ? value.length + offset : offset;
+    if (start < 0 || start >= value.length) return [];
+    return value.slice(start, start + length);
+  }
+  const chars = [...textOf(value)];
+  if (length <= 0) return '';
+  const start = offset < 0 ? chars.length + offset : offset;
+  if (start < 0 || start >= chars.length) return '';
+  return chars.slice(start, start + length).join('');
+}
+
+function truncateText(value: LiquidConstant, limitArg?: LiquidConstant, ellipsisArg?: LiquidConstant): string {
+  const source = textOf(value);
+  const limit = limitArg === undefined ? 50 : Math.max(0, Math.trunc(decimalToNumber(decimalOf(limitArg))));
+  const ellipsis = ellipsisArg === undefined ? '...' : textOf(ellipsisArg);
+  const chars = [...source];
+  if (chars.length <= limit) return source;
+  const ellChars = [...ellipsis];
+  const keep = Math.max(0, limit - ellChars.length);
+  const out = `${chars.slice(0, keep).join('')}${ellipsis}`;
+  checkExpansion(out.length);
+  return out;
+}
+
+function truncateWordsText(value: LiquidConstant, limitArg?: LiquidConstant, ellipsisArg?: LiquidConstant): string {
+  const source = textOf(value);
+  const limit = limitArg === undefined ? 15 : Math.max(1, Math.trunc(decimalToNumber(decimalOf(limitArg))));
+  const ellipsis = ellipsisArg === undefined ? '...' : textOf(ellipsisArg);
+  const trimmed = source.trim();
+  const words = trimmed === '' ? [] : trimmed.split(/\s+/);
+  if (words.length <= limit) return source;
+  const out = `${words.slice(0, limit).join(' ')}${ellipsis}`;
+  checkExpansion(out.length);
+  return out;
+}
+
+function newlineToBr(value: string): string {
+  const out = value.replace(/\r?\n/g, '<br />\n');
+  checkExpansion(out.length);
+  return out;
+}
+
+function stripHtml(value: string): string {
+  return value
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]+>/g, '');
+}
+
+function escapeHtml(value: string): string {
+  const table: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const out = value.replace(/[&<>"']/g, ch => table[ch]!);
+  checkExpansion(out.length);
+  return out;
+}
+
+function sortList(value: LiquidConstant): LiquidConstant[] {
+  if (value === null) return [];
+  if (typeof value !== 'object') return failAtRuntime();
+  return [...value].sort((left, right) => {
+    if (left === null && right === null) return 0;
+    if (left === null) return 1;
+    if (right === null) return -1;
+    if (typeof left === 'number' && typeof right === 'number') return left - right;
+    const a = String(left);
+    const b = String(right);
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+function uniqList(value: LiquidConstant): LiquidConstant[] {
+  if (value === null) return [];
+  if (typeof value !== 'object') return failAtRuntime();
+  const seen = new Set<string>();
+  const out: LiquidConstant[] = [];
+  for (const entry of value) {
+    const key = `${typeof entry}:${JSON.stringify(entry)}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function compactList(value: LiquidConstant): LiquidConstant[] {
+  if (value === null) return [];
+  if (typeof value !== 'object') return failAtRuntime();
+  return value.filter(entry => entry !== null);
+}
+
+function reverseList(value: LiquidConstant): LiquidConstant[] {
+  if (value === null) return [];
+  if (typeof value !== 'object') return failAtRuntime();
+  return [...value].reverse();
 }
 
 function applyFilter(name: string, value: LiquidConstant, args: readonly LiquidConstant[], allowFalse: boolean): LiquidConstant {
@@ -161,6 +341,9 @@ function applyFilter(name: string, value: LiquidConstant, args: readonly LiquidC
     case 'replace':
     case 'remove':
       return replaceText(textOf(value), textOf(argument), textOf(args[1] ?? null));
+    case 'replace_first':
+    case 'remove_first':
+      return replaceFirstText(textOf(value), textOf(argument), textOf(args[1] ?? null));
     case 'append':
       return textOf(value) + textOf(argument);
     case 'prepend':
@@ -181,6 +364,45 @@ function applyFilter(name: string, value: LiquidConstant, args: readonly LiquidC
       return isBlank(value) || (value === false && !allowFalse) ? (args.length === 0 ? '' : argument) : value;
     case 'json':
       return JSON.stringify(value);
+    case 'money':
+    case 'money_with_currency':
+    case 'money_without_currency':
+      return formatMoney(value, name, args[0]);
+    case 'round':
+      return roundNumber(value, args[0]);
+    case 'floor':
+      return String(Math.floor(decimalToNumber(decimalOf(value))));
+    case 'ceil':
+      return String(Math.ceil(decimalToNumber(decimalOf(value))));
+    case 'abs':
+      return absNumber(value);
+    case 'at_least':
+      return clampNumber(value, argument, 'max');
+    case 'at_most':
+      return clampNumber(value, argument, 'min');
+    case 'slice':
+      return sliceValue(value, argument, args[1]);
+    case 'truncate':
+      return truncateText(value, args[0], args[1]);
+    case 'truncatewords':
+      return truncateWordsText(value, args[0], args[1]);
+    case 'newline_to_br':
+      return newlineToBr(textOf(value));
+    case 'strip_html':
+      return stripHtml(textOf(value));
+    case 'escape':
+      return escapeHtml(textOf(value));
+    case 'sort':
+      return args.length === 0 ? sortList(value) : failAtRuntime();
+    case 'uniq':
+      return uniqList(value);
+    case 'compact':
+      return compactList(value);
+    case 'reverse':
+      return reverseList(value);
+    case 'map':
+    case 'where':
+      return failAtRuntime();
     default:
       return calculate(value, name, argument);
   }
@@ -205,6 +427,12 @@ function foldDynamicFilter(name: string, value: LiquidFold, args: readonly Liqui
       );
     case 'url_encode':
       return runs.map(urlEncode);
+    case 'escape':
+      return runs.map(escapeHtml);
+    case 'newline_to_br':
+      return runs.map(newlineToBr);
+    case 'strip_html':
+      return runs.map(stripHtml);
     case 'append':
       return joinRuns(runs, argument);
     case 'prepend':
@@ -227,17 +455,47 @@ function foldDynamicFilter(name: string, value: LiquidFold, args: readonly Liqui
         return replaced;
       });
     }
+    case 'replace_first':
+    case 'remove_first': {
+      const replacement = args[1]?.runs ?? [''];
+      const search = args[0]?.constant;
+      if (!hasText || typeof search !== 'string' || search === '') return [...runs, ...replacement, ''];
+      let replacedOnce = false;
+      return runs.flatMap(run => {
+        if (replacedOnce) return [run];
+        const index = run.indexOf(search);
+        if (index === -1) return [run];
+        replacedOnce = true;
+        checkExpansion(run.length + replacement.join('').length);
+        const before = run.slice(0, index);
+        const after = run.slice(index + search.length);
+        if (replacement.length <= 1) return [`${before}${replacement[0] ?? ''}${after}`];
+        return [before + (replacement[0] ?? ''), ...replacement.slice(1, -1), (replacement.at(-1) ?? '') + after];
+      });
+    }
     case 'split': {
       const separator = args[0]?.constant;
       return typeof separator === 'string' && separator !== '' ? runs.map(run => run.replaceAll(separator, '')) : runs;
     }
     case 'join':
-      return hasText ? runs : [...runs, ...argument, ''];
     case 'default':
       return hasText ? runs : [...runs, ...argument, ''];
+    case 'truncate':
+    case 'truncatewords': {
+      const ellipsis = args[1]?.runs ?? ['...'];
+      return [...runs, ...ellipsis, ''];
+    }
+    case 'money':
+    case 'money_with_currency':
+      return [...argument, ''];
     case 'first':
     case 'last':
     case 'json':
+    case 'uniq':
+    case 'compact':
+    case 'reverse':
+    case 'sort':
+    case 'slice':
       return runs;
     default:
       return LIQUID_DYNAMIC.runs;

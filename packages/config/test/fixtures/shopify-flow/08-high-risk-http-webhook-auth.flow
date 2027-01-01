@@ -1,0 +1,71 @@
+3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "High Risk Order Webhook Push"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "88888888-8888-4888-8888-888888888801",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "88888888-8888-4888-8888-888888888802",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "High risk or promo abuse",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"or\":[{\"field\":\"order.riskLevel\",\"operator\":\"EQUAL_TO\",\"value\":\"HIGH\"},{\"field\":\"order.discountCodes\",\"operator\":\"CONTAINS\",\"value\":\"TEST99\"}]}"
+          }
+        ]
+      },
+      {
+        "step_id": "88888888-8888-4888-8888-888888888803",
+        "task_id": "shopify::flow::send_http_request",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Push fraud webhook",
+        "config_field_values": [
+          {
+            "config_field_id": "method",
+            "value": "POST"
+          },
+          {
+            "config_field_id": "url",
+            "value": "https://fraud.example.com/v1/alerts"
+          },
+          {
+            "config_field_id": "headers",
+            "value": "[{\"key\":\"Content-Type\",\"value\":\"application/json\"},{\"key\":\"Authorization\",\"value\":\"Bearer fraud_demo_placeholder_token_9999\"}]"
+          },
+          {
+            "config_field_id": "body",
+            "value": "{\"shop\":\"{{ shop.myshopifyDomain }}\",\"order\":\"{{ order.name }}\",\"risk\":\"{{ order.riskLevel }}\",\"gateways\":\"{{ order.paymentGatewayNames | join: ',' }}\",\"shipping\":\"{{ order.shippingLines | map: 'title' | join: ',' }}\"}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "88888888-8888-4888-8888-888888888801",
+        "from_port_id": "output",
+        "to_step_id": "88888888-8888-4888-8888-888888888802",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "88888888-8888-4888-8888-888888888802",
+        "from_port_id": "then",
+        "to_step_id": "88888888-8888-4888-8888-888888888803",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}
