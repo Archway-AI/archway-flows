@@ -111,7 +111,7 @@ function isRecordObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function classifyDryRunStepProvenance(
-  step: Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'output'>,
+  step: Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'simulated' | 'output'>,
 ): DryRunProvenanceInfo {
   if (step.usedPinData === true) {
     return {
@@ -151,6 +151,7 @@ export function classifyDryRunStepProvenance(
     };
   }
   if (
+    step.simulated === true ||
     output?.simulated === true ||
     (output?.dryRun === true && typeof step.type === 'string' && SIMULATED_STEP_TYPES.has(step.type))
   ) {
@@ -170,7 +171,7 @@ export function classifyDryRunStepProvenance(
 }
 
 export function summarizeDryRunProvenance(
-  steps: readonly Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'output'>[],
+  steps: readonly Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'simulated' | 'output'>[],
   notReachedCount = 0,
 ): DryRunProvenanceCounts {
   let executed = 0;

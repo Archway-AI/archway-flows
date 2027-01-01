@@ -12,6 +12,7 @@ import { ImportFlowModal } from '../../components/ImportFlowModal';
 import { FilterBar, FilterPills, ServiceIcon, StatusMark } from '../../components/list-parts';
 import { FLOW_STATES, flowState, isPausedFlowStatus, loadAutomations, matchesFlowStatus, normalizeFlowStatusFilter, startsWhen } from '../../lib/automations';
 import { runState, whenText } from '../../lib/run-words';
+import { SIMULATED_RUN_BANNER_LABEL } from '../../lib/run-provenance';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioFlowSummary } from '../../lib/types';
 import { useCanCreate, ViewOnlyNote } from './automation-access';
@@ -79,9 +80,10 @@ export function AutomationTable({
           cell: ({ lastRun, title }) => {
             if (!lastRun) return lastRun === null ? <span className="max-sm:text-[13px] text-ds-muted">Never run</span> : <span>—</span>;
             const result = runState(lastRun);
+            const lastRunSimulated = !lastRun.dryRun && (lastRun.has_simulated_steps === true || lastRun.hasSimulatedSteps === true);
             return <div>
               <span className="hidden sm:inline whitespace-nowrap">{[lastRun.dryRun && 'Test run', lastRun.startedAt && whenText(lastRun.startedAt)].filter(Boolean).join(', ')}</span>
-              {result.tone !== 'failed' && <div>{result.tone === 'ok' ? <span className="studio-muted studio-auto-succeeded">{result.word}</span> : <StatusMark tone={result.tone}>{result.word}</StatusMark>}</div>}
+              {result.tone !== 'failed' && <div>{lastRunSimulated && result.tone === 'ok' ? <Badge tone="warn" title={SIMULATED_RUN_BANNER_LABEL}>Simulated</Badge> : result.tone === 'ok' ? <span className="studio-muted studio-auto-succeeded">{result.word}</span> : <StatusMark tone={result.tone}>{result.word}</StatusMark>}</div>}
               {result.tone === 'failed' && (
                 <Link className="studio-auto-failed" href={`/runs?run=${encodeURIComponent(lastRun.id)}`}>
                   <span className="hidden sm:inline">See failed run</span><span className="sm:hidden">Failed</span><span className="studio-sr-only"> of {title}</span>

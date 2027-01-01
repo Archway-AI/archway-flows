@@ -18,6 +18,13 @@ import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REP
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { classifyDryRunStepProvenance } from '../../lib/test-results';
+import {
+  extractOperationReceipt,
+  isRunSimulated,
+  isStepSimulated,
+  SIMULATED_RUN_BANNER_LABEL,
+  SIMULATED_STEP_EXPLANATION,
+} from '../../lib/run-provenance';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
@@ -380,6 +387,7 @@ export function RunRow({
 }) {
   const [subject, setSubject] = useState<string>();
   const state = runState(run);
+  const runSimulated = isRunSimulated(run);
   const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, run.pendingActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
@@ -397,13 +405,14 @@ export function RunRow({
   }, [linked, state.filter]);
 
   return (
-    <li className="runs-item" data-tone={state.tone}>
+    <li className="runs-item" data-tone={runSimulated && state.tone === 'ok' ? 'waiting' : state.tone} data-run-provenance={runSimulated ? 'simulated' : undefined}>
       <div className="runs-grid">
         <div className="runs-what">
           <div>
             <strong className="studio-row-name" title={title} tabIndex={0}>{title}</strong>
             {open && <span>{subject ?? (run.trigger && startsWhen(run.trigger).words)}</span>}
             {run.dryRun && <span>Test run from the editor</span>}
+            {runSimulated && <span className="runs-note" data-tone="waiting">{SIMULATED_RUN_BANNER_LABEL}</span>}
             {!open && state.filter === 'failed' && <span className="runs-note" data-tone="failed">{stoppedBecause(run.errorSummary, run.status)}</span>}
           </div>
         </div>
@@ -412,7 +421,20 @@ export function RunRow({
           {howLong && <span>{howLong}</span>}
         </div>
         <div>
-          <StatusMark tone={state.tone}>{state.word}</StatusMark>
+          {runSimulated && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+              Simulated
+            </Badge>
+          ) : (
+            <span className="runs-status-badges">
+              <StatusMark tone={state.tone}>{state.word}</StatusMark>
+              {runSimulated && (
+                <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+                  Simulated
+                </Badge>
+              )}
+            </span>
+          )}
         </div>
         <div className="runs-next">
           {state.filter === 'waiting_approval' && onApprovalDecision && run.pendingActionId && (
@@ -510,8 +532,22 @@ function RunDetail({
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
         const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
+        const runSimulated = isRunSimulated(run, steps);
         return (
           <>
+            {runSimulated && (
+              <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                    {SIMULATED_RUN_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">
+                    One or more steps returned demo fixture data (<code>_meta.simulated: true</code>). No live external write was confirmed by a connected provider.
+                  </p>
+                </div>
+              </div>
+            )}
             {(state.filter === 'failed' || action || inlineApproval) && <div className="runs-overview">
             {state.filter === 'failed' && (
               <div className="runs-stopped">
@@ -561,8 +597,15 @@ function RunDetail({
                     run.dryRun && (step.status === 'succeeded' || step.status === 'skipped')
                       ? classifyDryRunStepProvenance(step)
                       : null;
+                  const recordedSimulated = !run.dryRun && isStepSimulated(step);
+                  const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);
+                  const operationReceipt = extractOperationReceipt(step, {
+                    run,
+                    node,
+                    versionNumber: snapshot.version?.version,
+                  });
                   return (
-                    <li key={step.nodeId} data-status={step.status} data-provenance={dryRunProvenance?.kind}>
+                    <li key={step.nodeId} data-status={step.status} data-provenance={stepProvenanceAttr}>
                       <span>{index + 1}</span>
                       {stopped && (node ? <span className="studio-small-icon"><StepIcon visual={classifyFlowStep(trigger ? 'trigger' : 'node', node, false)} nodeType={node.type} /></span> : <Clock size={16} />)}
                       <div>
@@ -576,6 +619,30 @@ function RunDetail({
                             >
                               {dryRunProvenance.label}
                             </Badge>
+                          ) : recordedSimulated ? (
+                            step.status === 'failed' || step.status === 'timed_out' ? (
+                              <span className="runs-status-badges">
+                                <span>
+                                  {stepState(step.status)}
+                                  {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                                </span>
+                                <Badge
+                                  tone="warn"
+                                  className="studio-provenance-badge is-simulated"
+                                  title={SIMULATED_STEP_EXPLANATION}
+                                >
+                                  Simulated
+                                </Badge>
+                              </span>
+                            ) : (
+                              <Badge
+                                tone="warn"
+                                className="studio-provenance-badge is-simulated"
+                                title={SIMULATED_STEP_EXPLANATION}
+                              >
+                                Simulated
+                              </Badge>
+                            )
                           ) : (
                             <>
                               {stepState(step.status)}
@@ -583,6 +650,40 @@ function RunDetail({
                             </>
                           )}
                         </span>
+                        {recordedSimulated && (
+                          <p className="studio-muted">
+                            Connector returned demo fixture data (<code>_meta.simulated: true</code>) — no live external write was performed.
+                          </p>
+                        )}
+                        {operationReceipt && (
+                          <div
+                            className="studio-operation-receipt"
+                            data-operation-receipt={operationReceipt.mode}
+                            aria-label="Operation Receipt"
+                          >
+                            <div className="studio-operation-receipt-head">
+                              <span className="studio-field-label">Operation Receipt</span>
+                              <Badge tone="ok" className="studio-provenance-badge is-live">
+                                Live
+                              </Badge>
+                              {operationReceipt.version && (
+                                <span className="studio-operation-receipt-version mono">
+                                  {operationReceipt.version}
+                                </span>
+                              )}
+                            </div>
+                            {operationReceipt.identifiers.length > 0 && (
+                              <dl className="studio-operation-receipt-list">
+                                {operationReceipt.identifiers.map(item => (
+                                  <div key={`${item.key}:${item.value}`} className="studio-operation-receipt-item">
+                                    <dt>{item.label}</dt>
+                                    <dd className="mono">{item.value}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            )}
+                          </div>
+                        )}
                         {step.outputCleared && <p>Output removed.</p>}
                         {step.outputTruncated && <p>Only part of the output is available.</p>}
                         {step !== stopped && (step.status === 'failed' || step.status === 'timed_out') && (

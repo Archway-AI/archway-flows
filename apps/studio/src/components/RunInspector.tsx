@@ -3,6 +3,13 @@
 import { SlowRetry } from './SlowRetry';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
 import { classifyDryRunStepProvenance, flattenResultRows } from '../lib/test-results';
+import {
+  extractOperationReceipt,
+  isRunSimulated,
+  isStepSimulated,
+  SIMULATED_RUN_BANNER_LABEL,
+  SIMULATED_STEP_EXPLANATION,
+} from '../lib/run-provenance';
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
 import { InlineApprovalControls } from './InlineApprovalControls';
@@ -138,7 +145,10 @@ function mergeStepUpdate(steps: readonly StudioRunStep[], incoming: StudioRunSte
 }
 
 function runLabel(run: StudioRun) {
-  return [run.startedAt ? whenText(run.startedAt) : 'No start time', runState(run).word].join(' · ');
+  const stateWord = !run.dryRun && isRunSimulated(run) && runState(run).tone === 'ok'
+    ? 'Simulated (Demo mode)'
+    : runState(run).word;
+  return [run.startedAt ? whenText(run.startedAt) : 'No start time', stateWord].join(' · ');
 }
 
 function ChangedValues({ steps, labels }: { labels: string[]; steps: (StudioRunStep | undefined)[] }) {
@@ -744,7 +754,39 @@ export function RunInspector({
     !steps.some(entry => entry.nodeId === node.id) &&
     !(node.type === 'noop' && !pinned.edges.some(edge => edge.from === node.id)));
   const stepTotal = missingSteps && new Set([...steps.map(entry => entry.nodeId), ...missingSteps.map(node => node.id)]).size;
-  const badge = runVerified && activeRun && <span className="studio-run-state"><StatusMark tone={runState(activeRun).tone}>{runState(activeRun).word}</StatusMark></span>;
+  const runIsSimulated = Boolean(runVerified && activeRun && isRunSimulated(activeRun, steps));
+  const selectedStepNode = step
+    ? pinned?.trigger.id === step.nodeId
+      ? pinned.trigger
+      : pinned?.nodes.find(item => item.id === step.nodeId)
+    : undefined;
+  const selectedStepSimulated = Boolean(step && !activeRun?.dryRun && isStepSimulated(step));
+  const selectedStepReceipt = step
+    ? extractOperationReceipt(step, {
+        run: activeRun,
+        node: selectedStepNode,
+        versionNumber: snapshot.version?.version,
+      })
+    : null;
+  const runTone = activeRun ? runState(activeRun).tone : 'neutral';
+  const badge = runVerified && activeRun && (
+    <span className="studio-run-state" data-run-provenance={runIsSimulated ? 'simulated' : undefined}>
+      {runIsSimulated && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+          Simulated
+        </Badge>
+      ) : (
+        <>
+          <StatusMark tone={runTone}>{runState(activeRun).word}</StatusMark>
+          {runIsSimulated && (
+            <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+              Simulated
+            </Badge>
+          )}
+        </>
+      )}
+    </span>
+  );
   const actions = <>
     {badgeTarget ? createPortal(badge, badgeTarget) : badge}
         {canStop && runVerified && activeRun?.flowSlug === flowSlug && (
@@ -790,6 +832,19 @@ export function RunInspector({
 
       <div className="studio-inspector-section" data-run-layout={besideCanvas ? 'panel' : 'full'}>
         {runVerified && activeRun && <div className="studio-run-summary">
+          {runIsSimulated && (
+            <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                  {SIMULATED_RUN_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">
+                  One or more steps returned demo fixture data (<code>_meta.simulated: true</code>). No live external write was confirmed by a connected provider.
+                </p>
+              </div>
+            </div>
+          )}
           <dl className="studio-run-facts">
 
             <div><dt>Started</dt><dd>{activeRun.startedAt ? whenText(activeRun.startedAt) : '—'}</dd>{order && <span>By {order.replace('Order #', 'order ')}</span>}</div>
@@ -1129,13 +1184,15 @@ export function RunInspector({
                   activeRun?.dryRun && (entry.status === 'succeeded' || entry.status === 'skipped')
                     ? classifyDryRunStepProvenance(entry)
                     : null;
+                const recordedSimulated = !activeRun?.dryRun && isStepSimulated(entry);
+                const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);
                 return (
                   <li key={key} className="studio-step-row">
                     <button
                       type="button"
                       className="studio-step-btn"
                       aria-pressed={key === selectedStepKey}
-                      data-provenance={dryRunProvenance?.kind}
+                      data-provenance={stepProvenanceAttr}
                       onClick={() => {
                         setSelectedStepKey(key);
                         onNodeChange(entry.nodeId);
@@ -1159,6 +1216,27 @@ export function RunInspector({
                           >
                             {dryRunProvenance.label}
                           </Badge>
+                        ) : recordedSimulated ? (
+                          entry.status === 'failed' || entry.status === 'timed_out' ? (
+                            <span className="runs-status-badges">
+                              <StatusMark tone={runState(entry).tone}>{stepState(entry.status)}</StatusMark>
+                              <Badge
+                                tone="warn"
+                                className="studio-provenance-badge is-simulated"
+                                title={SIMULATED_STEP_EXPLANATION}
+                              >
+                                Simulated
+                              </Badge>
+                            </span>
+                          ) : (
+                            <Badge
+                              tone="warn"
+                              className="studio-provenance-badge is-simulated"
+                              title={SIMULATED_STEP_EXPLANATION}
+                            >
+                              Simulated
+                            </Badge>
+                          )
                         ) : (
                           <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
                         )}
@@ -1234,6 +1312,47 @@ export function RunInspector({
               </p>
             );
           })()}
+
+          {selectedStepSimulated && (
+            <div className="studio-test-provenance-detail is-simulated-live" data-provenance="simulated" role="status">
+              <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                Simulated
+              </Badge>
+              <span className="studio-muted">
+                Connector returned demo fixture data (<code>_meta.simulated: true</code>) — no live external write was performed.
+              </span>
+            </div>
+          )}
+
+          {selectedStepReceipt && (
+            <div
+              className="studio-operation-receipt"
+              data-operation-receipt={selectedStepReceipt.mode}
+              aria-label="Operation Receipt"
+            >
+              <div className="studio-operation-receipt-head">
+                <span className="studio-field-label">Operation Receipt</span>
+                <Badge tone="ok" className="studio-provenance-badge is-live">
+                  Live
+                </Badge>
+                {selectedStepReceipt.version && (
+                  <span className="studio-operation-receipt-version mono">
+                    {selectedStepReceipt.version}
+                  </span>
+                )}
+              </div>
+              {selectedStepReceipt.identifiers.length > 0 && (
+                <dl className="studio-operation-receipt-list">
+                  {selectedStepReceipt.identifiers.map(item => (
+                    <div key={`${item.key}:${item.value}`} className="studio-operation-receipt-item">
+                      <dt>{item.label}</dt>
+                      <dd className="mono">{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </div>
+          )}
 
 
           {step.error && (

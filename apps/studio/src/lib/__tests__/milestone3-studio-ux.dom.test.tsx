@@ -46,6 +46,7 @@ import { TemplatesPage, TemplateRows } from '../../app/_components/TemplatesPage
 import { ImportFlowModal, MigrationAssessmentCard } from '../../components/ImportFlowModal';
 import { RunInspector } from '../../components/RunInspector';
 import { TestResultsPanel } from '../../components/TestResultsPanel';
+import { createApiDataSource, FlowsApiClient } from '../api-client';
 import {
   classifyTemplateReadiness,
   DEFAULT_STUDIO_MANIFESTS,
@@ -58,6 +59,7 @@ import {
   previewStudioImport,
   type MigrationAssessment,
 } from '../import-flow';
+import { extractOperationReceipt, isRunSimulated, isStepSimulated } from '../run-provenance';
 import { createStandaloneDataSource, getStudioTemplate, listAllStudioTemplates } from '../standalone-catalog';
 import {
   classifyDryRunStepProvenance,
@@ -815,5 +817,312 @@ describe('Milestone 3 Deliverable 3: Dry-Run Step Provenance Clarity', () => {
     expect(runsHost.querySelector('li[data-provenance="pinned"] [data-tone="info"]')?.textContent).toBe('Pinned');
     expect(runsHost.querySelector('li[data-provenance="skipped"] [data-tone="idle"]')?.textContent).toBe('Skipped');
     expect(runsHost.querySelector('li[data-provenance="executed"] [data-tone="ok"]')?.textContent).toBe('Executed');
+  });
+});
+
+describe('Live-Run Simulated Provenance and Operation Receipts (P0-8 / Feature 4)', () => {
+  it('normalizes has_simulated_steps and step.simulated from API responses including output markers', async () => {
+    const client = new FlowsApiClient({
+      baseUrl: '/api/flows',
+      fetch: async input => {
+        const url = String(input);
+        if (url.endsWith('/v1/runs')) {
+          return new Response(
+            JSON.stringify({
+              runs: [
+                {
+                  id: 'run-demo-1',
+                  flow_slug: 'hold-order',
+                  status: 'succeeded',
+                  has_simulated_steps: true,
+                },
+                {
+                  id: 'run-live-1',
+                  flow_slug: 'hold-order',
+                  status: 'succeeded',
+                  has_simulated_steps: false,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/v1/runs/run-demo-1/steps')) {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                {
+                  node_id: 'step_flag',
+                  status: 'succeeded',
+                  simulated: true,
+                  output_json: { ok: true },
+                },
+                {
+                  node_id: 'step_output_flag',
+                  status: 'succeeded',
+                  output_json: { simulated: true, order_number: '#1042' },
+                },
+                {
+                  node_id: 'step_meta_flag',
+                  status: 'succeeded',
+                  output_json: { _meta: { simulated: true }, hold_id: 'sim_hold' },
+                },
+                {
+                  node_id: 'step_live',
+                  status: 'succeeded',
+                  simulated: false,
+                  output_json: { order_number: '#1042', hold_id: 'gid://shopify/FulfillmentHold/95003' },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      },
+    });
+    const ds = createApiDataSource(client);
+    const runs = await ds.listRuns();
+    expect(runs[0]).toMatchObject({
+      id: 'run-demo-1',
+      has_simulated_steps: true,
+      hasSimulatedSteps: true,
+    });
+    expect(runs[1]).toMatchObject({
+      id: 'run-live-1',
+      has_simulated_steps: false,
+      hasSimulatedSteps: false,
+    });
+
+    const steps = await ds.getRunSteps('run-demo-1');
+    expect(steps.map(s => [s.nodeId, s.simulated])).toEqual([
+      ['step_flag', true],
+      ['step_output_flag', true],
+      ['step_meta_flag', true],
+      ['step_live', false],
+    ]);
+    expect(isRunSimulated(runs[0], steps)).toBe(true);
+    expect(isStepSimulated(steps[0]!)).toBe(true);
+    expect(isStepSimulated(steps[3]!)).toBe(false);
+  });
+
+  it('renders data-run-provenance="simulated" and step data-provenance="simulated" on a recorded live run without greenwashing it as a live write', async () => {
+    const simulatedSteps: StudioRunStep[] = [
+      {
+        nodeId: 'hold_order',
+        type: 'connect_tool',
+        status: 'succeeded',
+        simulated: true,
+        output: {
+          order_number: '#1042',
+          hold_id: 'sim_hold_95003',
+          _meta: { simulated: true },
+        },
+        durationMs: 42,
+      },
+    ];
+    const simulatedRun: StudioRun = {
+      id: 'run-demo-live-1',
+      flowSlug: 'high-value-hold',
+      flowTitle: 'High-value order hold',
+      status: 'succeeded',
+      flowVersionId: 'fv_demo_1',
+      has_simulated_steps: true,
+      startedAt: '2026-12-27T12:00:00Z',
+      durationMs: 42,
+    };
+
+    const ds: StudioDataSource = {
+      listFlowSummaries: async () => [{ slug: 'high-value-hold', title: 'High-value order hold', status: 'active' }],
+      listFlows: async () => [],
+      getFlow: async () => {
+        throw new Error('unused');
+      },
+      saveDraft: async f => f,
+      publishFlow: async () => {},
+      listRuns: async () => [simulatedRun],
+      getRun: async () => simulatedRun,
+      getRunSteps: async () => simulatedSteps,
+      replayRun: async () => ({}),
+      simulateFlow: async () => simulatedRun,
+      listExtensions: async () => [],
+    };
+
+    const inspectorHost = await renderDom(
+      <RunInspector
+        dataSource={ds}
+        flowSlug="high-value-hold"
+        runId="run-demo-live-1"
+        selectedNodeId="hold_order"
+        onRunChange={() => {}}
+        onNodeChange={() => {}}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const runBanner = inspectorHost.querySelector('.studio-run-provenance-banner[data-run-provenance="simulated"]');
+    expect(runBanner).not.toBeNull();
+    expect(runBanner?.textContent).toContain('Simulated (Demo mode — no live external write)');
+    expect(runBanner?.querySelector('[data-tone="warn"]')).not.toBeNull();
+    expect(runBanner?.querySelector('[data-tone="ok"]')).toBeNull();
+
+    const headerState = inspectorHost.querySelector('.studio-run-state[data-run-provenance="simulated"]');
+    expect(headerState).not.toBeNull();
+    expect(headerState?.querySelector('[data-tone="ok"]')).toBeNull();
+    expect(headerState?.querySelector('[data-tone="warn"]')?.textContent).toBe('Simulated');
+
+    const stepBtn = inspectorHost.querySelector('button.studio-step-btn[data-provenance="simulated"]');
+    expect(stepBtn).not.toBeNull();
+    expect(stepBtn?.querySelector('[data-tone="ok"]')).toBeNull();
+    expect(stepBtn?.querySelector('[data-tone="warn"]')?.textContent).toBe('Simulated');
+
+    const stepDetails = inspectorHost.querySelector('[aria-label="Selected step details"]');
+    expect(stepDetails?.querySelector('[data-provenance="simulated"]')?.textContent).toContain('_meta.simulated: true');
+    expect(stepDetails?.querySelector('[data-operation-receipt="live"]')).toBeNull();
+
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    mockSearch.set('run', 'run-demo-live-1');
+    mockApiDataSource.listFlowSummaries.mockResolvedValue([
+      { slug: 'high-value-hold', title: 'High-value order hold', status: 'active' },
+    ]);
+    mockApiDataSource.listRuns.mockResolvedValue([simulatedRun]);
+    mockApiDataSource.getRun.mockResolvedValue(simulatedRun);
+    mockApiDataSource.getRunSteps.mockResolvedValue(simulatedSteps);
+
+    const runsHost = await renderDom(<RunsPage apiEnabled />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const runRow = runsHost.querySelector('li.runs-item[data-run-provenance="simulated"]');
+    expect(runRow).not.toBeNull();
+    expect(runRow?.textContent).toContain('Simulated (Demo mode — no live external write)');
+    expect(runRow?.querySelector('.runs-grid [data-tone="ok"]')).toBeNull();
+    expect(runRow?.querySelector('.runs-grid [data-tone="warn"]')?.textContent).toBe('Simulated');
+
+    const detailStep = runsHost.querySelector('li[data-provenance="simulated"]');
+    expect(detailStep).not.toBeNull();
+    expect(detailStep?.querySelector('[data-tone="warn"]')?.textContent).toBe('Simulated');
+    expect(detailStep?.textContent).toContain('_meta.simulated: true');
+    expect(runsHost.querySelector('[data-operation-receipt="live"]')).toBeNull();
+  });
+
+  it('renders a compact live Operation Receipt cleanly for recorded non-simulated runs with provider receipt fields', async () => {
+    const liveSteps: StudioRunStep[] = [
+      {
+        nodeId: 'check_total',
+        type: 'branch',
+        status: 'succeeded',
+        simulated: false,
+        output: { result: true, order_number: '#1042' },
+        durationMs: 3,
+      },
+      {
+        nodeId: 'hold_order',
+        type: 'connect_tool',
+        status: 'succeeded',
+        simulated: false,
+        flowVersionId: 'fv_live_9',
+        output: {
+          order_number: '#1042',
+          hold_id: 'gid://shopify/FulfillmentHold/95003',
+          workflow_version: 'v4',
+        },
+        durationMs: 118,
+      },
+    ];
+    const liveRun: StudioRun = {
+      id: 'run-live-confirmed-1',
+      flowSlug: 'high-value-hold',
+      flowTitle: 'High-value order hold',
+      status: 'succeeded',
+      flowVersionId: 'fv_live_9',
+      has_simulated_steps: false,
+      startedAt: '2026-12-27T12:05:00Z',
+      durationMs: 121,
+    };
+
+    expect(extractOperationReceipt(liveSteps[0]!, { run: liveRun })).toBeNull();
+    expect(extractOperationReceipt(liveSteps[1]!, { run: liveRun })).toEqual({
+      mode: 'live',
+      version: 'v4',
+      identifiers: [
+        { key: 'order_number', label: 'Order', value: '#1042' },
+        { key: 'hold_id', label: 'Hold ID', value: 'gid://shopify/FulfillmentHold/95003' },
+      ],
+    });
+
+    const ds: StudioDataSource = {
+      listFlowSummaries: async () => [{ slug: 'high-value-hold', title: 'High-value order hold', status: 'active' }],
+      listFlows: async () => [],
+      getFlow: async () => {
+        throw new Error('unused');
+      },
+      saveDraft: async f => f,
+      publishFlow: async () => {},
+      listRuns: async () => [liveRun],
+      getRun: async () => liveRun,
+      getRunSteps: async () => liveSteps,
+      replayRun: async () => ({}),
+      simulateFlow: async () => liveRun,
+      listExtensions: async () => [],
+    };
+
+    const inspectorHost = await renderDom(
+      <RunInspector
+        dataSource={ds}
+        flowSlug="high-value-hold"
+        runId="run-live-confirmed-1"
+        selectedNodeId="hold_order"
+        onRunChange={() => {}}
+        onNodeChange={() => {}}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(inspectorHost.querySelector('[data-run-provenance="simulated"]')).toBeNull();
+    expect(inspectorHost.querySelector('[data-provenance="simulated"]')).toBeNull();
+    expect(inspectorHost.querySelector('.studio-run-state [data-tone="ok"]')?.textContent).toBe('Succeeded');
+
+    const receipt = inspectorHost.querySelector('[aria-label="Selected step details"] [data-operation-receipt="live"]');
+    expect(receipt).not.toBeNull();
+    expect(receipt?.textContent).toContain('Operation Receipt');
+    expect(receipt?.querySelector('[data-tone="ok"]')?.textContent).toBe('Live');
+    expect(receipt?.textContent).toContain('v4');
+    expect(receipt?.textContent).toContain('#1042');
+    expect(receipt?.textContent).toContain('gid://shopify/FulfillmentHold/95003');
+
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    mockSearch.set('run', 'run-live-confirmed-1');
+    mockApiDataSource.listFlowSummaries.mockResolvedValue([
+      { slug: 'high-value-hold', title: 'High-value order hold', status: 'active' },
+    ]);
+    mockApiDataSource.listRuns.mockResolvedValue([liveRun]);
+    mockApiDataSource.getRun.mockResolvedValue(liveRun);
+    mockApiDataSource.getRunSteps.mockResolvedValue(liveSteps);
+
+    const runsHost = await renderDom(<RunsPage apiEnabled />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(runsHost.querySelector('[data-run-provenance="simulated"]')).toBeNull();
+    const runsReceipt = runsHost.querySelector('[data-operation-receipt="live"]');
+    expect(runsReceipt).not.toBeNull();
+    expect(runsReceipt?.textContent).toContain('Operation Receipt');
+    expect(runsReceipt?.querySelector('[data-tone="ok"]')?.textContent).toBe('Live');
+    expect(runsReceipt?.textContent).toContain('v4');
+    expect(runsReceipt?.textContent).toContain('#1042');
+    expect(runsReceipt?.textContent).toContain('gid://shopify/FulfillmentHold/95003');
   });
 });

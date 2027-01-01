@@ -66,7 +66,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Past runs shadow comparison and structured JSON tree diff | `apps/studio/src/components/PastRunsComparisonPanel.tsx`, `apps/studio/src/components/JsonTreeDiff.tsx` |
 | Inline approval controls | `apps/studio/src/components/InlineApprovalControls.tsx` |
 | Condition builder (branch, switch cases, trigger filter, `hold_until` filter) | `apps/studio/src/components/ConditionBuilder.tsx`, `apps/studio/src/lib/condition-builder.ts`, `apps/studio/src/lib/condition-row.ts` |
-| Run trace, side-by-side diff and step replay | `apps/studio/src/components/RunInspector.tsx`, `apps/studio/src/lib/run-diff.ts`, `apps/studio/src/lib/run-replay.ts` |
+| Run trace, side-by-side diff, live-run provenance/receipts and step replay | `apps/studio/src/components/RunInspector.tsx`, `apps/studio/src/lib/run-provenance.ts`, `apps/studio/src/lib/run-diff.ts`, `apps/studio/src/lib/run-replay.ts` |
 | Synthetic trigger tester modal | `apps/studio/src/components/TriggerTesterModal.tsx`, `apps/studio/src/lib/trigger-tester.ts` |
 | Unified workflow and OpenAPI pack import | `apps/studio/src/components/ImportFlowModal.tsx`, `apps/studio/src/lib/import-flow.ts` |
 | Automation editor | `apps/studio/src/components/FlowsStudioWorkspace.tsx` |
@@ -256,6 +256,8 @@ A flow runs left to right or top to bottom. "Along" is the way it runs and "acro
 - Show day and time for simple schedules. Preserve the schedule expression for intervals that the controls cannot represent.
 - In an import preview, show a Migration assessment summary banner (translated step counts, accounts needed, steps requiring adaptation, whether activation is blocked, and `No external writes performed`) with a collapsible Step-by-step migration map linking each original source step to its translated Archway step and status badge (`Translated`, `Needs adaptation`, or `Placeholder`), distinguish mapped steps from placeholders, and list unresolved accounts before applying changes. Show the current and proposed versions together.
 - Run details use recorded values. Keep missing data distinct from zero and label proof that has yet to be verified. Compare steps by their IDs.
+- Recorded non-dry-run runs with `has_simulated_steps: true` (or any loaded step with `simulated: true` / `_meta.simulated: true`) never display a green `Succeeded` or `Done` badge: the run header and Runs list row display an amber `Simulated (Demo mode — no live external write)` provenance indicator (`data-run-provenance="simulated"`), and each simulated step renders an amber `Simulated` badge (`data-provenance="simulated"`) explaining that the connector returned demo fixture data (`_meta.simulated: true`).
+- Recorded non-simulated external operation steps (`connect_tool`, `refresh_entity`, `http_request`, `approval`) that succeed with provider receipt identifiers in `output` (such as `order_id`, `order_number`, `hold_id`, `hold_ids`, `transaction_id`, `ticket_id`, `message_ts`, `workflow_version` / `flowVersionId`, or `receiptId`) render a compact **Operation Receipt** summary row inside step details showing provider mode (`Live`), version, and returned provider ID(s).
 - Place Filter beside search. Keep controls available during loading and on an empty result. Use a neutral action to open a destructive confirmation and focus Cancel first.
 
 ## Look at it

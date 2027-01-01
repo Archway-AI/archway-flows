@@ -67,6 +67,7 @@ export interface StudioRunStep {
   usedPinData?: boolean;
   skippedWrite?: boolean;
   paused?: boolean;
+  simulated?: boolean;
   outputTruncated?: boolean;
   outputCleared?: boolean;
   status: StudioRunStatus;
@@ -89,6 +90,8 @@ export interface StudioLastRun {
   /** The server's answer to whether a person has to approve something. */
   awaitingApproval?: boolean;
   dryRun?: boolean;
+  has_simulated_steps?: boolean;
+  hasSimulatedSteps?: boolean;
 }
 export interface StudioRun {
   id: string;
@@ -108,6 +111,8 @@ export interface StudioRun {
   errorSummary?: string;
   steps?: StudioRunStep[];
   dryRun?: boolean;
+  has_simulated_steps?: boolean;
+  hasSimulatedSteps?: boolean;
   executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }

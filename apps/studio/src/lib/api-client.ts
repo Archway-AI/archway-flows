@@ -3,6 +3,7 @@ import { scanRawSecrets } from '@archwayai/flows-config';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
+import { hasSimulatedOutputMarker } from './run-provenance';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -103,6 +104,12 @@ function apiTrigger(value: unknown): StudioTriggerSummary | undefined {
 function apiLastRun(value: unknown): StudioLastRun | null | undefined {
   if (value === null) return null;
   if (!object(value) || !str(value.id) || !str(value.status)) return undefined;
+  const hasSimulatedSteps =
+    value.has_simulated_steps === true || value.hasSimulatedSteps === true
+      ? true
+      : value.has_simulated_steps === false || value.hasSimulatedSteps === false
+        ? false
+        : undefined;
   return {
     id: String(value.id),
     status: String(value.status),
@@ -110,6 +117,9 @@ function apiLastRun(value: unknown): StudioLastRun | null | undefined {
     ...(str(value.finished_at) ? { finishedAt: String(value.finished_at) } : {}),
     ...(str(value.error_summary) ? { errorSummary: String(value.error_summary) } : {}),
     ...(value.awaiting_approval === true ? { awaitingApproval: true } : {}),
+    ...(hasSimulatedSteps !== undefined
+      ? { has_simulated_steps: hasSimulatedSteps, hasSimulatedSteps }
+      : {}),
   };
 }
 function apiRun(row: ApiRecord): StudioRun {
@@ -118,7 +128,30 @@ function apiRun(row: ApiRecord): StudioRun {
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
   const flowVersionId = str(row.flow_version_id);
   const isEmbeddedChild = row.is_embedded_child === true;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'unknown'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
+  const hasSimulatedSteps =
+    row.has_simulated_steps === true || row.hasSimulatedSteps === true
+      ? true
+      : row.has_simulated_steps === false || row.hasSimulatedSteps === false
+        ? false
+        : undefined;
+  return {
+    id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''),
+    flowSlug: String(row.flow_slug ?? ''),
+    ...(flowVersionId ? { flowVersionId } : {}),
+    ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}),
+    status: String(row.status ?? 'unknown'),
+    ...(startedAt ? { startedAt } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
+    ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}),
+    ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}),
+    ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}),
+    ...(trigger ? { trigger } : {}),
+    ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}),
+    ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}),
+    ...(hasSimulatedSteps !== undefined
+      ? { has_simulated_steps: hasSimulatedSteps, hasSimulatedSteps }
+      : {}),
+  };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -129,10 +162,21 @@ function apiStep(row: ApiRecord): StudioRunStep {
     : typeof row.attempt === 'string' && /^\d+$/.test(row.attempt) && Number(row.attempt) > 0
       ? Number(row.attempt)
       : undefined;
+  const rawOutput = row.output_json !== undefined ? row.output_json : row.output;
+  const simulated =
+    row.simulated === true || hasSimulatedOutputMarker(rawOutput)
+      ? true
+      : row.simulated === false
+        ? false
+        : undefined;
   return {
     nodeId: String(row.node_id ?? ''),
     ...(parsedAttempt !== undefined ? { attempt: parsedAttempt } : {}),
+    ...(str(row.flow_version_id) ? { flowVersionId: String(row.flow_version_id) } : {}),
+    ...(str(row.tool_name) ? { toolName: String(row.tool_name) } : {}),
+    ...(str(row.type) ? { type: String(row.type) } : {}),
     status: String(row.status ?? ''),
+    ...(simulated !== undefined ? { simulated } : {}),
     ...(row.output_truncated === true ? { outputTruncated: true } : {}),
     ...(row.output_cleared === true ? { outputCleared: true } : {}),
     ...(row.input_json !== undefined ? { input: row.input_json } : {}),

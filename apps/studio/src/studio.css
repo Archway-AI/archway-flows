@@ -3589,6 +3589,113 @@ button.studio-inline-link {
   font-size: 0.8125rem;
 }
 
+.studio-test-provenance-detail.is-simulated-live {
+  padding: 0.5rem 0.625rem;
+  border-inline-start: 3px solid var(--ds-warning);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-subtle);
+}
+
+.studio-run-provenance-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  width: 100%;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--ds-line);
+  border-inline-start: 3px solid var(--ds-warning);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-subtle);
+  font-size: 0.8125rem;
+}
+
+.studio-run-provenance-banner > svg {
+  flex: none;
+  margin-top: 0.125rem;
+  color: var(--ds-warning);
+}
+
+.studio-run-provenance-banner > div {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.studio-run-provenance-banner p {
+  margin: 0;
+}
+
+.runs-detail .studio-run-provenance-banner {
+  margin-bottom: 0.75rem;
+}
+
+.runs-status-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.studio-operation-receipt {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--ds-line);
+  border-inline-start: 3px solid var(--ds-success);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-subtle);
+  font-size: 0.8125rem;
+}
+
+.runs-steps .studio-operation-receipt,
+.runs-plain-steps .studio-operation-receipt {
+  margin-top: 0.375rem;
+}
+
+.studio-operation-receipt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.studio-operation-receipt-head .studio-field-label {
+  margin: 0;
+}
+
+.studio-operation-receipt-version {
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+}
+
+.studio-operation-receipt-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 1rem;
+  margin: 0;
+}
+
+.studio-operation-receipt-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.studio-operation-receipt-item dt {
+  color: var(--ds-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.studio-operation-receipt-item dd {
+  margin: 0;
+  color: var(--ds-foreground);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
 .studio-template-readiness {
   display: flex;
   flex-wrap: wrap;
