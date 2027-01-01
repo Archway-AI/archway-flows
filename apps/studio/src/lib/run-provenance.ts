@@ -3,6 +3,7 @@ import type {
   StudioFlow,
   StudioNode,
   StudioRun,
+  StudioRunReconciliationIssueItem,
   StudioRunReconciliationSummary,
   StudioRunStep,
 } from './types';
@@ -142,9 +143,9 @@ export function hasLiveOutputMarker(output: unknown): boolean {
 }
 
 export function isStepSimulated(
-  step: Pick<StudioRunStep, 'simulated' | 'output'>,
+  step: Pick<StudioRunStep, 'provenance' | 'simulated' | 'output'>,
 ): boolean {
-  return step.simulated === true || hasSimulatedOutputMarker(step.output);
+  return step.provenance === 'simulated' || step.simulated === true || hasSimulatedOutputMarker(step.output);
 }
 
 export interface RunProvenanceClassification {
@@ -183,6 +184,49 @@ function collectDefinitionNodeMap(definition?: StudioFlow | null): Map<string, S
   return map;
 }
 
+function parseRawIssueItem(value: unknown): StudioRunReconciliationIssueItem | null {
+  if (!isRecordObject(value)) return null;
+  const strOrNull = (a: unknown, b: unknown) =>
+    typeof a === 'string' && a.trim()
+      ? a.trim()
+      : typeof b === 'string' && b.trim()
+        ? b.trim()
+        : null;
+  const issueKey = strOrNull(value.issueKey, value.issue_key);
+  const category = strOrNull(value.category, undefined);
+  const stepId = strOrNull(value.stepId, value.step_id);
+  const evidenceDigest = strOrNull(value.evidenceDigest, value.evidence_digest);
+  if (!issueKey || !category || !stepId || !evidenceDigest) return null;
+  let resolution: StudioRunReconciliationIssueItem['resolution'] = null;
+  if (isRecordObject(value.resolution)) {
+    const resolvedAt = strOrNull(value.resolution.resolvedAt, value.resolution.resolved_at);
+    const resolvedBy = strOrNull(value.resolution.resolvedBy, value.resolution.resolved_by);
+    if (resolvedAt && resolvedBy) {
+      resolution = {
+        resolvedAt,
+        resolvedBy,
+        note: strOrNull(value.resolution.note, undefined),
+      };
+    }
+  }
+  return {
+    issueKey,
+    category,
+    stepId,
+    nodeId: strOrNull(value.nodeId, value.node_id),
+    stepRecordId: strOrNull(value.stepRecordId, value.step_record_id),
+    ledgerActionId: strOrNull(value.ledgerActionId, value.ledger_action_id),
+    evidenceDigest,
+    detailKind: strOrNull(value.detailKind, value.detail_kind),
+    settlementStatus: strOrNull(value.settlementStatus, value.settlement_status),
+    receiptId: strOrNull(value.receiptId, value.receipt_id),
+    toolName: strOrNull(value.toolName, value.tool_name),
+    errorSummary: strOrNull(value.errorSummary, value.error_summary),
+    resolved: value.resolved === true || resolution !== null,
+    resolution,
+  };
+}
+
 export function readRunReconciliationSummary(
   run?: Pick<StudioRun, 'reconciliationSummary' | 'reconciliation_summary'> | null,
 ): StudioRunReconciliationSummary | undefined {
@@ -211,9 +255,31 @@ export function readRunReconciliationSummary(
       : typeof b === 'string' && b.trim()
         ? b
         : null;
+  const rawItems = Array.isArray(raw.items) ? raw.items : null;
+  const items = rawItems
+    ? rawItems.map(parseRawIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : undefined;
+  const rawUnresolved = Array.isArray(raw.unresolvedItems ?? raw.unresolved_items)
+    ? ((raw.unresolvedItems ?? raw.unresolved_items) as unknown[])
+    : null;
+  const unresolvedItems = rawUnresolved
+    ? rawUnresolved.map(parseRawIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : items
+      ? items.filter(item => !item.resolved)
+      : undefined;
+  const rawResolved = Array.isArray(raw.resolvedItems ?? raw.resolved_items)
+    ? ((raw.resolvedItems ?? raw.resolved_items) as unknown[])
+    : null;
+  const resolvedItems = rawResolved
+    ? rawResolved.map(parseRawIssueItem).filter((item): item is StudioRunReconciliationIssueItem => item !== null)
+    : items
+      ? items.filter(item => item.resolved)
+      : undefined;
   const resolvedAt = strOrNull(raw.resolvedAt, raw.resolved_at);
   const resolvedBy = strOrNull(raw.resolvedBy, raw.resolved_by);
-  const resolved = raw.resolved === true || Boolean(resolvedAt && resolvedBy);
+  const resolved = items
+    ? items.length > 0 && (unresolvedItems?.length ?? 0) === 0
+    : raw.resolved === true || Boolean(resolvedAt && resolvedBy);
   return {
     paymentReconciliationCount: num(raw.paymentReconciliationCount, raw.payment_reconciliation_count),
     firstPaymentStepId: strOrNull(raw.firstPaymentStepId, raw.first_payment_step_id),
@@ -247,6 +313,11 @@ export function readRunReconciliationSummary(
     liveStepCount: num(raw.liveStepCount, raw.live_step_count),
     unattestedExternalStepCount: num(raw.unattestedExternalStepCount, raw.unattested_external_step_count),
     provenanceMode,
+    ...(items ? { items } : {}),
+    ...(unresolvedItems ? { unresolvedItems } : {}),
+    ...(resolvedItems ? { resolvedItems } : {}),
+    ...(unresolvedItems ? { unresolvedCount: unresolvedItems.length } : {}),
+    ...(resolvedItems ? { resolvedCount: resolvedItems.length } : {}),
     resolved,
     resolvedAt,
     resolvedBy,
@@ -353,15 +424,6 @@ export function classifyRunProvenance(
   if (effectiveSteps && effectiveSteps.length > 0) {
     const nodesById = collectDefinitionNodeMap(definition);
     const triggerId = definition?.trigger?.id;
-    const latestByNodeId = new Map<string, StudioRunStep>();
-    for (const step of effectiveSteps) {
-      const existing = latestByNodeId.get(step.nodeId);
-      const existingAttempt = existing?.attempt ?? 0;
-      const incomingAttempt = step.attempt ?? 1;
-      if (!existing || incomingAttempt >= existingAttempt) {
-        latestByNodeId.set(step.nodeId, step);
-      }
-    }
 
     let simulatedStepCount = 0;
     let liveStepCount = 0;
@@ -369,9 +431,23 @@ export function classifyRunProvenance(
     let affirmativeLiveExternalCount = 0;
     let hadUnknownNodeTypes = false;
     const anyStepSimulated =
-      hasSimFlag || [...latestByNodeId.values()].some(step => isStepSimulated(step));
+      hasSimFlag || effectiveSteps.some(step => isStepSimulated(step));
 
-    for (const [nodeId, step] of latestByNodeId) {
+    // Aggregate across ALL executed external step records across ALL attempts (never collapse to max attempt).
+    for (const step of effectiveSteps) {
+      const nodeId = step.nodeId;
+      if (step.provenance !== undefined) {
+        if (step.provenance === 'simulated') {
+          simulatedStepCount += 1;
+        } else if (step.provenance === 'live') {
+          liveStepCount += 1;
+          affirmativeLiveExternalCount += 1;
+        } else if (step.provenance === 'unattested') {
+          unattestedExternalStepCount += 1;
+        }
+        continue;
+      }
+
       const defNode = nodesById.get(nodeId);
       const resolvedType = step.type ?? defNode?.type;
       if (resolvedType === undefined) hadUnknownNodeTypes = true;
@@ -419,6 +495,9 @@ export function classifyRunProvenance(
         affirmativeLiveExternalCount += 1;
         continue;
       }
+      const hasConfirmedLedgerReceipt =
+        Boolean(step.receiptId) ||
+        ((step.status === 'succeeded' || step.status === 'completed') && Boolean(step.actionId));
       if (step.status === 'failed' || step.status === 'timed_out') {
         if (hasNonNullOutput || Boolean(step.receiptId)) {
           liveStepCount += 1;
@@ -428,7 +507,7 @@ export function classifyRunProvenance(
         }
         continue;
       }
-      if (hasNonNullOutput || Boolean(step.receiptId)) {
+      if (hasNonNullOutput || hasConfirmedLedgerReceipt) {
         liveStepCount += 1;
         affirmativeLiveExternalCount += 1;
         continue;
@@ -454,15 +533,16 @@ export function classifyRunProvenance(
     if (
       summary &&
       hadUnknownNodeTypes &&
-      summary.recordedStepCount >= latestByNodeId.size &&
+      summary.recordedStepCount >= effectiveSteps.length &&
       summary.liveStepCount === 0 &&
       (summary.provenanceMode === 'unknown' ||
         summary.provenanceMode === 'fully_simulated' ||
         summary.provenanceMode === 'none')
     ) {
-      const hasTypedAffirmativeLiveExternal = [...latestByNodeId.entries()].some(([nodeId, step]) => {
+      const hasTypedAffirmativeLiveExternal = effectiveSteps.some(step => {
+        if (step.provenance === 'live') return true;
         if (isStepSimulated(step) || step.usedPinData === true) return false;
-        const defNode = nodesById.get(nodeId);
+        const defNode = nodesById.get(step.nodeId);
         const resolvedType = step.type ?? defNode?.type;
         const confirmedExternal =
           (resolvedType !== undefined && EXTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType)) ||
@@ -472,7 +552,8 @@ export function classifyRunProvenance(
         const hasNonNullOutput = step.output !== undefined && step.output !== null;
         return (
           hasLiveOutputMarker(step.output) ||
-          (step.status === 'succeeded' && (hasNonNullOutput || Boolean(step.receiptId)))
+          ((step.status === 'succeeded' || step.status === 'completed') &&
+            (hasNonNullOutput || Boolean(step.receiptId) || Boolean(step.actionId)))
         );
       });
       if (!hasTypedAffirmativeLiveExternal) {
@@ -487,7 +568,7 @@ export function classifyRunProvenance(
       }
     }
 
-    if (summary && summary.recordedStepCount > latestByNodeId.size) {
+    if (summary && summary.recordedStepCount > effectiveSteps.length) {
       simulatedStepCount = Math.max(simulatedStepCount, summary.simulatedStepCount);
       liveStepCount = Math.max(liveStepCount, summary.liveStepCount);
       unattestedExternalStepCount = Math.max(
@@ -510,7 +591,7 @@ export function classifyRunProvenance(
       );
     }
 
-    const recordedStepCount = Math.max(latestByNodeId.size, summary?.recordedStepCount ?? 0);
+    const recordedStepCount = Math.max(effectiveSteps.length, summary?.recordedStepCount ?? 0);
     const hasSimulatedSignal = hasSimFlag || simulatedStepCount > 0;
 
     let mode: RunProvenanceMode;

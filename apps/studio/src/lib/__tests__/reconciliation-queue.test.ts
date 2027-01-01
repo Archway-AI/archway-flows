@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { DELETE as proxyDelete, GET as proxyGet, POST as proxyPost } from '../../app/api/flows/[...path]/route';
@@ -1028,5 +1032,414 @@ describe('buildReconciliationQueue', () => {
         { url: 'http://127.0.0.1:4101/v1/runs/run_old_1/reconciliation/resolve', method: 'POST' },
       ]);
     });
+  });
+
+  describe('Astra v14 commerce correctness & provenance contract', () => {
+    it('P1-14-01: resolving a declined approval NEVER suppresses an unrelated payment capture on the same run', () => {
+      // 1. Server-backed per-issue summary with resolved approval + unresolved payment capture
+      const serverScopedQueue = buildReconciliationQueue({
+        runs: [
+          {
+            id: 'run_dual_server',
+            flowSlug: 'high-risk-capture',
+            flowTitle: 'High-risk capture',
+            status: 'succeeded',
+            provenanceMode: 'fully_live',
+            reconciliationSummary: {
+              paymentReconciliationCount: 1,
+              firstPaymentStepId: 'capture_payment',
+              firstPaymentSettlementStatus: 'reconciliation_required',
+              firstPaymentReceiptId: 'tx_dual_1',
+              truncatedFulfillmentCount: 0,
+              firstTruncatedStepId: null,
+              declinedApprovalCount: 1,
+              firstDeclinedApprovalStepId: 'approve_hold',
+              routedErrorCount: 0,
+              firstRoutedErrorStepId: null,
+              firstRoutedErrorToolName: null,
+              recordedStepCount: 2,
+              simulatedStepCount: 0,
+              liveStepCount: 2,
+              unattestedExternalStepCount: 0,
+              provenanceMode: 'fully_live',
+              resolved: false,
+              items: [
+                {
+                  issueKey: 'approval_attention:approve_hold:aaaa1111bbbb2222',
+                  category: 'approval_attention',
+                  stepId: 'approve_hold',
+                  nodeId: 'approve_hold',
+                  stepRecordId: 'step_app_1',
+                  ledgerActionId: 'act_dual_1',
+                  evidenceDigest: 'aaaa1111bbbb2222',
+                  detailKind: 'declined_approval',
+                  resolved: true,
+                  resolution: {
+                    resolvedAt: '2027-01-15T12:00:00.000Z',
+                    resolvedBy: 'op_admin',
+                    note: 'Declined approval reviewed',
+                  },
+                },
+                {
+                  issueKey: 'capture_reconciliation:capture_payment:cccc3333dddd4444',
+                  category: 'capture_reconciliation',
+                  stepId: 'capture_payment',
+                  nodeId: 'capture_payment',
+                  stepRecordId: 'step_cap_1',
+                  ledgerActionId: null,
+                  evidenceDigest: 'cccc3333dddd4444',
+                  detailKind: 'payment_capture',
+                  settlementStatus: 'reconciliation_required',
+                  receiptId: 'tx_dual_1',
+                  resolved: false,
+                  resolution: null,
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(serverScopedQueue.isHealthy).toBe(false);
+      expect(serverScopedQueue.counts.approval_attention).toBe(0);
+      expect(serverScopedQueue.counts.capture_reconciliation).toBe(1);
+      expect(serverScopedQueue.items).toHaveLength(1);
+      expect(serverScopedQueue.items[0]).toMatchObject({
+        runId: 'run_dual_server',
+        category: 'capture_reconciliation',
+        stepId: 'capture_payment',
+        focusStepId: 'capture_payment',
+        evidenceDigest: 'cccc3333dddd4444',
+        issueKey: 'capture_reconciliation:capture_payment:cccc3333dddd4444',
+      });
+
+      // 2. Direct local run with scoped reconciliationResolution (without summary.items)
+      const localScopedQueue = buildReconciliationQueue({
+        runs: [
+          {
+            id: 'run_dual_local',
+            flowSlug: 'high-risk-capture',
+            flowTitle: 'High-risk capture',
+            status: 'succeeded',
+            reconciliationResolution: {
+              resolvedAt: '2027-01-15T12:00:00.000Z',
+              resolvedBy: 'op_admin',
+              note: 'Reviewed declined approval only',
+              stepId: 'approve_hold',
+              category: 'approval_attention',
+            },
+            steps: [
+              {
+                nodeId: 'approve_hold',
+                type: 'approval',
+                status: 'succeeded',
+                actionId: 'act_dual_local_1',
+                output: { decision: 'rejected' },
+              },
+              {
+                nodeId: 'capture_payment',
+                type: 'connect_tool',
+                status: 'succeeded',
+                output: {
+                  status: 'reconciliation_required',
+                  captured: false,
+                  transaction_id: 'tx_local_99',
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(localScopedQueue.isHealthy).toBe(false);
+      expect(localScopedQueue.counts.approval_attention).toBe(0);
+      expect(localScopedQueue.counts.capture_reconciliation).toBe(1);
+      expect(localScopedQueue.items.map(i => i.category)).toEqual(['capture_reconciliation']);
+    });
+
+    it('P1-14-02: preserves EVERY independent approval decision inside multi-item for_each loops', () => {
+      const makeLoopRun = (id: string, first: string, second: string): StudioRun => ({
+        id,
+        flowSlug: 'shopify-webhook-high-value-hold-slack',
+        flowTitle: 'Shopify High-Value Hold',
+        status: 'succeeded',
+        steps: [
+          {
+            id: `${id}_s1`,
+            nodeId: 'approve_hold',
+            type: 'approval',
+            attempt: 1,
+            status: 'succeeded',
+            actionId: `act_${id}_1`,
+            output: { decision: first, actionId: `act_${id}_1` },
+          },
+          {
+            id: `${id}_s2`,
+            nodeId: 'approve_hold',
+            type: 'approval',
+            attempt: 2,
+            status: 'succeeded',
+            actionId: `act_${id}_2`,
+            output: { decision: second, actionId: `act_${id}_2` },
+          },
+        ],
+      });
+
+      const q1 = buildReconciliationQueue({ runs: [makeLoopRun('r1', 'rejected', 'approved')] });
+      expect(q1.isHealthy).toBe(false);
+      expect(q1.items.map(i => [i.category, i.ledgerActionId])).toEqual([
+        ['approval_attention', 'act_r1_1'],
+      ]);
+
+      const q2 = buildReconciliationQueue({ runs: [makeLoopRun('r2', 'expired', 'approved')] });
+      expect(q2.isHealthy).toBe(false);
+      expect(q2.items.map(i => [i.category, i.ledgerActionId])).toEqual([
+        ['approval_attention', 'act_r2_1'],
+      ]);
+
+      const q3 = buildReconciliationQueue({ runs: [makeLoopRun('r3', 'expired', 'rejected')] });
+      expect(q3.isHealthy).toBe(false);
+      expect(q3.items).toHaveLength(2);
+      expect(q3.items.map(i => i.ledgerActionId).sort()).toEqual(['act_r3_1', 'act_r3_2']);
+
+      const q4 = buildReconciliationQueue({ runs: [makeLoopRun('r4', 'approved', 'expired')] });
+      expect(q4.isHealthy).toBe(false);
+      expect(q4.items.map(i => [i.category, i.ledgerActionId])).toEqual([
+        ['approval_attention', 'act_r4_2'],
+      ]);
+    });
+
+    it('P1-14-03: preserves historical live and unattested attempts across retries in classifyRunProvenance', () => {
+      const baseRun: StudioRun = {
+        id: 'run_hist_1',
+        flowSlug: 'hold-order',
+        status: 'succeeded',
+        has_simulated_steps: true,
+      };
+
+      // Counterexample 1: Earlier live success + later simulated success -> mixed (NEVER fully_simulated)
+      const liveThenSim = classifyRunProvenance(baseRun, [
+        {
+          nodeId: 'hold_order',
+          type: 'connect_tool',
+          attempt: 1,
+          status: 'succeeded',
+          simulated: false,
+          output: { hold_id: 'live_1' },
+        },
+        {
+          nodeId: 'hold_order',
+          type: 'connect_tool',
+          attempt: 2,
+          status: 'succeeded',
+          simulated: true,
+          output: { hold_id: 'sim_2', _meta: { simulated: true } },
+        },
+      ]);
+      expect(liveThenSim.mode).toBe('mixed');
+      expect(liveThenSim.liveStepCount).toBe(1);
+      expect(liveThenSim.simulatedStepCount).toBe(1);
+      expect(liveThenSim.confirmsZeroLiveWrites).toBe(false);
+
+      // Counterexample 2: Earlier unattested failure + later simulated success -> unknown (NEVER fully_simulated)
+      const unattestedThenSim = classifyRunProvenance(baseRun, [
+        {
+          nodeId: 'hold_order',
+          type: 'connect_tool',
+          attempt: 1,
+          status: 'failed',
+          error: 'CONNECT_TIMEOUT',
+        },
+        {
+          nodeId: 'hold_order',
+          type: 'connect_tool',
+          attempt: 2,
+          status: 'succeeded',
+          simulated: true,
+          output: { hold_id: 'sim_2', _meta: { simulated: true } },
+        },
+      ]);
+      expect(unattestedThenSim.mode).toBe('unknown');
+      expect(unattestedThenSim.unattestedExternalStepCount).toBe(1);
+      expect(unattestedThenSim.simulatedStepCount).toBe(1);
+      expect(unattestedThenSim.confirmsZeroLiveWrites).toBe(false);
+    });
+
+    it('P2-14-02: never marks a queue healthy when discovery is unavailable or partial', () => {
+      const healthyRun: StudioRun = {
+        id: 'run_healthy_50',
+        flowSlug: 'hold-order',
+        status: 'succeeded',
+        provenanceMode: 'fully_live',
+        reconciliationSummary: {
+          paymentReconciliationCount: 0,
+          firstPaymentStepId: null,
+          firstPaymentSettlementStatus: null,
+          firstPaymentReceiptId: null,
+          truncatedFulfillmentCount: 0,
+          firstTruncatedStepId: null,
+          routedErrorCount: 0,
+          firstRoutedErrorStepId: null,
+          firstRoutedErrorToolName: null,
+          recordedStepCount: 1,
+          simulatedStepCount: 0,
+          liveStepCount: 1,
+          unattestedExternalStepCount: 0,
+          provenanceMode: 'fully_live',
+        },
+      };
+
+      const unavailableQueue = buildReconciliationQueue({
+        runs: [healthyRun],
+        discoveryState: 'unavailable',
+        discoveryError: 'HTTP 500 upstream error',
+      });
+      expect(unavailableQueue.isHealthy).toBe(false);
+      expect(unavailableQueue.discoveryState).toBe('unavailable');
+      expect(unavailableQueue.discoveryError).toBe('HTTP 500 upstream error');
+
+      const partialQueue = buildReconciliationQueue({
+        runs: [healthyRun],
+        discoveryState: 'ready',
+        hasMore: true,
+      });
+      expect(partialQueue.isHealthy).toBe(false);
+      expect(partialQueue.discoveryState).toBe('partial');
+      expect(partialQueue.hasMore).toBe(true);
+    });
+
+    it('P2-14-03 + end-to-end PG18 callback-to-Studio contract: real PG18 API responses maintain 100% identical provenance and per-issue reconciliation through real FlowsApiClient + classifyRunProvenance + buildReconciliationQueue', async () => {
+      const harnessPath = fileURLToPath(
+        new URL('../../../../api/test/reconciliation-pg-contract-harness.mjs', import.meta.url),
+      );
+      const apiDistPath = fileURLToPath(
+        new URL('../../../../api/dist/index.js', import.meta.url),
+      );
+      if (!existsSync(apiDistPath)) {
+        if (process.env.FLOWS_REQUIRE_PG === '1') {
+          throw new Error(`Missing built API bundle at ${apiDistPath}`);
+        }
+        return;
+      }
+
+      const child = spawn(process.execPath, [harnessPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: process.env,
+      });
+
+      let stderr = '';
+      child.stderr.on('data', chunk => {
+        stderr += String(chunk);
+      });
+
+      const startup = await new Promise<{ skipped: boolean; baseUrl?: string; token?: string; reason?: string }>(
+        (resolve, reject) => {
+          const rl = createInterface({ input: child.stdout });
+          let settled = false;
+          rl.once('line', line => {
+            settled = true;
+            rl.close();
+            try {
+              resolve(JSON.parse(line));
+            } catch (error) {
+              reject(error);
+            }
+          });
+          child.once('exit', code => {
+            if (!settled) {
+              reject(new Error(`PG contract harness exited with code ${String(code)}: ${stderr}`));
+            }
+          });
+        },
+      );
+
+      try {
+        if (startup.skipped) {
+          if (process.env.FLOWS_REQUIRE_PG === '1') {
+            throw new Error(`PG18 contract harness skipped while FLOWS_REQUIRE_PG=1: ${startup.reason}`);
+          }
+          return;
+        }
+
+        const ds = createApiDataSource(
+          new FlowsApiClient({
+            baseUrl: startup.baseUrl!,
+            token: startup.token!,
+          }),
+        );
+
+        const allRuns = await ds.listRuns();
+        const byId = new Map(allRuns.map(run => [run.id, run]));
+
+        // 1. P2-14-03 Counterexample 1: Completed external step with ONLY ledger_action_id receipt (output_json null)
+        const ledgerRun = byId.get('run_contract_ledger_only')!;
+        expect(ledgerRun).toBeDefined();
+        const ledgerBefore = classifyRunProvenance(ledgerRun);
+        const ledgerSteps = await ds.getRunSteps(ledgerRun.id);
+        const ledgerAfter = classifyRunProvenance(ledgerRun, ledgerSteps);
+        expect(ledgerBefore.mode).toBe('fully_live');
+        expect(ledgerAfter.mode).toBe('fully_live');
+        expect(ledgerSteps[0]?.provenance).toBe('live');
+
+        // 2. P2-14-03 Counterexample 2: Oversized inline output_json truncated by detail budget
+        const truncatedRun = byId.get('run_contract_truncated_live')!;
+        expect(truncatedRun).toBeDefined();
+        const truncatedBefore = classifyRunProvenance(truncatedRun);
+        const truncatedSteps = await ds.getRunSteps(truncatedRun.id);
+        const truncatedAfter = classifyRunProvenance(truncatedRun, truncatedSteps);
+        expect(truncatedBefore.mode).toBe('fully_live');
+        expect(truncatedAfter.mode).toBe('fully_live');
+        expect(truncatedSteps[0]?.outputTruncated).toBe(true);
+        expect(truncatedSteps[0]?.output).toBeUndefined();
+        expect(truncatedSteps[0]?.provenance).toBe('live');
+
+        // 3. P1-14-03 Historical attempts: live -> simulated (mixed) & unattested failure -> simulated (unknown)
+        for (const [runId, expectedMode] of [
+          ['run_contract_hist_mixed', 'mixed'],
+          ['run_contract_hist_unknown', 'unknown'],
+        ] as const) {
+          const targetRun = byId.get(runId)!;
+          const before = classifyRunProvenance(targetRun);
+          const steps = await ds.getRunSteps(runId);
+          const after = classifyRunProvenance(targetRun, steps);
+          expect(before.mode).toBe(expectedMode);
+          expect(after.mode).toBe(expectedMode);
+          expect(after.confirmsZeroLiveWrites).toBe(false);
+        }
+
+        // 4. P1-14-02 Multi-item for_each approvals [expired, rejected] surface as 2 distinct queue items
+        const foRun = byId.get('run_contract_fo_exp_rej')!;
+        const foQueue = buildReconciliationQueue({ runs: [foRun] });
+        expect(foQueue.isHealthy).toBe(false);
+        expect(foQueue.items).toHaveLength(2);
+        expect(foQueue.items.map(i => i.ledgerActionId).sort()).toEqual(['act_c_fo_1', 'act_c_fo_2']);
+
+        // 5. P1-14-01 Per-issue resolution over real PG18 + FlowsApiClient + buildReconciliationQueue
+        const dualBefore = byId.get('run_contract_dual_issue')!;
+        const dualQueueBefore = buildReconciliationQueue({ runs: [dualBefore] });
+        expect(dualQueueBefore.items).toHaveLength(2);
+        const approvalItem = dualQueueBefore.items.find(i => i.category === 'approval_attention')!;
+        expect(approvalItem?.evidenceDigest).toBeTruthy();
+
+        const res = await ds.resolveReconciliation!(dualBefore.id, {
+          category: approvalItem.category,
+          stepId: approvalItem.stepId,
+          evidenceDigest: approvalItem.evidenceDigest,
+          note: 'Contract test resolved approval only',
+        });
+        expect(res.alreadyResolved).toBeUndefined();
+
+        const reconPageAfter = await ds.listReconciliationRunsPage!({ flow: 'commerce-contract-v14' });
+        const dualAfter = reconPageAfter.runs.find(r => r.id === 'run_contract_dual_issue')!;
+        expect(dualAfter).toBeDefined();
+        const dualQueueAfter = buildReconciliationQueue({ runs: [dualAfter] });
+        expect(dualQueueAfter.isHealthy).toBe(false);
+        expect(dualQueueAfter.items.map(i => i.category)).toEqual(['capture_reconciliation']);
+      } finally {
+        child.stdin.end();
+        child.kill('SIGTERM');
+        await new Promise(resolve => child.once('exit', resolve));
+      }
+    }, 30_000);
   });
 });
