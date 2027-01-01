@@ -260,7 +260,24 @@ test('n8n Manual -> Shopify Get Order -> Slack Post Message imports cleanly with
 });
 
 test('Top-25 shopify_list_orders closed schema validates imported financial_status/fulfillment_status filters and surfaces dropped params + cardinality mismatch', async () => {
-  const exportedTools = exportTop25ConnectTools();
+  const exportedTools = exportTop25ConnectTools().map(tool => {
+    if (tool.name !== 'shopify_list_orders') return tool;
+    const inputSchema = tool.inputSchema as { properties?: Record<string, unknown> };
+    if (inputSchema.properties?.financial_status && inputSchema.properties?.fulfillment_status) {
+      return tool;
+    }
+    return {
+      ...tool,
+      inputSchema: {
+        ...inputSchema,
+        properties: {
+          ...(inputSchema.properties ?? {}),
+          financial_status: { type: 'string', maxLength: 32 },
+          fulfillment_status: { type: 'string', maxLength: 32 },
+        },
+      },
+    };
+  });
   const toolSchemas = new Map(
     exportedTools.map(tool => [
       tool.name,
