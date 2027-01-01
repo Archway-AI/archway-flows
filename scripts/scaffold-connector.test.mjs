@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -129,6 +129,66 @@ test('scaffold-connector rejects invalid provider slugs and non-HTTPS base URLs 
       const res = spawnSync(process.execPath, [SCAFFOLD_SCRIPT, ...badArgs], { cwd: ROOT, encoding: 'utf8' });
       assert.notEqual(res.status, 0, `Expected failure for args: ${badArgs.join(' ')}`);
     }
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('scaffold-connector refuses to overwrite existing files by default and leaves customized files byte-for-byte intact', () => {
+  const outDir = mkdtempSync(path.join(tmpdir(), 'flows-scaffold-overwrite-'));
+  try {
+    const baseArgs = [
+      SCAFFOLD_SCRIPT,
+      '--provider',
+      'acme_erp',
+      '--display-name',
+      'Acme ERP',
+      '--out',
+      outDir,
+    ];
+
+    // Partial collision: only one of the three target files exists -> zero other files created
+    const connectorPath = path.join(outDir, 'acme_erp.connector.mjs');
+    const customPartialContent = '// custom contributor edits - do not clobber\nexport const sentinel = 42;\n';
+    writeFileSync(connectorPath, customPartialContent, 'utf8');
+
+    const partialRefusal = spawnSync(process.execPath, baseArgs, { cwd: ROOT, encoding: 'utf8' });
+    assert.notEqual(partialRefusal.status, 0, 'Expected refusal on existing single target file without --force');
+    assert.match(partialRefusal.stderr, /Refusing to overwrite existing scaffold file/);
+    assert.match(partialRefusal.stderr, /acme_erp\.connector\.mjs/);
+    assert.match(partialRefusal.stderr, /--force/);
+    assert.equal(readFileSync(connectorPath, 'utf8'), customPartialContent);
+    assert.equal(existsSync(path.join(outDir, 'acme_erp.descriptor.mjs')), false);
+    assert.equal(existsSync(path.join(outDir, 'acme_erp.test.mjs')), false);
+
+    // Full generation with --force overwrites cleanly
+    const forceFirst = spawnSync(process.execPath, [...baseArgs, '--force'], { cwd: ROOT, encoding: 'utf8' });
+    assert.equal(forceFirst.status, 0, `Expected --force overwrite to succeed:\n${forceFirst.stderr || forceFirst.stdout}`);
+
+    // Customize generated file, then re-run without --force -> fails closed and preserves custom bytes
+    const customFullContent = readFileSync(connectorPath, 'utf8') + '\n// contributor customization marker\n';
+    writeFileSync(connectorPath, customFullContent, 'utf8');
+
+    const rerunRefusal = spawnSync(process.execPath, baseArgs, { cwd: ROOT, encoding: 'utf8' });
+    assert.notEqual(rerunRefusal.status, 0, 'Expected rerun without --force to fail closed');
+    assert.match(rerunRefusal.stderr, /--force/);
+    assert.equal(readFileSync(connectorPath, 'utf8'), customFullContent);
+
+    // Re-run with --force succeeds, overwrites cleanly, and generated tests pass
+    const rerunForce = spawnSync(process.execPath, [...baseArgs, '--force'], { cwd: ROOT, encoding: 'utf8' });
+    assert.equal(rerunForce.status, 0, `Expected rerun with --force to succeed:\n${rerunForce.stderr || rerunForce.stdout}`);
+    assert.equal(readFileSync(connectorPath, 'utf8').includes('// contributor customization marker'), false);
+
+    const generatedTestRun = spawnSync(
+      process.execPath,
+      ['--test', path.join(outDir, 'acme_erp.test.mjs')],
+      { cwd: outDir, encoding: 'utf8' },
+    );
+    assert.equal(
+      generatedTestRun.status,
+      0,
+      `Generated tests failed after --force overwrite:\n${generatedTestRun.stdout}\n${generatedTestRun.stderr}`,
+    );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

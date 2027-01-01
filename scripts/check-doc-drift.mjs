@@ -62,6 +62,11 @@ const GLOBAL_FORBIDDEN_RULES = [
     pattern: /\bARCHWAY_FLOWS_WEBHOOK_SECRET\b/,
     message: 'Do not document ARCHWAY_FLOWS_WEBHOOK_SECRET for per-flow signed webhooks; use token-bound env:ARCHWAY_FLOWS_WH_* references via mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_....',
   },
+  {
+    id: 'stale-playground-browser-claim',
+    pattern: /(?:\/playground[^\n]{0,180}\b(?:in\s+(?:the|your)\s+browser|browser-only)\b|\b(?:in\s+(?:the|your)\s+browser|browser-only)\b[^\n]{0,180}\/playground)/i,
+    message: 'Do not describe /playground as running purely "in your browser" / "in the browser" / "browser-only"; disclose that /playground is a stateless Studio playground evaluated server-side at /api/playground/evaluate with Cache-Control: no-store.',
+  },
 ];
 
 const CANONICAL_ISO4217_ACTIVE_COUNT = 166;
@@ -388,6 +393,11 @@ export function checkDocDrift(root = ROOT) {
     if (/\b31\/31\s+examples\b|\bAll\s+31\s+repository\s+examples\b/i.test(readme)) {
       errors.push('[readme-stale-example-count-31] README.md: stale example count (31); repository ships 32 examples (10 standalone + 18 estate templates + 3 extension starters + 1 root examples/commerce-order-review.flow.json).');
     }
+    const workerKillMatch = /\bworker[- ]kill\b/i.exec(readme);
+    if (workerKillMatch) {
+      const line = findLineNumber(readme, workerKillMatch.index);
+      errors.push(`[readme-stale-worker-kill] README.md:${line}: Do not describe demo:durable-recovery as a "worker kill"; describe the live Temporal test accurately as graceful worker shutdown/restart (worker1.shutdown() -> worker2) + pinned-version replay against commerce-mcp-mock (matched "${workerKillMatch[0]}").`);
+    }
   }
 
   // docs/SHOPIFY-QUICKSTART.md specific invariants
@@ -551,6 +561,16 @@ export function checkDocDrift(root = ROOT) {
   if (prodReadiness !== undefined) {
     if (!/Developer\s+preview/i.test(prodReadiness)) {
       errors.push('[prod-readiness-developer-preview] docs/PRODUCTION-READINESS.md: must retain honest Developer preview framing.');
+    }
+    const prodWorkerKillMatch = /\bworker[- ]kill\b/i.exec(prodReadiness);
+    if (prodWorkerKillMatch) {
+      const line = findLineNumber(prodReadiness, prodWorkerKillMatch.index);
+      errors.push(`[prod-readiness-stale-worker-kill] docs/PRODUCTION-READINESS.md:${line}: Do not describe demo:durable-recovery as a "worker kill"; describe graceful worker shutdown/restart and note unplanned SIGKILL recovery requires an independent process-termination test (matched "${prodWorkerKillMatch[0]}").`);
+    }
+    const staleCorpusMultiProc = /(?:\b12\/12\b|12\s+public\s+migration\s+corpus\s+fixtures[^.\n]{0,140}(?:Workflow-tested|multi-process))/i.exec(prodReadiness);
+    if (staleCorpusMultiProc) {
+      const line = findLineNumber(prodReadiness, staleCorpusMultiProc.index);
+      errors.push(`[prod-readiness-stale-corpus-multiprocess] docs/PRODUCTION-READINESS.md:${line}: Do not classify all 12 migration corpus fixtures as multi-process workflow-tested or "12/12"; state 9 strict simulated dry-runs + 3 expected activation blockers (matched "${staleCorpusMultiProc[0]}").`);
     }
     for (const [id, needle] of [
       ['prod-readiness-backup-drill', 'deploy/single-host/backup.test.sh'],

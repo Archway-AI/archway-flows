@@ -148,6 +148,8 @@ node scripts/scaffold-connector.mjs \
   --category operations
 ```
 
+By default, `scripts/scaffold-connector.mjs` preflights all target files and **refuses to overwrite any existing file** (exiting non-zero without writing any file) so contributor edits cannot be silently clobbered. Pass `--force` to intentionally overwrite existing scaffold files.
+
 The command writes three files into `--out`:
 
 - `<slug>.descriptor.mjs`: Closed-schema tool definitions (`additionalProperties: false`), all four MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and deterministic `connect-tool-digest/v1` `schemaHash` pins compatible with `packages/extensions/src/connectors/top25.ts`.
