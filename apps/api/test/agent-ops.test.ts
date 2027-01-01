@@ -161,7 +161,10 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const tokAdminB = `tok_ops_adm_b_${randomUUID()}`;
   const internalSecret = 'internal_test_secret_agent_ops_123456';
 
-  let clockSec = Math.floor(Date.now() / 1000);
+  const wallNowSec = Math.floor(Date.now() / 1000);
+  const wallSecOfDay = wallNowSec % 86_400;
+  const baseClockSec = wallSecOfDay >= 86_400 - 3_600 ? wallNowSec - wallSecOfDay + 86_400 : wallNowSec;
+  let clockSec = baseClockSec;
   const startedWorkflows: StartWorkflowRequest[] = [];
   const sentSignals: Array<{ workflowId: string; orgId: string; eventName: string; eventId?: string; correlationKey?: string; payload: Record<string, unknown> }> = [];
   const deliveries: AgentCallbackDelivery[] = [];
@@ -2084,7 +2087,7 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
   const r20Deliveries: Array<{ event: string; payload: any }> = [];
   const r20CapturedStarts: StartWorkflowRequest[] = [];
   let r20TriggerUncertain = false;
-  let r20ClockSec = Math.floor(Date.now() / 1000);
+  let r20ClockSec = baseClockSec;
   const r20App = createApp({
     pool,
     internalAuthSecret: internalSecret,
@@ -2198,8 +2201,8 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     r20ChainFlowId = flRow.rows[0]!.id;
     await r20Client.query(
       `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at,lease_expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,now() - interval '10 minutes',now() - interval '5 minutes')`,
-      [staleSingleId, r20Org, r20ChainFlowId, r20VerId, `${r20Org}:r20-chain-flow:stale-single`, `pending:${staleSingleId}`, 'stale-single'],
+       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,to_timestamp($8::double precision),to_timestamp($9::double precision))`,
+      [staleSingleId, r20Org, r20ChainFlowId, r20VerId, `${r20Org}:r20-chain-flow:stale-single`, `pending:${staleSingleId}`, 'stale-single', r20ClockSec - 600, r20ClockSec - 300],
     );
     await r20Client.query('COMMIT');
   } finally {
@@ -2228,8 +2231,8 @@ test('Postgres 18 API: agent ops MCP tools, signed wakeup callbacks, state KV, m
     await r20Client2.query("UPDATE fl_runs SET status='succeeded', finished_at=now() WHERE id=$1", [r20ActiveRunId]);
     await r20Client2.query(
       `INSERT INTO fl_runs (id,org_id,flow_id,flow_version_id,workflow_id,run_id,status,trigger_event_id,trigger_payload_json,started_at,lease_expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,now() - interval '10 minutes',now() - interval '5 minutes')`,
-      [staleBatchId, r20Org, r20ChainFlowId, r20VerId, `${r20Org}:r20-chain-flow:stale-batch`, `pending:${staleBatchId}`, 'stale-batch'],
+       VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,'{}'::jsonb,to_timestamp($8::double precision),to_timestamp($9::double precision))`,
+      [staleBatchId, r20Org, r20ChainFlowId, r20VerId, `${r20Org}:r20-chain-flow:stale-batch`, `pending:${staleBatchId}`, 'stale-batch', r20ClockSec - 600, r20ClockSec - 300],
     );
     await r20Client2.query('COMMIT');
   } finally {
