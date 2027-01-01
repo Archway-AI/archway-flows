@@ -48,9 +48,17 @@ test('webhook provider catalog exposes all 17 providers with complete metadata',
   assert.equal(loopReturns?.signatureHeader, 'X-Loop-Signature');
   assert.equal(loopReturns?.requiresSecretRef, true);
   const recharge = getWebhookProvider('recharge');
-  assert.equal(recharge?.signatureHeader, 'X-Recharge-Hmac-Sha256');
+  assert.equal(recharge?.signatureHeader, 'X-Recharge-Webhook-Signature');
+  assert.equal(recharge?.timestampHeader, 'X-Recharge-Webhook-Timestamp');
   assert.equal(recharge?.eventTypeHeader, 'X-Recharge-Topic');
+  assert.equal(recharge?.replayWindowSec, 300);
   assert.equal(recharge?.requiresSecretRef, true);
+  assert.match(recharge?.algorithm ?? '', /t=<unix>,v1=<hex>/);
+  assert.match(recharge?.algorithm ?? '', /X-Recharge-Hmac-Sha256/);
+  assert.match(recharge?.algorithm ?? '', /SHA-256\(secret \+ rawBody\)/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Webhook-Signature/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Webhook-Timestamp/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Hmac-Sha256/);
   const linear = getWebhookProvider('linear');
   assert.equal(linear?.samplePayload?.data?.identifier, 'DEMO-101');
   for (const provider of WEBHOOK_PROVIDERS) {

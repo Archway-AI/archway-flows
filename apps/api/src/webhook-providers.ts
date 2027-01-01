@@ -265,6 +265,61 @@ function verifyStandardWebhooks(
   return { ok: false };
 }
 
+function verifyRechargeV2Signature(
+  rawBody: Buffer,
+  sigHeader: string,
+  tsHeader: string | null,
+  secret: string,
+  nowSec: number,
+  toleranceSec: number,
+): { ok: true; timestamp: number; signatureHex: string } | { ok: false } {
+  const trimmed = sigHeader.trim();
+  if (!trimmed) return { ok: false };
+
+  let tsSec: number | null = null;
+  const v1Sigs: string[] = [];
+  for (const part of trimmed.split(',')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) return { ok: false };
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key || !val) return { ok: false };
+    if (key === 't') {
+      if (tsSec !== null || !/^[1-9]\d*$/.test(val)) return { ok: false };
+      const parsed = Number(val);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false };
+      tsSec = parsed;
+    } else if (key === 'v1') {
+      if (!HEX_64_RE.test(val)) return { ok: false };
+      v1Sigs.push(val.toLowerCase());
+    } else {
+      return { ok: false };
+    }
+  }
+
+  if (tsSec === null || v1Sigs.length === 0) return { ok: false };
+
+  if (tsHeader !== null) {
+    const tsHeaderTrimmed = tsHeader.trim();
+    if (!/^[1-9]\d*$/.test(tsHeaderTrimmed) || Number(tsHeaderTrimmed) !== tsSec) {
+      return { ok: false };
+    }
+  }
+
+  if (!withinWindow(tsSec, nowSec, toleranceSec)) return { ok: false };
+
+  const expected = createHmac('sha256', secret)
+    .update(Buffer.concat([Buffer.from(`${tsSec}.`, 'utf8'), rawBody]))
+    .digest();
+
+  for (const hex of v1Sigs) {
+    if (timingSafeBytesEqual(Buffer.from(hex, 'hex'), expected)) {
+      return { ok: true, timestamp: tsSec, signatureHex: expected.toString('hex') };
+    }
+  }
+  return { ok: false };
+}
+
 function normalizeHubspotUri(uri: string): string {
   return uri.replace(/%(?:3a|2f|3f|40|21|24|27|28|29|2a|2c|3b)/gi, match =>
     decodeURIComponent(match),
@@ -590,11 +645,34 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       break;
     }
     case 'recharge': {
-      const sigHeader = headers.get('x-recharge-hmac-sha256')?.trim();
-      if (!sigHeader || !HEX_64_RE.test(sigHeader)) return { ok: false, status: 401, error: 'unauthorized' };
-      const digest = verifyHexHmacSha256(rawBody, secret, sigHeader);
-      if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
-      verifiedSigHex = digest.toString('hex');
+      const v2SigHeader = headers.get('x-recharge-webhook-signature');
+      if (v2SigHeader !== null) {
+        const checked = verifyRechargeV2Signature(
+          rawBody,
+          v2SigHeader,
+          headers.get('x-recharge-webhook-timestamp'),
+          secret,
+          nowSec,
+          toleranceSec,
+        );
+        if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
+        verifiedTimestamp = checked.timestamp;
+        hasProviderTimestamp = true;
+        verifiedSigHex = checked.signatureHex;
+      } else {
+        const legacyHeader = headers.get('x-recharge-hmac-sha256')?.trim();
+        if (!legacyHeader || !HEX_64_RE.test(legacyHeader)) {
+          return { ok: false, status: 401, error: 'unauthorized' };
+        }
+        const expected = createHash('sha256')
+          .update(Buffer.from(secret, 'utf8'))
+          .update(rawBody)
+          .digest();
+        if (!timingSafeBytesEqual(Buffer.from(legacyHeader, 'hex'), expected)) {
+          return { ok: false, status: 401, error: 'unauthorized' };
+        }
+        verifiedSigHex = expected.toString('hex');
+      }
       headerDeliveryId = cleanString(headers.get('x-recharge-delivery-id'));
       headerEventType = cleanString(headers.get('x-recharge-topic'));
       break;
@@ -742,13 +820,12 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     }
     case 'loop_returns': {
       eventType = cleanString(payload.trigger) ?? cleanString(payload.topic) ?? headerEventType ?? 'webhook';
-      deliveryId = headerDeliveryId ?? cleanId(payload.id);
+      deliveryId = headerDeliveryId;
       break;
     }
     case 'recharge': {
-      const charge = isPlainObject(payload.charge) ? payload.charge : null;
       eventType = headerEventType ?? cleanString(payload.topic) ?? 'webhook';
-      deliveryId = headerDeliveryId ?? cleanId(charge?.id) ?? cleanId(payload.id);
+      deliveryId = headerDeliveryId;
       break;
     }
   }
@@ -756,8 +833,8 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
   const dedupeDigest = deliveryId
     ? `delivery:${deliveryId}`
     : hasProviderTimestamp
-      ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${sha256Hex(rawBody)}`
-      : `sig:${verifiedSigHex}:${sha256Hex(rawBody)}`;
+      ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`
+      : `sig:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`;
 
   return {
     ok: true,

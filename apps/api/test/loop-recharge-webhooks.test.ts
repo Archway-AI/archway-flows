@@ -25,8 +25,15 @@ function signLoop(rawBody: Buffer, secret = LOOP_SECRET): string {
   return createHmac('sha256', secret).update(rawBody).digest('base64');
 }
 
-function signRecharge(rawBody: Buffer, secret = RECHARGE_SECRET): string {
-  return createHmac('sha256', secret).update(rawBody).digest('hex');
+function signRechargeV2(rawBody: Buffer, timestampSec = NOW, secret = RECHARGE_SECRET): string {
+  const mac = createHmac('sha256', secret)
+    .update(Buffer.concat([Buffer.from(`${timestampSec}.`, 'utf8'), rawBody]))
+    .digest('hex');
+  return `t=${timestampSec},v1=${mac}`;
+}
+
+function signRechargeLegacy(rawBody: Buffer, secret = RECHARGE_SECRET): string {
+  return createHash('sha256').update(Buffer.from(secret, 'utf8')).update(rawBody).digest('hex');
 }
 
 function createWebhookIngressHarness(
@@ -193,8 +200,7 @@ test('resolveTriggerWebhookProvider recognizes native loop_returns and recharge 
   });
 });
 
-test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), preserves 64-bit IDs, and fails closed', () => {
-  // 1. Valid signature with body.trigger, body.topic, X-Loop-Delivery-Id, and 64-bit integer IDs
+test('loop_returns adapter verifies X-Loop-Signature, avoids mutable resource-ID dedupe collisions, preserves 64-bit IDs, and fails closed', () => {
   const rawWithTrigger = Buffer.from(
     `{"id":${UNSAFE_ID_STR},"order_id":${UNSAFE_ID_ALT_STR},"quantity":2,"trigger":"return.created","topic":"return","customer":"José García"}`,
     'utf8',
@@ -226,8 +232,8 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
     assert.equal(okWithHeaderDelivery.payload.customer, 'José García');
   }
 
-  // 2. Fallback deliveryId to lossless 64-bit body.id when X-Loop-Delivery-Id is omitted
-  const okBodyDelivery = verifyProviderWebhook({
+  // Without X-Loop-Delivery-Id, deliveryId MUST stay null (never fall back to mutable return payload.id)
+  const okNoDeliveryHeader = verifyProviderWebhook({
     provider: 'loop_returns',
     rawBody: rawWithTrigger,
     headers: h({ 'X-Loop-Signature': sig }),
@@ -235,14 +241,81 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
     canonicalUrl: BASE_URL,
     nowSec: NOW,
   });
-  assert.equal(okBodyDelivery.ok, true);
-  if (okBodyDelivery.ok && okBodyDelivery.kind === 'event') {
-    assert.equal(okBodyDelivery.eventType, 'return.created');
-    assert.equal(okBodyDelivery.deliveryId, UNSAFE_ID_STR);
-    assert.equal(okBodyDelivery.dedupeDigest, `delivery:${UNSAFE_ID_STR}`);
+  assert.equal(okNoDeliveryHeader.ok, true);
+  if (okNoDeliveryHeader.ok && okNoDeliveryHeader.kind === 'event') {
+    assert.equal(okNoDeliveryHeader.eventType, 'return.created');
+    assert.equal(okNoDeliveryHeader.deliveryId, null);
+    assert.match(okNoDeliveryHeader.dedupeDigest, /^sig:[0-9a-f]{64}:return\.created:[0-9a-f]{64}$/);
   }
 
-  // 3. Fallback eventType: body.topic when body.trigger is absent/empty
+  // Distinct lifecycle events on the same return ID without X-Loop-Delivery-Id produce distinct dedupeDigests,
+  // while identical retries produce the exact same dedupeDigest.
+  const rawCreated42 = Buffer.from(`{"id":42,"trigger":"return.created","state":"open"}`, 'utf8');
+  const rawUpdated42 = Buffer.from(`{"id":42,"trigger":"return.updated","state":"open"}`, 'utf8');
+  const created42First = verifyProviderWebhook({
+    provider: 'loop_returns',
+    rawBody: rawCreated42,
+    headers: h({ 'X-Loop-Signature': signLoop(rawCreated42) }),
+    secret: LOOP_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  const created42Retry = verifyProviderWebhook({
+    provider: 'loop_returns',
+    rawBody: rawCreated42,
+    headers: h({ 'X-Loop-Signature': signLoop(rawCreated42) }),
+    secret: LOOP_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW + 30,
+  });
+  const updated42 = verifyProviderWebhook({
+    provider: 'loop_returns',
+    rawBody: rawUpdated42,
+    headers: h({ 'X-Loop-Signature': signLoop(rawUpdated42) }),
+    secret: LOOP_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW + 30,
+  });
+  assert.equal(created42First.ok && created42First.kind === 'event', true);
+  assert.equal(created42Retry.ok && created42Retry.kind === 'event', true);
+  assert.equal(updated42.ok && updated42.kind === 'event', true);
+  if (
+    created42First.ok && created42First.kind === 'event' &&
+    created42Retry.ok && created42Retry.kind === 'event' &&
+    updated42.ok && updated42.kind === 'event'
+  ) {
+    assert.equal(created42First.deliveryId, null);
+    assert.equal(updated42.deliveryId, null);
+    assert.equal(created42First.dedupeDigest, created42Retry.dedupeDigest);
+    assert.notEqual(created42First.dedupeDigest, updated42.dedupeDigest);
+  }
+
+  // Even if body bytes are identical and only header event type differs, dedupeDigests must still differ
+  const rawSameBody = Buffer.from(`{"id":42,"state":"open"}`, 'utf8');
+  const sameBodySig = signLoop(rawSameBody);
+  const hdrCreated = verifyProviderWebhook({
+    provider: 'loop_returns',
+    rawBody: rawSameBody,
+    headers: h({ 'X-Loop-Signature': sameBodySig, 'X-Loop-Topic': 'return.created' }),
+    secret: LOOP_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  const hdrUpdated = verifyProviderWebhook({
+    provider: 'loop_returns',
+    rawBody: rawSameBody,
+    headers: h({ 'X-Loop-Signature': sameBodySig, 'X-Loop-Topic': 'return.updated' }),
+    secret: LOOP_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  assert.equal(hdrCreated.ok && hdrCreated.kind === 'event', true);
+  assert.equal(hdrUpdated.ok && hdrUpdated.kind === 'event', true);
+  if (hdrCreated.ok && hdrCreated.kind === 'event' && hdrUpdated.ok && hdrUpdated.kind === 'event') {
+    assert.notEqual(hdrCreated.dedupeDigest, hdrUpdated.dedupeDigest);
+  }
+
+  // Fallback eventType: body.topic when body.trigger is blank
   const rawTopicOnly = Buffer.from(`{"id":4242,"trigger":"   ","topic":"return.updated"}`, 'utf8');
   const okTopic = verifyProviderWebhook({
     provider: 'loop_returns',
@@ -255,10 +328,10 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
   assert.equal(okTopic.ok, true);
   if (okTopic.ok && okTopic.kind === 'event') {
     assert.equal(okTopic.eventType, 'return.updated');
-    assert.equal(okTopic.deliveryId, '4242');
+    assert.equal(okTopic.deliveryId, null);
   }
 
-  // 4. Fallback eventType to header when body has neither trigger nor topic, and null deliveryId when no IDs exist
+  // Fallback eventType to header when body has neither trigger nor topic
   const rawHeaderEvent = Buffer.from(`{"state":"closed"}`, 'utf8');
   const okHeaderEvent = verifyProviderWebhook({
     provider: 'loop_returns',
@@ -272,10 +345,10 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
   if (okHeaderEvent.ok && okHeaderEvent.kind === 'event') {
     assert.equal(okHeaderEvent.eventType, 'return.closed');
     assert.equal(okHeaderEvent.deliveryId, null);
-    assert.match(okHeaderEvent.dedupeDigest, /^sig:[0-9a-f]{64}:[0-9a-f]{64}$/);
+    assert.match(okHeaderEvent.dedupeDigest, /^sig:[0-9a-f]{64}:return\.closed:[0-9a-f]{64}$/);
   }
 
-  // 5. Fail-closed 401 checks: missing secret, missing signature, wrong signature, tampered body, wrong encoding
+  // Fail-closed 401 checks
   const hexSig = createHmac('sha256', LOOP_SECRET).update(rawWithTrigger).digest('hex');
   const base64UrlSig = createHmac('sha256', LOOP_SECRET).update(rawWithTrigger).digest('base64url');
   const unpaddedB64Sig = sig.replace(/=+$/, '');
@@ -308,7 +381,7 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
     if (!res.ok) assert.equal(res.status, 401, `loop_returns must return 401 for: ${tc.name}`);
   }
 
-  // 6. Authentically signed invalid JSON returns 400
+  // Authentically signed invalid JSON returns 400
   const badJson = Buffer.from('{not valid json');
   const badJsonRes = verifyProviderWebhook({
     provider: 'loop_returns',
@@ -322,18 +395,22 @@ test('loop_returns adapter verifies X-Loop-Signature (base64 HMAC-SHA256), prese
   if (!badJsonRes.ok) assert.equal(badJsonRes.status, 400);
 });
 
-test('recharge adapter verifies X-Recharge-Hmac-Sha256 (hex HMAC-SHA256), preserves 64-bit IDs, and fails closed', () => {
-  // 1. Valid hex signature with X-Recharge-Topic, X-Recharge-Delivery-Id, and nested charge 64-bit ID
+test('recharge adapter verifies official V2 timestamp-bound HMAC and legacy SHA-256(secret+body), avoids resource-ID dedupe collisions, and fails closed', () => {
   const rawCharge = Buffer.from(
-    `{"topic":"charge/queued","charge":{"id":${UNSAFE_ID_STR},"customer_id":${UNSAFE_ID_CUSTOMER_STR},"total_price":"79.00","attempts":3}}`,
+    `{"topic":"charge/queued","charge":{"id":${UNSAFE_ID_STR},"customer_id":${UNSAFE_ID_CUSTOMER_STR},"total_price":"79.00","attempts":3,"note":"José"}}`,
     'utf8',
   );
-  const hexSig = signRecharge(rawCharge);
-  const okWithHeaders = verifyProviderWebhook({
+  const v2Sig = signRechargeV2(rawCharge, NOW);
+  const legacySig = signRechargeLegacy(rawCharge);
+  const wrongPlainHmacSig = createHmac('sha256', RECHARGE_SECRET).update(rawCharge).digest('hex');
+
+  // 1. Recommended V2 scheme with matching X-Recharge-Webhook-Timestamp, topic, delivery ID, and 64-bit IDs
+  const okV2WithHeaders = verifyProviderWebhook({
     provider: 'recharge',
     rawBody: rawCharge,
     headers: h({
-      'X-Recharge-Hmac-Sha256': hexSig,
+      'X-Recharge-Webhook-Signature': v2Sig,
+      'X-Recharge-Webhook-Timestamp': String(NOW),
       'X-Recharge-Topic': 'charge/failed',
       'X-Recharge-Delivery-Id': 'rch_del_001',
     }),
@@ -341,59 +418,68 @@ test('recharge adapter verifies X-Recharge-Hmac-Sha256 (hex HMAC-SHA256), preser
     canonicalUrl: BASE_URL,
     nowSec: NOW,
   });
-  assert.equal(okWithHeaders.ok, true);
-  assert.equal(okWithHeaders.ok && okWithHeaders.kind, 'event');
-  if (okWithHeaders.ok && okWithHeaders.kind === 'event') {
-    assert.equal(okWithHeaders.provider, 'recharge');
-    assert.equal(okWithHeaders.eventType, 'charge/failed');
-    assert.equal(okWithHeaders.deliveryId, 'rch_del_001');
-    assert.equal(okWithHeaders.dedupeDigest, 'delivery:rch_del_001');
-    assert.equal(okWithHeaders.verified, true);
-    const charge = okWithHeaders.payload.charge as Record<string, unknown>;
+  assert.equal(okV2WithHeaders.ok, true);
+  assert.equal(okV2WithHeaders.ok && okV2WithHeaders.kind, 'event');
+  if (okV2WithHeaders.ok && okV2WithHeaders.kind === 'event') {
+    assert.equal(okV2WithHeaders.provider, 'recharge');
+    assert.equal(okV2WithHeaders.eventType, 'charge/failed');
+    assert.equal(okV2WithHeaders.deliveryId, 'rch_del_001');
+    assert.equal(okV2WithHeaders.timestamp, NOW);
+    assert.equal(okV2WithHeaders.dedupeDigest, 'delivery:rch_del_001');
+    assert.equal(okV2WithHeaders.verified, true);
+    const charge = okV2WithHeaders.payload.charge as Record<string, unknown>;
     assert.equal(charge.id, UNSAFE_ID_STR);
     assert.equal(charge.customer_id, UNSAFE_ID_CUSTOMER_STR);
     assert.strictEqual(charge.attempts, 3);
+    assert.equal(charge.note, 'José');
   }
 
-  // 2. Fallback to body.topic and body.charge.id (lossless 64-bit ID), plus uppercase hex support
-  const okChargeId = verifyProviderWebhook({
+  // 2. V2 scheme without optional X-Recharge-Webhook-Timestamp, with rotated v1 keys & uppercase hex;
+  // deliveryId MUST remain null when X-Recharge-Delivery-Id is absent (never fall back to charge.id!)
+  const v2Hex = createHmac('sha256', RECHARGE_SECRET)
+    .update(Buffer.concat([Buffer.from(`${NOW - 120}.`, 'utf8'), rawCharge]))
+    .digest('hex')
+    .toUpperCase();
+  const okV2Rotated = verifyProviderWebhook({
     provider: 'recharge',
     rawBody: rawCharge,
-    headers: h({ 'X-Recharge-Hmac-Sha256': hexSig.toUpperCase() }),
+    headers: h({
+      'X-Recharge-Webhook-Signature': `t=${NOW - 120}, v1=${'a'.repeat(64)}, v1=${v2Hex}`,
+    }),
     secret: RECHARGE_SECRET,
     canonicalUrl: BASE_URL,
     nowSec: NOW,
   });
-  assert.equal(okChargeId.ok, true);
-  if (okChargeId.ok && okChargeId.kind === 'event') {
-    assert.equal(okChargeId.eventType, 'charge/queued');
-    assert.equal(okChargeId.deliveryId, UNSAFE_ID_STR);
-    assert.equal(okChargeId.dedupeDigest, `delivery:${UNSAFE_ID_STR}`);
+  assert.equal(okV2Rotated.ok, true);
+  if (okV2Rotated.ok && okV2Rotated.kind === 'event') {
+    assert.equal(okV2Rotated.eventType, 'charge/queued');
+    assert.equal(okV2Rotated.deliveryId, null);
+    assert.equal(okV2Rotated.timestamp, NOW - 120);
+    assert.match(okV2Rotated.dedupeDigest, new RegExp(`^sig:${NOW - 120}:[0-9a-f]{64}:charge/queued:[0-9a-f]{64}$`));
   }
 
-  // 3. Fallback deliveryId to top-level body.id (lossless 64-bit ID) when charge.id is absent
-  const rawTopId = Buffer.from(`{"id":${UNSAFE_ID_STR},"topic":"subscription/cancelled","status":"CANCELLED"}`, 'utf8');
-  const okTopId = verifyProviderWebhook({
+  // 3. Legacy scheme: X-Recharge-Hmac-Sha256 = SHA-256(secret + rawBody) when X-Recharge-Webhook-Signature is absent
+  const okLegacyUpper = verifyProviderWebhook({
     provider: 'recharge',
-    rawBody: rawTopId,
-    headers: h({ 'X-Recharge-Hmac-Sha256': signRecharge(rawTopId) }),
+    rawBody: rawCharge,
+    headers: h({ 'X-Recharge-Hmac-Sha256': legacySig.toUpperCase() }),
     secret: RECHARGE_SECRET,
     canonicalUrl: BASE_URL,
     nowSec: NOW,
   });
-  assert.equal(okTopId.ok, true);
-  if (okTopId.ok && okTopId.kind === 'event') {
-    assert.equal(okTopId.eventType, 'subscription/cancelled');
-    assert.equal(okTopId.deliveryId, UNSAFE_ID_STR);
-    assert.equal(okTopId.payload.id, UNSAFE_ID_STR);
+  assert.equal(okLegacyUpper.ok, true);
+  if (okLegacyUpper.ok && okLegacyUpper.kind === 'event') {
+    assert.equal(okLegacyUpper.eventType, 'charge/queued');
+    assert.equal(okLegacyUpper.deliveryId, null);
+    assert.match(okLegacyUpper.dedupeDigest, /^sig:[0-9a-f]{64}:charge\/queued:[0-9a-f]{64}$/);
   }
 
-  // 4. Fallback when no topic and no delivery ID exist
+  // Legacy scheme with minimal payload and no topic -> eventType 'webhook'
   const rawMinimal = Buffer.from(`{"status":"ok"}`, 'utf8');
   const okMinimal = verifyProviderWebhook({
     provider: 'recharge',
     rawBody: rawMinimal,
-    headers: h({ 'X-Recharge-Hmac-Sha256': signRecharge(rawMinimal) }),
+    headers: h({ 'X-Recharge-Hmac-Sha256': signRechargeLegacy(rawMinimal) }),
     secret: RECHARGE_SECRET,
     canonicalUrl: BASE_URL,
     nowSec: NOW,
@@ -402,27 +488,144 @@ test('recharge adapter verifies X-Recharge-Hmac-Sha256 (hex HMAC-SHA256), preser
   if (okMinimal.ok && okMinimal.kind === 'event') {
     assert.equal(okMinimal.eventType, 'webhook');
     assert.equal(okMinimal.deliveryId, null);
-    assert.match(okMinimal.dedupeDigest, /^sig:[0-9a-f]{64}:[0-9a-f]{64}$/);
+    assert.match(okMinimal.dedupeDigest, /^sig:[0-9a-f]{64}:webhook:[0-9a-f]{64}$/);
   }
 
-  // 5. Fail-closed 401 checks: missing secret, missing signature, wrong signature, tampered body, wrong encoding
-  const base64Sig = createHmac('sha256', RECHARGE_SECRET).update(rawCharge).digest('base64');
-  const wrongSecretHex = signRecharge(rawCharge, 'wrong-recharge-secret');
-  const plainSha256Concat = createHash('sha256')
-    .update(Buffer.concat([Buffer.from(RECHARGE_SECRET, 'utf8'), rawCharge]))
-    .digest('hex');
+  // 4. Distinct lifecycle events on the same charge ID (42) without X-Recharge-Delivery-Id MUST produce
+  // different dedupeDigests (even when body bytes are identical and only X-Recharge-Topic differs),
+  // while identical retries produce the exact same dedupeDigest (both V2 and legacy).
+  const rawCharge42 = Buffer.from(`{"charge":{"id":42,"status":"QUEUED"}}`, 'utf8');
+  const v2Charge42Sig = signRechargeV2(rawCharge42, NOW);
+  const v2CreatedFirst = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({
+      'X-Recharge-Webhook-Signature': v2Charge42Sig,
+      'X-Recharge-Webhook-Timestamp': String(NOW),
+      'X-Recharge-Topic': 'charge/created',
+    }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  const v2CreatedRetry = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({
+      'X-Recharge-Webhook-Signature': v2Charge42Sig,
+      'X-Recharge-Webhook-Timestamp': String(NOW),
+      'X-Recharge-Topic': 'charge/created',
+    }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW + 15,
+  });
+  const v2UpdatedSameBody = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({
+      'X-Recharge-Webhook-Signature': v2Charge42Sig,
+      'X-Recharge-Webhook-Timestamp': String(NOW),
+      'X-Recharge-Topic': 'charge/updated',
+    }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  assert.equal(v2CreatedFirst.ok && v2CreatedFirst.kind === 'event', true);
+  assert.equal(v2CreatedRetry.ok && v2CreatedRetry.kind === 'event', true);
+  assert.equal(v2UpdatedSameBody.ok && v2UpdatedSameBody.kind === 'event', true);
+  if (
+    v2CreatedFirst.ok && v2CreatedFirst.kind === 'event' &&
+    v2CreatedRetry.ok && v2CreatedRetry.kind === 'event' &&
+    v2UpdatedSameBody.ok && v2UpdatedSameBody.kind === 'event'
+  ) {
+    assert.equal(v2CreatedFirst.deliveryId, null);
+    assert.equal(v2UpdatedSameBody.deliveryId, null);
+    assert.equal(v2CreatedFirst.dedupeDigest, v2CreatedRetry.dedupeDigest);
+    assert.notEqual(v2CreatedFirst.dedupeDigest, v2UpdatedSameBody.dedupeDigest);
+  }
+
+  const legacyCharge42Sig = signRechargeLegacy(rawCharge42);
+  const legacyCreatedFirst = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({ 'X-Recharge-Hmac-Sha256': legacyCharge42Sig, 'X-Recharge-Topic': 'charge/created' }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  const legacyCreatedRetry = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({ 'X-Recharge-Hmac-Sha256': legacyCharge42Sig, 'X-Recharge-Topic': 'charge/created' }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW + 60,
+  });
+  const legacyUpdatedSameBody = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: rawCharge42,
+    headers: h({ 'X-Recharge-Hmac-Sha256': legacyCharge42Sig, 'X-Recharge-Topic': 'charge/updated' }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  assert.equal(legacyCreatedFirst.ok && legacyCreatedFirst.kind === 'event', true);
+  assert.equal(legacyCreatedRetry.ok && legacyCreatedRetry.kind === 'event', true);
+  assert.equal(legacyUpdatedSameBody.ok && legacyUpdatedSameBody.kind === 'event', true);
+  if (
+    legacyCreatedFirst.ok && legacyCreatedFirst.kind === 'event' &&
+    legacyCreatedRetry.ok && legacyCreatedRetry.kind === 'event' &&
+    legacyUpdatedSameBody.ok && legacyUpdatedSameBody.kind === 'event'
+  ) {
+    assert.equal(legacyCreatedFirst.deliveryId, null);
+    assert.equal(legacyUpdatedSameBody.deliveryId, null);
+    assert.equal(legacyCreatedFirst.dedupeDigest, legacyCreatedRetry.dedupeDigest);
+    assert.notEqual(legacyCreatedFirst.dedupeDigest, legacyUpdatedSameBody.dedupeDigest);
+  }
+
+  // 5. Fail-closed 401 checks for V2, legacy, and no-fallback invariants
+  const base64Legacy = createHash('sha256').update(Buffer.from(RECHARGE_SECRET, 'utf8')).update(rawCharge).digest('base64');
+  const wrongSecretLegacy = signRechargeLegacy(rawCharge, 'wrong-recharge-secret');
+  const wrongSecretV2 = signRechargeV2(rawCharge, NOW, 'wrong-recharge-secret');
+  const expiredV2 = signRechargeV2(rawCharge, NOW - 301);
+  const futureV2 = signRechargeV2(rawCharge, NOW + 301);
 
   const rejectCases: Array<{ name: string; rawBody: Buffer; headers: Headers; secret: string | null }> = [
-    { name: 'missing secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': hexSig }), secret: null },
-    { name: 'empty secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': hexSig }), secret: '' },
-    { name: 'missing signature header', rawBody: rawCharge, headers: h({}), secret: RECHARGE_SECRET },
-    { name: 'empty signature header', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': '  ' }), secret: RECHARGE_SECRET },
-    { name: 'wrong signature (different secret)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': wrongSecretHex }), secret: RECHARGE_SECRET },
-    { name: 'tampered body (extra space)', rawBody: Buffer.concat([rawCharge, Buffer.from(' ')]), headers: h({ 'X-Recharge-Hmac-Sha256': hexSig }), secret: RECHARGE_SECRET },
-    { name: 'wrong encoding (base64 instead of hex)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': base64Sig }), secret: RECHARGE_SECRET },
-    { name: 'wrong encoding (sha256= prefix)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': `sha256=${hexSig}` }), secret: RECHARGE_SECRET },
-    { name: 'wrong encoding (truncated hex)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': hexSig.slice(0, 62) }), secret: RECHARGE_SECRET },
-    { name: 'non-HMAC plain sha256(secret+body)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': plainSha256Concat }), secret: RECHARGE_SECRET },
+    { name: 'V2 missing secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig }), secret: null },
+    { name: 'V2 empty secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig }), secret: '' },
+    { name: 'V2 wrong secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': wrongSecretV2 }), secret: RECHARGE_SECRET },
+    { name: 'V2 tampered body', rawBody: Buffer.concat([rawCharge, Buffer.from(' ')]), headers: h({ 'X-Recharge-Webhook-Signature': v2Sig }), secret: RECHARGE_SECRET },
+    { name: 'V2 expired replay (NOW - 301)', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': expiredV2, 'X-Recharge-Webhook-Timestamp': String(NOW - 301) }), secret: RECHARGE_SECRET },
+    { name: 'V2 future replay (NOW + 301)', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': futureV2, 'X-Recharge-Webhook-Timestamp': String(NOW + 301) }), secret: RECHARGE_SECRET },
+    { name: 'V2 timestamp header mismatch', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig, 'X-Recharge-Webhook-Timestamp': String(NOW + 1) }), secret: RECHARGE_SECRET },
+    { name: 'V2 empty timestamp header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig, 'X-Recharge-Webhook-Timestamp': '' }), secret: RECHARGE_SECRET },
+    { name: 'V2 non-integer timestamp header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig, 'X-Recharge-Webhook-Timestamp': `${NOW}.5` }), secret: RECHARGE_SECRET },
+    { name: 'V2 leading-zero timestamp header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig, 'X-Recharge-Webhook-Timestamp': `0${NOW}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 missing t', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `v1=${'0'.repeat(64)}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 t=0 non-positive', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=0,v1=${'0'.repeat(64)}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 negative t', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=-10,v1=${'0'.repeat(64)}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 non-integer t', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=${NOW}.5,v1=${'0'.repeat(64)}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 duplicate t', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=${NOW},${v2Sig}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 missing v1', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=${NOW}` }), secret: RECHARGE_SECRET },
+    { name: 'V2 non-64-hex v1', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `t=${NOW},v1=deadbeef` }), secret: RECHARGE_SECRET },
+    { name: 'V2 malformed extra v1 alongside valid v1', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `${v2Sig},v1=not-hex` }), secret: RECHARGE_SECRET },
+    { name: 'V2 malformed part without equals', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': `${v2Sig},garbage` }), secret: RECHARGE_SECRET },
+    { name: 'V2 invalid signature MUST NOT fall back to valid legacy header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': wrongSecretV2, 'X-Recharge-Hmac-Sha256': legacySig }), secret: RECHARGE_SECRET },
+    { name: 'V2 expired signature MUST NOT fall back to valid legacy header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': expiredV2, 'X-Recharge-Hmac-Sha256': legacySig }), secret: RECHARGE_SECRET },
+    { name: 'V2 empty header present MUST NOT fall back to valid legacy header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': '', 'X-Recharge-Hmac-Sha256': legacySig }), secret: RECHARGE_SECRET },
+    { name: 'V2 timestamp mismatch MUST NOT fall back to valid legacy header', rawBody: rawCharge, headers: h({ 'X-Recharge-Webhook-Signature': v2Sig, 'X-Recharge-Webhook-Timestamp': String(NOW + 2), 'X-Recharge-Hmac-Sha256': legacySig }), secret: RECHARGE_SECRET },
+    { name: 'legacy missing secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': legacySig }), secret: null },
+    { name: 'legacy empty secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': legacySig }), secret: '' },
+    { name: 'missing both signature headers', rawBody: rawCharge, headers: h({}), secret: RECHARGE_SECRET },
+    { name: 'legacy empty signature header', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': '  ' }), secret: RECHARGE_SECRET },
+    { name: 'legacy wrong secret', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': wrongSecretLegacy }), secret: RECHARGE_SECRET },
+    { name: 'legacy tampered body (extra space)', rawBody: Buffer.concat([rawCharge, Buffer.from(' ')]), headers: h({ 'X-Recharge-Hmac-Sha256': legacySig }), secret: RECHARGE_SECRET },
+    { name: 'legacy wrong encoding (base64 instead of hex)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': base64Legacy }), secret: RECHARGE_SECRET },
+    { name: 'legacy wrong encoding (sha256= prefix)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': `sha256=${legacySig}` }), secret: RECHARGE_SECRET },
+    { name: 'legacy wrong encoding (truncated hex)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': legacySig.slice(0, 62) }), secret: RECHARGE_SECRET },
+    { name: 'legacy REJECTS plain HMAC-SHA256(secret, rawBody)', rawBody: rawCharge, headers: h({ 'X-Recharge-Hmac-Sha256': wrongPlainHmacSig }), secret: RECHARGE_SECRET },
     { name: 'unsigned invalid JSON fails closed with 401', rawBody: Buffer.from('{bad json'), headers: h({}), secret: RECHARGE_SECRET },
   ];
 
@@ -439,21 +642,32 @@ test('recharge adapter verifies X-Recharge-Hmac-Sha256 (hex HMAC-SHA256), preser
     if (!res.ok) assert.equal(res.status, 401, `recharge must return 401 for: ${tc.name}`);
   }
 
-  // 6. Authentically signed invalid JSON returns 400
+  // 6. Authentically signed invalid JSON returns 400 (both V2 and legacy)
   const badJson = Buffer.from('{not valid json');
-  const badJsonRes = verifyProviderWebhook({
+  const badJsonV2Res = verifyProviderWebhook({
     provider: 'recharge',
     rawBody: badJson,
-    headers: h({ 'X-Recharge-Hmac-Sha256': signRecharge(badJson) }),
+    headers: h({ 'X-Recharge-Webhook-Signature': signRechargeV2(badJson, NOW), 'X-Recharge-Webhook-Timestamp': String(NOW) }),
     secret: RECHARGE_SECRET,
     canonicalUrl: BASE_URL,
     nowSec: NOW,
   });
-  assert.equal(badJsonRes.ok, false);
-  if (!badJsonRes.ok) assert.equal(badJsonRes.status, 400);
+  assert.equal(badJsonV2Res.ok, false);
+  if (!badJsonV2Res.ok) assert.equal(badJsonV2Res.status, 400);
+
+  const badJsonLegacyRes = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody: badJson,
+    headers: h({ 'X-Recharge-Hmac-Sha256': signRechargeLegacy(badJson) }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  assert.equal(badJsonLegacyRes.ok, false);
+  if (!badJsonLegacyRes.ok) assert.equal(badJsonLegacyRes.status, 400);
 });
 
-test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharge end-to-end and fails closed with 401', async () => {
+test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharge V2/legacy end-to-end, separates lifecycle events, and fails closed', async () => {
   const loopToken = 'flw_loop_tok_1';
   const loopUnconfiguredToken = 'flw_loop_tok_nosecret';
   const rechargeToken = 'flw_recharge_tok_1';
@@ -479,7 +693,7 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
             id: 'on_return',
             type: 'webhook',
             provider: 'loop_returns',
-            eventTypes: ['return.created'],
+            eventTypes: ['return.created', 'return.updated'],
           },
           nodes: [{ id: 'done', type: 'noop' }],
           edges: [{ from: 'on_return', port: 'out', to: 'done' }],
@@ -518,13 +732,13 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
         definition: {
           schema: 'archway.flows.definition.v1',
           slug: 'recharge-dunning',
-          title: 'Recharge Failed Charge Dunning',
+          title: 'Recharge Charge Lifecycle',
           tenant: { connectProfileSlug: 'store-primary' },
           trigger: {
             id: 'on_charge',
             type: 'webhook',
             provider: 'recharge',
-            eventTypes: ['charge/failed'],
+            eventTypes: ['charge/created', 'charge/updated', 'charge/failed'],
           },
           nodes: [{ id: 'done', type: 'noop' }],
           edges: [{ from: 'on_charge', port: 'out', to: 'done' }],
@@ -565,7 +779,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
   const loopRawBuf = Buffer.from(loopRaw, 'utf8');
   const loopSig = signLoop(loopRawBuf);
 
-  // Missing signature -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
       method: 'POST',
@@ -574,7 +787,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     })).status,
     401,
   );
-  // Wrong signature -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
       method: 'POST',
@@ -583,7 +795,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     })).status,
     401,
   );
-  // Tampered body -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
       method: 'POST',
@@ -592,7 +803,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     })).status,
     401,
   );
-  // Wrong encoding (hex instead of base64) -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
       method: 'POST',
@@ -604,7 +814,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     })).status,
     401,
   );
-  // Missing webhook_secret_ref on flow subscription -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${loopUnconfiguredToken}`, {
       method: 'POST',
@@ -615,7 +824,7 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
   );
   assert.equal(started.length, 0);
 
-  // Non-matching topic -> 202 ignored, no workflow started
+  // Non-matching topic -> 202 ignored
   const loopIgnoredRaw = `{"id":${UNSAFE_ID_STR},"trigger":"label.created","topic":"label"}`;
   const loopIgnoredRes = await app.request(`/v1/ingress/webhooks/${loopToken}`, {
     method: 'POST',
@@ -634,7 +843,7 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
   });
   assert.equal(started.length, 0);
 
-  // Valid Loop Returns webhook -> 202 accepted with canonical envelope and lossless 64-bit IDs
+  // Valid Loop Returns webhook with explicit X-Loop-Delivery-Id -> 202 accepted, duplicate -> 409
   const loopOkRes = await app.request(`/v1/ingress/webhooks/${loopToken}`, {
     method: 'POST',
     headers: {
@@ -661,7 +870,6 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     },
   });
 
-  // Duplicate delivery replay -> 409, no second workflow started
   const loopDupRes = await app.request(`/v1/ingress/webhooks/${loopToken}`, {
     method: 'POST',
     headers: {
@@ -674,12 +882,53 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
   assert.equal(loopDupRes.status, 409);
   assert.equal(started.length, 1);
 
+  // Loop Returns without X-Loop-Delivery-Id: return.created and return.updated on SAME return id 42 both succeed,
+  // while an identical retry of return.created returns 409.
+  const loopCreated42Raw = `{"id":42,"trigger":"return.created","state":"open"}`;
+  const loopUpdated42Raw = `{"id":42,"trigger":"return.updated","state":"open"}`;
+  const loopCreated42Sig = signLoop(Buffer.from(loopCreated42Raw, 'utf8'));
+  const loopUpdated42Sig = signLoop(Buffer.from(loopUpdated42Raw, 'utf8'));
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loop-signature': loopCreated42Sig },
+      body: loopCreated42Raw,
+    })).status,
+    202,
+  );
+  assert.equal(started.length, 2);
+  assert.equal(Object.hasOwn(started[1]!.event, 'deliveryId'), false);
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loop-signature': loopCreated42Sig },
+      body: loopCreated42Raw,
+    })).status,
+    409,
+  );
+  assert.equal(started.length, 2);
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${loopToken}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loop-signature': loopUpdated42Sig },
+      body: loopUpdated42Raw,
+    })).status,
+    202,
+  );
+  assert.equal(started.length, 3);
+  assert.equal(started[2]!.event.eventType, 'return.updated');
+
   // --- Recharge HTTP Ingress ---
   const rechargeRaw = `{"charge":{"id":${UNSAFE_ID_STR},"customer_id":${UNSAFE_ID_CUSTOMER_STR},"total_price":"49.00","status":"ERROR"}}`;
   const rechargeRawBuf = Buffer.from(rechargeRaw, 'utf8');
-  const rechargeSig = signRecharge(rechargeRawBuf);
+  const rechargeV2Sig = signRechargeV2(rechargeRawBuf, NOW);
+  const rechargeLegacySig = signRechargeLegacy(rechargeRawBuf);
+  const rechargeWrongHmac = createHmac('sha256', RECHARGE_SECRET).update(rechargeRawBuf).digest('hex');
 
-  // Missing signature -> 401
+  // Fail-closed 401 checks (V2, legacy, no-fallback, old buggy HMAC rejected)
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
       method: 'POST',
@@ -688,79 +937,105 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     })).status,
     401,
   );
-  // Wrong signature -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-recharge-hmac-sha256': signRecharge(rechargeRawBuf, 'wrong-secret'),
+        'x-recharge-webhook-signature': signRechargeV2(rechargeRawBuf, NOW, 'wrong-secret'),
+        'x-recharge-webhook-timestamp': String(NOW),
         'x-recharge-topic': 'charge/failed',
       },
       body: rechargeRaw,
     })).status,
     401,
   );
-  // Tampered body -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-recharge-hmac-sha256': rechargeSig,
+        'x-recharge-webhook-signature': signRechargeV2(rechargeRawBuf, NOW - 301),
+        'x-recharge-webhook-timestamp': String(NOW - 301),
+        'x-recharge-topic': 'charge/failed',
+      },
+      body: rechargeRaw,
+    })).status,
+    401,
+  );
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-webhook-signature': rechargeV2Sig,
+        'x-recharge-webhook-timestamp': String(NOW + 1),
+        'x-recharge-topic': 'charge/failed',
+      },
+      body: rechargeRaw,
+    })).status,
+    401,
+  );
+  // Invalid V2 header paired with valid legacy header MUST NOT fall back -> 401
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-webhook-signature': signRechargeV2(rechargeRawBuf, NOW, 'wrong-secret'),
+        'x-recharge-hmac-sha256': rechargeLegacySig,
+        'x-recharge-topic': 'charge/failed',
+      },
+      body: rechargeRaw,
+    })).status,
+    401,
+  );
+  // Old buggy HMAC-SHA256(secret, rawBody) in legacy header MUST be rejected -> 401
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-hmac-sha256': rechargeWrongHmac,
+        'x-recharge-topic': 'charge/failed',
+      },
+      body: rechargeRaw,
+    })).status,
+    401,
+  );
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-webhook-signature': rechargeV2Sig,
         'x-recharge-topic': 'charge/failed',
       },
       body: `${rechargeRaw} `,
     })).status,
     401,
   );
-  // Wrong encoding (base64 instead of hex) -> 401
-  assert.equal(
-    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-recharge-hmac-sha256': createHmac('sha256', RECHARGE_SECRET).update(rechargeRawBuf).digest('base64'),
-        'x-recharge-topic': 'charge/failed',
-      },
-      body: rechargeRaw,
-    })).status,
-    401,
-  );
-  // Wrong encoding (sha256= prefix) -> 401
-  assert.equal(
-    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-recharge-hmac-sha256': `sha256=${rechargeSig}`,
-        'x-recharge-topic': 'charge/failed',
-      },
-      body: rechargeRaw,
-    })).status,
-    401,
-  );
-  // Missing webhook_secret_ref on flow subscription -> 401
   assert.equal(
     (await app.request(`/v1/ingress/webhooks/${rechargeUnconfiguredToken}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-recharge-hmac-sha256': rechargeSig,
+        'x-recharge-webhook-signature': rechargeV2Sig,
         'x-recharge-topic': 'charge/failed',
       },
       body: rechargeRaw,
     })).status,
     401,
   );
-  assert.equal(started.length, 1);
+  assert.equal(started.length, 3);
 
-  // Non-matching topic -> 202 ignored, no workflow started
+  // Non-matching topic -> 202 ignored
   const rechargeIgnoredRes = await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-recharge-hmac-sha256': rechargeSig,
+      'x-recharge-webhook-signature': rechargeV2Sig,
+      'x-recharge-webhook-timestamp': String(NOW),
       'x-recharge-topic': 'charge/paid',
     },
     body: rechargeRaw,
@@ -772,24 +1047,25 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     provider: 'recharge',
     eventType: 'charge/paid',
   });
-  assert.equal(started.length, 1);
+  assert.equal(started.length, 3);
 
-  // Valid Recharge webhook (deliveryId extracted from lossless 64-bit body.charge.id) -> 202 accepted
+  // Valid Recharge V2 webhook without X-Recharge-Delivery-Id -> 202 accepted, omits fabricated deliveryId,
+  // preserves lossless 64-bit IDs; identical retry -> 409
   const rechargeOkRes = await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-recharge-hmac-sha256': rechargeSig,
+      'x-recharge-webhook-signature': rechargeV2Sig,
+      'x-recharge-webhook-timestamp': String(NOW),
       'x-recharge-topic': 'charge/failed',
     },
     body: rechargeRaw,
   });
   assert.equal(rechargeOkRes.status, 202);
-  assert.equal(started.length, 2);
-  assert.deepEqual(started[1]!.event, {
+  assert.equal(started.length, 4);
+  assert.deepEqual(started[3]!.event, {
     provider: 'recharge',
     eventType: 'charge/failed',
-    deliveryId: UNSAFE_ID_STR,
     verified: true,
     receivedAt: new Date(NOW * 1000).toISOString(),
     payload: {
@@ -802,16 +1078,67 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
     },
   });
 
-  // Duplicate Recharge delivery replay -> 409, no additional workflow started
   const rechargeDupRes = await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-recharge-hmac-sha256': rechargeSig,
+      'x-recharge-webhook-signature': rechargeV2Sig,
+      'x-recharge-webhook-timestamp': String(NOW),
       'x-recharge-topic': 'charge/failed',
     },
     body: rechargeRaw,
   });
   assert.equal(rechargeDupRes.status, 409);
-  assert.equal(started.length, 2);
+  assert.equal(started.length, 4);
+
+  // Valid Recharge legacy SHA-256(secret + rawBody) webhook without X-Recharge-Delivery-Id:
+  // charge/created and charge/updated on SAME charge id 42 (even with identical body bytes) both succeed,
+  // while identical retry of charge/created returns 409.
+  const recharge42Raw = `{"charge":{"id":42,"status":"QUEUED"}}`;
+  const recharge42LegacySig = signRechargeLegacy(Buffer.from(recharge42Raw, 'utf8'));
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-hmac-sha256': recharge42LegacySig,
+        'x-recharge-topic': 'charge/created',
+      },
+      body: recharge42Raw,
+    })).status,
+    202,
+  );
+  assert.equal(started.length, 5);
+  assert.equal(started[4]!.event.eventType, 'charge/created');
+  assert.equal(Object.hasOwn(started[4]!.event, 'deliveryId'), false);
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-hmac-sha256': recharge42LegacySig,
+        'x-recharge-topic': 'charge/created',
+      },
+      body: recharge42Raw,
+    })).status,
+    409,
+  );
+  assert.equal(started.length, 5);
+
+  assert.equal(
+    (await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-recharge-hmac-sha256': recharge42LegacySig,
+        'x-recharge-topic': 'charge/updated',
+      },
+      body: recharge42Raw,
+    })).status,
+    202,
+  );
+  assert.equal(started.length, 6);
+  assert.equal(started[5]!.event.eventType, 'charge/updated');
 });
