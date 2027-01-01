@@ -33,7 +33,10 @@ export async function startCommerceMcpServer(
     mode: registry.mode,
     demoMode: registry.mode === 'demo',
     configuredProviders: [...registry.configuredProviders],
-    toolCount: registry.tools.size,
+    unconfiguredProviders: [...registry.unconfiguredProviders],
+    availableToolCount: registry.availableToolCount,
+    catalogToolCount: registry.catalogToolCount,
+    toolCount: registry.availableToolCount,
   })}\n`);
 
   const close = () => new Promise<void>((resolve, reject) => {

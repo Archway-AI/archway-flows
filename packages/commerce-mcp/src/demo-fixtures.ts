@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { CommerceMcpError } from './types.js';
 
 function stableHex(seed: string, len = 8): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, len);
@@ -51,10 +52,47 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
       return { order_id: strArg(args, 'order_id', '5678904821'), note: strArg(args, 'note', ''), updated: true };
     case 'shopify_hold_fulfillment_order': {
       const foId = strArg(args, 'fulfillment_order_id', '99004821');
-      return { fulfillment_order_id: foId, hold_id: `demo_hold_${stableHex(foId)}`, status: 'on_hold' };
+      return {
+        fulfillment_order_id: foId,
+        hold_id: `gid://shopify/FulfillmentHold/demo_${stableHex(foId)}`,
+        status: 'on_hold',
+      };
     }
-    case 'shopify_release_fulfillment_order_hold':
-      return { fulfillment_order_id: strArg(args, 'fulfillment_order_id', '99004821'), released: true };
+    case 'shopify_release_fulfillment_order_hold': {
+      const foId = strArg(args, 'fulfillment_order_id', '99004821');
+      const releaseAll = args.release_all === true;
+      const rawHoldIds: string[] = [];
+      if (typeof args.hold_id === 'string' && args.hold_id.trim()) rawHoldIds.push(args.hold_id.trim());
+      if (Array.isArray(args.hold_ids)) {
+        for (const item of args.hold_ids) {
+          if (typeof item === 'string' && item.trim()) rawHoldIds.push(item.trim());
+        }
+      }
+      const resolvedHoldIds = [
+        ...new Set(
+          rawHoldIds.map(id => (id.startsWith('gid://shopify/') ? id : `gid://shopify/FulfillmentHold/${id}`)),
+        ),
+      ];
+      if (releaseAll && resolvedHoldIds.length > 0) {
+        throw new CommerceMcpError(
+          'INVALID_ARGUMENTS',
+          'shopify shopify_release_fulfillment_order_hold: specify either hold_id/hold_ids or release_all: true, not both',
+          { provider: 'shopify' },
+        );
+      }
+      if (!releaseAll && resolvedHoldIds.length === 0) {
+        throw new CommerceMcpError(
+          'HOLD_ID_REQUIRED',
+          'shopify shopify_release_fulfillment_order_hold requires hold_id, non-empty hold_ids, or explicit release_all: true',
+          { provider: 'shopify' },
+        );
+      }
+      return {
+        fulfillment_order_id: foId,
+        released: true,
+        ...(releaseAll ? { released_all: true } : { released_hold_ids: resolvedHoldIds, released_all: false }),
+      };
+    }
     case 'shopify_cancel_order': {
       const orderId = strArg(args, 'order_id', '5678904821');
       return {
@@ -149,6 +187,8 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
         order_id: orderId,
         transaction_id: `demo_tx_${stableHex(`${orderId}:${amount}`)}`,
         status: 'success',
+        captured: true,
+        pending: false,
         amount,
         currency,
       };
@@ -265,7 +305,12 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
       };
     case 'klaviyo_get_profile': {
       const id = strArg(args, 'profile_id', 'prof_demo_001');
-      return { profile_id: id, email: id.includes('@') ? id : 'demo-profile@example.com', subscribed: true };
+      return {
+        profile_id: id,
+        email: id.includes('@') ? id : 'demo-profile@example.com',
+        subscribed: true,
+        subscription_status: 'subscribed',
+      };
     }
     case 'klaviyo_track_event':
       return { accepted: true, event_id: strArg(args, 'event_id', 'evt_demo_001') };

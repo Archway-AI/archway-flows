@@ -14,7 +14,7 @@ Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotati
 
 | Provider | Tools | Required Environment Variables | Optional Overrides |
 | --- | --- | --- | --- |
-| **Shopify** | 26 (`shopify_*`) | `SHOPIFY_SHOP_DOMAIN` (or `SHOPIFY_STORE_DOMAIN`), `SHOPIFY_ACCESS_TOKEN` (or `SHOPIFY_ADMIN_ACCESS_TOKEN`) | `SHOPIFY_API_VERSION` (default `2026-10`), `SHOPIFY_API_BASE_URL` |
+| **Shopify** | 26 (`shopify_*`) | `SHOPIFY_SHOP_DOMAIN` (or `SHOPIFY_STORE_DOMAIN`) plus either `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` (2026 Dev Dashboard OAuth client-credentials with automatic 24-hour token refresh) OR static `SHOPIFY_ACCESS_TOKEN` (or `SHOPIFY_ADMIN_ACCESS_TOKEN`) | `SHOPIFY_API_VERSION` (default `2026-10`), `SHOPIFY_API_BASE_URL` |
 | **HubSpot** | 6 (`hubspot_get_contact`, `hubspot_search_contacts`, `hubspot_list_deals`, `hubspot_upsert_deal`, `hubspot_log_note`, `hubspot_associate_records`) | `HUBSPOT_ACCESS_TOKEN` | `HUBSPOT_API_BASE_URL` (default `https://api.hubapi.com`) |
 | **Zendesk** | 5 (`zendesk_*`) | `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL`, `ZENDESK_API_TOKEN` | `ZENDESK_API_BASE_URL` |
 | **Stripe** | 4 (`stripe_*`) | `STRIPE_SECRET_KEY` | `STRIPE_API_BASE_URL` (default `https://api.stripe.com`) |
@@ -28,10 +28,17 @@ Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotati
 | **Loop Returns** | 2 (`loop_returns_get_return`, `loop_returns_approve_return`) | `LOOP_RETURNS_API_KEY` | `LOOP_RETURNS_API_BASE_URL` (default `https://api.loopreturns.com/api/v1`) |
 | **OpenAPI Packs** | Dynamic | `COMMERCE_MCP_OPENAPI_PACKS` (comma-separated pack JSON paths) | `COMMERCE_MCP_OPENAPI_AUTH_JSON` |
 
-### Strict Demo Mode vs Live Production Mode
+### Strict Demo Mode vs Live Production Mode & Honest Tool Discovery
 
-- `COMMERCE_MCP_MODE=live` (default when unset and `COMMERCE_MCP_DEMO_MODE` is not `1`, or automatically activated whenever ANY live provider credential is configured): Never falls back to demo fixtures. Unconfigured providers fail closed with `PROVIDER_UNCONFIGURED` (`status: 503`, MCP `isError: true`).
-- `COMMERCE_MCP_MODE=demo` (or legacy `COMMERCE_MCP_DEMO_MODE=1` when NO live provider credentials are configured): Pure demo mode. All tool calls execute deterministic, `outputSchema`-valid fixtures (never mixed half-live / half-simulated), attach `_meta: { simulated: true, mode: 'demo' }` to MCP tool responses, and set the `x-archway-commerce-mode: demo` HTTP response header.
+- `COMMERCE_MCP_MODE=live` (default when unset and `COMMERCE_MCP_DEMO_MODE` is not `1`, or automatically activated whenever ANY live provider credential is configured):
+  - Never falls back to demo fixtures.
+  - `tools/list` advertises **only** tools belonging to actually configured providers (plus loaded OpenAPI packs) so Studio/API discovery never exposes unconfigured tools that immediately fail.
+  - Direct `tools/call` requests for an unconfigured built-in tool still fail closed with `PROVIDER_UNCONFIGURED` (`status: 503`, MCP `isError: true`).
+- `COMMERCE_MCP_MODE=demo` (or legacy `COMMERCE_MCP_DEMO_MODE=1` when NO live provider credentials are configured): Pure demo mode. `tools/list` advertises all 60 built-in tools, all tool calls execute deterministic, `outputSchema`-valid fixtures (never mixed half-live / half-simulated), attach `_meta: { simulated: true, mode: 'demo' }` to MCP tool responses, and set the `x-archway-commerce-mode: demo` HTTP response header.
+
+### Shopify 2026 Dev Dashboard OAuth Client-Credentials Auto-Refresh
+
+Shopify deprecated legacy custom apps on January 1, 2026; Dev Dashboard client-credentials tokens expire every 24 hours. Configure `SHOPIFY_SHOP_DOMAIN` + `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` (via env vars or the AES-256-GCM credentials vault below) and `commerce-mcp` automatically exchanges `POST https://<shopDomain>/admin/oauth/access_token` (`grant_type=client_credentials`), caches the token in memory with a 5-minute proactive refresh buffer, deduplicates concurrent refreshes, and retries once on `401 Unauthorized` without logging or exposing secrets. Static `SHOPIFY_ACCESS_TOKEN` / `SHOPIFY_ADMIN_ACCESS_TOKEN` remains supported for existing installations.
 
 ## Encrypted Local Credentials Vault (`AES-256-GCM`)
 
@@ -109,7 +116,7 @@ COMMERCE_MCP_MASTER_KEY=<64-hex, 32-byte base64, or passphrase>
 
 ## HTTP Endpoints
 
-- `GET /healthz` — Unauthenticated liveness probe returning `configuredProviders`, `demoMode`, and `toolCount`.
+- `GET /healthz` and `GET /health` — Unauthenticated liveness probes returning `mode`, `demoMode`, `configuredProviders`, `unconfiguredProviders`, `availableToolCount`, `catalogToolCount`, and `toolCount`.
 - `POST /api/mcp` — Bearer-authenticated (`COMMERCE_MCP_TOKEN`) MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`).
 - `DELETE /api/mcp` — Bearer-authenticated session teardown (`204`).
 - `POST /api/credentials/resolve` — Bearer-authenticated host-bound credential resolver enforcing `allowedHosts` per secret entry.

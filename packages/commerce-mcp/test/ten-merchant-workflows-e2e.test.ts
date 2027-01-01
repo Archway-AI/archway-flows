@@ -7,10 +7,36 @@ import {
   type JsonSchema,
 } from '@archwayai/flows-extensions';
 import {
+  WORKFLOW_TESTED_TOOLS,
+  WORKFLOW_TESTED_WORKFLOWS,
   loadCommerceMcpConfigFromEnv,
   startCommerceMcpServer,
   type StartedCommerceMcpServer,
 } from '../dist/index.js';
+
+export { WORKFLOW_TESTED_TOOLS, WORKFLOW_TESTED_WORKFLOWS };
+
+const observedWorkflowTools = new Map<number, Set<string>>();
+let activeWorkflowNumber: number | null = null;
+
+function beginWorkflowTracking(workflowNumber: number): void {
+  activeWorkflowNumber = workflowNumber;
+  if (!observedWorkflowTools.has(workflowNumber)) {
+    observedWorkflowTools.set(workflowNumber, new Set<string>());
+  }
+}
+
+function assertWorkflowCoverage(workflowNumber: number): void {
+  const expected = WORKFLOW_TESTED_WORKFLOWS.find(wf => wf.number === workflowNumber);
+  assert.ok(expected, `missing WORKFLOW_TESTED_WORKFLOWS entry for workflow ${workflowNumber}`);
+  const actual = [...(observedWorkflowTools.get(workflowNumber) ?? new Set<string>())].sort();
+  assert.deepEqual(
+    actual,
+    [...expected.tools].sort(),
+    `Workflow ${workflowNumber} invoked tools drifted from WORKFLOW_TESTED_WORKFLOWS`,
+  );
+  activeWorkflowNumber = null;
+}
 
 interface RecordedUpstreamCall {
   readonly method: string;
@@ -85,6 +111,9 @@ async function callMcpTool(
   args: Record<string, unknown>,
   options: { readonly idempotencyKey?: string } = {},
 ): Promise<McpCallOutcome> {
+  if (activeWorkflowNumber !== null) {
+    observedWorkflowTools.get(activeWorkflowNumber)!.add(name);
+  }
   const response = await fetch(`${baseUrl}/api/mcp`, {
     method: 'POST',
     headers: {
@@ -543,7 +572,8 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
             body: {
               data: {
                 fulfillmentOrderHold: {
-                  fulfillmentOrder: { id: fo.id, status: fo.status, fulfillmentHolds: [{ id: fo.holdId }] },
+                  fulfillmentHold: { id: fo.holdId, reason: 'HIGH_RISK_OF_FRAUD' },
+                  fulfillmentOrder: { id: fo.id, status: fo.status },
                   userErrors: [],
                 },
               },
@@ -551,7 +581,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
           };
         }
       }
-      return { body: { data: { fulfillmentOrderHold: { fulfillmentOrder: null, userErrors: [{ message: 'FulfillmentOrder not found' }] } } } };
+      return { body: { data: { fulfillmentOrderHold: { fulfillmentHold: null, fulfillmentOrder: null, userErrors: [{ message: 'FulfillmentOrder not found' }] } } } };
     }
 
     if (query.includes('mutation OrderClose')) {
@@ -691,13 +721,17 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     assert.equal(req.headers.revision, '2024-10-15');
     if (outage.klaviyo) return { status: 503, body: { errors: [{ detail: 'Klaviyo temporarily unavailable' }] } };
     if (req.method === 'GET' && req.url.startsWith('/api/profiles/')) {
+      const parsedUrl = new URL(req.url, 'http://localhost');
+      const requestedSubscriptions = parsedUrl.searchParams.get('additional-fields[profile]') === 'subscriptions';
       return {
         body: {
           data: [{
             id: 'klav_prof_8001',
             attributes: {
               email: 'vip-repeat@merchant.test',
-              subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } },
+              ...(requestedSubscriptions
+                ? { subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } }
+                : {}),
             },
           }],
         },
@@ -980,6 +1014,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
 }
 
 test('Workflow 1: Tag paid orders by spend tier (Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(1);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1033,9 +1068,11 @@ test('Workflow 1: Tag paid orders by spend tier (Shopify) — positive, negative
   const recovered = await runSpendTierWorkflow(h.mcp.url, '5001');
   assert.deepEqual(recovered, { ok: true, tagged: true, tag: 'spend-platinum' });
   assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
+  assertWorkflowCoverage(1);
 });
 
 test('Workflow 2: Alert on orders unfulfilled after 48 hours (Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(2);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1117,9 +1154,11 @@ test('Workflow 2: Alert on orders unfulfilled after 48 hours (Shopify + Slack) �
   assert.equal(recovered.alerted, true);
   assert.equal(h.state.slackMessages.length, 2);
   assert.match(h.state.slackMessages[1]!.text, /#5003 \(5003\)/);
+  assertWorkflowCoverage(2);
 });
 
 test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approval + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(3);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
   const executedWarrants = new Set<string>();
@@ -1207,9 +1246,11 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   const recovered = await runHighValueHoldWorkflow(h.mcp.url, '5001', { approved: true, actionId: 'act_hold_5001' });
   assert.deepEqual(recovered, { ok: true, held: true, fulfillmentOrderId: '95001' });
   assert.equal(h.state.orders.get('5001')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+  assertWorkflowCoverage(3);
 });
 
 test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(4);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1229,6 +1270,8 @@ test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positi
       profile_id: String(custRes.output!.email),
     });
     if (profRes.isError) return { ok: false as const, error: profRes.error! };
+    assert.equal(profRes.output!.subscribed, true);
+    assert.equal(profRes.output!.subscription_status, 'subscribed');
 
     const listRes = await callMcpTool(baseUrl, 'klaviyo_add_profile_to_list', {
       list_id: 'list_vip_tier',
@@ -1295,9 +1338,11 @@ test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positi
   const recovered = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5003');
   assert.deepEqual(recovered, { ok: true, upgraded: true, profileId: 'klav_prof_8001' });
   assert.equal(h.state.klaviyoEvents.has('vip-upgrade:8001:5003'), true);
+  assertWorkflowCoverage(4);
 });
 
 test('Workflow 5: Escalate cancelled orders (Shopify + Gorgias) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(5);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1392,9 +1437,11 @@ test('Workflow 5: Escalate cancelled orders (Shopify + Gorgias) — positive, ne
   assert.equal(recovered.ok, true);
   assert.equal(recovered.escalated, true);
   assert.equal(h.state.gorgiasTickets.length, 2);
+  assertWorkflowCoverage(5);
 });
 
 test('Workflow 6: Alert on low warehouse inventory (Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(6);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1471,9 +1518,11 @@ test('Workflow 6: Alert on low warehouse inventory (Shopify + Slack) — positiv
   const recovered = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
   assert.deepEqual(recovered, { ok: true, alerted: true, hidden: false });
   assert.equal(h.state.slackMessages.length, 2);
+  assertWorkflowCoverage(6);
 });
 
 test('Workflow 7: Detect delayed shipments (ShipStation + Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(7);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1547,9 +1596,11 @@ test('Workflow 7: Detect delayed shipments (ShipStation + Shopify) — positive,
   h.outage.shipstation = false;
   const recovered = await runDelayedShipmentsWorkflow(h.mcp.url, 24);
   assert.deepEqual(recovered, { ok: true, updatedOrders: ['7001'] });
+  assertWorkflowCoverage(7);
 });
 
 test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(8);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1613,9 +1664,11 @@ test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — p
   assert.deepEqual(recovered, { ok: true, recovered: true, chargeId: 'rc_chg_803' });
   assert.equal(h.state.rechargeSkippedCharges.has('rc_chg_803'), true);
   assert.equal(h.state.klaviyoEvents.has('dunning:rc_chg_803'), true);
+  assertWorkflowCoverage(8);
 });
 
 test('Workflow 9: Escalate refund or dispute exceptions (Stripe + Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(9);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1716,9 +1769,11 @@ test('Workflow 9: Escalate refund or dispute exceptions (Stripe + Shopify + Slac
   const recovered = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9001', 'pi_9001', '9001');
   assert.deepEqual(recovered, { ok: true, escalated: true, refundId: 're_live_1' });
   assert.equal(h.state.stripeRefundCount, 1);
+  assertWorkflowCoverage(9);
 });
 
 test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  beginWorkflowTracking(10);
   const h = await createLiveMerchantHarness();
   t.after(() => h.close());
 
@@ -1799,4 +1854,11 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   assert.equal(h.state.loopReturns.get('lr_1003')!.state, 'approved');
   assert.deepEqual(h.state.orders.get('5001')!.tags, ['return-approved']);
   assert.ok(h.state.orders.get('5001')!.closedAt);
+  assertWorkflowCoverage(10);
+});
+
+test('WORKFLOW_TESTED_TOOLS matches exact union of tools exercised across Workflows 1-10', () => {
+  assert.equal(observedWorkflowTools.size, 10);
+  const allObserved = [...new Set([...observedWorkflowTools.values()].flatMap(set => [...set]))].sort();
+  assert.deepEqual(allObserved, [...WORKFLOW_TESTED_TOOLS].sort());
 });

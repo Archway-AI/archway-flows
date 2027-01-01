@@ -129,7 +129,7 @@ function parseCredentialsFromEnv(
     entries.push(secret);
   }
 
-  if (providers.shopify) {
+  if (providers.shopify && providers.shopify.accessToken) {
     const shopHost = providers.shopify.baseUrl
       ? new URL(providers.shopify.baseUrl).hostname.toLowerCase()
       : providers.shopify.shopDomain.toLowerCase();
@@ -248,14 +248,20 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ?? nonEmpty(env.SHOPIFY_ADMIN_ACCESS_TOKEN)
     ?? nonEmpty(resolvedEnv.SHOPIFY_ACCESS_TOKEN)
     ?? nonEmpty(resolvedEnv.SHOPIFY_ADMIN_ACCESS_TOKEN);
+  const shopClientId = nonEmpty(env.SHOPIFY_CLIENT_ID)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_CLIENT_ID);
+  const shopClientSecret = nonEmpty(env.SHOPIFY_CLIENT_SECRET)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_CLIENT_SECRET);
+  const hasShopClientCredentials = Boolean(shopClientId && shopClientSecret);
   const shopBaseUrl = nonEmpty(resolvedEnv.SHOPIFY_API_BASE_URL);
   const shopJobPollDelayMs = nonEmpty(resolvedEnv.SHOPIFY_JOB_POLL_DELAY_MS) !== undefined
     ? parseNonNegativeInt(resolvedEnv.SHOPIFY_JOB_POLL_DELAY_MS, 250, 'SHOPIFY_JOB_POLL_DELAY_MS', 5_000)
     : undefined;
-  const shopify = (shopDomain || shopBaseUrl) && shopToken
+  const shopify = (shopDomain || shopBaseUrl) && (shopToken || hasShopClientCredentials)
     ? {
         shopDomain: shopDomain ?? new URL(shopBaseUrl!).hostname,
-        accessToken: shopToken,
+        ...(shopToken ? { accessToken: shopToken } : {}),
+        ...(hasShopClientCredentials ? { clientId: shopClientId!, clientSecret: shopClientSecret! } : {}),
         apiVersion: nonEmpty(resolvedEnv.SHOPIFY_API_VERSION) ?? DEFAULT_SHOPIFY_API_VERSION,
         ...(shopBaseUrl ? { baseUrl: shopBaseUrl.replace(/\/+$/, '') } : {}),
         ...(shopJobPollDelayMs !== undefined ? { jobPollDelayMs: shopJobPollDelayMs } : {}),

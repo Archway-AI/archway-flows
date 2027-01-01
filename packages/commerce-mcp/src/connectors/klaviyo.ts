@@ -1,7 +1,28 @@
 import { isObject } from '@archwayai/flows-extensions';
-import { assertUpstreamOk, boundedHttpFetch } from '../http-client.js';
+import { assertUpstreamOk, boundedHttpFetch, encodeSafePathSegment } from '../http-client.js';
 import { CommerceMcpError, type KlaviyoProviderConfig } from '../types.js';
 import type { ToolHandler } from './shopify.js';
+
+function parseKlaviyoSubscriptionStatus(
+  attrs: Record<string, unknown>,
+): { readonly subscribed: boolean | null; readonly subscription_status: 'subscribed' | 'unsubscribed' | 'unknown' } {
+  const marketing =
+    isObject(attrs.subscriptions) &&
+    isObject(attrs.subscriptions.email) &&
+    isObject(attrs.subscriptions.email.marketing)
+      ? attrs.subscriptions.email.marketing
+      : undefined;
+  if (marketing && typeof marketing.consent === 'string' && marketing.consent.trim()) {
+    const consent = marketing.consent.trim().toUpperCase();
+    if (consent === 'SUBSCRIBED') {
+      return { subscribed: true, subscription_status: 'subscribed' };
+    }
+    if (consent === 'UNSUBSCRIBED' || consent === 'NEVER_SUBSCRIBED') {
+      return { subscribed: false, subscription_status: 'unsubscribed' };
+    }
+  }
+  return { subscribed: null, subscription_status: 'unknown' };
+}
 
 export function createKlaviyoHandlers(cfg: KlaviyoProviderConfig): Record<string, ToolHandler> {
   const headers = (withBody = false): Record<string, string> => ({
@@ -15,9 +36,10 @@ export function createKlaviyoHandlers(cfg: KlaviyoProviderConfig): Record<string
     async klaviyo_get_profile(args, ctx) {
       const idOrEmail = String(args.profile_id).trim();
       const byEmail = idOrEmail.includes('@');
+      const additionalFields = 'additional-fields[profile]=subscriptions';
       const url = byEmail
-        ? `${cfg.baseUrl}/api/profiles/?filter=${encodeURIComponent(`equals(email,"${idOrEmail.replace(/"/g, '')}")`)}`
-        : `${cfg.baseUrl}/api/profiles/${encodeURIComponent(idOrEmail)}/`;
+        ? `${cfg.baseUrl}/api/profiles/?filter=${encodeURIComponent(`equals(email,"${idOrEmail.replace(/"/g, '')}")`)}&${additionalFields}`
+        : `${cfg.baseUrl}/api/profiles/${encodeSafePathSegment('klaviyo', 'profile_id', idOrEmail)}/?${additionalFields}`;
       const response = await boundedHttpFetch('klaviyo', url, { method: 'GET', headers: headers() }, ctx);
       assertUpstreamOk('klaviyo', response, 'klaviyo_get_profile');
       if (!isObject(response.json)) {
@@ -33,14 +55,12 @@ export function createKlaviyoHandlers(cfg: KlaviyoProviderConfig): Record<string
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Klaviyo profile not found', { provider: 'klaviyo', status: 404 });
       }
       const attrs = isObject(dataNode.attributes) ? dataNode.attributes : {};
-      const subs = isObject(attrs.subscriptions) && isObject(attrs.subscriptions.email) && isObject(attrs.subscriptions.email.marketing)
-        ? attrs.subscriptions.email.marketing
-        : {};
-      const subscribed = subs.consent === 'SUBSCRIBED' || attrs.subscribed === true;
+      const { subscribed, subscription_status } = parseKlaviyoSubscriptionStatus(attrs);
       return {
         profile_id: String(dataNode.id ?? idOrEmail),
         ...(typeof attrs.email === 'string' && attrs.email ? { email: attrs.email } : {}),
         subscribed,
+        subscription_status,
       };
     },
 

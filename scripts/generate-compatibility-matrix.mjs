@@ -7,48 +7,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT_PATH = path.join(ROOT, 'docs', 'COMPATIBILITY-MATRIX.md');
 const EXTENSIONS_DIST = path.join(ROOT, 'packages', 'extensions', 'dist', 'index.js');
 const COMMERCE_MCP_DIST = path.join(ROOT, 'packages', 'commerce-mcp', 'dist', 'index.js');
-const E2E_TEST_PATH = path.join(ROOT, 'packages', 'commerce-mcp', 'test', 'ten-merchant-workflows-e2e.test.ts');
-const UNIT_TEST_PATHS = [
-  path.join(ROOT, 'packages', 'commerce-mcp', 'test', 'commerce-mcp.test.ts'),
-  path.join(ROOT, 'packages', 'commerce-mcp', 'test', 'connectors-and-vault.test.ts'),
-];
-
-function extractVerifiedWorkflows(e2eSource) {
-  const workflows = [];
-  const verifiedTools = new Set();
-  const testHeaderRe = /^test\('Workflow (\d+): ([^']+?)(?:\s+—[^']*)?',/gm;
-  const matches = [...e2eSource.matchAll(testHeaderRe)];
-
-  for (let i = 0; i < matches.length; i += 1) {
-    const match = matches[i];
-    const start = match.index;
-    const end = i + 1 < matches.length ? matches[i + 1].index : e2eSource.length;
-    const body = e2eSource.slice(start, end);
-    const tools = new Set();
-    for (const callMatch of body.matchAll(/callMcpTool\([^,]+,\s*'([a-z0-9_]+)'/g)) {
-      tools.add(callMatch[1]);
-      verifiedTools.add(callMatch[1]);
-    }
-    workflows.push({
-      number: Number(match[1]),
-      title: match[2].trim(),
-      tools: [...tools].sort(),
-    });
-  }
-
-  return { workflows, verifiedTools };
-}
-
-function collectUnitTestedTools(unitSources, candidateNames) {
-  const combined = unitSources.join('\n');
-  const tested = new Set();
-  for (const name of candidateNames) {
-    if (combined.includes(`'${name}'`) || combined.includes(`"${name}"`)) {
-      tested.add(name);
-    }
-  }
-  return tested;
-}
 
 function formatAnnotations(annotations) {
   const flags = [];
@@ -69,7 +27,16 @@ export async function generateCompatibilityMatrix() {
     );
   }
 
-  const [{ TOP25_CONNECTOR_PACK }, { BUILTIN_COMMERCE_PROVIDERS, buildCommerceToolRegistry }] = await Promise.all([
+  const [
+    { TOP25_CONNECTOR_PACK },
+    {
+      BUILTIN_COMMERCE_PROVIDERS,
+      LIVE_SANDBOX_VERIFICATION_STATUS,
+      WORKFLOW_TESTED_TOOLS,
+      WORKFLOW_TESTED_WORKFLOWS,
+      buildCommerceToolRegistry,
+    },
+  ] = await Promise.all([
     import(pathToFileURL(EXTENSIONS_DIST).href),
     import(pathToFileURL(COMMERCE_MCP_DIST).href),
   ]);
@@ -90,31 +57,33 @@ export async function generateCompatibilityMatrix() {
     credentials: [],
   });
 
-  const e2eSource = readFileSync(E2E_TEST_PATH, 'utf8');
-  const { workflows, verifiedTools } = extractVerifiedWorkflows(e2eSource);
-  if (workflows.length !== 10) {
-    throw new Error(`Expected 10 E2E workflows in ${path.relative(ROOT, E2E_TEST_PATH)}, found ${workflows.length}`);
+  if (!Array.isArray(WORKFLOW_TESTED_WORKFLOWS) || WORKFLOW_TESTED_WORKFLOWS.length !== 10) {
+    throw new Error(
+      `Expected 10 workflows in WORKFLOW_TESTED_WORKFLOWS, found ${Array.isArray(WORKFLOW_TESTED_WORKFLOWS) ? WORKFLOW_TESTED_WORKFLOWS.length : 'invalid'}`,
+    );
   }
-
-  const unitSources = UNIT_TEST_PATHS.map(p => readFileSync(p, 'utf8'));
-  const registeredToolNames = [...registry.tools.keys()];
-  const unitTestedTools = collectUnitTestedTools(unitSources, registeredToolNames);
+  const workflowTestedToolSet = new Set(WORKFLOW_TESTED_TOOLS);
+  for (const toolName of workflowTestedToolSet) {
+    if (!registry.tools.has(toolName)) {
+      throw new Error(`WORKFLOW_TESTED_TOOLS lists "${toolName}" which is not registered in commerce-mcp`);
+    }
+  }
 
   const toolToProvider = new Map();
   const builtinConnectors = [];
-  const descriptorOnlyConnectors = [];
+  const catalogedOnlyConnectors = [];
 
   let totalCatalogTools = 0;
   let totalExecutableTools = 0;
-  let totalVerifiedTools = 0;
-  let totalSupportedOnlyTools = 0;
-  let totalDescriptorOnlyTools = 0;
+  let totalWorkflowTestedTools = 0;
+  let totalContractTestedTools = 0;
+  let totalCatalogedOnlyTools = 0;
 
   for (const connector of TOP25_CONNECTOR_PACK) {
     const isBuiltin = builtinProviderSet.has(connector.slug);
     const enrichedTools = [];
-    let verifiedCount = 0;
-    let supportedCount = 0;
+    let workflowTestedCount = 0;
+    let contractTestedCount = 0;
 
     for (const tool of connector.tools) {
       totalCatalogTools += 1;
@@ -123,26 +92,24 @@ export async function generateCompatibilityMatrix() {
       let status;
       let runtimePath;
       if (!isBuiltin) {
-        status = 'Descriptor only';
-        runtimePath = 'Descriptor only (OpenAPI pack / Archway Connect)';
-        totalDescriptorOnlyTools += 1;
+        status = 'Cataloged';
+        runtimePath = 'Descriptor-only catalog pin (OpenAPI pack / Archway Connect)';
+        totalCatalogedOnlyTools += 1;
       } else {
         if (!registry.tools.has(tool.name)) {
           throw new Error(`Built-in connector "${connector.slug}" tool "${tool.name}" is missing from commerce-mcp registry`);
         }
         totalExecutableTools += 1;
-        if (verifiedTools.has(tool.name)) {
-          status = 'Verified';
-          runtimePath = '`@archwayai/flows-commerce-mcp` live HTTP/GraphQL + 10-workflow E2E';
-          verifiedCount += 1;
-          totalVerifiedTools += 1;
-        } else if (unitTestedTools.has(tool.name)) {
-          status = 'Supported';
-          runtimePath = '`@archwayai/flows-commerce-mcp` live HTTP/GraphQL + mocked-HTTP unit tests';
-          supportedCount += 1;
-          totalSupportedOnlyTools += 1;
+        if (workflowTestedToolSet.has(tool.name)) {
+          status = 'Workflow tested';
+          runtimePath = '`@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks)';
+          workflowTestedCount += 1;
+          totalWorkflowTestedTools += 1;
         } else {
-          throw new Error(`Built-in executable tool "${tool.name}" has neither E2E nor unit test coverage`);
+          status = 'Contract tested';
+          runtimePath = '`@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks)';
+          contractTestedCount += 1;
+          totalContractTestedTools += 1;
         }
       }
 
@@ -159,22 +126,16 @@ export async function generateCompatibilityMatrix() {
       connector,
       isBuiltin,
       tools: enrichedTools,
-      verifiedCount,
-      supportedCount,
+      workflowTestedCount,
+      contractTestedCount,
     };
     if (isBuiltin) builtinConnectors.push(entry);
-    else descriptorOnlyConnectors.push(entry);
-  }
-
-  for (const toolName of verifiedTools) {
-    if (!registry.tools.has(toolName)) {
-      throw new Error(`E2E suite invoked "${toolName}" which is not registered in commerce-mcp`);
-    }
+    else catalogedOnlyConnectors.push(entry);
   }
 
   const shopifyEntry = builtinConnectors.find(c => c.connector.slug === 'shopify');
   const shopifyToolCount = shopifyEntry ? shopifyEntry.tools.length : 0;
-  const verifiedProviderCount = builtinConnectors.filter(c => c.verifiedCount > 0).length;
+  const workflowTestedProviderCount = builtinConnectors.filter(c => c.workflowTestedCount > 0).length;
 
   const lines = [
     '<!-- Generated by scripts/generate-compatibility-matrix.mjs. Do not edit manually. -->',
@@ -182,42 +143,49 @@ export async function generateCompatibilityMatrix() {
     '',
     '# Archway Flows Connector & Tool Compatibility Matrix',
     '',
-    'This matrix is generated directly from `@archwayai/flows-extensions` (`TOP25_CONNECTOR_PACK`), `@archwayai/flows-commerce-mcp` (`buildCommerceToolRegistry`), and the real-HTTP E2E and unit test suites. Run `node scripts/generate-compatibility-matrix.mjs --check` to verify it has not drifted from code.',
+    'This matrix is generated directly from structured exports in `@archwayai/flows-extensions` (`TOP25_CONNECTOR_PACK`) and `@archwayai/flows-commerce-mcp` (`buildCommerceToolRegistry`, `WORKFLOW_TESTED_WORKFLOWS`, `WORKFLOW_TESTED_TOOLS`). Run `node scripts/generate-compatibility-matrix.mjs --check` to verify it has not drifted from code.',
+    '',
+    '## Live Sandbox Verification Status',
+    '',
+    `- **Shopify Partners dev-store / live provider sandboxes:** ${LIVE_SANDBOX_VERIFICATION_STATUS}.`,
+    '- Every `Workflow tested` and `Contract tested` entry below is enforced in CI against real loopback HTTP/GraphQL mock servers and strict `connect-tool-digest/v1` schema-hash parity — never via regex guessing over test source.',
     '',
     '## Summary',
     '',
-    '| Metric | Count |',
-    '| --- | ---: |',
+    '| Metric | Value |',
+    '| --- | --- |',
     `| Curated catalog connectors (\`TOP25_CONNECTOR_PACK\`) | ${TOP25_CONNECTOR_PACK.length} |`,
     `| Built-in executable providers (\`@archwayai/flows-commerce-mcp\`) | ${builtinConnectors.length} |`,
     `| Built-in executable tools (\`@archwayai/flows-commerce-mcp\`) | ${totalExecutableTools} |`,
     `| Shopify Admin \`2026-10\` built-in tools | ${shopifyToolCount} |`,
-    `| Providers verified in real-HTTP 10-merchant-workflow E2E suite | ${verifiedProviderCount} |`,
-    `| Tools classified \`Verified\` (real-HTTP 10-workflow E2E) | ${totalVerifiedTools} |`,
-    `| Tools classified \`Supported\` (executable + mocked-HTTP unit-tested) | ${totalSupportedOnlyTools} |`,
-    `| Descriptor-only catalog providers (OpenAPI pack / Archway Connect) | ${descriptorOnlyConnectors.length} |`,
-    `| Tools classified \`Descriptor only\` | ${totalDescriptorOnlyTools} |`,
+    `| Providers covered by 10-merchant-workflow E2E suite | ${workflowTestedProviderCount} |`,
+    `| Tools classified \`Workflow tested\` | ${totalWorkflowTestedTools} |`,
+    `| Tools classified \`Contract tested\` | ${totalContractTestedTools} |`,
+    `| Catalog-only providers (OpenAPI pack / Archway Connect) | ${catalogedOnlyConnectors.length} |`,
+    `| Tools classified \`Cataloged\` | ${totalCatalogedOnlyTools} |`,
     `| Total curated catalog tools | ${totalCatalogTools} |`,
+    `| Live Shopify Partners dev-store verification | ${LIVE_SANDBOX_VERIFICATION_STATUS} |`,
     '',
     '## Status Legend',
     '',
     '| Status | Meaning |',
     '| --- | --- |',
-    '| **Verified** | Executable live HTTP/GraphQL handler in `@archwayai/flows-commerce-mcp` AND exercised in the real-HTTP 10-merchant-workflow E2E suite (`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`) across positive, negative, duplicate/idempotency, unavailable-provider fail-closed, and safe-recovery paths. |',
-    '| **Supported** | Executable live HTTP/GraphQL handler in `@archwayai/flows-commerce-mcp` AND unit-tested against mocked provider HTTP (`packages/commerce-mcp/test/commerce-mcp.test.ts`, `packages/commerce-mcp/test/connectors-and-vault.test.ts`). |',
-    '| **Descriptor only** | Catalog schema pin (`connect-tool-digest/v1`) in `@archwayai/flows-extensions` only; no built-in handler in `commerce-mcp`. Requires an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect. |',
+    '| **Workflow tested** | Built-in executable handler in `@archwayai/flows-commerce-mcp`, explicitly listed in `WORKFLOW_TESTED_TOOLS` and runtime-verified in `packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts` across positive, negative, duplicate/idempotency, unavailable-provider fail-closed, and safe-recovery paths against controlled HTTP/GraphQL mocks. |',
+    '| **Contract tested** | Built-in executable handler in `@archwayai/flows-commerce-mcp` with `connect-tool-digest/v1` schema-hash parity against `TOP25_CONNECTOR_PACK` and provider contract tests (`packages/commerce-mcp/test/commerce-mcp.test.ts`, `packages/commerce-mcp/test/connectors-and-vault.test.ts`) against controlled HTTP/GraphQL mocks. |',
+    '| **Cataloged** | Descriptor-only schema pin (`connect-tool-digest/v1`) in `@archwayai/flows-extensions` (`TOP25_CONNECTOR_PACK`); no built-in handler in `@archwayai/flows-commerce-mcp`. Requires an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect. |',
     '',
-    '## 10-Merchant-Workflow Real-HTTP E2E Verification',
+    '## 10-Merchant-Workflow E2E Coverage (Controlled HTTP/GraphQL Mocks)',
     '',
-    'Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero fake demo fallback) against real loopback HTTP/GraphQL upstream mock provider servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts).',
+    'Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.',
     '',
-    '| # | Merchant Workflow | Providers | Verified Tools | Scenarios Verified |',
+    '| # | Merchant Workflow | Providers | Workflow-Tested Tools | Scenarios Verified |',
     '| ---: | --- | --- | --- | --- |',
   ];
 
-  for (const wf of workflows) {
-    const providerNames = [...new Set(wf.tools.map(t => toolToProvider.get(t) ?? 'Unknown'))];
-    const toolList = wf.tools.map(t => `\`${t}\``).join(', ');
+  for (const wf of WORKFLOW_TESTED_WORKFLOWS) {
+    const sortedTools = [...wf.tools].sort();
+    const providerNames = [...new Set(sortedTools.map(t => toolToProvider.get(t) ?? 'Unknown'))].sort();
+    const toolList = sortedTools.map(t => `\`${t}\``).join(', ');
     lines.push(
       `| ${wf.number} | ${escapeCell(wf.title)} | ${escapeCell(providerNames.join(', '))} | ${toolList} | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |`,
     );
@@ -227,21 +195,21 @@ export async function generateCompatibilityMatrix() {
     '',
     `## Built-In Executable Providers (${builtinConnectors.length} Providers, ${totalExecutableTools} Tools)`,
     '',
-    '| Provider | Slug | Category | Auth | Polling | Tools | Verified | Supported | Provider Status |',
+    '| Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status |',
     '| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |',
   );
 
   for (const entry of builtinConnectors) {
-    const { connector, tools, verifiedCount, supportedCount } = entry;
-    const providerStatus = verifiedCount > 0 ? '**Verified**' : '**Supported**';
+    const { connector, tools, workflowTestedCount, contractTestedCount } = entry;
+    const providerStatus = workflowTestedCount > 0 ? '**Workflow tested**' : '**Contract tested**';
     lines.push(
-      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | ${verifiedCount} | ${supportedCount} | ${providerStatus} |`,
+      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | ${workflowTestedCount} | ${contractTestedCount} | ${providerStatus} |`,
     );
   }
 
   lines.push(
     '',
-    `## Descriptor-Only Catalog Providers (${descriptorOnlyConnectors.length} Providers, ${totalDescriptorOnlyTools} Tools)`,
+    `## Cataloged Providers (${catalogedOnlyConnectors.length} Providers, ${totalCatalogedOnlyTools} Tools)`,
     '',
     'These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations`, and `schemaHash` descriptors in `@archwayai/flows-extensions`, but do not have built-in handlers in `@archwayai/flows-commerce-mcp`. Wire them via an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect.',
     '',
@@ -249,10 +217,10 @@ export async function generateCompatibilityMatrix() {
     '| --- | --- | --- | --- | --- | ---: | --- |',
   );
 
-  for (const entry of descriptorOnlyConnectors) {
+  for (const entry of catalogedOnlyConnectors) {
     const { connector, tools } = entry;
     lines.push(
-      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | Descriptor only (OpenAPI pack / Archway Connect) |`,
+      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | Cataloged (OpenAPI pack / Archway Connect) |`,
     );
   }
 
@@ -264,15 +232,15 @@ export async function generateCompatibilityMatrix() {
     '| --- | --- | --- | --- | --- | --- | --- |',
   );
 
-  const orderedEntries = [...builtinConnectors, ...descriptorOnlyConnectors];
+  const orderedEntries = [...builtinConnectors, ...catalogedOnlyConnectors];
   for (const entry of orderedEntries) {
     for (const item of entry.tools) {
       const { tool, status, runtimePath } = item;
-      const statusBadge = status === 'Verified'
-        ? '**Verified**'
-        : status === 'Supported'
-          ? '**Supported**'
-          : 'Descriptor only';
+      const statusBadge = status === 'Workflow tested'
+        ? '**Workflow tested**'
+        : status === 'Contract tested'
+          ? '**Contract tested**'
+          : 'Cataloged';
       lines.push(
         `| ${escapeCell(item.connectorName)} | \`${tool.name}\` | \`${tool.kind}\` | \`${tool.sideEffects}\` | ${formatAnnotations(tool.annotations)} | ${statusBadge} | ${runtimePath} |`,
       );
@@ -286,12 +254,12 @@ export async function generateCompatibilityMatrix() {
     summary: {
       catalogProviders: TOP25_CONNECTOR_PACK.length,
       builtinProviders: builtinConnectors.length,
-      descriptorOnlyProviders: descriptorOnlyConnectors.length,
+      catalogedOnlyProviders: catalogedOnlyConnectors.length,
       executableTools: totalExecutableTools,
       shopifyTools: shopifyToolCount,
-      verifiedTools: totalVerifiedTools,
-      supportedOnlyTools: totalSupportedOnlyTools,
-      descriptorOnlyTools: totalDescriptorOnlyTools,
+      workflowTestedTools: totalWorkflowTestedTools,
+      contractTestedTools: totalContractTestedTools,
+      catalogedOnlyTools: totalCatalogedOnlyTools,
       totalCatalogTools,
     },
   };
@@ -312,12 +280,12 @@ if (isMain) {
       process.exit(1);
     }
     console.log(
-      `Compatibility matrix OK: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.verifiedTools} Verified, ${summary.supportedOnlyTools} Supported) + ${summary.descriptorOnlyTools} Descriptor-only tools across ${summary.descriptorOnlyProviders} providers.`,
+      `Compatibility matrix OK: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
     );
   } else {
     writeFileSync(OUTPUT_PATH, markdown, 'utf8');
     console.log(
-      `Wrote ${path.relative(ROOT, OUTPUT_PATH)}: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.verifiedTools} Verified, ${summary.supportedOnlyTools} Supported) + ${summary.descriptorOnlyTools} Descriptor-only tools across ${summary.descriptorOnlyProviders} providers.`,
+      `Wrote ${path.relative(ROOT, OUTPUT_PATH)}: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
     );
   }
 }

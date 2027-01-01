@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './config.js';
+export * from './compatibility-manifest.js';
 export * from './credentials-store.js';
 export * from './http-client.js';
 export * from './registry.js';

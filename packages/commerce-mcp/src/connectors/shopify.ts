@@ -5,7 +5,15 @@ import { CommerceMcpError, type ShopifyProviderConfig, type ToolCallContext } fr
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
 
 function toShopifyGid(
-  resource: 'Order' | 'Customer' | 'Product' | 'ProductVariant' | 'FulfillmentOrder' | 'OrderTransaction' | 'Publication',
+  resource:
+    | 'Order'
+    | 'Customer'
+    | 'Product'
+    | 'ProductVariant'
+    | 'FulfillmentOrder'
+    | 'FulfillmentHold'
+    | 'OrderTransaction'
+    | 'Publication',
   rawId: string,
 ): string {
   const trimmed = rawId.trim();
@@ -321,8 +329,160 @@ function checkUserErrors(errors: unknown, action: string): void {
   throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action}: ${msg}`, { provider: 'shopify' });
 }
 
+function requireMutationPayload(
+  data: Record<string, unknown>,
+  field: string,
+  action: string,
+): Record<string, unknown> {
+  const payload = data[field];
+  if (!isObject(payload)) {
+    throw new CommerceMcpError(
+      'SHOPIFY_MUTATION_EMPTY_PAYLOAD',
+      `shopify ${action}: GraphQL mutation payload "${field}" was null or missing`,
+      { provider: 'shopify' },
+    );
+  }
+  return payload;
+}
+
+function requireMutationEntity(
+  payload: Record<string, unknown>,
+  field: string,
+  action: string,
+): Record<string, unknown> {
+  const entity = payload[field];
+  if (!isObject(entity) || typeof entity.id !== 'string' || !entity.id.trim()) {
+    throw new CommerceMcpError(
+      'SHOPIFY_MUTATION_EMPTY_PAYLOAD',
+      `shopify ${action}: GraphQL mutation returned empty "${field}"`,
+      { provider: 'shopify' },
+    );
+  }
+  return entity;
+}
+
+const DEFAULT_OAUTH_EXPIRES_IN_SECONDS = 86_399;
+const OAUTH_REFRESH_BUFFER_SECONDS = 300;
+const OAUTH_MIN_REFRESH_SECONDS = 60;
+
+interface CachedShopifyToken {
+  readonly token: string;
+  readonly refreshAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+interface ShopifyTokenManager {
+  readonly supportsRefresh: boolean;
+  getToken(ctx: ToolCallContext, options?: { readonly forceRefresh?: boolean; readonly failedToken?: string }): Promise<string>;
+}
+
+function createShopifyTokenManager(cfg: ShopifyProviderConfig): ShopifyTokenManager {
+  const hasClientCredentials = Boolean(cfg.clientId && cfg.clientSecret);
+  if (!hasClientCredentials) {
+    return {
+      supportsRefresh: false,
+      async getToken() {
+        if (!cfg.accessToken) {
+          throw new CommerceMcpError('PROVIDER_UNCONFIGURED', 'Shopify credentials are not configured', {
+            provider: 'shopify',
+            status: 503,
+          });
+        }
+        return cfg.accessToken;
+      },
+    };
+  }
+
+  const nowMs = cfg.nowMs ?? (() => Date.now());
+  let cached: CachedShopifyToken | undefined;
+  let inFlight: Promise<CachedShopifyToken> | undefined;
+
+  const exchangeToken = async (ctx: ToolCallContext): Promise<CachedShopifyToken> => {
+    const base = cfg.baseUrl ?? `https://${cfg.shopDomain}`;
+    const tokenUrl = `${base}/admin/oauth/access_token`;
+    const body = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: cfg.clientId!,
+      client_secret: cfg.clientSecret!,
+    }).toString();
+
+    const response = await boundedHttpFetch(
+      'shopify',
+      tokenUrl,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body,
+      },
+      ctx,
+    );
+    if (!response.ok) {
+      throw new CommerceMcpError(
+        'UPSTREAM_HTTP_ERROR',
+        `shopify oauth client_credentials token exchange failed with HTTP ${response.status}`,
+        { provider: 'shopify', status: response.status },
+      );
+    }
+    if (!isObject(response.json) || typeof response.json.access_token !== 'string' || !response.json.access_token.trim()) {
+      throw new CommerceMcpError(
+        'UPSTREAM_HTTP_ERROR',
+        'shopify oauth client_credentials token exchange returned no access_token',
+        { provider: 'shopify', status: response.status },
+      );
+    }
+
+    const rawExpiresIn = response.json.expires_in;
+    const expiresInSec =
+      typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0
+        ? rawExpiresIn
+        : DEFAULT_OAUTH_EXPIRES_IN_SECONDS;
+    const refreshDelaySec = Math.min(
+      expiresInSec,
+      Math.max(OAUTH_MIN_REFRESH_SECONDS, expiresInSec - OAUTH_REFRESH_BUFFER_SECONDS),
+    );
+    const issuedAtMs = nowMs();
+    const nextToken: CachedShopifyToken = {
+      token: response.json.access_token.trim(),
+      refreshAtMs: issuedAtMs + refreshDelaySec * 1000,
+      expiresAtMs: issuedAtMs + expiresInSec * 1000,
+    };
+    cached = nextToken;
+    return nextToken;
+  };
+
+  return {
+    supportsRefresh: true,
+    async getToken(ctx, options = {}) {
+      const currentTime = nowMs();
+      if (!options.forceRefresh && cached && currentTime < cached.refreshAtMs) {
+        return cached.token;
+      }
+      if (
+        options.forceRefresh &&
+        options.failedToken &&
+        cached &&
+        cached.token !== options.failedToken &&
+        currentTime < cached.refreshAtMs
+      ) {
+        return cached.token;
+      }
+      if (!inFlight) {
+        inFlight = exchangeToken(ctx).finally(() => {
+          inFlight = undefined;
+        });
+      }
+      const resolved = await inFlight;
+      return resolved.token;
+    },
+  };
+}
+
 async function shopifyGraphql(
   cfg: ShopifyProviderConfig,
+  tokenManager: ShopifyTokenManager,
   query: string,
   variables: Record<string, unknown>,
   ctx: ToolCallContext,
@@ -330,20 +490,28 @@ async function shopifyGraphql(
 ): Promise<Record<string, unknown>> {
   const base = cfg.baseUrl ?? `https://${cfg.shopDomain}`;
   const url = `${base}/admin/api/${encodeURIComponent(cfg.apiVersion)}/graphql.json`;
-  const response = await boundedHttpFetch(
-    'shopify',
-    url,
-    {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'x-shopify-access-token': cfg.accessToken,
+  const sendOnce = (accessToken: string) =>
+    boundedHttpFetch(
+      'shopify',
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'x-shopify-access-token': accessToken,
+        },
+        body: JSON.stringify({ query, variables }),
       },
-      body: JSON.stringify({ query, variables }),
-    },
-    ctx,
-  );
+      ctx,
+    );
+
+  let token = await tokenManager.getToken(ctx);
+  let response = await sendOnce(token);
+  if (response.status === 401 && tokenManager.supportsRefresh) {
+    token = await tokenManager.getToken(ctx, { forceRefresh: true, failedToken: token });
+    response = await sendOnce(token);
+  }
   assertUpstreamOk('shopify', response, action);
   if (!isObject(response.json)) {
     throw new CommerceMcpError('UPSTREAM_GRAPHQL_ERROR', `shopify ${action} returned non-JSON body`, {
@@ -361,11 +529,18 @@ async function shopifyGraphql(
 }
 
 export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string, ToolHandler> {
+  const tokenManager = createShopifyTokenManager(cfg);
+  const runGraphql = (
+    query: string,
+    variables: Record<string, unknown>,
+    ctx: ToolCallContext,
+    action: string,
+  ) => shopifyGraphql(cfg, tokenManager, query, variables, ctx, action);
+
   return {
     async shopify_get_order(args, ctx) {
       const gid = toShopifyGid('Order', String(args.order_id));
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetOrder($id: ID!) {
           order(id: $id) {
             id name email note tags displayFulfillmentStatus displayFinancialStatus
@@ -430,8 +605,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const first = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 100) : 25;
       const after = typeof args.cursor === 'string' && args.cursor ? args.cursor : undefined;
       const queryFilter = typeof args.status === 'string' && args.status ? `status:${args.status}` : undefined;
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query ListOrders($first: Int!, $after: String, $query: String) {
           orders(first: $first, after: $after, query: $query) {
             edges {
@@ -472,8 +646,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_add_order_tag(args, ctx) {
       const orderId = String(args.order_id);
       const tag = String(args.tag);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsAdd($id: ID!, $tags: [String!]!) {
           tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -481,16 +654,16 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_order_tag',
       );
-      const payload = isObject(data.tagsAdd) ? data.tagsAdd : {};
+      const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_order_tag');
       checkUserErrors(payload.userErrors, 'shopify_add_order_tag');
+      requireMutationEntity(payload, 'node', 'shopify_add_order_tag');
       return { order_id: stripGid(orderId), tag, applied: true };
     },
 
     async shopify_remove_order_tags(args, ctx) {
       const orderId = String(args.order_id);
       const tags = stringList(args.tags);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsRemove($id: ID!, $tags: [String!]!) {
           tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -498,16 +671,16 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_remove_order_tags',
       );
-      const payload = isObject(data.tagsRemove) ? data.tagsRemove : {};
+      const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_order_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_order_tags');
+      requireMutationEntity(payload, 'node', 'shopify_remove_order_tags');
       return { order_id: stripGid(orderId), tags, removed: true };
     },
 
     async shopify_update_order_note(args, ctx) {
       const orderId = String(args.order_id);
       const note = String(args.note);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation OrderUpdate($input: OrderInput!) {
           orderUpdate(input: $input) { order { id note } userErrors { field message } }
         }`,
@@ -515,8 +688,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_update_order_note',
       );
-      const payload = isObject(data.orderUpdate) ? data.orderUpdate : {};
+      const payload = requireMutationPayload(data, 'orderUpdate', 'shopify_update_order_note');
       checkUserErrors(payload.userErrors, 'shopify_update_order_note');
+      requireMutationEntity(payload, 'order', 'shopify_update_order_note');
       return { order_id: stripGid(orderId), note, updated: true };
     },
 
@@ -524,11 +698,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const foId = String(args.fulfillment_order_id);
       const reason = String(args.reason).trim().toUpperCase();
       const reasonNotes = typeof args.reason_notes === 'string' ? args.reason_notes : undefined;
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation FulfillmentOrderHold($id: ID!, $fulfillmentHold: FulfillmentOrderHoldInput!) {
           fulfillmentOrderHold(id: $id, fulfillmentHold: $fulfillmentHold) {
-            fulfillmentOrder { id status fulfillmentHolds { id } }
+            fulfillmentHold { id reason }
+            fulfillmentOrder { id status }
             userErrors { field message }
           }
         }`,
@@ -539,35 +713,83 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_hold_fulfillment_order',
       );
-      const payload = isObject(data.fulfillmentOrderHold) ? data.fulfillmentOrderHold : {};
+      const payload = requireMutationPayload(data, 'fulfillmentOrderHold', 'shopify_hold_fulfillment_order');
       checkUserErrors(payload.userErrors, 'shopify_hold_fulfillment_order');
+      const createdHold = requireMutationEntity(payload, 'fulfillmentHold', 'shopify_hold_fulfillment_order');
       const fo = isObject(payload.fulfillmentOrder) ? payload.fulfillmentOrder : {};
-      const holds = Array.isArray(fo.fulfillmentHolds) ? fo.fulfillmentHolds : [];
-      const firstHold = holds.find(isObject);
       return {
         fulfillment_order_id: stripGid(String(fo.id ?? foId)),
-        ...(firstHold && typeof firstHold.id === 'string' ? { hold_id: stripGid(firstHold.id) } : {}),
+        hold_id: String(createdHold.id).trim(),
         status: String(fo.status ?? 'ON_HOLD').toLowerCase(),
       };
     },
 
     async shopify_release_fulfillment_order_hold(args, ctx) {
       const foId = String(args.fulfillment_order_id);
-      const data = await shopifyGraphql(
-        cfg,
-        `mutation FulfillmentOrderReleaseHold($id: ID!) {
-          fulfillmentOrderReleaseHold(id: $id) {
-            fulfillmentOrder { id status }
-            userErrors { field message }
+      const releaseAll = args.release_all === true;
+      const rawHoldIds: string[] = [];
+      if (typeof args.hold_id === 'string' && args.hold_id.trim()) {
+        rawHoldIds.push(args.hold_id.trim());
+      }
+      if (Array.isArray(args.hold_ids)) {
+        for (const item of args.hold_ids) {
+          if (typeof item === 'string' && item.trim()) {
+            rawHoldIds.push(item.trim());
           }
-        }`,
-        { id: toShopifyGid('FulfillmentOrder', foId) },
-        ctx,
+        }
+      }
+      const resolvedHoldIds = [...new Set(rawHoldIds.map(id => toShopifyGid('FulfillmentHold', id)))];
+
+      if (releaseAll && resolvedHoldIds.length > 0) {
+        throw new CommerceMcpError(
+          'INVALID_ARGUMENTS',
+          'shopify shopify_release_fulfillment_order_hold: specify either hold_id/hold_ids or release_all: true, not both',
+          { provider: 'shopify' },
+        );
+      }
+      if (!releaseAll && resolvedHoldIds.length === 0) {
+        throw new CommerceMcpError(
+          'HOLD_ID_REQUIRED',
+          'shopify shopify_release_fulfillment_order_hold requires hold_id, non-empty hold_ids, or explicit release_all: true',
+          { provider: 'shopify' },
+        );
+      }
+
+      const data = releaseAll
+        ? await runGraphql(
+            `mutation FulfillmentOrderReleaseHold($id: ID!) {
+              fulfillmentOrderReleaseHold(id: $id) {
+                fulfillmentOrder { id status }
+                userErrors { field message }
+              }
+            }`,
+            { id: toShopifyGid('FulfillmentOrder', foId) },
+            ctx,
+            'shopify_release_fulfillment_order_hold',
+          )
+        : await runGraphql(
+            `mutation FulfillmentOrderReleaseHold($id: ID!, $holdIds: [ID!]) {
+              fulfillmentOrderReleaseHold(id: $id, holdIds: $holdIds) {
+                fulfillmentOrder { id status }
+                userErrors { field message }
+              }
+            }`,
+            { id: toShopifyGid('FulfillmentOrder', foId), holdIds: resolvedHoldIds },
+            ctx,
+            'shopify_release_fulfillment_order_hold',
+          );
+      const payload = requireMutationPayload(
+        data,
+        'fulfillmentOrderReleaseHold',
         'shopify_release_fulfillment_order_hold',
       );
-      const payload = isObject(data.fulfillmentOrderReleaseHold) ? data.fulfillmentOrderReleaseHold : {};
       checkUserErrors(payload.userErrors, 'shopify_release_fulfillment_order_hold');
-      return { fulfillment_order_id: stripGid(foId), released: true };
+      requireMutationEntity(payload, 'fulfillmentOrder', 'shopify_release_fulfillment_order_hold');
+      return {
+        fulfillment_order_id: stripGid(foId),
+        released: true,
+        ...(releaseAll ? { released_all: true } : { released_hold_ids: resolvedHoldIds, released_all: false }),
+      };
     },
 
     async shopify_cancel_order(args, ctx) {
@@ -575,8 +797,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const reason = typeof args.reason === 'string' ? args.reason.trim().toUpperCase() : 'OTHER';
       const restock = args.restock === true;
       const notifyCustomer = args.notify_customer === true;
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation OrderCancel($orderId: ID!, $reason: OrderCancelReason!, $restock: Boolean!, $notifyCustomer: Boolean) {
           orderCancel(orderId: $orderId, reason: $reason, restock: $restock, notifyCustomer: $notifyCustomer) {
             job { id done }
@@ -587,18 +808,17 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_cancel_order',
       );
-      const payload = isObject(data.orderCancel) ? data.orderCancel : {};
+      const payload = requireMutationPayload(data, 'orderCancel', 'shopify_cancel_order');
       checkUserErrors(payload.orderCancelUserErrors, 'shopify_cancel_order');
-      const job = isObject(payload.job) ? payload.job : {};
-      const jobId = typeof job.id === 'string' && job.id.trim() ? job.id.trim() : null;
+      const job = requireMutationEntity(payload, 'job', 'shopify_cancel_order');
+      const jobId = String(job.id).trim();
       let jobDone = job.done === true;
 
       if (!jobDone && jobId) {
         const pollDelayMs = cfg.jobPollDelayMs ?? 250;
         for (let attempt = 0; attempt < 3 && !jobDone; attempt += 1) {
           await sleepWithSignal(pollDelayMs, ctx.signal);
-          const jobData = await shopifyGraphql(
-            cfg,
+          const jobData = await runGraphql(
             `query GetCancelJob($id: ID!) {
               job(id: $id) { id done }
             }`,
@@ -637,8 +857,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (appliedDiscount) input.appliedDiscount = appliedDiscount;
       const customAttributes = mapCustomAttributes(args.custom_attributes);
       if (customAttributes) input.customAttributes = customAttributes;
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation DraftOrderCreate($input: DraftOrderInput!) {
           draftOrderCreate(input: $input) {
             draftOrder { id name invoiceUrl status }
@@ -649,11 +868,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_create_draft_order',
       );
-      const payload = isObject(data.draftOrderCreate) ? data.draftOrderCreate : {};
+      const payload = requireMutationPayload(data, 'draftOrderCreate', 'shopify_create_draft_order');
       checkUserErrors(payload.userErrors, 'shopify_create_draft_order');
-      const draft = isObject(payload.draftOrder) ? payload.draftOrder : {};
+      const draft = requireMutationEntity(payload, 'draftOrder', 'shopify_create_draft_order');
       return {
-        draft_order_id: stripGid(String(draft.id ?? 'draft_new')),
+        draft_order_id: stripGid(String(draft.id).trim()),
         ...(typeof draft.name === 'string' && draft.name ? { name: draft.name } : {}),
         ...(typeof draft.invoiceUrl === 'string' && draft.invoiceUrl ? { invoice_url: draft.invoiceUrl } : {}),
         status: String(draft.status ?? 'OPEN').toLowerCase(),
@@ -666,8 +885,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (typeof args.to === 'string') email.to = args.to;
       if (typeof args.subject === 'string') email.subject = args.subject;
       if (typeof args.message === 'string') email.customMessage = args.message;
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation OrderInvoiceSend($id: ID!, $email: EmailInput) {
           orderInvoiceSend(id: $id, email: $email) {
             order { id }
@@ -678,15 +896,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_send_order_invoice',
       );
-      const payload = isObject(data.orderInvoiceSend) ? data.orderInvoiceSend : {};
+      const payload = requireMutationPayload(data, 'orderInvoiceSend', 'shopify_send_order_invoice');
       checkUserErrors(payload.userErrors, 'shopify_send_order_invoice');
+      requireMutationEntity(payload, 'order', 'shopify_send_order_invoice');
       return { order_id: stripGid(orderId), sent: true };
     },
 
     async shopify_get_customer(args, ctx) {
       const gid = toShopifyGid('Customer', String(args.customer_id));
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetCustomer($id: ID!) {
           customer(id: $id) {
             id email firstName lastName state numberOfOrders tags
@@ -728,8 +946,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_add_customer_tags(args, ctx) {
       const customerId = String(args.customer_id);
       const tags = stringList(args.tags);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsAdd($id: ID!, $tags: [String!]!) {
           tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -737,16 +954,16 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_customer_tags',
       );
-      const payload = isObject(data.tagsAdd) ? data.tagsAdd : {};
+      const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_customer_tags');
       checkUserErrors(payload.userErrors, 'shopify_add_customer_tags');
+      requireMutationEntity(payload, 'node', 'shopify_add_customer_tags');
       return { customer_id: stripGid(customerId), tags, applied: true };
     },
 
     async shopify_remove_customer_tags(args, ctx) {
       const customerId = String(args.customer_id);
       const tags = stringList(args.tags);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsRemove($id: ID!, $tags: [String!]!) {
           tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -754,15 +971,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_remove_customer_tags',
       );
-      const payload = isObject(data.tagsRemove) ? data.tagsRemove : {};
+      const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_customer_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_customer_tags');
+      requireMutationEntity(payload, 'node', 'shopify_remove_customer_tags');
       return { customer_id: stripGid(customerId), tags, removed: true };
     },
 
     async shopify_get_product(args, ctx) {
       const gid = toShopifyGid('Product', String(args.product_id));
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetProduct($id: ID!) {
           product(id: $id) { id title handle status tags }
         }`,
@@ -787,8 +1004,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_add_product_tags(args, ctx) {
       const productId = String(args.product_id);
       const tags = stringList(args.tags);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsAdd($id: ID!, $tags: [String!]!) {
           tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -796,16 +1012,16 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_product_tags',
       );
-      const payload = isObject(data.tagsAdd) ? data.tagsAdd : {};
+      const payload = requireMutationPayload(data, 'tagsAdd', 'shopify_add_product_tags');
       checkUserErrors(payload.userErrors, 'shopify_add_product_tags');
+      requireMutationEntity(payload, 'node', 'shopify_add_product_tags');
       return { product_id: stripGid(productId), tags, applied: true };
     },
 
     async shopify_remove_product_tags(args, ctx) {
       const productId = String(args.product_id);
       const tags = stringList(args.tags);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation TagsRemove($id: ID!, $tags: [String!]!) {
           tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
         }`,
@@ -813,8 +1029,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_remove_product_tags',
       );
-      const payload = isObject(data.tagsRemove) ? data.tagsRemove : {};
+      const payload = requireMutationPayload(data, 'tagsRemove', 'shopify_remove_product_tags');
       checkUserErrors(payload.userErrors, 'shopify_remove_product_tags');
+      requireMutationEntity(payload, 'node', 'shopify_remove_product_tags');
       return { product_id: stripGid(productId), tags, removed: true };
     },
 
@@ -824,8 +1041,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const key = String(args.key);
       const type = String(args.type);
       const value = String(args.value);
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation MetafieldsSet($metafields: [MetafieldsSetInput!]!) {
           metafieldsSet(metafields: $metafields) {
             metafields { id namespace key }
@@ -836,12 +1052,19 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_set_metafield',
       );
-      const payload = isObject(data.metafieldsSet) ? data.metafieldsSet : {};
+      const payload = requireMutationPayload(data, 'metafieldsSet', 'shopify_set_metafield');
       checkUserErrors(payload.userErrors, 'shopify_set_metafield');
       const metafields = Array.isArray(payload.metafields) ? payload.metafields : [];
       const first = metafields.find(isObject);
+      if (!first) {
+        throw new CommerceMcpError(
+          'SHOPIFY_MUTATION_EMPTY_PAYLOAD',
+          'shopify shopify_set_metafield: metafieldsSet returned no metafields',
+          { provider: 'shopify' },
+        );
+      }
       return {
-        ...(first && typeof first.id === 'string' ? { metafield_id: stripGid(first.id) } : {}),
+        ...(typeof first.id === 'string' && first.id.trim() ? { metafield_id: stripGid(first.id) } : {}),
         owner_id: ownerId,
         namespace,
         key,
@@ -852,7 +1075,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     async shopify_graphql_request(args, ctx) {
       const query = String(args.query);
       const variables = isObject(args.variables) ? args.variables : {};
-      const data = await shopifyGraphql(cfg, query, variables, ctx, 'shopify_graphql_request');
+      const data = await runGraphql(query, variables, ctx, 'shopify_graphql_request');
       const userErrors = collectShopifyUserErrors(data);
       if (userErrors.length > 0) {
         throw new CommerceMcpError(
@@ -871,8 +1094,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
 
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetOrderData($first: Int!, $after: String, $query: String, $sortKey: OrderSortKeys, $reverse: Boolean) {
           orders(first: $first, after: $after, query: $query, sortKey: $sortKey, reverse: $reverse) {
             edges {
@@ -942,8 +1164,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         : undefined;
 
       if (!parentTransactionId || !captureAmount) {
-        const txData = await shopifyGraphql(
-          cfg,
+        const txData = await runGraphql(
           `query GetOrderTransactions($id: ID!) {
             order(id: $id) {
               id
@@ -1004,12 +1225,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         }
       }
 
-      const captureData = await shopifyGraphql(
-        cfg,
+      const captureData = await runGraphql(
         `mutation OrderCapture($input: OrderCaptureInput!) {
           orderCapture(input: $input) {
             transaction {
-              id status
+              id status errorCode
               amountSet { shopMoney { amount currencyCode } }
             }
             userErrors { field message }
@@ -1026,22 +1246,43 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_capture_payment',
       );
-      const payload = isObject(captureData.orderCapture) ? captureData.orderCapture : {};
+      const payload = requireMutationPayload(captureData, 'orderCapture', 'shopify_capture_payment');
       checkUserErrors(payload.userErrors, 'shopify_capture_payment');
       const tx = payload.transaction;
       if (!isObject(tx) || typeof tx.id !== 'string' || !tx.id.trim()) {
         throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
+          'SHOPIFY_PAYMENT_FAILED',
           'shopify shopify_capture_payment: orderCapture returned no transaction',
+          { provider: 'shopify' },
+        );
+      }
+      const rawStatus = typeof tx.status === 'string' ? tx.status.trim().toUpperCase() : '';
+      const errorCodeSuffix = typeof tx.errorCode === 'string' && tx.errorCode.trim()
+        ? ` (${tx.errorCode.trim()})`
+        : '';
+      if (rawStatus === 'FAILURE' || rawStatus === 'ERROR' || !rawStatus) {
+        throw new CommerceMcpError(
+          'SHOPIFY_PAYMENT_FAILED',
+          `shopify shopify_capture_payment: transaction status was ${rawStatus || 'MISSING'}${errorCodeSuffix}`,
+          { provider: 'shopify' },
+        );
+      }
+      if (rawStatus !== 'SUCCESS' && rawStatus !== 'PENDING' && rawStatus !== 'AWAITING_RESPONSE') {
+        throw new CommerceMcpError(
+          'SHOPIFY_PAYMENT_FAILED',
+          `shopify shopify_capture_payment: unexpected transaction status ${rawStatus}${errorCodeSuffix}`,
           { provider: 'shopify' },
         );
       }
       const txMoney = isObject(tx.amountSet) && isObject(tx.amountSet.shopMoney) ? tx.amountSet.shopMoney : {};
       const finalAmountRaw = txMoney.amount ?? captureAmount;
+      const isPending = rawStatus === 'PENDING' || rawStatus === 'AWAITING_RESPONSE';
       return {
         order_id: stripGid(orderGid),
         transaction_id: stripGid(tx.id.trim()),
-        status: String(tx.status ?? 'SUCCESS').trim().toLowerCase() || 'success',
+        status: isPending ? 'pending' : 'success',
+        captured: !isPending,
+        pending: isPending,
         amount: formatDecimalMoney(finalAmountRaw, moneyAmountToCents(finalAmountRaw)),
         currency: String(txMoney.currencyCode ?? captureCurrency ?? 'USD').trim().toUpperCase() || 'USD',
       };
@@ -1055,8 +1296,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const notifyCustomer = args.notify_customer === true;
       const staffNote = typeof args.staff_note === 'string' && args.staff_note.trim() ? args.staff_note.trim() : undefined;
 
-      const beginData = await shopifyGraphql(
-        cfg,
+      const beginData = await runGraphql(
         `mutation OrderEditBegin($id: ID!) {
           orderEditBegin(id: $id) {
             calculatedOrder { id }
@@ -1067,20 +1307,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_order_line_item_begin',
       );
-      const beginPayload = isObject(beginData.orderEditBegin) ? beginData.orderEditBegin : {};
+      const beginPayload = requireMutationPayload(beginData, 'orderEditBegin', 'shopify_add_order_line_item');
       checkUserErrors(beginPayload.userErrors, 'shopify_add_order_line_item');
-      const calcOrder = beginPayload.calculatedOrder;
-      if (!isObject(calcOrder) || typeof calcOrder.id !== 'string' || !calcOrder.id.trim()) {
-        throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
-          'shopify shopify_add_order_line_item: orderEditBegin returned no calculatedOrder',
-          { provider: 'shopify' },
-        );
-      }
-      const calculatedOrderId = calcOrder.id.trim();
+      const calcOrder = requireMutationEntity(beginPayload, 'calculatedOrder', 'shopify_add_order_line_item');
+      const calculatedOrderId = String(calcOrder.id).trim();
 
-      const addData = await shopifyGraphql(
-        cfg,
+      const addData = await runGraphql(
         `mutation OrderEditAddVariant($id: ID!, $variantId: ID!, $quantity: Int!, $allowDuplicates: Boolean) {
           orderEditAddVariant(id: $id, variantId: $variantId, quantity: $quantity, allowDuplicates: $allowDuplicates) {
             calculatedLineItem { id quantity }
@@ -1097,11 +1329,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_order_line_item_add_variant',
       );
-      const addPayload = isObject(addData.orderEditAddVariant) ? addData.orderEditAddVariant : {};
+      const addPayload = requireMutationPayload(addData, 'orderEditAddVariant', 'shopify_add_order_line_item');
       checkUserErrors(addPayload.userErrors, 'shopify_add_order_line_item');
+      requireMutationEntity(addPayload, 'calculatedOrder', 'shopify_add_order_line_item');
 
-      const commitData = await shopifyGraphql(
-        cfg,
+      const commitData = await runGraphql(
         `mutation OrderEditCommit($id: ID!, $notifyCustomer: Boolean, $staffNote: String) {
           orderEditCommit(id: $id, notifyCustomer: $notifyCustomer, staffNote: $staffNote) {
             order { id }
@@ -1116,19 +1348,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_add_order_line_item_commit',
       );
-      const commitPayload = isObject(commitData.orderEditCommit) ? commitData.orderEditCommit : {};
+      const commitPayload = requireMutationPayload(commitData, 'orderEditCommit', 'shopify_add_order_line_item');
       checkUserErrors(commitPayload.userErrors, 'shopify_add_order_line_item');
-      const committedOrder = commitPayload.order;
-      if (!isObject(committedOrder) || typeof committedOrder.id !== 'string' || !committedOrder.id.trim()) {
-        throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
-          'shopify shopify_add_order_line_item: orderEditCommit returned no order',
-          { provider: 'shopify' },
-        );
-      }
+      const committedOrder = requireMutationEntity(commitPayload, 'order', 'shopify_add_order_line_item');
 
       return {
-        order_id: stripGid(committedOrder.id.trim()),
+        order_id: stripGid(String(committedOrder.id).trim()),
         calculated_order_id: stripGid(calculatedOrderId),
         variant_id: stripGid(variantGid),
         quantity,
@@ -1138,8 +1363,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
     async shopify_archive_order(args, ctx) {
       const orderGid = toShopifyGid('Order', String(args.order_id));
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation OrderClose($input: OrderCloseInput!) {
           orderClose(input: $input) {
             order { id closed closedAt }
@@ -1150,18 +1374,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_archive_order',
       );
-      const payload = isObject(data.orderClose) ? data.orderClose : {};
+      const payload = requireMutationPayload(data, 'orderClose', 'shopify_archive_order');
       checkUserErrors(payload.userErrors, 'shopify_archive_order');
-      const order = payload.order;
-      if (!isObject(order) || typeof order.id !== 'string' || !order.id.trim()) {
-        throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
-          'shopify shopify_archive_order: orderClose returned no order',
-          { provider: 'shopify' },
-        );
-      }
+      const order = requireMutationEntity(payload, 'order', 'shopify_archive_order');
       return {
-        order_id: stripGid(order.id.trim()),
+        order_id: stripGid(String(order.id).trim()),
         archived: true,
         closed_at: typeof order.closedAt === 'string' && order.closedAt.trim() ? order.closedAt.trim() : null,
       };
@@ -1174,8 +1391,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
 
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetProductData($first: Int!, $after: String, $query: String, $sortKey: ProductSortKeys, $reverse: Boolean) {
           products(first: $first, after: $after, query: $query, sortKey: $sortKey, reverse: $reverse) {
             edges {
@@ -1231,8 +1447,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
 
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `query GetInventoryData($first: Int!, $after: String, $query: String, $reverse: Boolean) {
           inventoryItems(first: $first, after: $after, query: $query, reverse: $reverse) {
             edges {
@@ -1313,8 +1528,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
       if (rawPublicationId) {
         const publicationGid = toShopifyGid('Publication', rawPublicationId);
-        const data = await shopifyGraphql(
-          cfg,
+        const data = await runGraphql(
           `mutation PublishableUnpublish($id: ID!, $input: [PublicationInput!]!) {
             publishableUnpublish(id: $id, input: $input) {
               publishable {
@@ -1327,11 +1541,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           ctx,
           'shopify_hide_product',
         );
-        const payload = isObject(data.publishableUnpublish) ? data.publishableUnpublish : {};
+        const payload = requireMutationPayload(data, 'publishableUnpublish', 'shopify_hide_product');
         checkUserErrors(payload.userErrors, 'shopify_hide_product');
-        const publishable = isObject(payload.publishable) ? payload.publishable : {};
+        const publishable = requireMutationEntity(payload, 'publishable', 'shopify_hide_product');
         return {
-          product_id: stripGid(typeof publishable.id === 'string' && publishable.id.trim() ? publishable.id.trim() : productGid),
+          product_id: stripGid(String(publishable.id).trim()),
           published: false,
           status: typeof publishable.status === 'string' && publishable.status.trim()
             ? publishable.status.trim().toLowerCase()
@@ -1339,8 +1553,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         };
       }
 
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation ProductUpdateStatus($product: ProductUpdateInput!) {
           productUpdate(product: $product) {
             product { id status }
@@ -1351,18 +1564,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_hide_product',
       );
-      const payload = isObject(data.productUpdate) ? data.productUpdate : {};
+      const payload = requireMutationPayload(data, 'productUpdate', 'shopify_hide_product');
       checkUserErrors(payload.userErrors, 'shopify_hide_product');
-      const product = payload.product;
-      if (!isObject(product) || typeof product.id !== 'string' || !product.id.trim()) {
-        throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
-          'shopify shopify_hide_product: productUpdate returned no product',
-          { provider: 'shopify' },
-        );
-      }
+      const product = requireMutationEntity(payload, 'product', 'shopify_hide_product');
       return {
-        product_id: stripGid(product.id.trim()),
+        product_id: stripGid(String(product.id).trim()),
         published: false,
         status: String(product.status ?? 'DRAFT').trim().toLowerCase() || 'draft',
       };
@@ -1376,8 +1582,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
 
       if (rawPublicationId) {
         const publicationGid = toShopifyGid('Publication', rawPublicationId);
-        const data = await shopifyGraphql(
-          cfg,
+        const data = await runGraphql(
           `mutation PublishablePublish($id: ID!, $input: [PublicationInput!]!) {
             publishablePublish(id: $id, input: $input) {
               publishable {
@@ -1390,11 +1595,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           ctx,
           'shopify_publish_product',
         );
-        const payload = isObject(data.publishablePublish) ? data.publishablePublish : {};
+        const payload = requireMutationPayload(data, 'publishablePublish', 'shopify_publish_product');
         checkUserErrors(payload.userErrors, 'shopify_publish_product');
-        const publishable = isObject(payload.publishable) ? payload.publishable : {};
+        const publishable = requireMutationEntity(payload, 'publishable', 'shopify_publish_product');
         return {
-          product_id: stripGid(typeof publishable.id === 'string' && publishable.id.trim() ? publishable.id.trim() : productGid),
+          product_id: stripGid(String(publishable.id).trim()),
           published: true,
           status: typeof publishable.status === 'string' && publishable.status.trim()
             ? publishable.status.trim().toLowerCase()
@@ -1402,8 +1607,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         };
       }
 
-      const data = await shopifyGraphql(
-        cfg,
+      const data = await runGraphql(
         `mutation ProductUpdateStatus($product: ProductUpdateInput!) {
           productUpdate(product: $product) {
             product { id status }
@@ -1414,18 +1618,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ctx,
         'shopify_publish_product',
       );
-      const payload = isObject(data.productUpdate) ? data.productUpdate : {};
+      const payload = requireMutationPayload(data, 'productUpdate', 'shopify_publish_product');
       checkUserErrors(payload.userErrors, 'shopify_publish_product');
-      const product = payload.product;
-      if (!isObject(product) || typeof product.id !== 'string' || !product.id.trim()) {
-        throw new CommerceMcpError(
-          'UPSTREAM_GRAPHQL_ERROR',
-          'shopify shopify_publish_product: productUpdate returned no product',
-          { provider: 'shopify' },
-        );
-      }
+      const product = requireMutationEntity(payload, 'product', 'shopify_publish_product');
       return {
-        product_id: stripGid(product.id.trim()),
+        product_id: stripGid(String(product.id).trim()),
         published: true,
         status: String(product.status ?? 'ACTIVE').trim().toLowerCase() || 'active',
       };

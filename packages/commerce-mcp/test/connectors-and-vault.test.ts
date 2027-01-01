@@ -277,8 +277,11 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
   t.after(() => started.close());
 
   const health = await (await fetch(`${started.url}/healthz`)).json() as Record<string, unknown>;
-  assert.equal(health.toolCount, 60);
+  assert.equal(health.availableToolCount, 14);
+  assert.equal(health.catalogToolCount, 60);
+  assert.equal(health.toolCount, 14);
   assert.deepEqual(health.configuredProviders, ['hubspot', 'google_sheets', 'shipstation', 'recharge', 'loop_returns']);
+  assert.equal((health.unconfiguredProviders as string[]).length, 7);
 
   // Verify exact annotations parity with top25.ts for all 14 new tools
   const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'list', method: 'tools/list' });
@@ -750,4 +753,73 @@ test('seal-cli writes mode-0600 vault, fails closed without master key, and live
     body: JSON.stringify({ credentialKey: 'partner.webhook_token', targetHost: 'partner.example.com' }),
   });
   assert.equal(wrongProfile.status, 404);
+});
+
+test('AES-256-GCM credentials vault loads SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET and auto-exchanges OAuth tokens', async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'commerce-mcp-vault-oauth-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const vaultPath = path.join(tmpDir, 'shopify-oauth.vault.enc.json');
+  const masterKey = randomBytes(32).toString('hex');
+  const envelope = sealCredentials(
+    {
+      SHOPIFY_SHOP_DOMAIN: 'vault-oauth-shop.myshopify.com',
+      SHOPIFY_CLIENT_ID: 'vault_client_id_2026',
+      SHOPIFY_CLIENT_SECRET: 'vault_client_secret_2026',
+    },
+    masterKey,
+  );
+  writeFileSync(vaultPath, JSON.stringify(envelope), 'utf8');
+
+  const { fetchImpl, calls } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    if (parsed.pathname === '/admin/oauth/access_token') {
+      const form = new URLSearchParams(call.body ?? '');
+      assert.equal(form.get('grant_type'), 'client_credentials');
+      assert.equal(form.get('client_id'), 'vault_client_id_2026');
+      assert.equal(form.get('client_secret'), 'vault_client_secret_2026');
+      return { body: { access_token: 'shpat_vault_oauth_001', expires_in: 86_399 } };
+    }
+    if (parsed.pathname === '/admin/api/2026-10/graphql.json') {
+      assert.equal(call.headers['x-shopify-access-token'], 'shpat_vault_oauth_001');
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/9009',
+              name: '#9009',
+              email: 'vault-oauth@example.com',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              currentTotalPriceSet: { shopMoney: { amount: '55.00', currencyCode: 'USD' } },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected call: ${call.url}`);
+  });
+
+  const token = 'vault-oauth-bearer-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_CREDENTIALS_FILE: vaultPath,
+    COMMERCE_MCP_MASTER_KEY: masterKey,
+    SHOPIFY_SHOP_DOMAIN: '',
+    SHOPIFY_CLIENT_ID: '',
+    SHOPIFY_CLIENT_SECRET: '',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const res = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'vault-oauth-order',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '9009' } },
+  });
+  assert.equal(res.json.result.isError, false, JSON.stringify(res.json.result));
+  assert.equal(res.json.result.structuredContent.order_id, '9009');
+  assert.equal(calls.length, 2);
 });

@@ -42,6 +42,9 @@ export interface CommerceToolRegistry {
   readonly mode: CommerceMcpMode;
   readonly tools: ReadonlyMap<string, RegisteredTool>;
   readonly configuredProviders: readonly ProviderName[];
+  readonly unconfiguredProviders: readonly Exclude<ProviderName, 'openapi'>[];
+  readonly availableToolCount: number;
+  readonly catalogToolCount: number;
   listSorted(): readonly RegisteredTool[];
 }
 
@@ -173,14 +176,22 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
     }
   }
 
-  const sorted = [...tools.values()].sort((a, b) =>
-    a.descriptor.name < b.descriptor.name ? -1 : a.descriptor.name > b.descriptor.name ? 1 : 0,
-  );
+  const configuredSet = new Set<ProviderName>(configuredProviders);
+  const unconfiguredProviders = BUILTIN_COMMERCE_PROVIDERS.filter(p => !configuredSet.has(p));
+
+  const advertised = [...tools.values()]
+    .filter(item => (mode === 'demo' ? item.provider !== 'openapi' : configuredSet.has(item.provider)))
+    .sort((a, b) =>
+      a.descriptor.name < b.descriptor.name ? -1 : a.descriptor.name > b.descriptor.name ? 1 : 0,
+    );
 
   return {
     mode,
     tools,
     configuredProviders,
-    listSorted: () => sorted,
+    unconfiguredProviders,
+    availableToolCount: advertised.length,
+    catalogToolCount: tools.size,
+    listSorted: () => advertised,
   };
 }

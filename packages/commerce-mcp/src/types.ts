@@ -20,10 +20,13 @@ export type CommerceMcpMode = 'demo' | 'live';
 export type CommerceMcpErrorCode =
   | 'PROVIDER_UNCONFIGURED'
   | 'INVALID_ARGUMENTS'
+  | 'HOLD_ID_REQUIRED'
   | 'TOOL_NOT_FOUND'
   | 'UPSTREAM_HTTP_ERROR'
   | 'UPSTREAM_GRAPHQL_ERROR'
   | 'SHOPIFY_USER_ERRORS'
+  | 'SHOPIFY_PAYMENT_FAILED'
+  | 'SHOPIFY_MUTATION_EMPTY_PAYLOAD'
   | 'UPSTREAM_TIMEOUT'
   | 'UPSTREAM_NETWORK_ERROR'
   | 'RESPONSE_TOO_LARGE';
@@ -48,10 +51,13 @@ export class CommerceMcpError extends Error {
 
 export interface ShopifyProviderConfig {
   readonly shopDomain: string;
-  readonly accessToken: string;
+  readonly accessToken?: string;
+  readonly clientId?: string;
+  readonly clientSecret?: string;
   readonly apiVersion: string;
   readonly baseUrl?: string;
   readonly jobPollDelayMs?: number;
+  readonly nowMs?: () => number;
 }
 
 export interface SlackProviderConfig {

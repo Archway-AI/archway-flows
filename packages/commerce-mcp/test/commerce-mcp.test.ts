@@ -89,16 +89,21 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   const started: StartedCommerceMcpServer = await startCommerceMcpServer(cfg);
   t.after(() => started.close());
 
-  const healthRes = await fetch(`${started.url}/healthz`);
-  assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.headers.get('x-archway-commerce-mode'), 'live');
-  const health = (await healthRes.json()) as Record<string, unknown>;
-  assert.equal(health.ok, true);
-  assert.equal(health.service, 'archway-commerce-mcp');
-  assert.equal(health.mode, 'live');
-  assert.equal(health.demoMode, false);
-  assert.deepEqual(health.configuredProviders, []);
-  assert.equal(health.toolCount, 60);
+  for (const healthPath of ['/healthz', '/health']) {
+    const healthRes = await fetch(`${started.url}${healthPath}`);
+    assert.equal(healthRes.status, 200, healthPath);
+    assert.equal(healthRes.headers.get('x-archway-commerce-mode'), 'live', healthPath);
+    const health = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(health.ok, true);
+    assert.equal(health.service, 'archway-commerce-mcp');
+    assert.equal(health.mode, 'live');
+    assert.equal(health.demoMode, false);
+    assert.deepEqual(health.configuredProviders, []);
+    assert.equal((health.unconfiguredProviders as string[]).length, 12);
+    assert.equal(health.availableToolCount, 0);
+    assert.equal(health.catalogToolCount, 60);
+    assert.equal(health.toolCount, 0);
+  }
 
   const unauth = await fetch(`${started.url}/api/mcp`, {
     method: 'POST',
@@ -123,9 +128,27 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   const notified = await mcpRpc(started.url, token, { jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(notified.status, 202);
 
-  const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  // In live mode with 0 configured providers, tools/list honestly advertises 0 tools
+  const listedLiveEmpty = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.equal(listedLiveEmpty.status, 200);
+  assert.equal(listedLiveEmpty.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
+  assert.deepEqual(listedLiveEmpty.json.result.tools, []);
+
+  // In pure demo mode, tools/list advertises all 60 tools with exact schemaHash parity with top25
+  const demoStarted = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_MODE: 'demo',
+  }));
+  t.after(() => demoStarted.close());
+
+  const listed = await mcpRpc(demoStarted.url, token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   assert.equal(listed.status, 200);
+  assert.equal(listed.headers.get('x-archway-commerce-mode'), 'demo');
   assert.equal(listed.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
+  assert.equal(listed.json.result._meta.simulated, true);
+  assert.equal(listed.json.result._meta.mode, 'demo');
   const tools = listed.json.result.tools as Array<Record<string, unknown>>;
   assert.equal(tools.length, 60);
   const shopifyTools = tools.filter(tool => String(tool.name).startsWith('shopify_'));
@@ -239,10 +262,13 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
         body: {
           data: {
             fulfillmentOrderHold: {
+              fulfillmentHold: {
+                id: 'gid://shopify/FulfillmentHold/9001',
+                reason: 'HIGH_RISK_OF_FRAUD',
+              },
               fulfillmentOrder: {
                 id: body.variables.id,
                 status: 'ON_HOLD',
-                fulfillmentHolds: [{ id: 'gid://shopify/FulfillmentHold/9001' }],
               },
               userErrors: [],
             },
@@ -251,6 +277,7 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
       };
     }
     if (q.includes('mutation FulfillmentOrderReleaseHold')) {
+      assert.deepEqual(body.variables.holdIds, ['gid://shopify/FulfillmentHold/9001']);
       return {
         body: {
           data: {
@@ -575,7 +602,7 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     ['shopify_remove_order_tags', { order_id: '5001', tags: ['old'] }],
     ['shopify_update_order_note', { order_id: '5001', note: 'Expedite shipping' }],
     ['shopify_hold_fulfillment_order', { fulfillment_order_id: '6001', reason: 'HIGH_RISK_OF_FRAUD', reason_notes: 'Check AVS' }],
-    ['shopify_release_fulfillment_order_hold', { fulfillment_order_id: '6001' }],
+    ['shopify_release_fulfillment_order_hold', { fulfillment_order_id: '6001', hold_id: 'gid://shopify/FulfillmentHold/9001' }],
     ['shopify_cancel_order', { order_id: '5001', reason: 'CUSTOMER', restock: true, notify_customer: false }],
     ['shopify_create_draft_order', { email: 'buyer@example.com', note: 'VIP replacement', tags: ['replacement'] }],
     ['shopify_send_order_invoice', { order_id: '5001', to: 'buyer@example.com', subject: 'Invoice', message: 'Please pay' }],
@@ -670,6 +697,8 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     order_id: '5001',
     transaction_id: '8102',
     status: 'success',
+    captured: true,
+    pending: false,
     amount: '199.95',
     currency: 'USD',
   });
@@ -787,11 +816,33 @@ test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Re
   const klaviyoStub = await startStubHttpServer(req => {
     assert.equal(req.headers.authorization, 'Klaviyo-API-Key pk_stub_123');
     assert.equal(req.headers.revision, '2024-10-15');
-    if (req.method === 'GET' && req.url.includes('filter=')) {
-      return { body: { data: [{ id: 'prof_email_1', attributes: { email: 'vip@example.com', subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } } }] } };
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    const hasSubscriptionsField = parsedUrl.searchParams.get('additional-fields[profile]') === 'subscriptions';
+    if (req.method === 'GET' && parsedUrl.searchParams.has('filter')) {
+      return {
+        body: {
+          data: [{
+            id: 'prof_email_1',
+            attributes: {
+              email: 'vip@example.com',
+              ...(hasSubscriptionsField ? { subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } } : {}),
+            },
+          }],
+        },
+      };
     }
     if (req.method === 'GET') {
-      return { body: { data: { id: 'prof_1', attributes: { email: 'p@example.com', subscribed: true } } } };
+      return {
+        body: {
+          data: {
+            id: 'prof_1',
+            attributes: {
+              email: 'p@example.com',
+              ...(hasSubscriptionsField ? { subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } } : {}),
+            },
+          },
+        },
+      };
     }
     return { status: 202, body: {} };
   });
@@ -889,7 +940,11 @@ test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Re
 
   const byEmail = await invoke('klaviyo_get_profile', { profile_id: 'vip@example.com' });
   assert.equal(byEmail.profile_id, 'prof_email_1');
-  await invoke('klaviyo_get_profile', { profile_id: 'prof_1' });
+  assert.equal(byEmail.subscribed, true);
+  assert.equal(byEmail.subscription_status, 'subscribed');
+  const byId = await invoke('klaviyo_get_profile', { profile_id: 'prof_1' });
+  assert.equal(byId.subscribed, true);
+  assert.equal(byId.subscription_status, 'subscribed');
   await invoke('klaviyo_track_event', { profile_id: 'vip@example.com', metric_name: 'VIP Order', event_id: 'evt_1' });
   await invoke('klaviyo_add_profile_to_list', { list_id: 'list_vip', profile_id: 'prof_1' });
 
@@ -1051,11 +1106,18 @@ test('pure demo mode (COMMERCE_MCP_DEMO_MODE=1 with no live credentials) returns
   const health = (await healthRes.json()) as Record<string, unknown>;
   assert.equal(health.mode, 'demo');
   assert.equal(health.demoMode, true);
+  assert.equal(health.availableToolCount, 60);
+  assert.equal(health.catalogToolCount, 60);
+  assert.equal(health.toolCount, 60);
+
+  const demoList = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'demo-list', method: 'tools/list' });
+  assert.equal((demoList.json.result.tools as unknown[]).length, 60);
 
   const demoCalls: Array<[string, Record<string, unknown>]> = [
     ['shopify_get_order', { order_id: '5678904821' }],
     ['shopify_add_order_tag', { order_id: '5678904821', tag: 'vip' }],
     ['shopify_hold_fulfillment_order', { fulfillment_order_id: '99004821', reason: 'OTHER' }],
+    ['shopify_release_fulfillment_order_hold', { fulfillment_order_id: '99004821', hold_id: 'gid://shopify/FulfillmentHold/demo_1' }],
     ['shopify_cancel_order', { order_id: '5678904821' }],
     ['shopify_get_customer', { customer_id: '88001234' }],
     ['shopify_get_product', { product_id: '77001001' }],
@@ -1136,6 +1198,18 @@ test('strict demo vs live mode separation: live Shopify credentials with inherit
   assert.equal(health.mode, 'live');
   assert.equal(health.demoMode, false);
   assert.deepEqual(health.configuredProviders, ['shopify']);
+  assert.equal((health.unconfiguredProviders as string[]).length, 11);
+  assert.equal((health.unconfiguredProviders as string[]).includes('slack'), true);
+  assert.equal(health.availableToolCount, 26);
+  assert.equal(health.catalogToolCount, 60);
+  assert.equal(health.toolCount, 26);
+
+  // Live mode with ONLY Shopify configured advertises ONLY the 26 Shopify tools on tools/list
+  const liveListed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'live-list', method: 'tools/list' });
+  const advertisedNames = (liveListed.json.result.tools as Array<{ name: string }>).map(tool => tool.name);
+  assert.equal(advertisedNames.length, 26);
+  assert.equal(advertisedNames.every(name => name.startsWith('shopify_')), true);
+  assert.equal(advertisedNames.includes('slack_post_message'), false);
 
   // Live Shopify succeeds against upstream with no simulated metadata
   const orderRes = await mcpRpc(started.url, token, {
@@ -1751,4 +1825,589 @@ test('new Shopify Admin 2026-10 mutations fail closed on userErrors at every ste
 
   failStage = 'publish';
   await expectGqlError('shopify_publish_product', { product_id: '778', publication_id: '1' }, /Publication denied/);
+});
+
+test('P0.4 safe fulfillment hold ownership: returns newly created fulfillmentHold.id, releases only specified holdIds, and fails closed without hold_id or release_all', async (t) => {
+  const existingFraudHold = 'gid://shopify/FulfillmentHold/1';
+  const newlyCreatedHold = 'gid://shopify/FulfillmentHold/2';
+  const releaseCalls: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  let holdQuerySawFulfillmentHoldField = false;
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    if (body.query.includes('mutation FulfillmentOrderHold')) {
+      holdQuerySawFulfillmentHoldField =
+        body.query.includes('fulfillmentHold { id reason }') &&
+        !body.query.includes('fulfillmentHolds');
+      return {
+        body: {
+          data: {
+            fulfillmentOrderHold: {
+              fulfillmentHold: { id: newlyCreatedHold, reason: 'AWAITING_PAYMENT' },
+              fulfillmentOrder: {
+                id: body.variables.id,
+                status: 'ON_HOLD',
+                fulfillmentHolds: [{ id: existingFraudHold }, { id: newlyCreatedHold }],
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (body.query.includes('mutation FulfillmentOrderReleaseHold')) {
+      releaseCalls.push(body);
+      return {
+        body: {
+          data: {
+            fulfillmentOrderReleaseHold: {
+              fulfillmentOrder: { id: body.variables.id, status: 'ON_HOLD' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected GraphQL query: ${body.query}`);
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p04-hold-ownership-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  // 1. Hold returns the newly created hold (2), NOT the pre-existing fraud hold (1)
+  const holdRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'hold-2',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_hold_fulfillment_order',
+      arguments: { fulfillment_order_id: '6001', reason: 'AWAITING_PAYMENT' },
+    },
+  });
+  assert.equal(holdRes.json.result.isError, false, JSON.stringify(holdRes.json.result));
+  assert.equal(holdQuerySawFulfillmentHoldField, true);
+  assert.equal(holdRes.json.result.structuredContent.hold_id, newlyCreatedHold);
+  assert.notEqual(holdRes.json.result.structuredContent.hold_id, existingFraudHold);
+
+  // 2. Calling release WITHOUT hold_id, hold_ids, or release_all: true FAILS CLOSED with HOLD_ID_REQUIRED
+  const missingHoldIdRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-missing',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001' },
+    },
+  });
+  assert.equal(missingHoldIdRes.json.result.isError, true);
+  assert.equal(JSON.parse(missingHoldIdRes.json.result.content[0].text).code, 'HOLD_ID_REQUIRED');
+  assert.equal(releaseCalls.length, 0, 'must not call Shopify when hold_id/hold_ids/release_all are omitted');
+
+  // 3. Releasing with release_all: false and no hold_id ALSO fails closed
+  const explicitFalseRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-false',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001', release_all: false },
+    },
+  });
+  assert.equal(explicitFalseRes.json.result.isError, true);
+  assert.equal(JSON.parse(explicitFalseRes.json.result.content[0].text).code, 'HOLD_ID_REQUIRED');
+  assert.equal(releaseCalls.length, 0);
+
+  // 4. Specifying BOTH hold_id and release_all: true fails closed with INVALID_ARGUMENTS
+  const ambiguousRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-ambiguous',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001', hold_id: newlyCreatedHold, release_all: true },
+    },
+  });
+  assert.equal(ambiguousRes.json.result.isError, true);
+  assert.equal(JSON.parse(ambiguousRes.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+  assert.equal(releaseCalls.length, 0);
+
+  // 5. Releasing with hold_id passes exact holdIds: ["gid://shopify/FulfillmentHold/2"] so hold 1 stays untouched
+  const targetedRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-targeted',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001', hold_id: newlyCreatedHold },
+    },
+  });
+  assert.equal(targetedRes.json.result.isError, false, JSON.stringify(targetedRes.json.result));
+  assert.deepEqual(releaseCalls[0]!.variables, {
+    id: 'gid://shopify/FulfillmentOrder/6001',
+    holdIds: [newlyCreatedHold],
+  });
+  assert.deepEqual(targetedRes.json.result.structuredContent, {
+    fulfillment_order_id: '6001',
+    released: true,
+    released_hold_ids: [newlyCreatedHold],
+    released_all: false,
+  });
+
+  // 6. Releasing with hold_ids normalizes raw IDs + GIDs into holdIds
+  const multiRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-multi',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001', hold_ids: ['2', 'gid://shopify/FulfillmentHold/3'] },
+    },
+  });
+  assert.equal(multiRes.json.result.isError, false);
+  assert.deepEqual(releaseCalls[1]!.variables, {
+    id: 'gid://shopify/FulfillmentOrder/6001',
+    holdIds: ['gid://shopify/FulfillmentHold/2', 'gid://shopify/FulfillmentHold/3'],
+  });
+
+  // 7. Releasing with explicit release_all: true omits holdIds completely
+  const releaseAllRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'release-all',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_release_fulfillment_order_hold',
+      arguments: { fulfillment_order_id: '6001', release_all: true },
+    },
+  });
+  assert.equal(releaseAllRes.json.result.isError, false);
+  assert.deepEqual(releaseCalls[2]!.variables, {
+    id: 'gid://shopify/FulfillmentOrder/6001',
+  });
+  assert.equal(releaseCalls[2]!.query.includes('holdIds'), false);
+  assert.deepEqual(releaseAllRes.json.result.structuredContent, {
+    fulfillment_order_id: '6001',
+    released: true,
+    released_all: true,
+  });
+});
+
+test('P0.5 fail-closed Shopify mutation outcomes: capture failure throws SHOPIFY_PAYMENT_FAILED, pending returns pending:true/captured:false, and null mutation payloads throw SHOPIFY_MUTATION_EMPTY_PAYLOAD', async (t) => {
+  let captureStatus: 'FAILURE' | 'ERROR' | 'PENDING' | 'NULL_TX' = 'FAILURE';
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('mutation OrderCapture')) {
+      if (captureStatus === 'NULL_TX') {
+        return { body: { data: { orderCapture: { transaction: null, userErrors: [] } } } };
+      }
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: 'gid://shopify/OrderTransaction/9100',
+                status: captureStatus,
+                errorCode: captureStatus === 'FAILURE' ? 'CARD_DECLINED' : null,
+                amountSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    // Every other mutation returns null for its top-level payload field (e.g. tagsAdd: null)
+    return {
+      body: {
+        data: {
+          tagsAdd: null,
+          tagsRemove: null,
+          orderUpdate: null,
+          metafieldsSet: null,
+          orderClose: null,
+          publishableUnpublish: null,
+          publishablePublish: null,
+          productUpdate: null,
+          draftOrderCreate: null,
+          orderInvoiceSend: null,
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p05-fail-closed-mutations-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  // 1. shopify_capture_payment throws SHOPIFY_PAYMENT_FAILED on FAILURE, ERROR, and null transaction
+  for (const statusCase of ['FAILURE', 'ERROR', 'NULL_TX'] as const) {
+    captureStatus = statusCase;
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `cap-${statusCase}`,
+      method: 'tools/call',
+      params: {
+        name: 'shopify_capture_payment',
+        arguments: { order_id: '5001', parent_transaction_id: '8101', amount: '199.95', currency: 'USD' },
+      },
+    });
+    assert.equal(res.json.result.isError, true, `expected capture ${statusCase} to fail closed`);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'SHOPIFY_PAYMENT_FAILED', statusCase);
+    assert.equal(err.provider, 'shopify');
+  }
+
+  // 2. shopify_capture_payment with status: PENDING returns honest pending: true, captured: false
+  captureStatus = 'PENDING';
+  const pendingRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-pending',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: { order_id: '5001', parent_transaction_id: '8101', amount: '199.95', currency: 'USD' },
+    },
+  });
+  assert.equal(pendingRes.json.result.isError, false, JSON.stringify(pendingRes.json.result));
+  assert.deepEqual(pendingRes.json.result.structuredContent, {
+    order_id: '5001',
+    transaction_id: '9100',
+    status: 'pending',
+    captured: false,
+    pending: true,
+    amount: '199.95',
+    currency: 'USD',
+  });
+  assert.equal(
+    matchesJsonSchema(pendingRes.json.result.structuredContent, top25ByName.get('shopify_capture_payment')!.outputSchema as JsonSchema),
+    true,
+  );
+
+  // 3. All Shopify mutation handlers fail closed with SHOPIFY_MUTATION_EMPTY_PAYLOAD when payload is null
+  const nullPayloadMutations: Array<[string, Record<string, unknown>]> = [
+    ['shopify_add_order_tag', { order_id: '5001', tag: 'vip' }],
+    ['shopify_remove_order_tags', { order_id: '5001', tags: ['vip'] }],
+    ['shopify_update_order_note', { order_id: '5001', note: 'hello' }],
+    ['shopify_add_customer_tags', { customer_id: '801', tags: ['vip'] }],
+    ['shopify_remove_customer_tags', { customer_id: '801', tags: ['vip'] }],
+    ['shopify_add_product_tags', { product_id: '901', tags: ['sale'] }],
+    ['shopify_remove_product_tags', { product_id: '901', tags: ['sale'] }],
+    ['shopify_set_metafield', { owner_id: 'gid://shopify/Order/5001', namespace: 'custom', key: 'k', type: 'single_line_text_field', value: 'v' }],
+    ['shopify_archive_order', { order_id: '5001' }],
+    ['shopify_hide_product', { product_id: '901' }],
+    ['shopify_hide_product', { product_id: '901', publication_id: '1' }],
+    ['shopify_publish_product', { product_id: '901' }],
+    ['shopify_publish_product', { product_id: '901', publication_id: '1' }],
+    ['shopify_create_draft_order', { email: 'buyer@example.com' }],
+    ['shopify_send_order_invoice', { order_id: '5001' }],
+  ];
+  for (const [name, args] of nullPayloadMutations) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `null-${name}`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.json.result.isError, true, `${name} must fail closed on null GraphQL payload`);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'SHOPIFY_MUTATION_EMPTY_PAYLOAD', name);
+    assert.equal(err.provider, 'shopify');
+  }
+});
+
+test('P0.6 Shopify 2026 OAuth client-credentials token manager: initial exchange, cached & concurrent reuse, proactive 5-minute buffer refresh, and single 401 retry', async (t) => {
+  let tokenIssueCount = 0;
+  let activeToken = '';
+  let forceNextGraphql401 = false;
+  let alwaysGraphql401 = false;
+  let failTokenExchange = false;
+  let fakeNowMs = 1_770_000_000_000;
+
+  const shopifyStub = await startStubHttpServer(req => {
+    if (req.url === '/admin/oauth/access_token') {
+      assert.equal(req.method, 'POST');
+      assert.match(String(req.headers['content-type']), /^application\/x-www-form-urlencoded/);
+      const form = new URLSearchParams(req.body);
+      assert.equal(form.get('grant_type'), 'client_credentials');
+      assert.equal(form.get('client_id'), 'shp_client_id_2026');
+      assert.equal(form.get('client_secret'), 'shpss_super_secret_never_leak');
+      if (failTokenExchange) {
+        return { status: 401, body: { error: 'invalid_client' } };
+      }
+      tokenIssueCount += 1;
+      activeToken = `shpat_oauth_issued_${tokenIssueCount}`;
+      return {
+        body: {
+          access_token: activeToken,
+          scope: 'read_orders,write_orders',
+          expires_in: 86_399,
+        },
+      };
+    }
+    if (req.url === '/admin/api/2026-10/graphql.json') {
+      const provided = String(req.headers['x-shopify-access-token'] ?? '');
+      if (alwaysGraphql401) {
+        return { status: 401, body: { errors: 'Invalid API key or access token' } };
+      }
+      if (forceNextGraphql401) {
+        forceNextGraphql401 = false;
+        return { status: 401, body: { errors: 'Token revoked' } };
+      }
+      if (provided !== activeToken) {
+        return { status: 401, body: { errors: 'Expired token' } };
+      }
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/5001',
+              name: '#5001',
+              email: 'oauth@shop.test',
+              note: null,
+              tags: ['oauth2026'],
+              displayFulfillmentStatus: 'UNFULFILLED',
+              displayFinancialStatus: 'PAID',
+              currentTotalPriceSet: { shopMoney: { amount: '120.00', currencyCode: 'USD' } },
+              customer: { id: 'gid://shopify/Customer/801' },
+              fulfillmentOrders: { nodes: [] },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected Shopify URL: ${req.url}`);
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p06-shopify-oauth-token-0123456789';
+  const baseCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'oauth-shop.myshopify.com',
+    SHOPIFY_CLIENT_ID: 'shp_client_id_2026',
+    SHOPIFY_CLIENT_SECRET: 'shpss_super_secret_never_leak',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  assert.ok(baseCfg.providers.shopify);
+  assert.equal(baseCfg.providers.shopify.accessToken, undefined);
+  assert.equal(baseCfg.providers.shopify.clientId, 'shp_client_id_2026');
+  assert.equal(baseCfg.providers.shopify.clientSecret, 'shpss_super_secret_never_leak');
+
+  const started = await startCommerceMcpServer({
+    ...baseCfg,
+    providers: {
+      ...baseCfg.providers,
+      shopify: {
+        ...baseCfg.providers.shopify,
+        nowMs: () => fakeNowMs,
+      },
+    },
+  });
+  t.after(() => started.close());
+
+  // 1. Concurrent initial calls deduplicate onto a single token exchange
+  const [c1, c2] = await Promise.all([
+    mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'c1', method: 'tools/call', params: { name: 'shopify_get_order', arguments: { order_id: '5001' } } }),
+    mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'c2', method: 'tools/call', params: { name: 'shopify_get_order', arguments: { order_id: '5001' } } }),
+  ]);
+  assert.equal(c1.json.result.isError, false, JSON.stringify(c1.json.result));
+  assert.equal(c2.json.result.isError, false, JSON.stringify(c2.json.result));
+  assert.equal(tokenIssueCount, 1);
+
+  // 2. Subsequent call before refresh buffer (23h 50m later) reuses cached token
+  fakeNowMs += (86_399 - 600) * 1000;
+  const cachedRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cached',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(cachedRes.json.result.isError, false);
+  assert.equal(tokenIssueCount, 1, 'must reuse cached token before 5-minute refresh buffer');
+
+  // 3. Advancing past the 5-minute buffer triggers proactive refresh BEFORE calling GraphQL
+  fakeNowMs += 301 * 1000;
+  const refreshedRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'proactive-refresh',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(refreshedRes.json.result.isError, false);
+  assert.equal(tokenIssueCount, 2, 'must proactively refresh token within 5-minute buffer');
+
+  // 4. 401 Unauthorized on GraphQL triggers forced refresh + single automatic retry
+  forceNextGraphql401 = true;
+  const retryRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'retry-401',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(retryRes.json.result.isError, false, JSON.stringify(retryRes.json.result));
+  assert.equal(tokenIssueCount, 3, '401 must trigger single forced token refresh');
+
+  // 5. Persistent 401 fails closed after a single retry (never infinite loop)
+  alwaysGraphql401 = true;
+  const persistent401 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'persistent-401',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(persistent401.json.result.isError, true);
+  assert.equal(tokenIssueCount, 4, 'persistent 401 must refresh at most once per request');
+  const persistentErr = JSON.parse(persistent401.json.result.content[0].text) as { code: string; status: number; message: string };
+  assert.equal(persistentErr.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(persistentErr.status, 401);
+  assert.equal(persistentErr.message.includes('shpss_super_secret_never_leak'), false);
+  assert.equal(persistentErr.message.includes('shpat_oauth_issued_'), false);
+
+  // 6. Token exchange failure never leaks client secret
+  alwaysGraphql401 = false;
+  failTokenExchange = true;
+  fakeNowMs += 86_400 * 1000;
+  const failedExchange = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'failed-exchange',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(failedExchange.json.result.isError, true);
+  const exchangeErrText = failedExchange.json.result.content[0].text as string;
+  assert.equal(exchangeErrText.includes('shpss_super_secret_never_leak'), false);
+});
+
+test('§5.5 klaviyo_get_profile requests additional-fields[profile]=subscriptions and returns subscribed:null + subscription_status:unknown when subscriptions are absent', async (t) => {
+  const seenUrls: string[] = [];
+  const klaviyoStub = await startStubHttpServer(req => {
+    seenUrls.push(req.url);
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    const requestedSubs = parsedUrl.searchParams.get('additional-fields[profile]') === 'subscriptions';
+    if (parsedUrl.pathname === '/api/profiles/prof_subscribed/') {
+      return {
+        body: {
+          data: {
+            id: 'prof_subscribed',
+            attributes: {
+              email: 'sub@example.com',
+              ...(requestedSubs ? { subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } } } : {}),
+            },
+          },
+        },
+      };
+    }
+    if (parsedUrl.pathname === '/api/profiles/prof_unsubscribed/') {
+      return {
+        body: {
+          data: {
+            id: 'prof_unsubscribed',
+            attributes: {
+              email: 'unsub@example.com',
+              ...(requestedSubs ? { subscriptions: { email: { marketing: { consent: 'UNSUBSCRIBED' } } } } : {}),
+            },
+          },
+        },
+      };
+    }
+    if (parsedUrl.pathname === '/api/profiles/prof_omitted/') {
+      // Upstream omitted attributes.subscriptions completely
+      return {
+        body: {
+          data: {
+            id: 'prof_omitted',
+            attributes: { email: 'unknown@example.com' },
+          },
+        },
+      };
+    }
+    return { status: 404, body: { errors: [{ detail: 'Not found' }] } };
+  });
+  t.after(() => klaviyoStub.close());
+
+  const token = 'klaviyo-subs-test-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    KLAVIYO_API_KEY: 'pk_subs_test',
+    KLAVIYO_API_BASE_URL: klaviyoStub.url,
+  }));
+  t.after(() => started.close());
+
+  const schema = top25ByName.get('klaviyo_get_profile')!.outputSchema as JsonSchema;
+
+  const subRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'k-sub',
+    method: 'tools/call',
+    params: { name: 'klaviyo_get_profile', arguments: { profile_id: 'prof_subscribed' } },
+  });
+  assert.equal(subRes.json.result.isError, false);
+  assert.deepEqual(subRes.json.result.structuredContent, {
+    profile_id: 'prof_subscribed',
+    email: 'sub@example.com',
+    subscribed: true,
+    subscription_status: 'subscribed',
+  });
+  assert.equal(matchesJsonSchema(subRes.json.result.structuredContent, schema), true);
+
+  const unsubRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'k-unsub',
+    method: 'tools/call',
+    params: { name: 'klaviyo_get_profile', arguments: { profile_id: 'prof_unsubscribed' } },
+  });
+  assert.equal(unsubRes.json.result.isError, false);
+  assert.deepEqual(unsubRes.json.result.structuredContent, {
+    profile_id: 'prof_unsubscribed',
+    email: 'unsub@example.com',
+    subscribed: false,
+    subscription_status: 'unsubscribed',
+  });
+  assert.equal(matchesJsonSchema(unsubRes.json.result.structuredContent, schema), true);
+
+  const omittedRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'k-omitted',
+    method: 'tools/call',
+    params: { name: 'klaviyo_get_profile', arguments: { profile_id: 'prof_omitted' } },
+  });
+  assert.equal(omittedRes.json.result.isError, false);
+  assert.deepEqual(omittedRes.json.result.structuredContent, {
+    profile_id: 'prof_omitted',
+    email: 'unknown@example.com',
+    subscribed: null,
+    subscription_status: 'unknown',
+  });
+  assert.equal(matchesJsonSchema(omittedRes.json.result.structuredContent, schema), true);
+
+  assert.equal(seenUrls.length, 3);
+  for (const rawUrl of seenUrls) {
+    assert.equal(
+      new URL(rawUrl, 'http://localhost').searchParams.get('additional-fields[profile]'),
+      'subscriptions',
+      `expected additional-fields[profile]=subscriptions in ${rawUrl}`,
+    );
+  }
 });

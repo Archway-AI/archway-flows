@@ -110,7 +110,7 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
 
       const pathname = parsedUrl.pathname;
 
-      if (pathname === '/healthz' && req.method === 'GET' && !parsedUrl.search) {
+      if ((pathname === '/healthz' || pathname === '/health') && req.method === 'GET' && !parsedUrl.search) {
         sendJson(
           res,
           200,
@@ -121,7 +121,10 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
             mode,
             demoMode: mode === 'demo',
             configuredProviders: [...registry.configuredProviders],
-            toolCount: registry.tools.size,
+            unconfiguredProviders: [...registry.unconfiguredProviders],
+            availableToolCount: registry.availableToolCount,
+            catalogToolCount: registry.catalogToolCount,
+            toolCount: registry.availableToolCount,
           },
           modeHeader,
         );
@@ -293,6 +296,7 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
           _meta: {
             digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
             connectorDigest: computeConnectorDigest(list.map(item => item.descriptor)),
+            ...(mode === 'demo' ? { simulated: true, mode: 'demo' } : {}),
           },
         });
         return;
