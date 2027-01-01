@@ -23,19 +23,21 @@ pnpm install && pnpm build
 
 ### How to invoke `archway-flows`
 
-From a fresh repo checkout (guaranteed to work right after `pnpm install && pnpm build`, without depending on a global `PATH` or root `.bin` shim):
+From a fresh repo checkout, run from the **repository root** right after `pnpm install && pnpm build` (so relative paths like `examples/standalone/...` and `./vault.enc.json` always resolve from the repo root):
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows --version
+pnpm run flows --version
+# or directly (zero pnpm header — ideal for piping JSON to jq):
+node packages/cli/dist/index.js --version
 ```
 
-If you installed the CLI globally (`npm install -g @archwayai/flows-cli`), replace `pnpm --filter @archwayai/flows-cli exec archway-flows` with `archway-flows` in any command below:
+If you linked or installed the CLI globally (`cd packages/cli && npm link`, or `npm install -g @archwayai/flows-cli`), replace `node packages/cli/dist/index.js` (or `pnpm run flows`) with `archway-flows` in any command below:
 
 ```sh
 archway-flows --version
 ```
 
-Every command in this guide uses the repo-local `pnpm --filter @archwayai/flows-cli exec archway-flows ...` form so you can copy-paste directly from a fresh checkout.
+Every command in this guide uses `node packages/cli/dist/index.js ...` from the repository root (`pnpm run flows ...` works identically as a convenience alias) so you can copy-paste directly from a fresh checkout and pipe JSON output cleanly.
 
 ---
 
@@ -124,14 +126,14 @@ JSON
 
 > **Alternative for agencies / external client stores (OAuth offline tokens):** If the store is outside your Shopify organization (or already uses an offline OAuth Admin API token `shpat_...`), seal `"SHOPIFY_ACCESS_TOKEN": "shpat_..."` (plus an optional `"secrets"` entry for `"connect:store-primary/shopify.access_token"` scoped to `"allowedHosts": ["my-dev-store.myshopify.com"]`) instead of `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`.
 
-3. Seal the JSON into a mode-`0600` AES-256-GCM vault (`./vault.enc.json`, AAD `archway.commerce-mcp.credentials.v1`), verify it without printing plaintext, and delete the temporary plaintext file immediately:
+3. From the **repository root**, seal the JSON into a mode-`0600` AES-256-GCM vault (`./vault.enc.json`, AAD `archway.commerce-mcp.credentials.v1`), verify it without printing plaintext, and delete the temporary plaintext file immediately. Running `node packages/commerce-mcp/dist/seal-cli.js` from the repository root writes `./vault.enc.json` directly into the exact directory mounted by `compose.override.yml` below:
 
 ```sh
-pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials -- \
+node packages/commerce-mcp/dist/seal-cli.js \
   --in /tmp/commerce-creds.json \
   --out ./vault.enc.json
 
-pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials -- \
+node packages/commerce-mcp/dist/seal-cli.js \
   --verify ./vault.enc.json
 
 rm -f /tmp/commerce-creds.json
@@ -176,11 +178,11 @@ docker compose --env-file .env -f compose.quickstart.yml -f compose.override.yml
 curl -fsS http://127.0.0.1:4105/healthz
 ```
 
-Confirm Flows API can discover all 60 live pinned tools (26 Shopify Admin `2026-10` + 34 across 11 ecosystem providers) and their SHA-256 schema hashes:
+Confirm Flows API discovers the **26 live Shopify Admin `2026-10` tools** and their SHA-256 schema hashes. In `COMMERCE_MCP_MODE=live`, `commerce-mcp` **only advertises configured providers** — with a Shopify-only vault you will see 26 live Shopify tools rather than all 60 built-in tools across 12 providers (additional ecosystem providers appear automatically once you seal their credentials into `./vault.enc.json`; all 60 built-in tools are advertised when all 12 providers are configured or in `demo` mode):
 
 ```sh
 set -a && . ./.env && set +a
-pnpm --filter @archwayai/flows-cli exec archway-flows discover-tools store-primary \
+node packages/cli/dist/index.js discover-tools store-primary \
   --refresh \
   --api http://127.0.0.1:4101 \
   --token "$ARCHWAY_FLOWS_TOKEN"
@@ -217,30 +219,38 @@ docker compose --env-file .env -f compose.quickstart.yml -f compose.override.yml
 Run both checks locally — `examples/standalone/shopify-webhook-vip-order-tag.flow.json` ships with built-in `pinData` for a `$610.00` `orders/paid` order and makes zero external API calls:
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows validate \
+node packages/cli/dist/index.js validate \
   examples/standalone/shopify-webhook-vip-order-tag.flow.json
 
-pnpm --filter @archwayai/flows-cli exec archway-flows test \
+node packages/cli/dist/index.js test \
   examples/standalone/shopify-webhook-vip-order-tag.flow.json \
   --dry-run
 ```
 
-Confirm `"ok": true`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch.
+Confirm `"ok": true`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch. To dry-run with a custom order payload instead of static step `pinData` (for example, a `$10.00` order with a 64-bit Shopify ID preserved losslessly), pass `--input` with `--ignore-pins`:
+
+```sh
+node packages/cli/dist/index.js test \
+  examples/standalone/shopify-webhook-vip-order-tag.flow.json \
+  --input '{"payload":{"id":9007199254740993,"total_price":"10.00"}}' \
+  --ignore-pins \
+  --dry-run
+```
 
 ### 3. Plan, apply live, and mint the HMAC-bound webhook ingress token
 
 ```sh
 set -a && . ./.env && set +a
 
-pnpm --filter @archwayai/flows-cli exec archway-flows plan \
+node packages/cli/dist/index.js plan \
   examples/standalone/shopify-webhook-vip-order-tag.flow.json \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 
-pnpm --filter @archwayai/flows-cli exec archway-flows apply \
+node packages/cli/dist/index.js apply \
   examples/standalone/shopify-webhook-vip-order-tag.flow.json \
   --live --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 
-pnpm --filter @archwayai/flows-cli exec archway-flows mint-token shopify-webhook-vip-order-tag \
+node packages/cli/dist/index.js mint-token shopify-webhook-vip-order-tag \
   --kind webhook \
   --secret-ref env:ARCHWAY_FLOWS_WH_SHOPIFY \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
@@ -324,11 +334,11 @@ When `trigger.provider` is `"shopify"`, `flows-api` validates `X-Shopify-Hmac-Sh
 
 ```sh
 set -a && . ./.env && set +a
-pnpm --filter @archwayai/flows-cli exec archway-flows runs \
+node packages/cli/dist/index.js runs \
   --flow shopify-webhook-vip-order-tag --limit 5 \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 
-pnpm --filter @archwayai/flows-cli exec archway-flows watch <run-id> \
+node packages/cli/dist/index.js watch <run-id> \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 ```
 
@@ -345,7 +355,7 @@ Once your first live Shopify workflow is verified, import any existing Shopify F
 In Shopify Flow, open any workflow and choose **More actions -> Export -> Download `.flow`**. Convert it with `import-shopify-flow` (or upload it in Flows Studio via **Import -> Shopify Flow (.flow)**):
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows import-shopify-flow high-value-order-followup.flow \
+node packages/cli/dist/index.js import-shopify-flow high-value-order-followup.flow \
   --slug high-value-order-followup \
   --profile store-primary \
   --timezone America/New_York \
@@ -359,7 +369,7 @@ If you want to pin tool `schemaHash` values directly against your live `commerce
 Run the importer with `--json` (without `--out`) to review the full Migration Assessment report before deploying:
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows import-shopify-flow high-value-order-followup.flow \
+node packages/cli/dist/index.js import-shopify-flow high-value-order-followup.flow \
   --slug high-value-order-followup \
   --profile store-primary \
   --json
@@ -400,9 +410,9 @@ cat > sample-order-paid.json <<'JSON'
 }
 JSON
 
-pnpm --filter @archwayai/flows-cli exec archway-flows validate high-value-order-followup.flow.json
-pnpm --filter @archwayai/flows-cli exec archway-flows test high-value-order-followup.flow.json \
-  --trigger sample-order-paid.json \
+node packages/cli/dist/index.js validate high-value-order-followup.flow.json
+node packages/cli/dist/index.js test high-value-order-followup.flow.json \
+  --input sample-order-paid.json \
   --dry-run
 ```
 
@@ -440,7 +450,7 @@ Unlike an in-memory scheduler, `flows-worker` delegates every `wait` timer to Te
 1. **Trigger a run that enters a `wait` step.** Use your imported 48-hour (`durationSec: 172800`) workflow — or temporarily test a copy with `durationSec: 90` first if you want to watch the timer complete in real time, then repeat with `172800`.
 2. **Confirm the run is durably waiting.**
    - Open Temporal UI at `http://127.0.0.1:8233`, click the running workflow (`org_demo:<slug>:webhook:...`), and confirm `TimerStarted` is recorded in its event history.
-   - Confirm `pnpm --filter @archwayai/flows-cli exec archway-flows runs --flow <slug> --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"` reports the run in `waiting` state and records its pinned `flow_version_id`.
+   - Confirm `node packages/cli/dist/index.js runs --flow <slug> --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"` reports the run in `waiting` state and records its pinned `flow_version_id`.
 3. **Hard-restart `flows-worker` mid-wait:**
    - Docker quickstart:
      ```sh
@@ -477,11 +487,11 @@ When `ACTION_LEDGER_URL` is empty and `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, `f
 
 ```sh
 set -a && . ./.env && set +a
-pnpm --filter @archwayai/flows-cli exec archway-flows apply \
+node packages/cli/dist/index.js apply \
   examples/standalone/shopify-webhook-high-value-hold-slack.flow.json \
   --live --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 
-pnpm --filter @archwayai/flows-cli exec archway-flows mint-token shopify-webhook-high-value-hold-slack \
+node packages/cli/dist/index.js mint-token shopify-webhook-high-value-hold-slack \
   --kind webhook \
   --secret-ref env:ARCHWAY_FLOWS_WH_SHOPIFY \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
@@ -492,7 +502,7 @@ pnpm --filter @archwayai/flows-cli exec archway-flows mint-token shopify-webhook
 3. **List runs waiting for approval** via the CLI or Flows Studio (`http://127.0.0.1:4102`):
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows approvals \
+node packages/cli/dist/index.js approvals \
   --flow shopify-webhook-high-value-hold-slack \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 ```

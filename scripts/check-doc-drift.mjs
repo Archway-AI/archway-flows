@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +39,16 @@ const GLOBAL_FORBIDDEN_RULES = [
     id: 'nonexistent-vault-key-env',
     pattern: /\bCOMMERCE_MCP_VAULT_KEY\b/,
     message: 'Nonexistent env var COMMERCE_MCP_VAULT_KEY; commerce-mcp reads COMMERCE_MCP_MASTER_KEY.',
+  },
+  {
+    id: 'broken-filter-exec-cli',
+    pattern: /pnpm\s+--filter\s+@archwayai\/flows-cli\s+exec\s+archway-flows/,
+    message: 'Broken CLI command ("pnpm --filter @archwayai/flows-cli exec archway-flows" fails with command not found and shifts CWD); use "node packages/cli/dist/index.js ..." or "pnpm run flows ..." from the repository root.',
+  },
+  {
+    id: 'premature-production-ready',
+    pattern: /production-ready\s+out\s+of\s+the\s+box/i,
+    message: 'Avoid premature "production-ready out of the box" wording; use Developer preview / Workflow-tested in CI framing and advise verifying on a Shopify Partners dev store.',
   },
 ];
 
@@ -111,8 +122,20 @@ export function checkDocDrift(root = ROOT) {
     if (!quickstart.includes('compose.override.yml') || !quickstart.includes('COMMERCE_MCP_CREDENTIALS_FILE') || !quickstart.includes('COMMERCE_MCP_MASTER_KEY')) {
       errors.push('[quickstart-vault-mount] docs/SHOPIFY-QUICKSTART.md: must show compose.override.yml vault mount with COMMERCE_MCP_CREDENTIALS_FILE and COMMERCE_MCP_MASTER_KEY.');
     }
-    if (!quickstart.includes('pnpm --filter @archwayai/flows-cli exec archway-flows')) {
-      errors.push('[quickstart-cli-invocation] docs/SHOPIFY-QUICKSTART.md: must include repo-local pnpm --filter @archwayai/flows-cli exec archway-flows invocations.');
+    if (!quickstart.includes('node packages/cli/dist/index.js') && !quickstart.includes('pnpm run flows')) {
+      errors.push('[quickstart-cli-invocation] docs/SHOPIFY-QUICKSTART.md: must include working repo-root CLI invocations ("node packages/cli/dist/index.js ..." or "pnpm run flows ...").');
+    }
+    if (/pnpm\s+--filter\s+@archwayai\/flows-commerce-mcp\s+run\s+seal-credentials[\s\S]{0,160}--out\s+\.\/vault\.enc\.json/.test(quickstart)) {
+      errors.push('[quickstart-seal-cwd] docs/SHOPIFY-QUICKSTART.md: do not use "pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials" with relative "./vault.enc.json" (changes CWD to packages/commerce-mcp); use "node packages/commerce-mcp/dist/seal-cli.js --in ... --out ./vault.enc.json" from the repository root.');
+    }
+    if (!quickstart.includes('node packages/commerce-mcp/dist/seal-cli.js')) {
+      errors.push('[quickstart-seal-cli-path] docs/SHOPIFY-QUICKSTART.md: must invoke "node packages/commerce-mcp/dist/seal-cli.js" from the repository root so ./vault.enc.json is written where compose.override.yml mounts it.');
+    }
+    if (/discover\s+all\s+60\s+live|all\s+60\s+live\s+pinned\s+tools/i.test(quickstart)) {
+      errors.push('[quickstart-all-60-live-tools] docs/SHOPIFY-QUICKSTART.md: a Shopify-only live vault advertises 26 live Shopify tools, NOT all 60 tools across 12 providers (live mode only advertises configured providers).');
+    }
+    if (!/26\s+live\s+Shopify/i.test(quickstart) || !/only\s+advertises\s+configured\s+providers/i.test(quickstart)) {
+      errors.push('[quickstart-26-live-shopify-tools] docs/SHOPIFY-QUICKSTART.md: must explicitly explain that a Shopify-only live vault advertises 26 live Shopify tools because live mode only advertises configured providers.');
     }
     if (!/same\s+Shopify\s+organization|same-organization/i.test(quickstart)) {
       errors.push('[quickstart-org-ownership] docs/SHOPIFY-QUICKSTART.md: must document the 2026 Shopify Client Credentials Grant org-ownership constraint.');
@@ -175,6 +198,48 @@ export function checkDocDrift(root = ROOT) {
     }
     if (!/Action\s+Ledger[\s\S]{0,60}\boptional\b/i.test(estateCompat)) {
       errors.push('[estate-ledger-optional] docs/ESTATE-COMPATIBILITY.md: must state that external Action Ledger is optional for standalone deployments.');
+    }
+  }
+
+  // Executable CLI and root script checks (work both standalone on origin/main and merged with PR #91)
+  const rootPkgPath = path.join(root, 'package.json');
+  if (existsSync(rootPkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(rootPkgPath, 'utf8'));
+      if (pkg?.scripts?.flows !== 'node packages/cli/dist/index.js') {
+        errors.push('[root-flows-script] package.json: must define scripts.flows = "node packages/cli/dist/index.js".');
+      }
+    } catch (err) {
+      errors.push(`[root-flows-script] package.json: failed to parse (${err instanceof Error ? err.message : String(err)}).`);
+    }
+  }
+
+  const cliDistPath = path.join(root, 'packages/cli/dist/index.js');
+  if (existsSync(cliDistPath)) {
+    try {
+      const out = execFileSync(process.execPath, [cliDistPath, '--version'], {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (!/^\d+\.\d+\.\d+/.test(out)) {
+        errors.push(`[cli-exec-version] node packages/cli/dist/index.js --version returned unexpected output "${out}".`);
+      }
+    } catch (err) {
+      errors.push(`[cli-exec-version] node packages/cli/dist/index.js --version failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const sealDistPath = path.join(root, 'packages/commerce-mcp/dist/seal-cli.js');
+  if (existsSync(sealDistPath)) {
+    try {
+      execFileSync(process.execPath, [sealDistPath, '--help'], {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      errors.push(`[seal-cli-exec-help] node packages/commerce-mcp/dist/seal-cli.js --help failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

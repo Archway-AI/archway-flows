@@ -13,15 +13,16 @@ pnpm demo
 
 The demo imports a sample n8n workflow (alongside a Shopify Flow export), validates both in TypeScript and the compiled Rust WASM kernel, checks for raw secrets, and runs a deterministic dry-run with zero external writes.
 
-To convert your own workflow, export it from n8n as JSON and convert it with the CLI, the MCP control plane, or Flows Studio. From a fresh repo checkout, run via `pnpm --filter @archwayai/flows-cli exec archway-flows` (or `archway-flows` directly if installed globally via `npm install -g @archwayai/flows-cli`):
+To convert your own workflow, export it from n8n as JSON and convert it with the CLI, the MCP control plane, or Flows Studio. From a fresh repo checkout, run from the repository root via `node packages/cli/dist/index.js` or `pnpm run flows` (or `archway-flows` directly after `npm link` / `npm install -g @archwayai/flows-cli`):
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows import-n8n workflow.n8n.json \
+node packages/cli/dist/index.js import-n8n workflow.n8n.json \
   --slug stripe-payment-alert \
   --profile billing \
   --out stripe-payment-alert.flow.json
 
-# Or with a global install:
+# Or via the root workspace script / global install:
+# pnpm run flows import-n8n workflow.n8n.json --slug stripe-payment-alert --profile billing --out stripe-payment-alert.flow.json
 # archway-flows import-n8n workflow.n8n.json --slug stripe-payment-alert --profile billing --out stripe-payment-alert.flow.json
 ```
 
@@ -127,7 +128,7 @@ Instead of silently dropping incompatible n8n constructs or forwarding mismatche
 
 ## Step-by-step migration checklist
 
-1. Run `pnpm --filter @archwayai/flows-cli exec archway-flows import-n8n <workflow.json> --out <flow.json>` (or `archway-flows import-n8n ...` if installed globally, or upload the file in Flows Studio) to convert triggers, expressions, and nodes and inspect `report.warnings` and `migrationAssessment`.
+1. Run `node packages/cli/dist/index.js import-n8n <workflow.json> --out <flow.json>` (or `pnpm run flows import-n8n ...`, global `archway-flows import-n8n ...`, or upload the file in Flows Studio) to convert triggers, expressions, and nodes and inspect `report.warnings` and `migrationAssessment`.
 2. Resolve every flagged migration hazard before activation: fix any `N8N_UNKNOWN_OUTPUT_FIELD` downstream field references, inspect any `N8N_PARAMETER_DROPPED` pagination or filter parameters, and wrap any `N8N_COLLECTION_CARDINALITY_MISMATCH` / `N8N_SPLIT_OUT_IMPLICIT_FANOUT` steps in explicit `for_each` or `aggregate` nodes.
 3. Map SaaS app actions to MCP tools from the bundled 60-tool `packages/commerce-mcp` sidecar (12 commerce providers: Shopify 26 + 34 across 11 ecosystem providers; override bundled descriptors via `--descriptors <path>`), a custom OpenAPI 3.x pack generated with `archway-flows import-openapi <spec.yaml>`, or Archway Connect (`archway-flows discover-tools <profile>` or `tools/list` returns each tool's pinned `schemaHash`).
 4. Keep pure JavaScript or TypeScript logic inside inline `code` nodes (QuickJS-NG + OXC), and split any n8n Code node that makes HTTP calls into a pure `code` or `transform` step plus an explicit `http_request` or `connect_tool` step.

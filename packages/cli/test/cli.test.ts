@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { importN8nWorkflow } from '@archwayai/flows-config';
 import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
-import { buildDryRunProvenance, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
+import { buildDryRunProvenance, parseJsonPreservingUnsafeIds, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
 const example = fileURLToPath(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url));
 let dir = '';
@@ -1301,6 +1301,11 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   assert.equal(await runCli(['import-n8n', '--help'], n8nHelp.io), 0);
   assert.match(n8nHelp.out(), /--descriptors <path>/);
 
+  const testHelp = capture();
+  assert.equal(await runCli(['test', '--help'], testHelp.io), 0);
+  assert.match(testHelp.out(), /--input <file\|json>/);
+  assert.match(testHelp.out(), /--ignore-pins/);
+
   const badHelp = capture();
   assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
   assert.equal(badHelp.out(), '');
@@ -1766,7 +1771,12 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     await writeFile(join(syntheticRoot, 'docs/ESTATE-COMPATIBILITY.md'), 'A real approval requires a functioning Ledger.\n');
     await writeFile(
       join(syntheticRoot, 'docs/SHOPIFY-QUICKSTART.md'),
-      'Use examples/templates/commerce-high-value-order-hold.flow.json with 13 minimal scopes.\n',
+      [
+        'Use examples/templates/commerce-high-value-order-hold.flow.json with 13 minimal scopes.',
+        'pnpm --filter @archwayai/flows-cli exec archway-flows --version',
+        'pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials -- --in /tmp/c.json --out ./vault.enc.json',
+        'Confirm Flows API can discover all 60 live pinned tools.',
+      ].join('\n') + '\n',
     );
 
     const badRun = spawnSync(
@@ -1780,7 +1790,263 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[stale-ledger-required\]/);
     assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
     assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
+    assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
+    assert.match(badRun.stderr, /\[quickstart-seal-cwd\]/);
+    assert.match(badRun.stderr, /\[quickstart-all-60-live-tools\]/);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
+});
+
+test('parseJsonPreservingUnsafeIds preserves 64-bit integer IDs losslessly without disturbing safe numbers, floats, or strings', () => {
+  const parsed = parseJsonPreservingUnsafeIds(
+    '{"payload":{"id":9007199254740993,"neg":-9007199254740993,"safeMax":9007199254740991,"safeMin":-9007199254740991,"decimal":12345678901234567.5,"exp":12345678901234567e1,"str":"order \\"9007199254740993\\"","arr":[9007199254740993,820982911946154501,42]}}',
+  ) as {
+    payload: {
+      id: unknown;
+      neg: unknown;
+      safeMax: unknown;
+      safeMin: unknown;
+      decimal: unknown;
+      exp: unknown;
+      str: unknown;
+      arr: unknown[];
+    };
+  };
+  assert.strictEqual(parsed.payload.id, '9007199254740993');
+  assert.strictEqual(parsed.payload.neg, '-9007199254740993');
+  assert.strictEqual(parsed.payload.safeMax, 9007199254740991);
+  assert.strictEqual(parsed.payload.safeMin, -9007199254740991);
+  assert.strictEqual(typeof parsed.payload.decimal, 'number');
+  assert.strictEqual(typeof parsed.payload.exp, 'number');
+  assert.strictEqual(parsed.payload.str, 'order "9007199254740993"');
+  assert.deepStrictEqual(parsed.payload.arr, ['9007199254740993', '820982911946154501', 42]);
+
+  // Malformed JSON (including bare numeric object keys) must still fail closed.
+  assert.throws(() => parseJsonPreservingUnsafeIds('{9007199254740993: 1}'), SyntaxError);
+  assert.throws(() => parseJsonPreservingUnsafeIds('{"id": 9007199254740993'), SyntaxError);
+});
+
+test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and --ignore-pins bypasses static non-trigger pins', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-ignore-pins-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'e'.repeat(64)}`;
+  const vipTierFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'vip-spend-tier-test',
+    title: 'VIP spend tier with pinned order lookup',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      on_order_paid: {
+        provider: 'shopify',
+        eventType: 'orders/paid',
+        payload: { id: '820982911946154500', total_price: '610.00' },
+      },
+      get_order: {
+        id: 'gid://shopify/Order/820982911946154500',
+        total_cents: 61000,
+      },
+    },
+    trigger: { id: 'on_order_paid', type: 'webhook', provider: 'shopify', topic: 'orders/paid' },
+    nodes: [
+      {
+        id: 'extract_order',
+        type: 'code',
+        language: 'javascript',
+        code: 'export default function run(input) { return { order_id: input.order_id, total_cents: Math.round(Number(input.total_price ?? 0) * 100) }; }',
+        input: {
+          order_id: { $expr: 'trigger.payload.id' },
+          total_price: { $expr: 'trigger.payload.total_price' },
+        },
+      },
+      {
+        id: 'get_order',
+        type: 'query',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' } },
+      },
+      {
+        id: 'resolve_total',
+        type: 'transform',
+        input: {},
+        fields: {
+          total_cents: { $expr: 'coalesce(steps.get_order.output.total_cents, steps.extract_order.output.total_cents)' },
+        },
+      },
+      {
+        id: 'spend_tier',
+        type: 'switch',
+        cases: [
+          {
+            port: 'platinum',
+            condition: {
+              op: 'gte',
+              path: 'steps.resolve_total.output.total_cents',
+              value: 50000,
+            },
+          },
+          {
+            port: 'gold',
+            condition: {
+              op: 'gte',
+              path: 'steps.resolve_total.output.total_cents',
+              value: 20000,
+            },
+          },
+        ],
+      },
+      {
+        id: 'tag_platinum',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-platinum' },
+      },
+      {
+        id: 'tag_gold',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-gold' },
+      },
+      {
+        id: 'tag_standard',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-standard' },
+      },
+    ],
+    edges: [
+      { from: 'on_order_paid', port: 'out', to: 'extract_order' },
+      { from: 'extract_order', port: 'out', to: 'get_order' },
+      { from: 'get_order', port: 'out', to: 'resolve_total' },
+      { from: 'resolve_total', port: 'out', to: 'spend_tier' },
+      { from: 'spend_tier', port: 'platinum', to: 'tag_platinum' },
+      { from: 'spend_tier', port: 'gold', to: 'tag_gold' },
+      { from: 'spend_tier', port: 'default', to: 'tag_standard' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'vip-tier.flow.json');
+  await writeFile(flowPath, JSON.stringify(vipTierFlow));
+
+  const customInputRaw = '{"payload":{"id":9007199254740993,"total_price":"10.00"}}';
+  const customInputPath = join(workDir, 'custom-10.json');
+  await writeFile(customInputPath, customInputRaw);
+
+  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings.
+  const defaultRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--dry-run'], defaultRun.io), 0);
+  const defaultBody = JSON.parse(defaultRun.out()) as {
+    ok: boolean;
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean }>;
+  };
+  assert.equal(defaultBody.ok, true);
+  assert.equal(defaultBody.pinWarnings, undefined);
+  assert.equal(defaultRun.err(), '');
+  assert.ok(defaultBody.steps.some(s => s.nodeId === 'tag_platinum'));
+
+  // 2. Custom --input WITHOUT --ignore-pins: preserves 64-bit ID verbatim, shadowed by pinData.get_order, and emits pinWarnings!
+  const shadowedRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--dry-run'], shadowedRun.io), 0);
+  const shadowedBody = JSON.parse(shadowedRun.out()) as {
+    ok: boolean;
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+  };
+  assert.equal(shadowedBody.ok, true);
+  const extractShadowed = shadowedBody.steps.find(s => s.nodeId === 'extract_order');
+  assert.strictEqual(extractShadowed?.output?.order_id, '9007199254740993');
+  assert.equal(shadowedBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, true);
+  assert.ok(shadowedBody.steps.some(s => s.nodeId === 'tag_platinum'));
+  assert.ok(Array.isArray(shadowedBody.pinWarnings) && shadowedBody.pinWarnings.length === 1);
+  assert.match(shadowedBody.pinWarnings[0]!, /get_order/);
+  assert.match(shadowedBody.pinWarnings[0]!, /--ignore-pins/);
+  assert.match(shadowedRun.err(), /Warning:.*get_order.*--ignore-pins/);
+
+  // 3. Custom --input WITH --ignore-pins (inline JSON): preserves 64-bit ID verbatim and routes $10 order to standard (NOT pinned $610 platinum)!
+  const ignoredInline = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--dry-run'], ignoredInline.io),
+    0,
+  );
+  const ignoredBody = JSON.parse(ignoredInline.out()) as {
+    ok: boolean;
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(ignoredBody.ok, true);
+  assert.equal(ignoredBody.pinWarnings, undefined);
+  assert.equal(ignoredInline.err(), '');
+  assert.strictEqual(ignoredBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
+  assert.equal(ignoredBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
+  assert.equal(ignoredBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
+  assert.ok(ignoredBody.steps.some(s => s.nodeId === 'tag_standard'));
+  assert.strictEqual(ignoredBody.provenance.counts.pinned, 0);
+
+  // 4. Custom --input from a file path WITH --ignore-pins also preserves 64-bit ID verbatim.
+  const ignoredFile = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputPath, '--ignore-pins', '--dry-run'], ignoredFile.io),
+    0,
+  );
+  const ignoredFileBody = JSON.parse(ignoredFile.out()) as {
+    ok: boolean;
+    steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
+  };
+  assert.equal(ignoredFileBody.ok, true);
+  assert.strictEqual(ignoredFileBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
+  assert.ok(ignoredFileBody.steps.some(s => s.nodeId === 'tag_standard'));
+  assert.equal(ignoredFileBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
+
+  // 5. --ignore-pins WITHOUT --input retains pinData[trigger.id] while stripping non-trigger pins.
+  const triggerOnlyPinRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--ignore-pins', '--dry-run'], triggerOnlyPinRun.io), 0);
+  const triggerOnlyBody = JSON.parse(triggerOnlyPinRun.out()) as {
+    ok: boolean;
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+  };
+  assert.equal(triggerOnlyBody.ok, true);
+  assert.strictEqual(triggerOnlyBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '820982911946154500');
+  assert.equal(triggerOnlyBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
+  assert.ok(triggerOnlyBody.steps.some(s => s.nodeId === 'tag_platinum'));
+
+  // 6. Reject combining --trigger with --input and reject test-only flags on other commands.
+  for (const [argv, pattern] of [
+    [['test', flowPath, '--trigger', customInputPath, '--input', customInputRaw], /--trigger cannot be combined with --input/],
+    [['validate', flowPath, '--ignore-pins'], /--ignore-pins is only supported by test/],
+    [['validate', flowPath, '--input', customInputRaw], /--input is only supported by test/],
+    [['validate', flowPath, '--trigger', customInputPath], /--trigger is only supported by test/],
+  ] as Array<[string[], RegExp]>) {
+    const failed = capture();
+    assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
+    assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
+  }
+});
+
+test('documented repo-root CLI invocations (node packages/cli/dist/index.js --version and pnpm run flows --version) exit 0', async () => {
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version: string };
+
+  const nodeRun = spawnSync(process.execPath, ['packages/cli/dist/index.js', '--version'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(nodeRun.status, 0, `node packages/cli/dist/index.js --version failed: ${nodeRun.stderr}`);
+  assert.equal(nodeRun.stdout.trim(), pkg.version);
+
+  const pnpmRun = spawnSync('pnpm', ['run', 'flows', '--version'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(pnpmRun.status, 0, `pnpm run flows --version failed: ${pnpmRun.stderr}`);
+  assert.match(pnpmRun.stdout, new RegExp(`\\b${pkg.version.replace(/\./g, '\\.')}\\b`));
 });

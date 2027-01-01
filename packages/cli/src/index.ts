@@ -29,6 +29,7 @@ type Options = {
   limit?: string;
   expectedRevision?: string;
   trigger?: string;
+  input?: string;
   from?: string;
   slug?: string;
   profile?: string;
@@ -50,6 +51,7 @@ type Options = {
   live: boolean;
   dryRun: boolean;
   overridePolicy: boolean;
+  ignorePins: boolean;
   refresh: boolean;
   json: boolean;
   allowUnsigned: boolean;
@@ -97,16 +99,19 @@ const COMMANDS: readonly CommandHelp[] = [
   {
     name: 'test',
     group: 'authoring',
-    usage: 'archway-flows test <file> [--trigger <file>] [--dry-run]',
+    usage: 'archway-flows test <file> [--input <file|json>] [--trigger <file>] [--ignore-pins] [--dry-run]',
     summary: 'Simulate a flow locally with zero external writes and per-step provenance.',
     options: [
       ['<file>', 'Path to a flow definition JSON file'],
-      ['--trigger <file>', 'JSON file providing the trigger payload'],
+      ['--input <file|json>', 'Trigger payload JSON file or inline JSON (preserves 64-bit integer IDs losslessly)'],
+      ['--trigger <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
+      ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
       ['--dry-run', 'Explicitly mark dry-run simulation mode'],
     ],
     examples: [
       'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
-      'archway-flows test flow.json --trigger payload.json',
+      'archway-flows test flow.json --input payload.json --ignore-pins',
+      'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins',
     ],
   },
   {
@@ -437,24 +442,24 @@ async function readCliVersion(): Promise<string> {
   return cachedCliVersion;
 }
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'input' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
-  ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
+  ['--trigger', 'trigger'], ['--input', 'input'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
   ['--payload', 'payload'], ['--mode', 'mode'], ['--idempotency-key', 'idempotencyKey'],
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
   ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
   ['--descriptors', 'descriptors'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh' | 'json' | 'allowUnsigned'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'refresh' | 'json' | 'allowUnsigned'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
-  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--refresh', 'refresh'],
+  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--refresh', 'refresh'],
   ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, refresh: false, json: false, allowUnsigned: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, refresh: false, json: false, allowUnsigned: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -486,9 +491,112 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const JSON_INTEGER_TOKEN_RE = /^-?(?:0|[1-9]\d*)$/;
+
+export function parseJsonPreservingUnsafeIds(raw: string): unknown {
+  const initial = JSON.parse(raw) as unknown;
+  if (!/\d{16}/.test(raw)) return initial;
+
+  let out = '';
+  let lastCopied = 0;
+  let mutated = false;
+  let i = 0;
+  const len = raw.length;
+
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 0x22 /* " */) {
+      i += 1;
+      while (i < len) {
+        const c = raw.charCodeAt(i);
+        if (c === 0x5c /* \ */) {
+          i += 2;
+        } else if (c === 0x22 /* " */) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === 0x2d /* - */ || (ch >= 0x30 /* 0 */ && ch <= 0x39 /* 9 */)) {
+      const start = i;
+      if (raw.charCodeAt(i) === 0x2d) i += 1;
+      while (i < len) {
+        const c = raw.charCodeAt(i);
+        if (c >= 0x30 && c <= 0x39) i += 1;
+        else break;
+      }
+      let isInteger = true;
+      if (i < len && raw.charCodeAt(i) === 0x2e /* . */) {
+        isInteger = false;
+        i += 1;
+        while (i < len) {
+          const c = raw.charCodeAt(i);
+          if (c >= 0x30 && c <= 0x39) i += 1;
+          else break;
+        }
+      }
+      if (i < len && (raw.charCodeAt(i) === 0x65 /* e */ || raw.charCodeAt(i) === 0x45 /* E */)) {
+        isInteger = false;
+        i += 1;
+        if (i < len && (raw.charCodeAt(i) === 0x2b /* + */ || raw.charCodeAt(i) === 0x2d /* - */)) {
+          i += 1;
+        }
+        while (i < len) {
+          const c = raw.charCodeAt(i);
+          if (c >= 0x30 && c <= 0x39) i += 1;
+          else break;
+        }
+      }
+      if (isInteger) {
+        const token = raw.slice(start, i);
+        const digitLen = token.startsWith('-') ? token.length - 1 : token.length;
+        if (digitLen >= 16 && JSON_INTEGER_TOKEN_RE.test(token)) {
+          const big = BigInt(token);
+          if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) {
+            out += raw.slice(lastCopied, start);
+            out += `"${token}"`;
+            lastCopied = i;
+            mutated = true;
+          }
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+
+  if (!mutated) return initial;
+  out += raw.slice(lastCopied);
+  return JSON.parse(out) as unknown;
+}
+
 async function readJson(path: string | undefined): Promise<unknown> {
   if (!path) throw new Error('A JSON file path is required');
   return JSON.parse(await readFile(path, 'utf8')) as unknown;
+}
+
+async function readJsonPreservingUnsafeIds(path: string | undefined): Promise<unknown> {
+  if (!path) throw new Error('A JSON file path is required');
+  return parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
+}
+
+async function readTestInput(options: Options): Promise<unknown> {
+  if (options.trigger !== undefined) {
+    return readJsonPreservingUnsafeIds(options.trigger);
+  }
+  if (options.input !== undefined) {
+    const trimmed = options.input.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return parseJsonPreservingUnsafeIds(trimmed);
+    }
+    return readJsonPreservingUnsafeIds(options.input);
+  }
+  return undefined;
 }
 
 function validationResult(value: unknown) {
@@ -1022,19 +1130,44 @@ export function buildDryRunProvenance(
 async function runCliDryRun(
   definition: unknown,
   triggerPayload: unknown,
+  options: { readonly ignorePins?: boolean } = {},
 ): Promise<{
   readonly result: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] };
   readonly provenance: DryRunProvenanceSummary;
+  readonly pinWarnings: readonly string[];
 }> {
+  const triggerId =
+    isRecord(definition) && isRecord(definition.trigger) && typeof definition.trigger.id === 'string'
+      ? definition.trigger.id
+      : undefined;
+  const rawPinData =
+    isRecord(definition) && isRecord(definition.pinData) ? definition.pinData : undefined;
+  const nonTriggerPinIds = rawPinData
+    ? Object.keys(rawPinData).filter(id => id !== triggerId)
+    : [];
+
+  let effectiveDefinition: unknown = definition;
+  if (options.ignorePins && isRecord(definition) && rawPinData) {
+    if (triggerPayload === undefined && triggerId !== undefined && Object.hasOwn(rawPinData, triggerId)) {
+      effectiveDefinition = {
+        ...definition,
+        pinData: { [triggerId]: rawPinData[triggerId] },
+      };
+    } else {
+      const { pinData: _omitPinData, ...withoutPins } = definition;
+      effectiveDefinition = withoutPins;
+    }
+  }
+
   const declaredNodes: DeclaredNodeInfo[] = [];
   const nodeMap = new Map<string, Record<string, unknown>>();
   const loopParents = new Map<string, string>();
-  if (isRecord(definition)) {
-    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap, loopParents);
-    collectEdgeLoopParents(definition.edges, nodeMap, loopParents);
+  if (isRecord(effectiveDefinition)) {
+    collectDeclaredNodes(effectiveDefinition.nodes, declaredNodes, nodeMap, loopParents);
+    collectEdgeLoopParents(effectiveDefinition.edges, nodeMap, loopParents);
   }
   const existingPins: Record<string, unknown> =
-    isRecord(definition) && isRecord(definition.pinData) ? { ...definition.pinData } : {};
+    isRecord(effectiveDefinition) && isRecord(effectiveDefinition.pinData) ? { ...effectiveDefinition.pinData } : {};
 
   let nativeCodeEvaluatorCalled = false;
   const trackedEvaluator: DryRunCodeEvaluator = (node, input) => {
@@ -1042,7 +1175,7 @@ async function runCliDryRun(
     return evaluateDryRunJsCode(node, input);
   };
 
-  let simResult: DryRunSimulationResult = await simulateFlowDryRun(definition, {
+  let simResult: DryRunSimulationResult = await simulateFlowDryRun(effectiveDefinition, {
     ...(triggerPayload !== undefined ? { triggerPayload } : {}),
     codeEvaluator: trackedEvaluator,
   } as DryRunSimulationOptionsWithCode);
@@ -1113,7 +1246,7 @@ async function runCliDryRun(
       for (const [nodeId, outVal] of evaluatedCodeOutputs) {
         nextPins[nodeId] = outVal;
       }
-      simResult = await simulateFlowDryRun(definition, {
+      simResult = await simulateFlowDryRun(effectiveDefinition, {
         ...(triggerPayload !== undefined ? { triggerPayload } : {}),
         pinData: nextPins,
         codeEvaluator: trackedEvaluator,
@@ -1136,17 +1269,41 @@ async function runCliDryRun(
     ...simResult,
     steps: normalizedSteps,
   };
-  const provenance = buildDryRunProvenance(definition, normalizedResult);
+  const provenance = buildDryRunProvenance(effectiveDefinition, normalizedResult);
   const stepsWithExecutionKind: DryRunStepTraceWithExecutionKind[] = normalizedSteps.map((step, index) => ({
     ...step,
     executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
   }));
+
+  const pinWarnings: string[] = [];
+  if (triggerPayload !== undefined && !options.ignorePins && nonTriggerPinIds.length > 0) {
+    const nonTriggerPinSet = new Set(nonTriggerPinIds);
+    const shadowedSteps: string[] = [];
+    const seenShadowed = new Set<string>();
+    for (const step of stepsWithExecutionKind) {
+      if (step.usedPinData && nonTriggerPinSet.has(step.nodeId) && !seenShadowed.has(step.nodeId)) {
+        seenShadowed.add(step.nodeId);
+        shadowedSteps.push(step.nodeId);
+      }
+    }
+    if (shadowedSteps.length > 0) {
+      pinWarnings.push(
+        `Static pinData shadowed custom trigger input on step(s): ${shadowedSteps.join(', ')}. Re-run with --ignore-pins to bypass static step pins.`,
+      );
+    } else {
+      pinWarnings.push(
+        `Flow defines static non-trigger pinData on step(s): ${nonTriggerPinIds.join(', ')} alongside custom trigger input. Re-run with --ignore-pins to bypass static step pins.`,
+      );
+    }
+  }
+
   return {
     result: {
       ...normalizedResult,
       steps: stepsWithExecutionKind,
     },
     provenance,
+    pinWarnings,
   };
 }
 
@@ -1699,6 +1856,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     const options = parseOptions(args);
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
+    if (options.ignorePins && command !== 'test') throw new Error('--ignore-pins is only supported by test');
+    if (options.input !== undefined && command !== 'test') throw new Error('--input is only supported by test');
+    if (options.trigger !== undefined && command !== 'test') throw new Error('--trigger is only supported by test');
     if (options.refresh && command !== 'discover-tools') throw new Error('--refresh is only supported by discover-tools');
     if (options.idempotencyKey !== undefined && command !== 'trigger' && command !== 'replay') {
       throw new Error('--idempotency-key is only supported by trigger and replay');
@@ -1740,10 +1900,24 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       return result.ok ? 0 : 1;
     }
     if (command === 'test') {
-      const definition = await readJson(options.path);
-      const triggerPayload = options.trigger ? await readJson(options.trigger) : undefined;
-      const { result, provenance } = await runCliDryRun(definition, triggerPayload);
-      io.stdout(json({ ...result, provenance }));
+      if (options.trigger !== undefined && options.input !== undefined) {
+        throw new Error('--trigger cannot be combined with --input');
+      }
+      const definition = await readJsonPreservingUnsafeIds(options.path);
+      const triggerPayload = await readTestInput(options);
+      const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload, {
+        ignorePins: options.ignorePins,
+      });
+      if (pinWarnings.length > 0) {
+        for (const warning of pinWarnings) {
+          io.stderr(`Warning: ${warning}\n`);
+        }
+      }
+      io.stdout(json({
+        ...result,
+        provenance,
+        ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
+      }));
       return result.ok ? 0 : 1;
     }
     if (command === 'import-n8n') {

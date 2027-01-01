@@ -15,6 +15,19 @@ This page reports measured results for three runtime behaviors of Archway Flows.
 
 The JS sandbox runs QuickJS-NG in a native runner process, not inside WebAssembly. The WebAssembly path in `flows-sandbox` runs compiled transforms only. The JS numbers below measure the shipped native path, `WasmSandbox::execute_js`.
 
+### How to read the `61.6x` figure (latency layers separated)
+
+The `61.6x` ratio is strictly an **isolated-sandbox microbenchmark**, not an end-to-end workflow speedup. Keep four separate latency layers distinct when interpreting it:
+
+| Latency layer | Measured / typical cost | What it tells you |
+| --- | --- | --- |
+| **In-process JS (no isolation)** | `~0.0003 ms` median | Calling the same function inside an already-warm Node.js process is faster than either isolated path because there is no process boundary. |
+| **Warm QuickJS-NG sandbox (`execute_js`, standby runner)** | `0.563 ms` median (`0.384–1.889 ms`) | Numerator of `61.6x`: source cache hit + pipe round trip to standby `flows-js-runner` + fresh QuickJS context + JSON marshal/validate. |
+| **Cold QuickJS-NG sandbox (new `WasmSandbox` per call)** | `1.836 ms` median (`1.543–4.364 ms`) | `3.3x` slower than warm, `18.9x` faster than spawning a fresh `node` process per call. |
+| **Fresh `node --no-warnings -e` subprocess per call** | `34.703 ms` median (`29.579–48.466 ms`) | Denominator of `61.6x`: ~77% (`26.61 ms`) is V8 + Node.js process startup, not JS execution speed. |
+| **Temporal scheduling & history persistence** | Tens of milliseconds per run/activity | Compare the `92.55 ms` median for 4 quiet-tenant runs against a `20 ms` mock server floor in the fair-queue test; outside the `execute_js` timed region. |
+| **External provider HTTP / GraphQL latency** | Typically `50–500+ ms` per live call | Real commerce automations (Shopify Admin GraphQL, Slack, Stripe, Gorgias) spend almost all wall-clock time on upstream network I/O and durable waits, so sandbox call time is under 1% of total run latency. |
+
 ## What each benchmark measures
 
 | Benchmark | Measures | Does not measure |
@@ -76,7 +89,7 @@ The sandbox side does not start a process in the timed path. The standby pool ke
 
 ### Does it matter
 
-A JS step that costs 0.563 ms is 0.6 percent of the 92.55 ms the quiet tenant burst took in the fair queue test. Removing the sandbox call completely would change a run by under one percent. I did not time a JS step inside a Temporal run, so the end to end share for a JS step stays an estimate.
+A warm JS step that costs `0.563 ms` (or `1.836 ms` cold) is under 1% of the `92.55 ms` Temporal orchestration + mock-server time the quiet tenant burst took in the fair queue test — and a tiny fraction of a single `50–500 ms` external Shopify Admin GraphQL or Slack HTTP round trip. Removing the sandbox call completely would not noticeably change end-to-end workflow latency. The value of the warm standby runner pool is keeping **process-isolated** multi-tenant JS execution cheap enough that code steps never become a worker bottleneck alongside Temporal scheduling and external provider I/O. I did not time a JS step inside a Temporal run, so the end-to-end share for a JS step stays an estimate.
 
 ## Kernel throughput
 

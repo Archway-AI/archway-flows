@@ -13,16 +13,17 @@ pnpm demo
 
 The demo imports a real Shopify Flow export (and a sample n8n workflow), validates both with the TypeScript and Rust WASM kernels, verifies zero raw secrets, and runs a deterministic dry-run with zero external writes.
 
-To convert your own workflow, export it from Shopify Flow as a `.flow` or JSON file and convert it with the CLI or the Flows Studio importer. From a fresh repo checkout, run via `pnpm --filter @archwayai/flows-cli exec archway-flows` (or `archway-flows` directly if installed globally):
+To convert your own workflow, export it from Shopify Flow as a `.flow` or JSON file and convert it with the CLI or the Flows Studio importer. From a fresh repo checkout, run from the repository root via `node packages/cli/dist/index.js` or `pnpm run flows` (or `archway-flows` directly after `npm link` / `npm install -g @archwayai/flows-cli`):
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows import-shopify-flow order-tag.flow \
+node packages/cli/dist/index.js import-shopify-flow order-tag.flow \
   --slug commerce-tag-high-value \
   --profile store-primary \
   --timezone America/New_York \
   --out commerce-tag-high-value.flow.json
 
-# Or with a global install:
+# Or via the root workspace script / global install:
+# pnpm run flows import-shopify-flow order-tag.flow --slug commerce-tag-high-value --profile store-primary --timezone America/New_York --out commerce-tag-high-value.flow.json
 # archway-flows import-shopify-flow order-tag.flow --slug commerce-tag-high-value --profile store-primary --timezone America/New_York --out commerce-tag-high-value.flow.json
 ```
 
@@ -164,8 +165,8 @@ In Archway Flows:
 Validate and dry-run locally before publishing:
 
 ```sh
-pnpm --filter @archwayai/flows-cli exec archway-flows validate commerce-unfulfilled-48h-alert.flow.json
-pnpm --filter @archwayai/flows-cli exec archway-flows test commerce-unfulfilled-48h-alert.flow.json --dry-run
+node packages/cli/dist/index.js validate commerce-unfulfilled-48h-alert.flow.json
+node packages/cli/dist/index.js test commerce-unfulfilled-48h-alert.flow.json --dry-run
 ```
 
 See all 10 standalone OSS merchant workflows in `examples/standalone/` (starting with `examples/standalone/shopify-webhook-vip-order-tag.flow.json` and `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json`) and all 18 paired estate starter templates in `examples/templates/` for commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.
