@@ -82,16 +82,36 @@ const RESERVED_RESOURCE_ROOTS: ReadonlySet<string> = new Set([
 const REST_MULTI_SEGMENT_FIELDS: Readonly<Record<string, string>> = {
   'totalPriceSet.shopMoney.amount': 'total_price',
   'totalPriceSet.shopMoney.currencyCode': 'currency',
+  'totalPriceSet.presentmentMoney.amount': 'total_price_set.presentment_money.amount',
+  'totalPriceSet.presentmentMoney.currencyCode': 'total_price_set.presentment_money.currency_code',
   'currentTotalPriceSet.shopMoney.amount': 'current_total_price',
   'currentTotalPriceSet.shopMoney.currencyCode': 'currency',
+  'currentTotalPriceSet.presentmentMoney.amount': 'current_total_price_set.presentment_money.amount',
+  'currentTotalPriceSet.presentmentMoney.currencyCode': 'current_total_price_set.presentment_money.currency_code',
   'subtotalPriceSet.shopMoney.amount': 'subtotal_price',
+  'subtotalPriceSet.presentmentMoney.amount': 'subtotal_price_set.presentment_money.amount',
+  'subtotalPriceSet.presentmentMoney.currencyCode': 'subtotal_price_set.presentment_money.currency_code',
   'currentSubtotalPriceSet.shopMoney.amount': 'current_subtotal_price',
+  'currentSubtotalPriceSet.presentmentMoney.amount': 'current_subtotal_price_set.presentment_money.amount',
+  'currentSubtotalPriceSet.presentmentMoney.currencyCode': 'current_subtotal_price_set.presentment_money.currency_code',
   'totalTaxSet.shopMoney.amount': 'total_tax',
+  'totalTaxSet.presentmentMoney.amount': 'total_tax_set.presentment_money.amount',
+  'totalTaxSet.presentmentMoney.currencyCode': 'total_tax_set.presentment_money.currency_code',
   'currentTotalTaxSet.shopMoney.amount': 'current_total_tax',
+  'currentTotalTaxSet.presentmentMoney.amount': 'current_total_tax_set.presentment_money.amount',
+  'currentTotalTaxSet.presentmentMoney.currencyCode': 'current_total_tax_set.presentment_money.currency_code',
   'totalDiscountsSet.shopMoney.amount': 'total_discounts',
+  'totalDiscountsSet.presentmentMoney.amount': 'total_discounts_set.presentment_money.amount',
+  'totalDiscountsSet.presentmentMoney.currencyCode': 'total_discounts_set.presentment_money.currency_code',
   'currentTotalDiscountsSet.shopMoney.amount': 'current_total_discounts',
+  'currentTotalDiscountsSet.presentmentMoney.amount': 'current_total_discounts_set.presentment_money.amount',
+  'currentTotalDiscountsSet.presentmentMoney.currencyCode': 'current_total_discounts_set.presentment_money.currency_code',
   'totalShippingPriceSet.shopMoney.amount': 'total_shipping_price',
+  'totalShippingPriceSet.presentmentMoney.amount': 'total_shipping_price_set.presentment_money.amount',
+  'totalShippingPriceSet.presentmentMoney.currencyCode': 'total_shipping_price_set.presentment_money.currency_code',
   'originalTotalPriceSet.shopMoney.amount': 'total_price',
+  'originalTotalPriceSet.presentmentMoney.amount': 'total_price_set.presentment_money.amount',
+  'originalTotalPriceSet.presentmentMoney.currencyCode': 'total_price_set.presentment_money.currency_code',
   'originalUnitPriceSet.shopMoney.amount': 'price',
   'discountedUnitPriceSet.shopMoney.amount': 'price',
   'discountedTotalSet.shopMoney.amount': 'price',
@@ -99,14 +119,15 @@ const REST_MULTI_SEGMENT_FIELDS: Readonly<Record<string, string>> = {
   'amountSpent.currencyCode': 'currency',
   'shopMoney.amount': 'amount',
   'shopMoney.currencyCode': 'currency',
-  'presentmentMoney.amount': 'amount',
-  'presentmentMoney.currencyCode': 'currency',
+  'presentmentMoney.amount': 'presentment_money.amount',
+  'presentmentMoney.currencyCode': 'presentment_money.currency_code',
 };
 const REST_FIELDS: Readonly<Record<string, string>> = {
   lineItems: 'line_items',
   totalPrice: 'total_price',
   subtotalPrice: 'subtotal_price',
   currencyCode: 'currency',
+  presentmentCurrencyCode: 'presentment_currency',
   financialStatus: 'financial_status',
   displayFinancialStatus: 'financial_status',
   fulfillmentStatus: 'fulfillment_status',
@@ -310,7 +331,7 @@ const MUTABLE_PAYLOAD_FIELDS = new Set([
 ]);
 
 const IMMUTABLE_PAYLOAD_PATHS: ReadonlySet<string> = new Set([
-  'id', 'admin_graphql_api_id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'event_id', 'shop_domain', 'store_id',
+  'id', 'admin_graphql_api_id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'presentment_currency', 'event_id', 'shop_domain', 'store_id',
   'customer.id', 'customer.admin_graphql_api_id', 'customer.created_at', 'product.id', 'product.admin_graphql_api_id', 'variant.id', 'variant.admin_graphql_api_id',
   'fulfillment.id', 'fulfillment.admin_graphql_api_id', 'inventory_item.id', 'draft_order.id', 'draft_order.admin_graphql_api_id', 'fulfillment_order.id', 'fulfillment_order.admin_graphql_api_id',
 ]);
@@ -1148,7 +1169,7 @@ function toRestPath(segments: readonly string[]): string[] | null {
     for (const length of [3, 2]) {
       const mapped = own(REST_MULTI_SEGMENT_FIELDS, segments.slice(index, index + length).join('.'));
       if (mapped !== undefined) {
-        out.push(mapped);
+        out.push(...mapped.split('.'));
         index += length;
         matched = true;
         break;
@@ -1715,12 +1736,127 @@ const MANUAL_REVIEW_WARNING_CODES: ReadonlySet<string> = new Set([
   'SHOPIFY_SECRET_STRIPPED',
   'SHOPIFY_TRIGGER_APPROXIMATION',
   'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+  'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
 ]);
 
 const ACTIVATION_BLOCKING_MANUAL_REVIEW_CODES: ReadonlySet<string> = new Set([
   'SHOPIFY_TRIGGER_APPROXIMATION',
   'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+  'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
 ]);
+
+const SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS: ReadonlySet<string> = new Set([
+  'shopMoney',
+  'shop_money',
+]);
+
+const SHOPIFY_PRESENTMENT_MONEY_SEGMENTS: ReadonlySet<string> = new Set([
+  'presentmentMoney',
+  'presentment_money',
+]);
+
+const SHOPIFY_PRESENTMENT_CURRENCY_SEGMENTS: ReadonlySet<string> = new Set([
+  'presentmentCurrencyCode',
+  'presentmentCurrency',
+  'presentment_currency',
+  'presentment_currency_code',
+]);
+
+const SHOPIFY_SHOP_MONEY_FIELD_SEGMENTS: ReadonlySet<string> = new Set([
+  'currency',
+  'currencyCode',
+  'currency_code',
+  'total_price',
+  'totalPrice',
+  'current_total_price',
+  'currentTotalPrice',
+  'subtotal_price',
+  'subtotalPrice',
+  'current_subtotal_price',
+  'currentSubtotalPrice',
+  'total_tax',
+  'totalTax',
+  'current_total_tax',
+  'currentTotalTax',
+  'total_discounts',
+  'totalDiscounts',
+  'current_total_discounts',
+  'currentTotalDiscounts',
+  'total_shipping_price',
+  'totalShippingPrice',
+  'total_outstanding',
+  'totalOutstanding',
+  'total_spent',
+  'totalSpent',
+  'original_total_price',
+  'originalTotalPrice',
+]);
+
+function extractLiquidCapturePaths(raw: unknown): string[][] {
+  if (typeof raw !== 'string' || (!raw.includes('{{') && !raw.includes('{%'))) return [];
+  const paths: string[][] = [];
+  const tagRe = /\{\{([\s\S]*?)\}\}|\{%([\s\S]*?)%\}/g;
+  for (const match of raw.matchAll(tagRe)) {
+    const body = (match[1] ?? match[2] ?? '')
+      .replace(/\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]/g, '.$1')
+      .replace(/'[^']*'|"[^"]*"/g, ' ')
+      .replace(/\|\s*[A-Za-z_][A-Za-z0-9_]*/g, ' ');
+    for (const token of body.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
+      paths.push(token[0].split('.'));
+    }
+  }
+  return paths;
+}
+
+function extractExprCapturePaths(translated: unknown): string[][] {
+  if (!isRecord(translated) || typeof translated.$expr !== 'string') return [];
+  const cleaned = translated.$expr
+    .replace(/'[^']*'|"[^"]*"/g, ' ')
+    .replace(/\b[A-Za-z_][A-Za-z0-9_]*\s*(?=\()/g, ' ');
+  const paths: string[][] = [];
+  for (const token of cleaned.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
+    paths.push(token[0].split('.'));
+  }
+  return paths;
+}
+
+function isExplicitPresentmentPath(segments: readonly string[]): boolean {
+  if (segments.length === 0) return false;
+  if (segments.some(seg => SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS.has(seg))) return false;
+  if (segments.some(seg => SHOPIFY_PRESENTMENT_MONEY_SEGMENTS.has(seg))) return true;
+  return SHOPIFY_PRESENTMENT_CURRENCY_SEGMENTS.has(segments[segments.length - 1]!);
+}
+
+function isShopMoneyPath(segments: readonly string[]): boolean {
+  if (segments.length === 0) return false;
+  if (segments.some(seg => SHOPIFY_SHOP_MONEY_CONTAINER_SEGMENTS.has(seg))) return true;
+  if (isExplicitPresentmentPath(segments)) return false;
+  return SHOPIFY_SHOP_MONEY_FIELD_SEGMENTS.has(segments[segments.length - 1]!);
+}
+
+function capturePaymentNeedsShopCurrencyReview(
+  rawAmount: unknown,
+  rawCurrency: unknown,
+  translatedAmount: unknown,
+  translatedCurrency: unknown,
+): boolean {
+  const amountSupplied = translatedAmount !== undefined || (rawAmount !== undefined && rawAmount !== null);
+  const currencySupplied = translatedCurrency !== undefined || (rawCurrency !== undefined && rawCurrency !== null);
+  if (!amountSupplied && !currencySupplied) return false;
+
+  if (amountSupplied) {
+    const amountPaths = [...extractLiquidCapturePaths(rawAmount), ...extractExprCapturePaths(translatedAmount)];
+    if (amountPaths.some(isShopMoneyPath)) return true;
+  }
+
+  if (currencySupplied) {
+    const currencyPaths = [...extractLiquidCapturePaths(rawCurrency), ...extractExprCapturePaths(translatedCurrency)];
+    if (currencyPaths.some(isShopMoneyPath)) return true;
+    if (!currencyPaths.some(isExplicitPresentmentPath)) return true;
+  }
+
+  return false;
+}
 
 function normalizeToolDescriptor(desc: ShopifyToolDescriptorPin): ShopifyToolDescriptorPin {
   if (desc.readOnly !== undefined || desc.idempotent !== undefined || desc.nonIdempotent !== undefined) {
@@ -4113,6 +4249,20 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         });
       }
     }
+    const manualReviewReasons: string[] = [];
+    if (spec.tool === 'shopify_capture_payment') {
+      const rawAmount = reader.get('amount');
+      const rawCurrency = reader.get('currency', 'currencyCode', 'currency_code');
+      if (capturePaymentNeedsShopCurrencyReview(rawAmount, rawCurrency, args.amount, args.currency)) {
+        manualReviewReasons.push('SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW');
+        warnings.push({
+          stepId: rec.sourceId,
+          nodeId,
+          code: 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW',
+          message: `Action "${rec.title}" captures payment using shop money or a currency not explicitly sourced from presentmentMoney/presentment_currency. Shopify OrderCaptureInput requires customer presentment currency and an explicit authorization transaction rather than shop money; omit amount/currency so the connector resolves the unambiguous presentment authorization, or switch to presentmentMoney / presentment_currency before activating.`,
+        });
+      }
+    }
     const descriptor = descriptors.get(spec.tool);
     const emitTool = (id: string, rawToolArgs: RecordValue): EmittedStep => {
       const toolArgs = spec.nodeType === 'query' ? adaptQueryArgsForSchema(rawToolArgs, descriptor) : rawToolArgs;
@@ -4233,6 +4383,15 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         sideEffects,
         args: toolArgs,
         ...(sideEffects === 'non_idempotent' ? { idempotencyKey: idempotencyFor(id, scope) } : {}),
+        ...(manualReviewReasons.length > 0
+          ? {
+              manualReviewRequired: true,
+              config: {
+                manualReviewRequired: true,
+                manualReviewReasons: [...manualReviewReasons],
+              },
+            }
+          : {}),
       };
       return { entry: id, exit: id, nodes: [node], edges: [], exitPort: 'out' };
     };

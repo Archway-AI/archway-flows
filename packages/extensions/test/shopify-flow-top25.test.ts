@@ -231,11 +231,32 @@ test('importShopifyFlow consumes TOP25_CONNECTOR_PACK descriptors directly with 
   for (const name of ALL_SHOPIFY_FIXTURES) {
     const result = importShopifyFlow(loadShopifyFixture(name), { toolDescriptors: mergedDescriptors });
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.report.validation.findings)}`);
-    assert.equal(result.report.migrationStatus, 'complete', name);
     assert.deepEqual(result.report.unresolvedPlaceholderIds, [], name);
-    assert.deepEqual(result.report.manualReviewNodeIds, [], name);
-    assert.equal(result.report.migrationAssessment.status, 'ready', name);
-    assert.equal(result.report.migrationAssessment.activationBlocked, false, name);
+    if (name === '07-draft-order-and-core-admin-actions.flow') {
+      const defNodes = result.definition.nodes as Array<Record<string, unknown>>;
+      const captureNode = defNodes.find(node => node.type === 'connect_tool' && node.tool === 'shopify_capture_payment');
+      assert.ok(captureNode, `${name}: expected shopify_capture_payment node`);
+      assert.equal(captureNode.manualReviewRequired, true, name);
+      assert.deepEqual(captureNode.config, {
+        manualReviewRequired: true,
+        manualReviewReasons: ['SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW'],
+      });
+      assert.ok(
+        result.report.warnings.some(
+          w => w.code === 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW' && w.nodeId === captureNode.id,
+        ),
+        `${name}: expected SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW warning`,
+      );
+      assert.equal(result.report.migrationStatus, 'partial', name);
+      assert.deepEqual(result.report.manualReviewNodeIds, [String(captureNode.id)], name);
+      assert.equal(result.report.migrationAssessment.status, 'blocked', name);
+      assert.equal(result.report.migrationAssessment.activationBlocked, true, name);
+    } else {
+      assert.equal(result.report.migrationStatus, 'complete', name);
+      assert.deepEqual(result.report.manualReviewNodeIds, [], name);
+      assert.equal(result.report.migrationAssessment.status, 'ready', name);
+      assert.equal(result.report.migrationAssessment.activationBlocked, false, name);
+    }
     assert.deepEqual(scanRawSecrets(result.definition), [], name);
     const ts = validateFlowDefinition(result.definition, {
       strict: true,

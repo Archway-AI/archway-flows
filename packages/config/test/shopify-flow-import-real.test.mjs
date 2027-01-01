@@ -330,6 +330,20 @@ test('07: create_draft_order with lineItems/customer/shippingAddress plus captur
   const shopMeta = byTool('shopify_set_metafield');
 
   assert.ok(draft && capture && lineItem && archive && shopMeta);
+  assert.equal(capture.manualReviewRequired, true);
+  assert.deepEqual(capture.config, {
+    manualReviewRequired: true,
+    manualReviewReasons: ['SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW'],
+  });
+  assert.ok(
+    result.report.warnings.some(
+      w => w.code === 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW' && w.nodeId === capture.id,
+    ),
+  );
+  assert.deepEqual(result.report.manualReviewNodeIds, [capture.id]);
+  assert.equal(result.report.migrationStatus, 'partial');
+  assert.equal(result.report.migrationAssessment.status, 'blocked');
+  assert.equal(result.report.migrationAssessment.activationBlocked, true);
   assert.deepEqual(draft.args.line_items, [{ variant_id: 'gid://shopify/ProductVariant/9001', quantity: 1 }]);
   assert.deepEqual(draft.args.shipping_address, { city: 'Austin', country_code: 'US' });
   assert.deepEqual(draft.args.customer_id, {
@@ -1429,28 +1443,64 @@ test('all 10/10 real Shopify Flow fixtures import with ZERO blocked imports, mig
     '10-product-inventory-low-hide-and-notify.flow',
   ]);
 
-  // Now supply all 26 Shopify Admin descriptors (+ Slack/Resend/Sheets) and assert ALL 10/10 import cleanly!
+  // Now supply all 26 Shopify Admin descriptors (+ Slack/Resend/Sheets):
+  // 9/10 fixtures import cleanly as ready with zero blockers, while fixture 07 intentionally
+  // captures using shopMoney/order.currencyCode and is durably flagged for manual review.
   const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
   for (const name of ALL_REAL_FIXTURES) {
     const result = importShopifyFlow(loadFixture(name), { toolDescriptors: allWithCompanions });
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.report.validation.findings)}`);
-    assert.equal(result.report.migrationStatus, 'complete', `${name}: expected complete migrationStatus`);
     assert.deepEqual(result.report.unresolvedPlaceholderIds, [], `${name}: expected zero unresolved placeholders`);
-    assert.deepEqual(result.report.manualReviewNodeIds, [], `${name}: expected zero manual review nodes`);
 
     const assessment = result.report.migrationAssessment;
-    assert.equal(assessment.status, 'ready', `${name}: expected ready assessment`);
-    assert.equal(assessment.activationBlocked, false, `${name}: expected activationBlocked=false`);
     assert.equal(assessment.unresolvedPlaceholderCount, 0, `${name}`);
-    assert.equal(assessment.manualReviewCount, 0, `${name}`);
     assert.equal(assessment.totalSteps, result.report.totalSourceNodes, `${name}`);
-    assert.equal(assessment.translatedSteps, assessment.totalSteps, `${name}`);
     assert.ok(assessment.stepDiffs.length > 0, `${name}`);
-    assert.ok(
-      assessment.stepDiffs.every(diff => diff.status === 'translated'),
-      `${name}: ${JSON.stringify(assessment.stepDiffs)}`,
-    );
     assert.ok(assessment.accountsRequired.includes('shopify'), `${name}: ${JSON.stringify(assessment.accountsRequired)}`);
+
+    if (name === '07-draft-order-and-core-admin-actions.flow') {
+      const captureNode = result.definition.nodes.find(
+        n => n.type === 'connect_tool' && n.tool === 'shopify_capture_payment',
+      );
+      assert.ok(captureNode, `${name}: expected shopify_capture_payment node`);
+      assert.equal(captureNode.manualReviewRequired, true, `${name}: expected manualReviewRequired on capture node`);
+      assert.deepEqual(captureNode.config, {
+        manualReviewRequired: true,
+        manualReviewReasons: ['SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW'],
+      });
+      const captureWarning = result.report.warnings.find(
+        w => w.code === 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW' && w.nodeId === captureNode.id,
+      );
+      assert.ok(captureWarning, `${name}: expected SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW warning`);
+      assert.match(captureWarning.message, /OrderCaptureInput/i);
+      assert.match(captureWarning.message, /presentment/i);
+      assert.equal(result.report.migrationStatus, 'partial', `${name}: expected partial migrationStatus`);
+      assert.deepEqual(result.report.manualReviewNodeIds, [captureNode.id], `${name}: expected capture node in manualReviewNodeIds`);
+      assert.equal(assessment.status, 'blocked', `${name}: expected blocked assessment`);
+      assert.equal(assessment.activationBlocked, true, `${name}: expected activationBlocked=true`);
+      assert.equal(assessment.manualReviewCount, 1, `${name}`);
+      assert.equal(assessment.translatedSteps, assessment.totalSteps - 1, `${name}`);
+      const captureDiff = assessment.stepDiffs.find(diff => diff.targetNodeId === captureNode.id);
+      assert.ok(captureDiff, `${name}: expected stepDiff for capture node`);
+      assert.equal(captureDiff.status, 'manual_review', `${name}`);
+      assert.ok(
+        assessment.stepDiffs
+          .filter(diff => diff.targetNodeId !== captureNode.id)
+          .every(diff => diff.status === 'translated'),
+        `${name}: ${JSON.stringify(assessment.stepDiffs)}`,
+      );
+    } else {
+      assert.equal(result.report.migrationStatus, 'complete', `${name}: expected complete migrationStatus`);
+      assert.deepEqual(result.report.manualReviewNodeIds, [], `${name}: expected zero manual review nodes`);
+      assert.equal(assessment.status, 'ready', `${name}: expected ready assessment`);
+      assert.equal(assessment.activationBlocked, false, `${name}: expected activationBlocked=false`);
+      assert.equal(assessment.manualReviewCount, 0, `${name}`);
+      assert.equal(assessment.translatedSteps, assessment.totalSteps, `${name}`);
+      assert.ok(
+        assessment.stepDiffs.every(diff => diff.status === 'translated'),
+        `${name}: ${JSON.stringify(assessment.stepDiffs)}`,
+      );
+    }
 
     assert.deepEqual(scanRawSecrets(result.definition), [], `${name}: secret scan`);
     const ts = validateFlowDefinition(result.definition, { strict: true, toolSchemasByProfile });
@@ -2384,4 +2434,239 @@ test('P0-6: dry-run preserves two distinct >53-bit order IDs losslessly via admi
   assert.notEqual(key1, key2);
   assert.ok(key1.endsWith(`:${gid1}`));
   assert.ok(key2.endsWith(`:${gid2}`));
+});
+
+test('P0-3 Defect A: capture_payment durably flags shop-money / non-presentment currency imports for activation-blocking review while keeping omitted and presentment-money captures ready', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  const buildCaptureFlow = (name, fields) => ({
+    __metadata: { version: 0.1, name },
+    root: {
+      steps: [
+        {
+          step_id: 't_order',
+          task_id: 'shopify::admin::order_created',
+          task_type: 'TRIGGER',
+          name: 'Order created',
+          config_field_values: [],
+        },
+        {
+          step_id: 'cap_step',
+          task_id: 'shopify::admin::capture_payment',
+          task_type: 'ACTION',
+          name: 'Capture order payment',
+          config_field_values: fields,
+        },
+      ],
+      links: [{ from_step_id: 't_order', from_port_id: 'output', to_step_id: 'cap_step', to_port_id: 'input' }],
+    },
+  });
+
+  // 1. Positive cases that MUST remain ready with activationBlocked: false and zero manual review flags.
+  const readyCases = [
+    {
+      label: 'omitted amount and currency',
+      fields: [],
+      expectedAmount: undefined,
+      expectedCurrency: undefined,
+    },
+    {
+      label: 'totalPriceSet.presentmentMoney amount + currencyCode',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.totalPriceSet.presentmentMoney.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.totalPriceSet.presentmentMoney.currencyCode }}' },
+      ],
+      expectedAmount: { $expr: 'str(trigger.payload.total_price_set.presentment_money.amount)' },
+      expectedCurrency: { $expr: 'str(trigger.payload.total_price_set.presentment_money.currency_code)' },
+      expectedSimAmount: '92.50',
+      expectedSimCurrency: 'EUR',
+    },
+    {
+      label: 'currentTotalPriceSet.presentmentMoney.amount + order.presentmentCurrencyCode',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.currentTotalPriceSet.presentmentMoney.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.presentmentCurrencyCode }}' },
+      ],
+      expectedAmount: { $expr: 'str(trigger.payload.current_total_price_set.presentment_money.amount)' },
+      expectedCurrency: { $expr: 'str(trigger.payload.presentment_currency)' },
+      expectedSimAmount: '92.50',
+      expectedSimCurrency: 'EUR',
+    },
+    {
+      label: 'REST presentment_money amount + presentment_currency',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.total_price_set.presentment_money.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.presentment_currency }}' },
+      ],
+      expectedAmount: { $expr: 'str(trigger.payload.total_price_set.presentment_money.amount)' },
+      expectedCurrency: { $expr: 'str(trigger.payload.presentment_currency)' },
+      expectedSimAmount: '92.50',
+      expectedSimCurrency: 'EUR',
+    },
+    {
+      label: 'omitted amount + order.presentment_currency',
+      fields: [{ config_field_id: 'currency', value: '{{ order.presentment_currency }}' }],
+      expectedAmount: undefined,
+      expectedCurrency: { $expr: 'str(trigger.payload.presentment_currency)' },
+      expectedSimCurrency: 'EUR',
+    },
+    {
+      label: 'presentmentMoney amount + omitted currency',
+      fields: [{ config_field_id: 'amount', value: '{{ order.totalPriceSet.presentmentMoney.amount }}' }],
+      expectedAmount: { $expr: 'str(trigger.payload.total_price_set.presentment_money.amount)' },
+      expectedCurrency: undefined,
+      expectedSimAmount: '92.50',
+    },
+  ];
+
+  const multiCurrencyPayload = {
+    id: 7702,
+    admin_graphql_api_id: 'gid://shopify/Order/7702',
+    currency: 'USD',
+    presentment_currency: 'EUR',
+    total_price: '100.00',
+    total_price_set: {
+      shop_money: { amount: '100.00', currency_code: 'USD' },
+      presentment_money: { amount: '92.50', currency_code: 'EUR' },
+    },
+    current_total_price_set: {
+      shop_money: { amount: '100.00', currency_code: 'USD' },
+      presentment_money: { amount: '92.50', currency_code: 'EUR' },
+    },
+  };
+
+  for (const tc of readyCases) {
+    const res = importShopifyFlow(buildCaptureFlow(`Ready Capture (${tc.label})`, tc.fields), {
+      toolDescriptors: allWithCompanions,
+    });
+    assert.equal(res.ok, true, `${tc.label}: ${JSON.stringify(res.report.validation.findings)}`);
+    assert.equal(res.report.migrationStatus, 'complete', tc.label);
+    assert.deepEqual(res.report.unresolvedPlaceholderIds, [], tc.label);
+    assert.deepEqual(res.report.manualReviewNodeIds, [], tc.label);
+    assert.equal(res.report.migrationAssessment.status, 'ready', tc.label);
+    assert.equal(res.report.migrationAssessment.activationBlocked, false, tc.label);
+    assert.equal(res.report.migrationAssessment.manualReviewCount, 0, tc.label);
+    assert.equal(
+      res.report.warnings.some(w => w.code === 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW'),
+      false,
+      tc.label,
+    );
+
+    const captureNode = res.definition.nodes.find(n => n.id === 'cap_step');
+    assert.ok(captureNode, tc.label);
+    assert.equal(captureNode.manualReviewRequired, undefined, tc.label);
+    assert.equal(captureNode.config, undefined, tc.label);
+    assert.deepEqual(captureNode.args.amount, tc.expectedAmount, tc.label);
+    assert.deepEqual(captureNode.args.currency, tc.expectedCurrency, tc.label);
+
+    assert.deepEqual(scanRawSecrets(res.definition), [], tc.label);
+    const ts = validateFlowDefinition(res.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], `${tc.label}: ${JSON.stringify(ts.findings)}`);
+    const wasm = await wasmValidateFlow(res.definition);
+    assert.equal(wasm.valid, true, `${tc.label}: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], tc.label);
+
+    const sim = await simulateFlowDryRun(res.definition, {
+      strictKernelExpr: true,
+      triggerPayload: { ...EVENT_META, payload: multiCurrencyPayload },
+    });
+    assert.equal(sim.ok, true, `${tc.label}: ${sim.error}`);
+    const captureOutArgs = sim.steps.find(step => step.nodeId === 'cap_step')?.output?.args;
+    assert.equal(captureOutArgs.order_id, 'gid://shopify/Order/7702', tc.label);
+    if (tc.expectedSimAmount !== undefined) assert.equal(captureOutArgs.amount, tc.expectedSimAmount, tc.label);
+    if (tc.expectedSimCurrency !== undefined) assert.equal(captureOutArgs.currency, tc.expectedSimCurrency, tc.label);
+  }
+
+  // 2. Negative cases referencing shop money or non-presentment currency MUST be durably flagged and block activation
+  // while still validating cleanly as drafts in both TS and Rust WASM.
+  const flaggedCases = [
+    {
+      label: 'totalPriceSet.shopMoney.amount + order.currencyCode',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.totalPriceSet.shopMoney.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.currencyCode }}' },
+      ],
+    },
+    {
+      label: 'currentTotalPriceSet.shopMoney.amount only',
+      fields: [{ config_field_id: 'amount', value: '{{ order.currentTotalPriceSet.shopMoney.amount }}' }],
+    },
+    {
+      label: 'REST order.total_price only',
+      fields: [{ config_field_id: 'amount', value: '{{ order.total_price }}' }],
+    },
+    {
+      label: 'order.currencyCode only',
+      fields: [{ config_field_id: 'currency', value: '{{ order.currencyCode }}' }],
+    },
+    {
+      label: 'REST order.currency only',
+      fields: [{ config_field_id: 'currency', value: '{{ order.currency }}' }],
+    },
+    {
+      label: 'static hardcoded USD currency',
+      fields: [
+        { config_field_id: 'amount', value: '50.00' },
+        { config_field_id: 'currency', value: 'USD' },
+      ],
+    },
+    {
+      label: 'shopMoney amount mixed with presentment_currency',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.totalPriceSet.shopMoney.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.presentment_currency }}' },
+      ],
+    },
+    {
+      label: 'presentmentMoney amount mixed with order.currencyCode',
+      fields: [
+        { config_field_id: 'amount', value: '{{ order.totalPriceSet.presentmentMoney.amount }}' },
+        { config_field_id: 'currency', value: '{{ order.currencyCode }}' },
+      ],
+    },
+  ];
+
+  for (const tc of flaggedCases) {
+    const res = importShopifyFlow(buildCaptureFlow(`Flagged Capture (${tc.label})`, tc.fields), {
+      toolDescriptors: allWithCompanions,
+    });
+    assert.equal(res.ok, true, `${tc.label}: ${JSON.stringify(res.report.validation.findings)}`);
+    assert.equal(res.report.migrationStatus, 'partial', tc.label);
+    assert.deepEqual(res.report.unresolvedPlaceholderIds, [], tc.label);
+    assert.deepEqual(res.report.manualReviewNodeIds, ['cap_step'], tc.label);
+    assert.equal(res.report.migrationAssessment.status, 'blocked', tc.label);
+    assert.equal(res.report.migrationAssessment.activationBlocked, true, tc.label);
+    assert.equal(res.report.migrationAssessment.manualReviewCount, 1, tc.label);
+
+    const warn = res.report.warnings.find(w => w.code === 'SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW');
+    assert.ok(warn, `${tc.label}: expected SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW warning`);
+    assert.equal(warn.nodeId, 'cap_step', tc.label);
+    assert.match(warn.message, /OrderCaptureInput/i, tc.label);
+    assert.match(warn.message, /presentment/i, tc.label);
+    assert.match(warn.message, /authorization transaction/i, tc.label);
+
+    const captureNode = res.definition.nodes.find(n => n.id === 'cap_step');
+    assert.ok(captureNode, tc.label);
+    assert.equal(captureNode.manualReviewRequired, true, tc.label);
+    assert.deepEqual(
+      captureNode.config,
+      {
+        manualReviewRequired: true,
+        manualReviewReasons: ['SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW'],
+      },
+      tc.label,
+    );
+
+    const capDiff = res.report.migrationAssessment.stepDiffs.find(diff => diff.sourceStepId === 'cap_step');
+    assert.ok(capDiff, tc.label);
+    assert.equal(capDiff.status, 'manual_review', tc.label);
+
+    assert.deepEqual(scanRawSecrets(res.definition), [], tc.label);
+    const ts = validateFlowDefinition(res.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], `${tc.label}: ${JSON.stringify(ts.findings)}`);
+    const wasm = await wasmValidateFlow(res.definition);
+    assert.equal(wasm.valid, true, `${tc.label}: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], tc.label);
+  }
 });
