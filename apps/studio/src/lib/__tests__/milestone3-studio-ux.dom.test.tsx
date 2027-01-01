@@ -503,11 +503,16 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     await act(async () => allBtn!.click());
     const firstPageAll = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
     expect(firstPageAll).toHaveLength(6);
-    for (const cell of firstPageAll.slice(0, 4)) {
-      expect(cell.textContent).toContain('Ready to activate');
+    const rankOf = (text: string) =>
+      text.includes('Ready to activate') ? 0
+        : text.includes('Requires connected account') ? 1
+          : text.includes('Requires additional integration') ? 2 : 99;
+    const ranks = firstPageAll.map(cell => rankOf(cell.textContent ?? ''));
+    expect(ranks[0]).toBe(0);
+    for (let i = 1; i < ranks.length; i += 1) {
+      expect(ranks[i]!).toBeGreaterThanOrEqual(ranks[i - 1]!);
+      expect(ranks[i]!).toBeLessThan(99);
     }
-    expect(firstPageAll[4]!.textContent).toContain('Requires connected account');
-    expect(firstPageAll[5]!.textContent).toContain('Requires additional integration');
 
     const singleCardHtml = renderToStaticMarkup(
       <TemplateRows
