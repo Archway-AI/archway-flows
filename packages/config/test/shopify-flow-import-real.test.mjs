@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import {
   DEFAULT_COMMERCE_TOOL_DESCRIPTORS,
+  SHOPIFY_REFRESHED_RESOURCE_FIELDS,
   evaluateKernelExpr,
   importShopifyFlow,
   scanRawSecrets,
@@ -697,4 +698,527 @@ test('all real Shopify .flow fixtures validate strictly against top25.ts schemas
     const wasm = await wasmValidateFlow(result.definition);
     assert.equal(wasm.valid, true, `${name}: ${JSON.stringify(wasm.errors)}`);
   }
+});
+
+test('02 real shopify_get_order output shape: 48h unfulfilled SLA alert runs on unfulfilled, skips on fulfilled, and uses refreshed total_price/note/tags', async () => {
+  const raw = loadFixture('02-wait-48h-unfulfilled-alert.flow');
+  const result = importShopifyFlow(raw, { useDefaultCommerceDescriptors: true });
+  await assertFullValidationParity(result);
+
+  const refreshNode = result.definition.nodes.find(n => n.type === 'refresh_entity');
+  const branchNode = result.definition.nodes.find(n => n.type === 'branch');
+  const slackNode = result.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'slack_post_message');
+  const metaNode = result.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
+  assert.ok(refreshNode && branchNode && slackNode && metaNode);
+
+  // Pre-wait webhook payload has stale total_price, tags, and note that change during the 48h wait.
+  const staleTriggerPayload = {
+    ...EVENT_META,
+    payload: {
+      id: 101,
+      name: '#101',
+      fulfillment_status: null,
+      total_price: '120.00',
+      tags: 'stale-tag',
+      note: 'Original stale note',
+    },
+  };
+
+  // Exact real shopify_get_order connector output shape.
+  const realUnfulfilledOrder = {
+    order_id: '101',
+    order_number: '#101',
+    total_cents: 78500,
+    total_price: '785.00',
+    currency: 'USD',
+    fulfillment_status: 'unfulfilled',
+    display_fulfillment_status: 'UNFULFILLED',
+    financial_status: 'paid',
+    tags: ['vip'],
+    note: 'Rush shipping',
+    email: 'buyer@shop.test',
+    customer_id: '501',
+    fulfillment_orders: [{ id: 'gid://shopify/FulfillmentOrder/1', status: 'OPEN' }],
+  };
+
+  // (a) & (c) Positive case: fulfillment_status='unfulfilled' evaluates true, executes Slack & metafield with refreshed values.
+  const positive = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: realUnfulfilledOrder },
+  });
+  assert.equal(positive.sim.ok, true, positive.sim.error);
+  const posBranch = positive.sim.steps.find(entry => entry.nodeId === branchNode.id);
+  const posSlack = positive.sim.steps.find(entry => entry.nodeId === slackNode.id);
+  const posMeta = positive.sim.steps.find(entry => entry.nodeId === metaNode.id);
+  assert.equal(posBranch?.output?.result, true);
+  assert.ok(posSlack, 'expected Slack escalation step to execute when refreshed order is unfulfilled');
+  assert.ok(posMeta, 'expected metafield update step to execute when refreshed order is unfulfilled');
+  assert.equal(
+    posSlack.output.args.text,
+    'Order #101 ($785.00) still unfulfilled after 48h. Tags: vip',
+  );
+  assert.equal(posSlack.output.args.text.includes('120.00'), false);
+  assert.equal(posSlack.output.args.text.includes('stale-tag'), false);
+  assert.equal(posMeta.output.args.owner_id, 'gid://shopify/Order/101');
+  assert.equal(posMeta.output.args.value, 'breached:Rush shipping');
+  assert.equal(posMeta.output.args.value.includes('Original stale note'), false);
+
+  // Also verify direct simulateFlowDryRun (without pre-pinning presence code nodes) routes true for 'unfulfilled'
+  // and false for 'fulfilled' via onReadOnlyTool.
+  const directPositive = await simulateFlowDryRun(result.definition, {
+    strictKernelExpr: true,
+    triggerPayload: staleTriggerPayload,
+    onReadOnlyTool: async node => (node.id === refreshNode.id ? realUnfulfilledOrder : { ok: true }),
+  });
+  assert.equal(directPositive.ok, true, directPositive.error);
+  assert.equal(directPositive.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, true);
+  assert.ok(directPositive.steps.some(entry => entry.nodeId === slackNode.id));
+  assert.ok(directPositive.steps.some(entry => entry.nodeId === metaNode.id));
+
+  // (b) Negative case: fulfillment_status='fulfilled' evaluates false, neither Slack nor metafield executes.
+  const realFulfilledOrder = {
+    ...realUnfulfilledOrder,
+    fulfillment_status: 'fulfilled',
+    display_fulfillment_status: 'FULFILLED',
+    fulfillment_orders: [{ id: 'gid://shopify/FulfillmentOrder/1', status: 'CLOSED' }],
+  };
+  const negative = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: realFulfilledOrder },
+  });
+  assert.equal(negative.sim.ok, true, negative.sim.error);
+  assert.equal(negative.sim.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, false);
+  assert.equal(negative.sim.steps.some(entry => entry.nodeId === slackNode.id), false);
+  assert.equal(negative.sim.steps.some(entry => entry.nodeId === metaNode.id), false);
+
+  // Missing fulfillment_status fails closed and executes neither Slack nor metafield.
+  const { fulfillment_status: _omitted, ...missingStatusOrder } = realUnfulfilledOrder;
+  const missing = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: missingStatusOrder },
+  });
+  assert.equal(missing.sim.ok, true, missing.sim.error);
+  assert.equal(missing.sim.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, false);
+  assert.equal(missing.sim.steps.some(entry => entry.nodeId === slackNode.id), false);
+  assert.equal(missing.sim.steps.some(entry => entry.nodeId === metaNode.id), false);
+});
+
+test('09 real shopify_get_customer output shape: post-wait customer refresh evaluates total_spent, orders_count, tags accurately', async () => {
+  const raw = loadFixture('09-customer-wait-refresh-and-metafield.flow');
+  const result = importShopifyFlow(raw, { useDefaultCommerceDescriptors: true });
+  await assertFullValidationParity(result);
+
+  const refreshNode = result.definition.nodes.find(n => n.type === 'refresh_entity');
+  const branchNode = result.definition.nodes.find(n => n.type === 'branch');
+  const metafields = result.definition.nodes.filter(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
+  assert.ok(refreshNode && branchNode && metafields.length === 2);
+
+  const staleTriggerPayload = {
+    ...EVENT_META,
+    payload: {
+      id: 9001,
+      email: 'stale@shop.test',
+      total_spent: '50.00',
+      orders_count: 1,
+      tags: '',
+    },
+  };
+
+  // Exact real shopify_get_customer connector output shape.
+  const realCustomerGold = {
+    customer_id: '9001',
+    email: 'ada@shop.test',
+    first_name: 'Ada',
+    last_name: 'Lovelace',
+    state: 'enabled',
+    tags: ['loyalty', 'early-adopter'],
+    orders_count: 14,
+    total_spent: '1499.60',
+    currency: 'USD',
+    email_marketing_consent: { state: 'subscribed', opt_in_level: 'single_opt_in' },
+  };
+
+  const positive = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: realCustomerGold },
+  });
+  assert.equal(positive.sim.ok, true, positive.sim.error);
+  assert.equal(positive.sim.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, true);
+  const custMetaStep = positive.sim.steps.find(entry => entry.nodeId === metafields[0].id);
+  const companyMetaStep = positive.sim.steps.find(entry => entry.nodeId === metafields[1].id);
+  assert.ok(custMetaStep && companyMetaStep);
+  assert.equal(custMetaStep.output.args.owner_id, 'gid://shopify/Customer/9001');
+  assert.equal(custMetaStep.output.args.value, 'gold-1500');
+  assert.equal(companyMetaStep.output.args.owner_id, 'gid://shopify/Company/42');
+  assert.equal(companyMetaStep.output.args.value, 'gold');
+
+  // Below spend threshold -> branch false, neither metafield executes.
+  const belowSpend = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: { ...realCustomerGold, total_spent: '420.00', orders_count: 3 } },
+  });
+  assert.equal(belowSpend.sim.ok, true, belowSpend.sim.error);
+  assert.equal(belowSpend.sim.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, false);
+  assert.equal(belowSpend.sim.steps.some(entry => entry.nodeId === metafields[0].id), false);
+  assert.equal(belowSpend.sim.steps.some(entry => entry.nodeId === metafields[1].id), false);
+
+  // Missing loyalty tag -> branch false, neither metafield executes.
+  const missingTag = await executeCodeAndSimulate(result.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [refreshNode.id]: { ...realCustomerGold, tags: ['newsletter'] } },
+  });
+  assert.equal(missingTag.sim.ok, true, missingTag.sim.error);
+  assert.equal(missingTag.sim.steps.find(entry => entry.nodeId === branchNode.id)?.output?.result, false);
+  assert.equal(missingTag.sim.steps.some(entry => entry.nodeId === metafields[0].id), false);
+
+  // Also test post-wait customer condition reading orders_count + state + tags + total_spent.
+  const ordersCountFlow = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Customer Orders Count Post-Wait' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::customer_updated', task_type: 'TRIGGER', name: 'Customer updated', config_field_values: [] },
+          { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 12h', config_field_values: [{ config_field_id: 'duration', value: '12' }, { config_field_id: 'unit', value: 'HOURS' }] },
+          {
+            step_id: 'c1',
+            task_id: 'shopify::flow::condition',
+            task_type: 'CONDITION',
+            name: 'Repeat buyer',
+            config_field_values: [
+              {
+                config_field_id: 'condition',
+                value: JSON.stringify({
+                  operator: 'AND',
+                  conditions: [
+                    { field: 'customer.numberOfOrders', operator: 'GREATER_THAN_OR_EQUAL_TO', value: 10 },
+                    { field: 'customer.state', operator: 'EQUAL_TO', value: 'ENABLED' },
+                    { field: 'customer.tags', operator: 'INCLUDES', value: 'loyalty' },
+                  ],
+                }),
+              },
+            ],
+          },
+          {
+            step_id: 'a1',
+            task_id: 'slack::send_slack_message',
+            task_type: 'ACTION',
+            name: 'Notify VIP desk',
+            config_field_values: [
+              { config_field_id: 'channel', value: '#vip' },
+              { config_field_id: 'message', value: 'VIP {{ customer.firstName }} has {{ customer.ordersCount }} orders (${{ customer.totalSpent }})' },
+            ],
+          },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+          { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  await assertFullValidationParity(ordersCountFlow);
+  const custRefresh = ordersCountFlow.definition.nodes.find(n => n.type === 'refresh_entity');
+  const custSlack = ordersCountFlow.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'slack_post_message');
+  assert.ok(custRefresh && custSlack);
+
+  const repeatHit = await executeCodeAndSimulate(ordersCountFlow.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [custRefresh.id]: realCustomerGold },
+  });
+  assert.equal(repeatHit.sim.ok, true, repeatHit.sim.error);
+  const repeatSlack = repeatHit.sim.steps.find(entry => entry.nodeId === custSlack.id);
+  assert.ok(repeatSlack);
+  assert.equal(repeatSlack.output.args.text, 'VIP Ada has 14 orders ($1499.60)');
+
+  const repeatMiss = await executeCodeAndSimulate(ordersCountFlow.definition, staleTriggerPayload, {
+    readOnlyOutputs: { [custRefresh.id]: { ...realCustomerGold, orders_count: 2 } },
+  });
+  assert.equal(repeatMiss.sim.ok, true, repeatMiss.sim.error);
+  assert.equal(repeatMiss.sim.steps.some(entry => entry.nodeId === custSlack.id), false);
+});
+
+test('fulfillment_status enum normalization handles UNFULFILLED, != UNFULFILLED, PARTIALLY_FULFILLED, ON_HOLD, IN_PROGRESS, RESTOCKED, and IS_ONE_OF across refreshed and webhook outputs', async () => {
+  const buildPostWaitStatusFlow = (operator, value) =>
+    importShopifyFlow(
+      {
+        __metadata: { version: 0.1, name: `Status ${operator} ${JSON.stringify(value)}` },
+        root: {
+          steps: [
+            { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+            { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 1h', config_field_values: [{ config_field_id: 'duration', value: '1' }, { config_field_id: 'unit', value: 'HOURS' }] },
+            {
+              step_id: 'c1',
+              task_id: 'shopify::flow::condition',
+              task_type: 'CONDITION',
+              name: 'Check status',
+              config_field_values: [
+                { config_field_id: 'condition', value: JSON.stringify({ field: 'order.displayFulfillmentStatus', operator, value }) },
+              ],
+            },
+            {
+              step_id: 'a1',
+              task_id: 'slack::send_slack_message',
+              task_type: 'ACTION',
+              name: 'Notify',
+              config_field_values: [
+                { config_field_id: 'channel', value: '#ops' },
+                { config_field_id: 'message', value: 'Matched' },
+              ],
+            },
+          ],
+          links: [
+            { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+            { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+            { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'a1', to_port_id: 'input' },
+          ],
+        },
+      },
+      { useDefaultCommerceDescriptors: true },
+    );
+
+  const checkStatus = async (imported, refreshedOutput) => {
+    const refreshNode = imported.definition.nodes.find(n => n.type === 'refresh_entity');
+    const slackNode = imported.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'slack_post_message');
+    const { sim } = await executeCodeAndSimulate(
+      imported.definition,
+      { ...EVENT_META, payload: { id: 101, name: '#101', fulfillment_status: null } },
+      { readOnlyOutputs: { [refreshNode.id]: refreshedOutput } },
+    );
+    assert.equal(sim.ok, true, sim.error);
+    return sim.steps.some(entry => entry.nodeId === slackNode.id);
+  };
+
+  // != UNFULFILLED must reject both 'unfulfilled' AND null AND missing, and accept 'fulfilled' / 'partial' / 'on_hold' / 'in_progress'.
+  const neqUnfulfilled = buildPostWaitStatusFlow('NOT_EQUAL_TO', 'UNFULFILLED');
+  await assertFullValidationParity(neqUnfulfilled);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101', fulfillment_status: 'fulfilled' }), true);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101', fulfillment_status: 'partial' }), true);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101', fulfillment_status: 'on_hold' }), true);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101', fulfillment_status: 'unfulfilled' }), false);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101', fulfillment_status: null }), false);
+  assert.equal(await checkStatus(neqUnfulfilled, { order_id: '101' }), false);
+
+  // Normalized enum comparisons for FULFILLED, PARTIALLY_FULFILLED, ON_HOLD, IN_PROGRESS, RESTOCKED.
+  for (const [graphqlEnum, connectorValue] of [
+    ['FULFILLED', 'fulfilled'],
+    ['PARTIALLY_FULFILLED', 'partial'],
+    ['ON_HOLD', 'on_hold'],
+    ['IN_PROGRESS', 'in_progress'],
+    ['RESTOCKED', 'restocked'],
+  ]) {
+    const imported = buildPostWaitStatusFlow('EQUAL_TO', graphqlEnum);
+    await assertFullValidationParity(imported);
+    assert.equal(await checkStatus(imported, { order_id: '101', fulfillment_status: connectorValue }), true, graphqlEnum);
+    assert.equal(await checkStatus(imported, { order_id: '101', fulfillment_status: 'unfulfilled' }), false, graphqlEnum);
+  }
+
+  // IS_ONE_OF / IS_NOT_ONE_OF including UNFULFILLED matches both 'unfulfilled' and null while failing closed when missing.
+  const oneOf = buildPostWaitStatusFlow('IS_ONE_OF', ['UNFULFILLED', 'ON_HOLD']);
+  await assertFullValidationParity(oneOf);
+  assert.equal(await checkStatus(oneOf, { order_id: '101', fulfillment_status: 'unfulfilled' }), true);
+  assert.equal(await checkStatus(oneOf, { order_id: '101', fulfillment_status: null }), true);
+  assert.equal(await checkStatus(oneOf, { order_id: '101', fulfillment_status: 'on_hold' }), true);
+  assert.equal(await checkStatus(oneOf, { order_id: '101', fulfillment_status: 'fulfilled' }), false);
+  assert.equal(await checkStatus(oneOf, { order_id: '101' }), false);
+
+  const notOneOf = buildPostWaitStatusFlow('IS_NOT_ONE_OF', ['UNFULFILLED', 'ON_HOLD']);
+  await assertFullValidationParity(notOneOf);
+  assert.equal(await checkStatus(notOneOf, { order_id: '101', fulfillment_status: 'fulfilled' }), true);
+  assert.equal(await checkStatus(notOneOf, { order_id: '101', fulfillment_status: 'unfulfilled' }), false);
+  assert.equal(await checkStatus(notOneOf, { order_id: '101', fulfillment_status: null }), false);
+  assert.equal(await checkStatus(notOneOf, { order_id: '101', fulfillment_status: 'on_hold' }), false);
+  assert.equal(await checkStatus(notOneOf, { order_id: '101' }), false);
+
+  // Negated NOT (fulfillment_status != UNFULFILLED) hoists presence guard and fails closed when field is missing.
+  const notNeqUnfulfilled = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'NOT NEQ UNFULFILLED' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+          { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 1h', config_field_values: [{ config_field_id: 'duration', value: '1' }, { config_field_id: 'unit', value: 'HOURS' }] },
+          {
+            step_id: 'c1',
+            task_id: 'shopify::flow::condition',
+            task_type: 'CONDITION',
+            name: 'Negated check',
+            config_field_values: [
+              {
+                config_field_id: 'condition',
+                value: JSON.stringify({
+                  combinator: 'NOT',
+                  conditions: [{ field: 'order.displayFulfillmentStatus', operator: 'NOT_EQUAL_TO', value: 'UNFULFILLED' }],
+                }),
+              },
+            ],
+          },
+          {
+            step_id: 'a1',
+            task_id: 'slack::send_slack_message',
+            task_type: 'ACTION',
+            name: 'Notify',
+            config_field_values: [
+              { config_field_id: 'channel', value: '#ops' },
+              { config_field_id: 'message', value: 'Still unfulfilled' },
+            ],
+          },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+          { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  await assertFullValidationParity(notNeqUnfulfilled);
+  assert.equal(await checkStatus(notNeqUnfulfilled, { order_id: '101', fulfillment_status: 'unfulfilled' }), true);
+  assert.equal(await checkStatus(notNeqUnfulfilled, { order_id: '101', fulfillment_status: null }), true);
+  assert.equal(await checkStatus(notNeqUnfulfilled, { order_id: '101', fulfillment_status: 'fulfilled' }), false);
+  assert.equal(await checkStatus(notNeqUnfulfilled, { order_id: '101' }), false);
+
+  // Raw pre-wait webhook payloads also match BOTH 'unfulfilled' and null for UNFULFILLED.
+  const rawWebhookUnfulfilled = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Webhook UNFULFILLED' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+          {
+            step_id: 'c1',
+            task_id: 'shopify::flow::condition',
+            task_type: 'CONDITION',
+            name: 'Unfulfilled webhook',
+            config_field_values: [
+              { config_field_id: 'condition', value: JSON.stringify({ field: 'order.displayFulfillmentStatus', operator: 'EQUAL_TO', value: 'UNFULFILLED' }) },
+            ],
+          },
+          {
+            step_id: 'a1',
+            task_id: 'slack::send_slack_message',
+            task_type: 'ACTION',
+            name: 'Notify',
+            config_field_values: [
+              { config_field_id: 'channel', value: '#ops' },
+              { config_field_id: 'message', value: 'Webhook unfulfilled' },
+            ],
+          },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+          { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  await assertFullValidationParity(rawWebhookUnfulfilled);
+  const webhookSlack = rawWebhookUnfulfilled.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'slack_post_message');
+  for (const [payload, expected] of [
+    [{ id: 101, fulfillment_status: 'unfulfilled' }, true],
+    [{ id: 101, fulfillment_status: null }, true],
+    [{ id: 101, fulfillment_status: 'fulfilled' }, false],
+    [{ id: 101 }, false],
+  ]) {
+    const { sim } = await executeCodeAndSimulate(rawWebhookUnfulfilled.definition, { ...EVENT_META, payload });
+    assert.equal(sim.ok, true, sim.error);
+    assert.equal(sim.steps.some(entry => entry.nodeId === webhookSlack.id), expected, JSON.stringify(payload));
+  }
+});
+
+test('authoritative refreshed resource contract blocks post-wait order/customer fields missing from shopify_get_order / shopify_get_customer', () => {
+  assert.deepEqual([...SHOPIFY_REFRESHED_RESOURCE_FIELDS.shopify_get_order].sort(), [
+    'currency',
+    'customer_id',
+    'display_fulfillment_status',
+    'email',
+    'financial_status',
+    'fulfillment_orders',
+    'fulfillment_status',
+    'note',
+    'order_id',
+    'order_number',
+    'tags',
+    'total_cents',
+    'total_price',
+  ]);
+  assert.deepEqual([...SHOPIFY_REFRESHED_RESOURCE_FIELDS.shopify_get_customer].sort(), [
+    'currency',
+    'customer_id',
+    'email',
+    'email_marketing_consent',
+    'first_name',
+    'last_name',
+    'orders_count',
+    'state',
+    'tags',
+    'total_spent',
+  ]);
+
+  // Post-wait order condition reading cancelledAt (not returned by shopify_get_order) fails closed instead of reading undefined.
+  const unrefreshedOrderCondition = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Unrefreshed Order Field Condition' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+          { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 48h', config_field_values: [{ config_field_id: 'duration', value: '48' }, { config_field_id: 'unit', value: 'HOURS' }] },
+          { step_id: 'c1', task_id: 'shopify::flow::condition', task_type: 'CONDITION', name: 'Not cancelled', config_field_values: [{ config_field_id: 'condition', value: '{"field":"order.cancelledAt","operator":"IS_EMPTY"}' }] },
+          { step_id: 'a1', task_id: 'slack::send_slack_message', task_type: 'ACTION', name: 'Notify', config_field_values: [{ config_field_id: 'channel', value: '#ops' }, { config_field_id: 'message', value: 'Active order' }] },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+          { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  assert.equal(unrefreshedOrderCondition.ok, false);
+  assert.ok(warningCodes(unrefreshedOrderCondition).includes('SHOPIFY_POST_WAIT_UNREFRESHED_FIELD'));
+  assert.equal(warningCodes(unrefreshedOrderCondition).includes('SHOPIFY_POST_WAIT_STALE_SNAPSHOT'), false);
+  assert.equal(unrefreshedOrderCondition.definition.nodes.some(n => n.type === 'refresh_entity'), false);
+  assert.equal(JSON.stringify(unrefreshedOrderCondition.definition).includes('cancelled_at'), false);
+  assert.equal(unrefreshedOrderCondition.definition.nodes.some(n => n.type === 'connect_tool'), false);
+
+  // Post-wait order template reading shippingAddress.city (not returned by shopify_get_order) fails closed.
+  const unrefreshedOrderTemplate = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Unrefreshed Order Field Template' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+          { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 48h', config_field_values: [{ config_field_id: 'duration', value: '48' }, { config_field_id: 'unit', value: 'HOURS' }] },
+          { step_id: 'a1', task_id: 'slack::send_slack_message', task_type: 'ACTION', name: 'Send city', config_field_values: [{ config_field_id: 'channel', value: '#ops' }, { config_field_id: 'message', value: 'City: {{ order.shippingAddress.city | upcase }}' }] },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  assert.equal(unrefreshedOrderTemplate.ok, false);
+  assert.ok(warningCodes(unrefreshedOrderTemplate).includes('SHOPIFY_POST_WAIT_UNREFRESHED_FIELD'));
+  assert.equal(JSON.stringify(unrefreshedOrderTemplate.definition).includes('shipping_address'), false);
+
+  // Post-wait customer template reading customer.phone (not returned by shopify_get_customer) fails closed.
+  const unrefreshedCustomerTemplate = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Unrefreshed Customer Field Template' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::customer_updated', task_type: 'TRIGGER', name: 'Customer updated', config_field_values: [] },
+          { step_id: 'w1', task_id: 'shopify::flow::wait', task_type: 'WAIT', name: 'Wait 24h', config_field_values: [{ config_field_id: 'duration', value: '24' }, { config_field_id: 'unit', value: 'HOURS' }] },
+          { step_id: 'a1', task_id: 'slack::send_slack_message', task_type: 'ACTION', name: 'Call customer', config_field_values: [{ config_field_id: 'channel', value: '#ops' }, { config_field_id: 'message', value: 'Phone: {{ customer.phone }}' }] },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'a1', to_port_id: 'input' },
+        ],
+      },
+    },
+    { useDefaultCommerceDescriptors: true },
+  );
+  assert.equal(unrefreshedCustomerTemplate.ok, false);
+  assert.ok(warningCodes(unrefreshedCustomerTemplate).includes('SHOPIFY_POST_WAIT_UNREFRESHED_FIELD'));
+  assert.equal(JSON.stringify(unrefreshedCustomerTemplate.definition).includes('phone'), false);
 });

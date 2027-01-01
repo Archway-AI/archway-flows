@@ -199,6 +199,12 @@ const REST_STATUS_ENUMS: Readonly<Record<string, Readonly<Record<string, string 
     PARTIAL: 'partial',
     PARTIALLY_FULFILLED: 'partial',
     RESTOCKED: 'restocked',
+    ON_HOLD: 'on_hold',
+    IN_PROGRESS: 'in_progress',
+    SCHEDULED: 'scheduled',
+    OPEN: 'open',
+    PENDING_FULFILLMENT: 'pending_fulfillment',
+    REQUEST_DECLINED: 'request_declined',
     UNFULFILLED: null,
   },
   status: STATUS_ENUM,
@@ -494,6 +500,36 @@ const REFRESH_ENTITY_BY_FAMILY: Readonly<Record<string, { readonly tool: string;
   product: { tool: 'shopify_get_product', idArg: 'product_id' },
   draftOrder: { tool: 'shopify_get_draft_order', idArg: 'draft_order_id' },
   fulfillmentOrder: { tool: 'shopify_get_fulfillment_order', idArg: 'fulfillment_order_id' },
+};
+
+export const SHOPIFY_REFRESHED_RESOURCE_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  shopify_get_order: new Set([
+    'order_id',
+    'order_number',
+    'total_cents',
+    'total_price',
+    'currency',
+    'fulfillment_status',
+    'display_fulfillment_status',
+    'financial_status',
+    'tags',
+    'note',
+    'email',
+    'customer_id',
+    'fulfillment_orders',
+  ]),
+  shopify_get_customer: new Set([
+    'customer_id',
+    'email',
+    'first_name',
+    'last_name',
+    'state',
+    'tags',
+    'orders_count',
+    'total_spent',
+    'currency',
+    'email_marketing_consent',
+  ]),
 };
 
 export interface ShopifyFlowImportOptions {
@@ -2184,10 +2220,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   };
 
   let stalePathProbe: Set<string> | null = null;
+  let unrefreshedFieldProbe: Map<string, { readonly field: string; readonly tool: string }> | null = null;
   const loopResourceKinds = new Map<string, string>();
   let outerLoopAliasProbe: Set<string> | null = null;
   const refreshNodeIds = new Set<string>();
-  let activeRefreshTarget: { readonly nodeId: string; readonly markUsed: () => void } | null = null;
+  let activeRefreshTarget: { readonly nodeId: string; readonly tool: string; readonly markUsed: () => void } | null = null;
 
   const actionKeyOfStep = (rec: StepRec): string => {
     const props = normalizeActionProps(rec.raw);
@@ -2272,11 +2309,20 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     translatedExpressions += 1;
     if (stalePathProbe !== null && isMutablePayloadPath(path, loop ? loopResourceKinds.get(loop.sourceId) : undefined)) {
       if (activeRefreshTarget !== null && (path === 'trigger.payload' || path.startsWith('trigger.payload.'))) {
-        activeRefreshTarget.markUsed();
-        path =
-          path === 'trigger.payload'
-            ? `steps.${activeRefreshTarget.nodeId}.output`
-            : `steps.${activeRefreshTarget.nodeId}.output.${path.slice('trigger.payload.'.length)}`;
+        const allowedFields = own(SHOPIFY_REFRESHED_RESOURCE_FIELDS, activeRefreshTarget.tool);
+        if (path === 'trigger.payload') {
+          activeRefreshTarget.markUsed();
+          path = `steps.${activeRefreshTarget.nodeId}.output`;
+        } else {
+          const relPath = path.slice('trigger.payload.'.length);
+          const topField = relPath.split('.')[0]!;
+          if (allowedFields !== undefined && !allowedFields.has(topField)) {
+            unrefreshedFieldProbe?.set(path, { field: topField, tool: activeRefreshTarget.tool });
+          } else {
+            activeRefreshTarget.markUsed();
+            path = `steps.${activeRefreshTarget.nodeId}.output.${relPath}`;
+          }
+        }
       } else {
         stalePathProbe.add(path);
       }
@@ -2435,7 +2481,19 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const isRefreshedOutput = segments[0] === 'steps' && segments[2] === 'output' && refreshNodeIds.has(segments[1]!);
     const inPayload = path.startsWith('trigger.payload.') || path.startsWith('loop.item.') || isRefreshedOutput;
     const enumTable = inPayload ? own(REST_STATUS_ENUMS, lastSegment) : undefined;
-    const enumValue = (raw: unknown): unknown => (typeof raw === 'string' && enumTable !== undefined && Object.hasOwn(enumTable, raw) ? enumTable[raw] : raw);
+    const enumValue = (raw: unknown): unknown => {
+      if (typeof raw !== 'string' || enumTable === undefined) return raw;
+      const key = raw.trim().toUpperCase();
+      return Object.hasOwn(enumTable, key) ? enumTable[key] : raw;
+    };
+    const presenceGuard = (): RecordValue => {
+      let key = context.presence.get(path);
+      if (key === undefined) {
+        key = context.presenceId(context.presence.size);
+        context.presence.set(path, key);
+      }
+      return { op: 'eq', path: `steps.${key}.output.present`, value: true };
+    };
     const emptyNode = (): RecordValue => ({
       op: 'or',
       children: [
@@ -2503,8 +2561,42 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       }
       const listValues = valueRaw.map(enumValue);
       if (listValues.includes(null)) {
-        reasons.push(`operator "${opRaw}" cannot match an unfulfilled status because the REST payload delivers it as null`);
-        return null;
+        if (lastSegment !== 'fulfillment_status') {
+          reasons.push(`operator "${opRaw}" cannot match a null status value`);
+          return null;
+        }
+        const seenValues = new Set<string>();
+        const nonNullValues: unknown[] = [];
+        for (const entry of listValues) {
+          const normalized = entry === null ? 'unfulfilled' : entry;
+          const dedupeKey = `${typeof normalized}:${String(normalized)}`;
+          if (seenValues.has(dedupeKey)) continue;
+          seenValues.add(dedupeKey);
+          nonNullValues.push(normalized);
+        }
+        const guard = presenceGuard();
+        const isNotList = op.includes('not');
+        if (isNotList) {
+          const notInCore: RecordValue =
+            nonNullValues.length === 1
+              ? { op: 'neq', path, value: nonNullValues[0] }
+              : choiceNode('not_in', path, nonNullValues);
+          const core: RecordValue = { op: 'and', children: [notInCore, { op: 'neq', path, value: null }] };
+          const node: RecordValue = { ...core };
+          context.guarded.set(node, { guards: [guard], core });
+          return node;
+        }
+        const inCore: RecordValue =
+          nonNullValues.length === 1
+            ? { op: 'eq', path, value: nonNullValues[0] }
+            : choiceNode('in', path, nonNullValues);
+        const core: RecordValue = { op: 'or', children: [inCore, { op: 'eq', path, value: null }] };
+        const node: RecordValue = {
+          op: 'or',
+          children: [inCore, { op: 'and', children: [guard, { op: 'eq', path, value: null }] }],
+        };
+        context.guarded.set(node, { guards: [guard], core });
+        return node;
       }
       if (isIdField) {
         const idType = gidType();
@@ -2553,16 +2645,37 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if ((isEqual || isNotEqual) && enumTable !== undefined && typeof valueRaw === 'string') {
       const mapped = enumValue(valueRaw);
       if (mapped !== null) return { op: isEqual ? 'eq' : 'neq', path, value: mapped };
-      let key = context.presence.get(path);
-      if (key === undefined) {
-        key = context.presenceId(context.presence.size);
-        context.presence.set(path, key);
+      const guard = presenceGuard();
+      if (lastSegment === 'fulfillment_status') {
+        if (isNotEqual) {
+          const core: RecordValue = {
+            op: 'and',
+            children: [
+              { op: 'neq', path, value: 'unfulfilled' },
+              { op: 'neq', path, value: null },
+            ],
+          };
+          const node: RecordValue = { ...core };
+          context.guarded.set(node, { guards: [guard], core });
+          return node;
+        }
+        const core: RecordValue = {
+          op: 'or',
+          children: [
+            { op: 'eq', path, value: 'unfulfilled' },
+            { op: 'eq', path, value: null },
+          ],
+        };
+        const node: RecordValue = {
+          op: 'or',
+          children: [
+            { op: 'eq', path, value: 'unfulfilled' },
+            { op: 'and', children: [guard, { op: 'eq', path, value: null }] },
+          ],
+        };
+        context.guarded.set(node, { guards: [guard], core });
+        return node;
       }
-      warnings.push({
-        code: 'SHOPIFY_NULL_STATUS_PRESENCE_CHECKED',
-        message: `Status check "${fieldRaw}" ${isEqual ? 'equal to' : 'not equal to'} "${valueRaw}" matches the REST null value only when the field is present in the payload; a missing field fails closed.`,
-      });
-      const guard: RecordValue = { op: 'eq', path: `steps.${key}.output.present`, value: true };
       const core: RecordValue = { op: isEqual ? 'eq' : 'neq', path, value: null };
       const node: RecordValue = { op: 'and', children: [guard, core] };
       context.guarded.set(node, { guards: [guard], core });
@@ -2677,7 +2790,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         const info = budget.guarded.get(value);
         if (info) {
           for (const guard of info.guards) if (!guards.some(existing => existing.path === guard.path)) guards.push(guard);
-          return stripGuards(info.core);
+          return info.core === value ? value : stripGuards(info.core);
         }
         if (Array.isArray(value.children)) return { ...value, children: value.children.map(child => stripGuards(child as RecordValue)) };
         if (isRecord(value.child)) return { ...value, child: stripGuards(value.child) };
@@ -4142,8 +4255,16 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     }
     const branchNode: RecordValue = { id: rec.nodeId, type: 'branch', title: rec.title, condition };
     const chain: RecordValue[] = [];
+    const conditionJson = JSON.stringify(condition);
     for (const [path, presenceId] of context.presence) {
+      if (!conditionJson.includes(`steps.${presenceId}.output.present`)) continue;
       const cut = path.lastIndexOf('.');
+      warnings.push({
+        stepId: rec.sourceId,
+        nodeId: presenceId,
+        code: 'SHOPIFY_NULL_STATUS_PRESENCE_CHECKED',
+        message: `Status check on "${path}" matches both normalized "unfulfilled" and REST null only when the field is present; a missing field fails closed.`,
+      });
       chain.push({
         id: presenceId,
         type: 'code',
@@ -4920,8 +5041,10 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       return { entry: rec.nodeId, exit: rec.nodeId, nodes: [{ id: rec.nodeId, type: 'noop', title: rec.title, config: { migrationPlaceholder: true } }], edges: [], exitPort: 'out', placeholder: true, severed: true };
     }
     const probe = new Set<string>();
+    const unrefreshedProbe = new Map<string, { readonly field: string; readonly tool: string }>();
     const aliasProbe = new Set<string>();
     const outer = stalePathProbe;
+    const outerUnrefreshed = unrefreshedFieldProbe;
     const outerAlias = outerLoopAliasProbe;
     const outerLiquid = stepLiquid;
     const outerRefresh = activeRefreshTarget;
@@ -4929,22 +5052,20 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     stepLiquid = liquid;
     const isPostWait = postWaitSources.has(rec.sourceId);
     stalePathProbe = isPostWait ? probe : null;
+    unrefreshedFieldProbe = isPostWait ? unrefreshedProbe : null;
     outerLoopAliasProbe = aliasProbe;
     let selfRefreshId: string | null = null;
     let selfRefreshUsed = false;
+    let anchorIdUsed: string | null = null;
     if (isPostWait && canAutoRefresh && rec.kind !== 'WAIT') {
       const anchorId = dominatingWaitAnchor.get(rec.sourceId);
       if (anchorId !== undefined) {
         const refreshId = getAnchorRefreshId(anchorId);
         activeRefreshTarget = {
           nodeId: refreshId,
+          tool: refreshSpec!.tool,
           markUsed: () => {
-            let consumers = anchorRefreshConsumers.get(anchorId);
-            if (!consumers) {
-              consumers = new Set<string>();
-              anchorRefreshConsumers.set(anchorId, consumers);
-            }
-            consumers.add(rec.sourceId);
+            anchorIdUsed = anchorId;
           },
         };
       } else {
@@ -4952,6 +5073,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         refreshNodeIds.add(selfRefreshId);
         activeRefreshTarget = {
           nodeId: selfRefreshId,
+          tool: refreshSpec!.tool,
           markUsed: () => {
             selfRefreshUsed = true;
           },
@@ -4965,6 +5087,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       result = convert(rec);
     } finally {
       stalePathProbe = outer;
+      unrefreshedFieldProbe = outerUnrefreshed;
       outerLoopAliasProbe = outerAlias;
       stepLiquid = outerLiquid;
       activeRefreshTarget = outerRefresh;
@@ -4984,7 +5107,9 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       }
       return withLiquidHelpers(rec, placeholder(), liquid);
     }
-    const staleHit = probe.size > 0 && (liquid.helpers.size > 0 || !(result.placeholder === true && result.nodes.every(node => node.type === 'noop')));
+    const hasConvertedWork = liquid.helpers.size > 0 || !(result.placeholder === true && result.nodes.every(node => node.type === 'noop'));
+    const staleHit = probe.size > 0 && hasConvertedWork;
+    const unrefreshedHit = unrefreshedProbe.size > 0 && hasConvertedWork;
     const waitedSeconds = waitBefore.get(rec.sourceId) ?? 0;
     const windowHit = rec.kind === 'ACTION' && result.placeholder !== true && waitedSeconds >= HTTP_IDEMPOTENCY_WINDOW_SECONDS && result.nodes.some(needsHttpIdempotencyKey);
     if (windowHit) {
@@ -4993,6 +5118,19 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         'SHOPIFY_WAIT_EXCEEDS_IDEMPOTENCY_WINDOW',
         `$.nodes.${rec.nodeId}`,
         `Step "${rec.title}" performs an HTTP write that needs an idempotency key after ${waited}, which can reach the ${HTTP_IDEMPOTENCY_WINDOW_SECONDS} second (360 day) idempotency window the worker enforces, so the write would fail with IDEMPOTENCY_WINDOW_EXCEEDED; it was replaced with a noop placeholder and the steps after it were disconnected. Shorten the wait or split the flow.`,
+        rec.sourceId,
+        rec.nodeId,
+      );
+    }
+    if (unrefreshedHit) {
+      const entries = [...unrefreshedProbe.entries()];
+      const tool = entries[0]![1].tool;
+      const allowed = [...(own(SHOPIFY_REFRESHED_RESOURCE_FIELDS, tool) ?? [])].join(', ');
+      const missingPaths = entries.map(([p, info]) => `"${p}" (field "${info.field}")`).join(', ');
+      pushImportError(
+        'SHOPIFY_POST_WAIT_UNREFRESHED_FIELD',
+        `$.nodes.${rec.nodeId}`,
+        `Step "${rec.title}" runs after a wait and reads ${missingPaths}, which "${tool}" does not return in its refreshed output (${allowed}); it was replaced with a noop placeholder and the steps after it were disconnected instead of silently reading undefined. Read a field returned by ${tool} or fetch the missing data explicitly (for example via shopify_graphql_request).`,
         rec.sourceId,
         rec.nodeId,
       );
@@ -5006,9 +5144,17 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         rec.nodeId,
       );
     }
-    if (!staleHit && !windowHit) {
+    if (!staleHit && !unrefreshedHit && !windowHit) {
       const withLiquid = withLiquidHelpers(rec, result, liquid);
-      if (selfRefreshUsed && selfRefreshId !== null) {
+      if (anchorIdUsed !== null && hasConvertedWork) {
+        let consumers = anchorRefreshConsumers.get(anchorIdUsed);
+        if (!consumers) {
+          consumers = new Set<string>();
+          anchorRefreshConsumers.set(anchorIdUsed, consumers);
+        }
+        consumers.add(rec.sourceId);
+      }
+      if (selfRefreshUsed && selfRefreshId !== null && hasConvertedWork) {
         const refreshNode = buildRefreshEntityNode(selfRefreshId, rec.title);
         warnings.push({
           stepId: rec.sourceId,
@@ -5025,8 +5171,10 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       }
       return withLiquid;
     }
-    mappedNodes -= 1;
-    fallbackNodes += 1;
+    if (result.placeholder !== true) {
+      mappedNodes -= 1;
+      fallbackNodes += 1;
+    }
     return withLiquidHelpers(rec, placeholder(), liquid);
   };
 
