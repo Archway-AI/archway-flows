@@ -633,6 +633,7 @@ async fn unconfigured_ledger_fails_closed_only_on_ledger_activities() {
                     org_id: "org_a".into(),
                     token: "war_v1.x.y".into(),
                     payload_sha256: "a".repeat(64),
+                    claims: None,
                 },
                 "succeeded",
                 None,
@@ -641,4 +642,120 @@ async fn unconfigured_ledger_fails_closed_only_on_ledger_activities() {
         )
         .await;
     assert_error(complete_err, "LEDGER_UNCONFIGURED", true);
+}
+
+#[tokio::test]
+async fn standalone_approvals_issue_verify_complete_and_fail_closed_with_configured_ledger() {
+    let secret = crate::ledger::derive_standalone_approval_secret("standalone-unit-secret");
+    let digest = "b".repeat(64);
+    let req = || StandaloneWarrantRequest {
+        org_id: "org_a".into(),
+        action_id: "local_act_0123456789abcdef".into(),
+        action: "orders.refund".into(),
+        payload_sha256: digest.clone(),
+    };
+
+    // 1. Standalone enabled with ledger=None issues a reference with no raw token and verifies cleanly.
+    let standalone_services = WorkerServices {
+        standalone_approval_secret: Some(secret.clone()),
+        ..WorkerServices::default()
+    };
+    let standalone = FlowActivities::new(
+        &standalone_services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        None,
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    let warrant_ref = standalone.run_issue_standalone_warrant(req()).unwrap();
+    assert!(!warrant_ref.to_string().contains("war_v1."));
+    let parsed: crate::ledger::WarrantReference = serde_json::from_value(warrant_ref).unwrap();
+    assert!(parsed.claims.warrant_id.starts_with("local_war_"));
+    assert_eq!(parsed.claims.org_id, "org_a");
+    assert_eq!(parsed.claims.action_id, "local_act_0123456789abcdef");
+    assert_eq!(parsed.claims.action, "orders.refund");
+    assert_eq!(parsed.claims.payload_sha256, digest);
+
+    let warrant = Warrant {
+        token: parsed.sha256.clone(),
+        org_id: parsed.claims.org_id.clone(),
+        action_id: parsed.claims.action_id.clone(),
+        warrant_id: parsed.claims.warrant_id.clone(),
+        payload_sha256: parsed.claims.payload_sha256.clone(),
+        claims: Some(parsed.claims.clone()),
+    };
+    assert!(verify_standalone_warrant(&secret, &warrant, "org_a").is_ok());
+    assert_eq!(
+        verify_standalone_warrant(&secret, &warrant, "other_org").unwrap_err(),
+        "WARRANT_ORG_MISMATCH"
+    );
+    let wrong_secret = crate::ledger::derive_standalone_approval_secret("different-secret");
+    assert_eq!(
+        verify_standalone_warrant(&wrong_secret, &warrant, "org_a").unwrap_err(),
+        "WARRANT_INVALID"
+    );
+    let mut tampered = warrant.clone();
+    tampered.token = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(
+        verify_standalone_warrant(&secret, &tampered, "org_a").unwrap_err(),
+        "WARRANT_INVALID"
+    );
+
+    // Non-local_act_ action ID is rejected even in standalone mode.
+    let mut non_local = req();
+    non_local.action_id = "act_external_1234".into();
+    assert_error(
+        standalone.run_issue_standalone_warrant(non_local),
+        "WARRANT_INVALID",
+        true,
+    );
+
+    // Complete action succeeds for local_act_ in standalone mode.
+    let completed = standalone
+        .run_complete_action(
+            CompleteAction::new(warrant.clone(), "succeeded", None),
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.action_id, "local_act_0123456789abcdef");
+    assert_eq!(completed.status, "succeeded");
+    assert!(completed.receipt_id.starts_with("local_rcpt_"));
+
+    // 2. Configured Action Ledger ALWAYS disables standalone approvals and refuses local_act_* fail-closed.
+    let ledger = MockLedger::start("org_a", &[], "succeeded").await;
+    let with_ledger = FlowActivities::new(
+        &standalone_services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        ledger.client.clone(),
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    assert!(with_ledger.standalone_approval_secret.is_none());
+    assert_error(
+        with_ledger.run_issue_standalone_warrant(req()),
+        "STANDALONE_APPROVAL_DISABLED",
+        true,
+    );
+    let call = ToolCall {
+        org_id: "org_a".into(),
+        connect_profile_slug: "primary".into(),
+        tool: "orders.refund".into(),
+        schema_hash: format!("sha256:{}", "a".repeat(64)),
+        args: json!({"orderId": "ord_1"}),
+        idempotency_key: None,
+        read_only: false,
+        enforce_classification: None,
+        flow_slug: None,
+        run_id: None,
+        step_id: None,
+    };
+    assert_error(
+        execute_governed_tool(
+            &ledger.client,
+            &with_ledger.connect,
+            GovernedCall { call, warrant },
+        )
+        .await,
+        "WARRANT_INVALID",
+        true,
+    );
 }

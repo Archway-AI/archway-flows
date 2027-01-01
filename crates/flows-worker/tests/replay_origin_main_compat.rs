@@ -29,6 +29,7 @@ const NEW_PATCH_IDS: &[&str] = &[
     "flows-code-timeout-v2",
     "flows-data-shaping-v2",
     "flows-error-detail-v1",
+    "flows-standalone-approval-v1",
 ];
 
 fn build_replayer() -> WorkflowReplayer {

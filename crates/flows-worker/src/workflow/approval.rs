@@ -26,14 +26,18 @@ use super::{
     step::compensation_options, template,
 };
 use crate::{
-    activities::{ActionState, CompleteAction, FlowActivities, Proposal, ToolCall, Warrant},
-    ledger::{WarrantClaims, WarrantReference, warrant_reference},
+    activities::{
+        ActionState, CompleteAction, FlowActivities, Proposal, StandaloneWarrantRequest, ToolCall,
+        Warrant,
+    },
+    ledger::{STANDALONE_ACTION_PREFIX, WarrantClaims, WarrantReference, warrant_reference},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Approved,
+    #[serde(alias = "declined")]
     Rejected,
     Cancelled,
     Expired,
@@ -58,6 +62,7 @@ const MANUAL_CONFIRM_ACTION: &str = "flows.manual_step.confirm";
 const MANUAL_CONFIRM_TTL_SEC: u64 = 86_400;
 const MANUAL_PROPOSAL_SUFFIX: &str = "#manual";
 pub(super) const APPROVAL_LOOP_ITEM_KEY_V1_PATCH: &str = "approval-loop-item-key-v1";
+pub(super) const STANDALONE_APPROVAL_V1_PATCH: &str = "flows-standalone-approval-v1";
 
 fn loop_item(data: &Value) -> Option<u64> {
     data.pointer("/loop/index").and_then(Value::as_u64)
@@ -141,7 +146,7 @@ impl Inbox {
 fn from_state(state: ActionState) -> StepResult<LedgerDecisionSignal> {
     let decision = match state.status.as_str() {
         "approved" => Decision::Approved,
-        "rejected" | "denied" => Decision::Rejected,
+        "rejected" | "denied" | "declined" => Decision::Rejected,
         "expired" => Decision::Expired,
         "cancelled" => Decision::Cancelled,
         _ => return Err("ACTION_NOT_EXECUTABLE"),
@@ -272,6 +277,23 @@ pub(super) struct ApprovedWarrant {
     binding: Binding,
 }
 
+impl ApprovedWarrant {
+    fn to_warrant(&self) -> Warrant {
+        let claims = &self.claims;
+        Warrant {
+            token: self.token.clone(),
+            action_id: claims.action_id.clone(),
+            warrant_id: claims.warrant_id.clone(),
+            org_id: claims.org_id.clone(),
+            payload_sha256: claims.payload_sha256.clone(),
+            claims: claims
+                .action_id
+                .starts_with(STANDALONE_ACTION_PREFIX)
+                .then(|| claims.clone()),
+        }
+    }
+}
+
 fn normalize(
     raw: Value,
     org: &str,
@@ -381,14 +403,7 @@ impl FlowRun {
                 expires_at: claims.expires_at.clone(),
                 warrant_token: approved.token.clone(),
             };
-            let warrant = Warrant {
-                token: approved.token.clone(),
-                action_id: claims.action_id.clone(),
-                warrant_id: claims.warrant_id.clone(),
-                org_id: claims.org_id.clone(),
-                payload_sha256: claims.payload_sha256.clone(),
-            };
-            Ok((payload, warrant))
+            Ok((payload, approved.to_warrant()))
         })
     }
 
@@ -439,14 +454,7 @@ impl FlowRun {
                             hex::encode(Sha256::digest(args.as_bytes()))
                         ),
                     };
-                    let warrant = Warrant {
-                        token: approved.token.clone(),
-                        action_id: claims.action_id.clone(),
-                        warrant_id: claims.warrant_id.clone(),
-                        org_id: claims.org_id.clone(),
-                        payload_sha256: claims.payload_sha256.clone(),
-                    };
-                    Ok((payload, warrant))
+                    Ok((payload, approved.to_warrant()))
                 })?;
             if !approvals.insert(id) {
                 return Err("WARRANT_ALREADY_CONSUMED");
@@ -508,14 +516,7 @@ impl FlowRun {
     ) -> StepResult<Warrant> {
         self.consume_approval(reference, data, &call.org_id, |approved| {
             approved.binding.check(call)?;
-            let claims = &approved.claims;
-            Ok(Warrant {
-                token: approved.token.clone(),
-                action_id: claims.action_id.clone(),
-                warrant_id: claims.warrant_id.clone(),
-                org_id: claims.org_id.clone(),
-                payload_sha256: claims.payload_sha256.clone(),
-            })
+            Ok(approved.to_warrant())
         })
     }
 }
@@ -528,6 +529,10 @@ async fn poll(
     node: &NodeSpec,
     cancel: WorkflowCancellationToken,
 ) -> StepResult<LedgerDecisionSignal> {
+    if action_id.starts_with(STANDALONE_ACTION_PREFIX) && ctx.patched(STANDALONE_APPROVAL_V1_PATCH)
+    {
+        return std::future::pending().await;
+    }
     let Some(seconds) = run.poll_interval_sec.filter(|&n| n > 0 && n <= 604800) else {
         return std::future::pending().await;
     };
@@ -702,18 +707,37 @@ pub(super) async fn confirm_manual(
     )
     .await?;
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
-        let refreshed = ctx
-            .execute_activity(
-                FlowActivities::poll_action,
-                signal.action_id.clone(),
-                options,
-            )
-            .await
-            .map_err(|e| step.activity_error(ctx, e))?;
-        if refreshed.payload_sha256 != digest {
-            return Err("ACTION_MISMATCH");
+        if signal.action_id.starts_with(STANDALONE_ACTION_PREFIX)
+            && ctx.patched(STANDALONE_APPROVAL_V1_PATCH)
+        {
+            let warrant_ref = ctx
+                .execute_activity(
+                    FlowActivities::issue_standalone_warrant,
+                    StandaloneWarrantRequest {
+                        org_id: step.run.org_id.clone(),
+                        action_id: signal.action_id.clone(),
+                        action: MANUAL_CONFIRM_ACTION.to_owned(),
+                        payload_sha256: digest.clone(),
+                    },
+                    options,
+                )
+                .await
+                .map_err(|e| step.activity_error(ctx, e))?;
+            signal.warrant = Some(warrant_ref);
+        } else {
+            let refreshed = ctx
+                .execute_activity(
+                    FlowActivities::poll_action,
+                    signal.action_id.clone(),
+                    options,
+                )
+                .await
+                .map_err(|e| step.activity_error(ctx, e))?;
+            if refreshed.payload_sha256 != digest {
+                return Err("ACTION_MISMATCH");
+            }
+            signal = from_state(refreshed)?;
         }
-        signal = from_state(refreshed)?;
     }
     step.receipt_id = signal.receipt_id.or(proposal_receipt);
     match signal.decision {
@@ -728,13 +752,7 @@ pub(super) async fn confirm_manual(
                 "standard",
             )?;
             Ok(ManualConfirmation {
-                warrant: Warrant {
-                    token: approved.token,
-                    org_id: approved.claims.org_id,
-                    action_id: approved.claims.action_id,
-                    warrant_id: approved.claims.warrant_id,
-                    payload_sha256: approved.claims.payload_sha256,
-                },
+                warrant: approved.to_warrant(),
             })
         }
         Decision::Rejected => Err("MANUAL_STEP_REJECTED"),
@@ -794,8 +812,9 @@ pub(super) async fn decide(
     };
     let binding = Binding::resolve(&mut input, extra, data, &step.run.org_id)?;
     let risk = risk.as_deref().unwrap_or("standard");
+    let action_name = ledger_action.as_ref().ok_or("INVALID_APPROVAL")?;
     let mut spec = json!({
-        "action": ledger_action.as_ref().ok_or("INVALID_APPROVAL")?,
+        "action": action_name,
         "target": template(target.as_ref().ok_or("INVALID_APPROVAL")?, data)?,
         "input": input, "requireApproval": true, "expiresInSeconds": ttl,
         "risk": risk, "runId": step.run.run_record_id
@@ -818,18 +837,37 @@ pub(super) async fn decide(
         options,
     } = propose_and_wait(ctx, node, node.id.clone(), data, step, spec, ttl).await?;
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
-        let refreshed = ctx
-            .execute_activity(
-                FlowActivities::poll_action,
-                signal.action_id.clone(),
-                options,
-            )
-            .await
-            .map_err(|e| step.activity_error(ctx, e))?;
-        if refreshed.payload_sha256 != digest {
-            return Err("ACTION_MISMATCH");
+        if signal.action_id.starts_with(STANDALONE_ACTION_PREFIX)
+            && ctx.patched(STANDALONE_APPROVAL_V1_PATCH)
+        {
+            let warrant_ref = ctx
+                .execute_activity(
+                    FlowActivities::issue_standalone_warrant,
+                    StandaloneWarrantRequest {
+                        org_id: step.run.org_id.clone(),
+                        action_id: signal.action_id.clone(),
+                        action: action_name.clone(),
+                        payload_sha256: digest.clone(),
+                    },
+                    options,
+                )
+                .await
+                .map_err(|e| step.activity_error(ctx, e))?;
+            signal.warrant = Some(warrant_ref);
+        } else {
+            let refreshed = ctx
+                .execute_activity(
+                    FlowActivities::poll_action,
+                    signal.action_id.clone(),
+                    options,
+                )
+                .await
+                .map_err(|e| step.activity_error(ctx, e))?;
+            if refreshed.payload_sha256 != digest {
+                return Err("ACTION_MISMATCH");
+            }
+            signal = from_state(refreshed)?;
         }
-        signal = from_state(refreshed)?;
     }
     step.receipt_id = signal.receipt_id.or(proposal_receipt);
     let port = match signal.decision {

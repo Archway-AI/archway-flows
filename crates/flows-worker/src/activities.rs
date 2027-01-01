@@ -9,16 +9,21 @@ use flows_kernel::canonical::canonical_digest;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use temporalio_common::error::ApplicationFailure;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions},
     control_plane::ControlPlaneClient,
     ledger::{
         ActionDetailResponse, ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord,
-        decode_unverified_claims,
+        STANDALONE_ACTION_PREFIX, STANDALONE_WARRANT_AGENT_ID, WarrantClaims,
+        decode_unverified_claims, sign_warrant, verify_warrant_token, warrant_digest,
+        warrant_reference,
     },
     limits::{
         ConnectorRateLimiter, DEFAULT_ACQUIRE_TIMEOUT, TenantConcurrencyLimiter,
@@ -81,6 +86,7 @@ pub struct WorkerServices {
     pub tenant_acquire_timeout: Duration,
     pub connector_rate_limiter: ConnectorRateLimiter,
     pub shadow_sink: Option<ShadowSink>,
+    pub standalone_approval_secret: Option<String>,
 }
 
 impl Default for WorkerServices {
@@ -103,6 +109,7 @@ impl Default for WorkerServices {
             dev_secret_bindings: Default::default(),
             outbound: Default::default(),
             shadow_sink: None,
+            standalone_approval_secret: None,
         }
     }
 }
@@ -110,6 +117,7 @@ impl Default for WorkerServices {
 pub struct FlowActivities {
     pub connect: ConnectClient,
     pub ledger: Option<ActionLedgerClient>,
+    pub standalone_approval_secret: Option<String>,
     pub control_plane: ControlPlaneClient,
     pub blob_store: Arc<dyn BlobStore>,
     pub blob_threshold_bytes: usize,
@@ -153,6 +161,17 @@ pub struct Warrant {
     pub org_id: String,
     pub action_id: String,
     pub warrant_id: String,
+    pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<WarrantClaims>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneWarrantRequest {
+    pub org_id: String,
+    pub action_id: String,
+    pub action: String,
     pub payload_sha256: String,
 }
 
@@ -514,6 +533,171 @@ async fn execute_governed_tool(
         .await
 }
 
+fn sha256_hex(input: &str) -> String {
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+fn standalone_receipt_id(org_id: &str, action_id: &str, outcome: &str) -> String {
+    format!(
+        "local_rcpt_{}",
+        &sha256_hex(&format!("{org_id}:{action_id}:{outcome}"))[..16]
+    )
+}
+
+fn verify_standalone_warrant(
+    secret: &str,
+    warrant: &Warrant,
+    expected_org_id: &str,
+) -> Result<WarrantClaims, &'static str> {
+    if !warrant.action_id.starts_with(STANDALONE_ACTION_PREFIX) {
+        return Err("WARRANT_INVALID");
+    }
+    if warrant.org_id != expected_org_id {
+        return Err("WARRANT_ORG_MISMATCH");
+    }
+    let claims = warrant.claims.as_ref().ok_or("WARRANT_INVALID")?;
+    if claims.org_id != expected_org_id {
+        return Err("WARRANT_ORG_MISMATCH");
+    }
+    if claims.action_id != warrant.action_id
+        || claims.warrant_id != warrant.warrant_id
+        || claims.payload_sha256 != warrant.payload_sha256
+        || claims.agent_id != STANDALONE_WARRANT_AGENT_ID
+    {
+        return Err("WARRANT_INVALID");
+    }
+    let expected_token = sign_warrant(claims, secret).map_err(|_| "WARRANT_INVALID")?;
+    let expected_digest = warrant_digest(&expected_token);
+    if !bool::from(expected_digest.as_bytes().ct_eq(warrant.token.as_bytes())) {
+        return Err("WARRANT_INVALID");
+    }
+    let now_rfc3339 = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| "WARRANT_INVALID")?;
+    let verified = verify_warrant_token(
+        &expected_token,
+        secret,
+        &now_rfc3339,
+        Some(expected_org_id),
+        Some(STANDALONE_WARRANT_AGENT_ID),
+        Some(&warrant.payload_sha256),
+    )
+    .map_err(|_| "WARRANT_INVALID")?;
+    if verified.action != claims.action
+        || verified.action_id != warrant.action_id
+        || verified.warrant_id != warrant.warrant_id
+    {
+        return Err("WARRANT_INVALID");
+    }
+    Ok(verified)
+}
+
+async fn execute_standalone_governed_tool(
+    secret: &str,
+    connect: &ConnectClient,
+    blob_store: Option<&dyn BlobStore>,
+    shadow_sink: Option<&ShadowSink>,
+    shadow_ctx: ShadowContext,
+    input: GovernedCall,
+) -> Result<GovernedResult, ActivityError> {
+    let GovernedCall { call, warrant } = input;
+    verify_standalone_warrant(secret, &warrant, &call.org_id)
+        .map_err(|code| failure(code, true))?;
+    let (outcome, result) = if let Some(sink) = shadow_sink {
+        let args = match blob_store {
+            Some(store) => hydrate(store, &call.org_id, call.args)
+                .await
+                .map_err(data_error)?,
+            None => call.args,
+        };
+        let flow_slug = call
+            .flow_slug
+            .as_deref()
+            .or(shadow_ctx.flow_slug.as_deref())
+            .unwrap_or("unknown");
+        let run_id = call
+            .run_id
+            .as_deref()
+            .or(shadow_ctx.run_id.as_deref())
+            .unwrap_or("unknown");
+        let step_id = call
+            .step_id
+            .as_deref()
+            .or(shadow_ctx.step_id.as_deref())
+            .unwrap_or(call.tool.as_str());
+        match sink
+            .sink_connect_mutation(
+                &call.org_id,
+                &call.connect_profile_slug,
+                flow_slug,
+                run_id,
+                step_id,
+                &call.tool,
+                args,
+                Some(&warrant.action_id),
+            )
+            .await
+        {
+            Ok(output) => ("succeeded", Ok(output)),
+            Err(_) => ("failed", Err("SHADOW_SINK_ERROR")),
+        }
+    } else {
+        let policy = CallPolicy {
+            require_read_only: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::None),
+            require_idempotent: call.enforce_classification
+                == Some(flows_kernel::ir::SideEffects::Idempotent),
+        };
+        let prepared = connect
+            .prepare_classified(
+                &call.org_id,
+                &call.connect_profile_slug,
+                &call.tool,
+                &call.schema_hash,
+                call.args,
+                LiveCallOptions {
+                    idempotency_key: Some(&warrant.action_id),
+                    policy,
+                },
+            )
+            .await;
+        match prepared {
+            Err(error) => ("failed", Err(error.code())),
+            Ok(prepared) => match verify_standalone_warrant(secret, &warrant, &call.org_id) {
+                Err(code) => {
+                    drop(prepared);
+                    ("failed", Err(code))
+                }
+                Ok(_) => match prepared.invoke().await {
+                    Ok(output) => ("succeeded", Ok(output)),
+                    Err(error) => ("unknown", Err(error.code())),
+                },
+            },
+        }
+    };
+    let receipt_id = standalone_receipt_id(&warrant.org_id, &warrant.action_id, outcome);
+    match result {
+        Ok(output) => Ok(GovernedResult {
+            output,
+            action_id: warrant.action_id,
+            receipt_id,
+        }),
+        Err(code) => Err(ApplicationFailure::builder(code)
+            .type_name(
+                if outcome == "unknown" {
+                    "GOVERNED_OUTCOME_UNKNOWN"
+                } else {
+                    code
+                }
+                .to_owned(),
+            )
+            .non_retryable(true)
+            .details(receipt_id)
+            .build()
+            .into()),
+    }
+}
+
 async fn execute_governed_tool_with_shadow(
     ledger: &ActionLedgerClient,
     connect: &ConnectClient,
@@ -523,6 +707,9 @@ async fn execute_governed_tool_with_shadow(
     input: GovernedCall,
 ) -> Result<GovernedResult, ActivityError> {
     let GovernedCall { call, mut warrant } = input;
+    if warrant.action_id.starts_with(STANDALONE_ACTION_PREFIX) {
+        return Err(failure("WARRANT_INVALID", true));
+    }
     if warrant.org_id != call.org_id {
         return Err(failure("WARRANT_ORG_MISMATCH", true));
     }
@@ -665,9 +852,17 @@ impl FlowActivities {
         ledger: impl Into<Option<ActionLedgerClient>>,
         control_plane: ControlPlaneClient,
     ) -> Self {
+        let ledger = ledger.into();
+        // Strict fail-closed: a configured Action Ledger can never be bypassed by standalone mode.
+        let standalone_approval_secret = if ledger.is_some() {
+            None
+        } else {
+            services.standalone_approval_secret.clone()
+        };
         Self {
             connect,
-            ledger: ledger.into(),
+            ledger,
+            standalone_approval_secret,
             control_plane,
             blob_store: services.blob_store.clone(),
             blob_threshold_bytes: services.blob_threshold_bytes,
@@ -682,6 +877,52 @@ impl FlowActivities {
             shadow_sink: services.shadow_sink.clone(),
             has_dev_secret_bindings: !services.dev_secret_bindings.is_empty(),
         }
+    }
+
+    pub(crate) fn run_issue_standalone_warrant(
+        &self,
+        req: StandaloneWarrantRequest,
+    ) -> Result<Value, ActivityError> {
+        if self.ledger.is_some() {
+            return Err(failure("STANDALONE_APPROVAL_DISABLED", true));
+        }
+        let secret = self
+            .standalone_approval_secret
+            .as_deref()
+            .ok_or_else(|| failure("LEDGER_UNCONFIGURED", true))?;
+        if !req.action_id.starts_with(STANDALONE_ACTION_PREFIX) {
+            return Err(failure("WARRANT_INVALID", true));
+        }
+        let warrant_id = format!(
+            "local_war_{}",
+            &sha256_hex(&format!(
+                "{}:{}:{}",
+                req.org_id, req.action_id, req.payload_sha256
+            ))[..16]
+        );
+        let now = OffsetDateTime::now_utc();
+        let issued_at = (now - time::Duration::seconds(5))
+            .format(&Rfc3339)
+            .map_err(|_| failure("WARRANT_INVALID", true))?;
+        let expires_at = (now + time::Duration::seconds(900))
+            .format(&Rfc3339)
+            .map_err(|_| failure("WARRANT_INVALID", true))?;
+        let claims = WarrantClaims {
+            warrant_id,
+            action_id: req.action_id,
+            org_id: req.org_id,
+            agent_id: STANDALONE_WARRANT_AGENT_ID.to_owned(),
+            action: req.action,
+            payload_sha256: req.payload_sha256,
+            issued_at,
+            expires_at,
+        };
+        let token = sign_warrant(&claims, secret).map_err(|_| failure("WARRANT_INVALID", true))?;
+        let reference = warrant_reference(Value::String(token));
+        if !reference.is_object() || reference.to_string().contains("war_v1.") {
+            return Err(failure("RAW_SECRET_IN_RESPONSE", true));
+        }
+        Ok(reference)
     }
 
     pub(crate) fn require_ledger(&self) -> Result<&ActionLedgerClient, ActivityError> {
@@ -1010,6 +1251,23 @@ impl FlowActivities {
         shadow_ctx: ShadowContext,
     ) -> Result<CompleteActionResult, ActivityError> {
         let Some(sink) = &self.shadow_sink else {
+            if self.ledger.is_none()
+                && self.standalone_approval_secret.is_some()
+                && input.action_id.starts_with(STANDALONE_ACTION_PREFIX)
+            {
+                let status = match input.outcome.as_str() {
+                    "unknown" => "outcome_unknown",
+                    status @ ("succeeded" | "failed") => status,
+                    _ => return Err(failure("INVALID_ARGS", true)),
+                };
+                let receipt_id =
+                    standalone_receipt_id(&input.org_id, &input.action_id, &input.outcome);
+                return Ok(CompleteActionResult {
+                    action_id: input.action_id,
+                    status: status.to_owned(),
+                    receipt_id,
+                });
+            }
             return input.compensate(self.require_ledger()?).await;
         };
         let receipt_id = sink
@@ -1147,18 +1405,40 @@ impl FlowActivities {
             }),
         )
         .map_err(|_| failure("INVALID_ARGS", true))?;
-        let res = self
-            .require_ledger()?
-            .propose_action(&spec, &key)
-            .await
-            .map_err(ledger_error)?;
-        if res.action.org_id != input.org_id
-            || res.action.payload_sha256 != digest
-            || res.action.action != spec["action"]
-        {
-            return Err(failure("ACTION_MISMATCH", true));
+        if let Some(ledger) = &self.ledger {
+            let res = ledger
+                .propose_action(&spec, &key)
+                .await
+                .map_err(ledger_error)?;
+            if res.action.org_id != input.org_id
+                || res.action.payload_sha256 != digest
+                || res.action.action != spec["action"]
+            {
+                return Err(failure("ACTION_MISMATCH", true));
+            }
+            return ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id));
         }
-        ActionState::from_snapshot(res.action, res.warrant, Some(res.receipt.id))
+        if self.standalone_approval_secret.is_some() {
+            let action_id = format!("{STANDALONE_ACTION_PREFIX}{}", &sha256_hex(&key)[..16]);
+            return Ok(ActionState {
+                status: "pending_approval".into(),
+                action_id,
+                payload_sha256: digest,
+                warrant: None,
+                approval_url: String::new(),
+                receipt_id: None,
+            });
+        }
+        Err(failure("LEDGER_UNCONFIGURED", true))
+    }
+
+    #[activity(name = "ledger.issue_standalone_warrant")]
+    pub async fn issue_standalone_warrant(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        req: StandaloneWarrantRequest,
+    ) -> Result<Value, ActivityError> {
+        self.run_issue_standalone_warrant(req)
     }
 
     #[activity(name = "ledger.poll_action")]
@@ -1186,15 +1466,30 @@ impl FlowActivities {
         input: GovernedCall,
     ) -> Result<GovernedResult, ActivityError> {
         let org_id = input.call.org_id.clone();
-        let mut result = execute_governed_tool_with_shadow(
-            self.require_ledger()?,
-            &self.connect,
-            Some(&*self.blob_store),
-            self.shadow_sink.as_ref(),
-            ShadowContext::from_activity(&ctx),
-            input,
-        )
-        .await?;
+        let shadow_ctx = ShadowContext::from_activity(&ctx);
+        let mut result = if let Some(ledger) = &self.ledger {
+            execute_governed_tool_with_shadow(
+                ledger,
+                &self.connect,
+                Some(&*self.blob_store),
+                self.shadow_sink.as_ref(),
+                shadow_ctx,
+                input,
+            )
+            .await?
+        } else if let Some(secret) = self.standalone_approval_secret.as_deref() {
+            execute_standalone_governed_tool(
+                secret,
+                &self.connect,
+                Some(&*self.blob_store),
+                self.shadow_sink.as_ref(),
+                shadow_ctx,
+                input,
+            )
+            .await?
+        } else {
+            return Err(failure("LEDGER_UNCONFIGURED", true));
+        };
         let output = std::mem::take(&mut result.output);
         let threshold = self
             .blob_threshold_bytes

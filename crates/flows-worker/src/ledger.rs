@@ -166,7 +166,17 @@ pub(crate) struct WarrantReference {
     pub sha256: String,
 }
 
-fn warrant_digest(token: &str) -> String {
+pub(crate) const STANDALONE_ACTION_PREFIX: &str = "local_act_";
+pub(crate) const STANDALONE_WARRANT_AGENT_ID: &str = "archway-flows-standalone";
+
+pub fn derive_standalone_approval_secret(internal_secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"archway-flows-standalone-warrant-v1:");
+    hasher.update(internal_secret.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn warrant_digest(token: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(token.as_bytes())))
 }
 

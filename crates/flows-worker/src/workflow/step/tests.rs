@@ -730,6 +730,7 @@ fn multi_action_compensation_is_bounded_and_collects_receipts_in_sorted_action_o
             action_id: format!("act_{index:02}"),
             warrant_id: format!("war_{index:02}"),
             payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            claims: None,
         })
         .collect::<Vec<_>>();
     let expected = (0..32)

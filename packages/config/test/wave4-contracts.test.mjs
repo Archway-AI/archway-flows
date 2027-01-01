@@ -291,3 +291,47 @@ test('dry run ignores draft run mode on checks like the worker does', async () =
   assert.equal(first.output?.runMode, undefined);
   assert.ok(result.steps.some(step => step.nodeId === 'yes'), 'the check chose a path');
 });
+
+test('standalone type: llm nodes agree across TypeScript validator and Rust WASM kernel', () => {
+  const flat = withNode({
+    id: 'a',
+    type: 'llm',
+    instructions: 'Summarize order',
+    provider: 'openai',
+    model: 'gpt-5',
+    credentialRef: 'env:OPENAI_API_KEY',
+    system: 'Be concise.',
+    maxTokens: 128,
+    temperature: 0.5,
+    sideEffects: 'none',
+  });
+  const nested = withNode({
+    id: 'a',
+    type: 'llm',
+    instructions: 'Summarize order',
+    llm: llm({ maxTokens: 64 }),
+  });
+  const defaultCred = withNode({
+    id: 'a',
+    type: 'llm',
+    instructions: 'Summarize order',
+    provider: 'gateway',
+    model: 'vendor/model:1',
+    baseUrl: 'https://gateway.example.com/v1',
+  });
+  for (const validDef of [flat, nested, defaultCred]) {
+    assert.deepEqual(validateWave4Contracts(validDef), []);
+    if (kernel) assert.deepEqual(kernelCodes(validDef), []);
+  }
+  const withTools = withNode({
+    id: 'a',
+    type: 'llm',
+    instructions: 'Summarize',
+    provider: 'openai',
+    model: 'gpt-5',
+    credentialRef: 'env:OPENAI_API_KEY',
+    allowedTools: ['t'],
+  });
+  assert.ok(validateWave4Contracts(withTools).some(f => f.rule === 'INVALID_LLM_CONFIG'));
+  if (kernel) assert.ok(kernelCodes(withTools).includes('INVALID_LLM_CONFIG'));
+});

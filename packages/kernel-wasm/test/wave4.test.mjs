@@ -126,3 +126,37 @@ test("error trigger, env llm credential refs, and agent_loop llm.maxTokens valid
     ["INVALID_LLM_CONFIG"],
   );
 });
+
+test("standalone type: llm nodes validate via wasm without dummy allowedTools", () => {
+  const flat = {
+    id: "gen",
+    type: "llm",
+    instructions: "Draft a short reply",
+    provider: "openai",
+    model: "gpt-5",
+    credentialRef: "env:OPENAI_API_KEY",
+    system: "Be concise.",
+    maxTokens: 256,
+    temperature: 0.4,
+    sideEffects: "none",
+  };
+  assert.equal(kernel.validateFlow(flow(manual, flat)).valid, true);
+  const nested = {
+    id: "gen2",
+    type: "llm",
+    instructions: "Summarize",
+    llm: { ...llm, credentialRef: "connect:shop/openai_key", maxTokens: 64 },
+  };
+  assert.equal(kernel.validateFlow(flow(manual, nested)).valid, true);
+  assert.equal(
+    kernel.validateFlow(flow(manual, { id: "gen3", type: "llm", instructions: "Hi", provider: "openai", model: "gpt-5" })).valid,
+    true,
+  );
+  assert.equal(
+    kernel.validateFlow(flow(manual, { id: "gen4", type: "llm", instructions: "Hi", provider: "gateway", model: "vendor/m", baseUrl: "https://gateway.example.com/v1" })).valid,
+    true,
+  );
+  assert.deepEqual(codes(flow(manual, { ...flat, allowedTools: ["t"] })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(flow(manual, { ...flat, mutationPolicy: "read_only" })), ["INVALID_LLM_CONFIG"]);
+  assert.deepEqual(codes(flow(manual, { ...flat, sideEffects: "non_idempotent" })), ["INVALID_SIDE_EFFECTS"]);
+});

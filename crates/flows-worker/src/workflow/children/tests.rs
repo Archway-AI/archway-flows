@@ -960,6 +960,7 @@ fn item_zero_refund(run: &FlowRunInput) -> FlowRun {
             action_id: action.into(),
             warrant_id: format!("war_{action}"),
             payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            claims: None,
         })
         .to_vec();
     let receipt = AgentLoopFailureEvidence {

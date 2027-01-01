@@ -1095,6 +1095,9 @@ async fn run(
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
     let ledger_client =
         ActionLedgerClient::from_optional(&config.ledger_url, &config.ledger_token)?;
+    if ledger_client.is_some() {
+        services.standalone_approval_secret = None;
+    }
     let control_plane_client =
         ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?;
     let activities_v1 = FlowActivities::new(

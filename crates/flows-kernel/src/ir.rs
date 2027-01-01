@@ -407,6 +407,7 @@ pub enum NodeKind {
         extra: Config,
     },
     AgentLoop(Config),
+    Llm(Config),
     FileTransform(Config),
     Cli {
         runner_queue: String,

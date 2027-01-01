@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -689,23 +692,108 @@ pub trait AgentExecutor: Send + Sync {
     async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult, AgentExecError>;
 }
 
+#[async_trait]
+pub(crate) trait AgentDnsResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, std::io::Error>;
+}
+
+struct SystemAgentDnsResolver;
+
+#[async_trait]
+impl AgentDnsResolver for SystemAgentDnsResolver {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, std::io::Error> {
+        let addrs = tokio::net::lookup_host((host, port)).await?;
+        Ok(addrs.collect())
+    }
+}
+
 pub struct HttpAgentExecutor {
-    client: Client,
     endpoint: Url,
     secret: String,
+    allow_private_http: bool,
+    dns_resolver: Arc<dyn AgentDnsResolver>,
+}
+
+const AWS_IPV6_METADATA: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+fn is_forbidden_agent_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn is_forbidden_agent_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_agent_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_agent_ipv4(v4);
+            }
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6 == AWS_IPV6_METADATA
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified())
+        }
+    }
 }
 
 fn is_private_agent_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    if v4.octets()[0] == 169 && v4.octets()[1] == 254 {
+    if is_forbidden_agent_ipv4(v4) {
         return false;
     }
     v4.is_loopback() || v4.is_private()
 }
 
-fn is_private_agent_http_host(host: &str) -> bool {
-    const AWS_IPV6_METADATA: std::net::Ipv6Addr =
-        std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+fn is_allowed_resolved_agent_ip(
+    ip: std::net::IpAddr,
+    scheme: &str,
+    allow_private_http: bool,
+) -> bool {
+    if is_forbidden_agent_ip(ip) {
+        return false;
+    }
+    if scheme == "https" {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if allow_private_http {
+                is_private_agent_ipv4(v4)
+            } else {
+                v4.is_loopback()
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return if allow_private_http {
+                    is_private_agent_ipv4(v4)
+                } else {
+                    v4.is_loopback()
+                };
+            }
+            if allow_private_http {
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            } else {
+                v6.is_loopback()
+            }
+        }
+    }
+}
 
+fn is_private_agent_http_host(host: &str) -> bool {
     if matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
         return true;
     }
@@ -782,16 +870,70 @@ impl HttpAgentExecutor {
         endpoint.set_path(AGENT_PATH);
         crate::init_crypto_provider();
         Ok(Self {
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .pool_max_idle_per_host(16)
-                .tcp_nodelay(true)
-                .build()
-                .map_err(|_| "invalid agent HTTP client configuration")?,
             endpoint,
             secret: internal_secret.into(),
+            allow_private_http,
+            dns_resolver: Arc::new(SystemAgentDnsResolver),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dns_resolver(mut self, resolver: Arc<dyn AgentDnsResolver>) -> Self {
+        self.dns_resolver = resolver;
+        self
+    }
+
+    async fn pinned_client(&self) -> Result<Client, AgentExecError> {
+        let host = self
+            .endpoint
+            .host_str()
+            .ok_or_else(|| AgentExecError::Rejected.unexecuted())?;
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = self
+            .endpoint
+            .port_or_known_default()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| AgentExecError::Rejected.unexecuted())?;
+        let literal_ip = bare_host.parse::<std::net::IpAddr>().ok();
+        let pinned_addrs: Vec<std::net::SocketAddr> = match literal_ip {
+            Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            None => {
+                let resolved = self
+                    .dns_resolver
+                    .resolve(bare_host, port)
+                    .await
+                    .map_err(|_| AgentExecError::ModelError.unexecuted())?;
+                let mut unique = Vec::with_capacity(resolved.len());
+                for addr in resolved {
+                    let normalized = std::net::SocketAddr::new(addr.ip(), port);
+                    if !unique.contains(&normalized) {
+                        unique.push(normalized);
+                    }
+                }
+                unique
+            }
+        };
+        if pinned_addrs.is_empty()
+            || pinned_addrs.iter().any(|addr| {
+                !is_allowed_resolved_agent_ip(
+                    addr.ip(),
+                    self.endpoint.scheme(),
+                    self.allow_private_http,
+                )
+            })
+        {
+            return Err(AgentExecError::Rejected.unexecuted());
+        }
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tcp_nodelay(true);
+        if literal_ip.is_none() {
+            builder = builder.resolve_to_addrs(bare_host, &pinned_addrs);
+        }
+        builder
+            .build()
+            .map_err(|_| AgentExecError::Rejected.unexecuted())
     }
 }
 
@@ -806,8 +948,8 @@ impl AgentExecutor for HttpAgentExecutor {
         if signature.is_empty() {
             return Err(AgentExecError::Rejected.unexecuted());
         }
-        let mut response = self
-            .client
+        let client = self.pinned_client().await?;
+        let mut response = client
             .post(self.endpoint.clone())
             .header("x-archway-internal-signature", signature)
             .header("x-archway-org-id", &request.org_id)
@@ -1433,6 +1575,155 @@ mod tests {
             "redirect target listener must never be contacted"
         );
         target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_agent_executor_resolves_pins_ip_and_rejects_metadata_dns_rebinding() {
+        use std::net::{IpAddr, SocketAddr};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        struct FixedAgentDns(Vec<SocketAddr>);
+        #[async_trait]
+        impl AgentDnsResolver for FixedAgentDns {
+            async fn resolve(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> Result<Vec<SocketAddr>, std::io::Error> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let make_request = || -> AgentRunRequest {
+            serde_json::from_value(json!({
+                "orgId": "org",
+                "connectProfileSlug": "primary",
+                "instructions": "test dns pinning",
+                "allowedTools": ["read"],
+                "maxSteps": 1,
+                "timeoutMs": 5_000,
+                "outputSchema": {"type": "object"}
+            }))
+            .unwrap()
+        };
+
+        // 1. Hostname resolves via AgentDnsResolver to local listener and pins the validated IP.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_srv = hit.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hit_srv.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true,"output":{"pinned":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let pinned_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://agent-worker.internal:{}", addr.port()),
+            "test-secret",
+            true,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![addr])));
+        let result = pinned_agent.run(make_request()).await.unwrap();
+        assert_eq!(result.output, Some(json!({"pinned": true})));
+        assert!(hit.load(Ordering::SeqCst));
+
+        // 2. DNS rebinding to any metadata / link-local / unspecified IP (even mixed with loopback) fails closed.
+        let bad_ips: &[&str] = &[
+            "169.254.169.254",
+            "169.254.0.1",
+            "0.0.0.0",
+            "100.100.100.200",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::",
+        ];
+        for raw_ip in bad_ips {
+            let ip: IpAddr = raw_ip.parse().unwrap();
+            let bad_addr = SocketAddr::new(ip, addr.port());
+            // Pure bad answer AND mixed [good, bad] answer must both fail closed without contacting server.
+            for answers in [vec![bad_addr], vec![addr, bad_addr]] {
+                hit.store(false, Ordering::SeqCst);
+                let agent = HttpAgentExecutor::new_with_private_http(
+                    format!("http://agent-worker.internal:{}", addr.port()),
+                    "test-secret",
+                    true,
+                )
+                .unwrap()
+                .with_dns_resolver(Arc::new(FixedAgentDns(answers)));
+                let err = agent.run(make_request()).await.err().unwrap();
+                assert_eq!(
+                    err,
+                    AgentExecError::Rejected.unexecuted(),
+                    "expected rejection for {raw_ip}"
+                );
+                assert!(!err.is_retryable(), "expected non-retryable for {raw_ip}");
+                assert!(err.is_unexecuted(), "expected unexecuted for {raw_ip}");
+                assert!(
+                    !hit.load(Ordering::SeqCst),
+                    "listener must not be contacted when DNS includes {raw_ip}"
+                );
+            }
+            // HTTPS endpoints must ALSO reject forbidden metadata/link-local/unspecified IPs.
+            assert!(
+                !is_allowed_resolved_agent_ip(ip, "https", false),
+                "https must reject {raw_ip}"
+            );
+        }
+
+        // 3. Public IP on cleartext private HTTP and private IP on loopback-only HTTP fail closed.
+        let public_addr = SocketAddr::new("93.184.216.34".parse().unwrap(), addr.port());
+        let pub_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://agent-worker.internal:{}", addr.port()),
+            "test-secret",
+            true,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![public_addr])));
+        assert_eq!(
+            pub_agent.run(make_request()).await.err().unwrap(),
+            AgentExecError::Rejected.unexecuted()
+        );
+
+        let private_addr = SocketAddr::new("10.0.0.5".parse().unwrap(), addr.port());
+        let localhost_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://localhost:{}", addr.port()),
+            "test-secret",
+            false,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![private_addr])));
+        assert_eq!(
+            localhost_agent.run(make_request()).await.err().unwrap(),
+            AgentExecError::Rejected.unexecuted()
+        );
+
+        // Localhost IPv4 and IPv6 remain allowed for sidecars.
+        assert!(is_allowed_resolved_agent_ip(
+            "127.0.0.1".parse().unwrap(),
+            "http",
+            false
+        ));
+        assert!(is_allowed_resolved_agent_ip(
+            "::1".parse().unwrap(),
+            "http",
+            false
+        ));
+        server.abort();
     }
 
     #[tokio::test]
@@ -2349,6 +2640,7 @@ mod tests {
                 action_id: action.into(),
                 warrant_id: format!("war_{action}"),
                 payload_sha256: pin("c"),
+                claims: None,
             })
             .to_vec()
     }

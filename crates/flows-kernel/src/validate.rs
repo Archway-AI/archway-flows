@@ -334,6 +334,14 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                         "Queries and entity refreshes must be read-only.",
                     );
                 }
+                Some("llm") if node.get("sideEffects").is_some_and(|value| value != "none") => {
+                    report.error(
+                        "INVALID_SIDE_EFFECTS",
+                        &format!("{base}.sideEffects"),
+                        id,
+                        "LLM nodes are pure generation and must declare sideEffects none if provided.",
+                    );
+                }
                 Some("branch") => {
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }

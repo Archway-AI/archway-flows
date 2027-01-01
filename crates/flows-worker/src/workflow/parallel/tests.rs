@@ -407,6 +407,7 @@ fn a_losing_branch_that_mutated_as_the_winner_cancelled_it_fails_the_quorum_with
             action_id: action.into(),
             warrant_id: format!("war_{action}"),
             payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            claims: None,
         })
         .to_vec();
     let executed = |completed: &[&str]| AgentLoopFailureEvidence {
@@ -668,6 +669,7 @@ fn a_cancelled_loser_that_mutated_on_an_earlier_step_fails_the_quorum_with_its_c
         action_id: "act_b".into(),
         warrant_id: "war_act_b".into(),
         payload_sha256: format!("sha256:{}", "c".repeat(64)),
+        claims: None,
     }];
     let executed = AgentLoopFailureEvidence {
         uncertain_action_ids: Vec::new(),

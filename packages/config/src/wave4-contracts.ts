@@ -262,6 +262,12 @@ function connectCredentialRef(value: unknown, connectProfileSlug: string): boole
     && isValidConnectSecretKey(rest.slice(slash + 1)) && scanRawSecrets(value).length === 0;
 }
 
+function envCredentialRef(value: unknown): boolean {
+  if (typeof value !== 'string' || !value.startsWith('env:')) return false;
+  const name = value.slice('env:'.length);
+  return /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) && scanRawSecrets(value).length === 0;
+}
+
 function sourceValid(value: unknown, depth: number, budget: { remaining: number }): boolean {
   if (depth > MAX_SOURCE_DEPTH || budget.remaining === 0) return false;
   budget.remaining -= 1;
@@ -333,13 +339,17 @@ function llmConfigFields(
   value: unknown,
   connectProfileSlug: string,
   options: SchemaPatternOptions = {},
+  requireCredentialRef = true,
 ): string[] {
   if (!isObj(value)) return [''];
   const bad: string[] = [];
   if (Object.keys(value).some(key => !(LLM_KEYS as readonly string[]).includes(key))) bad.push('');
   if (typeof value.provider !== 'string' || !(LLM_PROVIDERS as readonly string[]).includes(value.provider)) bad.push('provider');
   if (!modelName(value.model)) bad.push('model');
-  if (!connectCredentialRef(value.credentialRef, connectProfileSlug)) bad.push('credentialRef');
+  const credOk = value.credentialRef === undefined
+    ? !requireCredentialRef
+    : (connectCredentialRef(value.credentialRef, connectProfileSlug) || envCredentialRef(value.credentialRef));
+  if (!credOk) bad.push('credentialRef');
   const endpointOk = value.provider === 'gateway' ? httpsUrl(value.endpointUrl) : value.endpointUrl === undefined;
   if (!endpointOk) bad.push('endpointUrl');
   if (value.systemPrompt !== undefined && (typeof value.systemPrompt !== 'string' || charCount(value.systemPrompt) > 16_000)) bad.push('systemPrompt');
@@ -455,6 +465,133 @@ function checkFileTransform(node: Obj, path: string, connectProfileSlug: string,
   }
 }
 
+const LLM_NODE_FORBIDDEN_KEYS = ['allowedTools', 'mutationPolicy', 'allowGovernedWrites', 'warrantRef', 'warrant', 'warrants'] as const;
+
+function llmInstructionValid(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0 && charCount(value) <= 16_000;
+  return isExpression(value);
+}
+
+function checkStandaloneLlmNode(
+  node: Obj,
+  path: string,
+  connectProfileSlug: string,
+  options: SchemaPatternOptions,
+  report: Report,
+): void {
+  if (node.sideEffects !== undefined && node.sideEffects !== 'none') {
+    report('INVALID_SIDE_EFFECTS', `${path}.sideEffects`, 'LLM nodes are pure generation and must declare sideEffects none if provided.');
+  }
+  for (const forbidden of LLM_NODE_FORBIDDEN_KEYS) {
+    if (Object.hasOwn(node, forbidden)) {
+      report('INVALID_LLM_CONFIG', `${path}.${forbidden}`, 'LLM nodes are pure generation and do not accept tool or warrant fields.');
+    }
+  }
+  if (!llmInstructionValid(node.instructions)) {
+    report('INVALID_LLM_CONFIG', `${path}.instructions`, 'Expected non-empty instructions of at most 16000 characters or one $expr.');
+  }
+  if (node.outputSchema !== undefined && !responseSchemaValid(node.outputSchema, options)) {
+    const patternIssue = findSchemaPatternIssue(node.outputSchema, options);
+    report('INVALID_LLM_CONFIG', `${path}.outputSchema`, patternIssue ? formatSchemaPatternIssue(patternIssue) : 'Invalid outputSchema on llm node.');
+  }
+  if (node.timeoutMs !== undefined && !intIn(node.timeoutMs, 1_000, 300_000)) {
+    report('INVALID_LLM_CONFIG', `${path}.timeoutMs`, 'Expected an integer timeout from 1000 to 300000 milliseconds.');
+  }
+  if (Object.hasOwn(node, 'system') && Object.hasOwn(node, 'systemPrompt')) {
+    report('INVALID_LLM_CONFIG', `${path}.system`, 'Set system or systemPrompt, never both.');
+  }
+  if (Object.hasOwn(node, 'baseUrl') && Object.hasOwn(node, 'endpointUrl')) {
+    report('INVALID_LLM_CONFIG', `${path}.baseUrl`, 'Set baseUrl or endpointUrl, never both.');
+  }
+  if (Object.hasOwn(node, 'llm')) {
+    const llm = node.llm;
+    if (!isObj(llm)) {
+      report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm must be an object.');
+      return;
+    }
+    if (Object.hasOwn(llm, 'system') && Object.hasOwn(llm, 'systemPrompt')) {
+      report('INVALID_LLM_CONFIG', `${path}.llm.system`, 'Set system or systemPrompt, never both.');
+    }
+    if (Object.hasOwn(llm, 'baseUrl') && Object.hasOwn(llm, 'endpointUrl')) {
+      report('INVALID_LLM_CONFIG', `${path}.llm.baseUrl`, 'Set baseUrl or endpointUrl, never both.');
+    }
+    const normalized: Obj = { ...llm };
+    const usedNestedBaseUrl = !Object.hasOwn(normalized, 'endpointUrl') && Object.hasOwn(normalized, 'baseUrl');
+    if (usedNestedBaseUrl) {
+      normalized.endpointUrl = normalized.baseUrl;
+      delete normalized.baseUrl;
+    }
+    const usedNestedSystem = !Object.hasOwn(normalized, 'systemPrompt') && Object.hasOwn(normalized, 'system');
+    if (usedNestedSystem) {
+      normalized.systemPrompt = normalized.system;
+      delete normalized.system;
+    }
+    for (const field of llmConfigFields(normalized, connectProfileSlug, options, false)) {
+      const reported = field === 'endpointUrl' && usedNestedBaseUrl ? 'baseUrl'
+        : field === 'systemPrompt' && usedNestedSystem ? 'system'
+        : field;
+      const patternIssue = field === 'responseSchema'
+        ? findSchemaPatternIssue(normalized.responseSchema, options)
+        : null;
+      report('INVALID_LLM_CONFIG', reported === '' ? `${path}.llm` : `${path}.llm.${reported}`,
+        reported === '' ? 'llm contains an unsupported key.'
+          : patternIssue ? formatSchemaPatternIssue(patternIssue)
+          : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
+    }
+    for (const field of ['provider', 'model', 'credentialRef', 'endpointUrl', 'baseUrl']) {
+      if (Object.hasOwn(node, field)) {
+        report('INVALID_LLM_CONFIG', `${path}.${field}`, 'Set provider, model, credentialRef, and endpointUrl/baseUrl either inside llm or at the top level, never both.');
+      }
+    }
+    const pairs: Array<[string, string]> = [
+      ['maxTokens', 'maxTokens'],
+      ['temperature', 'temperature'],
+      ['maxCostUsd', 'maxCostUsd'],
+      ['responseSchema', 'responseSchema'],
+      ['systemPrompt', 'systemPrompt'],
+      ['system', 'systemPrompt'],
+    ];
+    for (const [topField, llmField] of pairs) {
+      if (!Object.hasOwn(node, topField)) continue;
+      if (Object.hasOwn(llm, llmField) || (llmField === 'systemPrompt' && Object.hasOwn(llm, 'system'))) {
+        report('INVALID_LLM_CONFIG', `${path}.${topField}`, 'Set optional LLM parameters either on the llm node or inside llm, never both.');
+        continue;
+      }
+      const val = node[topField];
+      const ok = topField === 'maxTokens' ? intIn(val, 1, LLM_MAX_TOKENS)
+        : topField === 'temperature' ? finiteIn(val, 0, 2, false)
+        : topField === 'maxCostUsd' ? finiteIn(val, 0, LLM_MAX_COST_USD, true)
+        : topField === 'system' || topField === 'systemPrompt' ? typeof val === 'string' && charCount(val) <= 16_000
+        : topField === 'responseSchema' ? responseSchemaValid(val, options)
+        : true;
+      if (!ok) {
+        const patternIssue = topField === 'responseSchema' ? findSchemaPatternIssue(val, options) : null;
+        report('INVALID_LLM_CONFIG', `${path}.${topField}`, patternIssue ? formatSchemaPatternIssue(patternIssue) : 'Invalid LLM parameter on llm node.');
+      }
+    }
+    return;
+  }
+  const synthetic: Obj = {};
+  for (const key of LLM_KEYS) {
+    if (Object.hasOwn(node, key)) synthetic[key] = node[key];
+  }
+  const usedSystemAlias = !Object.hasOwn(node, 'systemPrompt') && Object.hasOwn(node, 'system');
+  if (usedSystemAlias) synthetic.systemPrompt = node.system;
+  const usedBaseUrlAlias = !Object.hasOwn(node, 'endpointUrl') && Object.hasOwn(node, 'baseUrl');
+  if (usedBaseUrlAlias) synthetic.endpointUrl = node.baseUrl;
+  for (const field of llmConfigFields(synthetic, connectProfileSlug, options, false)) {
+    const reportedField = field === 'systemPrompt' && usedSystemAlias ? 'system'
+      : field === 'endpointUrl' && usedBaseUrlAlias ? 'baseUrl'
+      : field;
+    const patternIssue = field === 'responseSchema'
+      ? findSchemaPatternIssue(synthetic.responseSchema, options)
+      : null;
+    report('INVALID_LLM_CONFIG', reportedField === '' ? path : `${path}.${reportedField}`,
+      patternIssue ? formatSchemaPatternIssue(patternIssue)
+        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
+  }
+}
+
 function checkLlm(
   node: Obj,
   path: string,
@@ -462,10 +599,14 @@ function checkLlm(
   options: SchemaPatternOptions,
   report: Report,
 ): void {
+  if (node.type === 'llm') {
+    checkStandaloneLlmNode(node, path, connectProfileSlug, options, report);
+    return;
+  }
   if (!Object.hasOwn(node, 'llm')) return;
   const llm = node.llm;
   if (node.type !== 'agent' && node.type !== 'agent_loop') {
-    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent and agent_loop nodes.');
+    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent, agent_loop, and llm nodes.');
     return;
   }
   if (!isObj(llm)) {
@@ -479,7 +620,7 @@ function checkLlm(
     report('INVALID_LLM_CONFIG', field === '' ? `${path}.llm` : `${path}.llm.${field}`,
       field === '' ? 'llm contains an unsupported key.'
         : patternIssue ? formatSchemaPatternIssue(patternIssue)
-        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.');
+        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
   }
   if (node.type === 'agent_loop') {
     for (const field of ['maxTokens', 'temperature']) {

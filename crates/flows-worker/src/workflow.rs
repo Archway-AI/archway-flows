@@ -703,6 +703,7 @@ impl<W: State> Execution<'_, W> {
             NodeKind::Code(_) => self.code(node, data, step).await,
             NodeKind::Agent { .. } => self.agent(node, data, step).await,
             NodeKind::AgentLoop(config) => self.agent_loop(node, config, data, step).await,
+            NodeKind::Llm(_) => self.native_llm(node, data, step).await,
             NodeKind::FileTransform(config) if self.ctx.patched(WAVE4_RUNTIME_V1_PATCH) => {
                 self.file_transform(node, config, data, step).await
             }

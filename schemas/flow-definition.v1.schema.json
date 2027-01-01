@@ -118,6 +118,7 @@
               "code",
               "agent",
               "agent_loop",
+              "llm",
               "cli",
               "respond_to_webhook",
               "stop_and_error",
@@ -228,7 +229,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 254,
-          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]+$"
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]+$"
         },
         "fromAllowlist": {
           "type": "array",
@@ -238,7 +239,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 254,
-            "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩@]*@[^\\s\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]*$"
+            "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069@]*@[^\\s\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]*$"
           }
         },
         "includeAttachments": {
@@ -538,7 +539,8 @@
               "type": {
                 "enum": [
                   "agent",
-                  "agent_loop"
+                  "agent_loop",
+                  "llm"
                 ]
               }
             },
@@ -547,9 +549,28 @@
             ]
           },
           "then": {
-            "properties": {
-              "llm": {
-                "$ref": "#/$defs/llmConfig"
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "llm"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "properties": {
+                "llm": {
+                  "$ref": "#/$defs/standaloneLlmConfig"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "llm": {
+                  "$ref": "#/$defs/llmConfig"
+                }
               }
             }
           },
@@ -682,6 +703,21 @@
           },
           "then": {
             "$ref": "#/$defs/agentLoop"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "llm"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/llmNode"
           }
         }
       ]
@@ -933,7 +969,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 255,
-      "pattern": "^(?![\\s.])(?!.*[\\s.]$)(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])\\s*(?:\\.|$))[^/\\\\:\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]+$"
+      "pattern": "^(?![\\s.])(?!.*[\\s.]$)(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])\\s*(?:\\.|$))[^/\\\\:\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]+$"
     },
     "publicHttpsUrl": {
       "type": "string",
@@ -1040,7 +1076,7 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 1,
-                  "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]*$"
+                  "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]*$"
                 },
                 {
                   "$ref": "#/$defs/expr"
@@ -1053,7 +1089,7 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 64,
-                  "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]*$"
+                  "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]*$"
                 },
                 {
                   "$ref": "#/$defs/expr"
@@ -1072,7 +1108,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f﻿​-‏‪-‮⁦-⁩]*$"
+                    "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]*$"
                   }
                 },
                 {
@@ -1577,6 +1613,466 @@
       "type": "string",
       "maxLength": 132,
       "pattern": "^env:[A-Za-z_][A-Za-z0-9_]{0,127}$"
+    },
+    "llmNode": {
+      "type": "object",
+      "required": [
+        "instructions"
+      ],
+      "properties": {
+        "instructions": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16000,
+              "pattern": "\\S"
+            },
+            {
+              "$ref": "#/$defs/expr"
+            }
+          ]
+        },
+        "input": {},
+        "sideEffects": {
+          "const": "none"
+        },
+        "outputSchema": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/responseSchemaNode"
+            },
+            {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "const": "object"
+                }
+              },
+              "anyOf": [
+                {
+                  "required": [
+                    "properties"
+                  ],
+                  "properties": {
+                    "properties": {
+                      "minProperties": 1
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "additionalProperties"
+                  ],
+                  "properties": {
+                    "additionalProperties": {
+                      "const": false
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000
+        },
+        "llm": {
+          "$ref": "#/$defs/standaloneLlmConfig"
+        },
+        "provider": {
+          "enum": [
+            "anthropic",
+            "openai",
+            "gemini",
+            "openrouter",
+            "gateway"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+        },
+        "credentialRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/connectCredentialRef"
+            },
+            {
+              "$ref": "#/$defs/envCredentialRef"
+            }
+          ]
+        },
+        "endpointUrl": {
+          "$ref": "#/$defs/publicHttpsUrl"
+        },
+        "baseUrl": {
+          "$ref": "#/$defs/publicHttpsUrl"
+        },
+        "system": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "systemPrompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128000
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 50
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "responseSchema": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/responseSchemaNode"
+            },
+            {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "const": "object"
+                }
+              },
+              "anyOf": [
+                {
+                  "required": [
+                    "properties"
+                  ],
+                  "properties": {
+                    "properties": {
+                      "minProperties": 1
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "additionalProperties"
+                  ],
+                  "properties": {
+                    "additionalProperties": {
+                      "const": false
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "allowedTools"
+            ]
+          },
+          {
+            "required": [
+              "mutationPolicy"
+            ]
+          },
+          {
+            "required": [
+              "allowGovernedWrites"
+            ]
+          },
+          {
+            "required": [
+              "warrantRef"
+            ]
+          },
+          {
+            "required": [
+              "warrant"
+            ]
+          },
+          {
+            "required": [
+              "warrants"
+            ]
+          },
+          {
+            "required": [
+              "system",
+              "systemPrompt"
+            ]
+          },
+          {
+            "required": [
+              "endpointUrl",
+              "baseUrl"
+            ]
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "llm"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "provider"
+                  ]
+                },
+                {
+                  "required": [
+                    "model"
+                  ]
+                },
+                {
+                  "required": [
+                    "credentialRef"
+                  ]
+                },
+                {
+                  "required": [
+                    "endpointUrl"
+                  ]
+                },
+                {
+                  "required": [
+                    "baseUrl"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "provider",
+              "model"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "provider": {
+                      "const": "gateway"
+                    }
+                  },
+                  "required": [
+                    "provider"
+                  ]
+                },
+                "then": {
+                  "oneOf": [
+                    {
+                      "required": [
+                        "endpointUrl"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "baseUrl"
+                      ]
+                    }
+                  ]
+                },
+                "else": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "endpointUrl"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "baseUrl"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "standaloneLlmConfig": {
+      "type": "object",
+      "required": [
+        "provider",
+        "model"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "enum": [
+            "anthropic",
+            "openai",
+            "gemini",
+            "openrouter",
+            "gateway"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+        },
+        "credentialRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/connectCredentialRef"
+            },
+            {
+              "$ref": "#/$defs/envCredentialRef"
+            }
+          ]
+        },
+        "endpointUrl": {
+          "$ref": "#/$defs/publicHttpsUrl"
+        },
+        "baseUrl": {
+          "$ref": "#/$defs/publicHttpsUrl"
+        },
+        "system": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "systemPrompt": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128000
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 50
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "responseSchema": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/responseSchemaNode"
+            },
+            {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "const": "object"
+                }
+              },
+              "anyOf": [
+                {
+                  "required": [
+                    "properties"
+                  ],
+                  "properties": {
+                    "properties": {
+                      "minProperties": 1
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "additionalProperties"
+                  ],
+                  "properties": {
+                    "additionalProperties": {
+                      "const": false
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "system",
+              "systemPrompt"
+            ]
+          },
+          {
+            "required": [
+              "endpointUrl",
+              "baseUrl"
+            ]
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "gateway"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "oneOf": [
+              {
+                "required": [
+                  "endpointUrl"
+                ]
+              },
+              {
+                "required": [
+                  "baseUrl"
+                ]
+              }
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "endpointUrl"
+                  ]
+                },
+                {
+                  "required": [
+                    "baseUrl"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

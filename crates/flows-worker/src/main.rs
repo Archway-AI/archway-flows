@@ -5,6 +5,7 @@ use flows_worker::{
     bridge::{WorkerConfig, WorkerServices, start_worker_and_bridge},
     connect::{ConnectBindingStore, ConnectEndpoint, ConnectEndpointResolver},
     control_plane::{ControlPlaneClient, ControlPlaneDedupeStore},
+    ledger::derive_standalone_approval_secret,
     secrets::{BoundSecret, BoundSecretSource, CompositeSecretResolver, normalize_allowed_hosts},
     shadow::ShadowSink,
 };
@@ -275,6 +276,35 @@ fn configure_shadow_sink(
     Ok(())
 }
 
+fn configure_standalone_approvals(
+    services: &mut WorkerServices,
+    ledger_url: &str,
+    ledger_token: &str,
+    standalone_flag: Option<&str>,
+    single_tenant_dev: bool,
+    internal_secret: &str,
+) -> Result<(), Error> {
+    if !ledger_url.trim().is_empty() || !ledger_token.trim().is_empty() {
+        services.standalone_approval_secret = None;
+        return Ok(());
+    }
+    let enabled = match standalone_flag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => true,
+            "0" | "false" | "no" => false,
+            _ => {
+                return Err(
+                    "ARCHWAY_FLOWS_STANDALONE_APPROVALS must be 1/true/yes or 0/false/no".into(),
+                );
+            }
+        },
+        None => single_tenant_dev,
+    };
+    services.standalone_approval_secret =
+        enabled.then(|| derive_standalone_approval_secret(internal_secret));
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
     flows_worker::init_crypto_provider();
@@ -387,9 +417,23 @@ async fn main() -> Result<(), Error> {
             "Flows worker shadow-sink mode enabled; mutating HTTP and Connect steps will be intercepted"
         );
     }
-    if setting("ACTION_LEDGER_URL", "").trim().is_empty()
-        && setting("ACTION_LEDGER_API_KEY", "").trim().is_empty()
-    {
+    let ledger_url = setting("ACTION_LEDGER_URL", "");
+    let ledger_token = setting("ACTION_LEDGER_API_KEY", "");
+    configure_standalone_approvals(
+        &mut services,
+        &ledger_url,
+        &ledger_token,
+        env::var("ARCHWAY_FLOWS_STANDALONE_APPROVALS")
+            .as_deref()
+            .ok(),
+        single_tenant_dev,
+        &internal_secret,
+    )?;
+    if services.standalone_approval_secret.is_some() {
+        tracing::info!(
+            "ACTION_LEDGER_URL not set; standalone local approvals enabled (HMAC-signed local warrants)"
+        );
+    } else if ledger_url.trim().is_empty() && ledger_token.trim().is_empty() {
         tracing::info!(
             "ACTION_LEDGER_URL not set; running without Action Ledger (non-warranted flows only)"
         );
@@ -406,8 +450,8 @@ async fn main() -> Result<(), Error> {
         connect_url,
         connect_token,
         connect_resolver,
-        ledger_url: setting("ACTION_LEDGER_URL", ""),
-        ledger_token: setting("ACTION_LEDGER_API_KEY", ""),
+        ledger_url,
+        ledger_token,
         poll_interval_sec: optional_seconds("ARCHWAY_FLOWS_POLL_INTERVAL_SEC")?,
         activity_timeout_sec: optional_seconds("ARCHWAY_FLOWS_ACTIVITY_TIMEOUT_SEC")?,
     };
@@ -643,5 +687,103 @@ mod tests {
         assert_eq!(dedicated.bearer, "bt");
         let fallback = broker_bootstrap_endpoint("", "", "http://c", "ct").unwrap();
         assert_eq!(fallback.url, "http://c");
+    }
+
+    #[test]
+    fn standalone_approvals_fail_closed_when_ledger_is_configured_and_follow_flags() {
+        flows_worker::init_crypto_provider();
+        let expected = derive_standalone_approval_secret("my-internal-secret");
+        assert_eq!(expected.len(), 64);
+
+        // Configured Action Ledger ALWAYS disables standalone approvals, even in dev with explicit flag.
+        for (url, tok) in [
+            ("https://ledger.example", "tok"),
+            ("https://ledger.example", ""),
+            ("", "tok"),
+        ] {
+            let mut services = WorkerServices::default();
+            configure_standalone_approvals(
+                &mut services,
+                url,
+                tok,
+                Some("1"),
+                true,
+                "my-internal-secret",
+            )
+            .unwrap();
+            assert!(
+                services.standalone_approval_secret.is_none(),
+                "ledger ({url}, {tok}) must force standalone_approval_secret = None"
+            );
+        }
+
+        // Single-tenant dev enables standalone approvals by default when ledger is unconfigured.
+        let mut dev_default = WorkerServices::default();
+        configure_standalone_approvals(&mut dev_default, "", "", None, true, "my-internal-secret")
+            .unwrap();
+        assert_eq!(
+            dev_default.standalone_approval_secret.as_deref(),
+            Some(expected.as_str())
+        );
+
+        // Explicit 0/false/no disables standalone approvals even in single-tenant dev.
+        for off in ["0", "false", "no", " FALSE "] {
+            let mut services = WorkerServices::default();
+            configure_standalone_approvals(
+                &mut services,
+                "",
+                "",
+                Some(off),
+                true,
+                "my-internal-secret",
+            )
+            .unwrap();
+            assert!(services.standalone_approval_secret.is_none(), "{off}");
+        }
+
+        // Multi-tenant keeps standalone approvals off by default, and enables on 1/true/yes.
+        let mut multi_default = WorkerServices::default();
+        configure_standalone_approvals(
+            &mut multi_default,
+            "",
+            "",
+            None,
+            false,
+            "my-internal-secret",
+        )
+        .unwrap();
+        assert!(multi_default.standalone_approval_secret.is_none());
+
+        for on in ["1", "true", "yes", " YES "] {
+            let mut services = WorkerServices::default();
+            configure_standalone_approvals(
+                &mut services,
+                "",
+                "",
+                Some(on),
+                false,
+                "my-internal-secret",
+            )
+            .unwrap();
+            assert_eq!(
+                services.standalone_approval_secret.as_deref(),
+                Some(expected.as_str()),
+                "{on}"
+            );
+        }
+
+        // Invalid boolean value fails closed.
+        let mut bad = WorkerServices::default();
+        assert!(
+            configure_standalone_approvals(
+                &mut bad,
+                "",
+                "",
+                Some("maybe"),
+                false,
+                "my-internal-secret",
+            )
+            .is_err()
+        );
     }
 }

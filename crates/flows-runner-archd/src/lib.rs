@@ -10,7 +10,7 @@ mod scrubber;
 pub use allowlist::{AllowedBinary, BinaryAllowlist};
 pub use error::CliError;
 pub use journal::{InterruptedRun, JournalEntry, JournalState, RunJournal};
-pub use sandbox::{IsolationPolicy, IsolationReport, probe_linux_isolation};
+pub use sandbox::{IsolationPolicy, IsolationReport, check_isolation, probe_linux_isolation};
 
 use allowlist::CheckedBinary;
 use async_trait::async_trait;

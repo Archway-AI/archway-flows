@@ -840,3 +840,55 @@ fn an_oversized_resolved_warrant_rejects_without_consuming_the_approval() {
     assert_eq!(ledger.len(), 1);
     assert!(run.consumed_approvals.contains("review"));
 }
+
+#[test]
+fn decision_deserializes_both_rejected_and_declined() {
+    for raw in ["rejected", "declined"] {
+        let signal: LedgerDecisionSignal = serde_json::from_value(json!({
+            "actionId": "local_act_0123456789abcdef",
+            "decision": raw,
+            "warrant": null,
+            "approver": null,
+            "receiptId": null,
+            "reason": "no"
+        }))
+        .unwrap();
+        assert!(matches!(signal.decision, Decision::Rejected), "{raw}");
+    }
+}
+
+#[test]
+fn to_warrant_embeds_claims_only_for_standalone_local_actions() {
+    let secret = crate::ledger::derive_standalone_approval_secret("test-secret");
+    let digest = "a".repeat(64);
+    for (action_id, expect_claims) in [
+        ("local_act_0123456789abcdef", true),
+        ("act_0123456789abcdef", false),
+    ] {
+        let claims = WarrantClaims {
+            warrant_id: "local_war_0123456789abcdef".into(),
+            action_id: action_id.into(),
+            org_id: "org_01".into(),
+            agent_id: crate::ledger::STANDALONE_WARRANT_AGENT_ID.into(),
+            action: "orders.refund".into(),
+            payload_sha256: digest.clone(),
+            issued_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: "2026-01-01T00:15:00Z".into(),
+        };
+        let token = crate::ledger::sign_warrant(&claims, &secret).unwrap();
+        let reference = warrant_reference(Value::String(token));
+        let approved = normalize(
+            reference,
+            "org_01",
+            action_id,
+            &digest,
+            Binding::default(),
+            "standard",
+        )
+        .unwrap();
+        let warrant = approved.to_warrant();
+        assert_eq!(warrant.claims.is_some(), expect_claims, "{action_id}");
+        let wire = serde_json::to_value(&warrant).unwrap();
+        assert_eq!(wire.get("claims").is_some(), expect_claims, "{action_id}");
+    }
+}
