@@ -26,8 +26,21 @@ const EXPECTED_STANDALONE_FILES = [
   'shopify-webhook-vip-order-tag.flow.json',
 ] as const;
 
-function loadStandaloneFlow(filename: string): Record<string, unknown> {
-  return JSON.parse(readFileSync(new URL(filename, STANDALONE_DIR), 'utf8')) as Record<string, unknown>;
+const STANDALONE_FLOW_JSON: Record<(typeof EXPECTED_STANDALONE_FILES)[number], string> = {
+  'shopify-loop-return-triage.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-loop-return-triage.flow.json', import.meta.url), 'utf8'),
+  'shopify-recharge-failed-charge-recovery.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-recharge-failed-charge-recovery.flow.json', import.meta.url), 'utf8'),
+  'shopify-vip-order-thank-you-email.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-vip-order-thank-you-email.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-48h-unfulfilled-alert.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-customer-vip-klaviyo.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-customer-vip-klaviyo.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-high-risk-approval-capture.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-high-value-hold-slack.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-high-value-hold-slack.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-low-inventory-restock.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-low-inventory-restock.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-order-cancel-triage.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-order-cancel-triage.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-vip-order-tag.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-vip-order-tag.flow.json', import.meta.url), 'utf8'),
+};
+
+function loadStandaloneFlow(filename: (typeof EXPECTED_STANDALONE_FILES)[number]): Record<string, unknown> {
+  return JSON.parse(STANDALONE_FLOW_JSON[filename]) as Record<string, unknown>;
 }
 
 function stripPins(definition: Record<string, unknown>): Record<string, unknown> {

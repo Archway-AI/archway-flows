@@ -241,13 +241,27 @@ interface FlowExecutionResult {
   readonly toolError?: NonNullable<McpCallOutcome['error']>;
 }
 
+const STANDALONE_FLOW_JSON: Record<string, string> = {
+  'shopify-loop-return-triage.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-loop-return-triage.flow.json', import.meta.url), 'utf8'),
+  'shopify-recharge-failed-charge-recovery.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-recharge-failed-charge-recovery.flow.json', import.meta.url), 'utf8'),
+  'shopify-vip-order-thank-you-email.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-vip-order-thank-you-email.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-48h-unfulfilled-alert.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-customer-vip-klaviyo.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-customer-vip-klaviyo.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-high-risk-approval-capture.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-high-value-hold-slack.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-high-value-hold-slack.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-low-inventory-restock.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-low-inventory-restock.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-order-cancel-triage.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-order-cancel-triage.flow.json', import.meta.url), 'utf8'),
+  'shopify-webhook-vip-order-tag.flow.json': readFileSync(new URL('../../../examples/standalone/shopify-webhook-vip-order-tag.flow.json', import.meta.url), 'utf8'),
+};
+
 async function executeStandaloneFlowAgainstMcp(
   filename: string,
   baseUrl: string,
   triggerPayload: Record<string, unknown>,
   options: { readonly approvalDecision?: 'approved' | 'rejected' | 'expired' } = {},
 ): Promise<FlowExecutionResult> {
-  const raw = readFileSync(new URL(filename, STANDALONE_DIR), 'utf8');
+  const raw = STANDALONE_FLOW_JSON[filename];
+  assert.ok(raw, `Unknown standalone workflow file: ${filename}`);
   const definition = JSON.parse(raw) as FlowDefinitionSpec;
   const validation = validateFlowDefinition(definition, { strict: true });
   assert.equal(validation.ok, true, `${filename}: ${JSON.stringify(validation.findings)}`);
