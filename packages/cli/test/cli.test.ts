@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -1740,4 +1741,46 @@ test('list command fetches GET /v1/flows and rejects unexpected positional args'
   extraArg.io.fetch = async () => { throw new Error('should not be called'); };
   assert.equal(await runCli(['list', 'unexpected', '--api', 'https://example.test'], extraArg.io), 1);
   assert.match(JSON.parse(extraArg.err()).error, /Unexpected positional argument/);
+});
+
+test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails on stale claims', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const okRun = spawnSync(process.execPath, ['../../scripts/check-doc-drift.mjs'], {
+    cwd: pkgRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(
+    okRun.status,
+    0,
+    `Expected check-doc-drift.mjs to exit 0, got ${okRun.status}:\n${okRun.stderr || okRun.stdout}`,
+  );
+  assert.match(okRun.stdout, /Doc drift check OK/);
+
+  // Negative check: verify the drift checker catches stale claims in a synthetic doc tree
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-doc-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    await writeFile(join(syntheticRoot, 'README.md'), 'Archway Flows ships 52 executable tools (Shopify 18).\n');
+    await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-N8N.md'), '52 executable tools across 12 commerce providers.\n');
+    await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-SHOPIFY-FLOW.md'), 'Shopify 18 tools.\n');
+    await writeFile(join(syntheticRoot, 'docs/ESTATE-COMPATIBILITY.md'), 'A real approval requires a functioning Ledger.\n');
+    await writeFile(
+      join(syntheticRoot, 'docs/SHOPIFY-QUICKSTART.md'),
+      'Use examples/templates/commerce-high-value-order-hold.flow.json with 13 minimal scopes.\n',
+    );
+
+    const badRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(badRun.status, 0, 'Expected check-doc-drift.mjs to fail on stale docs');
+    assert.match(badRun.stderr, /\[stale-tool-count-52\]/);
+    assert.match(badRun.stderr, /\[stale-shopify-count-18\]/);
+    assert.match(badRun.stderr, /\[stale-ledger-required\]/);
+    assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
+    assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
 });

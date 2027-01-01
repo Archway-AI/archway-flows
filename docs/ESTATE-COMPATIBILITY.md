@@ -2,7 +2,7 @@
 
 ## Standalone verification
 
-Start a disposable [quickstart](../README.md) with an empty database and generated local secrets. Use a local token and leave Console, Connect and Connections unconfigured. The worker still requires Action Ledger settings. For the isolated simulation test, CI uses a random key and an unreachable loopback URL. A real approval requires a functioning Ledger.
+Start a disposable [quickstart](../README.md) with an empty database and generated local secrets (`./deploy/single-host/up.sh`). Use a local token and leave Console, Connect, Connections, and Action Ledger unconfigured. Standalone self-hosting includes **built-in HMAC-SHA256-signed human approvals** out of the box (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1` with `ACTION_LEDGER_URL` and `ACTION_LEDGER_API_KEY` unset): `flows-worker` mints and verifies local approval warrants derived from `ARCHWAY_FLOWS_INTERNAL_SECRET`, so approval-gated workflows (such as `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json`) run end-to-end with zero external services. An external Action Ledger (`ACTION_LEDGER_URL`) is **optional** for standalone deployments and required only for multi-tenant or paired estate governance (centralized cross-service policy, spend caps, kill switches, and separation of duties).
 
 With the same environment and Node 24, run `node scripts/smoke-standalone.mjs`. The test saves a uniquely named draft and simulates converting `pdx` to `PDX`. It checks that the simulation performs zero external writes. The draft remains in the test database. This check covers authoring and simulation only.
 
@@ -10,6 +10,7 @@ With the same environment and Node 24, run `node scripts/smoke-standalone.mjs`. 
 
 | Surface | Source of truth |
 | --- | --- |
+| Standalone OSS (`examples/standalone/` + `commerce-mcp`) | Ships 4 ready-to-run Shopify webhook recipes pinned to the bundled `@archwayai/flows-commerce-mcp` sidecar (60 executable tools across 12 commerce providers, including 26 Shopify Admin `2026-10` tools), with built-in HMAC-SHA256-signed standalone approvals (`ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`) and an AES-256-GCM encrypted sidecar credentials vault. No external Console, Connect, Connections, or Action Ledger is required. |
 | Studio offline catalog and stored workflow snapshots | The authoring registry retains optional definitions and their existing schema pins. A template can refer to tools a deployment lacks. |
 | API extension palette and copilot | The provider registry uses the CRM and Help Desk 1.0 contracts. The optional 1.1 tools are excluded. |
 | Shopify recipe list and install | Connect discovery for the tenant and profile must validate every new recipe against its tool names, schema pins, inputs and side effects. A module flag alone cannot enable a tool. |
