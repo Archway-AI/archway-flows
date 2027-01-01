@@ -263,6 +263,7 @@ jobs:
           cargo test -p flows-worker --test merchant_workflows_e2e -- --nocapture
           cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
+          if [ -f scripts/e2e-standalone-stack.mjs ]; then FLOWS_WORKER_BIN=target/debug/flows-worker node scripts/e2e-standalone-stack.mjs; fi
 
   standalone:
     name: Self-hosted draft and simulation

@@ -2634,6 +2634,8 @@ fn check_trigger_config(
                             | "resend"
                             | "postmark"
                             | "twilio"
+                            | "loop_returns"
+                            | "recharge"
                             | "standard_webhooks"
                     )
                 )
@@ -4875,5 +4877,64 @@ mod tests {
                 .iter()
                 .any(|e| e.code == "FORBIDDEN_SECRET_PROFILE")
         );
+    }
+
+    #[test]
+    fn webhook_trigger_accepts_loop_returns_and_recharge_providers() {
+        for (provider, event_type) in [
+            ("loop_returns", "return.created"),
+            ("recharge", "charge/failed"),
+        ] {
+            let flow = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "webhook-provider-check",
+                "title": "Webhook Provider Check",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {
+                    "id": "start",
+                    "type": "webhook",
+                    "provider": provider,
+                    "eventTypes": [event_type]
+                },
+                "nodes": [{"id": "done", "type": "noop"}],
+                "edges": [{"from": "start", "port": "out", "to": "done"}]
+            });
+            let report = validate_flow_value(&flow);
+            assert!(
+                report.valid,
+                "{provider} should validate cleanly: {report:?}"
+            );
+            assert!(report.errors.is_empty(), "{provider}: {report:?}");
+        }
+
+        for bogus in [
+            json!("bogus_provider"),
+            json!("loop-returns"),
+            json!(123),
+            json!(null),
+        ] {
+            let flow = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "webhook-bogus-provider",
+                "title": "Webhook Bogus Provider",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {
+                    "id": "start",
+                    "type": "webhook",
+                    "provider": bogus
+                },
+                "nodes": [{"id": "done", "type": "noop"}],
+                "edges": [{"from": "start", "port": "out", "to": "done"}]
+            });
+            let report = validate_flow_value(&flow);
+            assert!(!report.valid, "bogus provider {bogus} should be rejected");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_WEBHOOK_TRIGGER" && e.path == "trigger.provider"),
+                "expected INVALID_WEBHOOK_TRIGGER at trigger.provider for {bogus}: {report:?}"
+            );
+        }
     }
 }

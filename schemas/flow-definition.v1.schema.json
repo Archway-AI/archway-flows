@@ -267,6 +267,8 @@
             "resend",
             "postmark",
             "twilio",
+            "loop_returns",
+            "recharge",
             "standard_webhooks"
           ]
         },
