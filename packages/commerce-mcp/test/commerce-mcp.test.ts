@@ -96,7 +96,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(health.service, 'archway-commerce-mcp');
   assert.equal(health.demoMode, false);
   assert.deepEqual(health.configuredProviders, []);
-  assert.equal(health.toolCount, 38);
+  assert.equal(health.toolCount, 52);
 
   const unauth = await fetch(`${started.url}/api/mcp`, {
     method: 'POST',
@@ -125,7 +125,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(listed.status, 200);
   assert.equal(listed.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
   const tools = listed.json.result.tools as Array<Record<string, unknown>>;
-  assert.equal(tools.length, 38);
+  assert.equal(tools.length, 52);
   const shopifyTools = tools.filter(tool => String(tool.name).startsWith('shopify_'));
   assert.equal(shopifyTools.length, 18);
 

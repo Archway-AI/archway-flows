@@ -101,3 +101,80 @@ export function assertUpstreamOk(provider: ProviderName, response: BoundedHttpRe
     { provider, status: response.status },
   );
 }
+
+const MAX_PERCENT_DECODE_PASSES = 8;
+
+function decodePercentBytesOnce(input: string): string {
+  return input.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) =>
+    String.fromCharCode(parseInt(hex, 16)),
+  );
+}
+
+export function encodeSafePathSegment(
+  provider: ProviderName,
+  paramName: string,
+  value: unknown,
+): string {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `Path parameter "${paramName}" must be a string`, {
+      provider,
+    });
+  }
+  const raw = String(value).trim();
+  if (!raw) {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `Path parameter "${paramName}" must not be empty`, {
+      provider,
+    });
+  }
+  let candidate = raw;
+  for (let pass = 0; pass <= MAX_PERCENT_DECODE_PASSES; pass += 1) {
+    const trimmed = candidate.trim();
+    if (
+      candidate === '.' ||
+      candidate === '..' ||
+      trimmed === '.' ||
+      trimmed === '..' ||
+      candidate.includes('/') ||
+      candidate.includes('\\') ||
+      candidate.includes('?') ||
+      candidate.includes('#') ||
+      /[\x00-\x1f\x7f]/.test(candidate)
+    ) {
+      throw new CommerceMcpError(
+        'INVALID_ARGUMENTS',
+        `Path parameter "${paramName}" contains forbidden path traversal or control characters`,
+        { provider },
+      );
+    }
+    const decoded = decodePercentBytesOnce(candidate);
+    if (decoded === candidate) break;
+    if (pass === MAX_PERCENT_DECODE_PASSES) {
+      throw new CommerceMcpError(
+        'INVALID_ARGUMENTS',
+        `Path parameter "${paramName}" contains excessive percent-encoding`,
+        { provider },
+      );
+    }
+    candidate = decoded;
+  }
+  return encodeURIComponent(raw);
+}
+
+export function assertUrlWithinBase(provider: ProviderName, baseUrl: string, resolvedUrl: URL): void {
+  const base = new URL(baseUrl);
+  if (resolvedUrl.origin !== base.origin) {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `${provider} request URL escaped configured origin`, {
+      provider,
+    });
+  }
+  const basePathNoSlash = base.pathname.replace(/\/+$/, '');
+  if (
+    basePathNoSlash.length > 0 &&
+    resolvedUrl.pathname !== basePathNoSlash &&
+    !resolvedUrl.pathname.startsWith(`${basePathNoSlash}/`)
+  ) {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `${provider} request URL escaped configured base path`, {
+      provider,
+    });
+  }
+}

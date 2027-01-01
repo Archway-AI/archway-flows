@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { isObject, OPENAPI_PACK_SCHEMA, type OpenApiConnectorPack } from '@archwayai/flows-extensions';
+import { loadSidecarCredentials } from './credentials-store.js';
 import type {
   CommerceMcpConfig,
   CredentialBrokerEntry,
@@ -14,6 +15,7 @@ const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES = 1024 * 1024;
 const DEFAULT_SHOPIFY_API_VERSION = '2026-10';
 const DEFAULT_KLAVIYO_REVISION = '2024-10-15';
+const DEFAULT_RECHARGE_API_VERSION = '2021-11';
 
 function nonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -65,7 +67,11 @@ export function loadOpenApiPackFile(filePath: string): OpenApiConnectorPack {
   return parsed as unknown as OpenApiConnectorPack;
 }
 
-function parseCredentialsFromEnv(env: NodeJS.ProcessEnv, providers: ProviderConfigs): CredentialBrokerEntry[] {
+function parseCredentialsFromEnv(
+  env: NodeJS.ProcessEnv,
+  providers: ProviderConfigs,
+  vaultSecrets: readonly CredentialBrokerEntry[] = [],
+): CredentialBrokerEntry[] {
   const entries: CredentialBrokerEntry[] = [];
   const rawJson = nonEmpty(env.COMMERCE_MCP_CREDENTIALS_JSON);
   if (rawJson) {
@@ -98,6 +104,10 @@ function parseCredentialsFromEnv(env: NodeJS.ProcessEnv, providers: ProviderConf
         allowedHosts,
       });
     }
+  }
+
+  for (const secret of vaultSecrets) {
+    entries.push(secret);
   }
 
   if (providers.shopify) {
@@ -138,6 +148,34 @@ function parseCredentialsFromEnv(env: NodeJS.ProcessEnv, providers: ProviderConf
       allowedHosts: [new URL(providers.resend.baseUrl).hostname.toLowerCase()],
     });
   }
+  if (providers.hubspot) {
+    entries.push({
+      credentialKey: 'hubspot.access_token',
+      value: providers.hubspot.accessToken,
+      allowedHosts: [new URL(providers.hubspot.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.google_sheets) {
+    entries.push({
+      credentialKey: 'google_sheets.access_token',
+      value: providers.google_sheets.accessToken,
+      allowedHosts: [new URL(providers.google_sheets.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.recharge) {
+    entries.push({
+      credentialKey: 'recharge.api_token',
+      value: providers.recharge.apiToken,
+      allowedHosts: [new URL(providers.recharge.baseUrl).hostname.toLowerCase()],
+    });
+  }
+  if (providers.loop_returns) {
+    entries.push({
+      credentialKey: 'loop_returns.api_key',
+      value: providers.loop_returns.apiKey,
+      allowedHosts: [new URL(providers.loop_returns.baseUrl).hostname.toLowerCase()],
+    });
+  }
   return entries;
 }
 
@@ -170,57 +208,65 @@ function parseOpenApiAuthFromEnv(env: NodeJS.ProcessEnv): Record<string, OpenApi
 }
 
 export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.env): CommerceMcpConfig {
-  const bearerToken = nonEmpty(env.COMMERCE_MCP_TOKEN);
+  const { env: resolvedEnv, vaultSecrets } = loadSidecarCredentials(env);
+
+  const bearerToken = nonEmpty(resolvedEnv.COMMERCE_MCP_TOKEN);
   if (!bearerToken || /[\r\n\x00-\x1f\x7f]/.test(bearerToken)) {
     throw new Error('COMMERCE_MCP_TOKEN is required and must not contain control characters');
   }
 
-  const host = nonEmpty(env.HOST) ?? DEFAULT_HOST;
-  const port = parsePort(env.PORT, DEFAULT_PORT);
-  const timeoutMs = parsePositiveInt(env.COMMERCE_MCP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 'COMMERCE_MCP_TIMEOUT_MS', 120_000);
-  const demoMode = parseBoolFlag(env.COMMERCE_MCP_DEMO_MODE);
+  const host = nonEmpty(resolvedEnv.HOST) ?? DEFAULT_HOST;
+  const port = parsePort(resolvedEnv.PORT, DEFAULT_PORT);
+  const timeoutMs = parsePositiveInt(resolvedEnv.COMMERCE_MCP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 'COMMERCE_MCP_TIMEOUT_MS', 120_000);
+  const demoMode = parseBoolFlag(resolvedEnv.COMMERCE_MCP_DEMO_MODE);
 
-  const shopDomain = nonEmpty(env.SHOPIFY_SHOP_DOMAIN) ?? nonEmpty(env.SHOPIFY_STORE_DOMAIN);
-  const shopToken = nonEmpty(env.SHOPIFY_ACCESS_TOKEN);
-  const shopBaseUrl = nonEmpty(env.SHOPIFY_API_BASE_URL);
+  const shopDomain = nonEmpty(env.SHOPIFY_SHOP_DOMAIN)
+    ?? nonEmpty(env.SHOPIFY_STORE_DOMAIN)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_SHOP_DOMAIN)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_STORE_DOMAIN);
+  const shopToken = nonEmpty(env.SHOPIFY_ACCESS_TOKEN)
+    ?? nonEmpty(env.SHOPIFY_ADMIN_ACCESS_TOKEN)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_ACCESS_TOKEN)
+    ?? nonEmpty(resolvedEnv.SHOPIFY_ADMIN_ACCESS_TOKEN);
+  const shopBaseUrl = nonEmpty(resolvedEnv.SHOPIFY_API_BASE_URL);
   const shopify = (shopDomain || shopBaseUrl) && shopToken
     ? {
         shopDomain: shopDomain ?? new URL(shopBaseUrl!).hostname,
         accessToken: shopToken,
-        apiVersion: nonEmpty(env.SHOPIFY_API_VERSION) ?? DEFAULT_SHOPIFY_API_VERSION,
+        apiVersion: nonEmpty(resolvedEnv.SHOPIFY_API_VERSION) ?? DEFAULT_SHOPIFY_API_VERSION,
         ...(shopBaseUrl ? { baseUrl: shopBaseUrl.replace(/\/+$/, '') } : {}),
       }
     : undefined;
 
-  const slackToken = nonEmpty(env.SLACK_BOT_TOKEN);
+  const slackToken = nonEmpty(resolvedEnv.SLACK_BOT_TOKEN);
   const slack = slackToken
     ? {
         botToken: slackToken,
-        baseUrl: (nonEmpty(env.SLACK_API_BASE_URL) ?? 'https://slack.com/api').replace(/\/+$/, ''),
+        baseUrl: (nonEmpty(resolvedEnv.SLACK_API_BASE_URL) ?? 'https://slack.com/api').replace(/\/+$/, ''),
       }
     : undefined;
 
-  const stripeKey = nonEmpty(env.STRIPE_SECRET_KEY);
+  const stripeKey = nonEmpty(resolvedEnv.STRIPE_SECRET_KEY);
   const stripe = stripeKey
     ? {
         secretKey: stripeKey,
-        baseUrl: (nonEmpty(env.STRIPE_API_BASE_URL) ?? 'https://api.stripe.com').replace(/\/+$/, ''),
+        baseUrl: (nonEmpty(resolvedEnv.STRIPE_API_BASE_URL) ?? 'https://api.stripe.com').replace(/\/+$/, ''),
       }
     : undefined;
 
-  const klaviyoKey = nonEmpty(env.KLAVIYO_API_KEY);
+  const klaviyoKey = nonEmpty(resolvedEnv.KLAVIYO_API_KEY);
   const klaviyo = klaviyoKey
     ? {
         apiKey: klaviyoKey,
-        revision: nonEmpty(env.KLAVIYO_API_REVISION) ?? DEFAULT_KLAVIYO_REVISION,
-        baseUrl: (nonEmpty(env.KLAVIYO_API_BASE_URL) ?? 'https://a.klaviyo.com').replace(/\/+$/, ''),
+        revision: nonEmpty(resolvedEnv.KLAVIYO_API_REVISION) ?? DEFAULT_KLAVIYO_REVISION,
+        baseUrl: (nonEmpty(resolvedEnv.KLAVIYO_API_BASE_URL) ?? 'https://a.klaviyo.com').replace(/\/+$/, ''),
       }
     : undefined;
 
-  const gorgiasDomain = nonEmpty(env.GORGIAS_DOMAIN);
-  const gorgiasEmail = nonEmpty(env.GORGIAS_EMAIL);
-  const gorgiasApiKey = nonEmpty(env.GORGIAS_API_KEY);
-  const gorgiasBaseUrl = nonEmpty(env.GORGIAS_API_BASE_URL);
+  const gorgiasDomain = nonEmpty(resolvedEnv.GORGIAS_DOMAIN);
+  const gorgiasEmail = nonEmpty(resolvedEnv.GORGIAS_EMAIL);
+  const gorgiasApiKey = nonEmpty(resolvedEnv.GORGIAS_API_KEY);
+  const gorgiasBaseUrl = nonEmpty(resolvedEnv.GORGIAS_API_BASE_URL);
   const gorgias = (gorgiasDomain || gorgiasBaseUrl) && gorgiasEmail && gorgiasApiKey
     ? {
         domain: gorgiasDomain ?? new URL(gorgiasBaseUrl!).hostname,
@@ -230,10 +276,10 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
       }
     : undefined;
 
-  const zendeskSubdomain = nonEmpty(env.ZENDESK_SUBDOMAIN);
-  const zendeskEmail = nonEmpty(env.ZENDESK_EMAIL);
-  const zendeskToken = nonEmpty(env.ZENDESK_API_TOKEN);
-  const zendeskBaseUrl = nonEmpty(env.ZENDESK_API_BASE_URL);
+  const zendeskSubdomain = nonEmpty(resolvedEnv.ZENDESK_SUBDOMAIN);
+  const zendeskEmail = nonEmpty(resolvedEnv.ZENDESK_EMAIL);
+  const zendeskToken = nonEmpty(resolvedEnv.ZENDESK_API_TOKEN);
+  const zendeskBaseUrl = nonEmpty(resolvedEnv.ZENDESK_API_BASE_URL);
   const zendesk = (zendeskSubdomain || zendeskBaseUrl) && zendeskEmail && zendeskToken
     ? {
         subdomain: zendeskSubdomain ?? new URL(zendeskBaseUrl!).hostname,
@@ -243,11 +289,54 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
       }
     : undefined;
 
-  const resendKey = nonEmpty(env.RESEND_API_KEY);
+  const resendKey = nonEmpty(resolvedEnv.RESEND_API_KEY);
   const resend = resendKey
     ? {
         apiKey: resendKey,
-        baseUrl: (nonEmpty(env.RESEND_API_BASE_URL) ?? 'https://api.resend.com').replace(/\/+$/, ''),
+        baseUrl: (nonEmpty(resolvedEnv.RESEND_API_BASE_URL) ?? 'https://api.resend.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const hubspotToken = nonEmpty(resolvedEnv.HUBSPOT_ACCESS_TOKEN);
+  const hubspot = hubspotToken
+    ? {
+        accessToken: hubspotToken,
+        baseUrl: (nonEmpty(resolvedEnv.HUBSPOT_API_BASE_URL) ?? 'https://api.hubapi.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const googleSheetsToken = nonEmpty(resolvedEnv.GOOGLE_SHEETS_ACCESS_TOKEN);
+  const google_sheets = googleSheetsToken
+    ? {
+        accessToken: googleSheetsToken,
+        baseUrl: (nonEmpty(resolvedEnv.GOOGLE_SHEETS_API_BASE_URL) ?? 'https://sheets.googleapis.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const shipstationApiKey = nonEmpty(resolvedEnv.SHIPSTATION_API_KEY);
+  const shipstationApiSecret = nonEmpty(resolvedEnv.SHIPSTATION_API_SECRET);
+  const shipstation = shipstationApiKey && shipstationApiSecret
+    ? {
+        apiKey: shipstationApiKey,
+        apiSecret: shipstationApiSecret,
+        baseUrl: (nonEmpty(resolvedEnv.SHIPSTATION_API_BASE_URL) ?? 'https://ssapi.shipstation.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const rechargeToken = nonEmpty(resolvedEnv.RECHARGE_API_TOKEN);
+  const recharge = rechargeToken
+    ? {
+        apiToken: rechargeToken,
+        apiVersion: nonEmpty(resolvedEnv.RECHARGE_API_VERSION) ?? DEFAULT_RECHARGE_API_VERSION,
+        baseUrl: (nonEmpty(resolvedEnv.RECHARGE_API_BASE_URL) ?? 'https://api.rechargeapps.com').replace(/\/+$/, ''),
+      }
+    : undefined;
+
+  const loopReturnsKey = nonEmpty(resolvedEnv.LOOP_RETURNS_API_KEY);
+  const loop_returns = loopReturnsKey
+    ? {
+        apiKey: loopReturnsKey,
+        baseUrl: (nonEmpty(resolvedEnv.LOOP_RETURNS_API_BASE_URL) ?? 'https://api.loopreturns.com/api/v1').replace(/\/+$/, ''),
       }
     : undefined;
 
@@ -259,9 +348,14 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ...(gorgias ? { gorgias } : {}),
     ...(zendesk ? { zendesk } : {}),
     ...(resend ? { resend } : {}),
+    ...(hubspot ? { hubspot } : {}),
+    ...(google_sheets ? { google_sheets } : {}),
+    ...(shipstation ? { shipstation } : {}),
+    ...(recharge ? { recharge } : {}),
+    ...(loop_returns ? { loop_returns } : {}),
   };
 
-  const openApiPacksRaw = nonEmpty(env.COMMERCE_MCP_OPENAPI_PACKS);
+  const openApiPacksRaw = nonEmpty(resolvedEnv.COMMERCE_MCP_OPENAPI_PACKS);
   const openApiPacks = openApiPacksRaw
     ? openApiPacksRaw.split(',').map(p => p.trim()).filter(Boolean).map(loadOpenApiPackFile)
     : [];
@@ -276,7 +370,7 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     maxRequestBytes: DEFAULT_MAX_REQUEST_BYTES,
     providers,
     openApiPacks,
-    openApiAuth: parseOpenApiAuthFromEnv(env),
-    credentials: parseCredentialsFromEnv(env, providers),
+    openApiAuth: parseOpenApiAuthFromEnv(resolvedEnv),
+    credentials: parseCredentialsFromEnv(resolvedEnv, providers, vaultSecrets),
   };
 }

@@ -1,0 +1,104 @@
+import { isObject } from '@archwayai/flows-extensions';
+import {
+  assertUpstreamOk,
+  assertUrlWithinBase,
+  boundedHttpFetch,
+  encodeSafePathSegment,
+} from '../http-client.js';
+import { CommerceMcpError, type LoopReturnsProviderConfig } from '../types.js';
+import type { ToolHandler } from './shopify.js';
+
+function nonEmptyStr(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseRefundCents(ret: Record<string, unknown>): number | undefined {
+  if (typeof ret.refund_cents === 'number' && Number.isSafeInteger(ret.refund_cents) && ret.refund_cents >= 0) {
+    return ret.refund_cents;
+  }
+  const raw = ret.refund ?? ret.refund_amount ?? ret.total;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.round(raw * 100);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.round(parsed * 100);
+      }
+    }
+  }
+  return undefined;
+}
+
+export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Record<string, ToolHandler> {
+  const headers = (withBody = false): Record<string, string> => ({
+    'x-authorization': cfg.apiKey,
+    accept: 'application/json',
+    ...(withBody ? { 'content-type': 'application/json' } : {}),
+  });
+
+  return {
+    async loop_returns_get_return(args, ctx) {
+      const rawId = String(args.return_id).trim();
+      encodeSafePathSegment('loop_returns', 'return_id', rawId);
+
+      const url = new URL(`${cfg.baseUrl}/warehouse/return/details`);
+      url.searchParams.set('return_id', rawId);
+      assertUrlWithinBase('loop_returns', cfg.baseUrl, url);
+
+      const response = await boundedHttpFetch('loop_returns', url.toString(), { method: 'GET', headers: headers() }, ctx);
+      assertUpstreamOk('loop_returns', response, 'loop_returns_get_return');
+      if (!isObject(response.json)) {
+        throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'loop_returns returned non-JSON body', {
+          provider: 'loop_returns',
+          status: response.status,
+        });
+      }
+
+      const ret = isObject(response.json.return) ? response.json.return : response.json;
+      const returnId = ret.id !== undefined && ret.id !== null
+        ? String(ret.id)
+        : nonEmptyStr(ret.return_id) ?? rawId;
+      const orderId = (ret.order_id !== undefined && ret.order_id !== null && String(ret.order_id).trim())
+        ? String(ret.order_id).trim()
+        : nonEmptyStr(ret.order_name) ?? (ret.order_number !== undefined && ret.order_number !== null ? String(ret.order_number).trim() : rawId);
+      const state = nonEmptyStr(ret.state) ?? nonEmptyStr(ret.status) ?? 'open';
+      const refundCents = parseRefundCents(ret);
+      return {
+        return_id: returnId,
+        order_id: orderId,
+        ...(refundCents !== undefined ? { refund_cents: refundCents } : {}),
+        state,
+      };
+    },
+
+    async loop_returns_approve_return(args, ctx) {
+      const rawId = String(args.return_id).trim();
+      const encodedId = encodeSafePathSegment('loop_returns', 'return_id', rawId);
+      const reason = nonEmptyStr(args.reason);
+
+      const url = new URL(`${cfg.baseUrl}/warehouse/return/${encodedId}/process`);
+      assertUrlWithinBase('loop_returns', cfg.baseUrl, url);
+
+      const response = await boundedHttpFetch(
+        'loop_returns',
+        url.toString(),
+        {
+          method: 'POST',
+          headers: headers(true),
+          body: JSON.stringify(reason ? { note: reason } : {}),
+        },
+        ctx,
+      );
+      assertUpstreamOk('loop_returns', response, 'loop_returns_approve_return');
+      return {
+        return_id: rawId,
+        approved: true,
+      };
+    },
+  };
+}

@@ -1,8 +1,13 @@
 import { TOP25_CONNECTOR_PACK } from '@archwayai/flows-extensions';
+import { createGoogleSheetsHandlers } from './connectors/google-sheets.js';
 import { createGorgiasHandlers } from './connectors/gorgias.js';
+import { createHubSpotHandlers } from './connectors/hubspot.js';
 import { createKlaviyoHandlers } from './connectors/klaviyo.js';
+import { createLoopReturnsHandlers } from './connectors/loop-returns.js';
 import { registerOpenApiPackTools } from './connectors/openapi-runtime.js';
+import { createRechargeHandlers } from './connectors/recharge.js';
 import { createResendHandlers } from './connectors/resend.js';
+import { createShipStationHandlers } from './connectors/shipstation.js';
 import { createShopifyHandlers, type ToolHandler } from './connectors/shopify.js';
 import { createSlackHandlers } from './connectors/slack.js';
 import { createStripeHandlers } from './connectors/stripe.js';
@@ -23,6 +28,11 @@ const BUILTIN_PROVIDERS: readonly Exclude<ProviderName, 'openapi'>[] = [
   'gorgias',
   'zendesk',
   'resend',
+  'hubspot',
+  'google_sheets',
+  'shipstation',
+  'recharge',
+  'loop_returns',
 ];
 
 const BUILTIN_SET = new Set<string>(BUILTIN_PROVIDERS);
@@ -64,6 +74,26 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
   if (config.providers.resend) {
     configuredProviders.push('resend');
     Object.assign(handlers, createResendHandlers(config.providers.resend));
+  }
+  if (config.providers.hubspot) {
+    configuredProviders.push('hubspot');
+    Object.assign(handlers, createHubSpotHandlers(config.providers.hubspot));
+  }
+  if (config.providers.google_sheets) {
+    configuredProviders.push('google_sheets');
+    Object.assign(handlers, createGoogleSheetsHandlers(config.providers.google_sheets));
+  }
+  if (config.providers.shipstation) {
+    configuredProviders.push('shipstation');
+    Object.assign(handlers, createShipStationHandlers(config.providers.shipstation));
+  }
+  if (config.providers.recharge) {
+    configuredProviders.push('recharge');
+    Object.assign(handlers, createRechargeHandlers(config.providers.recharge));
+  }
+  if (config.providers.loop_returns) {
+    configuredProviders.push('loop_returns');
+    Object.assign(handlers, createLoopReturnsHandlers(config.providers.loop_returns));
   }
 
   const tools = new Map<string, RegisteredTool>();

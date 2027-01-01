@@ -18,7 +18,7 @@ const SERVER_NAME = 'archway-commerce-mcp';
 const SERVER_VERSION = '0.1.0';
 const VALID_ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const VALID_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
-const VALID_CRED_KEY_RE = /^[A-Za-z][A-Za-z0-9_./-]{0,127}$/;
+const VALID_CRED_KEY_RE = /^[A-Za-z][A-Za-z0-9_.:/-]{0,127}$/;
 
 function timingSafeBearerMatch(header: string | undefined, expectedToken: string): boolean {
   if (!header) return false;

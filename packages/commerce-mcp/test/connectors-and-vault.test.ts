@@ -1,0 +1,751 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  exportTop25ConnectTools,
+  matchesJsonSchema,
+  type JsonSchema,
+} from '@archwayai/flows-extensions';
+import {
+  CREDENTIALS_ENVELOPE_ALG,
+  CREDENTIALS_ENVELOPE_VERSION,
+  createCommerceMcpServer,
+  loadCommerceMcpConfigFromEnv,
+  loadSidecarCredentials,
+  runSealCli,
+  sealCredentials,
+  startCommerceMcpServer,
+  unsealCredentials,
+  type EncryptedCredentialsEnvelope,
+  type SidecarCredentialsPayload,
+} from '../dist/index.js';
+
+const top25ByName = new Map(exportTop25ConnectTools().map(t => [t.name, t]));
+
+async function mcpRpc(
+  baseUrl: string,
+  token: string,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ readonly status: number; readonly json: any }> {
+  const response = await fetch(`${baseUrl}/api/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_test',
+      'x-archway-connect-profile': 'store-primary',
+      ...extraHeaders,
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    json: text ? JSON.parse(text) : undefined,
+  };
+}
+
+function flipBase64Byte(b64: string): string {
+  const buf = Buffer.from(b64, 'base64');
+  buf[0] = (buf[0]! ^ 0xff) & 0xff;
+  return buf.toString('base64');
+}
+
+interface MockedCall {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly body?: string;
+}
+
+function makeMockFetch(
+  responder: (call: MockedCall) => { readonly status?: number; readonly body: unknown },
+): { readonly fetchImpl: typeof fetch; readonly calls: MockedCall[] } {
+  const calls: MockedCall[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+        headers[k.toLowerCase()] = v;
+      }
+    }
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    const call: MockedCall = { method, url, headers, ...(body !== undefined ? { body } : {}) };
+    calls.push(call);
+    const out = responder(call);
+    return new Response(typeof out.body === 'string' ? out.body : JSON.stringify(out.body), {
+      status: out.status ?? 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  return { fetchImpl, calls };
+}
+
+test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools) execute live via injectable fetch and match top25 schemas/annotations', async (t) => {
+  const { fetchImpl, calls } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+
+    // HubSpot CRM v3
+    if (parsed.hostname === 'api.hubapi.com') {
+      assert.equal(call.headers.authorization, 'Bearer pat-hubspot-secret');
+      if (call.method === 'GET' && parsed.pathname === '/crm/v3/objects/contacts/101') {
+        return { body: { id: '101', properties: { email: 'maya@example.com', lifecyclestage: 'customer' } } };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/crm/v3/objects/contacts/search') {
+        const reqBody = JSON.parse(call.body ?? '{}') as Record<string, unknown>;
+        assert.equal(reqBody.query, 'maya');
+        return {
+          body: {
+            results: [{
+              id: '101',
+              properties: { email: 'maya@example.com', firstname: 'Maya', lastname: 'Chen', lifecyclestage: 'customer' },
+            }],
+            paging: { next: { after: 'hs_cur_2' } },
+          },
+        };
+      }
+      if (call.method === 'GET' && parsed.pathname === '/crm/v3/objects/deals') {
+        return {
+          body: {
+            results: [{
+              id: 'deal_1',
+              properties: { dealname: 'Wholesale Q1', dealstage: 'qualifiedtobuy', amount: '1250.50' },
+            }],
+            paging: { next: { after: 'deal_cur_2' } },
+          },
+        };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/crm/v3/objects/deals/search') {
+        const reqBody = JSON.parse(call.body ?? '{}') as { filterGroups: Array<{ filters: Array<{ propertyName: string; value: string }> }> };
+        assert.equal(reqBody.filterGroups[0]!.filters.length, 2);
+        return {
+          body: {
+            results: [{
+              id: 'deal_2',
+              properties: { dealname: 'Enterprise Renewal', dealstage: 'closedwon', amount: '4900' },
+            }],
+          },
+        };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/crm/v3/objects/deals/batch/upsert') {
+        const reqBody = JSON.parse(call.body ?? '{}') as { inputs: Array<{ id: string; idProperty: string; properties: Record<string, string> }> };
+        assert.equal(reqBody.inputs[0]!.id, 'ext-deal-42');
+        assert.equal(reqBody.inputs[0]!.idProperty, 'archway_external_id');
+        assert.equal(reqBody.inputs[0]!.properties.amount, '2500.00');
+        return { body: { status: 'COMPLETE', results: [{ id: 'deal_42', properties: { dealstage: 'presentationscheduled' } }] } };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/crm/v3/objects/notes') {
+        const reqBody = JSON.parse(call.body ?? '{}') as { associations: Array<{ to: { id: string }; types: Array<{ associationTypeId: number }> }> };
+        assert.equal(reqBody.associations[0]!.to.id, '101');
+        assert.equal(reqBody.associations[0]!.types[0]!.associationTypeId, 202);
+        return { body: { id: 'note_9001', properties: { hs_timestamp: '2026-03-01T12:00:00.000Z' } } };
+      }
+      if (call.method === 'PUT' && parsed.pathname === '/crm/v3/objects/deals/deal_42/associations/contacts/101/deal_to_contact') {
+        return { body: { id: 'deal_42' } };
+      }
+    }
+
+    // Google Sheets v4
+    if (parsed.hostname === 'sheets.googleapis.com') {
+      assert.equal(call.headers.authorization, 'Bearer ya29.google-sheets-token');
+      if (call.method === 'GET' && parsed.pathname === "/v4/spreadsheets/sheet_abc123/values/'Q1%20Orders'!A2%3AC3") {
+        assert.equal(parsed.searchParams.get('majorDimension'), 'ROWS');
+        return {
+          body: {
+            range: "'Q1 Orders'!A2:C3",
+            majorDimension: 'ROWS',
+            values: [
+              ['ORD-1001', '785.00', 'fulfilled'],
+              ['ORD-1002', '149.00', 'open'],
+            ],
+          },
+        };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/v4/spreadsheets/sheet_abc123/values/AuditLog!A%3AC:append') {
+        assert.equal(parsed.searchParams.get('valueInputOption'), 'USER_ENTERED');
+        assert.equal(parsed.searchParams.get('insertDataOption'), 'INSERT_ROWS');
+        const reqBody = JSON.parse(call.body ?? '{}') as { values: string[][] };
+        assert.deepEqual(reqBody.values, [['ORD-1003', 'approved', '2026-03-01']]);
+        return { body: { updates: { updatedRange: 'AuditLog!A4:C4', updatedRows: 1 } } };
+      }
+    }
+
+    // ShipStation REST API
+    if (parsed.hostname === 'ssapi.shipstation.com') {
+      assert.equal(
+        call.headers.authorization,
+        `Basic ${Buffer.from('ss_key_123:ss_secret_456').toString('base64')}`,
+      );
+      if (call.method === 'GET' && parsed.pathname === '/shipments') {
+        assert.equal(parsed.searchParams.get('shipmentId'), '987654');
+        return {
+          body: {
+            shipments: [{
+              shipmentId: 987654,
+              orderNumber: '#4821',
+              carrierCode: 'ups',
+              shipDate: '2026-03-01',
+              voided: false,
+            }],
+          },
+        };
+      }
+      if (call.method === 'GET' && parsed.pathname === '/orders') {
+        assert.equal(parsed.searchParams.get('orderStatus'), 'awaiting_shipment');
+        assert.equal(parsed.searchParams.get('page'), '1');
+        assert.equal(parsed.searchParams.get('pageSize'), '10');
+        return {
+          body: {
+            orders: [{
+              orderId: 551100,
+              orderNumber: '#4890',
+              orderDate: new Date(Date.now() - 5 * 3_600_000).toISOString(),
+              advancedOptions: { warehouseId: 77 },
+            }],
+            page: 1,
+            pages: 2,
+          },
+        };
+      }
+    }
+
+    // Recharge Subscriptions API 2021-11
+    if (parsed.hostname === 'api.rechargeapps.com') {
+      assert.equal(call.headers['x-recharge-access-token'], 'rc_token_789');
+      assert.equal(call.headers['x-recharge-version'], '2021-11');
+      if (call.method === 'GET' && parsed.pathname === '/subscriptions/777001') {
+        return {
+          body: {
+            subscription: {
+              id: 777001,
+              status: 'active',
+              next_charge_scheduled_at: '2026-04-01',
+            },
+          },
+        };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/charges/888002/skip') {
+        const reqBody = JSON.parse(call.body ?? '{}') as { purchase_item_ids: number[] };
+        assert.deepEqual(reqBody.purchase_item_ids, [777001]);
+        return { body: { charge: { id: 888002, status: 'skipped' } } };
+      }
+    }
+
+    // Loop Returns Warehouse/Returns API
+    if (parsed.hostname === 'api.loopreturns.com') {
+      assert.equal(call.headers['x-authorization'], 'loop_key_xyz');
+      if (call.method === 'GET' && parsed.pathname === '/api/v1/warehouse/return/details') {
+        assert.equal(parsed.searchParams.get('return_id'), 'ret_501');
+        return {
+          body: {
+            id: 'ret_501',
+            order_id: '5678904821',
+            refund: '89.50',
+            state: 'flagged',
+          },
+        };
+      }
+      if (call.method === 'POST' && parsed.pathname === '/api/v1/warehouse/return/ret_501/process') {
+        const reqBody = JSON.parse(call.body ?? '{}') as { note?: string };
+        assert.equal(reqBody.note, 'Inspected and verified');
+        return { body: true };
+      }
+    }
+
+    throw new Error(`Unexpected upstream call: ${call.method} ${call.url}`);
+  });
+
+  const token = 'five-new-providers-bearer-token-0123456789';
+  const baseCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    HUBSPOT_ACCESS_TOKEN: 'pat-hubspot-secret',
+    GOOGLE_SHEETS_ACCESS_TOKEN: 'ya29.google-sheets-token',
+    SHIPSTATION_API_KEY: 'ss_key_123',
+    SHIPSTATION_API_SECRET: 'ss_secret_456',
+    RECHARGE_API_TOKEN: 'rc_token_789',
+    LOOP_RETURNS_API_KEY: 'loop_key_xyz',
+  });
+  const started = await startCommerceMcpServer({ ...baseCfg, fetchImpl });
+  t.after(() => started.close());
+
+  const health = await (await fetch(`${started.url}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(health.toolCount, 52);
+  assert.deepEqual(health.configuredProviders, ['hubspot', 'google_sheets', 'shipstation', 'recharge', 'loop_returns']);
+
+  // Verify exact annotations parity with top25.ts for all 14 new tools
+  const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'list', method: 'tools/list' });
+  const listedByName = new Map(
+    (listed.json.result.tools as Array<Record<string, unknown>>).map(tool => [String(tool.name), tool]),
+  );
+  const newToolNames = [
+    'hubspot_get_contact',
+    'hubspot_search_contacts',
+    'hubspot_list_deals',
+    'hubspot_upsert_deal',
+    'hubspot_log_note',
+    'hubspot_associate_records',
+    'google_sheets_read_range',
+    'google_sheets_append_row',
+    'shipstation_get_shipment',
+    'shipstation_list_awaiting_shipments',
+    'recharge_get_subscription',
+    'recharge_skip_charge',
+    'loop_returns_get_return',
+    'loop_returns_approve_return',
+  ];
+  for (const name of newToolNames) {
+    const exposed = listedByName.get(name);
+    const expected = top25ByName.get(name);
+    assert.ok(exposed, `missing tool ${name}`);
+    assert.ok(expected, `missing top25 tool ${name}`);
+    assert.deepEqual(exposed.annotations, expected.annotations, `annotations drift on ${name}`);
+    assert.deepEqual(exposed.inputSchema, expected.inputSchema, `inputSchema drift on ${name}`);
+  }
+
+  const invoke = async (name: string, args: Record<string, unknown>) => {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: name,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.status, 200, name);
+    assert.equal(res.json.result.isError, false, `${name}: ${JSON.stringify(res.json.result)}`);
+    const out = res.json.result.structuredContent;
+    const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+    assert.equal(matchesJsonSchema(out, schema), true, `${name} outputSchema mismatch: ${JSON.stringify(out)}`);
+    return out as Record<string, unknown>;
+  };
+
+  // HubSpot (6 tools + both list_deals modes + log_note idempotency)
+  const hsContact = await invoke('hubspot_get_contact', { contact_id: '101' });
+  assert.deepEqual(hsContact, { contact_id: '101', email: 'maya@example.com', lifecycle_stage: 'customer' });
+
+  const hsSearch = await invoke('hubspot_search_contacts', { query: 'maya', email: 'maya@example.com', lifecycle_stage: 'customer', limit: 10 });
+  assert.equal((hsSearch.contacts as unknown[]).length, 1);
+  assert.equal(hsSearch.next_cursor, 'hs_cur_2');
+
+  const hsDealsUnfiltered = await invoke('hubspot_list_deals', { limit: 10 });
+  assert.equal((hsDealsUnfiltered.deals as Array<{ amount_cents: number }>)[0]!.amount_cents, 125050);
+  assert.equal(hsDealsUnfiltered.next_cursor, 'deal_cur_2');
+
+  const hsDealsFiltered = await invoke('hubspot_list_deals', { pipeline: 'default', stage: 'closedwon', limit: 5 });
+  assert.equal((hsDealsFiltered.deals as Array<{ deal_id: string }>)[0]!.deal_id, 'deal_2');
+
+  const hsUpsert = await invoke('hubspot_upsert_deal', { external_id: 'ext-deal-42', deal_name: 'Q2 Expansion', amount_cents: 250000, stage: 'presentationscheduled' });
+  assert.deepEqual(hsUpsert, { deal_id: 'deal_42', stage: 'presentationscheduled' });
+
+  const hsNote1 = await invoke('hubspot_log_note', { external_id: 'note-ext-1', object_type: 'contact', record_id: '101', body: 'Followed up on renewal' });
+  const hsNote2 = await invoke('hubspot_log_note', { external_id: 'note-ext-1', object_type: 'contact', record_id: '101', body: 'Followed up on renewal' });
+  assert.deepEqual(hsNote2, hsNote1);
+  assert.equal(calls.filter(c => c.url.endsWith('/crm/v3/objects/notes')).length, 1);
+
+  const hsAssoc = await invoke('hubspot_associate_records', {
+    from_type: 'deals',
+    from_id: 'deal_42',
+    to_type: 'contacts',
+    to_id: '101',
+    association_type: 'deal_to_contact',
+  });
+  assert.deepEqual(hsAssoc, { associated: true, association_type: 'deal_to_contact' });
+
+  // Google Sheets (2 tools)
+  const gsRead = await invoke('google_sheets_read_range', { spreadsheet_id: 'sheet_abc123', range: "'Q1 Orders'!A2:C3" });
+  assert.deepEqual(gsRead, {
+    rows: [
+      { row_number: 2, values: ['ORD-1001', '785.00', 'fulfilled'] },
+      { row_number: 3, values: ['ORD-1002', '149.00', 'open'] },
+    ],
+  });
+
+  const gsAppend = await invoke('google_sheets_append_row', {
+    spreadsheet_id: 'sheet_abc123',
+    range: 'AuditLog!A:C',
+    values: ['ORD-1003', 'approved', '2026-03-01'],
+  });
+  assert.deepEqual(gsAppend, { updated_range: 'AuditLog!A4:C4', updated_rows: 1 });
+
+  // ShipStation (2 tools)
+  const ssShipment = await invoke('shipstation_get_shipment', { shipment_id: '987654' });
+  assert.deepEqual(ssShipment, { shipment_id: '987654', order_number: '#4821', carrier: 'ups', status: 'shipped' });
+
+  const ssAwaiting = await invoke('shipstation_list_awaiting_shipments', { cursor: '1', limit: 10 });
+  assert.equal((ssAwaiting.shipments as Array<{ warehouse: string }>)[0]!.warehouse, '77');
+  assert.equal(ssAwaiting.next_cursor, '2');
+
+  // Recharge (2 tools)
+  const rcSub = await invoke('recharge_get_subscription', { subscription_id: '777001' });
+  assert.deepEqual(rcSub, { subscription_id: '777001', status: 'active', next_charge_at: '2026-04-01' });
+
+  const rcSkip = await invoke('recharge_skip_charge', { subscription_id: '777001', charge_id: '888002' });
+  assert.deepEqual(rcSkip, { charge_id: '888002', skipped: true });
+
+  // Loop Returns (2 tools)
+  const lrGet = await invoke('loop_returns_get_return', { return_id: 'ret_501' });
+  assert.deepEqual(lrGet, { return_id: 'ret_501', order_id: '5678904821', refund_cents: 8950, state: 'flagged' });
+
+  const lrApprove = await invoke('loop_returns_approve_return', { return_id: 'ret_501', reason: 'Inspected and verified' });
+  assert.deepEqual(lrApprove, { return_id: 'ret_501', approved: true });
+
+  // Path traversal / injection checks across all 5 connectors produce zero extra upstream calls
+  const countBeforeBad = calls.length;
+  const badCalls: Array<[string, Record<string, unknown>]> = [
+    ['hubspot_get_contact', { contact_id: '../deals/1' }],
+    ['hubspot_get_contact', { contact_id: '%2e%2e' }],
+    ['hubspot_associate_records', { from_type: 'deals', from_id: '1', to_type: 'contacts', to_id: '2', association_type: 'a/b' }],
+    ['google_sheets_read_range', { spreadsheet_id: '../evil', range: 'Sheet1!A1:B2' }],
+    ['google_sheets_read_range', { spreadsheet_id: 'sheet_abc123', range: '../secret?key=1' }],
+    ['shipstation_get_shipment', { shipment_id: '123/../../admin' }],
+    ['shipstation_list_awaiting_shipments', { cursor: 'not-a-page' }],
+    ['recharge_get_subscription', { subscription_id: '%2e%2e%2fadmin' }],
+    ['recharge_skip_charge', { subscription_id: '777001', charge_id: '888/../../cancel' }],
+    ['loop_returns_approve_return', { return_id: '..\\evil' }],
+  ];
+  for (const [name, args] of badCalls) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `bad-${name}`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.status, 200, name);
+    assert.equal(res.json.result.isError, true, `expected rejection for ${name} ${JSON.stringify(args)}`);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'INVALID_ARGUMENTS', name);
+  }
+  assert.equal(calls.length, countBeforeBad, 'rejected traversal inputs must not hit upstream fetch');
+});
+
+test('all 14 new tools fail closed when unconfigured and return deterministic outputSchema-valid fixtures in COMMERCE_MCP_DEMO_MODE=1', async (t) => {
+  const token = 'demo-and-failclosed-token-0123456789';
+  const failClosed = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+  }));
+  t.after(() => failClosed.close());
+
+  for (const [name, args] of [
+    ['hubspot_get_contact', { contact_id: '101' }],
+    ['google_sheets_read_range', { spreadsheet_id: 's1', range: 'A1:B2' }],
+    ['shipstation_get_shipment', { shipment_id: '1' }],
+    ['recharge_get_subscription', { subscription_id: '1' }],
+    ['loop_returns_get_return', { return_id: '1' }],
+  ] as const) {
+    const res = await mcpRpc(failClosed.url, token, {
+      jsonrpc: '2.0',
+      id: name,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.json.result.isError, true, name);
+    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'PROVIDER_NOT_CONFIGURED', name);
+  }
+
+  const demo = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_DEMO_MODE: '1',
+  }));
+  t.after(() => demo.close());
+
+  const demoCalls: Array<[string, Record<string, unknown>]> = [
+    ['hubspot_get_contact', { contact_id: '101' }],
+    ['hubspot_search_contacts', { email: 'vip@example.com' }],
+    ['hubspot_list_deals', { stage: 'qualifiedtobuy' }],
+    ['hubspot_upsert_deal', { external_id: 'ext_1', deal_name: 'Demo Deal', stage: 'closedwon', amount_cents: 10000 }],
+    ['hubspot_log_note', { external_id: 'note_1', object_type: 'contact', record_id: '101', body: 'Hello' }],
+    ['hubspot_associate_records', { from_type: 'deals', from_id: '1', to_type: 'contacts', to_id: '2', association_type: 'deal_to_contact' }],
+    ['google_sheets_read_range', { spreadsheet_id: 'sheet_1', range: 'Orders!A1:C2' }],
+    ['google_sheets_append_row', { spreadsheet_id: 'sheet_1', range: 'Orders!A:C', values: ['1', '2', '3'] }],
+    ['shipstation_get_shipment', { shipment_id: 'ss_1' }],
+    ['shipstation_list_awaiting_shipments', { limit: 10 }],
+    ['recharge_get_subscription', { subscription_id: 'sub_1' }],
+    ['recharge_skip_charge', { subscription_id: 'sub_1', charge_id: 'chg_1' }],
+    ['loop_returns_get_return', { return_id: 'ret_1' }],
+    ['loop_returns_approve_return', { return_id: 'ret_1', reason: 'ok' }],
+  ];
+
+  for (const [name, args] of demoCalls) {
+    const first = await mcpRpc(demo.url, token, {
+      jsonrpc: '2.0',
+      id: `${name}-1`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const second = await mcpRpc(demo.url, token, {
+      jsonrpc: '2.0',
+      id: `${name}-2`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(first.json.result.isError, false, `${name}: ${JSON.stringify(first.json.result)}`);
+    const out = first.json.result.structuredContent;
+    assert.deepEqual(second.json.result.structuredContent, out, `demo output must be deterministic for ${name}`);
+    const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+    assert.equal(matchesJsonSchema(out, schema), true, `${name} demo output failed outputSchema: ${JSON.stringify(out)}`);
+  }
+});
+
+test('AES-256-GCM credentials store supports hex, base64, and scrypt master keys and rejects wrong keys or tampering', () => {
+  const payload: SidecarCredentialsPayload = {
+    SHOPIFY_SHOP_DOMAIN: 'vault-store.myshopify.com',
+    SHOPIFY_ADMIN_ACCESS_TOKEN: 'shpat_vault_secret_123',
+    HUBSPOT_ACCESS_TOKEN: 'pat-hubspot-vault-456',
+    secrets: {
+      'connect:shopify/default': {
+        value: 'shpat_vault_secret_123',
+        allowedHosts: ['vault-store.myshopify.com'],
+      },
+    },
+  };
+
+  // 1. 64-char hex raw key
+  const hexKey = randomBytes(32).toString('hex');
+  const hexEnv = sealCredentials(payload, hexKey);
+  assert.equal(hexEnv.version, CREDENTIALS_ENVELOPE_VERSION);
+  assert.equal(hexEnv.alg, CREDENTIALS_ENVELOPE_ALG);
+  assert.equal(hexEnv.kdf, 'raw');
+  assert.equal(hexEnv.salt, undefined);
+  assert.equal(Buffer.from(hexEnv.iv, 'base64').length, 12);
+  assert.equal(Buffer.from(hexEnv.tag, 'base64').length, 16);
+  assert.deepEqual(unsealCredentials(hexEnv, hexKey), payload);
+
+  // 2. 32-byte base64 raw key
+  const b64Key = randomBytes(32).toString('base64');
+  const b64Env = sealCredentials(payload, b64Key);
+  assert.equal(b64Env.kdf, 'raw');
+  assert.deepEqual(unsealCredentials(b64Env, b64Key), payload);
+
+  // 3. Passphrase -> scrypt with per-file random 16B salt
+  const passphrase = 'correct-horse-battery-staple-vault-key';
+  const scryptEnv1 = sealCredentials(payload, passphrase);
+  const scryptEnv2 = sealCredentials(payload, passphrase);
+  assert.equal(scryptEnv1.kdf, 'scrypt');
+  assert.equal(Buffer.from(scryptEnv1.salt!, 'base64').length, 16);
+  assert.notEqual(scryptEnv1.salt, scryptEnv2.salt);
+  assert.notEqual(scryptEnv1.iv, scryptEnv2.iv);
+  assert.notEqual(scryptEnv1.ciphertext, scryptEnv2.ciphertext);
+  assert.deepEqual(unsealCredentials(scryptEnv1, passphrase), payload);
+
+  // 4. Wrong master keys rejected
+  const wrongHex = randomBytes(32).toString('hex');
+  assert.throws(() => unsealCredentials(hexEnv, wrongHex), /Failed to decrypt credentials vault/);
+  assert.throws(() => unsealCredentials(hexEnv, 'not-a-raw-key'), /invalid master key format/);
+  assert.throws(() => unsealCredentials(scryptEnv1, 'wrong-passphrase'), /Failed to decrypt credentials vault/);
+
+  // 5. Tampered ciphertext, tag, iv, salt, version, alg rejected
+  const tamperedCases: EncryptedCredentialsEnvelope[] = [
+    { ...hexEnv, ciphertext: flipBase64Byte(hexEnv.ciphertext) },
+    { ...hexEnv, tag: flipBase64Byte(hexEnv.tag) },
+    { ...hexEnv, iv: flipBase64Byte(hexEnv.iv) },
+  ];
+  for (const tampered of tamperedCases) {
+    assert.throws(() => unsealCredentials(tampered, hexKey), /Failed to decrypt credentials vault/);
+  }
+  assert.throws(
+    () => unsealCredentials({ ...scryptEnv1, salt: flipBase64Byte(scryptEnv1.salt!) }, passphrase),
+    /Failed to decrypt credentials vault/,
+  );
+  assert.throws(() => unsealCredentials({ ...hexEnv, version: 2 }, hexKey), /Unsupported credentials envelope version/);
+  assert.throws(() => unsealCredentials({ ...hexEnv, alg: 'aes-128-gcm' }, hexKey), /Unsupported credentials envelope algorithm/);
+  assert.throws(
+    () => sealCredentials(JSON.parse('{"__proto__":{"polluted":"yes"}}') as SidecarCredentialsPayload, hexKey),
+    /forbidden key "__proto__"/,
+  );
+});
+
+test('seal-cli writes mode-0600 vault, fails closed without master key, and live commerce-mcp server loads provider tokens + /api/credentials/resolve secrets from encrypted vault', async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'commerce-mcp-vault-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const plainPath = path.join(tmpDir, 'secrets.plain.json');
+  const vaultPath = path.join(tmpDir, 'vault.enc.json');
+  const masterKey = randomBytes(32).toString('hex');
+
+  writeFileSync(
+    plainPath,
+    JSON.stringify({
+      SHOPIFY_SHOP_DOMAIN: 'vault-shop.myshopify.com',
+      SHOPIFY_ADMIN_ACCESS_TOKEN: 'shpat_from_vault_001',
+      HUBSPOT_ACCESS_TOKEN: 'pat-hubspot-from-vault',
+      secrets: {
+        'connect:shopify/default': {
+          value: 'shpat_from_vault_001',
+          allowedHosts: ['vault-shop.myshopify.com'],
+        },
+        'partner.webhook_token': {
+          profileSlug: 'store-primary',
+          value: 'Bearer partner-vault-secret',
+          allowedHosts: ['partner.example.com'],
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  // CLI fails closed without master key
+  assert.throws(
+    () => runSealCli(['--in', plainPath, '--out', vaultPath], {}),
+    /COMMERCE_MCP_MASTER_KEY is required/,
+  );
+
+  const sealed = runSealCli(['--in', plainPath, '--out', vaultPath], { COMMERCE_MCP_MASTER_KEY: masterKey });
+  assert.equal(sealed.outPath, vaultPath);
+  assert.equal(sealed.kdf, 'raw');
+  assert.equal(sealed.envKeyCount, 3);
+  assert.equal(sealed.secretCount, 2);
+
+  // Mode must be strictly 0600
+  assert.equal(statSync(vaultPath).mode & 0o777, 0o600);
+
+  // Verify encrypted file does not contain plaintext tokens
+  const diskText = readFileSync(vaultPath, 'utf8');
+  assert.equal(diskText.includes('shpat_from_vault_001'), false);
+  assert.equal(diskText.includes('pat-hubspot-from-vault'), false);
+
+  // CLI --verify succeeds
+  const verified = runSealCli(['--verify', vaultPath], { COMMERCE_MCP_MASTER_KEY: masterKey });
+  assert.equal(verified.envKeyCount, 3);
+  assert.equal(verified.secretCount, 2);
+
+  // Fail closed when COMMERCE_MCP_CREDENTIALS_FILE is set without COMMERCE_MCP_MASTER_KEY
+  assert.throws(
+    () => loadSidecarCredentials({ COMMERCE_MCP_CREDENTIALS_FILE: vaultPath }),
+    /COMMERCE_MCP_MASTER_KEY is required/,
+  );
+
+  // Explicit non-empty env overrides vault, while empty env ("") falls through to vault
+  const { fetchImpl, calls } = makeMockFetch(call => {
+    if (call.url.includes('vault-shop.myshopify.com')) {
+      assert.equal(call.headers['x-shopify-access-token'], 'shpat_from_vault_001');
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/9001',
+              name: '#9001',
+              email: 'vault@example.com',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              currentTotalPriceSet: { shopMoney: { amount: '99.00', currencyCode: 'USD' } },
+            },
+          },
+        },
+      };
+    }
+    if (call.url.includes('api.hubapi.com')) {
+      // Explicit env override took precedence over vault value!
+      assert.equal(call.headers.authorization, 'Bearer pat-hubspot-env-override');
+      return { body: { id: '55', properties: { email: 'override@example.com', lifecyclestage: 'lead' } } };
+    }
+    throw new Error(`Unexpected call ${call.url}`);
+  });
+
+  const token = 'vault-live-server-bearer-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_CREDENTIALS_FILE: vaultPath,
+    COMMERCE_MCP_MASTER_KEY: masterKey,
+    // Simulate Docker Compose empty default var falling through to vault:
+    SHOPIFY_SHOP_DOMAIN: '',
+    SHOPIFY_ACCESS_TOKEN: '',
+    // Explicit non-empty env var overrides vault:
+    HUBSPOT_ACCESS_TOKEN: 'pat-hubspot-env-override',
+  });
+  const handle = createCommerceMcpServer({ ...cfg, fetchImpl });
+  assert.ok(handle.registry.configuredProviders.includes('shopify'));
+  assert.ok(handle.registry.configuredProviders.includes('hubspot'));
+
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  // 1. Live Shopify call authenticated using token from encrypted vault
+  const shopRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'vault-shopify',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '9001' } },
+  });
+  assert.equal(shopRes.json.result.isError, false, JSON.stringify(shopRes.json.result));
+  assert.equal(shopRes.json.result.structuredContent.order_id, '9001');
+
+  // 2. Live HubSpot call used explicit env override over vault value
+  const hsRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'vault-hubspot-override',
+    method: 'tools/call',
+    params: { name: 'hubspot_get_contact', arguments: { contact_id: '55' } },
+  });
+  assert.equal(hsRes.json.result.isError, false, JSON.stringify(hsRes.json.result));
+  assert.equal(hsRes.json.result.structuredContent.email, 'override@example.com');
+  assert.equal(calls.length, 2);
+
+  // 3. /api/credentials/resolve serves vault connect:shopify/default via profile+key AND full key, enforcing allowedHosts
+  const byProfileAndKey = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'shopify',
+    },
+    body: JSON.stringify({ credentialKey: 'default', targetHost: 'vault-shop.myshopify.com' }),
+  });
+  assert.equal(byProfileAndKey.status, 200);
+  assert.deepEqual(await byProfileAndKey.json(), {
+    value: 'shpat_from_vault_001',
+    allowedHosts: ['vault-shop.myshopify.com'],
+  });
+
+  const byLiteralConnectKey = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'store-primary',
+    },
+    body: JSON.stringify({ credentialKey: 'connect:shopify/default', targetHost: 'vault-shop.myshopify.com' }),
+  });
+  assert.equal(byLiteralConnectKey.status, 200);
+  assert.deepEqual(await byLiteralConnectKey.json(), {
+    value: 'shpat_from_vault_001',
+    allowedHosts: ['vault-shop.myshopify.com'],
+  });
+
+  // Wrong host blocked with 403
+  const blockedHost = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'shopify',
+    },
+    body: JSON.stringify({ credentialKey: 'default', targetHost: 'attacker.example.com' }),
+  });
+  assert.equal(blockedHost.status, 403);
+
+  // Wrong profile for profile-scoped secret blocked with 404
+  const wrongProfile = await fetch(`${started.url}/api/credentials/resolve`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_demo',
+      'x-archway-connect-profile': 'other-profile',
+    },
+    body: JSON.stringify({ credentialKey: 'partner.webhook_token', targetHost: 'partner.example.com' }),
+  });
+  assert.equal(wrongProfile.status, 404);
+});

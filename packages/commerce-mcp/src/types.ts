@@ -8,6 +8,11 @@ export type ProviderName =
   | 'gorgias'
   | 'zendesk'
   | 'resend'
+  | 'hubspot'
+  | 'google_sheets'
+  | 'shipstation'
+  | 'recharge'
+  | 'loop_returns'
   | 'openapi';
 
 export type CommerceMcpErrorCode =
@@ -80,6 +85,33 @@ export interface ResendProviderConfig {
   readonly baseUrl: string;
 }
 
+export interface HubSpotProviderConfig {
+  readonly accessToken: string;
+  readonly baseUrl: string;
+}
+
+export interface GoogleSheetsProviderConfig {
+  readonly accessToken: string;
+  readonly baseUrl: string;
+}
+
+export interface ShipStationProviderConfig {
+  readonly apiKey: string;
+  readonly apiSecret: string;
+  readonly baseUrl: string;
+}
+
+export interface RechargeProviderConfig {
+  readonly apiToken: string;
+  readonly apiVersion: string;
+  readonly baseUrl: string;
+}
+
+export interface LoopReturnsProviderConfig {
+  readonly apiKey: string;
+  readonly baseUrl: string;
+}
+
 export interface ProviderConfigs {
   readonly shopify?: ShopifyProviderConfig;
   readonly slack?: SlackProviderConfig;
@@ -88,6 +120,11 @@ export interface ProviderConfigs {
   readonly gorgias?: GorgiasProviderConfig;
   readonly zendesk?: ZendeskProviderConfig;
   readonly resend?: ResendProviderConfig;
+  readonly hubspot?: HubSpotProviderConfig;
+  readonly google_sheets?: GoogleSheetsProviderConfig;
+  readonly shipstation?: ShipStationProviderConfig;
+  readonly recharge?: RechargeProviderConfig;
+  readonly loop_returns?: LoopReturnsProviderConfig;
 }
 
 export interface OpenApiPackAuthConfig {

@@ -169,6 +169,105 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
       return { email_id: `re_email_demo_${stableHex(strArg(args, 'to', 'demo@example.com'))}`, queued: true };
     case 'resend_get_email_status':
       return { email_id: strArg(args, 'email_id', 're_email_demo_001'), status: 'delivered' };
+    case 'hubspot_get_contact': {
+      const contactId = strArg(args, 'contact_id', 'hs_contact_demo_001');
+      return { contact_id: contactId, email: 'demo-contact@example.com', lifecycle_stage: 'customer' };
+    }
+    case 'hubspot_search_contacts': {
+      const email = strArg(args, 'email', 'demo-contact@example.com');
+      const stage = strArg(args, 'lifecycle_stage', 'customer');
+      return {
+        contacts: [{
+          contact_id: `hs_demo_${stableHex(email, 6)}`,
+          email,
+          first_name: 'Maya',
+          last_name: 'Chen',
+          lifecycle_stage: stage,
+        }],
+      };
+    }
+    case 'hubspot_list_deals':
+      return {
+        deals: [{
+          deal_id: 'hs_deal_demo_001',
+          deal_name: 'Demo Wholesale Renewal',
+          stage: strArg(args, 'stage', 'qualifiedtobuy'),
+          amount_cents: 450000,
+        }],
+      };
+    case 'hubspot_upsert_deal': {
+      const ext = strArg(args, 'external_id', 'ext_demo_001');
+      return {
+        deal_id: `hs_deal_${stableHex(ext, 8)}`,
+        stage: strArg(args, 'stage', 'qualifiedtobuy'),
+      };
+    }
+    case 'hubspot_log_note': {
+      const ext = strArg(args, 'external_id', 'note_demo_001');
+      return {
+        note_id: `hs_note_${stableHex(ext, 8)}`,
+        recorded_at: '2026-01-01T00:00:00.000Z',
+      };
+    }
+    case 'hubspot_associate_records':
+      return {
+        associated: true,
+        association_type: strArg(args, 'association_type', 'deal_to_contact'),
+      };
+    case 'google_sheets_read_range':
+      return {
+        rows: [
+          { row_number: 1, values: ['order_id', 'status', 'total'] },
+          { row_number: 2, values: ['5678904821', 'fulfilled', '785.00'] },
+        ],
+      };
+    case 'google_sheets_append_row': {
+      const range = strArg(args, 'range', 'Sheet1!A:C');
+      const sheet = range.includes('!') ? range.split('!')[0]! : 'Sheet1';
+      return {
+        updated_range: `${sheet}!A3:C3`,
+        updated_rows: 1,
+      };
+    }
+    case 'shipstation_get_shipment':
+      return {
+        shipment_id: strArg(args, 'shipment_id', 'ss_demo_1001'),
+        order_number: '#4821',
+        carrier: 'ups',
+        status: 'shipped',
+      };
+    case 'shipstation_list_awaiting_shipments':
+      return {
+        shipments: [{
+          shipment_id: 'ss_demo_1002',
+          order_number: '#4822',
+          age_hours: 28,
+          warehouse: 'PDX-01',
+        }],
+      };
+    case 'recharge_get_subscription':
+      return {
+        subscription_id: strArg(args, 'subscription_id', 'rc_sub_demo_001'),
+        status: 'active',
+        next_charge_at: '2026-02-01T00:00:00Z',
+      };
+    case 'recharge_skip_charge':
+      return {
+        charge_id: strArg(args, 'charge_id', 'rc_chg_demo_001'),
+        skipped: true,
+      };
+    case 'loop_returns_get_return':
+      return {
+        return_id: strArg(args, 'return_id', 'lr_demo_001'),
+        order_id: '5678904821',
+        refund_cents: 14900,
+        state: 'flagged',
+      };
+    case 'loop_returns_approve_return':
+      return {
+        return_id: strArg(args, 'return_id', 'lr_demo_001'),
+        approved: true,
+      };
     default:
       return undefined;
   }
