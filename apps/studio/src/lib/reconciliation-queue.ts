@@ -78,6 +78,7 @@ export interface ReconciliationScanInput {
     | Readonly<Record<string, StudioFlow>>;
   readonly flowTitles?: ReadonlyMap<string, string>;
   readonly loading?: boolean;
+  readonly includeResolved?: boolean;
 }
 
 interface CategorySpec {
@@ -380,20 +381,6 @@ function detectTruncatedFulfillment(
     }
   }
 
-  const taggedStep = steps.find(
-    step =>
-      containsTag(step.input, HIGH_VALUE_MANUAL_REVIEW_TAG) ||
-      containsTag(step.output, HIGH_VALUE_MANUAL_REVIEW_TAG),
-  );
-  if (taggedStep) {
-    return {
-      focusStepId: taggedStep.nodeId,
-      reason: `Order was tagged ${HIGH_VALUE_MANUAL_REVIEW_TAG} during ${stepName(taggedStep.nodeId)}.`,
-      recoveryNextStep:
-        'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
-    };
-  }
-
   if (summary && summary.truncatedFulfillmentCount > 0) {
     const stepLabel = summary.firstTruncatedStepId
       ? stepName(summary.firstTruncatedStepId)
@@ -406,15 +393,52 @@ function detectTruncatedFulfillment(
     };
   }
 
-  if (
-    run.errorSummary &&
-    (run.errorSummary.includes('fulfillment_orders_truncated') ||
-      run.errorSummary.includes(HIGH_VALUE_MANUAL_REVIEW_TAG))
-  ) {
+  const taggedStep = steps.find(
+    step =>
+      containsTag(step.input, HIGH_VALUE_MANUAL_REVIEW_TAG) ||
+      containsTag(step.output, HIGH_VALUE_MANUAL_REVIEW_TAG) ||
+      collectContainers(step.output).some(
+        container =>
+          container.manual_review_required === true ||
+          container.manualReviewRequired === true,
+      ),
+  );
+  if (taggedStep) {
     return {
-      reason: `Order requires manual fulfillment routing review (${run.errorSummary}).`,
+      focusStepId: taggedStep.nodeId,
+      reason: `Order was routed for manual fulfillment review (${HIGH_VALUE_MANUAL_REVIEW_TAG}) during ${stepName(taggedStep.nodeId)}.`,
       recoveryNextStep:
-        'Inspect fulfillment orders in Shopify Admin and complete any missing holds manually.',
+        'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
+    };
+  }
+
+  if (summary && (summary.manualReviewRoutingCount ?? 0) > 0) {
+    const stepLabel = summary.firstManualReviewRoutingStepId
+      ? stepName(summary.firstManualReviewRoutingStepId)
+      : 'manual routing review';
+    return {
+      ...(summary.firstManualReviewRoutingStepId
+        ? { focusStepId: summary.firstManualReviewRoutingStepId }
+        : {}),
+      reason: `Order was routed for manual fulfillment review (${HIGH_VALUE_MANUAL_REVIEW_TAG}) during ${stepLabel}.`,
+      recoveryNextStep:
+        'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
+    };
+  }
+
+  if (run.errorSummary && run.errorSummary.includes('fulfillment_orders_truncated')) {
+    return {
+      reason: `Fulfillment order list was truncated (${run.errorSummary}).`,
+      recoveryNextStep:
+        'Inspect all fulfillment orders in Shopify Admin and manually hold or route any remaining fulfillment orders beyond the pagination cap.',
+    };
+  }
+
+  if (run.errorSummary && run.errorSummary.includes(HIGH_VALUE_MANUAL_REVIEW_TAG)) {
+    return {
+      reason: `Order was routed for manual fulfillment review (${run.errorSummary}).`,
+      recoveryNextStep:
+        'Review fulfillment routing in Shopify Admin for this high-value order and apply any required fulfillment holds manually.',
     };
   }
 
@@ -424,6 +448,7 @@ function detectTruncatedFulfillment(
 function detectApprovalAttention(
   run: StudioRun,
   steps: readonly StudioRunStep[],
+  summary?: StudioRunReconciliationSummary,
 ): { readonly reason: string; readonly recoveryNextStep: string; readonly focusStepId?: string } | null {
   const waitingStep = steps.findLast(step => step.status === 'waiting_approval');
   if (runState(run).filter === 'waiting_approval' || waitingStep) {
@@ -469,6 +494,30 @@ function detectApprovalAttention(
           'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
       };
     }
+  }
+
+  if (summary && (summary.expiredApprovalCount ?? 0) > 0) {
+    const stepLabel = summary.firstExpiredApprovalStepId
+      ? stepName(summary.firstExpiredApprovalStepId)
+      : 'approval step';
+    return {
+      ...(summary.firstExpiredApprovalStepId ? { focusStepId: summary.firstExpiredApprovalStepId } : {}),
+      reason: `Approval at ${stepLabel} expired without a decision.`,
+      recoveryNextStep:
+        'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
+    };
+  }
+
+  if (summary && (summary.declinedApprovalCount ?? 0) > 0) {
+    const stepLabel = summary.firstDeclinedApprovalStepId
+      ? stepName(summary.firstDeclinedApprovalStepId)
+      : 'approval step';
+    return {
+      ...(summary.firstDeclinedApprovalStepId ? { focusStepId: summary.firstDeclinedApprovalStepId } : {}),
+      reason: `Approval at ${stepLabel} was declined.`,
+      recoveryNextStep:
+        'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
+    };
   }
 
   const declinedTagStep = steps.find(step =>
@@ -721,13 +770,19 @@ export function buildReconciliationQueue(
     };
 
     if (!run.dryRun) {
+      const isResolved =
+        summary?.resolved === true ||
+        Boolean(run.reconciliationResolution ?? run.reconciliation_resolution);
+      if (isResolved && input.includeResolved !== true) {
+        continue;
+      }
       if (!summary && steps.length === 0) {
         incompleteRunIds.push(run.id);
       }
       addItem('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
       addItem('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
       addItem('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
-      addItem('approval_attention', detectApprovalAttention(run, steps));
+      addItem('approval_attention', detectApprovalAttention(run, steps, summary));
       const routedMatch = detectRoutedNotificationFailure(run, steps, definition, summary);
       addItem('routed_notification_failure', routedMatch);
       const failedMatch = detectFailedRun(run, steps);

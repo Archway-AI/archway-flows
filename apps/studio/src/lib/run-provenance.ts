@@ -113,6 +113,34 @@ export function hasSimulatedOutputMarker(output: unknown): boolean {
   return false;
 }
 
+export function hasLiveOutputMarker(output: unknown): boolean {
+  if (!isRecordObject(output)) return false;
+  if (output.simulated === false) return true;
+  if (
+    (typeof output.runtimeMode === 'string' && output.runtimeMode.trim().toLowerCase() === 'live') ||
+    (typeof output.runtime_mode === 'string' && output.runtime_mode.trim().toLowerCase() === 'live')
+  ) {
+    return true;
+  }
+  if (
+    isRecordObject(output._meta) &&
+    (output._meta.simulated === false ||
+      (typeof output._meta.runtimeMode === 'string' && output._meta.runtimeMode.trim().toLowerCase() === 'live') ||
+      (typeof output._meta.runtime_mode === 'string' && output._meta.runtime_mode.trim().toLowerCase() === 'live'))
+  ) {
+    return true;
+  }
+  if (
+    isRecordObject(output.meta) &&
+    (output.meta.simulated === false ||
+      (typeof output.meta.runtimeMode === 'string' && output.meta.runtimeMode.trim().toLowerCase() === 'live') ||
+      (typeof output.meta.runtime_mode === 'string' && output.meta.runtime_mode.trim().toLowerCase() === 'live'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isStepSimulated(
   step: Pick<StudioRunStep, 'simulated' | 'output'>,
 ): boolean {
@@ -183,6 +211,9 @@ export function readRunReconciliationSummary(
       : typeof b === 'string' && b.trim()
         ? b
         : null;
+  const resolvedAt = strOrNull(raw.resolvedAt, raw.resolved_at);
+  const resolvedBy = strOrNull(raw.resolvedBy, raw.resolved_by);
+  const resolved = raw.resolved === true || Boolean(resolvedAt && resolvedBy);
   return {
     paymentReconciliationCount: num(raw.paymentReconciliationCount, raw.payment_reconciliation_count),
     firstPaymentStepId: strOrNull(raw.firstPaymentStepId, raw.first_payment_step_id),
@@ -193,6 +224,21 @@ export function readRunReconciliationSummary(
     firstPaymentReceiptId: strOrNull(raw.firstPaymentReceiptId, raw.first_payment_receipt_id),
     truncatedFulfillmentCount: num(raw.truncatedFulfillmentCount, raw.truncated_fulfillment_count),
     firstTruncatedStepId: strOrNull(raw.firstTruncatedStepId, raw.first_truncated_step_id),
+    manualReviewRoutingCount: num(raw.manualReviewRoutingCount, raw.manual_review_routing_count),
+    firstManualReviewRoutingStepId: strOrNull(
+      raw.firstManualReviewRoutingStepId,
+      raw.first_manual_review_routing_step_id,
+    ),
+    expiredApprovalCount: num(raw.expiredApprovalCount, raw.expired_approval_count),
+    firstExpiredApprovalStepId: strOrNull(
+      raw.firstExpiredApprovalStepId,
+      raw.first_expired_approval_step_id,
+    ),
+    declinedApprovalCount: num(raw.declinedApprovalCount, raw.declined_approval_count),
+    firstDeclinedApprovalStepId: strOrNull(
+      raw.firstDeclinedApprovalStepId,
+      raw.first_declined_approval_step_id,
+    ),
     routedErrorCount: num(raw.routedErrorCount, raw.routed_error_count),
     firstRoutedErrorStepId: strOrNull(raw.firstRoutedErrorStepId, raw.first_routed_error_step_id),
     firstRoutedErrorToolName: strOrNull(raw.firstRoutedErrorToolName, raw.first_routed_error_tool_name),
@@ -201,6 +247,10 @@ export function readRunReconciliationSummary(
     liveStepCount: num(raw.liveStepCount, raw.live_step_count),
     unattestedExternalStepCount: num(raw.unattestedExternalStepCount, raw.unattested_external_step_count),
     provenanceMode,
+    resolved,
+    resolvedAt,
+    resolvedBy,
+    resolutionNote: strOrNull(raw.resolutionNote, raw.resolution_note),
   };
 }
 
@@ -316,12 +366,15 @@ export function classifyRunProvenance(
     let simulatedStepCount = 0;
     let liveStepCount = 0;
     let unattestedExternalStepCount = 0;
+    let affirmativeLiveExternalCount = 0;
+    let hadUnknownNodeTypes = false;
     const anyStepSimulated =
       hasSimFlag || [...latestByNodeId.values()].some(step => isStepSimulated(step));
 
     for (const [nodeId, step] of latestByNodeId) {
       const defNode = nodesById.get(nodeId);
       const resolvedType = step.type ?? defNode?.type;
+      if (resolvedType === undefined) hadUnknownNodeTypes = true;
       const isExternal =
         resolvedType !== undefined
           ? EXTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType) ||
@@ -341,12 +394,10 @@ export function classifyRunProvenance(
       if (isInternalOnly || step.usedPinData === true) {
         continue;
       }
-      if (step.simulated === false) {
-        liveStepCount += 1;
-        continue;
-      }
       if (
         step.status === 'waiting_approval' ||
+        step.status === 'waiting' ||
+        step.status === 'running' ||
         step.status === 'skipped' ||
         step.status === 'cancelled' ||
         step.status === 'pending' ||
@@ -354,18 +405,85 @@ export function classifyRunProvenance(
       ) {
         continue;
       }
-      if (step.outputCleared === true || (step.outputTruncated === true && step.output === undefined)) {
+      const hasNonNullOutput = step.output !== undefined && step.output !== null;
+      if (
+        step.outputCleared === true ||
+        (step.outputTruncated === true && !hasNonNullOutput) ||
+        (Boolean(step.outputBlobRef) && !hasNonNullOutput)
+      ) {
         unattestedExternalStepCount += 1;
         continue;
       }
-      if (step.output !== undefined || Boolean(step.receiptId)) {
+      if (hasLiveOutputMarker(step.output)) {
         liveStepCount += 1;
+        affirmativeLiveExternalCount += 1;
         continue;
       }
-      if (anyStepSimulated) {
+      if (step.status === 'failed' || step.status === 'timed_out') {
+        if (hasNonNullOutput || Boolean(step.receiptId)) {
+          liveStepCount += 1;
+          affirmativeLiveExternalCount += 1;
+        } else {
+          unattestedExternalStepCount += 1;
+        }
+        continue;
+      }
+      if (hasNonNullOutput || Boolean(step.receiptId)) {
+        liveStepCount += 1;
+        affirmativeLiveExternalCount += 1;
+        continue;
+      }
+      if (step.output === null) {
+        unattestedExternalStepCount += 1;
+        continue;
+      }
+      if (
+        anyStepSimulated ||
+        summary?.provenanceMode === 'unknown' ||
+        (summary !== undefined && summary.unattestedExternalStepCount > 0)
+      ) {
         unattestedExternalStepCount += 1;
       } else {
         liveStepCount += 1;
+      }
+    }
+
+    // When the server summary was computed from the full pinned definition (knowing internal vs external
+    // step types) and Studio loaded steps without node types or definition, never upgrade an API-classified
+    // `unknown`, `none`, or `fully_simulated` run into `mixed`/`fully_live` from untyped internal steps.
+    if (
+      summary &&
+      hadUnknownNodeTypes &&
+      summary.recordedStepCount >= latestByNodeId.size &&
+      summary.liveStepCount === 0 &&
+      (summary.provenanceMode === 'unknown' ||
+        summary.provenanceMode === 'fully_simulated' ||
+        summary.provenanceMode === 'none')
+    ) {
+      const hasTypedAffirmativeLiveExternal = [...latestByNodeId.entries()].some(([nodeId, step]) => {
+        if (isStepSimulated(step) || step.usedPinData === true) return false;
+        const defNode = nodesById.get(nodeId);
+        const resolvedType = step.type ?? defNode?.type;
+        const confirmedExternal =
+          (resolvedType !== undefined && EXTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType)) ||
+          typeof defNode?.tool === 'string' ||
+          typeof step.toolName === 'string';
+        if (!confirmedExternal) return false;
+        const hasNonNullOutput = step.output !== undefined && step.output !== null;
+        return (
+          hasLiveOutputMarker(step.output) ||
+          (step.status === 'succeeded' && (hasNonNullOutput || Boolean(step.receiptId)))
+        );
+      });
+      if (!hasTypedAffirmativeLiveExternal) {
+        return buildProvenanceResult({
+          mode: summary.provenanceMode,
+          recordedStepCount: summary.recordedStepCount,
+          simulatedStepCount: summary.simulatedStepCount,
+          liveStepCount: summary.liveStepCount,
+          unattestedExternalStepCount: summary.unattestedExternalStepCount,
+          hasSimulatedSignal: hasSimFlag || summary.simulatedStepCount > 0,
+        });
       }
     }
 
@@ -375,6 +493,20 @@ export function classifyRunProvenance(
       unattestedExternalStepCount = Math.max(
         unattestedExternalStepCount,
         summary.unattestedExternalStepCount,
+      );
+    }
+
+    if (
+      summary &&
+      summary.provenanceMode === 'unknown' &&
+      summary.liveStepCount === 0 &&
+      affirmativeLiveExternalCount === 0
+    ) {
+      liveStepCount = 0;
+      unattestedExternalStepCount = Math.max(
+        unattestedExternalStepCount,
+        summary.unattestedExternalStepCount,
+        1,
       );
     }
 
