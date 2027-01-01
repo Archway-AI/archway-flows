@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getIsoCurrencyDecimals, parsePositiveAmountString } from './connectors/shopify.js';
 import { CommerceMcpError } from './types.js';
 
 function stableHex(seed: string, len = 8): string {
@@ -182,15 +183,10 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
     case 'shopify_capture_payment': {
       const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
       const currency = strArg(args, 'currency', 'USD').toUpperCase();
-      const zeroDecimal = new Set(['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF']);
-      const threeDecimal = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
-      const decimals = zeroDecimal.has(currency) ? 0 : threeDecimal.has(currency) ? 3 : 2;
-      const rawAmt = args.amount;
-      const amount = typeof rawAmt === 'string' && /^\d+(?:\.\d+)?$/.test(rawAmt.trim())
-        ? rawAmt.trim()
-        : typeof rawAmt === 'number' && Number.isFinite(rawAmt)
-          ? (decimals === 0 && Number.isInteger(rawAmt) ? String(rawAmt) : rawAmt.toFixed(decimals))
-          : (decimals === 0 ? '78500' : (785).toFixed(decimals));
+      const decimals = getIsoCurrencyDecimals(currency);
+      const amount = args.amount !== undefined && args.amount !== null
+        ? parsePositiveAmountString(args.amount, 'amount', currency)
+        : parsePositiveAmountString(decimals === 0 ? '78500' : '785', 'amount', currency);
       return {
         order_id: orderId,
         transaction_id: `demo_tx_${stableHex(`${orderId}:${amount}`)}`,

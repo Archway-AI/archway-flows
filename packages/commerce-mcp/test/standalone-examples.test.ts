@@ -801,4 +801,67 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   assert.equal(vipNeg.ok, true, JSON.stringify(vipNeg));
   assert.equal(vipNeg.steps.some(s => s.nodeId === 'send_vip_thank_you'), false);
   assert.equal(vipNeg.steps.at(-1)!.nodeId, 'skip_standard_buyer');
+
+  // 2. shopify-webhook-high-value-hold-slack delayed Shopify fulfillment routing:
+  // (a) Initial [] fulfillment orders waits 60s -> refresh_order_routing finds open FO -> rejoins Slack + approval + hold
+  const holdSlack = stripPins(loadStandaloneFlow('shopify-webhook-high-value-hold-slack.flow.json'));
+  const delayedHoldRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5055,
+      admin_graphql_api_id: 'gid://shopify/Order/5055',
+      name: '#5055',
+    }),
+    onReadOnlyTool: (node) => {
+      if (node.id === 'get_order') {
+        return makeOrderOutput('5055', {
+          total_cents: 78500,
+          total_price: '785.00',
+          fulfillment_orders: [],
+          holdable_fulfillment_orders: [],
+        });
+      }
+      assert.equal(node.id, 'refresh_order_routing');
+      return makeOrderOutput('5055', {
+        total_cents: 78500,
+        total_price: '785.00',
+        fulfillment_orders: [{ id: '995055', status: 'open' }],
+        holdable_fulfillment_orders: [{ id: '995055', status: 'open' }],
+      });
+    },
+  });
+  assert.equal(delayedHoldRun.ok, true, JSON.stringify(delayedHoldRun));
+  assert.equal(delayedHoldRun.steps.some(s => s.nodeId === 'wait_for_fulfillment_routing'), true);
+  assert.equal(delayedHoldRun.steps.some(s => s.nodeId === 'refresh_order_routing'), true);
+  assert.equal(delayedHoldRun.steps.some(s => s.nodeId === 'alert_unrouted_high_value_order'), false);
+  assert.deepEqual(
+    delayedHoldRun.steps
+      .filter(s => s.nodeId === 'hold_fulfillment')
+      .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id),
+    ['995055'],
+  );
+
+  // (b) Initial [] and refreshed [] still zero holdable FOs -> escalates to #ops-orders via alert_unrouted_high_value_order
+  const stillUnroutedRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5056,
+      admin_graphql_api_id: 'gid://shopify/Order/5056',
+      name: '#5056',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5056', {
+      total_cents: 78500,
+      total_price: '785.00',
+      fulfillment_orders: [],
+      holdable_fulfillment_orders: [],
+    }),
+  });
+  assert.equal(stillUnroutedRun.ok, true, JSON.stringify(stillUnroutedRun));
+  assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'wait_for_fulfillment_routing'), true);
+  assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'refresh_order_routing'), true);
+  assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'hold_fulfillment'), false);
+  assert.equal(stillUnroutedRun.steps.at(-1)!.nodeId, 'alert_unrouted_high_value_order');
+  const unroutedAlertArgs = (stillUnroutedRun.steps.at(-1)!.output as { args: Record<string, unknown> }).args;
+  assert.equal(unroutedAlertArgs.channel, '#ops-orders');
+  assert.match(String(unroutedAlertArgs.text), /#5056/);
 });

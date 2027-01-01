@@ -296,7 +296,9 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
           _meta: {
             digestAlgorithm: CONNECT_TOOL_DIGEST_ALGORITHM,
             connectorDigest: computeConnectorDigest(list.map(item => item.descriptor)),
-            ...(mode === 'demo' ? { simulated: true, mode: 'demo' } : {}),
+            mode,
+            demoMode: mode === 'demo',
+            simulated: mode === 'demo',
           },
         });
         return;

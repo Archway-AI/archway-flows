@@ -80,6 +80,57 @@
       }
     },
     {
+      "id": "wait_for_fulfillment_routing",
+      "type": "wait",
+      "durationSec": 60
+    },
+    {
+      "id": "refresh_order_routing",
+      "type": "refresh_entity",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "count_refreshed_holdable_fulfillment_orders",
+      "type": "transform",
+      "output": {
+        "count": {
+          "$expr": "len(steps.refresh_order_routing.output.holdable_fulfillment_orders)"
+        }
+      }
+    },
+    {
+      "id": "has_refreshed_fulfillment_order",
+      "type": "branch",
+      "condition": {
+        "op": "gt",
+        "path": "steps.count_refreshed_holdable_fulfillment_orders.output.count",
+        "value": 0
+      }
+    },
+    {
+      "id": "alert_unrouted_high_value_order",
+      "type": "connect_tool",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"shopify-unrouted-high-value:\", steps.refresh_order_routing.output.order_id)"
+      },
+      "args": {
+        "channel": "#ops-orders",
+        "text": {
+          "$expr": "concat(\"Manual review required: high-value Shopify order \", steps.refresh_order_routing.output.order_number, \" ($\", steps.refresh_order_routing.output.total_price, \" \", steps.refresh_order_routing.output.currency, \") still has 0 holdable fulfillment orders after recheck.\")"
+        }
+      }
+    },
+    {
       "id": "notify_slack",
       "type": "connect_tool",
       "tool": "slack_post_message",
@@ -91,7 +142,7 @@
       "args": {
         "channel": "#ops-orders",
         "text": {
-          "$expr": "concat(\"High-value Shopify order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \") queued for fulfillment hold approval across \", str(steps.count_holdable_fulfillment_orders.output.count), \" eligible fulfillment order(s).\")"
+          "$expr": "concat(\"High-value Shopify order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \") queued for fulfillment hold approval across \", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), \" eligible fulfillment order(s).\")"
         }
       }
     },
@@ -99,7 +150,7 @@
       "id": "hold_each_fulfillment_order",
       "type": "for_each",
       "items": {
-        "$expr": "steps.get_order.output.holdable_fulfillment_orders"
+        "$expr": "coalesce(steps.refresh_order_routing.output.holdable_fulfillment_orders, steps.get_order.output.holdable_fulfillment_orders)"
       },
       "maxItems": 50,
       "body": {
@@ -203,10 +254,6 @@
     {
       "id": "skip_standard_order",
       "type": "noop"
-    },
-    {
-      "id": "skip_no_fulfillment_order",
-      "type": "noop"
     }
   ],
   "edges": [
@@ -258,7 +305,32 @@
     {
       "from": "has_fulfillment_order",
       "port": "false",
-      "to": "skip_no_fulfillment_order"
+      "to": "wait_for_fulfillment_routing"
+    },
+    {
+      "from": "wait_for_fulfillment_routing",
+      "port": "out",
+      "to": "refresh_order_routing"
+    },
+    {
+      "from": "refresh_order_routing",
+      "port": "out",
+      "to": "count_refreshed_holdable_fulfillment_orders"
+    },
+    {
+      "from": "count_refreshed_holdable_fulfillment_orders",
+      "port": "out",
+      "to": "has_refreshed_fulfillment_order"
+    },
+    {
+      "from": "has_refreshed_fulfillment_order",
+      "port": "true",
+      "to": "notify_slack"
+    },
+    {
+      "from": "has_refreshed_fulfillment_order",
+      "port": "false",
+      "to": "alert_unrouted_high_value_order"
     },
     {
       "from": "notify_slack",

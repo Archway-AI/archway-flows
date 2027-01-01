@@ -255,23 +255,55 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
   assert.deepEqual(heldFromMultiOpen, ['111', '222']);
 
-  // 2c. Closed-only or empty fulfillment_orders must skip cleanly with zero holds or Slack alerts
+  // 2c. Delayed Shopify fulfillment routing: initial empty/non-holdable FOs wait 60s, refresh, and rejoin hold approval when FOs appear
+  let delayedReadCount = 0;
+  const delayedRecoveredRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/create', { id: 101, name: '#101', total_price: '785.00', currency: 'USD' }),
+    onReadOnlyTool: (node, args) => {
+      delayedReadCount += 1;
+      const orderId = String((args as { order_id: string }).order_id);
+      if (node.id === 'get_order') {
+        return makeOrderOutput(orderId, '785.00', 78500, []);
+      }
+      assert.equal(node.id, 'refresh_order_routing');
+      return makeOrderOutput(orderId, '785.00', 78500, [{ id: '222', status: 'open' }]);
+    },
+  });
+  assert.equal(delayedRecoveredRun.ok, true, JSON.stringify(delayedRecoveredRun));
+  assert.equal(delayedReadCount, 2);
+  assert.equal(delayedRecoveredRun.steps.some(s => s.nodeId === 'wait_for_fulfillment_routing'), true);
+  assert.equal(delayedRecoveredRun.steps.some(s => s.nodeId === 'refresh_order_routing'), true);
+  assert.equal(delayedRecoveredRun.steps.some(s => s.nodeId === 'alert_unrouted_high_value_order'), false);
+  const heldFromDelayed = delayedRecoveredRun.steps
+    .filter(s => s.nodeId === 'hold_fulfillment')
+    .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
+  assert.deepEqual(heldFromDelayed, ['222']);
+
+  // 2d. Still unrouted / non-holdable after 60s recheck must escalate to Slack (#ops-orders) instead of silently exiting via noop
   for (const nonHoldableFos of [[], [{ id: '111', status: 'closed' }, { id: '333', status: 'on_hold' }]]) {
-    const noFoRun = await simulateFlowDryRun(holdSlack, {
+    const unroutedRun = await simulateFlowDryRun(holdSlack, {
       strictKernelExpr: true,
       triggerPayload: makeEnvelope('orders/create', { id: 101, name: '#101', total_price: '785.00', currency: 'USD' }),
       onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, nonHoldableFos),
     });
-    assert.equal(noFoRun.ok, true, JSON.stringify(noFoRun));
-    assert.deepEqual(noFoRun.steps.map(s => s.nodeId), [
+    assert.equal(unroutedRun.ok, true, JSON.stringify(unroutedRun));
+    assert.deepEqual(unroutedRun.steps.map(s => s.nodeId), [
       'extract_order',
       'has_order_id',
       'get_order',
       'is_high_value',
       'count_holdable_fulfillment_orders',
       'has_fulfillment_order',
-      'skip_no_fulfillment_order',
+      'wait_for_fulfillment_routing',
+      'refresh_order_routing',
+      'count_refreshed_holdable_fulfillment_orders',
+      'has_refreshed_fulfillment_order',
+      'alert_unrouted_high_value_order',
     ]);
+    const alertArgs = (unroutedRun.steps.at(-1)!.output as { args: Record<string, unknown> }).args;
+    assert.equal(alertArgs.channel, '#ops-orders');
+    assert.match(String(alertArgs.text), /#101/);
   }
 
   // 2d. 64-bit admin_graphql_api_id is preserved losslessly ahead of precision-truncated numeric id across all 4 standalone starters

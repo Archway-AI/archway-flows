@@ -1877,7 +1877,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
     slug: 'shopify-webhook-high-value-hold-slack',
     title: 'Hold high-value Shopify orders and notify Slack',
     category: 'commerce',
-    description: 'When a Shopify order is $500 or more, fetches the live order and its holdable fulfillment orders, notifies Slack, asks for approval to hold each eligible fulfillment order, or tags the order if declined.',
+    description: 'When a Shopify order is $500 or more, fetches the live order and its holdable fulfillment orders (waiting 60s and rechecking if Shopify fulfillment routing is delayed, or alerting Slack for manual review if still unrouted), notifies Slack, asks for approval to hold each eligible fulfillment order, or tags the order if declined.',
     connectors: ['shopify', 'slack'],
     definition: {
       schema: 'archway.flows.definition.v1',
@@ -1934,6 +1934,43 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           condition: { op: 'gt', path: 'steps.count_holdable_fulfillment_orders.output.count', value: 0 },
         },
         {
+          id: 'wait_for_fulfillment_routing',
+          type: 'wait',
+          durationSec: 60,
+        },
+        {
+          id: 'refresh_order_routing',
+          type: 'refresh_entity',
+          tool: 'shopify_get_order',
+          schemaHash: pinFor('shopify_get_order'),
+          sideEffects: 'none',
+          args: { order_id: { $expr: 'steps.extract_order.output.order_id' } },
+        },
+        {
+          id: 'count_refreshed_holdable_fulfillment_orders',
+          type: 'transform',
+          output: {
+            count: { $expr: 'len(steps.refresh_order_routing.output.holdable_fulfillment_orders)' },
+          },
+        },
+        {
+          id: 'has_refreshed_fulfillment_order',
+          type: 'branch',
+          condition: { op: 'gt', path: 'steps.count_refreshed_holdable_fulfillment_orders.output.count', value: 0 },
+        },
+        {
+          id: 'alert_unrouted_high_value_order',
+          type: 'connect_tool',
+          tool: 'slack_post_message',
+          schemaHash: pinFor('slack_post_message'),
+          sideEffects: 'non_idempotent',
+          idempotencyKey: { $expr: 'concat("shopify-unrouted-high-value:", steps.refresh_order_routing.output.order_id)' },
+          args: {
+            channel: '#ops-orders',
+            text: { $expr: 'concat("Manual review required: high-value Shopify order ", steps.refresh_order_routing.output.order_number, " ($", steps.refresh_order_routing.output.total_price, " ", steps.refresh_order_routing.output.currency, ") still has 0 holdable fulfillment orders after recheck.")' },
+          },
+        },
+        {
           id: 'notify_slack',
           type: 'connect_tool',
           tool: 'slack_post_message',
@@ -1942,13 +1979,13 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           idempotencyKey: { $expr: 'concat("shopify-hold-review:", steps.get_order.output.order_id)' },
           args: {
             channel: '#ops-orders',
-            text: { $expr: 'concat("High-value Shopify order ", steps.get_order.output.order_number, " ($", steps.get_order.output.total_price, " ", steps.get_order.output.currency, ") queued for fulfillment hold approval across ", str(steps.count_holdable_fulfillment_orders.output.count), " eligible fulfillment order(s).")' },
+            text: { $expr: 'concat("High-value Shopify order ", steps.get_order.output.order_number, " ($", steps.get_order.output.total_price, " ", steps.get_order.output.currency, ") queued for fulfillment hold approval across ", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), " eligible fulfillment order(s).")' },
           },
         },
         {
           id: 'hold_each_fulfillment_order',
           type: 'for_each',
-          items: { $expr: 'steps.get_order.output.holdable_fulfillment_orders' },
+          items: { $expr: 'coalesce(steps.refresh_order_routing.output.holdable_fulfillment_orders, steps.get_order.output.holdable_fulfillment_orders)' },
           maxItems: 50,
           body: {
             entry: 'approve_hold',
@@ -2011,10 +2048,6 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           id: 'skip_standard_order',
           type: 'noop',
         },
-        {
-          id: 'skip_no_fulfillment_order',
-          type: 'noop',
-        },
       ],
       edges: [
         { from: 'on_shopify_order_created', port: 'out', to: 'extract_order' },
@@ -2026,7 +2059,12 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         { from: 'is_high_value', port: 'false', to: 'skip_standard_order' },
         { from: 'count_holdable_fulfillment_orders', port: 'out', to: 'has_fulfillment_order' },
         { from: 'has_fulfillment_order', port: 'true', to: 'notify_slack' },
-        { from: 'has_fulfillment_order', port: 'false', to: 'skip_no_fulfillment_order' },
+        { from: 'has_fulfillment_order', port: 'false', to: 'wait_for_fulfillment_routing' },
+        { from: 'wait_for_fulfillment_routing', port: 'out', to: 'refresh_order_routing' },
+        { from: 'refresh_order_routing', port: 'out', to: 'count_refreshed_holdable_fulfillment_orders' },
+        { from: 'count_refreshed_holdable_fulfillment_orders', port: 'out', to: 'has_refreshed_fulfillment_order' },
+        { from: 'has_refreshed_fulfillment_order', port: 'true', to: 'notify_slack' },
+        { from: 'has_refreshed_fulfillment_order', port: 'false', to: 'alert_unrouted_high_value_order' },
         { from: 'notify_slack', port: 'out', to: 'hold_each_fulfillment_order' },
       ],
       pinData: {

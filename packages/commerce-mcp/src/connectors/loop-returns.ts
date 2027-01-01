@@ -32,6 +32,9 @@ const LOOP_APPROVE_REFUSED_STATUSES = new Set([
   'rejected',
   'unprocessable',
   'denied',
+  'declined',
+  'cancelled',
+  'canceled',
 ]);
 
 const LOOP_APPROVE_ACCEPTED_STATUSES = new Set([
@@ -41,6 +44,7 @@ const LOOP_APPROVE_ACCEPTED_STATUSES = new Set([
   'queued',
   'processed',
   'accepted',
+  'requested',
   'ok',
   'success',
   'succeeded',
@@ -168,6 +172,15 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
       );
       assertUpstreamOk('loop_returns', response, 'loop_returns_approve_return');
       const body = response.json;
+      // Loop's documented HTTP 200 response for POST /warehouse/return/{id}/process is
+      // bare JSON boolean `true`, acknowledging asynchronous processing request acceptance.
+      if (body === true) {
+        return {
+          return_id: rawId,
+          approved: true,
+          status: 'requested',
+        };
+      }
       if (body === false) {
         throw new CommerceMcpError(
           'UPSTREAM_ERROR',
@@ -183,31 +196,37 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
         );
       }
 
-      const nested = isObject(body.return) ? body.return : undefined;
-      const errorDetail =
-        extractLoopErrorDetail(body.errors) ??
-        extractLoopErrorDetail(body.error) ??
-        extractLoopErrorDetail(nested?.errors) ??
-        extractLoopErrorDetail(nested?.error);
-      if (errorDetail) {
-        throw new CommerceMcpError(
-          'UPSTREAM_ERROR',
-          `loop_returns_approve_return: ${errorDetail}`,
-          { provider: 'loop_returns', status: response.status },
-        );
+      const nestedReturn = isObject(body.return) ? body.return : undefined;
+      const nestedData = isObject(body.data) ? body.data : undefined;
+      const nestedDataReturn = nestedData && isObject(nestedData.return) ? nestedData.return : undefined;
+      const containers = [body, nestedReturn, nestedData, nestedDataReturn].filter(
+        (entry): entry is Record<string, unknown> => entry !== undefined,
+      );
+
+      for (const container of containers) {
+        const errorDetail =
+          extractLoopErrorDetail(container.errors) ??
+          extractLoopErrorDetail(container.error);
+        if (errorDetail) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `loop_returns_approve_return: ${errorDetail}`,
+            { provider: 'loop_returns', status: response.status },
+          );
+        }
       }
 
-      if (
-        body.success === false ||
-        body.ok === false ||
-        body.approved === false ||
-        body.processed === false ||
-        nested?.success === false ||
-        nested?.ok === false ||
-        nested?.approved === false ||
-        nested?.processed === false
-      ) {
-        const detail = nonEmptyStr(body.message) ?? nonEmptyStr(nested?.message) ?? 'upstream refused return approval';
+      const hasRefusalFlag = containers.some(
+        container =>
+          container.success === false ||
+          container.ok === false ||
+          container.approved === false ||
+          container.processed === false,
+      );
+      if (hasRefusalFlag) {
+        const detail =
+          containers.map(container => nonEmptyStr(container.message)).find(Boolean) ??
+          'upstream refused return approval';
         throw new CommerceMcpError(
           'UPSTREAM_ERROR',
           `loop_returns_approve_return: ${detail}`,
@@ -215,29 +234,44 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
         );
       }
 
-      const rawStatus =
-        nonEmptyStr(body.status) ??
-        nonEmptyStr(body.state) ??
-        nonEmptyStr(nested?.status) ??
-        nonEmptyStr(nested?.state);
-      const normalizedStatus = rawStatus?.toLowerCase();
-      if (normalizedStatus && LOOP_APPROVE_REFUSED_STATUSES.has(normalizedStatus)) {
-        const detail = nonEmptyStr(body.message) ?? nonEmptyStr(nested?.message);
+      const statusCandidates: string[] = [];
+      for (const container of containers) {
+        for (const field of ['status', 'state'] as const) {
+          const val = nonEmptyStr(container[field]);
+          if (val !== undefined) {
+            statusCandidates.push(val);
+          }
+        }
+      }
+      const refusedStatus = statusCandidates.find(val => LOOP_APPROVE_REFUSED_STATUSES.has(val.toLowerCase()));
+      if (refusedStatus) {
+        const detail = containers.map(container => nonEmptyStr(container.message)).find(Boolean);
         throw new CommerceMcpError(
           'UPSTREAM_ERROR',
-          `loop_returns_approve_return: upstream returned status "${rawStatus}"${detail ? ` (${detail})` : ''}`,
+          `loop_returns_approve_return: upstream returned status "${refusedStatus}"${detail ? ` (${detail})` : ''}`,
           { provider: 'loop_returns', status: response.status },
         );
       }
 
+      const rawStatus =
+        nonEmptyStr(nestedDataReturn?.status) ??
+        nonEmptyStr(nestedDataReturn?.state) ??
+        nonEmptyStr(nestedReturn?.status) ??
+        nonEmptyStr(nestedReturn?.state) ??
+        nonEmptyStr(nestedData?.status) ??
+        nonEmptyStr(nestedData?.state) ??
+        nonEmptyStr(body.status) ??
+        nonEmptyStr(body.state);
+      const normalizedStatus = rawStatus?.toLowerCase();
+
       const hasExplicitApproval =
-        body.approved === true ||
-        body.success === true ||
-        body.processed === true ||
-        body.ok === true ||
-        nested?.approved === true ||
-        nested?.success === true ||
-        nested?.processed === true ||
+        containers.some(
+          container =>
+            container.approved === true ||
+            container.success === true ||
+            container.processed === true ||
+            container.ok === true,
+        ) ||
         (normalizedStatus !== undefined && LOOP_APPROVE_ACCEPTED_STATUSES.has(normalizedStatus));
 
       if (!hasExplicitApproval) {
@@ -252,9 +286,13 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
       }
 
       const returnId =
-        nonEmptyId(nested?.id) ??
+        nonEmptyId(nestedDataReturn?.id) ??
+        nonEmptyId(nestedReturn?.id) ??
+        nonEmptyId(nestedData?.id) ??
         nonEmptyId(body.id) ??
-        nonEmptyStr(nested?.return_id) ??
+        nonEmptyStr(nestedDataReturn?.return_id) ??
+        nonEmptyStr(nestedReturn?.return_id) ??
+        nonEmptyStr(nestedData?.return_id) ??
         nonEmptyStr(body.return_id) ??
         rawId;
 

@@ -129,10 +129,13 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   const notified = await mcpRpc(started.url, token, { jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(notified.status, 202);
 
-  // In live mode with 0 configured providers, tools/list honestly advertises 0 tools
+  // In live mode with 0 configured providers, tools/list honestly advertises 0 tools and affirmative live _meta
   const listedLiveEmpty = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   assert.equal(listedLiveEmpty.status, 200);
   assert.equal(listedLiveEmpty.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
+  assert.equal(listedLiveEmpty.json.result._meta.mode, 'live');
+  assert.equal(listedLiveEmpty.json.result._meta.demoMode, false);
+  assert.equal(listedLiveEmpty.json.result._meta.simulated, false);
   assert.deepEqual(listedLiveEmpty.json.result.tools, []);
 
   // In pure demo mode, tools/list advertises all 60 tools with exact schemaHash parity with top25
@@ -149,6 +152,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(listed.headers.get('x-archway-commerce-mode'), 'demo');
   assert.equal(listed.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
   assert.equal(listed.json.result._meta.simulated, true);
+  assert.equal(listed.json.result._meta.demoMode, true);
   assert.equal(listed.json.result._meta.mode, 'demo');
   const tools = listed.json.result.tools as Array<Record<string, unknown>>;
   assert.equal(tools.length, 60);
@@ -1222,8 +1226,11 @@ test('strict demo vs live mode separation: live Shopify credentials with inherit
   assert.equal(health.catalogToolCount, 60);
   assert.equal(health.toolCount, 26);
 
-  // Live mode with ONLY Shopify configured advertises ONLY the 26 Shopify tools on tools/list
+  // Live mode with ONLY Shopify configured advertises ONLY the 26 Shopify tools on tools/list with affirmative live _meta
   const liveListed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'live-list', method: 'tools/list' });
+  assert.equal(liveListed.json.result._meta.mode, 'live');
+  assert.equal(liveListed.json.result._meta.demoMode, false);
+  assert.equal(liveListed.json.result._meta.simulated, false);
   const advertisedNames = (liveListed.json.result.tools as Array<{ name: string }>).map(tool => tool.name);
   assert.equal(advertisedNames.length, 26);
   assert.equal(advertisedNames.every(name => name.startsWith('shopify_')), true);
@@ -2490,12 +2497,20 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
                       presentmentMoney: { amount: '19.00', currencyCode: 'USD' },
                       shopMoney: { amount: '19.00', currencyCode: 'USD' },
                     },
+                    totalUnsettledSet: {
+                      presentmentMoney: { amount: '9.00', currencyCode: 'USD' },
+                      shopMoney: { amount: '9.00', currencyCode: 'USD' },
+                    },
                   },
                   {
                     id: 'gid://shopify/OrderTransaction/102',
                     kind: 'AUTHORIZATION',
                     status: 'SUCCESS',
                     amountSet: {
+                      presentmentMoney: { amount: '81.00', currencyCode: 'USD' },
+                      shopMoney: { amount: '81.00', currencyCode: 'USD' },
+                    },
+                    totalUnsettledSet: {
                       presentmentMoney: { amount: '81.00', currencyCode: 'USD' },
                       shopMoney: { amount: '81.00', currencyCode: 'USD' },
                     },
@@ -3927,4 +3942,392 @@ test('shopify_capture_payment rejects excess currency decimal precision without 
     assert.equal(sentCaptures.at(-1)!.amount, tc.expectedAmount, JSON.stringify(tc));
     assert.equal(res.json.result.structuredContent.amount, tc.expectedAmount, JSON.stringify(tc));
   }
+});
+
+test('shopify_capture_payment fails closed when parent totalUnsettledSet is null/unverified, shopify_get_order normalizes JPY/EUR/KWD without rounding, and demo mode enforces currency precision', async (t) => {
+  type Scenario = 'auth_a_null_unsettled_with_prior_capture' | 'jpy_trailing_zero' | 'eur_short_decimal' | 'kwd_499_999';
+  let scenario: Scenario = 'auth_a_null_unsettled_with_prior_capture';
+  const sentCaptures: Array<{ parentTransactionId: string; amount: string; currency?: string }> = [];
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    if (body.query.includes('mutation OrderCapture')) {
+      const input = body.variables.input as { parentTransactionId: string; amount: string; currency?: string };
+      sentCaptures.push({
+        parentTransactionId: input.parentTransactionId,
+        amount: input.amount,
+        currency: input.currency,
+      });
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: `gid://shopify/OrderTransaction/99${sentCaptures.length}`,
+                status: 'SUCCESS',
+                amountSet: {
+                  presentmentMoney: { amount: input.amount, currencyCode: input.currency ?? 'USD' },
+                },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'auth_a_null_unsettled_with_prior_capture') {
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/6030',
+              name: '#6030',
+              email: 'multi-auth@example.com',
+              note: null,
+              tags: [],
+              currencyCode: 'USD',
+              presentmentCurrencyCode: 'USD',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              displayFinancialStatus: 'PARTIALLY_PAID',
+              currentTotalPriceSet: {
+                shopMoney: { amount: '200.00', currencyCode: 'USD' },
+                presentmentMoney: { amount: '200.00', currencyCode: 'USD' },
+              },
+              totalPriceSet: {
+                shopMoney: { amount: '200.00', currencyCode: 'USD' },
+                presentmentMoney: { amount: '200.00', currencyCode: 'USD' },
+              },
+              totalCapturableSet: {
+                presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                shopMoney: { amount: '100.00', currencyCode: 'USD' },
+              },
+              customer: { id: 'gid://shopify/Customer/930' },
+              fulfillmentOrders: { nodes: [] },
+              transactionsCount: { count: 3, precision: 'EXACT' },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/6101',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                    shopMoney: { amount: '100.00', currencyCode: 'USD' },
+                  },
+                  totalUnsettledSet: null,
+                },
+                {
+                  id: 'gid://shopify/OrderTransaction/6102',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                    shopMoney: { amount: '100.00', currencyCode: 'USD' },
+                  },
+                  totalUnsettledSet: {
+                    presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                    shopMoney: { amount: '100.00', currencyCode: 'USD' },
+                  },
+                },
+                {
+                  id: 'gid://shopify/OrderTransaction/6103',
+                  kind: 'CAPTURE',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                    shopMoney: { amount: '100.00', currencyCode: 'USD' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'jpy_trailing_zero') {
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/6031',
+              name: '#6031',
+              email: 'jpy@example.com',
+              note: null,
+              tags: [],
+              currencyCode: 'JPY',
+              presentmentCurrencyCode: 'JPY',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              displayFinancialStatus: 'AUTHORIZED',
+              currentTotalPriceSet: {
+                shopMoney: { amount: '5000.0', currencyCode: 'JPY' },
+                presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' },
+              },
+              totalPriceSet: {
+                shopMoney: { amount: '5000.0', currencyCode: 'JPY' },
+                presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' },
+              },
+              totalCapturableSet: {
+                presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' },
+                shopMoney: { amount: '5000.0', currencyCode: 'JPY' },
+              },
+              customer: { id: 'gid://shopify/Customer/931' },
+              fulfillmentOrders: { nodes: [] },
+              transactionsCount: { count: 1, precision: 'EXACT' },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/6201',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' } },
+                  totalUnsettledSet: { presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'eur_short_decimal') {
+      return {
+        body: {
+          data: {
+            order: {
+              id: 'gid://shopify/Order/6032',
+              name: '#6032',
+              email: 'eur@example.com',
+              note: null,
+              tags: [],
+              currencyCode: 'EUR',
+              presentmentCurrencyCode: 'EUR',
+              displayFulfillmentStatus: 'UNFULFILLED',
+              displayFinancialStatus: 'AUTHORIZED',
+              currentTotalPriceSet: {
+                shopMoney: { amount: '12.3', currencyCode: 'EUR' },
+                presentmentMoney: { amount: '12.3', currencyCode: 'EUR' },
+              },
+              totalPriceSet: {
+                shopMoney: { amount: '12.3', currencyCode: 'EUR' },
+                presentmentMoney: { amount: '12.3', currencyCode: 'EUR' },
+              },
+              totalCapturableSet: {
+                presentmentMoney: { amount: '12.3', currencyCode: 'EUR' },
+                shopMoney: { amount: '12.3', currencyCode: 'EUR' },
+              },
+              customer: { id: 'gid://shopify/Customer/932' },
+              fulfillmentOrders: { nodes: [] },
+              transactionsCount: { count: 1, precision: 'EXACT' },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/6202',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '12.3', currencyCode: 'EUR' } },
+                  totalUnsettledSet: { presentmentMoney: { amount: '12.3', currencyCode: 'EUR' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    return {
+      body: {
+        data: {
+          order: {
+            id: 'gid://shopify/Order/6033',
+            name: '#6033',
+            email: 'kwd@example.com',
+            note: null,
+            tags: [],
+            currencyCode: 'KWD',
+            presentmentCurrencyCode: 'KWD',
+            displayFulfillmentStatus: 'UNFULFILLED',
+            displayFinancialStatus: 'AUTHORIZED',
+            currentTotalPriceSet: {
+              shopMoney: { amount: '499.999', currencyCode: 'KWD' },
+              presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
+            },
+            totalPriceSet: {
+              shopMoney: { amount: '499.999', currencyCode: 'KWD' },
+              presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
+            },
+            totalCapturableSet: {
+              presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
+              shopMoney: { amount: '499.999', currencyCode: 'KWD' },
+            },
+            customer: { id: 'gid://shopify/Customer/933' },
+            fulfillmentOrders: { nodes: [] },
+            transactionsCount: { count: 1, precision: 'EXACT' },
+            transactions: [
+              {
+                id: 'gid://shopify/OrderTransaction/6203',
+                kind: 'AUTHORIZATION',
+                status: 'SUCCESS',
+                amountSet: { presentmentMoney: { amount: '499.999', currencyCode: 'KWD' } },
+                totalUnsettledSet: { presentmentMoney: { amount: '499.999', currencyCode: 'KWD' } },
+              },
+            ],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p0-2-p0-4-money-unsettled-token-0123456789';
+  const liveStarted = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => liveStarted.close());
+
+  // (a) Auth A totalUnsettledSet: null + Auth B $100 + prior successful capture $100 -> fails closed with 0 mutations
+  scenario = 'auth_a_null_unsettled_with_prior_capture';
+  for (const args of [
+    { order_id: '6030', parent_transaction_id: '6101', amount: '100.00', currency: 'USD' },
+    { order_id: '6030', parent_transaction_id: '6101' },
+  ]) {
+    const failRes = await mcpRpc(liveStarted.url, token, {
+      jsonrpc: '2.0',
+      id: `null-unsettled-${args.amount ?? 'derived'}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: args },
+    });
+    assert.equal(failRes.json.result.isError, true, JSON.stringify(args));
+    assert.equal(JSON.parse(failRes.json.result.content[0].text).code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  }
+  assert.equal(sentCaptures.length, 0, 'unverified null totalUnsettledSet must produce 0 orderCapture mutations');
+
+  // Auth B WITH verified totalUnsettledSet: $100 still captures cleanly
+  const authBOk = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'auth-b-verified',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: { order_id: '6030', parent_transaction_id: '6102', amount: '100.00', currency: 'USD' },
+    },
+  });
+  assert.equal(authBOk.json.result.isError, false, JSON.stringify(authBOk.json.result));
+  assert.equal(sentCaptures.length, 1);
+
+  // (b) shopify_get_order with JPY "5000.0" normalizes to "5000" and passes cleanly into shopify_capture_payment
+  scenario = 'jpy_trailing_zero';
+  const jpyOrder = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-jpy',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6031' } },
+  });
+  assert.equal(jpyOrder.json.result.isError, false);
+  const jpyOut = jpyOrder.json.result.structuredContent;
+  assert.equal(jpyOut.total_price, '5000');
+  assert.equal(jpyOut.presentment_total_price, '5000');
+  assert.equal(jpyOut.capturable_amount, '5000');
+  assert.equal(jpyOut.capturable_currency, 'JPY');
+
+  const jpyCapture = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-jpy-from-get',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: {
+        order_id: '6031',
+        parent_transaction_id: jpyOut.authorization_transaction_id,
+        amount: jpyOut.capturable_amount,
+        currency: jpyOut.capturable_currency,
+      },
+    },
+  });
+  assert.equal(jpyCapture.json.result.isError, false, JSON.stringify(jpyCapture.json.result));
+  assert.equal(sentCaptures.at(-1)!.amount, '5000');
+  assert.equal(jpyCapture.json.result.structuredContent.amount, '5000');
+
+  // EUR "12.3" normalizes to "12.30" and passes cleanly into shopify_capture_payment
+  scenario = 'eur_short_decimal';
+  const eurOrder = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-eur-12-3',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6032' } },
+  });
+  assert.equal(eurOrder.json.result.structuredContent.total_price, '12.30');
+  assert.equal(eurOrder.json.result.structuredContent.capturable_amount, '12.30');
+
+  // (c) shopify_get_order with 499.999 KWD preserves "499.999" without rounding to "500.00" / 50000
+  scenario = 'kwd_499_999';
+  const kwdOrder = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-kwd-499-999',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6033' } },
+  });
+  assert.equal(kwdOrder.json.result.isError, false);
+  const kwdOut = kwdOrder.json.result.structuredContent;
+  assert.equal(kwdOut.total_price, '499.999');
+  assert.equal(kwdOut.presentment_total_price, '499.999');
+  assert.equal(kwdOut.capturable_amount, '499.999');
+  assert.equal(kwdOut.capturable_currency, 'KWD');
+  assert.equal(kwdOut.total_cents, 49999);
+  assert.notEqual(kwdOut.total_cents, 50000);
+
+  const kwdCapture = await mcpRpc(liveStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-kwd-from-get',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: {
+        order_id: '6033',
+        parent_transaction_id: kwdOut.authorization_transaction_id,
+        amount: kwdOut.capturable_amount,
+        currency: kwdOut.capturable_currency,
+      },
+    },
+  });
+  assert.equal(kwdCapture.json.result.isError, false, JSON.stringify(kwdCapture.json.result));
+  assert.equal(sentCaptures.at(-1)!.amount, '499.999');
+
+  // (d) Demo mode rejects 1.999 USD (and 0.5 JPY) with INVALID_ARGUMENTS instead of silently rounding to "2.00"
+  const demoStarted = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_MODE: 'demo',
+  }));
+  t.after(() => demoStarted.close());
+
+  for (const badDemoArgs of [
+    { order_id: '5678904821', amount: 1.999, currency: 'USD' },
+    { order_id: '5678904821', amount: '1.999', currency: 'USD' },
+    { order_id: '5678904821', amount: 0.5, currency: 'JPY' },
+  ]) {
+    const demoBad = await mcpRpc(demoStarted.url, token, {
+      jsonrpc: '2.0',
+      id: `demo-bad-${String(badDemoArgs.amount)}-${badDemoArgs.currency}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: badDemoArgs },
+    });
+    assert.equal(demoBad.json.result.isError, true, JSON.stringify(badDemoArgs));
+    const err = JSON.parse(demoBad.json.result.content[0].text) as { code: string; message: string };
+    assert.equal(err.code, 'INVALID_ARGUMENTS', JSON.stringify(badDemoArgs));
+    assert.match(err.message, /minor-unit precision/i);
+  }
+
+  const demoValidKwd = await mcpRpc(demoStarted.url, token, {
+    jsonrpc: '2.0',
+    id: 'demo-valid-kwd',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5678904821', amount: '499.999', currency: 'KWD' } },
+  });
+  assert.equal(demoValidKwd.json.result.isError, false, JSON.stringify(demoValidKwd.json.result));
+  assert.equal(demoValidKwd.json.result.structuredContent.amount, '499.999');
 });

@@ -263,7 +263,10 @@ async function executeStandaloneFlowAgainstMcp(
   filename: string,
   baseUrl: string,
   triggerPayload: Record<string, unknown>,
-  options: { readonly approvalDecision?: 'approved' | 'rejected' | 'expired' } = {},
+  options: {
+    readonly approvalDecision?: 'approved' | 'rejected' | 'expired';
+    readonly onWait?: (durationSec: number, nodeId: string) => void;
+  } = {},
 ): Promise<FlowExecutionResult> {
   const raw = STANDALONE_FLOW_JSON[filename];
   assert.ok(raw, `Unknown standalone workflow file: ${filename}`);
@@ -323,8 +326,10 @@ async function executeStandaloneFlowAgainstMcp(
         }
         steps[node.id] = { output: { port: outPort } };
       } else if (node.type === 'wait') {
-        waitedSec.push(Number(node.durationSec ?? 0));
-        steps[node.id] = { output: { waitedSec: Number(node.durationSec ?? 0) } };
+        const durationSec = Number(node.durationSec ?? 0);
+        waitedSec.push(durationSec);
+        options.onWait?.(durationSec, node.id);
+        steps[node.id] = { output: { waitedSec: durationSec } };
       } else if (node.type === 'noop') {
         steps[node.id] = { output: { ok: true } };
       } else if (node.type === 'stop_and_error') {
@@ -1921,6 +1926,86 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   );
   assert.equal(holdFlow.ok, true, JSON.stringify(holdFlow));
   assert.equal(h.state.orders.get('5003')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+
+  // Workflow-driven E2E (a2): delayed Shopify fulfillment routing — starts with [] FOs, waits 60s, routes open FO during wait, then holds it
+  h.state.orders.set('5055', {
+    id: 'gid://shopify/Order/5055',
+    name: '#5055',
+    email: 'delayed-routing@merchant.test',
+    amount: '785.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: [],
+  });
+  const delayedHoldFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-value-hold-slack.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_delayed_5055',
+      verified: true,
+      payload: { id: 5055, admin_graphql_api_id: 'gid://shopify/Order/5055', name: '#5055' },
+    },
+    {
+      approvalDecision: 'approved',
+      onWait: (durationSec, nodeId) => {
+        if (nodeId === 'wait_for_fulfillment_routing') {
+          assert.equal(durationSec, 60);
+          h.state.orders.get('5055')!.fulfillmentOrders.push({
+            id: 'gid://shopify/FulfillmentOrder/95055',
+            status: 'OPEN',
+          });
+        }
+      },
+    },
+  );
+  assert.equal(delayedHoldFlow.ok, true, JSON.stringify(delayedHoldFlow));
+  assert.deepEqual(delayedHoldFlow.waitedSec, [60]);
+  assert.equal(delayedHoldFlow.executedNodes.includes('refresh_order_routing'), true);
+  assert.equal(delayedHoldFlow.executedNodes.includes('alert_unrouted_high_value_order'), false);
+  assert.equal(h.state.orders.get('5055')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+
+  // Workflow-driven E2E (a3): still unrouted after 60s recheck -> escalates to #ops-orders Slack instead of silently exiting via noop
+  h.state.orders.set('5056', {
+    id: 'gid://shopify/Order/5056',
+    name: '#5056',
+    email: 'still-unrouted@merchant.test',
+    amount: '785.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: [],
+  });
+  const slackCountBeforeUnrouted = h.state.slackMessages.length;
+  const unroutedHoldFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-value-hold-slack.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_unrouted_5056',
+      verified: true,
+      payload: { id: 5056, admin_graphql_api_id: 'gid://shopify/Order/5056', name: '#5056' },
+    },
+  );
+  assert.equal(unroutedHoldFlow.ok, true, JSON.stringify(unroutedHoldFlow));
+  assert.deepEqual(unroutedHoldFlow.waitedSec, [60]);
+  assert.equal(unroutedHoldFlow.executedNodes.at(-1), 'alert_unrouted_high_value_order');
+  assert.equal(h.state.slackMessages.length, slackCountBeforeUnrouted + 1);
+  assert.equal(h.state.slackMessages.at(-1)!.channel, '#ops-orders');
+  assert.match(h.state.slackMessages.at(-1)!.text, /#5056/);
 
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json
   // First rejected -> tags capture-review-declined with zero capture; then approved -> captures payment + tags payment-captured-approved

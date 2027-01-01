@@ -1237,6 +1237,11 @@ test('loop_returns_approve_return fails closed with UPSTREAM_ERROR on HTTP 200 r
     ret_null: null,
     ret_array: ['ok'],
     ret_state_open: { id: 'ret_state_open', state: 'open' },
+    ret_contradictory_return: { status: 'ok', return: { state: 'rejected' } },
+    ret_contradictory_data: { status: 'ok', data: { state: 'failed' } },
+    ret_contradictory_flag: { status: 'ok', return: { approved: false } },
+    ret_contradictory_open: { status: 'ok', return: { state: 'open' } },
+    ret_bare_true: true,
     ret_ok_approved: { id: 'ret_ok_approved', state: 'approved' },
     ret_ok_closed: { id: 'ret_ok_closed', state: 'closed' },
     ret_ok_processing: { id: 'ret_ok_processing', state: 'processing' },
@@ -1294,6 +1299,10 @@ test('loop_returns_approve_return fails closed with UPSTREAM_ERROR on HTTP 200 r
     'ret_null',
     'ret_array',
     'ret_state_open',
+    'ret_contradictory_return',
+    'ret_contradictory_data',
+    'ret_contradictory_flag',
+    'ret_contradictory_open',
   ];
   for (const returnId of refusalIds) {
     const res = await mcpRpc(started.url, token, {
@@ -1315,6 +1324,7 @@ test('loop_returns_approve_return fails closed with UPSTREAM_ERROR on HTTP 200 r
 
   // Accepted approval responses succeed cleanly with honest optional status matching outputSchema
   const acceptedCases: Array<[string, Record<string, unknown>]> = [
+    ['ret_bare_true', { return_id: 'ret_bare_true', approved: true, status: 'requested' }],
     ['ret_ok_approved', { return_id: 'ret_ok_approved', approved: true, status: 'approved' }],
     ['ret_ok_closed', { return_id: 'ret_ok_closed', approved: true, status: 'closed' }],
     ['ret_ok_processing', { return_id: 'ret_ok_processing', approved: true, status: 'processing' }],
@@ -1393,6 +1403,83 @@ test('recharge_skip_charge serializes 64-bit integer subscription_id losslessly 
   });
   assert.equal(leadingZeroRes.json.result.isError, false, JSON.stringify(leadingZeroRes.json.result));
   assert.equal(rawBodies[2], '{"purchase_item_ids":["00123"]}');
+});
+
+test('recharge_skip_charge fails closed with UPSTREAM_ERROR on empty, refused, or error HTTP 200 bodies', async (t) => {
+  const responsesByChargeId: Record<string, unknown> = {
+    chg_empty: {},
+    chg_null: null,
+    chg_false: false,
+    chg_success_false: { success: false, message: 'Unable to skip charge' },
+    chg_skipped_false: { skipped: false },
+    chg_errors: { errors: 'Charge is already processed' },
+    chg_nested_error: { charge: { id: 7, status: 'error' } },
+    chg_nested_failed: { charge: { id: 8, status: 'failed' } },
+    chg_nested_declined: { charge: { id: 9, status: 'declined' } },
+    chg_empty_charge: { charge: {} },
+    chg_unrecognized: { foo: 'bar' },
+    chg_ok_skipped: { charge: { id: 77, status: 'skipped' } },
+    chg_ok_queued: { charge: { id: 78, status: 'queued' } },
+  };
+
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    const match = /^\/charges\/([^/]+)\/skip$/.exec(parsed.pathname);
+    assert.ok(match, `unexpected Recharge URL: ${call.url}`);
+    const chargeId = decodeURIComponent(match[1]!);
+    assert.ok(Object.prototype.hasOwnProperty.call(responsesByChargeId, chargeId), `unexpected charge_id: ${chargeId}`);
+    return { status: 200, body: responsesByChargeId[chargeId] };
+  });
+
+  const token = 'recharge-skip-validation-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    RECHARGE_API_TOKEN: 'rc_skip_val_test',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  for (const chargeId of [
+    'chg_empty',
+    'chg_null',
+    'chg_false',
+    'chg_success_false',
+    'chg_skipped_false',
+    'chg_errors',
+    'chg_nested_error',
+    'chg_nested_failed',
+    'chg_nested_declined',
+    'chg_empty_charge',
+    'chg_unrecognized',
+  ]) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `rc-refuse-${chargeId}`,
+      method: 'tools/call',
+      params: { name: 'recharge_skip_charge', arguments: { charge_id: chargeId, subscription_id: '456' } },
+    });
+    assert.equal(res.status, 200, chargeId);
+    assert.equal(res.json.result.isError, true, `expected UPSTREAM_ERROR for ${chargeId}`);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'UPSTREAM_ERROR', chargeId);
+    assert.equal(err.provider, 'recharge', chargeId);
+  }
+
+  for (const [chargeId, expectedId] of [
+    ['chg_ok_skipped', '77'],
+    ['chg_ok_queued', '78'],
+  ] as const) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `rc-ok-${chargeId}`,
+      method: 'tools/call',
+      params: { name: 'recharge_skip_charge', arguments: { charge_id: chargeId, subscription_id: '456' } },
+    });
+    assert.equal(res.json.result.isError, false, `${chargeId}: ${JSON.stringify(res.json.result)}`);
+    assert.deepEqual(res.json.result.structuredContent, { charge_id: expectedId, skipped: true }, chargeId);
+  }
 });
 
 test('gorgias_create_ticket sends messages[0].sender.email and fails closed with UPSTREAM_ERROR when response omits ticket id', async (t) => {

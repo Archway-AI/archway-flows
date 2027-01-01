@@ -19,7 +19,7 @@ Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotati
 | **Zendesk** | 5 (`zendesk_*`) | `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL`, `ZENDESK_API_TOKEN` | `ZENDESK_API_BASE_URL` |
 | **Stripe** | 4 (`stripe_*`) | `STRIPE_SECRET_KEY` | `STRIPE_API_BASE_URL` (default `https://api.stripe.com`) |
 | **Gorgias** | 4 (`gorgias_*`) | `GORGIAS_DOMAIN`, `GORGIAS_EMAIL`, `GORGIAS_API_KEY` | `GORGIAS_API_BASE_URL` |
-| **Klaviyo** | 3 (`klaviyo_*`) | `KLAVIYO_API_KEY` | `KLAVIYO_API_REVISION` (default `2024-10-15`), `KLAVIYO_API_BASE_URL` |
+| **Klaviyo** | 3 (`klaviyo_*`) | `KLAVIYO_API_KEY` | `KLAVIYO_API_REVISION` (default `2026-07-15`), `KLAVIYO_API_BASE_URL` |
 | **Slack** | 2 (`slack_*`) | `SLACK_BOT_TOKEN` | `SLACK_API_BASE_URL` (default `https://slack.com/api`) |
 | **Resend** | 2 (`resend_*`) | `RESEND_API_KEY` | `RESEND_API_BASE_URL` (default `https://api.resend.com`) |
 | **Google Sheets** | 2 (`google_sheets_read_range`, `google_sheets_append_row`) | `GOOGLE_SHEETS_ACCESS_TOKEN` | `GOOGLE_SHEETS_API_BASE_URL` (default `https://sheets.googleapis.com`) |

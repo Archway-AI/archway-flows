@@ -55,7 +55,7 @@ const HOLDABLE_FULFILLMENT_ORDER_STATUSES = new Set(['open', 'in_progress', 'sch
 const SHOPIFY_TRANSACTIONS_PAGE_LIMIT = 250;
 const SHOPIFY_TRANSACTIONS_UNVERIFIED_BOUNDARY = 20;
 
-function getIsoCurrencyDecimals(currency?: string): number {
+export function getIsoCurrencyDecimals(currency?: string): number {
   const code = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
   if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
   if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
@@ -96,7 +96,7 @@ function normalizeDecimalToExactString(raw: unknown, allowNegative = false): str
   return undefined;
 }
 
-function parsePositiveAmountString(
+export function parsePositiveAmountString(
   raw: unknown,
   field: string,
   currency?: string,
@@ -144,21 +144,22 @@ function parsePositiveAmountString(
 
 function formatExactMoney(raw: unknown, currency?: string): string {
   const decimals = getIsoCurrencyDecimals(currency);
-  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) {
-    return raw.trim();
-  }
   const normalized = normalizeDecimalToExactString(raw, true);
   if (normalized) {
     const neg = normalized.startsWith('-');
     const unsigned = neg ? normalized.slice(1) : normalized;
     const [rawInt = '0', rawFrac = ''] = unsigned.split('.');
     const intPart = BigInt(rawInt).toString();
-    const prefix = neg && BigInt(`${intPart}${rawFrac}`) > 0n ? '-' : '';
-    if (decimals === 0) {
-      return rawFrac.length > 0 ? `${prefix}${intPart}.${rawFrac}` : `${prefix}${intPart}`;
+    let fracPart = rawFrac;
+    if (fracPart.length > decimals && /^0+$/.test(fracPart.slice(decimals))) {
+      fracPart = fracPart.slice(0, decimals);
     }
-    const fracPart = rawFrac.length < decimals ? rawFrac.padEnd(decimals, '0') : rawFrac;
-    return `${prefix}${intPart}.${fracPart}`;
+    const prefix = neg && BigInt(`${intPart}${fracPart}`) > 0n ? '-' : '';
+    if (decimals === 0) {
+      return fracPart.length > 0 ? `${prefix}${intPart}.${fracPart}` : `${prefix}${intPart}`;
+    }
+    const paddedFrac = fracPart.length < decimals ? fracPart.padEnd(decimals, '0') : fracPart;
+    return `${prefix}${intPart}.${paddedFrac}`;
   }
   return decimals === 0 ? '0' : `0.${'0'.repeat(decimals)}`;
 }
@@ -271,6 +272,12 @@ function isPendingCapture(tx: Record<string, unknown>): boolean {
   const kind = String(tx.kind ?? '').trim().toUpperCase();
   const status = String(tx.status ?? '').trim().toUpperCase();
   return kind === 'CAPTURE' && (status === 'PENDING' || status === 'AWAITING_RESPONSE');
+}
+
+function isPriorCaptureOrVoid(tx: Record<string, unknown>): boolean {
+  const kind = String(tx.kind ?? '').trim().toUpperCase();
+  const status = String(tx.status ?? '').trim().toUpperCase();
+  return (kind === 'CAPTURE' || kind === 'VOID') && status !== 'FAILURE' && status !== 'ERROR';
 }
 
 function parseDecimalToScaledBigInt(raw: unknown): { readonly scaled: bigint; readonly scale: number } | undefined {
@@ -444,19 +451,16 @@ function stripGid(rawId: string): string {
 }
 
 function moneyAmountToCents(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.round(raw * 100);
-  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) {
-    return Math.round(Number(raw.trim()) * 100);
-  }
-  return 0;
-}
-
-function formatDecimalMoney(raw: unknown, fallbackCents: number): string {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw.toFixed(2);
-  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) {
-    return Number(raw.trim()).toFixed(2);
-  }
-  return (fallbackCents / 100).toFixed(2);
+  const normalized = normalizeDecimalToExactString(raw, true);
+  if (!normalized) return 0;
+  const neg = normalized.startsWith('-');
+  const unsigned = neg ? normalized.slice(1) : normalized;
+  const [rawInt = '0', rawFrac = ''] = unsigned.split('.');
+  const centsFrac = rawFrac.slice(0, 2).padEnd(2, '0');
+  const magnitude = BigInt(`${BigInt(rawInt).toString()}${centsFrac}`);
+  const signed = neg ? -magnitude : magnitude;
+  const num = Number(signed);
+  return Number.isSafeInteger(num) ? num : 0;
 }
 
 function normalizeFulfillmentStatus(raw: unknown): string {
@@ -816,7 +820,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         {};
       const currency = String(shopMoney.currencyCode ?? 'USD').trim().toUpperCase() || 'USD';
       const totalCents = moneyAmountToCents(shopMoney.amount);
-      const totalPrice = formatDecimalMoney(shopMoney.amount, totalCents);
+      const totalPrice = formatExactMoney(shopMoney.amount, currency);
 
       const rawPresentmentMoney =
         selectPresentmentMoneyFromBag(currentPriceSet) ??
@@ -831,6 +835,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         : extractConnectionNodes(order.transactions);
       const txHistoryIncomplete = isTransactionHistoryIncomplete(order, rawTxs);
       const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+      const priorCapturesOrVoids = rawTxs.filter(isPriorCaptureOrVoid);
       const hasPendingCapture = rawTxs.some(isPendingCapture);
       const orderCapturableMoney =
         selectPresentmentMoneyFromBag(order.totalCapturableSet) ??
@@ -843,12 +848,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       let capturableCurrency: string | null = null;
       if (!txHistoryIncomplete && successfulAuths.length === 1 && !hasPendingCapture && !orderHasNoCapturableBalance) {
         const authTx = successfulAuths[0]!;
+        const canFallbackToOriginalAuthAmount =
+          authTx.totalUnsettledSet === undefined && priorCapturesOrVoids.length === 0;
         const authMoney =
           selectPresentmentMoneyFromBag(authTx.totalUnsettledSet) ??
           selectPresentmentMoneyFromBag(order.totalUnsettledSet) ??
-          selectPresentmentMoneyFromBag(authTx.amountSet);
-        let chosenAmount = authMoney?.amount ?? orderCapturableMoney?.amount;
-        let chosenCurrency = authMoney?.currencyCode ?? orderCapturableMoney?.currencyCode;
+          (canFallbackToOriginalAuthAmount ? selectPresentmentMoneyFromBag(authTx.amountSet) : undefined);
+        const allowOrderOnlyFallback = authTx.totalUnsettledSet !== null && priorCapturesOrVoids.length === 0;
+        let chosenAmount = authMoney?.amount ?? (allowOrderOnlyFallback ? orderCapturableMoney?.amount : undefined);
+        let chosenCurrency = authMoney?.currencyCode ?? (allowOrderOnlyFallback ? orderCapturableMoney?.currencyCode : undefined);
         if (
           authMoney &&
           orderCapturableMoney &&
@@ -1260,8 +1268,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const ordersCount = Number(customer.numberOfOrders ?? 0);
       const amountSpent = isObject(customer.amountSpent) ? customer.amountSpent : {};
       const rawSpentAmount = amountSpent.amount ?? customer.totalSpent ?? '0.00';
-      const totalSpent = formatDecimalMoney(rawSpentAmount, moneyAmountToCents(rawSpentAmount));
       const currency = String(amountSpent.currencyCode ?? 'USD').trim() || 'USD';
+      const totalSpent = formatExactMoney(rawSpentAmount, currency);
       const consentObj = isObject(customer.emailMarketingConsent) ? customer.emailMarketingConsent : undefined;
       const emailMarketingConsent = consentObj && typeof consentObj.marketingState === 'string' && consentObj.marketingState.trim()
         ? consentObj.marketingState.trim().toLowerCase()
@@ -1461,13 +1469,14 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           const shopMoney = isObject(node.currentTotalPriceSet) && isObject(node.currentTotalPriceSet.shopMoney)
             ? node.currentTotalPriceSet.shopMoney
             : {};
+          const currency = String(shopMoney.currencyCode ?? 'USD').trim().toUpperCase() || 'USD';
           const totalCents = moneyAmountToCents(shopMoney.amount);
           return {
             order_id: stripGid(String(node.id).trim()),
             order_number: String(node.name ?? stripGid(String(node.id).trim())),
             total_cents: totalCents,
-            total_price: formatDecimalMoney(shopMoney.amount, totalCents),
-            currency: String(shopMoney.currencyCode ?? 'USD').trim().toUpperCase() || 'USD',
+            total_price: formatExactMoney(shopMoney.amount, currency),
+            currency,
             fulfillment_status: normalizeFulfillmentStatus(node.displayFulfillmentStatus),
             financial_status: String(node.displayFinancialStatus ?? 'PENDING').trim().toLowerCase() || 'pending',
             tags: normalizeTagsArray(node.tags),
@@ -1554,6 +1563,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         );
       }
 
+      const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+      const priorCapturesOrVoids = rawTxs.filter(isPriorCaptureOrVoid);
+
       let selectedTx: Record<string, unknown>;
       if (parentTransactionId) {
         const requestedNumeric = stripGid(parentTransactionId);
@@ -1575,7 +1587,6 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         selectedTx = matched;
         parentTransactionId = toShopifyGid('OrderTransaction', String(matched.id).trim());
       } else {
-        const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
         if (successfulAuths.length === 0) {
           throw new CommerceMcpError(
             'SHOPIFY_AUTHORIZATION_NOT_FOUND',
@@ -1623,9 +1634,16 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       }
 
       const captureCurrency = explicitCurrency ?? knownCurrency;
+      const authUnsettledMoney = selectMoneyMatchingCurrency(selectedTx.totalUnsettledSet, captureCurrency);
+      const canFallbackToOriginalAuthAmount =
+        selectedTx.totalUnsettledSet === undefined &&
+        priorCapturesOrVoids.length === 0 &&
+        successfulAuths.length === 1;
       const authRemainingMoney =
-        selectMoneyMatchingCurrency(selectedTx.totalUnsettledSet, captureCurrency) ??
-        selectMoneyMatchingCurrency(selectedTx.amountSet, captureCurrency);
+        authUnsettledMoney ??
+        (canFallbackToOriginalAuthAmount
+          ? selectMoneyMatchingCurrency(selectedTx.amountSet, captureCurrency)
+          : undefined);
       const orderCapturableMatchingMoney =
         selectMoneyMatchingCurrency(order.totalCapturableSet, captureCurrency) ??
         orderCapturableMoney;
@@ -1641,33 +1659,32 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         );
       }
 
+      if (!authRemainingMoney || authRemainingMoney.amount === undefined || authRemainingMoney.amount === null) {
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          'shopify shopify_capture_payment: cannot verify remaining unsettled balance for selected parent authorization',
+          { provider: 'shopify' },
+        );
+      }
+
+      if ((compareDecimalAmounts(authRemainingMoney.amount, '0') ?? 0) <= 0) {
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          'shopify shopify_capture_payment: selected parent authorization has no remaining unsettled balance to capture',
+          { provider: 'shopify' },
+        );
+      }
+
       let captureAmount: string;
       if (hasExplicitAmount) {
         captureAmount = parsePositiveAmountString(args.amount, 'amount', captureCurrency ?? 'USD');
       } else {
-        const derivedMoney = authRemainingMoney ?? authTxMoney;
-        if (!derivedMoney || derivedMoney.amount === undefined || derivedMoney.amount === null) {
-          throw new CommerceMcpError(
-            'SHOPIFY_AUTHORIZATION_NOT_FOUND',
-            'shopify shopify_capture_payment: selected authorization transaction is missing amount',
-            { provider: 'shopify' },
-          );
-        }
-        if ((compareDecimalAmounts(derivedMoney.amount, '0') ?? 0) <= 0) {
-          throw new CommerceMcpError(
-            'SHOPIFY_PAYMENT_FAILED',
-            'shopify shopify_capture_payment: selected authorization has no unsettled balance to capture',
-            { provider: 'shopify' },
-          );
-        }
-        captureAmount = parsePositiveAmountString(derivedMoney.amount, 'amount', captureCurrency ?? 'USD', {
+        captureAmount = parsePositiveAmountString(authRemainingMoney.amount, 'amount', captureCurrency ?? 'USD', {
           allowTrailingZeroTrim: true,
         });
       }
 
       if (
-        authRemainingMoney !== undefined &&
-        authRemainingMoney.amount !== undefined &&
         (!authRemainingMoney.currencyCode || !captureCurrency || authRemainingMoney.currencyCode === captureCurrency) &&
         (compareDecimalAmounts(captureAmount, authRemainingMoney.amount) ?? 0) > 0
       ) {
