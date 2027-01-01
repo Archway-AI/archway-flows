@@ -548,7 +548,7 @@ test('import-shopify-flow fails closed without writing --out and rejects unsuppo
     [['import-shopify-flow', notJson], /Shopify Flow document is not valid JSON/],
     [['import-shopify-flow', empty], /contains no trigger or steps/],
     [['import-n8n', inputPath, '--timezone', 'UTC'], /--timezone is only supported by import-shopify-flow/],
-    [['import-n8n', inputPath, '--json'], /--json is only supported by verify-bundle and import-shopify-flow/],
+    [['import-n8n', inputPath, '--json'], /--json is only supported by verify-bundle, import-shopify-flow, diff, and doctor/],
   ];
   for (const [argv, pattern] of failures) {
     const captured = capture();
@@ -1293,7 +1293,7 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
     assert.equal(res.err(), '', JSON.stringify(argv));
     assert.match(res.out(), /Usage:\n  archway-flows <command> \[options\]/);
     for (const cmd of [
-      'init', 'validate', 'test', 'import-n8n', 'import-shopify-flow', 'import-openapi',
+      'init', 'validate', 'test', 'diff', 'doctor', 'import-n8n', 'import-shopify-flow', 'import-openapi',
       'verify-bundle', 'plan', 'apply', 'list', 'export', 'runs', 'replay',
       'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals',
     ]) {
@@ -1341,6 +1341,17 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   const mintHelp = capture();
   assert.equal(await runCli(['mint-token', '--help'], mintHelp.io), 0);
   assert.match(mintHelp.out(), /ARCHWAY_FLOWS_WH_/);
+
+  const diffHelp = capture();
+  assert.equal(await runCli(['diff', '--help'], diffHelp.io), 0);
+  assert.match(diffHelp.out(), /archway-flows diff <before\.flow\.json> <after\.flow\.json>/);
+  assert.match(diffHelp.out(), /--include-layout/);
+  assert.match(diffHelp.out(), /--fail-on-risk/);
+
+  const doctorHelp = capture();
+  assert.equal(await runCli(['doctor', '--help'], doctorHelp.io), 0);
+  assert.match(doctorHelp.out(), /archway-flows doctor \[--json\]/);
+  assert.match(doctorHelp.out(), /Node\.js/);
 
   const badHelp = capture();
   assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
@@ -2824,4 +2835,201 @@ test('scripts/check-doc-drift.mjs guards docs/PRODUCTION-READINESS.md Developer 
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
+});
+
+test('diff command ignores layout noise by default, supports --include-layout, flags governance risks, and exits 2 on --fail-on-risk', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const baseFlow = JSON.parse(await readFile(example, 'utf8')) as Record<string, unknown>;
+  const beforePath = join(workDir, 'before.flow.json');
+  const layoutOnlyPath = join(workDir, 'layout-only.flow.json');
+  const riskyPath = join(workDir, 'risky.flow.json');
+  const id64BeforePath = join(workDir, 'id64-before.flow.json');
+  const id64AfterPath = join(workDir, 'id64-after.flow.json');
+
+  await writeFile(beforePath, JSON.stringify(baseFlow, null, 2));
+
+  const layoutOnly = structuredClone(baseFlow) as { ui: unknown };
+  layoutOnly.ui = { positions: { on_order_created: { x: 40, y: 120 }, approve_hold: { x: 420, y: 120 } } };
+  await writeFile(layoutOnlyPath, JSON.stringify(layoutOnly, null, 2));
+
+  const layoutIgnored = capture();
+  assert.equal(await runCli(['diff', beforePath, layoutOnlyPath, '--json', '--fail-on-risk'], layoutIgnored.io), 0);
+  const layoutIgnoredOut = JSON.parse(layoutIgnored.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    metadata: { layoutChanged: boolean };
+    summary: { hasChanges: boolean; hasRiskFlags: boolean };
+  };
+  assert.equal(layoutIgnoredOut.ok, true);
+  assert.equal(layoutIgnoredOut.riskGateFailed, false);
+  assert.equal(layoutIgnoredOut.summary.hasChanges, false);
+  assert.equal(layoutIgnoredOut.summary.hasRiskFlags, false);
+  assert.equal(layoutIgnoredOut.metadata.layoutChanged, true);
+
+  const layoutIncluded = capture();
+  assert.equal(await runCli(['diff', beforePath, layoutOnlyPath, '--include-layout', '--json'], layoutIncluded.io), 0);
+  const layoutIncludedOut = JSON.parse(layoutIncluded.out()) as {
+    ok: boolean;
+    includeLayout: boolean;
+    summary: { hasChanges: boolean; hasRiskFlags: boolean };
+  };
+  assert.equal(layoutIncludedOut.ok, true);
+  assert.equal(layoutIncludedOut.includeLayout, true);
+  assert.equal(layoutIncludedOut.summary.hasChanges, true);
+  assert.equal(layoutIncludedOut.summary.hasRiskFlags, false);
+
+  const risky = structuredClone(baseFlow) as {
+    nodes: Array<Record<string, unknown>>;
+    edges: Array<{ from: string; port: string; to: string }>;
+  };
+  // Drift schemaHash pin on fetch_order_context
+  risky.nodes[1]!.schemaHash = `sha256:${'f'.repeat(64)}`;
+  // Remove approval gate approve_hold
+  risky.nodes = risky.nodes.filter(n => n.id !== 'approve_hold');
+  // Add a new external write connect_tool
+  risky.nodes.push({
+    id: 'refund_order',
+    type: 'connect_tool',
+    tool: 'shopify_refund_order',
+    schemaHash: `sha256:${'9'.repeat(64)}`,
+    sideEffects: 'non_idempotent',
+    idempotencyKey: { $expr: 'trigger.event_id' },
+    args: {},
+  });
+  risky.edges = [
+    { from: 'on_order_created', port: 'out', to: 'check_preorder_or_first' },
+    { from: 'check_preorder_or_first', port: 'true', to: 'fetch_order_context' },
+    { from: 'fetch_order_context', port: 'out', to: 'refund_order' },
+  ];
+  await writeFile(riskyPath, JSON.stringify(risky, null, 2));
+
+  // Default run exits 0 and prints human-readable report
+  const humanDiff = capture();
+  assert.equal(await runCli(['diff', beforePath, riskyPath], humanDiff.io), 0);
+  assert.equal(humanDiff.err(), '');
+  assert.match(humanDiff.out(), /Risk flags \(3\):/);
+  assert.match(humanDiff.out(), /new_external_write/);
+  assert.match(humanDiff.out(), /removed_approval_gate/);
+  assert.match(humanDiff.out(), /tool_schema_pin_changed/);
+
+  // --fail-on-risk + --json exits 2 with structured riskFlags
+  const riskJson = capture();
+  assert.equal(await runCli(['diff', beforePath, riskyPath, '--fail-on-risk', '--json'], riskJson.io), 2);
+  const riskPayload = JSON.parse(riskJson.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    riskFlags: Array<{ kind: string; target: string }>;
+    summary: { hasChanges: boolean; hasRiskFlags: boolean; riskCount: number };
+  };
+  assert.equal(riskPayload.ok, false);
+  assert.equal(riskPayload.riskGateFailed, true);
+  assert.equal(riskPayload.summary.hasChanges, true);
+  assert.equal(riskPayload.summary.hasRiskFlags, true);
+  assert.equal(riskPayload.summary.riskCount, 3);
+  assert.deepEqual(
+    riskPayload.riskFlags.map(f => f.kind).sort(),
+    ['new_external_write', 'removed_approval_gate', 'tool_schema_pin_changed'],
+  );
+
+  // --fail-on-risk human mode exits 2 and reports gate failure on stderr
+  const riskHuman = capture();
+  assert.equal(await runCli(['diff', beforePath, riskyPath, '--fail-on-risk'], riskHuman.io), 2);
+  assert.match(riskHuman.err(), /Risk gate failed: 3 risk flag\(s\) detected/);
+
+  // Lossless 64-bit integer IDs distinguish 9007199254740993 from 9007199254740994
+  await writeFile(
+    id64BeforePath,
+    '{"schema":"archway.flows.definition.v1","slug":"id64","title":"ID64","tenant":{"connectProfileSlug":"store-primary"},"trigger":{"id":"start","type":"manual"},"nodes":[{"id":"n","type":"noop","value":9007199254740993}],"edges":[{"from":"start","port":"out","to":"n"}]}',
+  );
+  await writeFile(
+    id64AfterPath,
+    '{"schema":"archway.flows.definition.v1","slug":"id64","title":"ID64","tenant":{"connectProfileSlug":"store-primary"},"trigger":{"id":"start","type":"manual"},"nodes":[{"id":"n","type":"noop","value":9007199254740994}],"edges":[{"from":"start","port":"out","to":"n"}]}',
+  );
+  const id64Diff = capture();
+  assert.equal(await runCli(['diff', id64BeforePath, id64AfterPath, '--json'], id64Diff.io), 0);
+  const id64Payload = JSON.parse(id64Diff.out()) as {
+    summary: { hasChanges: boolean; modifiedNodes: number };
+    nodes: { modified: Array<{ id: string; changedFields: Array<{ field: string; before: string; after: string }> }> };
+  };
+  assert.equal(id64Payload.summary.hasChanges, true);
+  assert.equal(id64Payload.summary.modifiedNodes, 1);
+  assert.equal(id64Payload.nodes.modified[0]?.changedFields[0]?.before, '9007199254740993');
+  assert.equal(id64Payload.nodes.modified[0]?.changedFields[0]?.after, '9007199254740994');
+
+  // Error handling for missing args and unsupported flags
+  for (const [argv, pattern] of [
+    [['diff', beforePath], /diff requires two flow JSON file paths/],
+    [['diff', beforePath, riskyPath, layoutOnlyPath], /Unexpected positional argument/],
+    [['validate', beforePath, '--fail-on-risk'], /--include-layout and --fail-on-risk are only supported by diff/],
+    [['validate', beforePath, '--include-layout'], /--include-layout and --fail-on-risk are only supported by diff/],
+  ] as Array<[string[], RegExp]>) {
+    const failed = capture();
+    assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
+    assert.match(JSON.parse(failed.err()).error, pattern);
+  }
+});
+
+test('doctor command reports local readiness cleanly in human and JSON modes', async () => {
+  const human = capture();
+  assert.equal(await runCli(['doctor'], human.io), 0);
+  assert.equal(human.err(), '');
+  assert.match(human.out(), /Archway Flows Doctor/);
+  assert.match(human.out(), /Required \(local authoring & CLI\):/);
+  assert.match(human.out(), /Optional \(Rust WASM parity & self-hosted builds\):/);
+  assert.match(human.out(), /✓ Node\.js runtime:/);
+  assert.match(human.out(), /✓ @archwayai\/flows-config:/);
+  assert.match(human.out(), /Status: READY for local authoring and CLI workflows/);
+
+  const asJson = capture();
+  assert.equal(await runCli(['doctor', '--json'], asJson.io), 0);
+  assert.equal(asJson.err(), '');
+  const report = JSON.parse(asJson.out()) as {
+    ok: boolean;
+    durationMs: number;
+    readyForLocalAuthoring: boolean;
+    node: { ok: boolean; required: boolean; major: number; version: string };
+    config: { ok: boolean; required: boolean; validatorOk: boolean; exprCacheOk: boolean; simulatorOk: boolean; cache: { maxSize: number } };
+    wasm: { available: boolean; required: boolean; probeValid: boolean | null; probeUs: number | null };
+    tooling: Record<'docker' | 'temporal' | 'cargo' | 'flows-worker', { available: boolean; required: boolean; path: string | null; purpose: string }>;
+  };
+  assert.equal(report.ok, true);
+  assert.equal(report.readyForLocalAuthoring, true);
+  assert.equal(typeof report.durationMs, 'number');
+  assert.equal(report.node.ok, true);
+  assert.equal(report.node.required, true);
+  assert.ok(report.node.major >= 22);
+  assert.equal(report.config.ok, true);
+  assert.equal(report.config.required, true);
+  assert.equal(report.config.validatorOk, true);
+  assert.equal(report.config.exprCacheOk, true);
+  assert.equal(report.config.simulatorOk, true);
+  assert.equal(report.config.cache.maxSize, 1024);
+  assert.equal(report.wasm.required, false);
+  if (report.wasm.available) {
+    assert.equal(report.wasm.probeValid, true);
+    assert.equal(typeof report.wasm.probeUs, 'number');
+  } else {
+    assert.equal(report.wasm.probeValid, null);
+    assert.equal(report.wasm.probeUs, null);
+  }
+  for (const tool of ['docker', 'temporal', 'cargo', 'flows-worker'] as const) {
+    assert.equal(typeof report.tooling[tool].available, 'boolean');
+    assert.equal(report.tooling[tool].required, false);
+    assert.equal(typeof report.tooling[tool].purpose, 'string');
+  }
+
+  // Empty PATH still exits 0 because tooling is optional
+  const emptyPath = capture();
+  emptyPath.io.env = { PATH: '' };
+  assert.equal(await runCli(['doctor', '--json'], emptyPath.io), 0);
+  const emptyPathReport = JSON.parse(emptyPath.out()) as { ok: boolean; tooling: { docker: { available: boolean } } };
+  assert.equal(emptyPathReport.ok, true);
+  assert.equal(emptyPathReport.tooling.docker.available, false);
+
+  // Rejects unexpected positional argument
+  const badArg = capture();
+  assert.equal(await runCli(['doctor', 'extra'], badArg.io), 1);
+  assert.match(JSON.parse(badArg.err()).error, /Unexpected positional argument/);
 });

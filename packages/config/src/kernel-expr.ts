@@ -83,12 +83,12 @@ const KERNEL_CALL_ARITY: Readonly<Record<KernelCallFn, readonly [min: number, ma
 };
 
 export type KernelExprTerm =
-  | { kind: 'literal'; value: unknown; rawNumber?: string }
-  | { kind: 'path'; segments: string[] }
-  | { kind: 'concat'; args: KernelExprTerm[] }
-  | { kind: 'coalesce'; args: KernelExprTerm[] }
-  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm }
-  | { kind: 'call'; fn: KernelCallFn; args: KernelExprTerm[] };
+  | { readonly kind: 'literal'; readonly value: unknown; readonly rawNumber?: string }
+  | { readonly kind: 'path'; readonly segments: readonly string[] }
+  | { readonly kind: 'concat'; readonly args: readonly KernelExprTerm[] }
+  | { readonly kind: 'coalesce'; readonly args: readonly KernelExprTerm[] }
+  | { readonly kind: 'unary'; readonly fn: UnaryFn; readonly arg: KernelExprTerm }
+  | { readonly kind: 'call'; readonly fn: KernelCallFn; readonly args: readonly KernelExprTerm[] };
 
 type Term = KernelExprTerm;
 
@@ -102,6 +102,74 @@ export interface ParsedKernelExpr {
   readonly root: Term;
   readonly paths: readonly (readonly string[])[];
   readonly stepRefs: readonly KernelStepRef[];
+}
+
+export const MAX_EXPR_CACHE_ENTRIES = 1024;
+
+export interface KernelExprCacheStats {
+  readonly size: number;
+  readonly maxSize: number;
+  readonly hits: number;
+  readonly misses: number;
+}
+
+const exprParseCache = new Map<string, ParsedKernelExpr>();
+let exprCacheHits = 0;
+let exprCacheMisses = 0;
+
+export function getKernelExprCacheStats(): KernelExprCacheStats {
+  return {
+    size: exprParseCache.size,
+    maxSize: MAX_EXPR_CACHE_ENTRIES,
+    hits: exprCacheHits,
+    misses: exprCacheMisses,
+  };
+}
+
+export function clearKernelExprCache(): void {
+  exprParseCache.clear();
+  exprCacheHits = 0;
+  exprCacheMisses = 0;
+}
+
+function freezeKernelTerm(term: KernelExprTerm): KernelExprTerm {
+  switch (term.kind) {
+    case 'literal':
+      return Object.freeze(term);
+    case 'path':
+      Object.freeze(term.segments);
+      return Object.freeze(term);
+    case 'concat':
+    case 'coalesce':
+    case 'call':
+      for (const arg of term.args) freezeKernelTerm(arg);
+      Object.freeze(term.args);
+      return Object.freeze(term);
+    case 'unary':
+      freezeKernelTerm(term.arg);
+      return Object.freeze(term);
+  }
+}
+
+function freezeParsedKernelExpr(parsed: ParsedKernelExpr): ParsedKernelExpr {
+  freezeKernelTerm(parsed.root);
+  for (const path of parsed.paths) Object.freeze(path);
+  Object.freeze(parsed.paths);
+  for (const ref of parsed.stepRefs) Object.freeze(ref);
+  Object.freeze(parsed.stepRefs);
+  return Object.freeze(parsed);
+}
+
+const TEXT_ENCODER = new TextEncoder();
+const MAX_SAFE_UTF16_LEN_FOR_CANONICAL_BYTES = Math.floor(KERNEL_CANONICAL_MAX_BYTES / 3);
+
+function utf8ByteLength(text: string): number {
+  return TEXT_ENCODER.encode(text).byteLength;
+}
+
+function exceedsCanonicalByteLimit(text: string): boolean {
+  if (text.length <= MAX_SAFE_UTF16_LEN_FOR_CANONICAL_BYTES) return false;
+  return utf8ByteLength(text) > KERNEL_CANONICAL_MAX_BYTES;
 }
 
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -124,9 +192,19 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 
 export function parseKernelExpr(input: string): ParsedKernelExpr {
   if (typeof input !== 'string') throw new Error('invalid expression: expected string');
-  let charCount = 0;
-  for (const _ch of input) {
-    if (++charCount > KERNEL_MAX_EXPR_LEN) throw new Error('expression exceeds the length limit');
+  const cached = exprParseCache.get(input);
+  if (cached !== undefined) {
+    exprCacheHits += 1;
+    exprParseCache.delete(input);
+    exprParseCache.set(input, cached);
+    return cached;
+  }
+  exprCacheMisses += 1;
+  if (input.length > KERNEL_MAX_EXPR_LEN) {
+    let charCount = 0;
+    for (const _ch of input) {
+      if (++charCount > KERNEL_MAX_EXPR_LEN) throw new Error('expression exceeds the length limit');
+    }
   }
 
   let rest = input;
@@ -297,7 +375,13 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
     }
   };
   collectStepRefs(root, false);
-  return { root, paths, stepRefs };
+  const parsed = freezeParsedKernelExpr({ root, paths, stepRefs });
+  if (exprParseCache.size >= MAX_EXPR_CACHE_ENTRIES) {
+    const oldestKey = exprParseCache.keys().next().value;
+    if (oldestKey !== undefined) exprParseCache.delete(oldestKey);
+  }
+  exprParseCache.set(input, parsed);
+  return parsed;
 }
 
 function kernelLookup(context: unknown, segments: readonly string[]): unknown {
@@ -332,7 +416,7 @@ function assertCanonicalSafeNumbers(value: unknown, depth = 0): void {
 function kernelStringify(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') {
-    if (new TextEncoder().encode(value).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+    if (exceedsCanonicalByteLimit(value)) {
       throw new Error('expression exceeds the string output limit');
     }
     return value;
@@ -344,7 +428,7 @@ function kernelStringify(value: unknown): string {
   }
   assertCanonicalSafeNumbers(value);
   const encoded = canonicalizeJson(value);
-  if (new TextEncoder().encode(encoded).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+  if (exceedsCanonicalByteLimit(encoded)) {
     throw new Error('expression exceeds the string output limit');
   }
   return encoded;
@@ -408,11 +492,21 @@ function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
     case 'concat': {
       let out = '';
       let outBytes = 0;
-      const encoder = new TextEncoder();
+      let exactTracking = false;
       for (const arg of term.args) {
         const res = evalTermRaw(arg, ctx);
         const piece = res.rawInt !== undefined ? res.rawInt : kernelStringify(res.value);
-        const pieceBytes = encoder.encode(piece).byteLength;
+        if (!exactTracking) {
+          const upper = outBytes + piece.length * 3;
+          if (upper <= KERNEL_CANONICAL_MAX_BYTES) {
+            out += piece;
+            outBytes = upper;
+            continue;
+          }
+          exactTracking = true;
+          outBytes = utf8ByteLength(out);
+        }
+        const pieceBytes = utf8ByteLength(piece);
         if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) {
           throw new Error('expression exceeds the string output limit');
         }
@@ -463,7 +557,7 @@ function requireSafeIntArg(res: RawEvalResult, fn: string): number {
 }
 
 function assertBoundedString(text: string): string {
-  if (new TextEncoder().encode(text).byteLength > KERNEL_CANONICAL_MAX_BYTES) {
+  if (exceedsCanonicalByteLimit(text)) {
     throw new Error('expression exceeds the string output limit');
   }
   return text;
@@ -490,13 +584,25 @@ function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unkno
       if (!Array.isArray(arr) || typeof sep !== 'string') {
         throw new Error('invalid argument: join requires an array and a string separator');
       }
-      const encoder = new TextEncoder();
-      const sepBytes = encoder.encode(sep).byteLength;
       let out = '';
       let outBytes = 0;
+      let exactTracking = false;
+      let sepBytes = -1;
       for (let i = 0; i < arr.length; i++) {
         const piece = kernelStringify(arr[i]);
-        const pieceBytes = encoder.encode(piece).byteLength;
+        if (!exactTracking) {
+          const upper = outBytes + (piece.length + (i > 0 ? sep.length : 0)) * 3;
+          if (upper <= KERNEL_CANONICAL_MAX_BYTES) {
+            out += i > 0 ? sep + piece : piece;
+            outBytes = upper;
+            continue;
+          }
+          exactTracking = true;
+          outBytes = utf8ByteLength(out);
+          sepBytes = utf8ByteLength(sep);
+        }
+        if (sepBytes < 0) sepBytes = utf8ByteLength(sep);
+        const pieceBytes = utf8ByteLength(piece);
         const delta = pieceBytes + (i > 0 ? sepBytes : 0);
         if (delta > KERNEL_CANONICAL_MAX_BYTES - outBytes) {
           throw new Error('expression exceeds the string output limit');
@@ -515,9 +621,8 @@ function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unkno
       }
       if (search === '') {
         const chars = [...s];
-        const encoder = new TextEncoder();
-        const repBytes = encoder.encode(replacement).byteLength;
-        const estBytes = encoder.encode(s).byteLength + (chars.length + 1) * repBytes;
+        const repBytes = utf8ByteLength(replacement);
+        const estBytes = utf8ByteLength(s) + (chars.length + 1) * repBytes;
         if (estBytes > KERNEL_CANONICAL_MAX_BYTES) throw new Error('expression exceeds the string output limit');
         return replacement + chars.join(replacement) + replacement;
       }
@@ -838,7 +943,7 @@ function evalTermRuntimeIdentity(
     case 'concat': {
       let out = '';
       let outBytes = 0;
-      const encoder = new TextEncoder();
+      let exactTracking = false;
       let hasDynamic = false;
       let allDynamicResolved = true;
       let hasLocalLoop = false;
@@ -852,10 +957,25 @@ function evalTermRuntimeIdentity(
         } catch {
           return null;
         }
-        const pieceBytes = encoder.encode(piece).byteLength;
-        if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) return null;
-        out += piece;
-        outBytes += pieceBytes;
+        if (!exactTracking) {
+          const upper = outBytes + piece.length * 3;
+          if (upper <= KERNEL_CANONICAL_MAX_BYTES) {
+            out += piece;
+            outBytes = upper;
+          } else {
+            exactTracking = true;
+            outBytes = utf8ByteLength(out);
+            const pieceBytes = utf8ByteLength(piece);
+            if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) return null;
+            out += piece;
+            outBytes += pieceBytes;
+          }
+        } else {
+          const pieceBytes = utf8ByteLength(piece);
+          if (pieceBytes > KERNEL_CANONICAL_MAX_BYTES - outBytes) return null;
+          out += piece;
+          outBytes += pieceBytes;
+        }
         hasDynamic = hasDynamic || part.hasDynamic;
         allDynamicResolved = allDynamicResolved && part.allDynamicResolved;
         hasLocalLoop = hasLocalLoop || part.hasLocalLoop;

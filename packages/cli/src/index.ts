@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { readFile, stat, writeFile } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
+import { access, readFile, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, realpathSync } from 'node:fs';
 import * as nodeModule from 'node:module';
-import { resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, diffFlowDefinitions, evaluateKernelExpr, getKernelExprCacheStats, importN8nWorkflow, importShopifyFlow, MAX_EXPR_CACHE_ENTRIES, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
@@ -22,6 +22,7 @@ export interface CliIo {
 
 type Options = {
   path?: string;
+  secondPath?: string;
   api?: string;
   token?: string;
   out?: string;
@@ -56,6 +57,8 @@ type Options = {
   refresh: boolean;
   json: boolean;
   allowUnsigned: boolean;
+  includeLayout: boolean;
+  failOnRisk: boolean;
 };
 
 type CommandGroup = 'authoring' | 'importers' | 'runtime';
@@ -118,6 +121,45 @@ const COMMANDS: readonly CommandHelp[] = [
       'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
       'archway-flows test flow.json --input payload.json --ignore-pins',
       'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins --strict',
+    ],
+  },
+  {
+    name: 'diff',
+    group: 'authoring',
+    usage: 'archway-flows diff <before.flow.json> <after.flow.json> [--json] [--include-layout] [--fail-on-risk]',
+    summary: 'Compute a semantic diff and commerce governance risk report between two flow JSON files.',
+    options: [
+      ['<before.flow.json>', 'Path to the baseline flow definition JSON file'],
+      ['<after.flow.json>', 'Path to the updated flow definition JSON file'],
+      ['--json', 'Emit machine-readable JSON diff and risk report'],
+      ['--include-layout', 'Include ui coordinate and position changes in the diff'],
+      ['--fail-on-risk', 'Exit with status 2 when one or more governance risk flags are detected'],
+    ],
+    notes: [
+      'Ignores cosmetic key order, node/edge array order, and ui layout x/y coordinate noise unless --include-layout is set.',
+      'Flags new_external_write, removed_approval_gate, tool_schema_pin_changed, error_handling_weakened, trigger_changed, and code_node_modified.',
+    ],
+    examples: [
+      'archway-flows diff before.flow.json after.flow.json',
+      'archway-flows diff before.flow.json after.flow.json --fail-on-risk --json',
+      'archway-flows diff before.flow.json after.flow.json --include-layout',
+    ],
+  },
+  {
+    name: 'doctor',
+    group: 'authoring',
+    usage: 'archway-flows doctor [--json]',
+    summary: 'Run a fast local environment readiness check for Node.js, config runtime, WASM parity, and optional tooling.',
+    options: [
+      ['--json', 'Emit machine-readable JSON health report'],
+    ],
+    notes: [
+      'Required checks cover local authoring and CLI execution (Node.js >= 22 and @archwayai/flows-config).',
+      'Optional checks report compiled @archwayai/flows-kernel-wasm parity and self-hosted tooling (docker, temporal, cargo, flows-worker).',
+    ],
+    examples: [
+      'archway-flows doctor',
+      'archway-flows doctor --json',
     ],
   },
   {
@@ -462,14 +504,14 @@ const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' 
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
   ['--descriptors', 'descriptors'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned' | 'includeLayout' | 'failOnRisk'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
   ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--strict', 'strict'], ['--refresh', 'refresh'],
-  ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'],
+  ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'], ['--include-layout', 'includeLayout'], ['--fail-on-risk', 'failOnRisk'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false, includeLayout: false, failOnRisk: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -482,8 +524,9 @@ function parseOptions(args: readonly string[]): Options {
       const flag = flagOptions.get(arg);
       if (flag) options[flag] = true;
       else if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
-      else if (options.path) throw new Error('Unexpected positional argument');
-      else options.path = arg;
+      else if (!options.path) options.path = arg;
+      else if (!options.secondPath) options.secondPath = arg;
+      else throw new Error('Unexpected positional argument');
     }
   }
   return options;
@@ -1573,6 +1616,409 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
   return ok ? 0 : 1;
 }
 
+const DIFF_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const DIFF_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'secondPath', 'json', 'includeLayout', 'failOnRisk']);
+const DIFF_USAGE = COMMAND_HELP.get('diff')!.usage;
+
+function formatHumanFlowDiff(beforePath: string, afterPath: string, diff: FlowSemanticDiff): string {
+  const lines: string[] = [
+    `Flow diff: ${beforePath} -> ${afterPath}`,
+  ];
+  const s = diff.summary;
+  if (!s.hasChanges) {
+    lines.push('No semantic changes.');
+    if (diff.metadata.layoutChanged && !diff.includeLayout) {
+      lines.push('Note: layout coordinates changed (pass --include-layout to inspect).');
+    }
+    return `${lines.join('\n')}\n`;
+  }
+
+  lines.push(
+    `Summary: +${s.addedNodes}/-${s.removedNodes}/~${s.modifiedNodes} nodes, +${s.addedEdges}/-${s.removedEdges} edges, ${s.metadataChanges} metadata, ${s.triggerChanges} trigger, ${s.riskCount} risk flag(s)`,
+  );
+
+  if (diff.metadata.changes.length > 0) {
+    lines.push('', 'Metadata changes:');
+    for (const change of diff.metadata.changes) {
+      lines.push(`  ~ ${sanitizeUntrustedText(change.field) ?? change.field}`);
+    }
+  }
+
+  if (diff.metadata.triggerChanges.length > 0) {
+    lines.push('', 'Trigger changes:');
+    for (const change of diff.metadata.triggerChanges) {
+      lines.push(`  ~ trigger.${sanitizeUntrustedText(change.field) ?? change.field}`);
+    }
+  }
+
+  if (diff.nodes.added.length > 0 || diff.nodes.removed.length > 0 || diff.nodes.modified.length > 0) {
+    lines.push('', 'Nodes:');
+    for (const node of diff.nodes.added) {
+      const detail = node.tool ? `${node.type}:${node.tool}` : node.type;
+      lines.push(`  + ${sanitizeUntrustedText(node.id) ?? node.id} (${sanitizeUntrustedText(detail) ?? detail})`);
+    }
+    for (const node of diff.nodes.removed) {
+      const detail = node.tool ? `${node.type}:${node.tool}` : node.type;
+      lines.push(`  - ${sanitizeUntrustedText(node.id) ?? node.id} (${sanitizeUntrustedText(detail) ?? detail})`);
+    }
+    for (const node of diff.nodes.modified) {
+      const fields = node.changedFields.map(f => sanitizeUntrustedText(f.field) ?? f.field).join(', ');
+      lines.push(`  ~ ${sanitizeUntrustedText(node.id) ?? node.id} (${fields})`);
+    }
+  }
+
+  if (diff.edges.added.length > 0 || diff.edges.removed.length > 0) {
+    lines.push('', 'Edges:');
+    for (const edge of diff.edges.added) {
+      lines.push(`  + ${sanitizeUntrustedText(edge.label) ?? edge.label}`);
+    }
+    for (const edge of diff.edges.removed) {
+      lines.push(`  - ${sanitizeUntrustedText(edge.label) ?? edge.label}`);
+    }
+  }
+
+  if (diff.riskFlags.length > 0) {
+    lines.push('', `Risk flags (${diff.riskFlags.length}):`);
+    for (const flag of diff.riskFlags) {
+      const sev = flag.severity.toUpperCase();
+      lines.push(
+        `  [${sev}] ${flag.kind} (${sanitizeUntrustedText(flag.target) ?? flag.target}): ${sanitizeUntrustedText(flag.message) ?? flag.message}`,
+      );
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+async function readBoundedFlowJson(path: string, label: string): Promise<unknown> {
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error(`Diff ${label} path must be a file`);
+  if (info.size > DIFF_MAX_FILE_BYTES) throw new Error(`Diff ${label} file exceeds ${DIFF_MAX_FILE_BYTES} bytes`);
+  try {
+    return parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
+  } catch {
+    throw new Error(`Diff ${label} file is not valid JSON`);
+  }
+}
+
+async function diffFlowFiles(options: Options, io: CliIo): Promise<number> {
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !DIFF_ALLOWED_OPTIONS.has(key)) {
+      throw new Error(`${optionFlag(key)} is not supported by diff`);
+    }
+  }
+  if (!options.path || !options.secondPath) {
+    throw new Error(`diff requires two flow JSON file paths (usage: ${DIFF_USAGE})`);
+  }
+  const [beforeDoc, afterDoc] = await Promise.all([
+    readBoundedFlowJson(options.path, 'before'),
+    readBoundedFlowJson(options.secondPath, 'after'),
+  ]);
+  const diff = diffFlowDefinitions(beforeDoc, afterDoc, { includeLayout: options.includeLayout });
+  const riskGateFailed = options.failOnRisk && diff.riskFlags.length > 0;
+  if (options.json) {
+    io.stdout(json({
+      ok: !riskGateFailed,
+      riskGateFailed,
+      before: options.path,
+      after: options.secondPath,
+      ...diff,
+    }));
+    return riskGateFailed ? 2 : 0;
+  }
+  io.stdout(formatHumanFlowDiff(options.path, options.secondPath, diff));
+  if (riskGateFailed) {
+    io.stderr(`Risk gate failed: ${diff.riskFlags.length} risk flag(s) detected.\n`);
+    return 2;
+  }
+  return 0;
+}
+
+const DOCTOR_ALLOWED_OPTIONS = new Set<keyof Options>(['json']);
+const DOCTOR_MIN_NODE_MAJOR = 22;
+const DOCTOR_RECOMMENDED_NODE_MAJOR = 24;
+const DOCTOR_PROBE_FLOW = {
+  schema: 'archway.flows.definition.v1',
+  slug: 'doctor-probe',
+  title: 'Doctor health probe',
+  tenant: { connectProfileSlug: 'store-primary' },
+  trigger: { id: 'start', type: 'manual' },
+  nodes: [
+    { id: 'greet', type: 'transform', output: { msg: { $expr: 'concat("ok:", trigger.id)' } } },
+  ],
+  edges: [{ from: 'start', port: 'out', to: 'greet' }],
+} as const;
+
+interface DoctorWasmReport {
+  readonly available: boolean;
+  readonly ok: boolean;
+  readonly required: false;
+  readonly probeValid: boolean | null;
+  readonly probeUs: number | null;
+  readonly initMs: number | null;
+  readonly source?: string;
+  readonly reason?: string;
+  readonly hint?: string;
+}
+
+interface DoctorToolEntry {
+  readonly available: boolean;
+  readonly required: false;
+  readonly path: string | null;
+  readonly purpose: string;
+}
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  try {
+    const info = await stat(candidate);
+    if (!info.isFile()) return false;
+    await access(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findExecutable(
+  binaryName: string,
+  envPath: string,
+  extraCandidates: readonly string[] = [],
+): Promise<string | null> {
+  const dirs = envPath.split(delimiter).filter(Boolean);
+  const candidates: string[] = [];
+  for (const dir of dirs) {
+    candidates.push(join(dir, binaryName));
+    if (process.platform === 'win32') {
+      candidates.push(join(dir, `${binaryName}.exe`));
+      candidates.push(join(dir, `${binaryName}.cmd`));
+    }
+  }
+  for (const extra of extraCandidates) {
+    candidates.push(extra);
+  }
+  for (const candidate of candidates) {
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function probeWasmKernel(): Promise<DoctorWasmReport> {
+  const candidates: Array<{ readonly label: string; readonly load: () => Promise<unknown> }> = [];
+  const siblingUrl = new URL('../../kernel-wasm/dist/index.js', import.meta.url);
+  try {
+    const info = await stat(siblingUrl);
+    if (info.isFile()) {
+      candidates.push({ label: fileURLToPath(siblingUrl), load: () => import(siblingUrl.href) });
+    }
+  } catch {
+    // Workspace sibling dist not present.
+  }
+  const wasmPkgName = '@archwayai/flows-kernel-wasm';
+  candidates.push({ label: wasmPkgName, load: () => import(wasmPkgName) });
+
+  let lastReason: string | undefined;
+  for (const candidate of candidates) {
+    try {
+      const mod = (await candidate.load()) as {
+        initKernel?: () => Promise<{ validateFlow: (flow: unknown) => { valid?: unknown } }>;
+        validateFlow?: (flow: unknown) => Promise<{ valid?: unknown }>;
+      };
+      const initStart = process.hrtime.bigint();
+      let probeValid = false;
+      let probeUs = 0;
+      let initMs = 0;
+      if (typeof mod.initKernel === 'function') {
+        const kernel = await mod.initKernel();
+        initMs = roundOneDecimal(Number(process.hrtime.bigint() - initStart) / 1_000_000);
+        const probeStart = process.hrtime.bigint();
+        const report = kernel.validateFlow(DOCTOR_PROBE_FLOW);
+        probeUs = roundOneDecimal(Number(process.hrtime.bigint() - probeStart) / 1_000);
+        probeValid = report?.valid === true;
+      } else if (typeof mod.validateFlow === 'function') {
+        const report = await mod.validateFlow(DOCTOR_PROBE_FLOW);
+        const elapsedNs = Number(process.hrtime.bigint() - initStart);
+        initMs = roundOneDecimal(elapsedNs / 1_000_000);
+        probeUs = roundOneDecimal(elapsedNs / 1_000);
+        probeValid = report?.valid === true;
+      } else {
+        continue;
+      }
+      return {
+        available: true,
+        ok: probeValid,
+        required: false,
+        probeValid,
+        probeUs,
+        initMs,
+        source: candidate.label,
+      };
+    } catch (error) {
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return {
+    available: false,
+    ok: false,
+    required: false,
+    probeValid: null,
+    probeUs: null,
+    initMs: null,
+    ...(lastReason ? { reason: sanitizeUntrustedText(lastReason) ?? 'unavailable' } : {}),
+    hint: 'Run `pnpm run wasm:build` (requires Rust wasm32-unknown-unknown) to enable compiled Rust WASM parity.',
+  };
+}
+
+async function runDoctor(options: Options, io: CliIo): Promise<number> {
+  if (options.path !== undefined || options.secondPath !== undefined) {
+    throw new Error('Unexpected positional argument');
+  }
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !DOCTOR_ALLOWED_OPTIONS.has(key)) {
+      throw new Error(`${optionFlag(key)} is not supported by doctor`);
+    }
+  }
+  const startNs = process.hrtime.bigint();
+
+  const nodeMajor = Number(process.versions.node.split('.')[0] ?? 0);
+  const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= DOCTOR_MIN_NODE_MAJOR;
+  const nodeReport = {
+    ok: nodeOk,
+    required: true as const,
+    version: process.version,
+    major: nodeMajor,
+    minimumMajor: DOCTOR_MIN_NODE_MAJOR,
+    recommendedMajor: DOCTOR_RECOMMENDED_NODE_MAJOR,
+    platform: process.platform,
+    arch: process.arch,
+  };
+
+  const valStart = process.hrtime.bigint();
+  const validation = validateFlowDefinition(DOCTOR_PROBE_FLOW);
+  const validateUs = roundOneDecimal(Number(process.hrtime.bigint() - valStart) / 1_000);
+  const validatorOk = validation.ok === true;
+
+  const probeExpr = 'concat("doctor:", trigger.id)';
+  const firstExprVal = evaluateKernelExpr(probeExpr, { trigger: { id: 'ok' } });
+  const hitsAfterFirst = getKernelExprCacheStats().hits;
+  const secondExprVal = evaluateKernelExpr(probeExpr, { trigger: { id: 'ok' } });
+  const cacheStats = getKernelExprCacheStats();
+  const exprCacheOk =
+    firstExprVal === 'doctor:ok' &&
+    secondExprVal === 'doctor:ok' &&
+    cacheStats.hits > hitsAfterFirst &&
+    cacheStats.maxSize === MAX_EXPR_CACHE_ENTRIES;
+
+  const simStart = process.hrtime.bigint();
+  const simResult = await simulateFlowDryRun(DOCTOR_PROBE_FLOW, { triggerPayload: { id: 'probe' } });
+  const simulateUs = roundOneDecimal(Number(process.hrtime.bigint() - simStart) / 1_000);
+  const simulatorOk =
+    simResult.ok === true &&
+    simResult.executedExternalWrites === 0 &&
+    isRecord(simResult.steps[0]?.output) &&
+    simResult.steps[0].output.msg === 'ok:probe';
+
+  const configOk = validatorOk && exprCacheOk && simulatorOk;
+  const configReport = {
+    ok: configOk,
+    required: true as const,
+    validatorOk,
+    exprCacheOk,
+    simulatorOk,
+    cache: cacheStats,
+    validateUs,
+    simulateUs,
+  };
+
+  const env = io.env ?? process.env;
+  const envPath = env.PATH !== undefined ? env.PATH : (process.env.PATH ?? '');
+  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+  const workerExtras = [
+    join(repoRoot, 'target', 'release', 'flows-worker'),
+    join(repoRoot, 'target', 'debug', 'flows-worker'),
+  ];
+
+  const [wasmReport, dockerPath, temporalPath, cargoPath, flowsWorkerPath] = await Promise.all([
+    probeWasmKernel(),
+    findExecutable('docker', envPath),
+    findExecutable('temporal', envPath),
+    findExecutable('cargo', envPath),
+    findExecutable('flows-worker', envPath, workerExtras),
+  ]);
+
+  const tooling: Record<'docker' | 'temporal' | 'cargo' | 'flows-worker', DoctorToolEntry> = {
+    docker: {
+      available: dockerPath !== null,
+      required: false,
+      path: dockerPath,
+      purpose: 'Self-hosted Postgres/Temporal local stack (docker compose)',
+    },
+    temporal: {
+      available: temporalPath !== null,
+      required: false,
+      path: temporalPath,
+      purpose: 'Local Temporal dev server for durable workflow execution',
+    },
+    cargo: {
+      available: cargoPath !== null,
+      required: false,
+      path: cargoPath,
+      purpose: 'Rust toolchain for building flows-kernel WASM and flows-worker',
+    },
+    'flows-worker': {
+      available: flowsWorkerPath !== null,
+      required: false,
+      path: flowsWorkerPath,
+      purpose: 'Compiled Rust Temporal worker binary',
+    },
+  };
+
+  const durationMs = roundOneDecimal(Number(process.hrtime.bigint() - startNs) / 1_000_000);
+  const readyForLocalAuthoring = nodeOk && configOk;
+  const readyForWasmParity = wasmReport.available && wasmReport.ok;
+  const report = {
+    ok: readyForLocalAuthoring,
+    durationMs,
+    readyForLocalAuthoring,
+    readyForWasmParity,
+    node: nodeReport,
+    config: configReport,
+    wasm: wasmReport,
+    tooling,
+  };
+
+  if (options.json) {
+    io.stdout(json(report));
+    return report.ok ? 0 : 1;
+  }
+
+  const lines: string[] = [
+    `Archway Flows Doctor (${durationMs}ms)`,
+    '',
+    'Required (local authoring & CLI):',
+    `  ${nodeOk ? '✓' : '✗'} Node.js runtime: ${nodeReport.version} (requires >=${DOCTOR_MIN_NODE_MAJOR}, recommended >=${DOCTOR_RECOMMENDED_NODE_MAJOR})`,
+    `  ${configOk ? '✓' : '✗'} @archwayai/flows-config: validator=${validatorOk ? 'ok' : 'fail'} (${validateUs}us), simulator=${simulatorOk ? 'ok' : 'fail'} (${simulateUs}us), expr-cache=${exprCacheOk ? 'ok' : 'fail'} (size ${cacheStats.size}/${cacheStats.maxSize})`,
+    '',
+    'Optional (Rust WASM parity & self-hosted builds):',
+    wasmReport.available
+      ? `  ${wasmReport.ok ? '✓' : '✗'} @archwayai/flows-kernel-wasm: validateFlow probe ${wasmReport.ok ? 'passed' : 'failed'} (${wasmReport.probeUs}us, init ${wasmReport.initMs}ms)`
+      : `  ○ @archwayai/flows-kernel-wasm: not built (${wasmReport.hint})`,
+    ...(['docker', 'temporal', 'cargo', 'flows-worker'] as const).map(name => {
+      const entry = tooling[name];
+      return entry.available
+        ? `  ✓ ${name}: ${entry.path} (${entry.purpose})`
+        : `  ○ ${name}: not found (${entry.purpose})`;
+    }),
+    '',
+    `Status: ${readyForLocalAuthoring ? 'READY for local authoring and CLI workflows' : 'NOT READY (fix required checks above)'}${readyForLocalAuthoring && readyForWasmParity ? ' (Rust WASM parity enabled)' : ''}.`,
+  ];
+  io.stdout(`${lines.join('\n')}\n`);
+  return report.ok ? 0 : 1;
+}
+
 const BUNDLE_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const VERIFY_BUNDLE_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'json', 'hmacKeyEnv', 'expectedKeyId', 'allowUnsigned']);
 
@@ -1859,6 +2305,10 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       return 0;
     }
     const options = parseOptions(args);
+    if (options.secondPath !== undefined && command !== 'diff') throw new Error('Unexpected positional argument');
+    if ((options.includeLayout || options.failOnRisk) && command !== 'diff') {
+      throw new Error('--include-layout and --fail-on-risk are only supported by diff');
+    }
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
     if (options.ignorePins && command !== 'test') throw new Error('--ignore-pins is only supported by test');
@@ -1873,8 +2323,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if ((options.prefix !== undefined || options.auth !== undefined || options.maxTools !== undefined) && command !== 'import-openapi') {
       throw new Error('--prefix, --auth and --max-tools are only supported by import-openapi');
     }
-    if (options.json && command !== 'verify-bundle' && command !== 'import-shopify-flow') {
-      throw new Error('--json is only supported by verify-bundle and import-shopify-flow');
+    if (options.json && command !== 'verify-bundle' && command !== 'import-shopify-flow' && command !== 'diff' && command !== 'doctor') {
+      throw new Error('--json is only supported by verify-bundle, import-shopify-flow, diff, and doctor');
     }
     if ((options.hmacKeyEnv !== undefined || options.expectedKeyId !== undefined || options.allowUnsigned) && command !== 'verify-bundle') {
       throw new Error('--hmac-key-env, --expected-key-id and --allow-unsigned are only supported by verify-bundle');
@@ -1883,6 +2333,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (options.descriptors !== undefined && command !== 'import-n8n' && command !== 'import-shopify-flow') {
       throw new Error('--descriptors is only supported by import-n8n and import-shopify-flow');
     }
+    if (command === 'diff') return await diffFlowFiles(options, io);
+    if (command === 'doctor') return await runDoctor(options, io);
     if (command === 'import-openapi') return await importOpenApi(options, io);
     if (command === 'import-shopify-flow') return await importShopifyFlowFile(options, io);
     if (command === 'verify-bundle') return await verifyBundleFile(options, io);
