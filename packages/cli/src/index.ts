@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { createContext, Script } from 'node:vm';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
+
+export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
+  readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
+};
 
 export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
+  importN8n?: (rawWorkflow: unknown, options?: N8nImportOptionsWithDescriptors) => N8nImportResult;
 }
 
 type Options = {
@@ -22,6 +29,7 @@ type Options = {
   limit?: string;
   expectedRevision?: string;
   trigger?: string;
+  input?: string;
   from?: string;
   slug?: string;
   profile?: string;
@@ -37,33 +45,431 @@ type Options = {
   hmacKeyEnv?: string;
   expectedKeyId?: string;
   timezone?: string;
+  descriptors?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
   dryRun: boolean;
   overridePolicy: boolean;
+  ignorePins: boolean;
+  strict: boolean;
   refresh: boolean;
   json: boolean;
   allowUnsigned: boolean;
 };
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone'>([
+type CommandGroup = 'authoring' | 'importers' | 'runtime';
+
+interface CommandHelp {
+  readonly name: string;
+  readonly group: CommandGroup;
+  readonly usage: string;
+  readonly summary: string;
+  readonly options: readonly (readonly [string, string])[];
+  readonly notes?: readonly string[];
+  readonly examples: readonly string[];
+}
+
+const COMMANDS: readonly CommandHelp[] = [
+  {
+    name: 'init',
+    group: 'authoring',
+    usage: 'archway-flows init [path] [--stdout]',
+    summary: 'Write a starter archway.flows.config.v1 file (defaults to archway.flows.config.json).',
+    options: [
+      ['[path]', 'Output file path (fails if file already exists)'],
+      ['--stdout', 'Print the starter config JSON to stdout instead of writing a file'],
+    ],
+    examples: [
+      'archway-flows init',
+      'archway-flows init flows.config.json',
+      'archway-flows init --stdout',
+    ],
+  },
+  {
+    name: 'validate',
+    group: 'authoring',
+    usage: 'archway-flows validate <file>',
+    summary: 'Validate a flow definition or archway.flows.config.v1 pack locally.',
+    options: [
+      ['<file>', 'Path to a flow definition or config pack JSON file'],
+    ],
+    examples: [
+      'archway-flows validate examples/commerce-order-review.flow.json',
+    ],
+  },
+  {
+    name: 'test',
+    group: 'authoring',
+    usage: 'archway-flows test <file> [--input <file|json>] [--trigger <file>] [--ignore-pins] [--strict] [--dry-run]',
+    summary: 'Simulate a flow locally with zero external writes and per-step provenance.',
+    options: [
+      ['<file>', 'Path to a flow definition JSON file'],
+      ['--input <file|json>', 'Trigger payload JSON file or inline JSON (preserves 64-bit integer IDs losslessly)'],
+      ['--trigger <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
+      ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
+      ['--strict', 'Verify the simulated decision path (zero inconclusive branches and zero shadowed pinWarnings; zero live provider writes) and exit 1 when simulatedDecisionPathVerified is false'],
+      ['--dry-run', 'Explicitly mark dry-run simulation mode'],
+    ],
+    notes: [
+      'simulatedDecisionPathVerified is the canonical dry-run verification field (businessOutcomeVerified is a deprecated compatibility alias), always emitted alongside liveProviderVerified: false.',
+    ],
+    examples: [
+      'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
+      'archway-flows test flow.json --input payload.json --ignore-pins',
+      'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins --strict',
+    ],
+  },
+  {
+    name: 'import-n8n',
+    group: 'importers',
+    usage: 'archway-flows import-n8n <file> [--slug <slug>] [--profile <profile>] [--descriptors <path>] [--out <path>] [--stdout]',
+    summary: 'Convert an n8n workflow JSON export into a validated Archway Flow definition.',
+    options: [
+      ['<file>', 'Path to an n8n workflow JSON export'],
+      ['--slug <slug>', 'Override the generated flow slug'],
+      ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
+      ['--descriptors <path>', 'JSON file of Connect tool descriptors overriding the bundled TOP25 catalog'],
+      ['--out <path>', 'Write the validated flow JSON to a new file'],
+      ['--stdout', 'Print only the converted flow definition JSON'],
+    ],
+    examples: [
+      'archway-flows import-n8n workflow.n8n.json --out converted.flow.json',
+      'archway-flows import-n8n workflow.n8n.json --slug stripe-alert --profile billing --out stripe.flow.json',
+      'archway-flows import-n8n workflow.n8n.json --descriptors tools.json --out converted.flow.json',
+    ],
+  },
+  {
+    name: 'import-shopify-flow',
+    group: 'importers',
+    usage: 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--descriptors <path>] [--out <path>] [--json]',
+    summary: 'Convert a Shopify Flow .flow or JSON export into a hash-pinned Archway Flow definition.',
+    options: [
+      ['<file>', 'Path to a Shopify Flow .flow or JSON export (max 2 MiB)'],
+      ['--slug <slug>', 'Override the generated flow slug'],
+      ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
+      ['--timezone <tz>', 'IANA time zone for schedule triggers (for example America/New_York)'],
+      ['--descriptors <path>', 'JSON file of Connect tool descriptors overriding the bundled TOP25 catalog'],
+      ['--out <path>', 'Write the validated flow JSON to a new file'],
+      ['--json', 'Emit machine-readable JSON output'],
+    ],
+    examples: [
+      'archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
+      'archway-flows import-shopify-flow order-tag.flow --slug tag-orders --profile store-primary --json',
+      'archway-flows import-shopify-flow order-tag.flow --descriptors tools.json --out order-tag.flow.json',
+    ],
+  },
+  {
+    name: 'import-openapi',
+    group: 'importers',
+    usage: 'archway-flows import-openapi <spec> [--prefix <prefix>] [--slug <slug>] [--auth <kind>] [--max-tools <n>] [--out <path>]',
+    summary: 'Generate a deterministic, hash-pinned Connect tool pack from an OpenAPI 3.x YAML or JSON spec.',
+    options: [
+      ['<spec>', 'Path to an OpenAPI 3.0 or 3.1 YAML or JSON file (max 2 MiB)'],
+      ['--prefix <prefix>', 'Tool name prefix matching ^[a-z][a-z0-9_]{0,31}$'],
+      ['--slug <slug>', 'Pack slug matching ^[a-z][a-z0-9-]{1,62}$'],
+      ['--auth <kind>', 'Auth kind: oauth2, api_key, connection_string, or signed_webhook'],
+      ['--max-tools <n>', 'Maximum generated tools (1 to 200)'],
+      ['--out <path>', 'Write the generated Connect pack JSON to a new file'],
+    ],
+    examples: [
+      'archway-flows import-openapi billing.yaml --prefix acme --slug acme-billing --out acme.pack.json',
+    ],
+  },
+  {
+    name: 'verify-bundle',
+    group: 'importers',
+    usage: 'archway-flows verify-bundle <file> [--hmac-key-env <ENV> [--expected-key-id <ID>]] [--allow-unsigned] [--json]',
+    summary: 'Verify a run provenance bundle offline for chain integrity and HMAC signatures.',
+    options: [
+      ['<file>', 'Path to an exported provenance bundle JSON file (max 10 MiB)'],
+      ['--hmac-key-env <ENV>', 'Environment variable holding the HMAC signing key'],
+      ['--expected-key-id <ID>', 'Require a specific signature key ID (requires --hmac-key-env)'],
+      ['--allow-unsigned', 'Allow verification of an unsigned bundle'],
+      ['--json', 'Emit machine-readable JSON output'],
+    ],
+    examples: [
+      'archway-flows verify-bundle run.provenance.json --hmac-key-env PROVENANCE_HMAC_KEY',
+      'archway-flows verify-bundle run.provenance.json --allow-unsigned --json',
+    ],
+  },
+  {
+    name: 'plan',
+    group: 'runtime',
+    usage: 'archway-flows plan <file> [--api <url>] [--token <token>] [--prune] [--expected-revision <rev>] [--dry-run]',
+    summary: 'Preview config-as-code changes against the API without applying them.',
+    options: [
+      ['<file>', 'Path to a flow definition or archway.flows.config.v1 file'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+      ['--prune', 'Include removals of resources absent from the config file'],
+      ['--expected-revision <rev>', 'Require the current server config revision to match'],
+      ['--dry-run', 'Run plan in dry-run mode (default for plan)'],
+    ],
+    examples: [
+      'archway-flows plan archway.flows.config.json --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'apply',
+    group: 'runtime',
+    usage: 'archway-flows apply <file> [--live | --dry-run] [--api <url>] [--token <token>] [--prune] [--expected-revision <rev>]',
+    summary: 'Apply a flow definition or config pack (dry-run by default; pass --live to write).',
+    options: [
+      ['<file>', 'Path to a flow definition or archway.flows.config.v1 file'],
+      ['--live', 'Plan and apply changes with optimistic revision and plan-hash checks'],
+      ['--dry-run', 'Validate and preview without writing (default when --live is omitted)'],
+      ['--prune', 'Remove resources absent from the config file'],
+      ['--expected-revision <rev>', 'Require the current server config revision to match'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows apply archway.flows.config.json --live --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'list',
+    group: 'runtime',
+    usage: 'archway-flows list [--api <url>] [--token <token>]',
+    summary: 'List flows in the current organization.',
+    options: [
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows list --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'export',
+    group: 'runtime',
+    usage: 'archway-flows export [--out <path>] [--api <url>] [--token <token>]',
+    summary: 'Export live flows and schedules as an archway.flows.config.v1 pack.',
+    options: [
+      ['--out <path>', 'Write the exported pack to a new file instead of stdout'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows export --out archway.flows.config.json --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'runs',
+    group: 'runtime',
+    usage: 'archway-flows runs [--flow <slug>] [--limit <n>] [--api <url>] [--token <token>]',
+    summary: 'List recent workflow runs.',
+    options: [
+      ['--flow <slug>', 'Filter runs by flow slug'],
+      ['--limit <n>', 'Maximum number of runs to return'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows runs --flow starter-flow --limit 20',
+    ],
+  },
+  {
+    name: 'replay',
+    group: 'runtime',
+    usage: 'archway-flows replay <run-id> --from <node-id> [--override-policy] [--idempotency-key <key>] [--api <url>] [--token <token>]',
+    summary: 'Replay a historical run starting from a specific node.',
+    options: [
+      ['<run-id>', 'Run ID to replay'],
+      ['--from <node-id>', 'Node ID to restart execution from'],
+      ['--override-policy', 'Authorize replay past governed or non-idempotent steps'],
+      ['--idempotency-key <key>', 'Deduplication key for the replay request'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows replay run_123 --from notify_ops --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'discover-tools',
+    group: 'runtime',
+    usage: 'archway-flows discover-tools <profile> [--refresh] [--api <url>] [--token <token>]',
+    summary: 'List Connect MCP tools and schema hashes for a tenant profile.',
+    options: [
+      ['<profile>', 'Connect profile slug (or pass --profile <slug>)'],
+      ['--profile <slug>', 'Connect profile slug'],
+      ['--refresh', 'Bypass cached tool schemas and re-query Connect'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows discover-tools store-primary --refresh',
+    ],
+  },
+  {
+    name: 'trigger',
+    group: 'runtime',
+    usage: 'archway-flows trigger <slug> [--payload <file>] [--mode <sync|async>] [--idempotency-key <key>] [--wait-timeout-ms <ms>] [--api <url>] [--token <token>]',
+    summary: 'Trigger a published manual or mcp_tool flow through the agent MCP endpoint.',
+    options: [
+      ['<slug>', 'Published flow slug (or pass --slug <slug>)'],
+      ['--slug <slug>', 'Published flow slug'],
+      ['--payload <file>', 'Path to a JSON object file for the trigger payload'],
+      ['--mode <sync|async>', 'Execution mode: sync or async'],
+      ['--idempotency-key <key>', 'Deduplication key for safe retries'],
+      ['--wait-timeout-ms <ms>', 'Sync wait timeout in milliseconds (100 to 15000)'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows trigger lookup-order --payload payload.json --mode async',
+    ],
+  },
+  {
+    name: 'watch',
+    group: 'runtime',
+    usage: 'archway-flows watch <run-id> [--api <url>] [--token <token>]',
+    summary: 'Stream live Server-Sent Events for a workflow run until it finishes.',
+    options: [
+      ['<run-id>', 'Run ID to watch'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows watch run_42 --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'mint-token',
+    group: 'runtime',
+    usage: 'archway-flows mint-token <slug> [--kind <webhook|form|chat>] [--secret-ref <ref>] [--api <url>] [--token <token>]',
+    summary: 'Mint or rotate an ingress token for a webhook, form, or chat trigger.',
+    options: [
+      ['<slug>', 'Flow slug (or pass --slug <slug>)'],
+      ['--slug <slug>', 'Flow slug'],
+      ['--kind <kind>', 'Trigger kind: webhook (default), form, or chat'],
+      ['--secret-ref <ref>', 'Token-bound webhook_secret_ref (for example env:ARCHWAY_FLOWS_WH_SHOPIFY)'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows mint-token shopify-webhook-vip-order-tag --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_SHOPIFY',
+      'archway-flows mint-token crm-intake --kind form',
+    ],
+  },
+  {
+    name: 'approvals',
+    group: 'runtime',
+    usage: 'archway-flows approvals [--flow <slug>] [--limit <n>] [--api <url>] [--token <token>]',
+    summary: 'List runs currently waiting for approval (standalone or Action Ledger).',
+    options: [
+      ['--flow <slug>', 'Filter pending approvals by flow slug'],
+      ['--limit <n>', 'Maximum number of runs to return'],
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows approvals --flow commerce-high-value-order-hold --limit 10',
+    ],
+  },
+];
+
+const COMMAND_HELP = new Map<string, CommandHelp>(COMMANDS.map(cmd => [cmd.name, cmd]));
+const COMMAND_USAGE_LINE = `Usage: archway-flows <${COMMANDS.map(cmd => cmd.name).join('|')}>`;
+const GROUP_LABELS: readonly (readonly [CommandGroup, string])[] = [
+  ['authoring', 'Authoring and validation'],
+  ['importers', 'Importers and provenance'],
+  ['runtime', 'Deployment and runtime'],
+];
+
+function formatTable(rows: readonly (readonly [string, string])[]): string[] {
+  const width = rows.reduce((max, [label]) => Math.max(max, label.length), 0);
+  return rows.map(([label, desc]) => `  ${label.padEnd(width + 2)}${desc}`);
+}
+
+function formatGlobalHelp(): string {
+  const lines = [
+    'archway-flows - CLI for Archway Flows workflows, importers, and runtime operations',
+    '',
+    'Usage:',
+    '  archway-flows <command> [options]',
+    '  archway-flows help <command>',
+    '  archway-flows <command> --help',
+    '',
+  ];
+  for (const [group, heading] of GROUP_LABELS) {
+    lines.push(`${heading}:`);
+    const rows = COMMANDS.filter(cmd => cmd.group === group).map(cmd => [cmd.name, cmd.summary] as const);
+    lines.push(...formatTable(rows), '');
+  }
+  lines.push(
+    'Global options:',
+    ...formatTable([
+      ['-h, --help', 'Show usage for archway-flows or a specific command'],
+      ['-v, --version', 'Print the CLI version'],
+      ['--api <url>', 'Flows API base URL (defaults to ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (defaults to ARCHWAY_FLOWS_TOKEN)'],
+    ]),
+    '',
+    'Examples:',
+    '  archway-flows init',
+    '  archway-flows validate examples/commerce-order-review.flow.json',
+    '  archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
+    '  archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
+    '  archway-flows plan archway.flows.config.json --api http://127.0.0.1:4101',
+    '',
+    'Run `archway-flows <command> --help` for detailed flags and examples.',
+  );
+  return `${lines.join('\n')}\n`;
+}
+
+function formatCommandHelp(spec: CommandHelp): string {
+  const lines = [
+    spec.summary,
+    '',
+    'Usage:',
+    `  ${spec.usage}`,
+    '',
+    'Options:',
+    ...formatTable([...spec.options, ['-h, --help', 'Show help for this command']]),
+    ...(spec.notes && spec.notes.length > 0
+      ? ['', 'Notes:', ...spec.notes.map(note => `  ${note}`)]
+      : []),
+    '',
+    'Examples:',
+    ...spec.examples.map(example => `  ${example}`),
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
+let cachedCliVersion: string | undefined;
+
+async function readCliVersion(): Promise<string> {
+  if (cachedCliVersion !== undefined) return cachedCliVersion;
+  const raw = await readFile(new URL('../package.json', import.meta.url), 'utf8');
+  const parsed = JSON.parse(raw) as { version?: unknown };
+  if (typeof parsed.version !== 'string' || !parsed.version.trim()) {
+    throw new Error('CLI package version is unavailable');
+  }
+  cachedCliVersion = parsed.version.trim();
+  return cachedCliVersion;
+}
+
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'input' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
-  ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
+  ['--trigger', 'trigger'], ['--input', 'input'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
   ['--payload', 'payload'], ['--mode', 'mode'], ['--idempotency-key', 'idempotencyKey'],
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
   ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
+  ['--descriptors', 'descriptors'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh' | 'json' | 'allowUnsigned'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
-  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--refresh', 'refresh'],
+  ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--strict', 'strict'], ['--refresh', 'refresh'],
   ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, refresh: false, json: false, allowUnsigned: false };
+  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -95,9 +501,107 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const JSON_INTEGER_TOKEN_RE = /^-?(?:0|[1-9]\d*)$/;
+
+export function parseJsonPreservingUnsafeIds(raw: string): unknown {
+  const initial = JSON.parse(raw) as unknown;
+  if (!/\d{16}/.test(raw)) return initial;
+
+  let out = '';
+  let lastCopied = 0;
+  let mutated = false;
+  let i = 0;
+  const len = raw.length;
+
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 0x22 /* " */) {
+      i += 1;
+      while (i < len) {
+        const c = raw.charCodeAt(i);
+        if (c === 0x5c /* \ */) {
+          i += 2;
+        } else if (c === 0x22 /* " */) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === 0x2d /* - */ || (ch >= 0x30 /* 0 */ && ch <= 0x39 /* 9 */)) {
+      const start = i;
+      if (raw.charCodeAt(i) === 0x2d) i += 1;
+      while (i < len) {
+        const c = raw.charCodeAt(i);
+        if (c >= 0x30 && c <= 0x39) i += 1;
+        else break;
+      }
+      let isInteger = true;
+      if (i < len && raw.charCodeAt(i) === 0x2e /* . */) {
+        isInteger = false;
+        i += 1;
+        while (i < len) {
+          const c = raw.charCodeAt(i);
+          if (c >= 0x30 && c <= 0x39) i += 1;
+          else break;
+        }
+      }
+      if (i < len && (raw.charCodeAt(i) === 0x65 /* e */ || raw.charCodeAt(i) === 0x45 /* E */)) {
+        isInteger = false;
+        i += 1;
+        if (i < len && (raw.charCodeAt(i) === 0x2b /* + */ || raw.charCodeAt(i) === 0x2d /* - */)) {
+          i += 1;
+        }
+        while (i < len) {
+          const c = raw.charCodeAt(i);
+          if (c >= 0x30 && c <= 0x39) i += 1;
+          else break;
+        }
+      }
+      if (isInteger) {
+        const token = raw.slice(start, i);
+        const digitLen = token.startsWith('-') ? token.length - 1 : token.length;
+        if (digitLen >= 16 && JSON_INTEGER_TOKEN_RE.test(token)) {
+          const big = BigInt(token);
+          if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) {
+            out += raw.slice(lastCopied, start);
+            out += `"${token}"`;
+            lastCopied = i;
+            mutated = true;
+          }
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+
+  if (!mutated) return initial;
+  out += raw.slice(lastCopied);
+  return JSON.parse(out) as unknown;
+}
+
 async function readJson(path: string | undefined): Promise<unknown> {
   if (!path) throw new Error('A JSON file path is required');
-  return JSON.parse(await readFile(path, 'utf8')) as unknown;
+  return parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
+}
+
+async function readTestInput(options: Options): Promise<unknown> {
+  if (options.trigger !== undefined) {
+    return readJson(options.trigger);
+  }
+  if (options.input !== undefined) {
+    const trimmed = options.input.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return parseJsonPreservingUnsafeIds(trimmed);
+    }
+    return readJson(options.input);
+  }
+  return undefined;
 }
 
 function validationResult(value: unknown) {
@@ -116,9 +620,722 @@ function json(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+export type DryRunStepProvenanceKind = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
+
+export type DryRunCodeEvaluator = (node: Record<string, unknown>, input: unknown) => unknown | Promise<unknown>;
+
+type DryRunSimulationOptionsWithCode = DryRunSimulationOptions & {
+  readonly codeEvaluator?: DryRunCodeEvaluator;
+};
+
+type DryRunStepTraceWithExecutionKind = DryRunStepTrace & {
+  readonly executionKind?: DryRunStepProvenanceKind;
+};
+
+export interface DryRunStepProvenance {
+  readonly nodeId: string;
+  readonly type: string;
+  readonly status: 'succeeded' | 'failed' | 'unreached';
+  readonly provenance: DryRunStepProvenanceKind;
+  readonly reason: string;
+  readonly inconclusive?: true;
+  readonly dependsOnSyntheticSteps?: readonly string[];
+}
+
+export interface DryRunProvenanceSummary {
+  readonly externalCallsExecuted: 0;
+  readonly counts: Readonly<Record<DryRunStepProvenanceKind, number>>;
+  readonly inconclusive: readonly string[];
+  readonly steps: readonly DryRunStepProvenance[];
+}
+
+interface DeclaredNodeInfo {
+  readonly id: string;
+  readonly type: string;
+  readonly node: Record<string, unknown>;
+  readonly parentLoopId?: string;
+}
+
+const DRY_RUN_CODE_TIMEOUT_MS = 150;
+const DRY_RUN_CODE_MAX_SOURCE_BYTES = 512 * 1024;
+const DRY_RUN_CODE_MAX_JSON_BYTES = 1024 * 1024;
+const DRY_RUN_MAX_FALLBACK_CODE_PASSES = 64;
+const JS_CODE_LANGUAGES = new Set(['javascript', 'js', 'typescript', 'ts']);
+const EXPORT_DEFAULT_LINE_RE = /(^|\r?\n)([ \t]*)export\s+default\s+/;
+const DISALLOWED_IMPORT_LINE_RE = /(^|\r?\n)[ \t]*import\s+(?:[\s\S]*?\s+from\s+)?['"]/;
+const STEP_REF_PATH_RE = /^steps\.([a-z_][a-z0-9_]{0,62})(?:\.|$)/;
+const LOOP_REF_PATH_RE = /^loop(?:\.|$)/;
+const EXPR_STEP_REF_RE = /(?<![A-Za-z0-9_$.])steps\.([a-z_][a-z0-9_]{0,62})(?![A-Za-z0-9_])/g;
+const EXPR_LOOP_REF_RE = /(?<![A-Za-z0-9_$.])loop(?:\.[A-Za-z_][A-Za-z0-9_]*|(?![A-Za-z0-9_]))/;
+const EXPR_STRING_LITERAL_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
+const NODE_DATA_INPUT_KEYS = [
+  'input', 'args', 'params', 'query', 'output', 'fields', 'merge', 'source', 'items',
+  'left', 'right', 'sourceA', 'sourceB', 'keyExpr', 'key', 'body', 'headers', 'url',
+  'mapping', 'template', 'status', 'instructions',
+] as const;
+
+const PURE_KERNEL_NODE_TYPES = new Set([
+  'transform',
+  'branch',
+  'switch',
+  'split_out',
+  'aggregate',
+  'sort',
+  'limit',
+  'dedupe',
+  'compare_datasets',
+  'noop',
+  'for_each',
+  'parallel',
+  'merge',
+  'respond_to_webhook',
+  'stop_and_error',
+]);
+
+const EXTERNAL_ACTION_NODE_TYPES = new Set(['cli', 'subflow', 'agent', 'agent_loop']);
+const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function isJsCodeNodeDef(node: Record<string, unknown> | undefined): boolean {
+  if (!node || node.type !== 'code' || typeof node.code !== 'string') return false;
+  if (node.language === undefined) return true;
+  return typeof node.language === 'string' && JS_CODE_LANGUAGES.has(node.language.toLowerCase());
+}
+
+function stripOptionalTypeScript(source: string): string {
+  const mod = nodeModule as { stripTypeScriptTypes?: (code: string) => string };
+  if (typeof mod.stripTypeScriptTypes !== 'function') {
+    throw new Error('TypeScript dry-run code evaluation requires Node.js stripTypeScriptTypes support');
+  }
+  return mod.stripTypeScriptTypes(source);
+}
+
+export function evaluateDryRunJsCode(node: Record<string, unknown>, input: unknown): unknown {
+  const rawCode = typeof node.code === 'string' ? node.code : '';
+  if (!rawCode.trim()) throw new Error('Code node source must be non-empty');
+  if (Buffer.byteLength(rawCode, 'utf8') > DRY_RUN_CODE_MAX_SOURCE_BYTES) {
+    throw new Error(`Code node source exceeds ${DRY_RUN_CODE_MAX_SOURCE_BYTES} bytes`);
+  }
+  if (DISALLOWED_IMPORT_LINE_RE.test(rawCode)) {
+    throw new Error('Static imports are not allowed in dry-run code evaluation');
+  }
+  const lang = typeof node.language === 'string' ? node.language.toLowerCase() : 'javascript';
+  const isTs = lang === 'typescript' || lang === 'ts';
+
+  let preparedBody: string;
+  if (EXPORT_DEFAULT_LINE_RE.test(rawCode)) {
+    const stripped = isTs ? stripOptionalTypeScript(rawCode) : rawCode;
+    preparedBody = stripped.replace(EXPORT_DEFAULT_LINE_RE, '$1$2const __archway_default__ = ');
+  } else {
+    const wrappedSource = isTs
+      ? `function __archway_entry__(input: any) {\n${rawCode}\n; if (typeof run === 'function') { return run(input); }\nif (typeof main === 'function') { return main(input); }\n}`
+      : `function __archway_entry__(input) {\n${rawCode}\n; if (typeof run === 'function') { return run(input); }\nif (typeof main === 'function') { return main(input); }\n}`;
+    const stripped = isTs ? stripOptionalTypeScript(wrappedSource) : wrappedSource;
+    preparedBody = `${stripped}\nconst __archway_default__ = __archway_entry__;`;
+  }
+
+  let inputJson: string;
+  try {
+    inputJson = JSON.stringify(input === undefined ? null : input);
+  } catch {
+    throw new Error('Code node input is not JSON-serializable');
+  }
+  if (typeof inputJson !== 'string') inputJson = 'null';
+  if (Buffer.byteLength(inputJson, 'utf8') > DRY_RUN_CODE_MAX_JSON_BYTES) {
+    throw new Error(`Code node input exceeds ${DRY_RUN_CODE_MAX_JSON_BYTES} bytes`);
+  }
+
+  const sandbox = Object.create(null) as Record<string, unknown>;
+  Object.defineProperty(sandbox, '__archwayInputJson__', {
+    value: inputJson,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const context = createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const runnerSource = [
+    '"use strict";',
+    '(() => {',
+    '  const __jsonParse = JSON.parse;',
+    '  const __jsonStringify = JSON.stringify;',
+    '  const __objectFreeze = Object.freeze;',
+    '  const __objectIsFrozen = Object.isFrozen;',
+    '  const __objectKeys = Object.keys;',
+    '  const __rawInput = __archwayInputJson__;',
+    '  delete globalThis.__archwayInputJson__;',
+    '  const __deepFreeze = (val, depth) => {',
+    '    if (depth > 64 || val === null || typeof val !== "object") return val;',
+    '    if (!__objectIsFrozen(val)) __objectFreeze(val);',
+    '    const keys = __objectKeys(val);',
+    '    for (let i = 0; i < keys.length; i++) __deepFreeze(val[keys[i]], depth + 1);',
+    '    return val;',
+    '  };',
+    '  const __input = __deepFreeze(__jsonParse(__rawInput), 0);',
+    '  const __entry = (() => {',
+    preparedBody,
+    '    return __archway_default__;',
+    '  })();',
+    '  if (typeof __entry !== "function") {',
+    '    throw new TypeError("Code node default export must be a function");',
+    '  }',
+    '  const __out = __entry(__input);',
+    '  if (__out !== null && (typeof __out === "object" || typeof __out === "function") && typeof __out.then === "function") {',
+    '    throw new TypeError("Async code nodes are not supported in synchronous dry-run evaluation");',
+    '  }',
+    '  if (__out === undefined) return "null";',
+    '  const __serialized = __jsonStringify(__out);',
+    '  if (typeof __serialized !== "string") {',
+    '    throw new TypeError("Code node must return a JSON-serializable value");',
+    '  }',
+    '  return __serialized;',
+    '})()',
+  ].join('\n');
+
+  const script = new Script(runnerSource, { filename: 'archway-dry-run-code.js' });
+  const serializedOutput = script.runInContext(context, { timeout: DRY_RUN_CODE_TIMEOUT_MS }) as unknown;
+  if (typeof serializedOutput !== 'string') {
+    throw new Error('Code node evaluation did not return serialized JSON');
+  }
+  if (Buffer.byteLength(serializedOutput, 'utf8') > DRY_RUN_CODE_MAX_JSON_BYTES) {
+    throw new Error(`Code node output exceeds ${DRY_RUN_CODE_MAX_JSON_BYTES} bytes`);
+  }
+  const parsed = parseJsonPreservingUnsafeIds(serializedOutput);
+  if (scanRawSecrets(parsed).length > 0) {
+    throw new Error('Raw secrets forbidden in code output');
+  }
+  return parsed;
+}
+
+function collectDeclaredNodes(
+  rawNodes: unknown,
+  out: DeclaredNodeInfo[],
+  byId: Map<string, Record<string, unknown>>,
+  loopParents: Map<string, string>,
+  parentLoopId?: string,
+  depth = 0,
+): void {
+  if (depth > 16 || !Array.isArray(rawNodes)) return;
+  for (const entry of rawNodes) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.type !== 'string') continue;
+    if (!byId.has(entry.id)) {
+      byId.set(entry.id, entry);
+      if (parentLoopId !== undefined) loopParents.set(entry.id, parentLoopId);
+      out.push({ id: entry.id, type: entry.type, node: entry, ...(parentLoopId !== undefined ? { parentLoopId } : {}) });
+    }
+    if (entry.type === 'for_each') {
+      if (Array.isArray(entry.body)) {
+        collectDeclaredNodes(entry.body, out, byId, loopParents, entry.id, depth + 1);
+      } else if (isRecord(entry.body) && Array.isArray(entry.body.nodes)) {
+        collectDeclaredNodes(entry.body.nodes, out, byId, loopParents, entry.id, depth + 1);
+      }
+    }
+  }
+}
+
+function collectEdgeLoopParents(
+  rawEdges: unknown,
+  nodeMap: Map<string, Record<string, unknown>>,
+  loopParents: Map<string, string>,
+): void {
+  if (!Array.isArray(rawEdges)) return;
+  const edges = rawEdges.filter(
+    (e): e is { from: string; to: string; port: string } =>
+      isRecord(e) && typeof e.from === 'string' && typeof e.to === 'string' && typeof e.port === 'string',
+  );
+  for (const [id, node] of nodeMap) {
+    if (node.type !== 'for_each' || Array.isArray(node.body) || (isRecord(node.body) && Array.isArray(node.body.nodes))) {
+      continue;
+    }
+    const starts = edges.filter(e => e.from === id && (e.port === 'item' || e.port === 'body')).map(e => e.to);
+    const seen = new Set<string>(starts);
+    const queue = [...starts];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (!loopParents.has(curr)) loopParents.set(curr, id);
+      for (const e of edges) {
+        if (e.from === curr && e.to !== id && !seen.has(e.to)) {
+          seen.add(e.to);
+          queue.push(e.to);
+        }
+      }
+    }
+  }
+}
+
+function extractStepAndLoopRefs(
+  value: unknown,
+  stepRefs: Set<string>,
+  state: { usesLoop: boolean },
+  allowBareScopeString = false,
+  depth = 0,
+): void {
+  if (depth > 32 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (!allowBareScopeString) return;
+    const stepMatch = STEP_REF_PATH_RE.exec(value);
+    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
+    if (LOOP_REF_PATH_RE.test(value)) state.usesLoop = true;
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractStepAndLoopRefs(item, stepRefs, state, false, depth + 1);
+    return;
+  }
+  if (!isRecord(value)) return;
+  if (typeof value.$expr === 'string') {
+    const stripped = value.$expr.replace(EXPR_STRING_LITERAL_RE, '""');
+    EXPR_STEP_REF_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = EXPR_STEP_REF_RE.exec(stripped)) !== null) {
+      if (match[1]) stepRefs.add(match[1]);
+    }
+    if (EXPR_LOOP_REF_RE.test(stripped)) state.usesLoop = true;
+    return;
+  }
+  if (typeof value.path === 'string') {
+    const stepMatch = STEP_REF_PATH_RE.exec(value.path);
+    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
+    if (LOOP_REF_PATH_RE.test(value.path)) state.usesLoop = true;
+  }
+  for (const child of Object.values(value)) {
+    extractStepAndLoopRefs(child, stepRefs, state, false, depth + 1);
+  }
+}
+
+function collectNodeDependencyRefs(
+  nodeDef: Record<string, unknown> | undefined,
+  mode: 'condition' | 'inputs',
+): { readonly stepRefs: Set<string>; readonly usesLoop: boolean } {
+  const stepRefs = new Set<string>();
+  const state = { usesLoop: false };
+  if (!nodeDef) return { stepRefs, usesLoop: false };
+  if (mode === 'condition') {
+    if (nodeDef.type === 'branch') {
+      extractStepAndLoopRefs(nodeDef.condition, stepRefs, state, false, 0);
+    } else if (nodeDef.type === 'switch' && Array.isArray(nodeDef.cases)) {
+      for (const entry of nodeDef.cases) {
+        if (!isRecord(entry)) continue;
+        extractStepAndLoopRefs(entry.condition ?? entry.when, stepRefs, state, false, 0);
+      }
+    }
+    return { stepRefs, usesLoop: state.usesLoop };
+  }
+  for (const key of NODE_DATA_INPUT_KEYS) {
+    if (Object.hasOwn(nodeDef, key)) {
+      extractStepAndLoopRefs(nodeDef[key], stepRefs, state, true, 0);
+    }
+  }
+  return { stepRefs, usesLoop: state.usesLoop };
+}
+
+function classifyDryRunStep(
+  step: DryRunStepTraceWithExecutionKind,
+  nodeDef: Record<string, unknown> | undefined,
+  executedReadOnlyHooks: number,
+): { readonly provenance: DryRunStepProvenanceKind; readonly reason: string } {
+  if (step.usedPinData || step.executionKind === 'pinned') {
+    return { provenance: 'pinned', reason: 'pin_data' };
+  }
+  const outputObj = isRecord(step.output) ? step.output : null;
+  if (
+    outputObj !== null &&
+    outputObj.skipped === true &&
+    (outputObj.runMode === 'draft' || nodeDef?.runMode === 'draft')
+  ) {
+    return { provenance: 'skipped', reason: 'draft_mode' };
+  }
+  if (
+    step.paused === true ||
+    (outputObj !== null && outputObj.paused === true && (outputObj.runMode === 'manual' || nodeDef?.runMode === 'manual'))
+  ) {
+    return { provenance: 'suppressed', reason: 'manual_approval_paused' };
+  }
+  if (step.type === 'approval') {
+    return { provenance: 'suppressed', reason: 'approval_suppressed_in_dry_run' };
+  }
+  if (step.type === 'http_request') {
+    const method = typeof nodeDef?.method === 'string' ? nodeDef.method.toUpperCase() : 'GET';
+    const isReadOnlyHttp =
+      READ_ONLY_HTTP_METHODS.has(method) &&
+      nodeDef?.sideEffects !== 'idempotent' &&
+      nodeDef?.sideEffects !== 'non_idempotent';
+    return isReadOnlyHttp
+      ? { provenance: 'simulated', reason: 'synthetic_http_read_output' }
+      : { provenance: 'suppressed', reason: 'http_write_suppressed' };
+  }
+  if (step.type === 'connect_tool') {
+    return nodeDef?.sideEffects === 'none'
+      ? { provenance: 'simulated', reason: 'synthetic_read_only_tool_output' }
+      : { provenance: 'suppressed', reason: 'external_write_suppressed' };
+  }
+  if (EXTERNAL_ACTION_NODE_TYPES.has(step.type)) {
+    return { provenance: 'suppressed', reason: 'external_action_suppressed' };
+  }
+  if (step.type === 'file_transform') {
+    return step.skippedWrite === true || nodeDef?.operation === 'blob_put'
+      ? { provenance: 'suppressed', reason: 'external_write_suppressed' }
+      : { provenance: 'simulated', reason: 'synthetic_file_transform_output' };
+  }
+  if (step.type === 'code') {
+    if (step.executionKind === 'executed') {
+      return { provenance: 'executed', reason: 'code_evaluated' };
+    }
+    const isStubbedCode =
+      step.executionKind === 'simulated' ||
+      step.skippedWrite === true ||
+      (outputObj !== null &&
+        outputObj.dryRun === true &&
+        (outputObj.skippedWrite === true || outputObj.simulated === true));
+    return isStubbedCode
+      ? { provenance: 'simulated', reason: 'code_not_evaluated_in_dry_run' }
+      : { provenance: 'executed', reason: 'code_evaluated' };
+  }
+  if (step.type === 'query' || step.type === 'refresh_entity') {
+    if (step.executionKind === 'executed') {
+      return { provenance: 'executed', reason: 'read_only_hook_executed' };
+    }
+    const isSynthetic = outputObj !== null && outputObj.dryRun === true;
+    return !isSynthetic && executedReadOnlyHooks > 0
+      ? { provenance: 'executed', reason: 'read_only_hook_executed' }
+      : { provenance: 'simulated', reason: 'synthetic_read_only_output' };
+  }
+  if (step.type === 'wait' || step.type === 'hold_until') {
+    return { provenance: 'simulated', reason: 'timer_simulated' };
+  }
+  if (step.type === 'llm') {
+    return { provenance: 'simulated', reason: 'synthetic_llm_preview' };
+  }
+  if (step.skippedWrite === true) {
+    return { provenance: 'suppressed', reason: 'external_write_suppressed' };
+  }
+  if (outputObj !== null && outputObj.dryRun === true && outputObj.simulated === true) {
+    return { provenance: 'simulated', reason: 'synthetic_dry_run_output' };
+  }
+  if (PURE_KERNEL_NODE_TYPES.has(step.type)) {
+    return { provenance: 'executed', reason: 'kernel_evaluated' };
+  }
+  return { provenance: step.executionKind ?? 'simulated', reason: 'synthetic_dry_run_output' };
+}
+
+export function buildDryRunProvenance(
+  definition: unknown,
+  result: DryRunSimulationResult & { readonly trace?: readonly DryRunStepTraceWithExecutionKind[] },
+): DryRunProvenanceSummary {
+  const declaredNodes: DeclaredNodeInfo[] = [];
+  const nodeMap = new Map<string, Record<string, unknown>>();
+  const loopParents = new Map<string, string>();
+  if (isRecord(definition)) {
+    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap, loopParents);
+    collectEdgeLoopParents(definition.edges, nodeMap, loopParents);
+  }
+  const traceSteps: readonly DryRunStepTraceWithExecutionKind[] = Array.isArray(result.steps)
+    ? result.steps
+    : Array.isArray(result.trace)
+      ? result.trace
+      : [];
+  const reachedIds = new Set<string>();
+  const classifiedSteps: DryRunStepProvenance[] = [];
+  const syntheticSourcesByStep = new Map<string, Set<string>>();
+  const inconclusiveBranchIds: string[] = [];
+  const seenInconclusive = new Set<string>();
+
+  const collectSyntheticDeps = (nodeId: string, refs: { readonly stepRefs: Set<string>; readonly usesLoop: boolean }): string[] => {
+    const found = new Set<string>();
+    for (const refId of refs.stepRefs) {
+      const sources = syntheticSourcesByStep.get(refId);
+      if (sources) {
+        for (const src of sources) found.add(src);
+      }
+    }
+    if (refs.usesLoop) {
+      const parentLoop = loopParents.get(nodeId);
+      if (parentLoop) {
+        const sources = syntheticSourcesByStep.get(parentLoop);
+        if (sources) {
+          for (const src of sources) found.add(src);
+        }
+      }
+    }
+    return [...found];
+  };
+
+  for (const step of traceSteps) {
+    reachedIds.add(step.nodeId);
+    const nodeDef = nodeMap.get(step.nodeId);
+    const { provenance, reason } = classifyDryRunStep(
+      step,
+      nodeDef,
+      result.executedReadOnlyHooks,
+    );
+    let inconclusiveDeps: string[] = [];
+    if (step.type === 'branch' || step.type === 'switch') {
+      inconclusiveDeps = collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'condition'));
+      if (inconclusiveDeps.length > 0 && !seenInconclusive.has(step.nodeId)) {
+        seenInconclusive.add(step.nodeId);
+        inconclusiveBranchIds.push(step.nodeId);
+      }
+    }
+    if (provenance === 'simulated' || provenance === 'suppressed') {
+      syntheticSourcesByStep.set(step.nodeId, new Set([step.nodeId]));
+    } else if (provenance === 'pinned') {
+      syntheticSourcesByStep.delete(step.nodeId);
+    } else if (provenance === 'executed') {
+      const inheritedDeps =
+        step.type === 'branch' || step.type === 'switch'
+          ? inconclusiveDeps
+          : collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'inputs'));
+      if (inheritedDeps.length > 0) {
+        syntheticSourcesByStep.set(step.nodeId, new Set(inheritedDeps));
+      } else {
+        syntheticSourcesByStep.delete(step.nodeId);
+      }
+    }
+    classifiedSteps.push({
+      nodeId: step.nodeId,
+      type: step.type,
+      status: step.status,
+      provenance,
+      reason,
+      ...(inconclusiveDeps.length > 0
+        ? { inconclusive: true as const, dependsOnSyntheticSteps: inconclusiveDeps }
+        : {}),
+    });
+  }
+  for (const declared of declaredNodes) {
+    if (!reachedIds.has(declared.id)) {
+      classifiedSteps.push({
+        nodeId: declared.id,
+        type: declared.type,
+        status: 'unreached',
+        provenance: 'skipped',
+        reason: 'unreached',
+      });
+    }
+  }
+  const counts: Record<DryRunStepProvenanceKind, number> = {
+    executed: 0,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 0,
+    skipped: 0,
+  };
+  for (const entry of classifiedSteps) {
+    counts[entry.provenance] += 1;
+  }
+  return {
+    externalCallsExecuted: 0,
+    counts,
+    inconclusive: inconclusiveBranchIds,
+    steps: classifiedSteps,
+  };
+}
+
+async function runCliDryRun(
+  definition: unknown,
+  triggerPayload: unknown,
+  options: { readonly ignorePins?: boolean } = {},
+): Promise<{
+  readonly result: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] };
+  readonly provenance: DryRunProvenanceSummary;
+  readonly pinWarnings: readonly string[];
+}> {
+  const triggerId =
+    isRecord(definition) && isRecord(definition.trigger) && typeof definition.trigger.id === 'string'
+      ? definition.trigger.id
+      : undefined;
+  const rawPinData =
+    isRecord(definition) && isRecord(definition.pinData) ? definition.pinData : undefined;
+  const nonTriggerPinIds = rawPinData
+    ? Object.keys(rawPinData).filter(id => id !== triggerId)
+    : [];
+
+  let effectiveDefinition: unknown = definition;
+  if (options.ignorePins && isRecord(definition) && rawPinData) {
+    if (triggerPayload === undefined && triggerId !== undefined && Object.hasOwn(rawPinData, triggerId)) {
+      effectiveDefinition = {
+        ...definition,
+        pinData: { [triggerId]: rawPinData[triggerId] },
+      };
+    } else {
+      const { pinData: _omitPinData, ...withoutPins } = definition;
+      effectiveDefinition = withoutPins;
+    }
+  }
+
+  const declaredNodes: DeclaredNodeInfo[] = [];
+  const nodeMap = new Map<string, Record<string, unknown>>();
+  const loopParents = new Map<string, string>();
+  if (isRecord(effectiveDefinition)) {
+    collectDeclaredNodes(effectiveDefinition.nodes, declaredNodes, nodeMap, loopParents);
+    collectEdgeLoopParents(effectiveDefinition.edges, nodeMap, loopParents);
+  }
+  const existingPins: Record<string, unknown> =
+    isRecord(effectiveDefinition) && isRecord(effectiveDefinition.pinData) ? { ...effectiveDefinition.pinData } : {};
+
+  let nativeCodeEvaluatorCalled = false;
+  const trackedEvaluator: DryRunCodeEvaluator = (node, input) => {
+    nativeCodeEvaluatorCalled = true;
+    return evaluateDryRunJsCode(node, input);
+  };
+
+  let simResult: DryRunSimulationResult = await simulateFlowDryRun(effectiveDefinition, {
+    ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+    codeEvaluator: trackedEvaluator,
+  } as DryRunSimulationOptionsWithCode);
+
+  const evaluatedCodeOutputs = new Map<string, unknown>();
+
+  if (!nativeCodeEvaluatorCalled && simResult.ok) {
+    for (let pass = 0; pass < DRY_RUN_MAX_FALLBACK_CODE_PASSES; pass++) {
+      const stepCounts = new Map<string, number>();
+      for (const s of simResult.steps) {
+        stepCounts.set(s.nodeId, (stepCounts.get(s.nodeId) ?? 0) + 1);
+      }
+      let targetIdx = -1;
+      for (let i = 0; i < simResult.steps.length; i++) {
+        const step = simResult.steps[i]!;
+        if (
+          step.type !== 'code' ||
+          step.status !== 'succeeded' ||
+          step.usedPinData ||
+          step.skippedWrite !== true ||
+          evaluatedCodeOutputs.has(step.nodeId) ||
+          (stepCounts.get(step.nodeId) ?? 0) !== 1
+        ) {
+          continue;
+        }
+        const nodeDef = nodeMap.get(step.nodeId);
+        if (!isJsCodeNodeDef(nodeDef) || (nodeDef?.runMode !== undefined && nodeDef.runMode !== 'live')) {
+          continue;
+        }
+        if (isRecord(step.output) && step.output.dryRun === true && step.output.skippedWrite === true) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) break;
+      const targetStep = simResult.steps[targetIdx]!;
+      const targetNodeDef = nodeMap.get(targetStep.nodeId)!;
+      const resolvedInput = isRecord(targetStep.output) ? targetStep.output.args : undefined;
+      try {
+        const evaluated = evaluateDryRunJsCode(targetNodeDef, resolvedInput);
+        evaluatedCodeOutputs.set(targetStep.nodeId, evaluated);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const failedStep: DryRunStepTraceWithExecutionKind = {
+          nodeId: targetStep.nodeId,
+          type: targetStep.type,
+          status: 'failed',
+          usedPinData: false,
+          executionKind: 'executed',
+          ...(targetStep.durationMs !== undefined ? { durationMs: targetStep.durationMs } : {}),
+          error: message,
+        };
+        const prefixSteps: DryRunStepTraceWithExecutionKind[] = simResult.steps.slice(0, targetIdx).map((s) => {
+          if (!evaluatedCodeOutputs.has(s.nodeId)) return s;
+          const { skippedWrite: _omit, ...rest } = s;
+          return { ...rest, usedPinData: false, executionKind: 'executed' as const };
+        });
+        simResult = {
+          ...simResult,
+          ok: false,
+          finalStatus: 'failed',
+          error: message,
+          steps: [...prefixSteps, failedStep],
+        };
+        break;
+      }
+      const nextPins: Record<string, unknown> = { ...existingPins };
+      for (const [nodeId, outVal] of evaluatedCodeOutputs) {
+        nextPins[nodeId] = outVal;
+      }
+      simResult = await simulateFlowDryRun(effectiveDefinition, {
+        ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+        pinData: nextPins,
+        codeEvaluator: trackedEvaluator,
+      } as DryRunSimulationOptionsWithCode);
+      if (!simResult.ok) break;
+    }
+  }
+
+  const normalizedSteps: DryRunStepTraceWithExecutionKind[] = (simResult.steps as readonly DryRunStepTraceWithExecutionKind[]).map((step) => {
+    if (!evaluatedCodeOutputs.has(step.nodeId)) return step;
+    const { skippedWrite: _omit, ...rest } = step;
+    return {
+      ...rest,
+      usedPinData: false,
+      executionKind: 'executed' as const,
+    };
+  });
+
+  const normalizedResult: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] } = {
+    ...simResult,
+    steps: normalizedSteps,
+  };
+  const provenance = buildDryRunProvenance(effectiveDefinition, normalizedResult);
+  const stepsWithExecutionKind: DryRunStepTraceWithExecutionKind[] = normalizedSteps.map((step, index) => ({
+    ...step,
+    executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
+  }));
+
+  const pinWarnings: string[] = [];
+  if (triggerPayload !== undefined && !options.ignorePins && nonTriggerPinIds.length > 0) {
+    const nonTriggerPinSet = new Set(nonTriggerPinIds);
+    const shadowedSteps: string[] = [];
+    const seenShadowed = new Set<string>();
+    for (const step of stepsWithExecutionKind) {
+      if (step.usedPinData && nonTriggerPinSet.has(step.nodeId) && !seenShadowed.has(step.nodeId)) {
+        seenShadowed.add(step.nodeId);
+        shadowedSteps.push(step.nodeId);
+      }
+    }
+    if (shadowedSteps.length > 0) {
+      pinWarnings.push(
+        `Static pinData shadowed custom trigger input on step(s): ${shadowedSteps.join(', ')}. Re-run with --ignore-pins to bypass static step pins.`,
+      );
+    } else {
+      pinWarnings.push(
+        `Flow defines static non-trigger pinData on step(s): ${nonTriggerPinIds.join(', ')} alongside custom trigger input. Re-run with --ignore-pins to bypass static step pins.`,
+      );
+    }
+  }
+
+  return {
+    result: {
+      ...normalizedResult,
+      steps: stepsWithExecutionKind,
+    },
+    provenance,
+    pinWarnings,
+  };
+}
+
+function computeRequiredFixtures(
+  provenance: DryRunProvenanceSummary,
+  steps: readonly DryRunStepTraceWithExecutionKind[],
+): string[] {
+  if (provenance.inconclusive.length === 0) return [];
+  const required = new Set<string>();
+  for (const step of provenance.steps) {
+    if (step.inconclusive && step.dependsOnSyntheticSteps) {
+      for (const depId of step.dependsOnSyntheticSteps) {
+        required.add(depId);
+      }
+    }
+  }
+  for (const step of steps) {
+    if (step.executionKind === 'simulated') {
+      required.add(step.nodeId);
+    }
+  }
+  return [...required];
+}
+
 async function responseBody(response: Response): Promise<unknown> {
   const text = await response.text();
-  try { return JSON.parse(text) as unknown; }
+  try { return parseJsonPreservingUnsafeIds(text); }
   catch {
     if (response.ok) throw new Error('Invalid JSON response');
     return { ok: false, status: response.status, error: text };
@@ -163,9 +1380,12 @@ async function importOpenApi(options: Options, io: CliIo): Promise<number> {
   return 0;
 }
 
+const DESCRIPTORS_MAX_FILE_BYTES = 5 * 1024 * 1024;
+const DESCRIPTOR_SCHEMA_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const FORBIDDEN_DESCRIPTOR_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SHOPIFY_FLOW_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'out', 'json']);
-const SHOPIFY_FLOW_USAGE = 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--out <path>] [--json]';
+const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'descriptors', 'out', 'json']);
+const SHOPIFY_FLOW_USAGE = COMMAND_HELP.get('import-shopify-flow')!.usage;
 
 function isIanaTimeZone(value: string): boolean {
   if (!/^[A-Za-z][A-Za-z0-9_+/-]{0,63}$/.test(value)) return false;
@@ -177,15 +1397,128 @@ function isIanaTimeZone(value: string): boolean {
   }
 }
 
-function shopifyToolDescriptors() {
-  return exportTop25ConnectTools().map(tool => ({
-    name: tool.name,
-    schemaHash: tool.schemaHash,
-    inputSchema: tool.inputSchema as Record<string, unknown>,
-    readOnly: tool.sideEffects === 'none',
-    idempotent: tool.sideEffects === 'idempotent',
-    nonIdempotent: tool.sideEffects === 'non_idempotent',
-  }));
+export function buildBundledToolDescriptors(): Map<string, ToolSchemaPinDescriptor> {
+  const descriptors = new Map<string, ToolSchemaPinDescriptor>();
+  for (const tool of exportTop25ConnectTools()) {
+    const readOnly = tool.sideEffects === 'none';
+    const idempotent = tool.sideEffects === 'idempotent' || readOnly;
+    descriptors.set(tool.name, {
+      name: tool.name,
+      schemaHash: tool.schemaHash,
+      inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : {},
+      ...(isRecord(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
+      readOnly,
+      idempotent,
+      nonIdempotent: tool.sideEffects === 'non_idempotent',
+    });
+  }
+  return descriptors;
+}
+
+function normalizeDescriptorEntry(raw: unknown, fallbackName?: string): ToolSchemaPinDescriptor {
+  if (!isRecord(raw)) {
+    throw new Error(`Invalid tool descriptor${fallbackName ? ` "${fallbackName}"` : ''}: expected a JSON object`);
+  }
+  let name: string;
+  if (raw.name !== undefined) {
+    if (typeof raw.name !== 'string' || !raw.name.trim()) {
+      throw new Error('Tool descriptor is missing a valid string "name"');
+    }
+    name = raw.name.trim();
+    if (fallbackName !== undefined && name !== fallbackName) {
+      throw new Error(`Tool descriptor name "${name}" does not match key "${fallbackName}"`);
+    }
+  } else if (fallbackName !== undefined && fallbackName.trim()) {
+    name = fallbackName.trim();
+  } else {
+    throw new Error('Tool descriptor is missing a valid string "name"');
+  }
+  if (typeof raw.schemaHash !== 'string' || !DESCRIPTOR_SCHEMA_HASH_RE.test(raw.schemaHash)) {
+    throw new Error(`Invalid tool descriptor "${name}": schemaHash must match sha256:<64 hex chars>`);
+  }
+  if (raw.inputSchema !== undefined && typeof raw.inputSchema !== 'boolean' && !isRecord(raw.inputSchema)) {
+    throw new Error(`Invalid tool descriptor "${name}": inputSchema must be a JSON object`);
+  }
+  if (raw.outputSchema !== undefined && !isRecord(raw.outputSchema)) {
+    throw new Error(`Invalid tool descriptor "${name}": outputSchema must be a JSON object`);
+  }
+  const inputSchema: Record<string, unknown> = isRecord(raw.inputSchema) ? raw.inputSchema : {};
+  let readOnly: boolean | undefined;
+  let idempotent: boolean | undefined;
+  let nonIdempotent: boolean | undefined;
+  if (raw.readOnly !== undefined || raw.idempotent !== undefined || raw.nonIdempotent !== undefined) {
+    if (raw.readOnly !== undefined && typeof raw.readOnly !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": readOnly must be a boolean`);
+    }
+    if (raw.idempotent !== undefined && typeof raw.idempotent !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": idempotent must be a boolean`);
+    }
+    if (raw.nonIdempotent !== undefined && typeof raw.nonIdempotent !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": nonIdempotent must be a boolean`);
+    }
+    readOnly = raw.readOnly;
+    idempotent = raw.idempotent;
+    nonIdempotent = raw.nonIdempotent;
+  } else if (raw.sideEffects === 'none' || raw.sideEffects === 'idempotent' || raw.sideEffects === 'non_idempotent') {
+    readOnly = raw.sideEffects === 'none';
+    idempotent = raw.sideEffects === 'idempotent' || readOnly;
+    nonIdempotent = raw.sideEffects === 'non_idempotent';
+  } else if (isRecord(raw.annotations)) {
+    const ro = raw.annotations.readOnlyHint === true;
+    const nonIdem = !ro && (raw.annotations.destructiveHint === true || raw.annotations.idempotentHint === false);
+    const idem = ro || (raw.annotations.idempotentHint === true && !nonIdem);
+    readOnly = ro;
+    idempotent = idem;
+    nonIdempotent = nonIdem;
+  }
+  return {
+    name,
+    schemaHash: raw.schemaHash,
+    inputSchema,
+    ...(isRecord(raw.outputSchema) ? { outputSchema: raw.outputSchema } : {}),
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(idempotent !== undefined ? { idempotent } : {}),
+    ...(nonIdempotent !== undefined ? { nonIdempotent } : {}),
+  };
+}
+
+export async function loadToolDescriptors(path: string | undefined): Promise<Map<string, ToolSchemaPinDescriptor>> {
+  if (path === undefined) return buildBundledToolDescriptors();
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error('Descriptors path must be a file');
+  if (info.size > DESCRIPTORS_MAX_FILE_BYTES) throw new Error(`Descriptors file exceeds ${DESCRIPTORS_MAX_FILE_BYTES} bytes`);
+  let parsed: unknown;
+  try {
+    parsed = parseJsonPreservingUnsafeIds(await readFile(path, 'utf8'));
+  } catch {
+    throw new Error('Descriptors file is not valid JSON');
+  }
+  const descriptors = new Map<string, ToolSchemaPinDescriptor>();
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) {
+      const normalized = normalizeDescriptorEntry(entry);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  if (isRecord(parsed) && Array.isArray(parsed.tools)) {
+    for (const entry of parsed.tools) {
+      const normalized = normalizeDescriptorEntry(entry);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  if (isRecord(parsed)) {
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (FORBIDDEN_DESCRIPTOR_KEYS.has(key)) {
+        throw new Error(`Invalid tool descriptor key "${key}"`);
+      }
+      const normalized = normalizeDescriptorEntry(entry, key);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  throw new Error('--descriptors file must contain a JSON array, a { tools: [...] } object, or a map of tool descriptors');
 }
 
 async function importShopifyFlowFile(options: Options, io: CliIo): Promise<number> {
@@ -199,12 +1532,13 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
   const info = await stat(options.path);
   if (!info.isFile()) throw new Error('Shopify Flow path must be a file');
   if (info.size > SHOPIFY_FLOW_MAX_FILE_BYTES) throw new Error(`Shopify Flow file exceeds ${SHOPIFY_FLOW_MAX_FILE_BYTES} bytes`);
+  const toolDescriptors = await loadToolDescriptors(options.descriptors);
   const raw = new Uint8Array(await readFile(options.path));
   const imported = importShopifyFlow(raw, {
     ...(options.slug ? { slug: options.slug } : {}),
     ...(options.profile ? { connectProfileSlug: options.profile } : {}),
     ...(options.timezone ? { timezone: options.timezone } : {}),
-    toolDescriptors: shopifyToolDescriptors(),
+    toolDescriptors,
   });
   const leakedSecrets = scanRawSecrets(imported.definition).length + scanRawSecrets(imported.report).length;
   const ok = imported.ok && leakedSecrets === 0;
@@ -288,7 +1622,7 @@ async function verifyBundleFile(options: Options, io: CliIo): Promise<number> {
   if (!info.isFile()) throw new Error('Bundle path must be a file');
   if (info.size > BUNDLE_MAX_FILE_BYTES) throw new Error(`Bundle exceeds ${BUNDLE_MAX_FILE_BYTES} bytes`);
   let parsed: unknown;
-  try { parsed = JSON.parse(await readFile(options.path, 'utf8')) as unknown; }
+  try { parsed = parseJsonPreservingUnsafeIds(await readFile(options.path, 'utf8')); }
   catch { throw new Error('Bundle file is not valid JSON'); }
   const document = isRecord(parsed) && parsed.ok === true && isRecord(parsed.bundle) ? parsed.bundle : parsed;
   const hasSignature = isRecord(document) && document.signature !== undefined;
@@ -412,7 +1746,7 @@ async function watchRunStream(
       }
       const rawData = currentData.join('\n');
       let parsed: unknown = rawData;
-      try { parsed = JSON.parse(rawData); } catch {}
+      try { parsed = parseJsonPreservingUnsafeIds(rawData); } catch {}
       io.stdout(`${JSON.stringify({ event: currentEvent, data: parsed })}\n`);
       if (currentEvent === 'done') {
         const reason = isRecord(parsed) && typeof parsed.reason === 'string' ? parsed.reason : undefined;
@@ -517,9 +1851,41 @@ export async function runCli(argv: readonly string[], io: CliIo = {
 }): Promise<number> {
   try {
     const [command, ...args] = argv;
+    if (!command || command === '--help' || command === '-h') {
+      io.stdout(formatGlobalHelp());
+      return 0;
+    }
+    if (command === '--version' || command === '-v') {
+      io.stdout(`${await readCliVersion()}\n`);
+      return 0;
+    }
+    if (command === 'help') {
+      const target = args[0];
+      if (!target || target === '--help' || target === '-h') {
+        io.stdout(formatGlobalHelp());
+        return 0;
+      }
+      if (args.length > 1) throw new Error('Unexpected positional argument');
+      const helpSpec = COMMAND_HELP.get(target);
+      if (!helpSpec) throw new Error(`Unknown command: ${target}`);
+      io.stdout(formatCommandHelp(helpSpec));
+      return 0;
+    }
+    const commandSpec = COMMAND_HELP.get(command);
+    if (!commandSpec) {
+      throw new Error(COMMAND_USAGE_LINE);
+    }
+    if (args.includes('--help') || args.includes('-h')) {
+      io.stdout(formatCommandHelp(commandSpec));
+      return 0;
+    }
     const options = parseOptions(args);
     if (options.dryRun && command !== 'apply' && command !== 'plan' && command !== 'test') throw new Error('--dry-run is only supported by test, plan and apply');
     if (options.overridePolicy && command !== 'replay') throw new Error('--override-policy is only supported by replay');
+    if (options.ignorePins && command !== 'test') throw new Error('--ignore-pins is only supported by test');
+    if (options.strict && command !== 'test') throw new Error('--strict is only supported by test');
+    if (options.input !== undefined && command !== 'test') throw new Error('--input is only supported by test');
+    if (options.trigger !== undefined && command !== 'test') throw new Error('--trigger is only supported by test');
     if (options.refresh && command !== 'discover-tools') throw new Error('--refresh is only supported by discover-tools');
     if (options.idempotencyKey !== undefined && command !== 'trigger' && command !== 'replay') {
       throw new Error('--idempotency-key is only supported by trigger and replay');
@@ -535,6 +1901,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       throw new Error('--hmac-key-env, --expected-key-id and --allow-unsigned are only supported by verify-bundle');
     }
     if (options.timezone !== undefined && command !== 'import-shopify-flow') throw new Error('--timezone is only supported by import-shopify-flow');
+    if (options.descriptors !== undefined && command !== 'import-n8n' && command !== 'import-shopify-flow') {
+      throw new Error('--descriptors is only supported by import-n8n and import-shopify-flow');
+    }
     if (command === 'import-openapi') return await importOpenApi(options, io);
     if (command === 'import-shopify-flow') return await importShopifyFlowFile(options, io);
     if (command === 'verify-bundle') return await verifyBundleFile(options, io);
@@ -558,17 +1927,75 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       return result.ok ? 0 : 1;
     }
     if (command === 'test') {
+      if (options.trigger !== undefined && options.input !== undefined) {
+        throw new Error('--trigger cannot be combined with --input');
+      }
       const definition = await readJson(options.path);
-      const result = await simulateFlowDryRun(definition, options.trigger ? { triggerPayload: await readJson(options.trigger) } : {});
-      io.stdout(json(result));
-      return result.ok ? 0 : 1;
+      const triggerPayload = await readTestInput(options);
+      const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload, {
+        ignorePins: options.ignorePins,
+      });
+      const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
+      const simulatedDecisionPathVerified =
+        result.ok && provenance.inconclusive.length === 0 && pinWarnings.length === 0;
+      const businessOutcomeVerified = simulatedDecisionPathVerified;
+      const liveProviderVerified = false as const;
+      if (pinWarnings.length > 0) {
+        for (const warning of pinWarnings) {
+          io.stderr(`Warning: ${warning}\n`);
+        }
+      }
+      if (result.ok && !simulatedDecisionPathVerified) {
+        const details: string[] = [];
+        if (provenance.inconclusive.length > 0) {
+          details.push(`inconclusive=[${provenance.inconclusive.join(', ')}]`);
+        }
+        if (requiredFixtures.length > 0) {
+          details.push(`requiredFixtures=[${requiredFixtures.join(', ')}]`);
+        }
+        if (pinWarnings.length > 0) {
+          details.push(`pinWarnings=${pinWarnings.length}`);
+        }
+        if (options.strict) {
+          const hints: string[] = [];
+          if (requiredFixtures.length > 0) {
+            hints.push(`add pinData fixtures for [${requiredFixtures.join(', ')}]`);
+          }
+          if (pinWarnings.length > 0) {
+            hints.push('re-run with --ignore-pins or remove shadowing static pinData');
+          }
+          const actionHint = hints.length > 0 ? ` Next step: ${hints.join(' and ')}.` : '';
+          io.stderr(
+            `Strict test failed: simulatedDecisionPathVerified=false (${details.join('; ')}; liveProviderVerified=false).${actionHint}\n`,
+          );
+        } else {
+          io.stderr(
+            `Dry-run summary: simulatedDecisionPathVerified=false (${details.join('; ')}; liveProviderVerified=false). Pass --strict to fail CI when the simulated decision path is unverified.\n`,
+          );
+        }
+      }
+      io.stdout(json({
+        ...result,
+        simulatedDecisionPathVerified,
+        businessOutcomeVerified,
+        liveProviderVerified,
+        requiredFixtures,
+        provenance,
+        ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
+      }));
+      if (!result.ok) return 1;
+      if (options.strict && !simulatedDecisionPathVerified) return 1;
+      return 0;
     }
     if (command === 'import-n8n') {
       const raw = await readJson(options.path);
-      const imported = importN8nWorkflow(raw, {
+      const toolDescriptors = await loadToolDescriptors(options.descriptors);
+      const importOptions: N8nImportOptionsWithDescriptors = {
         ...(options.slug ? { slug: options.slug } : {}),
         ...(options.profile ? { connectProfileSlug: options.profile } : {}),
-      });
+        toolDescriptors,
+      };
+      const imported = (io.importN8n ?? importN8nWorkflow)(raw, importOptions);
       if (options.out) {
         if (imported.ok) {
           await writeFile(options.out, json(imported.definition), { flag: 'wx' });
@@ -578,9 +2005,6 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         io.stdout(json(options.stdout ? imported.definition : imported));
       }
       return imported.ok ? 0 : 1;
-    }
-    if (!command || !['plan', 'apply', 'export', 'runs', 'replay', 'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals'].includes(command)) {
-      throw new Error('Usage: archway-flows <init|validate|test|import-n8n|import-shopify-flow|import-openapi|verify-bundle|plan|apply|export|runs|replay|discover-tools|trigger|watch|mint-token|approvals>');
     }
     const env = io.env ?? process.env;
     const api = options.api ?? env.ARCHWAY_FLOWS_API_URL;
@@ -713,6 +2137,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         if (!planResponse.ok || !isRecord(planBody) || planBody.ok !== true || typeof planBody.before_revision !== 'string' || typeof planBody.plan_hash !== 'string') { io.stdout(json(planBody)); return 1; }
         request = { method: 'POST', headers, body: JSON.stringify({ config, dry_run: false, prune: options.prune, expected_revision: planBody.before_revision, plan_hash: planBody.plan_hash }) };
       }
+    } else if (command === 'list') {
+      if (options.path) throw new Error('Unexpected positional argument');
+      url = new URL('v1/flows', base);
     } else if (command === 'export') {
       url = new URL('v1/config/export', base);
     } else {

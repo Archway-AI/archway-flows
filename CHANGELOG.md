@@ -17,7 +17,8 @@ All notable changes to Archway Flows are documented in this file.
 
 ### Flows Studio, importers, and runtime
 - Redesigned Flows Studio with icon step cards, orthogonal edge routing, horizontal and vertical canvas layouts, a structured condition builder, consolidated Check findings, live run overlays and elapsed waits, `runMode` and `reentryPolicy` controls, a code step editor with isolated preview, past-run shadow comparison, a run provenance drawer, and a trigger tester.
-- Added hosted public form and chat pages (`/forms/[token]`, `/chat/[token]`), Connect MCP binding management cards with unified per-card busy locks, independent delete tracking, and keyboard focus management, and 18 validated starter templates across the 6 estate apps plus CRM and operations.
+- Added hosted public form and chat pages (`/forms/[token]`, `/chat/[token]`), Connect MCP binding management cards with unified per-card busy locks, independent delete tracking, and keyboard focus management, and 18 validated starter templates across all 7 estate apps (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, `crm`, and `helpdesk`) and operations.
+- Added `--help`, `-h`, `help`, `--version`, `-v`, subcommand help, no-args usage output, and npm package metadata to `@archwayai/flows-cli`.
 - Added Shopify Flow (`.flow`) and n8n workflow importers with Liquid-to-`$expr` translation and pre-publish connected-account verification.
 - Added `file_transform`, native multi-provider `llm` configuration, email triggers, and `ConnectBindingStore` support across the Rust worker, kernel, WASM bundle, and API control plane.
 

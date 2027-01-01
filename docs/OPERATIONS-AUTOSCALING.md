@@ -9,7 +9,7 @@ Archway Flows separates stateless HTTP ingress from durable Temporal execution a
 | Component | Runtime | Scaling Axis | Queue / Binding |
 |---|---|---|---|
 | `flows-api` | Node.js 24 (Hono) | Horizontal replicas behind TLS reverse proxy | HTTP `127.0.0.1:4101` (container port `3000`) |
-| `flows-worker` | Rust (`temporalio-sdk`, `wasmi`, `rmcp`) | Horizontal replicas per Temporal task queue | `TEMPORAL_TASK_QUEUE` (default `archway-flows`), bridge `127.0.0.1:7234` |
+| `flows-worker` | Rust (`temporalio-sdk`, `wasmi`, QuickJS-NG via `flows-js-runner`, `rmcp`) | Horizontal replicas per Temporal task queue | `TEMPORAL_TASK_QUEUE` (default `archway-flows`), bridge `127.0.0.1:7234` |
 | `flows-agent` | Node.js 24 (`@archwayai/flows-agent-worker`) | Independent replica pool sized to LLM concurrency | Signed HTTP endpoint (`ARCHWAY_FLOWS_AGENT_WORKER_URL`) or `flows-agent` queue |
 | `flows-runner-archd` | Rust (Linux 6.x/7.x Landlock + seccomp) | Per-org dedicated runner pool | Dedicated queue `flows-runner-<org_id>` |
 | `flows-studio` | Next.js 16 | Stateless SSR replicas | HTTP `127.0.0.1:4102` |
@@ -20,7 +20,7 @@ Never run `flows-runner-archd` on a shared multi-tenant queue. Assign each tenan
 
 ### `flows-worker`
 - Scale out when Temporal `temporal_workflow_task_schedule_to_start_latency` exceeds 100 ms (p95) or `temporal_activity_schedule_to_start_latency` exceeds 250 ms (p95).
-- Keep worker CPU utilization below 70% so `wasmi` `code` nodes and Rust `flows-data` shaping activities do not starve workflow pollers.
+- Keep worker CPU utilization below 70% so `wasmi` and QuickJS-NG (`flows-js-runner`) `code` nodes and Rust `flows-data` shaping activities do not starve workflow pollers.
 - Tune Tokio thread concurrency via `ARCHWAY_FLOWS_WORKER_THREADS` (`1..=64`).
 
 ### `flows-api`

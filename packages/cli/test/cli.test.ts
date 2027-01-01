@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { runCli, type CliIo } from '../dist/index.js';
+import { importN8nWorkflow } from '@archwayai/flows-config';
+import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
+import { buildDryRunProvenance, parseJsonPreservingUnsafeIds, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
 const example = fileURLToPath(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url));
 let dir = '';
@@ -135,7 +138,15 @@ test('test command simulates estate flows, accepts trigger input, and rejects in
     const path = fileURLToPath(new URL(`../../../examples/extensions/${name}.flow.json`, import.meta.url));
     const result = capture();
     assert.equal(await runCli(['test', path, '--dry-run'], result.io), 0);
-    assert.equal(JSON.parse(result.out()).executedExternalWrites, 0);
+    const parsed = JSON.parse(result.out()) as {
+      executedExternalWrites: number;
+      simulatedDecisionPathVerified: boolean;
+      businessOutcomeVerified: boolean;
+      liveProviderVerified: boolean;
+    };
+    assert.equal(parsed.executedExternalWrites, 0);
+    assert.equal(parsed.liveProviderVerified, false);
+    assert.equal(parsed.simulatedDecisionPathVerified, parsed.businessOutcomeVerified);
   }
   const flowPath = join(dir, 'sim-flow.json');
   const triggerPath = join(dir, 'trigger.json');
@@ -143,11 +154,29 @@ test('test command simulates estate flows, accepts trigger input, and rejects in
   await writeFile(triggerPath, JSON.stringify({ name: 'Ada' }));
   const result = capture();
   assert.equal(await runCli(['test', flowPath, '--trigger', triggerPath], result.io), 0);
-  assert.equal(JSON.parse(result.out()).steps[0].output, 'Ada');
+  const simOut = JSON.parse(result.out()) as {
+    steps: Array<{ output: unknown }>;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
+  assert.equal(simOut.steps[0]?.output, 'Ada');
+  assert.equal(simOut.simulatedDecisionPathVerified, true);
+  assert.equal(simOut.businessOutcomeVerified, true);
+  assert.equal(simOut.liveProviderVerified, false);
   await writeFile(flowPath, '{}');
   const invalid = capture();
   assert.equal(await runCli(['test', flowPath], invalid.io), 1);
-  assert.equal(JSON.parse(invalid.out()).ok, false);
+  const invalidOut = JSON.parse(invalid.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
+  assert.equal(invalidOut.ok, false);
+  assert.equal(invalidOut.simulatedDecisionPathVerified, false);
+  assert.equal(invalidOut.businessOutcomeVerified, false);
+  assert.equal(invalidOut.liveProviderVerified, false);
 });
 
 test('replay reports policy refusal and supports explicit override', async () => {
@@ -213,6 +242,123 @@ test('import-n8n converts an n8n workflow file into a validated Archway Flow JSO
   assert.equal(written.tenant.connectProfileSlug, 'billing');
 });
 
+test('import-n8n wires bundled TOP25_CONNECTOR_PACK toolDescriptors by default and supports --descriptors overrides', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-n8n-desc-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const inputPath = join(dir, 'slack-order.n8n.json');
+  await writeFile(inputPath, JSON.stringify({
+    name: 'Order Alert',
+    nodes: [
+      { name: 'Webhook', type: 'n8n-nodes-base.webhook', parameters: { path: 'order-alert', httpMethod: 'POST' }, position: [0, 0] },
+      { name: 'Slack', type: 'n8n-nodes-base.slack', parameters: { channel: '#ops', text: 'New order' }, position: [220, 0] },
+    ],
+    connections: { Webhook: { main: [[{ node: 'Slack', type: 'main', index: 0 }]] } },
+  }));
+
+  // Default run passes the full bundled TOP25_CONNECTOR_PACK descriptor Map cleanly to importN8nWorkflow.
+  let capturedOptions: N8nImportOptionsWithDescriptors | undefined;
+  const withBundled = capture();
+  withBundled.io.importN8n = (raw, opts) => {
+    capturedOptions = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--slug', 'order-alert', '--profile', 'store-primary'], withBundled.io), 0);
+  const bundledPayload = JSON.parse(withBundled.out()) as { ok: boolean; definition: { slug: string } };
+  assert.equal(bundledPayload.ok, true);
+  assert.equal(bundledPayload.definition.slug, 'order-alert');
+  assert.ok(capturedOptions?.toolDescriptors instanceof Map);
+  const bundledTools = exportTop25ConnectTools();
+  assert.equal(capturedOptions.toolDescriptors.size, bundledTools.length);
+  const slackBundled = capturedOptions.toolDescriptors.get('slack_post_message');
+  assert.ok(slackBundled);
+  assert.match(slackBundled.schemaHash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(slackBundled.readOnly, false);
+  assert.equal(slackBundled.idempotent, false);
+  assert.equal(slackBundled.nonIdempotent, true);
+  const shopifyTagBundled = capturedOptions.toolDescriptors.get('shopify_add_order_tag');
+  assert.ok(shopifyTagBundled);
+  assert.equal(shopifyTagBundled.readOnly, false);
+  assert.equal(shopifyTagBundled.idempotent, true);
+  assert.equal(shopifyTagBundled.nonIdempotent, false);
+  const shopifyGetOrder = capturedOptions.toolDescriptors.get('shopify_get_order');
+  assert.ok(shopifyGetOrder);
+  assert.equal(shopifyGetOrder.readOnly, true);
+  assert.equal(shopifyGetOrder.idempotent, true);
+  assert.equal(shopifyGetOrder.nonIdempotent, false);
+
+  // Override via --descriptors accepts discover-tools envelope ({ tools: [...] }), flat arrays, and tool-keyed maps.
+  const liveHash = `sha256:${'a'.repeat(64)}`;
+  const envelopePath = join(dir, 'discover-tools.json');
+  await writeFile(envelopePath, JSON.stringify({
+    ok: true,
+    profile: 'store-primary',
+    liveAvailable: true,
+    tools: [
+      {
+        name: 'slack_post_message',
+        schemaHash: liveHash,
+        inputSchema: { type: 'object', properties: { channel: { type: 'string' }, text: { type: 'string' } } },
+        annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+      },
+    ],
+  }));
+  let envelopeOpts: N8nImportOptionsWithDescriptors | undefined;
+  const fromEnvelope = capture();
+  fromEnvelope.io.importN8n = (raw, opts) => {
+    envelopeOpts = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', envelopePath], fromEnvelope.io), 0);
+  assert.equal(envelopeOpts?.toolDescriptors?.size, 1);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.schemaHash, liveHash);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.idempotent, true);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.readOnly, false);
+
+  const arrayHash = `sha256:${'b'.repeat(64)}`;
+  const arrayPath = join(dir, 'descriptors-array.json');
+  await writeFile(arrayPath, JSON.stringify([
+    { name: 'slack_post_message', schemaHash: arrayHash, inputSchema: { type: 'object' }, sideEffects: 'idempotent' },
+  ]));
+  const standaloneArray = capture();
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', arrayPath], standaloneArray.io), 0);
+  assert.equal(JSON.parse(standaloneArray.out()).ok, true);
+
+  const mapHash = `sha256:${'c'.repeat(64)}`;
+  const mapPath = join(dir, 'descriptors-map.json');
+  await writeFile(mapPath, JSON.stringify({
+    slack_post_message: { schemaHash: mapHash, inputSchema: { type: 'object' }, nonIdempotent: true },
+  }));
+  let mapOpts: N8nImportOptionsWithDescriptors | undefined;
+  const fromMap = capture();
+  fromMap.io.importN8n = (raw, opts) => {
+    mapOpts = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', mapPath], fromMap.io), 0);
+  assert.equal(mapOpts?.toolDescriptors?.size, 1);
+  assert.equal(mapOpts?.toolDescriptors?.get('slack_post_message')?.schemaHash, mapHash);
+  assert.equal(mapOpts?.toolDescriptors?.get('slack_post_message')?.nonIdempotent, true);
+
+  // Invalid --descriptors files and unsupported commands fail closed.
+  const badJsonPath = join(dir, 'bad.json');
+  await writeFile(badJsonPath, '{invalid');
+  const badHashPath = join(dir, 'bad-hash.json');
+  await writeFile(badHashPath, JSON.stringify([{ name: 'slack_post_message', schemaHash: 'not-a-hash', inputSchema: {} }]));
+  for (const [argv, pattern] of [
+    [['import-n8n', inputPath, '--descriptors', join(dir, 'missing.json')], /ENOENT/],
+    [['import-n8n', inputPath, '--descriptors', dir], /Descriptors path must be a file/],
+    [['import-n8n', inputPath, '--descriptors', badJsonPath], /Descriptors file is not valid JSON/],
+    [['import-n8n', inputPath, '--descriptors', badHashPath], /schemaHash must match/],
+    [['validate', example, '--descriptors', arrayPath], /--descriptors is only supported by import-n8n and import-shopify-flow/],
+    [['runs', '--descriptors', arrayPath, '--api', 'https://example.test'], /--descriptors is only supported by import-n8n and import-shopify-flow/],
+  ] as Array<[string[], RegExp]>) {
+    const failed = capture();
+    assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
+    assert.equal(failed.out(), '', argv.join(' '));
+    assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
+  }
+});
+
 const shopifyFlowExport = {
   name: 'Tag high value orders',
   steps: [
@@ -269,6 +415,35 @@ test('import-shopify-flow writes a validated, hash-pinned definition with --out 
   const noOverwrite = capture();
   assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', jsonOut], noOverwrite.io), 1);
   assert.match(JSON.parse(noOverwrite.err()).error, /EEXIST/);
+
+  const customTagHash = `sha256:${'d'.repeat(64)}`;
+  const descriptorsPath = join(dir, 'shopify-live-descriptors.json');
+  await writeFile(descriptorsPath, JSON.stringify({
+    ok: true,
+    profile: 'store-primary',
+    tools: [
+      {
+        name: 'shopify_add_order_tag',
+        schemaHash: customTagHash,
+        inputSchema: { type: 'object', properties: { order_id: { type: 'string' }, tag: { type: 'string' } } },
+        annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+      },
+    ],
+  }));
+  const overridden = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--descriptors', descriptorsPath, '--json'], overridden.io), 0);
+  const overriddenPayload = JSON.parse(overridden.out()) as {
+    ok: boolean;
+    definition: { nodes: Array<{ id: string; type: string; tool?: string; schemaHash?: string }> };
+    report: { warnings: Array<{ code: string; suggestedConnectTool?: string }> };
+  };
+  assert.equal(overriddenPayload.ok, true);
+  const overriddenTagNode = overriddenPayload.definition.nodes.find(node => node.id === 'tag_order');
+  assert.equal(overriddenTagNode?.type, 'connect_tool');
+  assert.equal(overriddenTagNode?.schemaHash, customTagHash);
+  const omittedSlackNode = overriddenPayload.definition.nodes.find(node => node.id === 'notify');
+  assert.equal(omittedSlackNode?.type, 'noop');
+  assert.ok(overriddenPayload.report.warnings.some(w => w.code === 'SHOPIFY_CONNECT_TOOL_PIN_REQUIRED' && w.suggestedConnectTool === 'slack_post_message'));
 });
 
 test('import-shopify-flow accepts exported .flow files with a checksum prefix or a binary digest prefix', async (t) => {
@@ -1107,4 +1282,1286 @@ test('watch retries transient event: error stream_error payloads and stays fatal
   };
   assert.equal(await runCli(['watch', 'run_se4', '--api', 'https://example.test'], fatal.io), 1);
   assert.equal(fatalCalls, 1);
+});
+
+test('help, version, subcommand help, and no-args usage exit cleanly with readable output', async () => {
+  const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version: string };
+
+  for (const argv of [['--help'], ['-h'], ['help'], []]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '', JSON.stringify(argv));
+    assert.match(res.out(), /Usage:\n  archway-flows <command> \[options\]/);
+    for (const cmd of [
+      'init', 'validate', 'test', 'import-n8n', 'import-shopify-flow', 'import-openapi',
+      'verify-bundle', 'plan', 'apply', 'list', 'export', 'runs', 'replay',
+      'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals',
+    ]) {
+      assert.ok(res.out().includes(cmd), `global help should list ${cmd}`);
+    }
+    assert.equal(res.out().trimStart().startsWith('{'), false);
+  }
+
+  for (const argv of [['--version'], ['-v']]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '');
+    assert.equal(res.out(), `${pkg.version}\n`);
+  }
+
+  for (const argv of [
+    ['import-shopify-flow', '--help'],
+    ['import-shopify-flow', '-h'],
+    ['help', 'import-shopify-flow'],
+  ]) {
+    const res = capture();
+    assert.equal(await runCli(argv, res.io), 0, JSON.stringify(argv));
+    assert.equal(res.err(), '');
+    assert.match(res.out(), /archway-flows import-shopify-flow <file>/);
+    assert.match(res.out(), /--timezone <tz>/);
+    assert.match(res.out(), /--descriptors <path>/);
+    assert.match(res.out(), /Examples:/);
+  }
+
+  const n8nHelp = capture();
+  assert.equal(await runCli(['import-n8n', '--help'], n8nHelp.io), 0);
+  assert.match(n8nHelp.out(), /--descriptors <path>/);
+
+  const testHelp = capture();
+  assert.equal(await runCli(['test', '--help'], testHelp.io), 0);
+  assert.match(testHelp.out(), /--input <file\|json>/);
+  assert.match(testHelp.out(), /--ignore-pins/);
+  assert.match(testHelp.out(), /--strict/);
+  assert.match(testHelp.out(), /simulated decision path/i);
+  assert.match(testHelp.out(), /simulatedDecisionPathVerified/);
+  assert.match(testHelp.out(), /businessOutcomeVerified is a deprecated compatibility alias/i);
+  assert.match(testHelp.out(), /liveProviderVerified: false/);
+  assert.match(testHelp.out(), /zero live provider writes/i);
+
+  const mintHelp = capture();
+  assert.equal(await runCli(['mint-token', '--help'], mintHelp.io), 0);
+  assert.match(mintHelp.out(), /ARCHWAY_FLOWS_WH_/);
+
+  const badHelp = capture();
+  assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
+  assert.equal(badHelp.out(), '');
+  assert.match(JSON.parse(badHelp.err()).error, /Unknown command: unknown-cmd/);
+
+  const unknownWithHelp = capture();
+  assert.equal(await runCli(['unknown-cmd', '--help'], unknownWithHelp.io), 1);
+  assert.equal(unknownWithHelp.out(), '');
+  assert.match(JSON.parse(unknownWithHelp.err()).error, /Usage: archway-flows/);
+});
+
+test('test command emits accurate provenance across executed, simulated, pinned, suppressed, and skipped steps', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-provenance-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'a'.repeat(64)}`;
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'provenance-demo',
+    title: 'Dry-run provenance classification',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      pinned_lookup: { customer_id: 'cust_pinned_1', tier: 'vip' },
+    },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'normalize', type: 'transform', input: {}, fields: { tier: { $expr: 'upper(trigger.tier)' } } },
+      { id: 'pinned_lookup', type: 'query', tool: 'shopify_get_customer', schemaHash, sideEffects: 'none', args: { customer_id: 'cust_1' } },
+      { id: 'sim_refresh', type: 'refresh_entity', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'wait_step', type: 'wait', durationSec: 3600 },
+      { id: 'http_read', type: 'http_request', method: 'GET', url: 'https://api.example.com/v1/orders' },
+      { id: 'code_stub', type: 'code', language: 'wasm', wasmBase64: 'AGFzbQEAAA==', input: {} },
+      { id: 'check_tier', type: 'branch', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'VIP' } },
+      { id: 'approve_hold', type: 'approval', title: 'Approve VIP hold', input: { order_id: 'ord_1' } },
+      { id: 'http_write', type: 'http_request', method: 'POST', url: 'https://api.example.com/v1/holds', sideEffects: 'non_idempotent', idempotencyKey: 'hold:ord_1', body: {} },
+      { id: 'tag_order', type: 'connect_tool', tool: 'shopify_add_order_tag', schemaHash, sideEffects: 'idempotent', args: { order_id: 'ord_1', tag: 'vip' } },
+      { id: 'draft_alert', type: 'connect_tool', tool: 'slack_post_message', schemaHash, sideEffects: 'non_idempotent', idempotencyKey: 'slack:ord_1', runMode: 'draft', args: { channel: '#ops', text: 'VIP' } },
+      { id: 'unreached_fallback', type: 'noop', output: { path: 'standard' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'normalize' },
+      { from: 'normalize', port: 'out', to: 'pinned_lookup' },
+      { from: 'pinned_lookup', port: 'out', to: 'sim_refresh' },
+      { from: 'sim_refresh', port: 'out', to: 'wait_step' },
+      { from: 'wait_step', port: 'out', to: 'http_read' },
+      { from: 'http_read', port: 'out', to: 'code_stub' },
+      { from: 'code_stub', port: 'out', to: 'check_tier' },
+      { from: 'check_tier', port: 'true', to: 'approve_hold' },
+      { from: 'approve_hold', port: 'approved', to: 'http_write' },
+      { from: 'http_write', port: 'out', to: 'tag_order' },
+      { from: 'tag_order', port: 'out', to: 'draft_alert' },
+      { from: 'check_tier', port: 'false', to: 'unreached_fallback' },
+    ],
+  };
+  const flowPath = join(workDir, 'provenance.flow.json');
+  const triggerPath = join(workDir, 'trigger.json');
+  await writeFile(flowPath, JSON.stringify(flowDef));
+  await writeFile(triggerPath, JSON.stringify({ tier: 'vip' }));
+
+  const captured = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', triggerPath, '--dry-run'], captured.io), 0);
+  const body = JSON.parse(captured.out()) as {
+    ok: boolean;
+    executedExternalWrites: number;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.executedExternalWrites, 0);
+  assert.equal(body.provenance.externalCallsExecuted, 0);
+
+  const byNode = new Map(body.provenance.steps.map(step => [step.nodeId, step]));
+  assert.equal(byNode.get('normalize')?.provenance, 'executed');
+  assert.equal(byNode.get('check_tier')?.provenance, 'executed');
+  assert.equal(byNode.get('pinned_lookup')?.provenance, 'pinned');
+  assert.equal(byNode.get('sim_refresh')?.provenance, 'simulated');
+  assert.equal(byNode.get('wait_step')?.provenance, 'simulated');
+  assert.equal(byNode.get('http_read')?.provenance, 'simulated');
+  assert.equal(byNode.get('code_stub')?.provenance, 'simulated');
+  assert.equal(byNode.get('approve_hold')?.provenance, 'suppressed');
+  assert.equal(byNode.get('http_write')?.provenance, 'suppressed');
+  assert.equal(byNode.get('tag_order')?.provenance, 'suppressed');
+  assert.equal(byNode.get('draft_alert')?.provenance, 'skipped');
+  assert.equal(byNode.get('draft_alert')?.reason, 'draft_mode');
+  assert.equal(byNode.get('unreached_fallback')?.provenance, 'skipped');
+  assert.equal(byNode.get('unreached_fallback')?.status, 'unreached');
+  assert.equal(byNode.get('unreached_fallback')?.reason, 'unreached');
+
+  assert.deepEqual(body.provenance.counts, {
+    executed: 2,
+    simulated: 4,
+    pinned: 1,
+    suppressed: 3,
+    skipped: 2,
+  });
+  assert.deepEqual(body.provenance.inconclusive, []);
+
+  // Evaluated code node (e.g., when simulator runs with codeEvaluator) classifies as executed.
+  const evaluatedCodeProvenance = buildDryRunProvenance(
+    {
+      nodes: [
+        { id: 'eval_js', type: 'code' },
+        { id: 'manual_gate', type: 'connect_tool', runMode: 'manual' },
+        { id: 'write_blob', type: 'file_transform', operation: 'blob_put' },
+        { id: 'after_manual', type: 'noop' },
+      ],
+    },
+    {
+      ok: true,
+      dryRun: true,
+      executedExternalWrites: 0,
+      executedReadOnlyHooks: 0,
+      finalStatus: 'succeeded',
+      steps: [
+        { nodeId: 'eval_js', type: 'code', status: 'succeeded', usedPinData: false, output: { total: 42 } },
+        { nodeId: 'write_blob', type: 'file_transform', status: 'succeeded', usedPinData: false, skippedWrite: true, output: { $blob: { sha256: '0'.repeat(64) } } },
+        { nodeId: 'manual_gate', type: 'connect_tool', status: 'succeeded', usedPinData: false, skippedWrite: true, paused: true, output: { dryRun: true, runMode: 'manual', paused: true, pendingApproval: true, nodeId: 'manual_gate' } },
+      ],
+    },
+  );
+  const evalMap = new Map(evaluatedCodeProvenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(evalMap.get('eval_js')?.provenance, 'executed');
+  assert.equal(evalMap.get('eval_js')?.reason, 'code_evaluated');
+  assert.equal(evalMap.get('write_blob')?.provenance, 'suppressed');
+  assert.equal(evalMap.get('manual_gate')?.provenance, 'suppressed');
+  assert.equal(evalMap.get('manual_gate')?.reason, 'manual_approval_paused');
+  assert.equal(evalMap.get('after_manual')?.provenance, 'skipped');
+  assert.equal(evalMap.get('after_manual')?.status, 'unreached');
+
+  // Invalid flow still includes provenance with zero counts.
+  const invalidPath = join(workDir, 'invalid.flow.json');
+  await writeFile(invalidPath, '{}');
+  const invalidCap = capture();
+  assert.equal(await runCli(['test', invalidPath], invalidCap.io), 1);
+  const invalidBody = JSON.parse(invalidCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(invalidBody.ok, false);
+  assert.equal(invalidBody.simulatedDecisionPathVerified, false);
+  assert.equal(invalidBody.businessOutcomeVerified, false);
+  assert.equal(invalidBody.liveProviderVerified, false);
+  assert.deepEqual(invalidBody.provenance, {
+    externalCallsExecuted: 0,
+    counts: { executed: 0, simulated: 0, pinned: 0, suppressed: 0, skipped: 0 },
+    inconclusive: [],
+    steps: [],
+  });
+});
+
+test('test command evaluates JS code nodes in a bounded isolated VM so $785 VIP order routes to VIP branch', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-code-vip-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'b'.repeat(64)}`;
+  const vipFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'vip-order-routing',
+    title: 'VIP order routing via Shopify Flow code + branch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook', provider: 'shopify', topic: 'orders/paid' },
+    nodes: [
+      {
+        id: 'parse_order',
+        type: 'code',
+        language: 'javascript',
+        code: [
+          'export default function run(input) {',
+          '  const amount = Number(String(input.total_price ?? "0").trim());',
+          '  const tags = String(input.customer_tags ?? "").split(",").map(t => t.trim().toLowerCase()).filter(Boolean);',
+          '  return { values: { total: Number.isFinite(amount) ? amount : 0 }, lists: { tags }, isVip: amount >= 250 && tags.includes("vip") };',
+          '}',
+        ].join('\n'),
+        input: {
+          total_price: { $expr: 'trigger.payload.total_price' },
+          customer_tags: { $expr: 'trigger.payload.customer.tags' },
+        },
+      },
+      {
+        id: 'is_vip',
+        type: 'branch',
+        condition: {
+          op: 'and',
+          children: [
+            { op: 'gt', path: 'steps.parse_order.output.values.total', value: 250 },
+            { op: 'contains', path: 'steps.parse_order.output.lists.tags', value: 'vip' },
+          ],
+        },
+      },
+      {
+        id: 'format_vip_msg',
+        type: 'code',
+        language: 'javascript',
+        code: 'export default function run(input) { return { text: `VIP ${input.name} ($${input.total.toFixed(2)})` }; }',
+        input: {
+          name: { $expr: 'trigger.payload.name' },
+          total: { $expr: 'steps.parse_order.output.values.total' },
+        },
+      },
+      {
+        id: 'tag_vip',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.payload.id' }, tag: 'VIP-Order' },
+      },
+      {
+        id: 'mark_standard',
+        type: 'connect_tool',
+        tool: 'shopify_update_order_note',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.payload.id' }, note: 'Standard order' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'parse_order' },
+      { from: 'parse_order', port: 'out', to: 'is_vip' },
+      { from: 'is_vip', port: 'true', to: 'format_vip_msg' },
+      { from: 'format_vip_msg', port: 'out', to: 'tag_vip' },
+      { from: 'is_vip', port: 'false', to: 'mark_standard' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'vip-routing.flow.json');
+  const vipTriggerPath = join(workDir, 'vip-785.json');
+  const standardTriggerPath = join(workDir, 'standard-49.json');
+  await writeFile(flowPath, JSON.stringify(vipFlow));
+  await writeFile(vipTriggerPath, JSON.stringify({
+    provider: 'shopify',
+    eventType: 'orders/paid',
+    payload: { id: '820982911946154500', name: '#1042', total_price: '785.00', customer: { tags: 'VIP, repeat' } },
+  }));
+  await writeFile(standardTriggerPath, JSON.stringify({
+    provider: 'shopify',
+    eventType: 'orders/paid',
+    payload: { id: '820982911946154501', name: '#1043', total_price: '49.00', customer: { tags: 'newsletter' } },
+  }));
+
+  const vipCap = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', vipTriggerPath, '--dry-run'], vipCap.io), 0);
+  const vipBody = JSON.parse(vipCap.out()) as {
+    ok: boolean;
+    executedExternalWrites: number;
+    steps: Array<{ nodeId: string; type: string; status: string; usedPinData: boolean; executionKind?: string; output?: Record<string, unknown> }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(vipBody.ok, true);
+  assert.equal(vipBody.executedExternalWrites, 0);
+
+  const parseStep = vipBody.steps.find(s => s.nodeId === 'parse_order');
+  assert.ok(parseStep);
+  assert.equal(parseStep.executionKind, 'executed');
+  assert.equal(parseStep.usedPinData, false);
+  assert.deepEqual(parseStep.output, { values: { total: 785 }, lists: { tags: ['vip', 'repeat'] }, isVip: true });
+
+  const branchStep = vipBody.steps.find(s => s.nodeId === 'is_vip');
+  assert.equal(branchStep?.executionKind, 'executed');
+  assert.deepEqual(branchStep?.output, { result: true });
+
+  const formatStep = vipBody.steps.find(s => s.nodeId === 'format_vip_msg');
+  assert.equal(formatStep?.executionKind, 'executed');
+  assert.deepEqual(formatStep?.output, { text: 'VIP #1042 ($785.00)' });
+
+  // VIP branch is selected; Standard branch is NOT selected.
+  assert.ok(vipBody.steps.some(s => s.nodeId === 'tag_vip'));
+  assert.equal(vipBody.steps.some(s => s.nodeId === 'mark_standard'), false);
+  assert.deepEqual(vipBody.provenance.inconclusive, []);
+
+  const vipProvByNode = new Map(vipBody.provenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(vipProvByNode.get('parse_order')?.provenance, 'executed');
+  assert.equal(vipProvByNode.get('parse_order')?.reason, 'code_evaluated');
+  assert.equal(vipProvByNode.get('format_vip_msg')?.provenance, 'executed');
+  assert.equal(vipProvByNode.get('tag_vip')?.provenance, 'suppressed');
+  assert.equal(vipProvByNode.get('mark_standard')?.provenance, 'skipped');
+  assert.equal(vipProvByNode.get('mark_standard')?.status, 'unreached');
+
+  // Verify a $49 standard order selects Standard and skips VIP.
+  const stdCap = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', standardTriggerPath, '--dry-run'], stdCap.io), 0);
+  const stdBody = JSON.parse(stdCap.out()) as {
+    ok: boolean;
+    steps: Array<{ nodeId: string; executionKind?: string }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(stdBody.ok, true);
+  assert.ok(stdBody.steps.some(s => s.nodeId === 'mark_standard'));
+  assert.equal(stdBody.steps.some(s => s.nodeId === 'tag_vip'), false);
+  assert.deepEqual(stdBody.provenance.inconclusive, []);
+});
+
+test('test command JS code evaluator enforces null-prototype isolation, frozen input, no eval/wasm, timeout, and secret scanning', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-code-sec-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const makeCodeFlow = (slug: string, code: string) => ({
+    schema: 'archway.flows.definition.v1',
+    slug,
+    title: slug,
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'run_js', type: 'code', language: 'javascript', code, input: { nested: { total: 785 } } }],
+    edges: [{ from: 'start', port: 'out', to: 'run_js' }],
+  });
+
+  // 1. Isolation probes: zero process/require/fetch, frozen input, eval/Function/WASM blocked.
+  const probePath = join(workDir, 'probe.flow.json');
+  await writeFile(probePath, JSON.stringify(makeCodeFlow('code-probe', [
+    'export default function run(input) {',
+    '  let mutateBlocked = false;',
+    '  try { input.nested.total = 0; } catch (e) { mutateBlocked = e instanceof TypeError; }',
+    '  let evalBlocked = false;',
+    '  try { eval("1+1"); } catch (e) { evalBlocked = e.name === "EvalError"; }',
+    '  let escapeBlocked = false;',
+    '  try { input.constructor.constructor("return process")(); } catch (e) { escapeBlocked = e.name === "EvalError"; }',
+    '  let wasmBlocked = false;',
+    '  try { new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])); } catch (e) { wasmBlocked = e.name === "CompileError"; }',
+    '  return {',
+    '    hasProcess: typeof process !== "undefined",',
+    '    hasRequire: typeof require !== "undefined",',
+    '    hasFetch: typeof fetch !== "undefined",',
+    '    mutateBlocked,',
+    '    evalBlocked,',
+    '    escapeBlocked,',
+    '    wasmBlocked,',
+    '    total: input.nested.total,',
+    '  };',
+    '}',
+  ].join('\n'))));
+  const probeCap = capture();
+  assert.equal(await runCli(['test', probePath, '--dry-run'], probeCap.io), 0);
+  const probeBody = JSON.parse(probeCap.out()) as { ok: boolean; steps: Array<{ executionKind?: string; output?: Record<string, unknown> }> };
+  assert.equal(probeBody.ok, true);
+  assert.equal(probeBody.steps[0]?.executionKind, 'executed');
+  assert.deepEqual(probeBody.steps[0]?.output, {
+    hasProcess: false,
+    hasRequire: false,
+    hasFetch: false,
+    mutateBlocked: true,
+    evalBlocked: true,
+    escapeBlocked: true,
+    wasmBlocked: true,
+    total: 785,
+  });
+
+  // 2. Infinite loop hits the 150ms VM timeout and fails closed.
+  const loopPath = join(workDir, 'loop.flow.json');
+  await writeFile(loopPath, JSON.stringify(makeCodeFlow('code-timeout', 'export default function run() { while (true) {} }')));
+  const loopCap = capture();
+  assert.equal(await runCli(['test', loopPath, '--dry-run'], loopCap.io), 1);
+  const loopBody = JSON.parse(loopCap.out()) as { ok: boolean; error?: string; steps: Array<{ status: string; executionKind?: string }> };
+  assert.equal(loopBody.ok, false);
+  assert.match(loopBody.error ?? '', /timed out/i);
+  assert.equal(loopBody.steps[0]?.status, 'failed');
+  assert.equal(loopBody.steps[0]?.executionKind, 'executed');
+
+  // 3. Raw secret returned from code fails closed.
+  const leakPath = join(workDir, 'leak.flow.json');
+  await writeFile(leakPath, JSON.stringify(makeCodeFlow(
+    'code-secret',
+    'export default function run() { return { token: ["sk", "live", "0123456789abcdef0123456789abcdef"].join("_") }; }',
+  )));
+  const leakCap = capture();
+  assert.equal(await runCli(['test', leakPath, '--dry-run'], leakCap.io), 1);
+  const leakBody = JSON.parse(leakCap.out()) as { ok: boolean; error?: string };
+  assert.equal(leakBody.ok, false);
+  assert.match(leakBody.error ?? '', /Raw secrets forbidden/);
+});
+
+test('test command flags branches reading synthetic or suppressed steps in provenance.inconclusive', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-inconclusive-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'c'.repeat(64)}`;
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-branches-demo',
+    title: 'Inconclusive branch provenance',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      pinned_order: { fulfillment_status: 'unfulfilled' },
+    },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'pinned_order', type: 'query', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'check_pinned', type: 'branch', condition: { op: 'eq', path: 'steps.pinned_order.output.fulfillment_status', value: 'unfulfilled' } },
+      { id: 'wait_48h', type: 'wait', durationSec: 172800 },
+      { id: 'refresh_order', type: 'refresh_entity', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'check_direct_stub', type: 'branch', condition: { op: 'eq', path: 'steps.refresh_order.output.fulfillment_status', value: 'unfulfilled' } },
+      { id: 'shape_refresh', type: 'transform', input: {}, fields: { status: { $expr: 'steps.refresh_order.output.fulfillment_status' } } },
+      { id: 'check_transitive_stub', type: 'branch', condition: { op: 'eq', path: 'steps.shape_refresh.output.status', value: 'unfulfilled' } },
+      { id: 'tag_order', type: 'connect_tool', tool: 'shopify_add_order_tag', schemaHash, sideEffects: 'idempotent', args: { order_id: 'ord_1', tag: 'late' } },
+      { id: 'check_suppressed_write', type: 'branch', condition: { op: 'eq', path: 'steps.tag_order.output.ok', value: true } },
+      { id: 'done_true', type: 'noop', output: { path: 'true' } },
+      { id: 'done_false', type: 'noop', output: { path: 'false' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'pinned_order' },
+      { from: 'pinned_order', port: 'out', to: 'check_pinned' },
+      { from: 'check_pinned', port: 'true', to: 'wait_48h' },
+      { from: 'wait_48h', port: 'out', to: 'refresh_order' },
+      { from: 'refresh_order', port: 'out', to: 'check_direct_stub' },
+      { from: 'check_direct_stub', port: 'false', to: 'shape_refresh' },
+      { from: 'shape_refresh', port: 'out', to: 'check_transitive_stub' },
+      { from: 'check_transitive_stub', port: 'false', to: 'tag_order' },
+      { from: 'tag_order', port: 'out', to: 'check_suppressed_write' },
+      { from: 'check_suppressed_write', port: 'true', to: 'done_true' },
+      { from: 'check_suppressed_write', port: 'false', to: 'done_false' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'inconclusive.flow.json');
+  await writeFile(flowPath, JSON.stringify(flowDef));
+  const cap = capture();
+  assert.equal(await runCli(['test', flowPath, '--dry-run'], cap.io), 0);
+  const body = JSON.parse(cap.out()) as {
+    ok: boolean;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.provenance.inconclusive, [
+    'check_direct_stub',
+    'check_transitive_stub',
+    'check_suppressed_write',
+  ]);
+  const byNode = new Map(body.provenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(byNode.get('check_pinned')?.inconclusive, undefined);
+  assert.equal(byNode.get('check_direct_stub')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_direct_stub')?.dependsOnSyntheticSteps, ['refresh_order']);
+  assert.equal(byNode.get('check_transitive_stub')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_transitive_stub')?.dependsOnSyntheticSteps, ['refresh_order']);
+  assert.equal(byNode.get('check_suppressed_write')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_suppressed_write')?.dependsOnSyntheticSteps, ['tag_order']);
+});
+
+test('list command fetches GET /v1/flows and rejects unexpected positional args', async () => {
+  const seen: string[] = [];
+  const listed = capture();
+  listed.io.fetch = async (input) => {
+    seen.push(String(input));
+    return Response.json({ ok: true, flows: [{ slug: 'order-vip', status: 'active' }] });
+  };
+  assert.equal(await runCli(['list', '--api', 'https://example.test', '--token', 'tok'], listed.io), 0);
+  assert.deepEqual(seen, ['https://example.test/v1/flows']);
+  assert.equal(JSON.parse(listed.out()).flows[0].slug, 'order-vip');
+
+  const extraArg = capture();
+  extraArg.io.fetch = async () => { throw new Error('should not be called'); };
+  assert.equal(await runCli(['list', 'unexpected', '--api', 'https://example.test'], extraArg.io), 1);
+  assert.match(JSON.parse(extraArg.err()).error, /Unexpected positional argument/);
+});
+
+test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails on stale claims', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const okRun = spawnSync(process.execPath, ['../../scripts/check-doc-drift.mjs'], {
+    cwd: pkgRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(
+    okRun.status,
+    0,
+    `Expected check-doc-drift.mjs to exit 0, got ${okRun.status}:\n${okRun.stderr || okRun.stdout}`,
+  );
+  assert.match(okRun.stdout, /Doc drift check OK/);
+
+  // Negative check: verify the drift checker catches stale claims in a synthetic doc tree
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-doc-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      [
+        'Archway Flows ships 52 executable tools (Shopify 18).',
+        'Supports native HMAC-SHA256 verification for Shopify `X-Shopify-Hmac-Sha256`, Loop Returns `X-Loop-Signature`, and Recharge `X-Recharge-Hmac-Sha256`.',
+        'Supports 161 active ISO-4217 currencies.',
+      ].join('\n') + '\n',
+    );
+    await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-N8N.md'), '52 executable tools across 12 commerce providers.\n');
+    await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-SHOPIFY-FLOW.md'), 'Shopify 18 tools.\n');
+    await writeFile(join(syntheticRoot, 'docs/ESTATE-COMPATIBILITY.md'), 'A real approval requires a functioning Ledger.\n');
+    await writeFile(
+      join(syntheticRoot, 'docs/SHOPIFY-QUICKSTART.md'),
+      [
+        'Use examples/templates/commerce-high-value-order-hold.flow.json with 13 minimal scopes.',
+        'pnpm --filter @archwayai/flows-cli exec archway-flows --version',
+        'pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials -- --in /tmp/c.json --out ./vault.enc.json',
+        'Confirm Flows API can discover all 60 live pinned tools.',
+        'Set ARCHWAY_FLOWS_WEBHOOK_SECRET=secret for Shopify webhooks.',
+      ].join('\n') + '\n',
+    );
+
+    const badRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(badRun.status, 0, 'Expected check-doc-drift.mjs to fail on stale docs');
+    assert.match(badRun.stderr, /\[stale-tool-count-52\]/);
+    assert.match(badRun.stderr, /\[stale-shopify-count-18\]/);
+    assert.match(badRun.stderr, /\[stale-ledger-required\]/);
+    assert.match(badRun.stderr, /\[ambiguous-webhook-secret-env\]/);
+    assert.match(badRun.stderr, /\[stale-recharge-legacy-hmac\]/);
+    assert.match(badRun.stderr, /\[stale-iso4217-count\]/);
+    assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
+    assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
+    assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
+    assert.match(badRun.stderr, /\[quickstart-seal-cwd\]/);
+    assert.match(badRun.stderr, /\[quickstart-all-60-live-tools\]/);
+    assert.match(badRun.stderr, /\[readme-rust-wasm-prereq\]/);
+    assert.match(badRun.stderr, /\[readme-simulated-decision-path\]/);
+    assert.match(badRun.stderr, /\[readme-token-bound-webhook\]/);
+    assert.match(badRun.stderr, /\[readme-recharge-v2-webhook\]/);
+    assert.match(badRun.stderr, /\[readme-iso4217-166\]/);
+    assert.match(badRun.stderr, /\[readme-e2e-mock-framing\]/);
+    assert.match(badRun.stderr, /\[quickstart-rust-wasm-prereq\]/);
+    assert.match(badRun.stderr, /\[quickstart-simulated-decision-path\]/);
+    assert.match(badRun.stderr, /\[quickstart-token-bound-webhook\]/);
+    assert.match(badRun.stderr, /\[quickstart-recharge-v2-webhook\]/);
+    assert.match(badRun.stderr, /\[quickstart-loop-recharge-native-triggers\]/);
+    assert.match(badRun.stderr, /\[quickstart-iso4217-166\]/);
+    assert.match(badRun.stderr, /\[quickstart-e2e-mock-framing\]/);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+test('scripts/check-doc-drift.mjs catches stale Klaviyo revision 2024-10-15 in packages/commerce-mcp/README.md when present', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-commerce-mcp-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    for (const relPath of [
+      'README.md',
+      'docs/MIGRATING-FROM-N8N.md',
+      'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+      'docs/ESTATE-COMPATIBILITY.md',
+      'docs/SHOPIFY-QUICKSTART.md',
+      'package.json',
+    ]) {
+      await writeFile(join(syntheticRoot, relPath), await readFile(join(repoRoot, relPath), 'utf8'));
+    }
+
+    // Without packages/commerce-mcp/README.md, check-doc-drift.mjs passes cleanly (guarded for origin/main).
+    const absentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.equal(absentRun.status, 0, `Expected pass when commerce-mcp README absent: ${absentRun.stderr}`);
+
+    // Synthetic stale packages/commerce-mcp/README.md containing 2024-10-15 must fail closed.
+    await mkdir(join(syntheticRoot, 'packages/commerce-mcp'), { recursive: true });
+    const mcpReadmePath = join(syntheticRoot, 'packages/commerce-mcp/README.md');
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2024-10-15`.\n');
+    const staleRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(staleRun.status, 0, 'Expected check-doc-drift.mjs to fail on stale 2024-10-15 Klaviyo revision');
+    assert.match(staleRun.stderr, /\[commerce-mcp-stale-klaviyo-revision\]/);
+    assert.match(staleRun.stderr, /\[commerce-mcp-klaviyo-revision-2026-07-15\]/);
+
+    // Missing 2026-07-15 without 2024-10-15 must also fail.
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2025-01-15`.\n');
+    const missingCurrentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(missingCurrentRun.status, 0, 'Expected check-doc-drift.mjs to fail when 2026-07-15 is missing');
+    assert.match(missingCurrentRun.stderr, /\[commerce-mcp-klaviyo-revision-2026-07-15\]/);
+    assert.doesNotMatch(missingCurrentRun.stderr, /\[commerce-mcp-stale-klaviyo-revision\]/);
+
+    // Current revision 2026-07-15 with no stale 2024-10-15 passes cleanly.
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\n');
+    const currentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.equal(currentRun.status, 0, `Expected pass with 2026-07-15 revision: ${currentRun.stderr}`);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-Sha256 and canonical 166 ISO-4217 counts across core and optional docs', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-recharge-iso-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    for (const relPath of [
+      'README.md',
+      'docs/MIGRATING-FROM-N8N.md',
+      'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+      'docs/ESTATE-COMPATIBILITY.md',
+      'docs/SHOPIFY-QUICKSTART.md',
+      'package.json',
+    ]) {
+      await writeFile(join(syntheticRoot, relPath), await readFile(join(repoRoot, relPath), 'utf8'));
+    }
+
+    const runCheck = () =>
+      spawnSync(process.execPath, ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot], {
+        cwd: pkgRoot,
+        encoding: 'utf8',
+      });
+
+    // Optional files absent -> passes cleanly (PR #87 standalone).
+    const absentRun = runCheck();
+    assert.equal(absentRun.status, 0, `Expected pass when optional docs absent: ${absentRun.stderr}`);
+
+    // Optional files present with accurate Recharge V2 + legacy wording (both V2-first and legacy-first) and 166 ISO-4217 codes -> passes cleanly (merged main).
+    await mkdir(join(syntheticRoot, 'packages/commerce-mcp'), { recursive: true });
+    await mkdir(join(syntheticRoot, 'examples/standalone'), { recursive: true });
+    const mcpReadmePath = join(syntheticRoot, 'packages/commerce-mcp/README.md');
+    const standaloneReadmePath = join(syntheticRoot, 'examples/standalone/README.md');
+
+    await writeFile(
+      mcpReadmePath,
+      [
+        '# commerce-mcp',
+        'Klaviyo API revision: `2026-07-15`.',
+        'Currency minor-unit precision covers the canonical 166 active ISO-4217 Table A.1 decimal codes (excluding retired codes like BGN, ANG, HRK, SLL, ZWL).',
+        'Latency target: 161 ms median on port 161 and 165 ms p95.',
+      ].join('\n') + '\n',
+    );
+    await writeFile(
+      standaloneReadmePath,
+      [
+        '# Standalone Workflows',
+        'Currency conversion uses the canonical 166 active ISO-4217 Table A.1 decimal codes.',
+        'Recharge supports V2 `X-Recharge-Webhook-Signature: t=<epoch>,v1=<hex>` + `X-Recharge-Webhook-Timestamp` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`, not plain HMAC-SHA256 over the raw body) and legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`).',
+        'Alternatively, legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`) is verified alongside V2 `X-Recharge-Webhook-Signature` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`).',
+        'Supports Recharge (`X-Recharge-Webhook-Signature` V2 and `X-Recharge-Hmac-Sha256` legacy `SHA-256(clientSecret + rawBody)`) and Shopify (`X-Shopify-Hmac-Sha256`, HMAC-SHA256 over raw body).',
+      ].join('\n') + '\n',
+    );
+    const accurateMergedRun = runCheck();
+    assert.equal(accurateMergedRun.status, 0, `Expected accurate merged docs to pass: ${accurateMergedRun.stderr}`);
+
+    // Stale legacy Recharge claims in optional examples/standalone/README.md must fail closed.
+    const staleRechargeCases = [
+      'Recharge failed-charge recovery uses `X-Recharge-Hmac-Sha256` HMAC-SHA256 verification.\n',
+      'Supports native HMAC-SHA256 webhooks for Shopify (`X-Shopify-Hmac-Sha256`),\nLoop Returns (`X-Loop-Signature`), and Recharge (`X-Recharge-Hmac-Sha256`).\n',
+      'Recharge supports V2 `X-Recharge-Webhook-Signature` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`) and legacy `X-Recharge-Hmac-Sha256` (`HMAC-SHA256(clientSecret, rawBody)`).\n',
+      'Recharge webhooks verify HMAC-SHA256 over the raw body.\n',
+    ];
+    for (const staleText of staleRechargeCases) {
+      await writeFile(standaloneReadmePath, `# Standalone Workflows\n\n${staleText}`);
+      const staleRechargeRun = runCheck();
+      assert.notEqual(staleRechargeRun.status, 0, `Expected failure for stale Recharge claim: ${staleText}`);
+      assert.match(staleRechargeRun.stderr, /\[stale-recharge-legacy-hmac\]/, staleText);
+    }
+
+    // Stale Recharge V2 body-only HMAC descriptions (without <timestamp>.<rawBody>) must fail closed across optional AND core docs.
+    const staleRechargeV2Cases = [
+      'Recharge V2 (`X-Recharge-Webhook-Signature`) verifies `HMAC-SHA256(clientSecret, rawBody)`.\n',
+      'Recharge verifies `X-Recharge-Webhook-Signature` with HMAC-SHA256 over the raw body.\n',
+      'Recharge V2 uses HMAC-SHA256 over raw request bytes on `X-Recharge-Webhook-Signature`.\n',
+      'Verifies `X-Recharge-Webhook-Signature` using body-only HMAC-SHA256.\n',
+      'Supports HMAC-SHA256 over the raw body for Shopify (`X-Shopify-Hmac-Sha256`), Loop Returns (`X-Loop-Signature`), and Recharge (`X-Recharge-Webhook-Signature`).\n',
+      'Recharge V2 (`X-Recharge-Webhook-Signature`) verifies HMAC-SHA256 without a timestamp.\n',
+    ];
+    for (const staleV2Text of staleRechargeV2Cases) {
+      await writeFile(standaloneReadmePath, `# Standalone Workflows\n\n${staleV2Text}`);
+      const staleV2Standalone = runCheck();
+      assert.notEqual(staleV2Standalone.status, 0, `Expected failure in standalone README for stale Recharge V2 claim: ${staleV2Text}`);
+      assert.match(staleV2Standalone.stderr, /\[stale-recharge-v2-hmac\]/, staleV2Text);
+    }
+    // Also verify stale Recharge V2 body-only HMAC fails in packages/commerce-mcp/README.md and core README.md.
+    await writeFile(standaloneReadmePath, '# Standalone Workflows\n');
+    await writeFile(
+      mcpReadmePath,
+      '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nRecharge V2 (`X-Recharge-Webhook-Signature`) verifies HMAC-SHA256 over the raw body.\n',
+    );
+    const staleV2Mcp = runCheck();
+    assert.notEqual(staleV2Mcp.status, 0, 'Expected failure in commerce-mcp README for stale Recharge V2 body-only HMAC');
+    assert.match(staleV2Mcp.stderr, /\[stale-recharge-v2-hmac\]/);
+
+    const cleanMcpReadme = '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nSupports 166 active ISO-4217 currencies.\n';
+    await writeFile(mcpReadmePath, cleanMcpReadme);
+    const origReadme = await readFile(join(repoRoot, 'README.md'), 'utf8');
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      `${origReadme}\nRecharge V2 (\`X-Recharge-Webhook-Signature\`) verifies \`HMAC-SHA256(clientSecret, rawBody)\`.\n`,
+    );
+    const staleV2Core = runCheck();
+    assert.notEqual(staleV2Core.status, 0, 'Expected failure in core README.md for stale Recharge V2 body-only HMAC');
+    assert.match(staleV2Core.stderr, /\[stale-recharge-v2-hmac\]/);
+    await writeFile(join(syntheticRoot, 'README.md'), origReadme);
+
+    // Arbitrary wrong ISO-4217 active counts (161, 165, 167) must fail closed in BOTH packages/commerce-mcp/README.md AND examples/standalone/README.md AND core docs.
+    for (const wrongCount of [161, 165, 167]) {
+      await writeFile(standaloneReadmePath, '# Standalone Workflows\n');
+      await writeFile(
+        mcpReadmePath,
+        `# commerce-mcp\n\nKlaviyo API revision: \`2026-07-15\`.\nSupports all ${wrongCount} active ISO-4217 currencies.\n`,
+      );
+      const staleIsoMcp = runCheck();
+      assert.notEqual(staleIsoMcp.status, 0, `Expected failure in commerce-mcp README for ${wrongCount} active ISO-4217`);
+      assert.match(staleIsoMcp.stderr, /\[stale-iso4217-count\]/, `commerce-mcp ${wrongCount}`);
+
+      await writeFile(mcpReadmePath, cleanMcpReadme);
+      await writeFile(
+        standaloneReadmePath,
+        `# Standalone Workflows\n\nCurrency precision covers ${wrongCount} active ISO-4217 Table A.1 codes.\n`,
+      );
+      const staleIsoStandalone = runCheck();
+      assert.notEqual(staleIsoStandalone.status, 0, `Expected failure in standalone README for ${wrongCount} active ISO-4217`);
+      assert.match(staleIsoStandalone.stderr, /\[stale-iso4217-count\]/, `standalone ${wrongCount}`);
+    }
+
+    // Core README.md with arbitrary wrong ISO-4217 active count (165) must also fail closed.
+    await writeFile(standaloneReadmePath, '# Standalone Workflows\nSupports 166 active ISO-4217 currencies.\n');
+    await writeFile(mcpReadmePath, cleanMcpReadme);
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      `${origReadme}\nSupports 165 active ISO-4217 currencies.\n`,
+    );
+    const staleIsoCore = runCheck();
+    assert.notEqual(staleIsoCore.status, 0, 'Expected failure in core README.md for 165 active ISO-4217');
+    assert.match(staleIsoCore.stderr, /\[stale-iso4217-count\]/);
+
+    // Restore accurate core + optional docs -> passes cleanly.
+    await writeFile(join(syntheticRoot, 'README.md'), origReadme);
+    const finalPassRun = runCheck();
+    assert.equal(finalPassRun.status, 0, `Expected accurate restored docs to pass: ${finalPassRun.stderr}`);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+test('parseJsonPreservingUnsafeIds preserves 64-bit integer IDs losslessly without disturbing safe numbers, floats, or strings', () => {
+  const parsed = parseJsonPreservingUnsafeIds(
+    '{"payload":{"id":9007199254740993,"neg":-9007199254740993,"safeMax":9007199254740991,"safeMin":-9007199254740991,"decimal":12345678901234567.5,"exp":12345678901234567e1,"str":"order \\"9007199254740993\\"","arr":[9007199254740993,820982911946154501,42]}}',
+  ) as {
+    payload: {
+      id: unknown;
+      neg: unknown;
+      safeMax: unknown;
+      safeMin: unknown;
+      decimal: unknown;
+      exp: unknown;
+      str: unknown;
+      arr: unknown[];
+    };
+  };
+  assert.strictEqual(parsed.payload.id, '9007199254740993');
+  assert.strictEqual(parsed.payload.neg, '-9007199254740993');
+  assert.strictEqual(parsed.payload.safeMax, 9007199254740991);
+  assert.strictEqual(parsed.payload.safeMin, -9007199254740991);
+  assert.strictEqual(typeof parsed.payload.decimal, 'number');
+  assert.strictEqual(typeof parsed.payload.exp, 'number');
+  assert.strictEqual(parsed.payload.str, 'order "9007199254740993"');
+  assert.deepStrictEqual(parsed.payload.arr, ['9007199254740993', '820982911946154501', 42]);
+
+  // Malformed JSON (including bare numeric object keys) must still fail closed.
+  assert.throws(() => parseJsonPreservingUnsafeIds('{9007199254740993: 1}'), SyntaxError);
+  assert.throws(() => parseJsonPreservingUnsafeIds('{"id": 9007199254740993'), SyntaxError);
+});
+
+test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and --ignore-pins bypasses static non-trigger pins', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-ignore-pins-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'e'.repeat(64)}`;
+  const vipTierFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'vip-spend-tier-test',
+    title: 'VIP spend tier with pinned order lookup',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      on_order_paid: {
+        provider: 'shopify',
+        eventType: 'orders/paid',
+        payload: { id: '820982911946154500', total_price: '610.00' },
+      },
+      get_order: {
+        id: 'gid://shopify/Order/820982911946154500',
+        total_cents: 61000,
+      },
+    },
+    trigger: { id: 'on_order_paid', type: 'webhook', provider: 'shopify', topic: 'orders/paid' },
+    nodes: [
+      {
+        id: 'extract_order',
+        type: 'code',
+        language: 'javascript',
+        code: 'export default function run(input) { return { order_id: input.order_id, total_cents: Math.round(Number(input.total_price ?? 0) * 100) }; }',
+        input: {
+          order_id: { $expr: 'trigger.payload.id' },
+          total_price: { $expr: 'trigger.payload.total_price' },
+        },
+      },
+      {
+        id: 'get_order',
+        type: 'query',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' } },
+      },
+      {
+        id: 'resolve_total',
+        type: 'transform',
+        input: {},
+        fields: {
+          total_cents: { $expr: 'coalesce(steps.get_order.output.total_cents, steps.extract_order.output.total_cents)' },
+        },
+      },
+      {
+        id: 'spend_tier',
+        type: 'switch',
+        cases: [
+          {
+            port: 'platinum',
+            condition: {
+              op: 'gte',
+              path: 'steps.resolve_total.output.total_cents',
+              value: 50000,
+            },
+          },
+          {
+            port: 'gold',
+            condition: {
+              op: 'gte',
+              path: 'steps.resolve_total.output.total_cents',
+              value: 20000,
+            },
+          },
+        ],
+      },
+      {
+        id: 'tag_platinum',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-platinum' },
+      },
+      {
+        id: 'tag_gold',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-gold' },
+      },
+      {
+        id: 'tag_standard',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.extract_order.output.order_id' }, tag: 'spend-standard' },
+      },
+    ],
+    edges: [
+      { from: 'on_order_paid', port: 'out', to: 'extract_order' },
+      { from: 'extract_order', port: 'out', to: 'get_order' },
+      { from: 'get_order', port: 'out', to: 'resolve_total' },
+      { from: 'resolve_total', port: 'out', to: 'spend_tier' },
+      { from: 'spend_tier', port: 'platinum', to: 'tag_platinum' },
+      { from: 'spend_tier', port: 'gold', to: 'tag_gold' },
+      { from: 'spend_tier', port: 'default', to: 'tag_standard' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'vip-tier.flow.json');
+  await writeFile(flowPath, JSON.stringify(vipTierFlow));
+
+  const customInputRaw = '{"payload":{"id":9007199254740993,"total_price":"10.00"}}';
+  const customInputPath = join(workDir, 'custom-10.json');
+  await writeFile(customInputPath, customInputRaw);
+
+  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings, simulatedDecisionPathVerified=true.
+  const defaultRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--dry-run'], defaultRun.io), 0);
+  const defaultBody = JSON.parse(defaultRun.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean }>;
+  };
+  assert.equal(defaultBody.ok, true);
+  assert.equal(defaultBody.simulatedDecisionPathVerified, true);
+  assert.equal(defaultBody.businessOutcomeVerified, true);
+  assert.equal(defaultBody.liveProviderVerified, false);
+  assert.deepEqual(defaultBody.requiredFixtures, []);
+  assert.equal(defaultBody.pinWarnings, undefined);
+  assert.equal(defaultRun.err(), '');
+  assert.ok(defaultBody.steps.some(s => s.nodeId === 'tag_platinum'));
+
+  // 2. Custom --input WITHOUT --ignore-pins: preserves 64-bit ID verbatim, shadowed by pinData.get_order, and emits pinWarnings!
+  const shadowedRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--dry-run'], shadowedRun.io), 0);
+  const shadowedBody = JSON.parse(shadowedRun.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+  };
+  assert.equal(shadowedBody.ok, true);
+  assert.equal(shadowedBody.simulatedDecisionPathVerified, false);
+  assert.equal(shadowedBody.businessOutcomeVerified, false);
+  assert.equal(shadowedBody.liveProviderVerified, false);
+  assert.deepEqual(shadowedBody.requiredFixtures, []);
+  const extractShadowed = shadowedBody.steps.find(s => s.nodeId === 'extract_order');
+  assert.strictEqual(extractShadowed?.output?.order_id, '9007199254740993');
+  assert.equal(shadowedBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, true);
+  assert.ok(shadowedBody.steps.some(s => s.nodeId === 'tag_platinum'));
+  assert.ok(Array.isArray(shadowedBody.pinWarnings) && shadowedBody.pinWarnings.length === 1);
+  assert.match(shadowedBody.pinWarnings[0]!, /get_order/);
+  assert.match(shadowedBody.pinWarnings[0]!, /--ignore-pins/);
+  assert.match(shadowedRun.err(), /Warning:.*get_order.*--ignore-pins/);
+  assert.match(shadowedRun.err(), /simulatedDecisionPathVerified=false/);
+  assert.match(shadowedRun.err(), /liveProviderVerified=false/);
+
+  // 2b. Custom --input WITHOUT --ignore-pins WITH --strict exits 1 due to pinWarnings.
+  const shadowedStrict = capture();
+  assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--strict', '--dry-run'], shadowedStrict.io), 1);
+  const shadowedStrictBody = JSON.parse(shadowedStrict.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
+  assert.equal(shadowedStrictBody.ok, true);
+  assert.equal(shadowedStrictBody.simulatedDecisionPathVerified, false);
+  assert.equal(shadowedStrictBody.businessOutcomeVerified, false);
+  assert.equal(shadowedStrictBody.liveProviderVerified, false);
+  assert.match(shadowedStrict.err(), /Strict test failed: simulatedDecisionPathVerified=false/);
+
+  // 3. Custom --input WITH --ignore-pins (inline JSON): preserves 64-bit ID verbatim, routes $10 order to standard,
+  // emits simulatedDecisionPathVerified=false + liveProviderVerified=false + requiredFixtures=['get_order'], and exits 0 by default!
+  const ignoredInline = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--dry-run'], ignoredInline.io),
+    0,
+  );
+  const ignoredBody = JSON.parse(ignoredInline.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(ignoredBody.ok, true);
+  assert.equal(ignoredBody.simulatedDecisionPathVerified, false);
+  assert.equal(ignoredBody.businessOutcomeVerified, false);
+  assert.equal(ignoredBody.liveProviderVerified, false);
+  assert.deepEqual(ignoredBody.requiredFixtures, ['get_order']);
+  assert.equal(ignoredBody.pinWarnings, undefined);
+  assert.equal(ignoredInline.err().includes('Warning:'), false);
+  assert.match(ignoredInline.err(), /simulatedDecisionPathVerified=false/);
+  assert.match(ignoredInline.err(), /liveProviderVerified=false/);
+  assert.match(ignoredInline.err(), /spend_tier/);
+  assert.match(ignoredInline.err(), /get_order/);
+  assert.strictEqual(ignoredBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
+  assert.equal(ignoredBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
+  assert.equal(ignoredBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
+  assert.ok(ignoredBody.steps.some(s => s.nodeId === 'tag_standard'));
+  assert.strictEqual(ignoredBody.provenance.counts.pinned, 0);
+
+  // 3b. Same unpinned lookup flow WITH --ignore-pins AND --strict exits 1 with actionable message naming inconclusive & requiredFixtures!
+  const ignoredStrict = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--strict', '--dry-run'], ignoredStrict.io),
+    1,
+  );
+  const ignoredStrictBody = JSON.parse(ignoredStrict.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(ignoredStrictBody.ok, true);
+  assert.equal(ignoredStrictBody.simulatedDecisionPathVerified, false);
+  assert.equal(ignoredStrictBody.businessOutcomeVerified, false);
+  assert.equal(ignoredStrictBody.liveProviderVerified, false);
+  assert.deepEqual(ignoredStrictBody.requiredFixtures, ['get_order']);
+  assert.deepEqual(ignoredStrictBody.provenance.inconclusive, ['spend_tier']);
+  assert.match(ignoredStrict.err(), /Strict test failed: simulatedDecisionPathVerified=false/);
+  assert.match(ignoredStrict.err(), /inconclusive=\[spend_tier\]/);
+  assert.match(ignoredStrict.err(), /requiredFixtures=\[get_order\]/);
+
+  // 4. Custom --input from a file path WITH --ignore-pins also preserves 64-bit ID verbatim.
+  const ignoredFile = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--input', customInputPath, '--ignore-pins', '--dry-run'], ignoredFile.io),
+    0,
+  );
+  const ignoredFileBody = JSON.parse(ignoredFile.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
+  };
+  assert.equal(ignoredFileBody.ok, true);
+  assert.equal(ignoredFileBody.simulatedDecisionPathVerified, false);
+  assert.equal(ignoredFileBody.businessOutcomeVerified, false);
+  assert.equal(ignoredFileBody.liveProviderVerified, false);
+  assert.deepEqual(ignoredFileBody.requiredFixtures, ['get_order']);
+  assert.strictEqual(ignoredFileBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
+  assert.ok(ignoredFileBody.steps.some(s => s.nodeId === 'tag_standard'));
+  assert.equal(ignoredFileBody.steps.some(s => s.nodeId === 'tag_platinum'), false);
+
+  // 5. --ignore-pins WITHOUT --input retains pinData[trigger.id] while stripping non-trigger pins.
+  const triggerOnlyPinRun = capture();
+  assert.equal(await runCli(['test', flowPath, '--ignore-pins', '--dry-run'], triggerOnlyPinRun.io), 0);
+  const triggerOnlyBody = JSON.parse(triggerOnlyPinRun.out()) as {
+    ok: boolean;
+    steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
+  };
+  assert.equal(triggerOnlyBody.ok, true);
+  assert.strictEqual(triggerOnlyBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '820982911946154500');
+  assert.equal(triggerOnlyBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
+  assert.ok(triggerOnlyBody.steps.some(s => s.nodeId === 'tag_platinum'));
+
+  // 6. Reject combining --trigger with --input and reject test-only flags on other commands.
+  for (const [argv, pattern] of [
+    [['test', flowPath, '--trigger', customInputPath, '--input', customInputRaw], /--trigger cannot be combined with --input/],
+    [['validate', flowPath, '--ignore-pins'], /--ignore-pins is only supported by test/],
+    [['validate', flowPath, '--strict'], /--strict is only supported by test/],
+    [['validate', flowPath, '--input', customInputRaw], /--input is only supported by test/],
+    [['validate', flowPath, '--trigger', customInputPath], /--trigger is only supported by test/],
+  ] as Array<[string[], RegExp]>) {
+    const failed = capture();
+    assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
+    assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
+  }
+});
+
+test('test --strict succeeds (exit 0) with simulatedDecisionPathVerified=true and liveProviderVerified=false on a deterministic flow with 0 inconclusive steps and 0 pinWarnings', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-strict-pass-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const deterministicFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'deterministic-strict-pass',
+    title: 'Deterministic strict pass',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'calc',
+        type: 'transform',
+        input: {},
+        fields: {
+          order_id: { $expr: 'trigger.order_id' },
+          is_high: { $expr: 'trigger.total_cents >= 50000' },
+        },
+      },
+      {
+        id: 'check_high',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.calc.output.is_high', value: true },
+      },
+      { id: 'vip_done', type: 'noop', output: { tier: 'vip' } },
+      { id: 'std_done', type: 'noop', output: { tier: 'standard' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'calc' },
+      { from: 'calc', port: 'out', to: 'check_high' },
+      { from: 'check_high', port: 'true', to: 'vip_done' },
+      { from: 'check_high', port: 'false', to: 'std_done' },
+    ],
+  };
+  const flowPath = join(workDir, 'deterministic.flow.json');
+  await writeFile(flowPath, JSON.stringify(deterministicFlow));
+
+  const strictCap = capture();
+  assert.equal(
+    await runCli(
+      ['test', flowPath, '--input', '{"order_id":9007199254740993,"total_cents":61000}', '--strict', '--dry-run'],
+      strictCap.io,
+    ),
+    0,
+  );
+  assert.equal(strictCap.err(), '');
+  const body = JSON.parse(strictCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    requiredFixtures: string[];
+    provenance: DryRunProvenanceSummary;
+    steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.simulatedDecisionPathVerified, true);
+  assert.equal(body.businessOutcomeVerified, true);
+  assert.equal(body.liveProviderVerified, false);
+  assert.deepEqual(body.requiredFixtures, []);
+  assert.deepEqual(body.provenance.inconclusive, []);
+  assert.strictEqual(body.steps.find(s => s.nodeId === 'calc')?.output?.order_id, '9007199254740993');
+  assert.ok(body.steps.some(s => s.nodeId === 'vip_done'));
+});
+
+test('CLI JSON boundaries preserve 64-bit integer IDs (9007199254740993) verbatim across trigger payload, plan/apply, and API/SSE responses', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-lossless-all-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  // 1. trigger --payload file preserves 9007199254740993 verbatim in the HTTP request body AND API response.
+  const triggerPayloadPath = join(workDir, 'large-id-payload.json');
+  await writeFile(
+    triggerPayloadPath,
+    '{"order":{"id":9007199254740993,"customer_id":820982911946154501},"amount":500}',
+  );
+  let capturedTriggerBody = '';
+  const trigCap = capture();
+  trigCap.io.fetch = async (_input, init) => {
+    capturedTriggerBody = typeof init?.body === 'string' ? init.body : '';
+    return new Response(
+      '{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"ok":true,"runRecordId":"run_big","providerOrderId":9007199254740993}}}',
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  assert.equal(
+    await runCli(
+      ['trigger', 'lookup-order', '--payload', triggerPayloadPath, '--mode', 'async', '--api', 'https://example.test', '--token', 'tok'],
+      trigCap.io,
+    ),
+    0,
+  );
+  assert.equal(capturedTriggerBody.includes('9007199254740993'), true);
+  assert.equal(capturedTriggerBody.includes('9007199254740992'), false);
+  assert.equal(capturedTriggerBody.includes('820982911946154501'), true);
+  const sentRpc = JSON.parse(capturedTriggerBody) as {
+    params: { arguments: { payload: { order: { id: unknown; customer_id: unknown }; amount: unknown } } };
+  };
+  assert.strictEqual(sentRpc.params.arguments.payload.order.id, '9007199254740993');
+  assert.strictEqual(sentRpc.params.arguments.payload.order.customer_id, '820982911946154501');
+  assert.strictEqual(sentRpc.params.arguments.payload.amount, 500);
+  const trigOut = JSON.parse(trigCap.out()) as { providerOrderId: unknown };
+  assert.strictEqual(trigOut.providerOrderId, '9007199254740993');
+
+  // 2. plan/apply JSON file loading preserves 9007199254740993 verbatim in the request body.
+  const planFlowPath = join(workDir, 'plan-large-id.flow.json');
+  await writeFile(
+    planFlowPath,
+    '{"schema":"archway.flows.definition.v1","slug":"large-id-plan","title":"Large ID","tenant":{"connectProfileSlug":"store-primary"},"trigger":{"id":"start","type":"manual"},"pinData":{"start":{"id":9007199254740993}},"nodes":[{"id":"done","type":"noop"}],"edges":[{"from":"start","port":"out","to":"done"}]}',
+  );
+  let capturedPlanBody = '';
+  const planCap = capture();
+  planCap.io.fetch = async (_input, init) => {
+    capturedPlanBody = typeof init?.body === 'string' ? init.body : '';
+    return new Response(
+      '{"ok":true,"before_revision":"cfg_1","plan_hash":"' + 'a'.repeat(64) + '","sampleId":9007199254740993}',
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  assert.equal(await runCli(['plan', planFlowPath, '--api', 'https://example.test'], planCap.io), 0);
+  assert.equal(capturedPlanBody.includes('9007199254740993'), true);
+  assert.equal(capturedPlanBody.includes('9007199254740992'), false);
+  assert.strictEqual((JSON.parse(planCap.out()) as { sampleId: unknown }).sampleId, '9007199254740993');
+
+  // 3. runs & approvals API responses preserve 9007199254740993 verbatim.
+  for (const cmd of [['runs'], ['approvals']] as const) {
+    const cap = capture();
+    cap.io.fetch = async () =>
+      new Response(
+        '{"ok":true,"runs":[{"id":"run_1","triggerPayload":{"orderId":9007199254740993}}]}',
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    assert.equal(await runCli([...cmd, '--api', 'https://example.test'], cap.io), 0, cmd[0]);
+    assert.equal(cap.out().includes('9007199254740993'), true, cmd[0]);
+    assert.equal(cap.out().includes('9007199254740992'), false, cmd[0]);
+    const parsed = JSON.parse(cap.out()) as { runs: Array<{ triggerPayload: { orderId: unknown } }> };
+    assert.strictEqual(parsed.runs[0]?.triggerPayload.orderId, '9007199254740993');
+  }
+
+  // 4. watch SSE stream preserves 9007199254740993 verbatim.
+  const watchCap = capture();
+  watchCap.io.fetch = async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: step\ndata: {"node_id":"extract","output":{"orderId":9007199254740993}}\n\n'));
+        controller.enqueue(encoder.encode('event: done\ndata: {"run":{"id":"run_big","status":"succeeded"},"reason":"terminal"}\n\n'));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  assert.equal(await runCli(['watch', 'run_big', '--api', 'https://example.test'], watchCap.io), 0);
+  assert.equal(watchCap.out().includes('9007199254740993'), true);
+  assert.equal(watchCap.out().includes('9007199254740992'), false);
+  const watchEvents = watchCap.out().trim().split('\n').map(line => JSON.parse(line) as { event: string; data: { output?: { orderId: unknown } } });
+  assert.strictEqual(watchEvents[0]?.data.output?.orderId, '9007199254740993');
+});
+
+test('documented repo-root CLI invocations (node packages/cli/dist/index.js --version and pnpm run flows --version) exit 0', async () => {
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const pkg = JSON.parse(await readFile(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version: string };
+
+  const nodeRun = spawnSync(process.execPath, ['packages/cli/dist/index.js', '--version'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(nodeRun.status, 0, `node packages/cli/dist/index.js --version failed: ${nodeRun.stderr}`);
+  assert.equal(nodeRun.stdout.trim(), pkg.version);
+
+  const pnpmRun = spawnSync('pnpm', ['run', 'flows', '--version'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(pnpmRun.status, 0, `pnpm run flows --version failed: ${pnpmRun.stderr}`);
+  assert.match(pnpmRun.stdout, new RegExp(`\\b${pkg.version.replace(/\./g, '\\.')}\\b`));
 });
