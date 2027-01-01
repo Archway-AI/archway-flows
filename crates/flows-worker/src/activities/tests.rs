@@ -841,6 +841,13 @@ async fn connect_tools_propagate_simulated_meta_without_mutating_output_or_break
         .unwrap();
     assert!(demo_tool.simulated);
     assert_eq!(demo_tool.value, expected);
+    let demo_tool_json = serde_json::to_value(&demo_tool).unwrap();
+    assert_eq!(demo_tool_json["simulated"], json!(true));
+    assert_eq!(demo_tool_json["value"], expected);
+    assert_eq!(
+        serde_json::from_value::<ToolCallOutput>(demo_tool_json).unwrap(),
+        demo_tool
+    );
 
     server.set_tool_result(None);
     let live_tool = activities
@@ -864,4 +871,11 @@ async fn connect_tools_propagate_simulated_meta_without_mutating_output_or_break
         .unwrap();
     assert!(!live_tool.simulated);
     assert_eq!(live_tool.value, json!({"order": 42}));
+    let live_tool_json = serde_json::to_value(&live_tool).unwrap();
+    assert!(live_tool_json.get("simulated").is_none());
+    assert_eq!(live_tool_json["value"], json!({"order": 42}));
+    assert_eq!(
+        serde_json::from_value::<ToolCallOutput>(live_tool_json).unwrap(),
+        live_tool
+    );
 }

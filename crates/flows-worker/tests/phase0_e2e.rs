@@ -355,7 +355,7 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
         if run.workflow_id == approved.workflow_id {
             assert!(events.iter().any(|e| matches!(&e.attributes,
                 Some(Attributes::ActivityTaskScheduledEventAttributes(task))
-                    if task.activity_type.as_ref().unwrap().name == "connect.invoke_tool")));
+                    if task.activity_type.as_ref().unwrap().name == "connect.invoke_tool_with_meta")));
             let signals = events
                 .iter()
                 .filter(|event| {
@@ -394,7 +394,7 @@ async fn replay(worker: &WorkerHandle, approved: &Run, rejected: &Run) -> TestRe
                             .starts_with("sha256:")
                     );
                 }
-                "connect.invoke_tool" => {
+                "connect.invoke_tool" | "connect.invoke_tool_with_meta" => {
                     assert_eq!(policy.maximum_attempts, 3);
                     assert!(
                         policy

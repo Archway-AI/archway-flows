@@ -717,3 +717,191 @@ async fn standalone_approval_worker_restart_durability_e2e() -> Result<()> {
     cp_handle.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ungoverned_connect_tool_simulated_meta_propagation_e2e() -> Result<()> {
+    const READ: &str = "shopify_getOrder";
+    let (_temporal, temporal_address) = Temporal::start().await?;
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
+    let connect = Connect::start(ORG).await;
+    let pins = connect.pins().await;
+    let read_hash = pins[READ].clone();
+    let write_hash = pins[WRITE].clone();
+
+    let definition = json!({
+        "schema": "archway.flows.definition.v1",
+        "slug": "ungoverned-simulated-flow",
+        "title": "Ungoverned Connect demo visibility",
+        "tenant": { "connectProfileSlug": PROFILE },
+        "trigger": { "id": "start", "type": "manual" },
+        "nodes": [
+            {
+                "id": "read_order",
+                "type": "connect_tool",
+                "tool": READ,
+                "schemaHash": read_hash,
+                "sideEffects": "none",
+                "args": { "orderId": { "$expr": "trigger.orderId" } }
+            },
+            {
+                "id": "write_note",
+                "type": "connect_tool",
+                "tool": WRITE,
+                "schemaHash": write_hash,
+                "sideEffects": "non_idempotent",
+                "idempotencyKey": { "$expr": "concat('note:', trigger.orderId)" },
+                "args": {
+                    "orderId": { "$expr": "steps.read_order.output.orderId" },
+                    "note": "Checked order"
+                }
+            }
+        ],
+        "edges": [
+            { "from": "start", "port": "out", "to": "read_order" },
+            { "from": "read_order", "port": "out", "to": "write_note" }
+        ]
+    });
+    let report = flows_kernel::validate_flow_value(&definition);
+    assert!(report.valid, "definition invalid: {:?}", report.errors);
+
+    let (control_plane_url, records, cp_handle) = start_control_plane().await?;
+    let resolver = ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+        url: connect.url.clone(),
+        bearer: connect::BEARER.into(),
+    })
+    .with_loopback_endpoints(true);
+    let worker = start_worker_and_bridge(WorkerConfig {
+        services: WorkerServices::default(),
+        temporal_address,
+        namespace: "default".into(),
+        task_queue: format!("ungoverned-simulated-e2e-{run_tag}"),
+        bind: "127.0.0.1:0".parse()?,
+        bridge_secret: BRIDGE.into(),
+        control_plane_url,
+        internal_secret: INTERNAL.into(),
+        connect_url: connect.url.clone(),
+        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(resolver),
+        ledger_url: String::new(),
+        ledger_token: String::new(),
+        poll_interval_sec: None,
+        activity_timeout_sec: Some(30),
+    })
+    .await?;
+
+    let http = reqwest::Client::new();
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<FlowRun>()?
+            .build(),
+    )?;
+
+    let find_step = |node_id: &str| -> Value {
+        records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|rec| rec.get("node_id").and_then(Value::as_str) == Some(node_id))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing recorded step {node_id}"))
+    };
+
+    // 1. Demo/simulated ungoverned local read + remote write: untouched output AND simulated: true on Step::record.
+    let expected_read = json!({"orderId": "ord_demo_1", "found": true});
+    let expected_write = json!({"added": true, "noteId": "note_demo_1"});
+    connect.reply_once_with_meta(
+        READ,
+        expected_read.clone(),
+        json!({"simulated": true, "mode": "demo"}),
+    );
+    connect.reply_once_with_meta(
+        WRITE,
+        expected_write.clone(),
+        json!({"simulated": true, "mode": "demo"}),
+    );
+    let demo_wf = format!("wf-ungoverned-demo-{run_tag}");
+    post_bridge(
+        &http,
+        worker.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": demo_wf,
+            "orgId": ORG,
+            "flowSlug": "ungoverned-simulated-flow",
+            "flowVersionId": "v1",
+            "runRecordId": "run-demo-1",
+            "definition": definition,
+            "event": { "orderId": "ord_demo_1" }
+        }),
+    )
+    .await?;
+    let demo_handle = worker.client.get_workflow_handle::<FlowRun>(demo_wf);
+    let demo_result = timeout(DEADLINE, demo_handle.get_result(Default::default())).await??;
+    assert_eq!(demo_result["status"], "succeeded", "{demo_result}");
+    assert_eq!(demo_result["output"], expected_write);
+
+    let demo_read_rec = find_step("read_order");
+    assert_eq!(demo_read_rec["simulated"], json!(true), "{demo_read_rec}");
+    assert_eq!(demo_read_rec["output_json"], expected_read);
+    let demo_write_rec = find_step("write_note");
+    assert_eq!(demo_write_rec["simulated"], json!(true), "{demo_write_rec}");
+    assert_eq!(demo_write_rec["output_json"], expected_write);
+
+    let demo_replay = replayer
+        .replay_workflows([demo_handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("single replay result");
+    assert_eq!(demo_replay.replay_failure, None);
+
+    // 2. Live ungoverned local read + remote write: untouched output AND NO simulated flag on Step::record.
+    records.lock().unwrap().clear();
+    let live_read = json!({"orderId": "ord_live_1", "found": true});
+    let live_write = json!({"added": true, "noteId": "note_live_1"});
+    connect.reply_once(READ, live_read.clone());
+    connect.reply_once(WRITE, live_write.clone());
+    let live_wf = format!("wf-ungoverned-live-{run_tag}");
+    post_bridge(
+        &http,
+        worker.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": live_wf,
+            "orgId": ORG,
+            "flowSlug": "ungoverned-simulated-flow",
+            "flowVersionId": "v1",
+            "runRecordId": "run-live-1",
+            "definition": definition,
+            "event": { "orderId": "ord_live_1" }
+        }),
+    )
+    .await?;
+    let live_handle = worker.client.get_workflow_handle::<FlowRun>(live_wf);
+    let live_result = timeout(DEADLINE, live_handle.get_result(Default::default())).await??;
+    assert_eq!(live_result["status"], "succeeded", "{live_result}");
+    assert_eq!(live_result["output"], live_write);
+
+    let live_read_rec = find_step("read_order");
+    assert!(
+        live_read_rec.get("simulated").is_none(),
+        "live ungoverned read must not set simulated: {live_read_rec}"
+    );
+    assert_eq!(live_read_rec["output_json"], live_read);
+    let live_write_rec = find_step("write_note");
+    assert!(
+        live_write_rec.get("simulated").is_none(),
+        "live ungoverned write must not set simulated: {live_write_rec}"
+    );
+    assert_eq!(live_write_rec["output_json"], live_write);
+
+    let live_replay = replayer
+        .replay_workflows([live_handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("single replay result");
+    assert_eq!(live_replay.replay_failure, None);
+
+    worker.shutdown().await?;
+    cp_handle.abort();
+    Ok(())
+}

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::activities::{
     CommittedWrite, CompleteAction, CompleteActionResult, FlowActivities, GovernedCall,
-    GovernedResult, StepBatch, StepRecord, ToolCall, Warrant,
+    GovernedResult, StepBatch, StepRecord, ToolCall, ToolCallOutput, Warrant,
 };
 use flows_kernel::{
     canonical::canonical_digest,
@@ -35,6 +35,7 @@ const LOCAL_TASK_BUDGET_V1_PATCH: &str = "flows-local-task-budget-v1";
 pub(super) const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const GOVERNED_TERMINAL_V1_PATCH: &str = "flows-governed-terminal-failure-v1";
 pub(super) const ERROR_DETAIL_V1_PATCH: &str = "flows-error-detail-v1";
+pub(super) const CONNECT_SIMULATED_META_V1_PATCH: &str = "flows-connect-simulated-meta-v1";
 pub(super) const PARTIAL_FAILURE: &str = "GOVERNED_MUTATION_PARTIAL_FAILURE";
 pub(super) const GOVERNED_TERMINAL: [&str; 7] = [
     "WARRANT_BINDING_MISMATCH",
@@ -206,6 +207,10 @@ impl<'a> Step<'a> {
         self.completed_action_ids.insert(action_id);
     }
 
+    pub(super) fn set_simulated(&mut self, simulated: bool) {
+        self.simulated = simulated;
+    }
+
     pub(super) fn confirmed(
         &mut self,
         action_id: &str,
@@ -216,7 +221,7 @@ impl<'a> Step<'a> {
             self.complete(action_id);
         }
         self.receipt_id = Some(result.receipt_id);
-        self.simulated = result.simulated;
+        self.set_simulated(result.simulated);
         result.output
     }
 
@@ -326,17 +331,14 @@ impl<'a> Step<'a> {
         Some(recorded)
     }
 
-    pub(super) async fn record(
-        &mut self,
-        ctx: &WorkflowContext<impl State>,
+    pub(super) fn build_record_body(
+        &self,
         status: &str,
         run_status: &str,
         output: &Value,
         error: Option<&str>,
-    ) -> StepResult<()> {
-        if self.run.record_steps == Some(false) {
-            return Ok(());
-        }
+        include_error_detail: impl FnOnce() -> bool,
+    ) -> StepResult<Value> {
         let digest = |domain, value| -> StepResult<String> {
             canonical_digest(domain, value).map_err(|_| "INVALID_STEP_DATA")
         };
@@ -347,7 +349,7 @@ impl<'a> Step<'a> {
         };
         let output = compensated.as_ref().unwrap_or(output);
         let error_summary = match (error, &self.error_detail) {
-            (Some(code), Some(detail)) if ctx.patched(ERROR_DETAIL_V1_PATCH) => {
+            (Some(code), Some(detail)) if include_error_detail() => {
                 Some(format!("{code}: {detail}"))
             }
             (Some(code), _) => Some(code.to_owned()),
@@ -371,6 +373,24 @@ impl<'a> Step<'a> {
         if let Some(value) = fields.get_mut("output_json") {
             crate::control_plane::sanitize_output(value);
         }
+        Ok(body)
+    }
+
+    pub(super) async fn record(
+        &mut self,
+        ctx: &WorkflowContext<impl State>,
+        status: &str,
+        run_status: &str,
+        output: &Value,
+        error: Option<&str>,
+    ) -> StepResult<()> {
+        if self.run.record_steps == Some(false) {
+            return Ok(());
+        }
+        let mut body = self.build_record_body(status, run_status, output, error, || {
+            ctx.patched(ERROR_DETAIL_V1_PATCH)
+        })?;
+        let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
         if ctx.patched(STEP_TIMING_V1_PATCH) {
             if let Some(started) = self.started_at
@@ -1048,15 +1068,27 @@ pub(super) async fn invoke(
                     .include_arguments_in_marker(false)
                     .cancellation_token(step.cancel.clone())
                     .build();
-                match ctx
-                    .execute_local_activity(FlowActivities::invoke_tool, call.clone(), local)
+                let outcome = if ctx.patched(CONNECT_SIMULATED_META_V1_PATCH) {
+                    ctx.execute_local_activity(
+                        FlowActivities::invoke_tool_with_meta,
+                        call.clone(),
+                        local,
+                    )
                     .await
-                {
-                    Ok(value) => {
+                } else {
+                    ctx.execute_local_activity(FlowActivities::invoke_tool, call.clone(), local)
+                        .await
+                        .map(|value| ToolCallOutput {
+                            value,
+                            simulated: false,
+                        })
+                };
+                match outcome {
+                    Ok(out) => {
                         if let Some(task_len) = reserved_task {
-                            reconcile_local_payload(ctx, task_len, &value)?;
+                            reconcile_local_payload(ctx, task_len, &out.value)?;
                         }
-                        Some(value)
+                        Some(out)
                     }
                     Err(e) => {
                         if let Some(task_len) = reserved_task {
@@ -1094,20 +1126,41 @@ pub(super) async fn invoke(
             fallback_remote = true;
             None
         };
-        if let Some(value) = local_result {
-            value
+        let out = if let Some(out) = local_result {
+            out
         } else {
             debug_assert!(fallback_remote);
-            ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
-                .await
-                .map_err(|e| step.activity_error(ctx, e))?
-        }
+            execute_ungoverned_remote(ctx, step, call, opts).await?
+        };
+        step.set_simulated(out.simulated);
+        out.value
+    } else {
+        let out = execute_ungoverned_remote(ctx, step, call, opts).await?;
+        step.set_simulated(out.simulated);
+        out.value
+    };
+    Ok(Output::out(value))
+}
+
+async fn execute_ungoverned_remote(
+    ctx: &WorkflowContext<impl State>,
+    step: &mut Step<'_>,
+    call: ToolCall,
+    opts: ActivityOptions,
+) -> StepResult<ToolCallOutput> {
+    if ctx.patched(CONNECT_SIMULATED_META_V1_PATCH) {
+        ctx.execute_activity(FlowActivities::invoke_tool_with_meta, call, opts)
+            .await
+            .map_err(|e| step.activity_error(ctx, e))
     } else {
         ctx.execute_activity(FlowActivities::invoke_tool, call, opts)
             .await
-            .map_err(|e| step.activity_error(ctx, e))?
-    };
-    Ok(Output::out(value))
+            .map(|value| ToolCallOutput {
+                value,
+                simulated: false,
+            })
+            .map_err(|e| step.activity_error(ctx, e))
+    }
 }
 
 #[cfg(test)]

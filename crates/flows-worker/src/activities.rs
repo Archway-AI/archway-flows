@@ -17,7 +17,7 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions, ToolCallOutput},
+    connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions},
     control_plane::ControlPlaneClient,
     ledger::{
         ActionDetailResponse, ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord,
@@ -46,6 +46,7 @@ mod sandbox;
 #[cfg(test)]
 mod tests;
 
+pub use crate::connect::ToolCallOutput;
 pub use agent::{
     AGENT_HEARTBEAT_TIMEOUT, AGENT_LOOP_MODE, AGENT_LOOP_TRANSCRIPT_DOMAIN, AgentExecError,
     AgentExecutor, AgentLoopFailureEvidence, AgentLoopToolCall, AgentLoopWarrantPayload,
@@ -1344,7 +1345,7 @@ impl FlowActivities {
         })
     }
 
-    async fn run_invoke_tool_with_meta(
+    pub(crate) async fn run_invoke_tool_with_meta(
         &self,
         call: ToolCall,
         shadow_ctx: ShadowContext,
@@ -1484,6 +1485,16 @@ impl FlowActivities {
         call: ToolCall,
     ) -> Result<Value, ActivityError> {
         self.run_invoke_tool_with_context(call, ShadowContext::from_activity(&ctx))
+            .await
+    }
+
+    #[activity(name = "connect.invoke_tool_with_meta")]
+    pub async fn invoke_tool_with_meta(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        call: ToolCall,
+    ) -> Result<ToolCallOutput, ActivityError> {
+        self.run_invoke_tool_with_meta(call, ShadowContext::from_activity(&ctx))
             .await
     }
 

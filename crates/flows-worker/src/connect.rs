@@ -68,9 +68,14 @@ pub struct ConnectToolDiscovery {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallOutput {
     pub value: Value,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub simulated: bool,
 }
 

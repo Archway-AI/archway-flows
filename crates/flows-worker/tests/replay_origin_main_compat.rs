@@ -30,6 +30,7 @@ const NEW_PATCH_IDS: &[&str] = &[
     "flows-data-shaping-v2",
     "flows-error-detail-v1",
     "flows-standalone-approval-v1",
+    "flows-connect-simulated-meta-v1",
 ];
 
 fn build_replayer() -> WorkflowReplayer {

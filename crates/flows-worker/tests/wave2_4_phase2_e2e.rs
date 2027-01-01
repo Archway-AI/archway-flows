@@ -884,7 +884,7 @@ async fn strict_rate(s: &Suite, pin: &str) -> Result<()> {
                     && started.attempt > 1
                     && history.events().iter().any(|e| e.event_id == started.scheduled_event_id
                         && matches!(&e.attributes,Some(Attributes::ActivityTaskScheduledEventAttributes(a))
-                            if a.activity_type.as_ref().is_some_and(|t| t.name == "connect.invoke_tool"))) {
+                            if a.activity_type.as_ref().is_some_and(|t| t.name == "connect.invoke_tool_with_meta"))) {
                     retried = true;
                     assert_eq!(started.last_failure.as_ref().unwrap().message, "CONNECTOR_RATE_LIMITED");
                 }
