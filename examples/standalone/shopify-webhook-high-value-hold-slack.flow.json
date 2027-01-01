@@ -44,7 +44,7 @@
       "id": "get_order",
       "type": "query",
       "tool": "shopify_get_order",
-      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
       "sideEffects": "none",
       "args": {
         "order_id": {
@@ -88,7 +88,7 @@
       "id": "refresh_order_routing",
       "type": "refresh_entity",
       "tool": "shopify_get_order",
-      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
       "sideEffects": "none",
       "args": {
         "order_id": {
@@ -144,11 +144,45 @@
       }
     },
     {
+      "id": "check_fulfillment_truncation",
+      "type": "transform",
+      "output": {
+        "truncated": {
+          "$expr": "coalesce(steps.refresh_order_routing.output.fulfillment_orders_truncated, steps.get_order.output.fulfillment_orders_truncated, false)"
+        }
+      }
+    },
+    {
+      "id": "is_fulfillment_orders_truncated",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.check_fulfillment_truncation.output.truncated",
+        "value": true
+      }
+    },
+    {
+      "id": "tag_truncated_high_value_review",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "high-value-routing-manual-review"
+      }
+    },
+    {
       "id": "notify_slack",
       "type": "connect_tool",
       "tool": "slack_post_message",
       "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
       "sideEffects": "non_idempotent",
+      "onError": {
+        "strategy": "route"
+      },
       "idempotencyKey": {
         "$expr": "concat(\"shopify-hold-review:\", steps.get_order.output.order_id)"
       },
@@ -165,7 +199,7 @@
       "items": {
         "$expr": "coalesce(steps.refresh_order_routing.output.holdable_fulfillment_orders, steps.get_order.output.holdable_fulfillment_orders)"
       },
-      "maxItems": 50,
+      "maxItems": 250,
       "body": {
         "entry": "approve_hold",
         "nodes": [
@@ -313,7 +347,7 @@
     {
       "from": "has_fulfillment_order",
       "port": "true",
-      "to": "notify_slack"
+      "to": "check_fulfillment_truncation"
     },
     {
       "from": "has_fulfillment_order",
@@ -338,7 +372,7 @@
     {
       "from": "has_refreshed_fulfillment_order",
       "port": "true",
-      "to": "notify_slack"
+      "to": "check_fulfillment_truncation"
     },
     {
       "from": "has_refreshed_fulfillment_order",
@@ -351,8 +385,33 @@
       "to": "alert_unrouted_high_value_order"
     },
     {
+      "from": "check_fulfillment_truncation",
+      "port": "out",
+      "to": "is_fulfillment_orders_truncated"
+    },
+    {
+      "from": "is_fulfillment_orders_truncated",
+      "port": "true",
+      "to": "tag_truncated_high_value_review"
+    },
+    {
+      "from": "tag_truncated_high_value_review",
+      "port": "out",
+      "to": "notify_slack"
+    },
+    {
+      "from": "is_fulfillment_orders_truncated",
+      "port": "false",
+      "to": "notify_slack"
+    },
+    {
       "from": "notify_slack",
       "port": "out",
+      "to": "hold_each_fulfillment_order"
+    },
+    {
+      "from": "notify_slack",
+      "port": "error",
       "to": "hold_each_fulfillment_order"
     }
   ],
@@ -406,7 +465,8 @@
           "id": "99004821",
           "status": "open"
         }
-      ]
+      ],
+      "fulfillment_orders_truncated": false
     }
   }
 }

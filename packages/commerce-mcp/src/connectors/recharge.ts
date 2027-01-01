@@ -14,6 +14,41 @@ function nonEmptyStr(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function nonEmptyId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function hasExplicitItemSkipConfirmation(container: Record<string, unknown>, targetSubId: string): boolean {
+  const skippedIds = container.skipped_purchase_item_ids;
+  if (Array.isArray(skippedIds) && skippedIds.some(item => nonEmptyId(item) === targetSubId)) {
+    return true;
+  }
+  for (const listKey of ['line_items', 'purchase_items'] as const) {
+    const list = container[listKey];
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (!isObject(entry)) continue;
+      const itemId =
+        nonEmptyId(entry.purchase_item_id) ??
+        nonEmptyId(entry.subscription_id) ??
+        nonEmptyId(entry.id);
+      if (itemId !== targetSubId) continue;
+      const itemStatus = (nonEmptyStr(entry.status) ?? nonEmptyStr(entry.state))?.toLowerCase();
+      if (entry.skipped === true || itemStatus === 'skipped') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const RECHARGE_SKIP_REFUSED_STATUSES = new Set([
   'error',
   'failed',
@@ -183,35 +218,50 @@ export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<stri
         }
       }
 
-      const hasConfirmedCharge =
-        chargeObj !== undefined &&
-        Object.keys(chargeObj).length > 0 &&
-        (
-          (chargeObj.id !== undefined && chargeObj.id !== null) ||
-          nonEmptyStr(chargeObj.status) !== undefined ||
-          chargeObj.skipped === true
-        );
-      const hasTopLevelConfirmation =
-        body.skipped === true ||
-        body.success === true ||
-        body.ok === true ||
-        (body.id !== undefined && body.id !== null) ||
-        nonEmptyStr(body.status) !== undefined;
-
-      if (!hasConfirmedCharge && !hasTopLevelConfirmation) {
-        throw new CommerceMcpError(
-          'UPSTREAM_ERROR',
-          'recharge_skip_charge: upstream response lacked skip confirmation',
-          { provider: 'recharge', status: response.status },
-        );
+      for (const container of containers) {
+        if (container.id !== undefined && container.id !== null) {
+          const returnedId = nonEmptyId(container.id);
+          if (!returnedId || returnedId !== rawChargeId) {
+            throw new CommerceMcpError(
+              'UPSTREAM_ERROR',
+              `recharge_skip_charge: upstream returned mismatched charge_id "${returnedId ?? ''}" for requested "${rawChargeId}"`,
+              { provider: 'recharge', status: response.status },
+            );
+          }
+        }
       }
 
-      const charge = chargeObj ?? body;
-      const chargeId = charge.id !== undefined && charge.id !== null ? String(charge.id) : rawChargeId;
-      return {
-        charge_id: chargeId,
-        skipped: true,
-      };
+      const rawStatus =
+        nonEmptyStr(chargeObj?.status) ??
+        nonEmptyStr(chargeObj?.state) ??
+        nonEmptyStr(body.status) ??
+        nonEmptyStr(body.state);
+      const normalizedStatus = rawStatus?.toLowerCase();
+
+      const hasExplicitSkipFlag = containers.some(container => container.skipped === true);
+      const hasPartialItemSkipConfirmation =
+        normalizedStatus === 'queued' &&
+        containers.some(container => hasExplicitItemSkipConfirmation(container, rawSubId));
+
+      if (normalizedStatus === 'skipped' || hasExplicitSkipFlag || hasPartialItemSkipConfirmation) {
+        return {
+          charge_id: rawChargeId,
+          skipped: true,
+        };
+      }
+
+      if (normalizedStatus === 'queued') {
+        return {
+          charge_id: rawChargeId,
+          skipped: false,
+        };
+      }
+
+      throw new CommerceMcpError(
+        'UPSTREAM_ERROR',
+        'recharge_skip_charge: upstream response did not confirm charge skip',
+        { provider: 'recharge', status: response.status },
+      );
     },
   };
 }

@@ -44,7 +44,7 @@
       "id": "get_order",
       "type": "query",
       "tool": "shopify_get_order",
-      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
       "sideEffects": "none",
       "args": {
         "order_id": {

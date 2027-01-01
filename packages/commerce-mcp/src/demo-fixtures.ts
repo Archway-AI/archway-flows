@@ -41,6 +41,7 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
         holdable_fulfillment_orders: [
           { id: `9900${suffix}`, status: 'open' },
         ],
+        fulfillment_orders_truncated: false,
       };
     }
     case 'shopify_list_orders':

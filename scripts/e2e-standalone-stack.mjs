@@ -242,6 +242,7 @@ async function startMockProvidersServer() {
                 customer: { id: 'gid://shopify/Customer/88001234' },
                 fulfillmentOrders: {
                   nodes: [{ id: 'gid://shopify/FulfillmentOrder/99004821', status: 'OPEN' }],
+                  pageInfo: { hasNextPage: false, endCursor: null },
                 },
                 transactionsCount: { count: 1, precision: 'EXACT' },
                 transactions: [
@@ -773,12 +774,16 @@ async function main() {
     // =========================================================================
     const workerBin = process.env.FLOWS_WORKER_BIN?.trim();
     const hasTemporalCli = spawnSync('temporal', ['--version'], { stdio: 'ignore' }).status === 0;
+    const requirePhase4 = process.env.FLOWS_REQUIRE_PHASE4 === '1';
 
     if (!workerBin || !existsSync(workerBin) || !hasTemporalCli) {
       const reasons = [];
       if (!workerBin) reasons.push('FLOWS_WORKER_BIN is not set');
       else if (!existsSync(workerBin)) reasons.push(`FLOWS_WORKER_BIN not found at ${workerBin}`);
       if (!hasTemporalCli) reasons.push('`temporal` CLI is not on PATH');
+      if (requirePhase4) {
+        throw new Error(`FAIL Phase 4 (FLOWS_REQUIRE_PHASE4=1): ${reasons.join('; ')}`);
+      }
       console.log(`SKIP Phase 4 (real Temporal + Rust flows-worker): ${reasons.join('; ')}`);
       return;
     }

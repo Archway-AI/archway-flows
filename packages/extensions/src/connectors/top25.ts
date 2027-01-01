@@ -146,8 +146,9 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
           email: nullableStr(254),
           customer_email: str(254),
           customer_id: nullableStr(128),
-          fulfillment_orders: arr(obj({ id: str(128), status: str(64) }, ['id', 'status']), 50),
-          holdable_fulfillment_orders: arr(obj({ id: str(128), status: str(64) }, ['id', 'status']), 50),
+          fulfillment_orders: arr(obj({ id: str(128), status: str(64) }, ['id', 'status']), 250),
+          holdable_fulfillment_orders: arr(obj({ id: str(128), status: str(64) }, ['id', 'status']), 250),
+          fulfillment_orders_truncated: bool(),
         },
         [
           'order_id',
@@ -1339,12 +1340,15 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
     {
       name: 'loop_returns_approve_return',
       title: 'Approve Loop return',
-      description: 'Approve a flagged return request in Loop Returns.',
+      description: 'Submit a flagged return to Loop Returns POST /warehouse/return/{id}/process. Loop queues processing asynchronously and returns approved: false, approval_requested: true, status: "requested" on bare true acknowledgements, or approved: true only when Loop explicitly confirms completed approval.',
       kind: 'action',
       sideEffects: 'non_idempotent',
       defaultRisk: 'high',
       inputSchema: obj({ return_id: str(64), reason: str(256) }, ['return_id']),
-      outputSchema: obj({ return_id: str(64), approved: bool(), status: str(32) }, ['return_id', 'approved']),
+      outputSchema: obj(
+        { return_id: str(64), approved: bool(), approval_requested: bool(), status: str(32) },
+        ['return_id', 'approved'],
+      ),
     },
   ]),
   connector('attentive', 'Attentive', 'marketing', 'api_key', 'Check SMS subscriber opt-in status and trigger compliant events.', false, [
@@ -1982,11 +1986,37 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           },
         },
         {
+          id: 'check_fulfillment_truncation',
+          type: 'transform',
+          output: {
+            truncated: {
+              $expr: 'coalesce(steps.refresh_order_routing.output.fulfillment_orders_truncated, steps.get_order.output.fulfillment_orders_truncated, false)',
+            },
+          },
+        },
+        {
+          id: 'is_fulfillment_orders_truncated',
+          type: 'branch',
+          condition: { op: 'eq', path: 'steps.check_fulfillment_truncation.output.truncated', value: true },
+        },
+        {
+          id: 'tag_truncated_high_value_review',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: pinFor('shopify_add_order_tag'),
+          sideEffects: 'idempotent',
+          args: {
+            order_id: { $expr: 'steps.get_order.output.order_id' },
+            tag: 'high-value-routing-manual-review',
+          },
+        },
+        {
           id: 'notify_slack',
           type: 'connect_tool',
           tool: 'slack_post_message',
           schemaHash: pinFor('slack_post_message'),
           sideEffects: 'non_idempotent',
+          onError: { strategy: 'route' },
           idempotencyKey: { $expr: 'concat("shopify-hold-review:", steps.get_order.output.order_id)' },
           args: {
             channel: '#ops-orders',
@@ -1997,7 +2027,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           id: 'hold_each_fulfillment_order',
           type: 'for_each',
           items: { $expr: 'coalesce(steps.refresh_order_routing.output.holdable_fulfillment_orders, steps.get_order.output.holdable_fulfillment_orders)' },
-          maxItems: 50,
+          maxItems: 250,
           body: {
             entry: 'approve_hold',
             nodes: [
@@ -2069,15 +2099,20 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         { from: 'is_high_value', port: 'true', to: 'count_holdable_fulfillment_orders' },
         { from: 'is_high_value', port: 'false', to: 'skip_standard_order' },
         { from: 'count_holdable_fulfillment_orders', port: 'out', to: 'has_fulfillment_order' },
-        { from: 'has_fulfillment_order', port: 'true', to: 'notify_slack' },
+        { from: 'has_fulfillment_order', port: 'true', to: 'check_fulfillment_truncation' },
         { from: 'has_fulfillment_order', port: 'false', to: 'wait_for_fulfillment_routing' },
         { from: 'wait_for_fulfillment_routing', port: 'out', to: 'refresh_order_routing' },
         { from: 'refresh_order_routing', port: 'out', to: 'count_refreshed_holdable_fulfillment_orders' },
         { from: 'count_refreshed_holdable_fulfillment_orders', port: 'out', to: 'has_refreshed_fulfillment_order' },
-        { from: 'has_refreshed_fulfillment_order', port: 'true', to: 'notify_slack' },
+        { from: 'has_refreshed_fulfillment_order', port: 'true', to: 'check_fulfillment_truncation' },
         { from: 'has_refreshed_fulfillment_order', port: 'false', to: 'tag_unrouted_high_value_review' },
         { from: 'tag_unrouted_high_value_review', port: 'out', to: 'alert_unrouted_high_value_order' },
+        { from: 'check_fulfillment_truncation', port: 'out', to: 'is_fulfillment_orders_truncated' },
+        { from: 'is_fulfillment_orders_truncated', port: 'true', to: 'tag_truncated_high_value_review' },
+        { from: 'tag_truncated_high_value_review', port: 'out', to: 'notify_slack' },
+        { from: 'is_fulfillment_orders_truncated', port: 'false', to: 'notify_slack' },
         { from: 'notify_slack', port: 'out', to: 'hold_each_fulfillment_order' },
+        { from: 'notify_slack', port: 'error', to: 'hold_each_fulfillment_order' },
       ],
       pinData: {
         on_shopify_order_created: {
@@ -2114,6 +2149,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           customer_id: '88001234',
           fulfillment_orders: [{ id: '99004821', status: 'open' }],
           holdable_fulfillment_orders: [{ id: '99004821', status: 'open' }],
+          fulfillment_orders_truncated: false,
         },
       },
     },
@@ -2178,15 +2214,46 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           args: { customer_id: { $expr: 'steps.get_customer.output.customer_id' }, tags: ['vip', 'repeat-buyer'] },
         },
         {
+          id: 'resolve_vip_email',
+          type: 'transform',
+          output: {
+            resolved_email: {
+              $expr: 'str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))',
+            },
+          },
+        },
+        {
+          id: 'has_verified_email',
+          type: 'branch',
+          condition: {
+            op: 'and',
+            children: [
+              { op: 'neq', path: 'steps.resolve_vip_email.output.resolved_email', value: '' },
+              { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: '@' },
+            ],
+          },
+        },
+        {
           id: 'track_klaviyo',
           type: 'connect_tool',
           tool: 'klaviyo_track_event',
           schemaHash: pinFor('klaviyo_track_event'),
           sideEffects: 'idempotent',
           args: {
-            profile_id: { $expr: 'coalesce(steps.get_customer.output.email, steps.get_customer.output.customer_id)' },
+            profile_id: { $expr: 'steps.resolve_vip_email.output.resolved_email' },
             metric_name: 'VIP Order Placed',
             event_id: { $expr: 'concat("vip-order:", steps.extract_customer.output.order_id)' },
+          },
+        },
+        {
+          id: 'tag_vip_missing_email_review',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: pinFor('shopify_add_order_tag'),
+          sideEffects: 'idempotent',
+          args: {
+            order_id: { $expr: 'steps.extract_customer.output.order_id' },
+            tag: 'vip-klaviyo-email-missing-review',
           },
         },
         {
@@ -2213,8 +2280,12 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         { from: 'has_required_ids', port: 'false', to: 'skip_non_vip' },
         { from: 'get_customer', port: 'out', to: 'is_repeat_vip' },
         { from: 'is_repeat_vip', port: 'true', to: 'tag_vip_customer' },
-        { from: 'tag_vip_customer', port: 'out', to: 'track_klaviyo' },
+        { from: 'tag_vip_customer', port: 'out', to: 'resolve_vip_email' },
+        { from: 'resolve_vip_email', port: 'out', to: 'has_verified_email' },
+        { from: 'has_verified_email', port: 'true', to: 'track_klaviyo' },
         { from: 'track_klaviyo', port: 'out', to: 'notify_vip_slack' },
+        { from: 'has_verified_email', port: 'false', to: 'tag_vip_missing_email_review' },
+        { from: 'tag_vip_missing_email_review', port: 'out', to: 'notify_vip_slack' },
         { from: 'is_repeat_vip', port: 'false', to: 'skip_non_vip' },
       ],
       pinData: {

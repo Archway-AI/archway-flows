@@ -39,6 +39,7 @@ export const WORKFLOW_TESTED_WORKFLOWS: readonly WorkflowTestedEntry[] = [
       'klaviyo_track_event',
       'resend_send_email',
       'shopify_add_customer_tags',
+      'shopify_add_order_tag',
       'shopify_get_customer',
       'shopify_get_order',
       'slack_post_message',

@@ -171,6 +171,7 @@ interface FlowNodeSpec {
   readonly tool?: string;
   readonly schemaHash?: string;
   readonly sideEffects?: string;
+  readonly onError?: { readonly strategy?: string };
   readonly idempotencyKey?: unknown;
   readonly args?: unknown;
   readonly output?: Record<string, unknown>;
@@ -422,9 +423,15 @@ async function executeStandaloneFlowAgainstMcp(
           resolvedIdem ? { idempotencyKey: resolvedIdem } : {},
         );
         if (callRes.isError) {
-          return { ok: false, toolError: callRes.error! };
+          if (node.onError?.strategy === 'route') {
+            steps[node.id] = { output: { error: callRes.error } };
+            outPort = 'error';
+          } else {
+            return { ok: false, toolError: callRes.error! };
+          }
+        } else {
+          steps[node.id] = { output: callRes.output };
         }
-        steps[node.id] = { output: callRes.output };
       } else {
         throw new Error(`${filename}: unsupported node type ${node.type}`);
       }
@@ -487,7 +494,7 @@ interface ShopifyOrderRecord {
 
 interface ShopifyCustomerRecord {
   id: string;
-  email: string;
+  email: string | null;
   firstName: string;
   lastName: string;
   ordersCount: number;
@@ -554,7 +561,7 @@ interface LiveMerchantHarness {
     stripeDisputes: Array<{ id: string; charge: string; amount: number; reason: string; status: string; paymentIntentId: string; orderId: string }>;
     stripeRefundsByIdemKey: Map<string, { id: string; paymentIntent: string; amount: number; status: string }>;
     stripeRefundCount: number;
-    loopReturns: Map<string, { id: string; orderId: string | null; loopOrderId?: number; rawProviderOrderId?: string; refundCents: number; state: string; notes: string[] }>;
+    loopReturns: Map<string, { id: string; orderId: string | null; loopOrderId?: number; rawProviderOrderId?: string; refundCents: number; state: string; notes: string[]; asyncApprove?: boolean }>;
     resendEmails: Array<{ id: string; to: string[]; from: string; subject: string; text: string; idempotencyKey?: string }>;
     resendEmailsByIdemKey: Map<string, { id: string; to: string[]; from: string; subject: string; text: string }>;
   };
@@ -926,6 +933,31 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     const { query, variables } = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
     const strip = (gid: string) => gid.replace(/^gid:\/\/shopify\/[^/]+\//, '');
 
+    if (query.includes('query GetOrderFulfillmentOrdersPage')) {
+      const order = state.orders.get(strip(String(variables.id)));
+      if (!order) return { body: { data: { order: null } } };
+      const after = String(variables.after ?? '0');
+      const offset = Number(after.replace(/^fo_offset_/, '')) || 0;
+      const slice = order.fulfillmentOrders.slice(offset, offset + 50);
+      const nextOffset = offset + slice.length;
+      const hasNextPage = nextOffset < order.fulfillmentOrders.length;
+      return {
+        body: {
+          data: {
+            order: {
+              fulfillmentOrders: {
+                nodes: slice.map(fo => ({ id: fo.id, status: fo.status })),
+                pageInfo: {
+                  hasNextPage,
+                  endCursor: hasNextPage ? `fo_offset_${nextOffset}` : null,
+                },
+              },
+            },
+          },
+        },
+      };
+    }
+
     if (query.includes('query GetOrder(')) {
       const order = state.orders.get(strip(String(variables.id)));
       if (!order) return { body: { data: { order: null } } };
@@ -944,6 +976,8 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
           shopMoney: { amount: tx.shopAmount, currencyCode: tx.shopCurrencyCode },
         },
       }));
+      const firstFos = order.fulfillmentOrders.slice(0, 50);
+      const hasMoreFos = order.fulfillmentOrders.length > 50;
       return {
         body: {
           data: {
@@ -967,8 +1001,19 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
                 presentmentMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? presAmt : '0.00', currencyCode: presCur },
                 shopMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? order.amount : '0.00', currencyCode: order.currencyCode },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? presAmt : '0.00', currencyCode: presCur },
+                shopMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? order.amount : '0.00', currencyCode: order.currencyCode },
+              },
               customer: { id: order.customerId },
-              fulfillmentOrders: { nodes: order.fulfillmentOrders.map(fo => ({ id: fo.id, status: fo.status })) },
+              fulfillmentOrders: {
+                nodes: firstFos.map(fo => ({ id: fo.id, status: fo.status })),
+                pageInfo: {
+                  hasNextPage: hasMoreFos,
+                  endCursor: hasMoreFos ? 'fo_offset_50' : null,
+                },
+              },
+              transactionsCount: { count: txs.length, precision: 'EXACT' },
               transactions: txs,
             },
           },
@@ -1229,6 +1274,11 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
                 presentmentMoney: { amount: presAmt, currencyCode: presCur },
                 shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: presAmt, currencyCode: presCur },
+                shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
+              },
+              transactionsCount: { count: txs.length, precision: 'EXACT' },
               transactions: txs,
             },
           },
@@ -1541,9 +1591,13 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
       const ret = state.loopReturns.get(processMatch[1]!);
       if (!ret) return { status: 404, body: { error: 'Return not found' } };
       const parsed = JSON.parse(req.body || '{}') as { note?: string };
-      ret.state = 'approved';
       if (parsed.note) ret.notes.push(parsed.note);
-      return { body: { id: ret.id, approved: true } };
+      if (ret.asyncApprove) {
+        ret.state = 'processing';
+        return { body: 'true' };
+      }
+      ret.state = 'approved';
+      return { body: { id: ret.id, approved: true, status: 'approved' } };
     }
     return { status: 404, body: { error: 'Not found' } };
   });
@@ -2047,6 +2101,115 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
     h.outage.slack = false;
   }
 
+  // Workflow-driven E2E (a4): P1-7 Slack outage MUST NOT block protective approval + fulfillment hold
+  h.state.orders.set('5058', {
+    id: 'gid://shopify/Order/5058',
+    name: '#5058',
+    email: 'slack-outage-hold@merchant.test',
+    amount: '785.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95058', status: 'OPEN' }],
+  });
+  h.outage.slack = true;
+  try {
+    const slackOutageHoldFlow = await executeStandaloneFlowAgainstMcp(
+      'shopify-webhook-high-value-hold-slack.flow.json',
+      h.mcp.url,
+      {
+        provider: 'shopify',
+        eventType: 'orders/create',
+        deliveryId: 'del_e2e_wf3_slack_down_5058',
+        verified: true,
+        payload: { id: 5058, admin_graphql_api_id: 'gid://shopify/Order/5058', name: '#5058' },
+      },
+      { approvalDecision: 'approved' },
+    );
+    assert.equal(slackOutageHoldFlow.ok, true, JSON.stringify(slackOutageHoldFlow));
+    assert.ok(slackOutageHoldFlow.executedNodes.includes('notify_slack'));
+    assert.ok(slackOutageHoldFlow.executedNodes.includes('hold_each_fulfillment_order'));
+    assert.equal(h.state.orders.get('5058')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+  } finally {
+    h.outage.slack = false;
+  }
+
+  // Workflow-driven E2E (a5): P1-7 pagination across >50 fulfillment orders holds ALL 60 open FOs without truncation
+  h.state.orders.set('5059', {
+    id: 'gid://shopify/Order/5059',
+    name: '#5059',
+    email: 'many-fos@merchant.test',
+    amount: '950.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: Array.from({ length: 60 }, (_, idx) => ({
+      id: `gid://shopify/FulfillmentOrder/${980000 + idx}`,
+      status: 'OPEN',
+    })),
+  });
+  const paginatedHoldFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-value-hold-slack.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_paginated_5059',
+      verified: true,
+      payload: { id: 5059, admin_graphql_api_id: 'gid://shopify/Order/5059', name: '#5059' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(paginatedHoldFlow.ok, true, JSON.stringify(paginatedHoldFlow));
+  assert.equal(h.state.orders.get('5059')!.fulfillmentOrders.every(fo => fo.status === 'ON_HOLD'), true);
+  assert.equal(h.state.orders.get('5059')!.tags.includes('high-value-routing-manual-review'), false);
+
+  // Workflow-driven E2E (a6): P1-7 >250 fulfillment orders hits 5-page cap -> flags truncation, tags manual review, and holds all 250 paginated FOs
+  h.state.orders.set('5060', {
+    id: 'gid://shopify/Order/5060',
+    name: '#5060',
+    email: 'truncated-fos@merchant.test',
+    amount: '1500.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: Array.from({ length: 260 }, (_, idx) => ({
+      id: `gid://shopify/FulfillmentOrder/${990000 + idx}`,
+      status: 'OPEN',
+    })),
+  });
+  const truncatedHoldFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-value-hold-slack.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_truncated_5060',
+      verified: true,
+      payload: { id: 5060, admin_graphql_api_id: 'gid://shopify/Order/5060', name: '#5060' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(truncatedHoldFlow.ok, true, JSON.stringify(truncatedHoldFlow));
+  assert.ok(truncatedHoldFlow.executedNodes.includes('tag_truncated_high_value_review'));
+  assert.ok(h.state.orders.get('5060')!.tags.includes('high-value-routing-manual-review'));
+  assert.equal(h.state.orders.get('5060')!.fulfillmentOrders.filter(fo => fo.status === 'ON_HOLD').length, 250);
+
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json
   // First rejected -> tags capture-review-declined with zero capture; then approved -> captures payment + tags payment-captured-approved
   const capRejected = await executeStandaloneFlowAgainstMcp(
@@ -2260,6 +2423,90 @@ test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positi
   assert.equal(vipKlaviyoFlow.ok, true, JSON.stringify(vipKlaviyoFlow));
   assert.equal(h.state.klaviyoEvents.has('vip-order:gid://shopify/Order/5001'), true);
   assert.equal(h.state.slackMessages.length, 1);
+
+  // P1-8 Astra live E2E: customer.id "111" with orders_count=3 and get_customer.email=null:
+  // (1) webhook email present -> uses webhook email for Klaviyo (never "111")
+  // (2) both emails null -> skips Klaviyo completely and tags order vip-klaviyo-email-missing-review
+  h.state.customers.set('111', {
+    id: 'gid://shopify/Customer/111',
+    email: null,
+    firstName: 'NullEmail',
+    lastName: 'Vip',
+    ordersCount: 3,
+    totalSpent: '510.00',
+    tags: [],
+  });
+  h.state.orders.set('5111', {
+    id: 'gid://shopify/Order/5111',
+    name: '#5111',
+    email: '',
+    amount: '170.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/111',
+    fulfillmentOrders: [],
+    closedAt: null,
+    createdAt: '2026-01-01T12:00:00Z',
+  });
+  const vipFallbackEmailFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-customer-vip-klaviyo.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf4_vip_fallback_5111',
+      verified: true,
+      payload: {
+        id: 5111,
+        admin_graphql_api_id: 'gid://shopify/Order/5111',
+        email: 'vip-fallback@merchant.test',
+        customer: { id: 111 },
+      },
+    },
+  );
+  assert.equal(vipFallbackEmailFlow.ok, true, JSON.stringify(vipFallbackEmailFlow));
+  assert.equal(h.state.klaviyoEvents.get('vip-order:gid://shopify/Order/5111')?.profile, 'vip-fallback@merchant.test');
+
+  h.state.orders.set('5112', {
+    id: 'gid://shopify/Order/5112',
+    name: '#5112',
+    email: '',
+    amount: '170.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/111',
+    fulfillmentOrders: [],
+    closedAt: null,
+    createdAt: '2026-01-01T12:05:00Z',
+  });
+  const klaviyoCountBeforeMissingEmail = h.state.klaviyoEvents.size;
+  const vipMissingEmailFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-customer-vip-klaviyo.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf4_vip_noemail_5112',
+      verified: true,
+      payload: {
+        id: 5112,
+        admin_graphql_api_id: 'gid://shopify/Order/5112',
+        email: null,
+        customer: { id: 111, email: null },
+      },
+    },
+  );
+  assert.equal(vipMissingEmailFlow.ok, true, JSON.stringify(vipMissingEmailFlow));
+  assert.equal(h.state.klaviyoEvents.size, klaviyoCountBeforeMissingEmail, 'must never emit Klaviyo event with Shopify customer ID');
+  assert.equal(vipMissingEmailFlow.executedNodes.includes('track_klaviyo'), false);
+  assert.ok(h.state.orders.get('5112')!.tags.includes('vip-klaviyo-email-missing-review'));
+  assert.ok(h.state.customers.get('111')!.tags.includes('vip'));
 
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-vip-order-thank-you-email.flow.json (Shopify + Resend)
   const vipEmailFlow = await executeStandaloneFlowAgainstMcp(
@@ -2882,6 +3129,23 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
         reason: 'Warehouse inspection verified',
       });
       if (approveRes.isError) return { ok: false as const, error: approveRes.error! };
+      // Handle Loop's asynchronous queued acknowledgement (`approved: false, approval_requested: true, status: 'requested'`)
+      // honestly instead of prematurely archiving the Shopify order before approval completes.
+      if (approveRes.output!.approved !== true) {
+        const queuedTagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
+          order_id: orderId,
+          tag: 'return-approval-requested',
+        });
+        if (queuedTagRes.isError) return { ok: false as const, error: queuedTagRes.error! };
+        return {
+          ok: true as const,
+          processed: false,
+          approvalRequested: approveRes.output!.approval_requested === true,
+          status: String(approveRes.output!.status ?? 'requested'),
+          orderId,
+          archived: false,
+        };
+      }
     }
 
     const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
@@ -2898,13 +3162,50 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
     return { ok: true as const, processed: true, orderId, archived: archiveRes.output!.archived === true };
   }
 
-  // Positive branch: flagged return lr_1001 approves in Loop + tags & archives Shopify order 10001
+  // Positive branch (synchronous approval completion): flagged return lr_1001 approves in Loop + tags & archives Shopify order 10001
   const pos = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1001');
   assert.deepEqual(pos, { ok: true, processed: true, orderId: '10001', archived: true });
   assert.equal(h.state.loopReturns.get('lr_1001')!.state, 'approved');
   assert.deepEqual(h.state.orders.get('10001')!.tags, ['return-approved']);
   assert.ok(h.state.orders.get('10001')!.closedAt);
   assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, 1);
+
+  // Async Loop acknowledgement (bare JSON `true`): returns approved: false, approval_requested: true, status: "requested"
+  // -> tags return-approval-requested without prematurely tagging return-approved or archiving the Shopify order
+  h.state.orders.set('10004', {
+    id: 'gid://shopify/Order/10004',
+    name: '#10004',
+    email: 'async-return@merchant.test',
+    amount: '149.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'FULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    fulfillmentOrders: [],
+    closedAt: null,
+    createdAt: '2026-01-01T13:00:00Z',
+  });
+  h.state.loopReturns.set('lr_async_1004', {
+    id: 'lr_async_1004',
+    orderId: '10004',
+    refundCents: 14900,
+    state: 'flagged',
+    notes: [],
+    asyncApprove: true,
+  });
+  const asyncPos = await runApprovedReturnWorkflow(h.mcp.url, 'lr_async_1004');
+  assert.deepEqual(asyncPos, {
+    ok: true,
+    processed: false,
+    approvalRequested: true,
+    status: 'requested',
+    orderId: '10004',
+    archived: false,
+  });
+  assert.deepEqual(h.state.orders.get('10004')!.tags, ['return-approval-requested']);
+  assert.equal(h.state.orders.get('10004')!.closedAt, null);
 
   // Negative branch: already-closed return lr_1002 skips Loop approval and Shopify mutations
   const loopPostsBeforeNeg = h.loopReturns.requests.filter(r => r.method === 'POST').length;
@@ -2916,7 +3217,7 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   // Duplicate delivery / idempotency: retrying lr_1001 sees state='approved', does NOT re-POST Loop process, keeps Shopify order cleanly archived
   const dup = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1001');
   assert.deepEqual(dup, { ok: true, processed: true, orderId: '10001', archived: true });
-  assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, 1);
+  assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, loopPostsBeforeNeg);
   assert.deepEqual(h.state.orders.get('10001')!.tags, ['return-approved']);
 
   // Unavailable provider: (a) missing Loop Returns key fails closed; (b) upstream Loop Returns 503 fails closed

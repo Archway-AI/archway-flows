@@ -280,7 +280,7 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
   assert.deepEqual(heldFromDelayed, ['222']);
 
-  // 2d. Still unrouted / non-holdable after 60s recheck must tag Shopify FIRST (high-value-routing-manual-review) then escalate to Slack (#ops-orders)
+    // 2d. Still unrouted / non-holdable after 60s recheck must tag Shopify FIRST (high-value-routing-manual-review) then escalate to Slack (#ops-orders)
   for (const nonHoldableFos of [[], [{ id: '111', status: 'closed' }, { id: '333', status: 'on_hold' }]]) {
     const unroutedRun = await simulateFlowDryRun(holdSlack, {
       strictKernelExpr: true,
@@ -308,6 +308,36 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     assert.equal(alertArgs.channel, '#ops-orders');
     assert.match(String(alertArgs.text), /#101/);
   }
+
+  // 2e. P1-7: notify_slack routes errors to hold_each_fulfillment_order, maxItems is 250, and truncated fulfillment orders tag manual review before holds
+  const notifySlackNode = holdSlack.nodes.find(n => n.id === 'notify_slack') as Record<string, unknown>;
+  assert.deepEqual(notifySlackNode.onError, { strategy: 'route' });
+  assert.ok(
+    holdSlack.edges.some(e => e.from === 'notify_slack' && e.port === 'error' && e.to === 'hold_each_fulfillment_order'),
+    'notify_slack error port must route to hold_each_fulfillment_order',
+  );
+  const holdLoopNode = holdSlack.nodes.find(n => n.id === 'hold_each_fulfillment_order') as Record<string, unknown>;
+  assert.equal(holdLoopNode.maxItems, 250);
+
+  const truncatedRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/create', { id: 109, name: '#109', total_price: '785.00', currency: 'USD' }),
+    onReadOnlyTool: (_node, args) => ({
+      ...makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, [{ id: '901', status: 'open' }]),
+      fulfillment_orders_truncated: true,
+    }),
+  });
+  assert.equal(truncatedRun.ok, true, JSON.stringify(truncatedRun));
+  const truncTagStep = truncatedRun.steps.find(s => s.nodeId === 'tag_truncated_high_value_review');
+  assert.ok(truncTagStep, 'truncated fulfillment orders must execute tag_truncated_high_value_review');
+  assert.deepEqual((truncTagStep.output as { args: Record<string, unknown> }).args, {
+    order_id: '109',
+    tag: 'high-value-routing-manual-review',
+  });
+  assert.deepEqual(
+    truncatedRun.steps.filter(s => s.nodeId === 'hold_fulfillment').map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id),
+    ['901'],
+  );
 
   // 2d. 64-bit admin_graphql_api_id is preserved losslessly ahead of precision-truncated numeric id across all 4 standalone starters
   const bigOrderGid = 'gid://shopify/Order/820982911946154501';
@@ -448,6 +478,8 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     'get_customer',
     'is_repeat_vip',
     'tag_vip_customer',
+    'resolve_vip_email',
+    'has_verified_email',
     'track_klaviyo',
     'notify_vip_slack',
   ]);
@@ -460,6 +492,61 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     metric_name: 'VIP Order Placed',
     event_id: 'vip-order:101',
   });
+
+  // 3b. P1-8 Astra case: get_customer.email is null, webhook email present -> uses webhook email (NEVER Shopify customer_id)
+  const vipWebhookEmailFallback = await simulateFlowDryRun(vipKlaviyo, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 102,
+      email: 'webhook-buyer@shop.test',
+      customer: { id: 111 },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: null,
+      first_name: 'No',
+      last_name: 'Email',
+      state: 'enabled',
+      tags: [],
+      orders_count: 3,
+      total_spent: '450.00',
+      currency: 'USD',
+      email_marketing_consent: null,
+    }),
+  });
+  assert.equal(vipWebhookEmailFallback.ok, true, JSON.stringify(vipWebhookEmailFallback));
+  assert.deepEqual((vipWebhookEmailFallback.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: unknown }).args, {
+    profile_id: 'webhook-buyer@shop.test',
+    metric_name: 'VIP Order Placed',
+    event_id: 'vip-order:102',
+  });
+
+  // 3c. P1-8 Astra case: BOTH get_customer.email and webhook email are null -> skips klaviyo_track_event and tags vip-klaviyo-email-missing-review
+  const vipMissingBothEmails = await simulateFlowDryRun(vipKlaviyo, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 103,
+      customer: { id: 111 },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: null,
+      first_name: 'No',
+      last_name: 'Email',
+      state: 'enabled',
+      tags: [],
+      orders_count: 3,
+      total_spent: '450.00',
+      currency: 'USD',
+      email_marketing_consent: null,
+    }),
+  });
+  assert.equal(vipMissingBothEmails.ok, true, JSON.stringify(vipMissingBothEmails));
+  assert.equal(vipMissingBothEmails.steps.some(s => s.nodeId === 'track_klaviyo'), false);
+  assert.deepEqual(
+    (vipMissingBothEmails.steps.find(s => s.nodeId === 'tag_vip_missing_email_review')!.output as { args: unknown }).args,
+    { order_id: '103', tag: 'vip-klaviyo-email-missing-review' },
+  );
 
   // 4. shopify-webhook-order-cancel-triage (unpinned, exact API envelope & no fake fallback email)
   const cancelTriage = stripPins(getStandaloneShopifyRecipe('shopify-webhook-order-cancel-triage')!.buildDefinition());

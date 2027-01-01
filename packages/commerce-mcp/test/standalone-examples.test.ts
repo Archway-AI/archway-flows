@@ -892,4 +892,145 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   const unroutedAlertArgs = (stillUnroutedRun.steps.at(-1)!.output as { args: Record<string, unknown> }).args;
   assert.equal(unroutedAlertArgs.channel, '#ops-orders');
   assert.match(String(unroutedAlertArgs.text), /#5056/);
+
+  // (c) P1-7: Truncated fulfillment orders (>250) tag high-value-routing-manual-review AND still proceed to holds;
+  // notify_slack declares onError: { strategy: 'route' } -> hold_each_fulfillment_order
+  const holdNodes = holdSlack.nodes as Array<Record<string, unknown>>;
+  const holdEdges = holdSlack.edges as Array<Record<string, unknown>>;
+  assert.deepEqual(holdNodes.find(n => n.id === 'notify_slack')!.onError, { strategy: 'route' });
+  assert.ok(holdEdges.some(e => e.from === 'notify_slack' && e.port === 'error' && e.to === 'hold_each_fulfillment_order'));
+
+  const truncatedHoldRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5058,
+      admin_graphql_api_id: 'gid://shopify/Order/5058',
+      name: '#5058',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5058', {
+      total_cents: 78500,
+      total_price: '785.00',
+      fulfillment_orders: [{ id: '995058', status: 'open' }],
+      holdable_fulfillment_orders: [{ id: '995058', status: 'open' }],
+      fulfillment_orders_truncated: true,
+    }),
+  });
+  assert.equal(truncatedHoldRun.ok, true, JSON.stringify(truncatedHoldRun));
+  assert.deepEqual(
+    (truncatedHoldRun.steps.find(s => s.nodeId === 'tag_truncated_high_value_review')!.output as { args: Record<string, unknown> }).args,
+    { order_id: '5058', tag: 'high-value-routing-manual-review' },
+  );
+  assert.deepEqual(
+    truncatedHoldRun.steps.filter(s => s.nodeId === 'hold_fulfillment').map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id),
+    ['995058'],
+  );
+
+  // (d) P1-3 reconciliation_required (captured: false, pending: false) routes to tag_capture_pending and NEVER tag_captured
+  const capReconcileFlow = structuredClone(highRiskCap);
+  capReconcileFlow.pinData = {
+    capture_payment: {
+      order_id: '5095',
+      transaction_id: 'cap_drift_5095',
+      status: 'reconciliation_required',
+      captured: false,
+      pending: false,
+      amount: '20.00',
+      currency: 'CAD',
+    },
+  };
+  const capReconcile = await simulateFlowDryRun(capReconcileFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5095,
+      admin_graphql_api_id: 'gid://shopify/Order/5095',
+      risk_level: 'high',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5095', {
+      total_cents: 10000,
+      total_price: '100.00',
+      currency: 'USD',
+      presentment_total_price: '100.00',
+      presentment_currency: 'USD',
+      capturable_amount: '100.00',
+      capturable_currency: 'USD',
+      authorization_transaction_id: 'auth_5095',
+      financial_status: 'authorized',
+      tags: ['high-risk'],
+    }),
+  });
+  assert.equal(capReconcile.ok, true, JSON.stringify(capReconcile));
+  assert.equal(capReconcile.steps.some(s => s.nodeId === 'tag_captured'), false);
+  assert.deepEqual(
+    (capReconcile.steps.find(s => s.nodeId === 'tag_capture_pending')!.output as { args: Record<string, unknown> }).args,
+    { order_id: '5095', tag: 'payment-capture-pending-reconciliation' },
+  );
+
+  // (e) P1-8 Astra repro: shopify-webhook-customer-vip-klaviyo never falls back to Shopify customer_id as Klaviyo profile_id
+  const vipKlaviyoFlow = stripPins(loadStandaloneFlow('shopify-webhook-customer-vip-klaviyo.flow.json'));
+
+  // Case 1: get_customer.email is null, webhook email present -> uses webhook email
+  const vipWebhookEmailRun = await simulateFlowDryRun(vipKlaviyoFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/paid', {
+      id: 6111,
+      admin_graphql_api_id: 'gid://shopify/Order/6111',
+      email: 'webhook-vip@shop.test',
+      customer: { id: 111 },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: null,
+      first_name: 'Repeat',
+      last_name: 'Buyer',
+      state: 'enabled',
+      tags: [],
+      orders_count: 3,
+      total_spent: '450.00',
+      currency: 'USD',
+      email_marketing_consent: null,
+    }),
+  });
+  assert.equal(vipWebhookEmailRun.ok, true, JSON.stringify(vipWebhookEmailRun));
+  assert.equal(vipWebhookEmailRun.steps.some(s => s.nodeId === 'tag_vip_missing_email_review'), false);
+  assert.deepEqual(
+    (vipWebhookEmailRun.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: Record<string, unknown> }).args,
+    {
+      profile_id: 'webhook-vip@shop.test',
+      metric_name: 'VIP Order Placed',
+      event_id: 'vip-order:gid://shopify/Order/6111',
+    },
+  );
+
+  // Case 2: BOTH get_customer.email and webhook email are null -> skips klaviyo_track_event and tags vip-klaviyo-email-missing-review
+  const vipBothNullEmailRun = await simulateFlowDryRun(vipKlaviyoFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/paid', {
+      id: 6112,
+      admin_graphql_api_id: 'gid://shopify/Order/6112',
+      email: null,
+      customer: { id: 111, email: null },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: null,
+      first_name: 'Repeat',
+      last_name: 'Buyer',
+      state: 'enabled',
+      tags: [],
+      orders_count: 3,
+      total_spent: '450.00',
+      currency: 'USD',
+      email_marketing_consent: null,
+    }),
+  });
+  assert.equal(vipBothNullEmailRun.ok, true, JSON.stringify(vipBothNullEmailRun));
+  assert.equal(vipBothNullEmailRun.steps.some(s => s.nodeId === 'track_klaviyo'), false);
+  assert.deepEqual(
+    (vipBothNullEmailRun.steps.find(s => s.nodeId === 'tag_vip_customer')!.output as { args: Record<string, unknown> }).args,
+    { customer_id: '111', tags: ['vip', 'repeat-buyer'] },
+  );
+  assert.deepEqual(
+    (vipBothNullEmailRun.steps.find(s => s.nodeId === 'tag_vip_missing_email_review')!.output as { args: Record<string, unknown> }).args,
+    { order_id: 'gid://shopify/Order/6112', tag: 'vip-klaviyo-email-missing-review' },
+  );
 });

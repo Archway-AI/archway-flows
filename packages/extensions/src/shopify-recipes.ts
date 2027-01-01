@@ -181,7 +181,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-webhook-high-value-hold-slack',
     title: 'Hold high-value Shopify orders and notify Slack',
-    summary: 'Checks orders/create webhooks of $500+, fetches holdable fulfillment orders (waiting 60s and rechecking on async routing delay or tagging high-value-routing-manual-review in Shopify before escalating to Slack if still unrouted), notifies Slack, and gates each hold behind approval.',
+    summary: 'Checks orders/create webhooks of $500+, paginates holdable fulfillment orders (waiting 60s and rechecking on async routing delay or tagging high-value-routing-manual-review in Shopify if unrouted or truncated), notifies Slack with error routing so outages never block protection, and gates each hold behind approval.',
     category: 'orders',
     triggerLabel: 'Shopify orders/create webhook',
     estimatedMinutesSaved: 25,
@@ -191,7 +191,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-webhook-customer-vip-klaviyo',
     title: 'Tag repeat VIP customers and sync to Klaviyo',
-    summary: 'Inspects customer order count on orders/paid webhooks, applies Shopify VIP customer tags, tracks a Klaviyo event, and notifies Slack.',
+    summary: 'Inspects customer order count on orders/paid webhooks, applies Shopify VIP customer tags, tracks a Klaviyo event only when a verified email is available (or tags vip-klaviyo-email-missing-review in Shopify when missing), and notifies Slack.',
     category: 'marketing',
     triggerLabel: 'Shopify orders/paid webhook',
     estimatedMinutesSaved: 20,

@@ -89,6 +89,34 @@
       }
     },
     {
+      "id": "resolve_vip_email",
+      "type": "transform",
+      "output": {
+        "resolved_email": {
+          "$expr": "str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))"
+        }
+      }
+    },
+    {
+      "id": "has_verified_email",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.resolve_vip_email.output.resolved_email",
+            "value": ""
+          },
+          {
+            "op": "contains",
+            "path": "steps.resolve_vip_email.output.resolved_email",
+            "value": "@"
+          }
+        ]
+      }
+    },
+    {
       "id": "track_klaviyo",
       "type": "connect_tool",
       "tool": "klaviyo_track_event",
@@ -96,12 +124,25 @@
       "sideEffects": "idempotent",
       "args": {
         "profile_id": {
-          "$expr": "coalesce(steps.get_customer.output.email, steps.get_customer.output.customer_id)"
+          "$expr": "steps.resolve_vip_email.output.resolved_email"
         },
         "metric_name": "VIP Order Placed",
         "event_id": {
           "$expr": "concat(\"vip-order:\", steps.extract_customer.output.order_id)"
         }
+      }
+    },
+    {
+      "id": "tag_vip_missing_email_review",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_customer.output.order_id"
+        },
+        "tag": "vip-klaviyo-email-missing-review"
       }
     },
     {
@@ -159,10 +200,30 @@
     {
       "from": "tag_vip_customer",
       "port": "out",
+      "to": "resolve_vip_email"
+    },
+    {
+      "from": "resolve_vip_email",
+      "port": "out",
+      "to": "has_verified_email"
+    },
+    {
+      "from": "has_verified_email",
+      "port": "true",
       "to": "track_klaviyo"
     },
     {
       "from": "track_klaviyo",
+      "port": "out",
+      "to": "notify_vip_slack"
+    },
+    {
+      "from": "has_verified_email",
+      "port": "false",
+      "to": "tag_vip_missing_email_review"
+    },
+    {
+      "from": "tag_vip_missing_email_review",
       "port": "out",
       "to": "notify_vip_slack"
     },
