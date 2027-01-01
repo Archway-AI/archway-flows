@@ -15052,15 +15052,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (pollFilterInputUnavailable) inconclusiveReasons.push('POLL_FILTER_INPUT_UNAVAILABLE');
       if (run.output_validation_failed === true) inconclusiveReasons.push('SYNC_OUTPUT_VALIDATION_NOT_SIMULATED');
       if (simulationSkipped || triggerFilteredOut) {
-        simulated = {
-          ok: true,
-          dryRun: true,
-          executedExternalWrites: 0,
-          executedReadOnlyHooks: 0,
-          finalStatus: 'succeeded',
-          steps: [],
-          provenanceSummary: { executed: [], simulated: [], pinned: [], suppressed: [], skipped: [], executedExternalWrites: 0 },
-        };
+        simulated = { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] };
       } else {
         try {
           simulated = await simulateFlowDryRun(simulationCandidate, {
@@ -15073,16 +15065,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             ...(simulationValidator ? { validator: simulationValidator } : {}),
           });
         } catch {
-          simulated = {
-            ok: false,
-            dryRun: true,
-            executedExternalWrites: 0,
-            executedReadOnlyHooks: 0,
-            finalStatus: 'failed',
-            steps: [],
-            provenanceSummary: { executed: [], simulated: [], pinned: [], suppressed: [], skipped: [], executedExternalWrites: 0 },
-            error: 'SIMULATION_ERROR',
-          };
+          simulated = { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'SIMULATION_ERROR' };
         }
       }
       let outputBudgetExceeded = false;
