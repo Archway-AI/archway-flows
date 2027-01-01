@@ -35,8 +35,9 @@ const BACK = { back: { label: 'Automations', href: '/' } } as const;
 const asksForApproval = (template: FlowTemplateDescriptor) =>
   template.definition.nodes.some(node => node.type === 'approval');
 
-function readinessTone(state: TemplateReadinessState): 'ok' | 'warn' | 'idle' {
+function readinessTone(state: TemplateReadinessState): 'ok' | 'info' | 'warn' | 'idle' {
   if (state === 'ready') return 'ok';
+  if (state === 'ready_to_simulate') return 'info';
   if (state === 'needs_account') return 'warn';
   return 'idle';
 }
@@ -105,7 +106,11 @@ export function TemplateRows({
     const provider = assessment.providerCapability;
     return (
       <div className="studio-template-readiness whitespace-normal font-normal">
-        <Badge tone={readinessTone(assessment.state)} title={assessment.reason}>
+        <Badge
+          tone={readinessTone(assessment.state)}
+          title={assessment.reason}
+          data-readiness-state={assessment.state}
+        >
           {assessment.label}
         </Badge>
         <Badge
@@ -170,11 +175,28 @@ export function TemplateRows({
 type ReadinessFilterValue = 'all' | TemplateReadinessState;
 
 function parseReadinessFilter(raw: string | null, defaultValue: ReadinessFilterValue): ReadinessFilterValue {
-  if (raw === 'all' || raw === 'ready' || raw === 'needs_account' || raw === 'needs_integration') return raw;
+  if (
+    raw === 'all' ||
+    raw === 'ready' ||
+    raw === 'ready_to_simulate' ||
+    raw === 'needs_account' ||
+    raw === 'needs_integration'
+  ) {
+    return raw;
+  }
+  if (raw === 'demo') return 'ready_to_simulate';
+  if (raw === 'needs_setup') return 'needs_account';
+  if (raw === 'unsupported' || raw === 'external_required') return 'needs_integration';
   return defaultValue;
 }
 
-export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) {
+export function TemplatesPage({
+  apiEnabled = false,
+  connectProfileSlug,
+}: {
+  apiEnabled?: boolean;
+  connectProfileSlug?: string;
+}) {
   useFlowsPageHeader(BACK);
   const frame = useFlowsFrame();
   const standaloneMode = !frame?.consoleConfigured;
@@ -187,6 +209,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   const query = search.get('q') ?? '';
   const app = search.get('app') ?? '';
   const purpose = search.get('purpose') ?? '';
+  const requestedProfile = (connectProfileSlug ?? search.get('profile') ?? '').trim() || 'default';
   const [localReadiness, setLocalReadiness] = useState<ReadinessFilterValue | null>(null);
   const urlReadiness = search.get('readiness');
   const [limit, setLimit] = useState(PAGE_SIZE);
@@ -195,6 +218,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   const [manifests, setManifests] = useState<readonly ExtensionManifest[]>(DEFAULT_STUDIO_MANIFESTS);
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
   const [liveDiscovery, setLiveDiscovery] = useState<LiveConnectDiscoveryInfo | null>(null);
+  const [activeConnectProfile, setActiveConnectProfile] = useState<string>(requestedProfile);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
 
   useEffect(() => {
@@ -220,9 +244,13 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
     }
     if (apiEnabled && typeof dataSource.listConnectTools === 'function') {
       dataSource
-        .listConnectTools('default')
+        .listConnectTools(requestedProfile)
         .then(discovery => {
           if (active) {
+            const rawProfile =
+              discovery && 'profile' in discovery ? (discovery as { profile?: unknown }).profile : undefined;
+            const discoveredProfile = typeof rawProfile === 'string' ? rawProfile.trim() : '';
+            setActiveConnectProfile(discoveredProfile || requestedProfile);
             const normalized = normalizeConnectDiscovery(discovery);
             setLiveDiscovery(normalized);
             setLiveConnectTools(normalized.tools);
@@ -230,18 +258,20 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
         })
         .catch(() => {
           if (active) {
+            setActiveConnectProfile(requestedProfile);
             setLiveDiscovery({ status: 'failed', tools: [] });
             setLiveConnectTools([]);
           }
         });
     } else {
+      setActiveConnectProfile(requestedProfile);
       setLiveDiscovery(null);
       setLiveConnectTools([]);
     }
     return () => {
       active = false;
     };
-  }, [apiEnabled, dataSource]);
+  }, [apiEnabled, dataSource, requestedProfile]);
 
   const workspaceCapability = useMemo(
     () =>
@@ -271,18 +301,29 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
 
   const readinessCounts = useMemo(() => {
     let ready = 0;
+    let readyToSimulate = 0;
     let needsAccount = 0;
     let needsIntegration = 0;
     for (const assessment of readinessBySlug.values()) {
       if (assessment.state === 'ready') ready += 1;
+      else if (assessment.state === 'ready_to_simulate') readyToSimulate += 1;
       else if (assessment.state === 'needs_account') needsAccount += 1;
       else needsIntegration += 1;
     }
-    return { ready, needs_account: needsAccount, needs_integration: needsIntegration };
+    return {
+      ready,
+      ready_to_simulate: readyToSimulate,
+      needs_account: needsAccount,
+      needs_integration: needsIntegration,
+    };
   }, [readinessBySlug]);
 
   const defaultReadiness: ReadinessFilterValue =
-    standaloneMode && readinessCounts.ready > 0 ? 'ready' : 'all';
+    standaloneMode && readinessCounts.ready > 0
+      ? 'ready'
+      : standaloneMode && readinessCounts.ready_to_simulate > 0
+        ? 'ready_to_simulate'
+        : 'all';
   const readiness: ReadinessFilterValue = urlReadiness
     ? parseReadinessFilter(urlReadiness, defaultReadiness)
     : localReadiness ?? defaultReadiness;
@@ -320,11 +361,17 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
           className="studio-provider-capability-note"
           role="status"
           data-workspace-provider-state={workspaceCapability.state}
+          data-connect-profile={activeConnectProfile}
         >
           <Badge tone={providerCapabilityTone(workspaceCapability.state)}>
             {workspaceCapability.label}
           </Badge>
-          <span className="studio-muted text-sm">{workspaceCapability.reason}</span>
+          <span className="studio-muted text-sm">
+            {workspaceCapability.reason}
+            {activeConnectProfile && activeConnectProfile !== 'default'
+              ? ` (Profile: ${activeConnectProfile})`
+              : ''}
+          </span>
         </div>
       )}
       {extensionsUnavailable && (
@@ -344,6 +391,11 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
             onChange={value => selectReadiness(parseReadinessFilter(value, defaultReadiness))}
             options={[
               { value: 'ready', label: TEMPLATE_READINESS_LABELS.ready, count: readinessCounts.ready },
+              {
+                value: 'ready_to_simulate',
+                label: TEMPLATE_READINESS_LABELS.ready_to_simulate,
+                count: readinessCounts.ready_to_simulate,
+              },
               { value: 'needs_account', label: TEMPLATE_READINESS_LABELS.needs_account, count: readinessCounts.needs_account },
               { value: 'needs_integration', label: TEMPLATE_READINESS_LABELS.needs_integration, count: readinessCounts.needs_integration },
               { value: 'all', label: 'All templates', count: templates.length },
@@ -380,11 +432,37 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
         <div className="hidden grid-cols-[45%_20%_1fr] border-b border-ds-line p-3 text-xs font-medium text-ds-muted sm:grid"><span>Template</span><span>Apps</span><span>Approval</span></div>
         <EmptyState
           icon={<Search />}
-          title={readiness === 'ready' && matchingCriteria.length > 0 ? 'No ready-to-activate templates match these filters' : 'No templates match these filters'}
-          description={readiness === 'ready' && matchingCriteria.length > 0 ? 'Switch to all templates to see templates that require additional accounts or integrations.' : 'Try another word or clear the filters.'}
-          primaryLabel={readiness === 'ready' && matchingCriteria.length > 0 ? 'Show all templates' : 'Clear filters'}
+          title={
+            readiness === 'ready' && matchingCriteria.length > 0
+              ? readinessCounts.ready_to_simulate > 0
+                ? 'No live ready-to-activate templates match these filters'
+                : 'No ready-to-activate templates match these filters'
+              : readiness === 'ready_to_simulate' && matchingCriteria.length > 0
+                ? 'No ready-to-simulate templates match these filters'
+                : 'No templates match these filters'
+          }
+          description={
+            readiness === 'ready' && matchingCriteria.length > 0
+              ? readinessCounts.ready_to_simulate > 0
+                ? 'This workspace is running in simulated demo mode. View templates ready to simulate or connect live accounts to activate.'
+                : 'Switch to all templates to see templates that need account configuration or external integrations.'
+              : readiness === 'ready_to_simulate' && matchingCriteria.length > 0
+                ? 'Switch to all templates to see live-ready templates or templates that need configuration.'
+                : 'Try another word or clear the filters.'
+          }
+          primaryLabel={
+            readiness === 'ready' && matchingCriteria.length > 0
+              ? readinessCounts.ready_to_simulate > 0
+                ? 'Show ready to simulate'
+                : 'Show all templates'
+              : readiness === 'ready_to_simulate' && matchingCriteria.length > 0
+                ? 'Show all templates'
+                : 'Clear filters'
+          }
           onPrimary={() => {
             if (readiness === 'ready' && matchingCriteria.length > 0) {
+              selectReadiness(readinessCounts.ready_to_simulate > 0 ? 'ready_to_simulate' : 'all');
+            } else if (readiness === 'ready_to_simulate' && matchingCriteria.length > 0) {
               selectReadiness('all');
             } else {
               setLocalReadiness('all');

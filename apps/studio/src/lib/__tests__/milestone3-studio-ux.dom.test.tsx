@@ -16,7 +16,7 @@ const routerPush = vi.fn();
 const routerReplace = vi.fn();
 const mockApiDataSource = {
   listExtensions: vi.fn<() => Promise<ExtensionManifest[]>>(),
-  listConnectTools: vi.fn<() => Promise<{ liveAvailable: boolean; available?: boolean; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean; demoMode?: boolean; demo_mode?: boolean; runtimeMode?: string; runtime_mode?: string; simulated?: boolean; mode?: string; reason?: string; _meta?: Record<string, unknown> }>>(),
+  listConnectTools: vi.fn<(profileSlug?: string) => Promise<{ liveAvailable: boolean; available?: boolean; profile?: string; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean; demoMode?: boolean; demo_mode?: boolean; runtimeMode?: string; runtime_mode?: string; simulated?: boolean; mode?: string; reason?: string; _meta?: Record<string, unknown> }>>(),
   listFlowSummaries: vi.fn<() => Promise<Array<{ slug: string; title: string; status: string }>>>(async () => []),
   createFlowFromTemplate: vi.fn(),
   listRuns: vi.fn<() => Promise<StudioRun[]>>(async () => []),
@@ -130,7 +130,7 @@ async function renderDom(element: React.ReactNode): Promise<HTMLElement> {
   return host;
 }
 
-describe('Milestone 3 Deliverable 1: Migration Assessment Report Card', () => {
+describe('Migration assessment report card', () => {
   it('computes structured MigrationAssessment for clean, review, and blocked n8n imports', () => {
     const cleanN8n = JSON.stringify({
       name: 'Clean Webhook Filter',
@@ -409,7 +409,7 @@ describe('Milestone 3 Deliverable 1: Migration Assessment Report Card', () => {
   });
 });
 
-describe('Milestone 3 Deliverable 2: Template Capability Readiness Classification & Filter', () => {
+describe('Template capability readiness classification and filtering', () => {
   it('classifies templates accurately across standalone, live Connect discovery, account status, and paired estate modes', () => {
     const allTemplates = listAllStudioTemplates();
     const standaloneStates = new Map(
@@ -524,26 +524,26 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     expect(initialRows.length).toBeGreaterThanOrEqual(3);
     for (const cell of initialRows) {
       expect(cell.textContent).toContain('Ready to activate');
-      expect(cell.textContent).not.toContain('Requires additional integration');
+      expect(cell.textContent).not.toContain('External integration required');
     }
 
     const needsAccountBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.startsWith('Requires connected account'),
+      btn.textContent?.startsWith('Configure accounts'),
     );
     expect(needsAccountBtn).toBeDefined();
     await act(async () => needsAccountBtn!.click());
     const accountRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
     expect(accountRows).toHaveLength(1);
-    expect(accountRows[0]!.textContent).toContain('Requires connected account');
+    expect(accountRows[0]!.textContent).toContain('Configure accounts');
 
     const needsIntegrationBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.startsWith('Requires additional integration'),
+      btn.textContent?.startsWith('External integration required'),
     );
     expect(needsIntegrationBtn).toBeDefined();
     await act(async () => needsIntegrationBtn!.click());
     const integrationRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
     expect(integrationRows.length).toBeGreaterThan(0);
-    expect(integrationRows[0]!.textContent).toContain('Requires additional integration');
+    expect(integrationRows[0]!.textContent).toContain('External integration required');
 
     const allBtn = Array.from(host.querySelectorAll('button')).find(btn =>
       btn.textContent?.startsWith('All templates'),
@@ -554,8 +554,9 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     expect(firstPageAll).toHaveLength(6);
     const rankOf = (text: string) =>
       text.includes('Ready to activate') ? 0
-        : text.includes('Requires connected account') ? 1
-          : text.includes('Requires additional integration') ? 2 : 99;
+        : text.includes('Ready to simulate') ? 1
+          : text.includes('Configure accounts') ? 2
+            : text.includes('External integration required') ? 3 : 99;
     const ranks = firstPageAll.map(cell => rankOf(cell.textContent ?? ''));
     expect(ranks[0]).toBe(0);
     for (let i = 1; i < ranks.length; i += 1) {
@@ -571,11 +572,11 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
         heading="h2"
       />,
     );
-    expect(singleCardHtml).toContain('Requires additional integration');
+    expect(singleCardHtml).toContain('External integration required');
   });
 });
 
-describe('Milestone 3 Deliverable 3: Dry-Run Step Provenance Clarity', () => {
+describe('Dry-run step provenance clarity', () => {
   it('classifies all 5 dry-run provenance states cleanly without greenwashing suppressed or simulated steps', async () => {
     expect(classifyDryRunStepProvenance({ status: 'succeeded', type: 'branch', output: { result: true } })).toMatchObject({
       kind: 'executed',
@@ -867,7 +868,7 @@ describe('Milestone 3 Deliverable 3: Dry-Run Step Provenance Clarity', () => {
   });
 });
 
-describe('Live-Run Simulated Provenance and Operation Receipts (P0-8 / Feature 4)', () => {
+describe('Live-run simulated provenance and operation receipts', () => {
   it('normalizes has_simulated_steps and step.simulated from API responses including output markers', async () => {
     const client = new FlowsApiClient({
       baseUrl: '/api/flows',
@@ -1174,7 +1175,7 @@ describe('Live-Run Simulated Provenance and Operation Receipts (P0-8 / Feature 4
   });
 });
 
-describe('Astra 6.3 v4 P0-1: MIGRATION_REVIEW_REQUIRED publish guard and editable review surfacing', () => {
+describe('Migration review publish guard and editable review surfacing', () => {
   function flowWithAllManualReviewLocations(): StudioFlow {
     return {
       schema: 'archway.flows.definition.v1',
@@ -1453,7 +1454,7 @@ describe('Astra 6.3 v4 P0-1: MIGRATION_REVIEW_REQUIRED publish guard and editabl
   });
 });
 
-describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected provider states', () => {
+describe('Provider capability and template readiness across catalog, demo, and live discovery', () => {
   it('never treats an unconfigured curated catalog fallback as Connected when live discovery is empty or fails', () => {
     const emptyDiscovery = normalizeConnectDiscovery({
       liveAvailable: true,
@@ -1532,11 +1533,24 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
       standaloneMode: true,
       liveDiscovery: demoDiscovery,
     });
-    expect(demoAssessment.state).toBe('ready');
+    expect(demoAssessment.state).toBe('ready_to_simulate');
+    expect(demoAssessment.label).toBe('Ready to simulate');
+    expect(demoAssessment.label).not.toBe('Ready to activate');
     expect(demoAssessment.providerCapability.state).toBe('demo');
     expect(demoAssessment.providerCapability.label).toBe('Demo mode');
+    expect(demoAssessment.providerCapability.label).not.toBe('Connected');
 
-    // Live discovery returning the template's required tools -> Connected, while unreturned catalog templates stay Configuration required.
+    // Explicit demoMode: true option also classifies as Ready to simulate and never Ready to activate.
+    const directDemoAssessment = classifyTemplateReadiness(stripeTpl, {
+      standaloneMode: true,
+      demoMode: true,
+    });
+    expect(directDemoAssessment.state).toBe('ready_to_simulate');
+    expect(directDemoAssessment.label).toBe('Ready to simulate');
+    expect(directDemoAssessment.label).not.toBe('Ready to activate');
+
+    // Live non-demo discovery returning the template's required tools -> Ready to activate + Connected,
+    // while unreturned built-in templates stay Configure accounts and catalog-only templates stay External integration required.
     const liveDiscovery = normalizeConnectDiscovery({
       liveAvailable: true,
       tools: discoveredTools,
@@ -1549,26 +1563,29 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
       liveDiscovery,
     });
     expect(connectedAssessment.state).toBe('ready');
+    expect(connectedAssessment.label).toBe('Ready to activate');
     expect(connectedAssessment.providerCapability.state).toBe('connected');
     expect(connectedAssessment.providerCapability.label).toBe('Connected');
 
-    // Built-in executable sibling absent from live discovery -> Configuration required.
+    // Built-in executable sibling absent from live discovery -> Configure accounts + Configuration required.
     const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
     const unconfiguredExecutableSibling = classifyTemplateReadiness(shopifyTpl, {
       standaloneMode: true,
       liveDiscovery,
     });
     expect(unconfiguredExecutableSibling.state).toBe('needs_account');
+    expect(unconfiguredExecutableSibling.label).toBe('Configure accounts');
     expect(unconfiguredExecutableSibling.providerCapability.state).toBe('configuration_required');
     expect(unconfiguredExecutableSibling.providerCapability.label).toBe('Configuration required');
 
-    // Catalog-only sibling (linear_create_issue) absent from live discovery -> Requires paired Connect / external service.
+    // Catalog-only sibling (linear_create_issue) absent from live discovery -> External integration required + unsupported.
     const linearTpl = getStudioTemplate('support-intake-form-routing')!;
     const catalogOnlySibling = classifyTemplateReadiness(linearTpl, {
       standaloneMode: true,
       liveDiscovery,
     });
     expect(catalogOnlySibling.state).toBe('needs_integration');
+    expect(catalogOnlySibling.label).toBe('External integration required');
     expect(catalogOnlySibling.providerCapability.state).toBe('unsupported');
     expect(catalogOnlySibling.providerCapability.label).toBe('Requires paired Connect / external service');
   });
@@ -1621,26 +1638,59 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
     const demoHost = await renderDom(<TemplatesPage apiEnabled />);
     expect(demoHost.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('demo');
     expect(demoHost.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Demo mode');
+    const simulateTab = Array.from(demoHost.querySelectorAll('button')).find(btn =>
+      btn.textContent?.startsWith('Ready to simulate'),
+    );
+    const liveReadyTab = Array.from(demoHost.querySelectorAll('button')).find(btn =>
+      btn.textContent?.startsWith('Ready to activate'),
+    );
+    expect(simulateTab?.getAttribute('aria-pressed')).toBe('true');
+    expect(liveReadyTab?.textContent).toContain('0');
+    expect(demoHost.querySelectorAll('[data-readiness-state="ready_to_simulate"]').length).toBeGreaterThan(0);
+    expect(demoHost.querySelectorAll('[data-readiness-state="ready"]')).toHaveLength(0);
     expect(demoHost.querySelectorAll('[data-provider-state="demo"]').length).toBeGreaterThan(0);
     expect(demoHost.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
     expect(demoHost.textContent).toContain(stripeTpl.title);
+    for (const badge of demoHost.querySelectorAll('[data-readiness-state]')) {
+      expect(badge.textContent).toBe('Ready to simulate');
+      expect(badge.textContent).not.toBe('Ready to activate');
+    }
 
-    // Unmount and verify Live Connected discovery.
+    // Demo-only templates are never mixed into the live Ready to activate filter, and empty state guides back cleanly.
+    await act(async () => liveReadyTab!.click());
+    expect(demoHost.querySelectorAll('[role="row"] [role="cell"]:first-child')).toHaveLength(0);
+    expect(demoHost.textContent).toContain('No live ready-to-activate templates match these filters');
+    const backToSimulateBtn = Array.from(demoHost.querySelectorAll('button')).find(btn =>
+      btn.textContent?.trim() === 'Show ready to simulate',
+    );
+    expect(backToSimulateBtn).toBeDefined();
+    await act(async () => backToSimulateBtn!.click());
+    expect(demoHost.querySelectorAll('[data-readiness-state="ready_to_simulate"]').length).toBeGreaterThan(0);
+
+    // Unmount and verify Live Connected discovery + custom profile forwarding.
     await act(async () => active!.root.unmount());
     active!.host.remove();
     active = null;
 
     mockApiDataSource.listConnectTools.mockResolvedValue({
       liveAvailable: true,
+      profile: 'store-primary',
       tools: stripeTools,
       skippedCount: 0,
       truncated: false,
     });
 
-    const liveHost = await renderDom(<TemplatesPage apiEnabled />);
+    const liveHost = await renderDom(<TemplatesPage apiEnabled connectProfileSlug="store-primary" />);
+    expect(mockApiDataSource.listConnectTools).toHaveBeenLastCalledWith('store-primary');
     expect(liveHost.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('connected');
+    expect(liveHost.querySelector('[data-workspace-provider-state]')?.getAttribute('data-connect-profile')).toBe('store-primary');
     expect(liveHost.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Connected');
+    expect(liveHost.querySelectorAll('[data-readiness-state="ready"]').length).toBeGreaterThan(0);
+    expect(liveHost.querySelectorAll('[data-readiness-state="ready_to_simulate"]')).toHaveLength(0);
     expect(liveHost.querySelectorAll('[data-provider-state="connected"]').length).toBeGreaterThan(0);
+    for (const badge of liveHost.querySelectorAll('[data-readiness-state]')) {
+      expect(badge.textContent).toBe('Ready to activate');
+    }
   });
 
   it('gracefully consumes STANDALONE_SHOPIFY_RECIPE_CATALOG whether absent, 4 entries, or 10 entries', () => {
@@ -1673,7 +1723,7 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
   });
 });
 
-describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in executable vs catalog-only tool separation', () => {
+describe('Demo mode normalization and standalone executable vs catalog-only tool separation', () => {
   function buildSimulatedSixtyTools(): PinnedConnectToolDescriptor[] {
     const baseTools = exportTop25ConnectTools()
       .filter(tool => BUILT_IN_EXECUTABLE_PROVIDERS.has(tool.connectorSlug))
@@ -1695,7 +1745,7 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
     return result.slice(0, 60);
   }
 
-  it('P0-4: API discovery payload { available: true, demoMode: true, runtimeMode: "demo", tools: [...60 tools] } ALWAYS classifies as Demo mode (never Connected)', async () => {
+  it('classifies demo-mode discovery payloads as Ready to simulate and Demo mode, never Ready to activate or Connected', async () => {
     const sixtyTools = buildSimulatedSixtyTools();
     expect(sixtyTools).toHaveLength(60);
 
@@ -1729,6 +1779,9 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
       standaloneMode: true,
       liveDiscovery: directNormalized,
     });
+    expect(shopifyTemplateReadiness.state).toBe('ready_to_simulate');
+    expect(shopifyTemplateReadiness.label).toBe('Ready to simulate');
+    expect(shopifyTemplateReadiness.label).not.toBe('Ready to activate');
     expect(shopifyTemplateReadiness.providerCapability.state).toBe('demo');
     expect(shopifyTemplateReadiness.providerCapability.label).toBe('Demo mode');
     expect(shopifyTemplateReadiness.providerCapability.label).not.toBe('Connected');
@@ -1776,7 +1829,7 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
     }
 
     // TemplatesPage rendered with { available: true, demoMode: true, runtimeMode: 'demo', tools: [...60 tools] }
-    // renders Demo mode and ZERO Connected badges.
+    // defaults to Ready to simulate and renders Demo mode with ZERO Ready to activate or Connected badges.
     mockApiDataSource.listExtensions.mockResolvedValue(PROVIDER_MANIFESTS as unknown as ExtensionManifest[]);
     mockApiDataSource.listConnectTools.mockResolvedValue({
       liveAvailable: true,
@@ -1790,11 +1843,13 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
     const host = await renderDom(<TemplatesPage apiEnabled />);
     expect(host.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('demo');
     expect(host.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Demo mode');
+    expect(host.querySelectorAll('[data-readiness-state="ready_to_simulate"]').length).toBeGreaterThan(0);
+    expect(host.querySelectorAll('[data-readiness-state="ready"]')).toHaveLength(0);
     expect(host.querySelectorAll('[data-provider-state="demo"]').length).toBeGreaterThan(0);
     expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
   });
 
-  it('P1: separates the 12 built-in executable providers from catalog-only tools (postmark_send_email -> unsupported, shopify_get_order -> configuration_required)', () => {
+  it('separates the 12 built-in executable providers from catalog-only tools', () => {
     expect([...BUILT_IN_EXECUTABLE_PROVIDERS].sort()).toEqual([
       'google_sheets',
       'gorgias',
@@ -1850,6 +1905,7 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
       liveDiscovery: emptyDiscovery,
     });
     expect(postmarkReadiness.state).toBe('needs_integration');
+    expect(postmarkReadiness.label).toBe('External integration required');
     expect(postmarkReadiness.providerCapability.state).toBe('unsupported');
     expect(postmarkReadiness.providerCapability.label).toBe('Requires paired Connect / external service');
     expect(postmarkReadiness.providerCapability.label).not.toBe('Configuration required');
@@ -1870,6 +1926,7 @@ describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in
       liveDiscovery: emptyDiscovery,
     });
     expect(shopifyReadiness.state).toBe('needs_account');
+    expect(shopifyReadiness.label).toBe('Configure accounts');
     expect(shopifyReadiness.providerCapability.state).toBe('configuration_required');
     expect(shopifyReadiness.providerCapability.label).toBe('Configuration required');
   });

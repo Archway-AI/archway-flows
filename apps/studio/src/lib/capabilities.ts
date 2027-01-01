@@ -92,7 +92,11 @@ export interface TemplateCapabilitySummary {
   readonly hasUnavailableOptionalSteps: boolean;
 }
 
-export type TemplateReadinessState = 'ready' | 'needs_account' | 'needs_integration';
+export type TemplateReadinessState =
+  | 'ready'
+  | 'ready_to_simulate'
+  | 'needs_account'
+  | 'needs_integration';
 
 export interface TemplateReadinessAccount {
   readonly profileSlug: string;
@@ -127,14 +131,16 @@ export interface TemplateReadinessAssessment {
 
 export const TEMPLATE_READINESS_LABELS: Readonly<Record<TemplateReadinessState, string>> = {
   ready: 'Ready to activate',
-  needs_account: 'Requires connected account',
-  needs_integration: 'Requires additional integration',
+  ready_to_simulate: 'Ready to simulate',
+  needs_account: 'Configure accounts',
+  needs_integration: 'External integration required',
 };
 
 export const TEMPLATE_READINESS_ORDER: Readonly<Record<TemplateReadinessState, number>> = {
   ready: 0,
-  needs_account: 1,
-  needs_integration: 2,
+  ready_to_simulate: 1,
+  needs_account: 2,
+  needs_integration: 3,
 };
 
 /**
@@ -857,12 +863,34 @@ export function classifyTemplateReadiness(
     };
   }
 
+  const isDemoMode =
+    providerCapability.state === 'demo' ||
+    options.demoMode === true ||
+    normalizeModeString(options.runtimeMode) === 'demo' ||
+    discovery?.status === 'demo' ||
+    discovery?.demoMode === true ||
+    normalizeModeString(discovery?.runtimeMode) === 'demo';
+
+  if (isDemoMode) {
+    return {
+      state: 'ready_to_simulate',
+      label: TEMPLATE_READINESS_LABELS.ready_to_simulate,
+      reason:
+        'All required tools are available in simulated demo mode (simulated fixtures only — no live external writes).',
+      providerCapability,
+      requiredTools: requirements.tools,
+      missingTools: [],
+      missingEvents: [],
+      requiredIntegrations: [],
+      missingAccounts: [],
+      unavailableOptionalSteps: [],
+    };
+  }
+
   const readyReason =
     providerCapability.state === 'connected'
       ? 'All required tools are verified by live Connect discovery.'
-      : providerCapability.state === 'demo'
-        ? 'All required tools are available in simulated demo mode (no live external writes).'
-        : 'Required tools are in the bundled connector catalog; configure credentials before live execution.';
+      : 'Required tools are in the bundled connector catalog; configure credentials before live execution.';
 
   return {
     state: 'ready',
