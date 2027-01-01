@@ -16,7 +16,7 @@ const routerPush = vi.fn();
 const routerReplace = vi.fn();
 const mockApiDataSource = {
   listExtensions: vi.fn<() => Promise<ExtensionManifest[]>>(),
-  listConnectTools: vi.fn<() => Promise<{ liveAvailable: boolean; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean; demoMode?: boolean; simulated?: boolean; mode?: string; reason?: string }>>(),
+  listConnectTools: vi.fn<() => Promise<{ liveAvailable: boolean; available?: boolean; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean; demoMode?: boolean; demo_mode?: boolean; runtimeMode?: string; runtime_mode?: string; simulated?: boolean; mode?: string; reason?: string; _meta?: Record<string, unknown> }>>(),
   listFlowSummaries: vi.fn<() => Promise<Array<{ slug: string; title: string; status: string }>>>(async () => []),
   createFlowFromTemplate: vi.fn(),
   listRuns: vi.fn<() => Promise<StudioRun[]>>(async () => []),
@@ -50,12 +50,15 @@ import { RunInspector } from '../../components/RunInspector';
 import { TestResultsPanel } from '../../components/TestResultsPanel';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import {
+  BUILT_IN_EXECUTABLE_PROVIDERS,
+  CATALOG_ONLY_TOOL_NAMES,
   classifyProviderCapability,
   classifyTemplateReadiness,
   DEFAULT_STUDIO_MANIFESTS,
   normalizeConnectDiscovery,
   PROVIDER_CAPABILITY_LABELS,
   sortTemplatesByReadiness,
+  STANDALONE_EXECUTABLE_TOOL_NAMES,
   TEMPLATE_READINESS_LABELS,
 } from '../capabilities';
 import { buildCheckReport, publishBlocked } from '../check-findings';
@@ -419,12 +422,18 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     const readySlugs = allTemplates.filter(t => standaloneStates.get(t.slug)?.state === 'ready').map(t => t.slug);
     for (const coreReady of [
       'stripe-dispute-poll-triage',
-      'support-intake-form-routing',
       'ops-assistant-chat-triage',
       'shipstation-delay-human-resume',
     ]) {
       expect(readySlugs).toContain(coreReady);
     }
+
+    // Catalog-only template (`linear_create_issue` is NOT in the 12 built-in executable providers)
+    // stays `needs_integration` / `unsupported` until live Connect discovery supplies it.
+    const linearTpl = getStudioTemplate('support-intake-form-routing')!;
+    expect(standaloneStates.get('support-intake-form-routing')?.state).toBe('needs_integration');
+    expect(standaloneStates.get('support-intake-form-routing')?.providerCapability.state).toBe('unsupported');
+    expect(standaloneStates.get('support-intake-form-routing')?.missingTools).toContain('linear_create_issue');
 
     expect(standaloneStates.get('ops-webhook-sync-enrichment')?.state).toBe('needs_account');
     expect(standaloneStates.get('ops-webhook-sync-enrichment')?.label).toBe(TEMPLATE_READINESS_LABELS.needs_account);
@@ -438,17 +447,38 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     expect(helpdeskTriage.state).toBe('needs_integration');
     expect(helpdeskTriage.missingTools).toContain('helpdesk_get_ticket');
 
-    const linearTpl = getStudioTemplate('support-intake-form-routing')!;
+    const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
     expect(
-      classifyTemplateReadiness(linearTpl, {
+      classifyTemplateReadiness(shopifyTpl, {
         standaloneMode: true,
         connectedAccounts: [],
       }).state,
     ).toBe('needs_account');
 
     expect(
+      classifyTemplateReadiness(shopifyTpl, {
+        standaloneMode: true,
+        connectedAccounts: [
+          { profileSlug: 'shopify', displayName: 'Shopify', enabled: true, status: 'connected' },
+        ],
+      }).state,
+    ).toBe('ready');
+
+    // Catalog-only Linear template cannot be enabled by credentials alone; live discovery is required.
+    expect(
       classifyTemplateReadiness(linearTpl, {
         standaloneMode: true,
+        connectedAccounts: [
+          { profileSlug: 'linear', displayName: 'Linear', enabled: true, status: 'connected' },
+        ],
+      }).state,
+    ).toBe('needs_integration');
+    expect(
+      classifyTemplateReadiness(linearTpl, {
+        standaloneMode: true,
+        liveConnectTools: [
+          { name: 'linear_create_issue', description: 'Create Linear issue', inputSchema: { type: 'object', properties: {} } },
+        ],
         connectedAccounts: [
           { profileSlug: 'linear', displayName: 'Linear', enabled: true, status: 'connected' },
         ],
@@ -491,7 +521,7 @@ describe('Milestone 3 Deliverable 2: Template Capability Readiness Classificatio
     expect(readyBtn?.getAttribute('aria-pressed')).toBe('true');
 
     const initialRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
-    expect(initialRows.length).toBeGreaterThanOrEqual(4);
+    expect(initialRows.length).toBeGreaterThanOrEqual(3);
     for (const cell of initialRows) {
       expect(cell.textContent).toContain('Ready to activate');
       expect(cell.textContent).not.toContain('Requires additional integration');
@@ -1522,14 +1552,25 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
     expect(connectedAssessment.providerCapability.state).toBe('connected');
     expect(connectedAssessment.providerCapability.label).toBe('Connected');
 
-    const linearTpl = getStudioTemplate('support-intake-form-routing')!;
-    const unconfiguredSibling = classifyTemplateReadiness(linearTpl, {
+    // Built-in executable sibling absent from live discovery -> Configuration required.
+    const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
+    const unconfiguredExecutableSibling = classifyTemplateReadiness(shopifyTpl, {
       standaloneMode: true,
       liveDiscovery,
     });
-    expect(unconfiguredSibling.state).toBe('needs_account');
-    expect(unconfiguredSibling.providerCapability.state).toBe('configuration_required');
-    expect(unconfiguredSibling.providerCapability.label).toBe('Configuration required');
+    expect(unconfiguredExecutableSibling.state).toBe('needs_account');
+    expect(unconfiguredExecutableSibling.providerCapability.state).toBe('configuration_required');
+    expect(unconfiguredExecutableSibling.providerCapability.label).toBe('Configuration required');
+
+    // Catalog-only sibling (linear_create_issue) absent from live discovery -> Requires paired Connect / external service.
+    const linearTpl = getStudioTemplate('support-intake-form-routing')!;
+    const catalogOnlySibling = classifyTemplateReadiness(linearTpl, {
+      standaloneMode: true,
+      liveDiscovery,
+    });
+    expect(catalogOnlySibling.state).toBe('needs_integration');
+    expect(catalogOnlySibling.providerCapability.state).toBe('unsupported');
+    expect(catalogOnlySibling.providerCapability.label).toBe('Requires paired Connect / external service');
   });
 
   it('renders Configuration required (never Connected) in TemplatesPage when live Connect discovery returns zero tools or fails, and renders Demo mode / Connected accurately', async () => {
@@ -1629,5 +1670,207 @@ describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected pro
     const ten = readStandaloneShopifyRecipeTemplates({ STANDALONE_SHOPIFY_RECIPE_CATALOG: makeRecipes(10) });
     expect(ten).toHaveLength(10);
     expect(ten[9]?.slug).toBe('shopify-standalone-recipe-10');
+  });
+});
+
+describe('Astra 6.3 v5 P0-4 & P1: Demo/RuntimeMode normalization and 12 built-in executable vs catalog-only tool separation', () => {
+  function buildSimulatedSixtyTools(): PinnedConnectToolDescriptor[] {
+    const baseTools = exportTop25ConnectTools()
+      .filter(tool => BUILT_IN_EXECUTABLE_PROVIDERS.has(tool.connectorSlug))
+      .map<PinnedConnectToolDescriptor>(tool => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        schemaHash: tool.schemaHash,
+      }));
+    const result = [...baseTools];
+    let idx = 1;
+    while (result.length < 60) {
+      result.push({
+        name: `shopify_demo_builtin_tool_${idx++}`,
+        description: `Built-in commerce-mcp tool ${idx}`,
+        inputSchema: { type: 'object', properties: {} },
+      });
+    }
+    return result.slice(0, 60);
+  }
+
+  it('P0-4: API discovery payload { available: true, demoMode: true, runtimeMode: "demo", tools: [...60 tools] } ALWAYS classifies as Demo mode (never Connected)', async () => {
+    const sixtyTools = buildSimulatedSixtyTools();
+    expect(sixtyTools).toHaveLength(60);
+
+    // Direct normalizeConnectDiscovery + classifyProviderCapability (workspace & tool level).
+    const directNormalized = normalizeConnectDiscovery({
+      available: true,
+      demoMode: true,
+      runtimeMode: 'demo',
+      tools: sixtyTools,
+    });
+    expect(directNormalized.status).toBe('demo');
+    expect(directNormalized.demoMode).toBe(true);
+    expect(directNormalized.runtimeMode).toBe('demo');
+    expect(directNormalized.tools).toHaveLength(60);
+
+    const workspaceCap = classifyProviderCapability({ liveDiscovery: directNormalized });
+    expect(workspaceCap.state).toBe('demo');
+    expect(workspaceCap.label).toBe('Demo mode');
+    expect(workspaceCap.label).not.toBe('Connected');
+    expect(workspaceCap.liveToolCount).toBe(60);
+
+    const shopifyToolCap = classifyProviderCapability({
+      requiredTools: ['shopify_get_order'],
+      liveDiscovery: directNormalized,
+    });
+    expect(shopifyToolCap.state).toBe('demo');
+    expect(shopifyToolCap.label).toBe('Demo mode');
+    expect(shopifyToolCap.label).not.toBe('Connected');
+
+    const shopifyTemplateReadiness = classifyTemplateReadiness(getStudioTemplate('ops-assistant-chat-triage')!, {
+      standaloneMode: true,
+      liveDiscovery: directNormalized,
+    });
+    expect(shopifyTemplateReadiness.providerCapability.state).toBe('demo');
+    expect(shopifyTemplateReadiness.providerCapability.label).toBe('Demo mode');
+    expect(shopifyTemplateReadiness.providerCapability.label).not.toBe('Connected');
+
+    // End-to-end through FlowsApiClient + createApiDataSource across every demo/runtimeMode response shape.
+    const demoPayloads: Array<Record<string, unknown>> = [
+      { available: true, demoMode: true, runtimeMode: 'demo', tools: sixtyTools },
+      { liveAvailable: true, demoMode: true, runtimeMode: 'demo', tools: sixtyTools },
+      { live_available: true, demo_mode: true, runtime_mode: 'demo', tools: sixtyTools },
+      { liveAvailable: true, runtimeMode: 'demo', tools: sixtyTools },
+      { liveAvailable: true, runtime_mode: 'demo', tools: sixtyTools },
+      { liveAvailable: true, _meta: { mode: 'demo' }, tools: sixtyTools },
+      { liveAvailable: true, _meta: { demoMode: true }, tools: sixtyTools },
+      { liveAvailable: true, _meta: { simulated: true }, tools: sixtyTools },
+    ];
+
+    for (const payload of demoPayloads) {
+      const client = new FlowsApiClient({
+        baseUrl: '/api/flows',
+        fetch: async () => new Response(JSON.stringify(payload), { status: 200 }),
+      });
+      const ds = createApiDataSource(client);
+      const discovered = await ds.listConnectTools!('default');
+      expect(discovered.liveAvailable).toBe(true);
+      expect(discovered.demoMode).toBe(true);
+      expect(discovered.runtimeMode).toBe('demo');
+      expect(discovered.tools).toHaveLength(60);
+
+      const normalized = normalizeConnectDiscovery(discovered);
+      expect(normalized.status).toBe('demo');
+      expect(normalized.demoMode).toBe(true);
+      expect(normalized.runtimeMode).toBe('demo');
+
+      const cap = classifyProviderCapability({ liveDiscovery: normalized });
+      expect(cap.state).toBe('demo');
+      expect(cap.label).toBe('Demo mode');
+      expect(cap.label).not.toBe('Connected');
+
+      const toolCap = classifyProviderCapability({
+        requiredTools: ['shopify_get_order'],
+        liveDiscovery: normalized,
+      });
+      expect(toolCap.state).toBe('demo');
+      expect(toolCap.label).toBe('Demo mode');
+    }
+
+    // TemplatesPage rendered with { available: true, demoMode: true, runtimeMode: 'demo', tools: [...60 tools] }
+    // renders Demo mode and ZERO Connected badges.
+    mockApiDataSource.listExtensions.mockResolvedValue(PROVIDER_MANIFESTS as unknown as ExtensionManifest[]);
+    mockApiDataSource.listConnectTools.mockResolvedValue({
+      liveAvailable: true,
+      available: true,
+      demoMode: true,
+      runtimeMode: 'demo',
+      tools: sixtyTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+    const host = await renderDom(<TemplatesPage apiEnabled />);
+    expect(host.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('demo');
+    expect(host.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Demo mode');
+    expect(host.querySelectorAll('[data-provider-state="demo"]').length).toBeGreaterThan(0);
+    expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
+  });
+
+  it('P1: separates the 12 built-in executable providers from catalog-only tools (postmark_send_email -> unsupported, shopify_get_order -> configuration_required)', () => {
+    expect([...BUILT_IN_EXECUTABLE_PROVIDERS].sort()).toEqual([
+      'google_sheets',
+      'gorgias',
+      'hubspot',
+      'klaviyo',
+      'loop_returns',
+      'recharge',
+      'resend',
+      'shipstation',
+      'shopify',
+      'slack',
+      'stripe',
+      'zendesk',
+    ]);
+    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('shopify_get_order')).toBe(true);
+    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('postmark_send_email')).toBe(false);
+    expect(CATALOG_ONLY_TOOL_NAMES.has('postmark_send_email')).toBe(true);
+    expect(CATALOG_ONLY_TOOL_NAMES.size).toBe(28);
+
+    const emptyDiscovery = normalizeConnectDiscovery({
+      liveAvailable: true,
+      tools: [],
+      skippedCount: 0,
+      truncated: false,
+    });
+
+    // postmark_send_email (catalog-only, absent from live discovery) -> unsupported (NEVER Configuration required).
+    const postmarkCap = classifyProviderCapability({
+      requiredTools: ['postmark_send_email'],
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(postmarkCap.state).toBe('unsupported');
+    expect(postmarkCap.label).toBe('Requires paired Connect / external service');
+    expect(postmarkCap.label).not.toBe('Configuration required');
+    expect(postmarkCap.unsupportedTools).toEqual(['postmark_send_email']);
+    expect(postmarkCap.reason).toMatch(/no built-in standalone handler/i);
+    expect(postmarkCap.reason).toMatch(/credentials alone/i);
+
+    // Even inside classifyTemplateReadiness, a template calling postmark_send_email classifies as unsupported / needs_integration.
+    const postmarkTemplate = {
+      apps: ['postmark'],
+      definition: {
+        schema: 'archway.flows.definition.v1',
+        slug: 'postmark-receipt-email',
+        title: 'Postmark receipt email',
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'send_receipt', type: 'connect_tool', tool: 'postmark_send_email' }],
+        edges: [{ from: 'start', port: 'out', to: 'send_receipt' }],
+      } as unknown as Parameters<typeof classifyTemplateReadiness>[0]['definition'],
+    };
+    const postmarkReadiness = classifyTemplateReadiness(postmarkTemplate, {
+      standaloneMode: true,
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(postmarkReadiness.state).toBe('needs_integration');
+    expect(postmarkReadiness.providerCapability.state).toBe('unsupported');
+    expect(postmarkReadiness.providerCapability.label).toBe('Requires paired Connect / external service');
+    expect(postmarkReadiness.providerCapability.label).not.toBe('Configuration required');
+    expect(postmarkReadiness.missingTools).toEqual(['postmark_send_email']);
+
+    // shopify_get_order (built-in executable, absent from live discovery) -> configuration_required.
+    const shopifyCap = classifyProviderCapability({
+      requiredTools: ['shopify_get_order'],
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(shopifyCap.state).toBe('configuration_required');
+    expect(shopifyCap.label).toBe('Configuration required');
+    expect(shopifyCap.missingLiveTools).toEqual(['shopify_get_order']);
+    expect(shopifyCap.unsupportedTools).toEqual([]);
+
+    const shopifyReadiness = classifyTemplateReadiness(getStudioTemplate('ops-assistant-chat-triage')!, {
+      standaloneMode: true,
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(shopifyReadiness.state).toBe('needs_account');
+    expect(shopifyReadiness.providerCapability.state).toBe('configuration_required');
+    expect(shopifyReadiness.providerCapability.label).toBe('Configuration required');
   });
 });

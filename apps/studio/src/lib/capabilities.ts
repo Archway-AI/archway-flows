@@ -9,7 +9,12 @@ import {
 } from '@archwayai/flows-extensions';
 import { appName } from './app-names';
 import { PLAIN_STEPS } from './plain-steps';
-import type { StudioConnectToolsDiscovery, StudioFlow, StudioNode } from './types';
+import type {
+  StudioConnectToolsDiscovery,
+  StudioConnectToolsDiscoveryMeta,
+  StudioFlow,
+  StudioNode,
+} from './types';
 
 export type CapabilityStepKind = 'event' | 'lookup' | 'action';
 
@@ -30,6 +35,7 @@ export interface LiveConnectDiscoveryInfo {
   readonly status: 'unknown' | 'live' | 'demo' | 'empty' | 'failed';
   readonly tools: readonly PinnedConnectToolDescriptor[];
   readonly demoMode?: boolean;
+  readonly runtimeMode?: 'live' | 'demo' | 'catalog' | string;
   readonly reason?: string;
 }
 
@@ -39,6 +45,8 @@ export interface ProviderCapabilityAssessment {
   readonly reason: string;
   readonly liveToolCount: number;
   readonly catalogToolCount: number;
+  readonly executableToolCount: number;
+  readonly catalogOnlyToolCount: number;
   readonly missingLiveTools: readonly string[];
   readonly unsupportedTools: readonly string[];
 }
@@ -51,6 +59,7 @@ export interface ClassifyProviderCapabilityOptions {
   readonly liveConnectTools?: readonly PinnedConnectToolDescriptor[];
   readonly liveDiscovery?: LiveConnectDiscoveryInfo | null;
   readonly demoMode?: boolean;
+  readonly runtimeMode?: 'live' | 'demo' | 'catalog' | string;
   readonly connectedAccounts?: readonly TemplateReadinessAccount[] | null;
   readonly standaloneMode?: boolean;
   readonly unavailableOptionalSteps?: readonly UnavailableOptionalStepUsage[];
@@ -98,6 +107,7 @@ export interface ClassifyTemplateReadinessOptions {
   readonly liveConnectTools?: readonly PinnedConnectToolDescriptor[];
   readonly liveDiscovery?: LiveConnectDiscoveryInfo | null;
   readonly demoMode?: boolean;
+  readonly runtimeMode?: 'live' | 'demo' | 'catalog' | string;
   readonly connectedAccounts?: readonly TemplateReadinessAccount[] | null;
   readonly standaloneMode?: boolean;
 }
@@ -127,35 +137,190 @@ export const TEMPLATE_READINESS_ORDER: Readonly<Record<TemplateReadinessState, n
   needs_integration: 2,
 };
 
-let cachedTop25ToolNames: ReadonlySet<string> | null = null;
+/**
+ * Exact set of 12 provider slugs that ship built-in executable handlers in the
+ * standalone `commerce-mcp` sidecar. Catalog-only providers outside this set
+ * (e.g. `postmark`, `twilio`, `mailchimp`, `salesforce`, `netsuite`, `linear`,
+ * `jira`, `notion`, `airtable`, `intercom`, `sendgrid`, `quickbooks`, `xero`)
+ * require a paired Connect or external MCP service — credentials alone cannot
+ * execute them in the standalone sidecar.
+ */
+export const BUILT_IN_EXECUTABLE_PROVIDERS: ReadonlySet<string> = new Set([
+  'shopify',
+  'hubspot',
+  'zendesk',
+  'stripe',
+  'gorgias',
+  'klaviyo',
+  'slack',
+  'resend',
+  'google_sheets',
+  'shipstation',
+  'recharge',
+  'loop_returns',
+]);
 
-function top25ToolNames(): ReadonlySet<string> {
-  if (!cachedTop25ToolNames) {
-    cachedTop25ToolNames = new Set(exportTop25ConnectTools().map(tool => tool.name));
+function partitionTop25CatalogTools(): {
+  readonly executable: ReadonlySet<string>;
+  readonly catalogOnly: ReadonlySet<string>;
+} {
+  const executable = new Set<string>();
+  const catalogOnly = new Set<string>();
+  for (const tool of exportTop25ConnectTools()) {
+    const slug =
+      typeof tool.connectorSlug === 'string' && tool.connectorSlug.trim()
+        ? tool.connectorSlug.trim().toLowerCase()
+        : connectorSlugForTool(tool.name);
+    if (BUILT_IN_EXECUTABLE_PROVIDERS.has(slug)) {
+      executable.add(tool.name);
+    } else {
+      catalogOnly.add(tool.name);
+    }
   }
-  return cachedTop25ToolNames;
+  return { executable, catalogOnly };
 }
+
+const TOP25_TOOL_PARTITIONS = partitionTop25CatalogTools();
+
+/** Built-in executable tool names across the 12 standalone `commerce-mcp` providers. */
+export const STANDALONE_EXECUTABLE_TOOL_NAMES: ReadonlySet<string> = TOP25_TOOL_PARTITIONS.executable;
+
+/** Catalog-only tool names from `TOP25_CONNECTOR_PACK` with no built-in standalone handler. */
+export const CATALOG_ONLY_TOOL_NAMES: ReadonlySet<string> = TOP25_TOOL_PARTITIONS.catalogOnly;
+
+export type ConnectToolsDiscoveryInput = Partial<StudioConnectToolsDiscovery> & {
+  readonly tools?: readonly PinnedConnectToolDescriptor[];
+};
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function normalizeModeString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.toLowerCase() : undefined;
+}
+
+function isDemoMetaRecord(meta: unknown): boolean {
+  if (!isRecordObject(meta)) return false;
+  if (meta.demoMode === true || meta.demo_mode === true || meta.simulated === true) return true;
+  if (normalizeModeString(meta.mode) === 'demo') return true;
+  if (normalizeModeString(meta.runtimeMode) === 'demo') return true;
+  if (normalizeModeString(meta.runtime_mode) === 'demo') return true;
+  return false;
+}
+
+function extractMetaRuntimeMode(meta: unknown): string | undefined {
+  if (!isRecordObject(meta)) return undefined;
+  return (
+    normalizeModeString(meta.runtimeMode) ??
+    normalizeModeString(meta.runtime_mode) ??
+    normalizeModeString(meta.mode)
+  );
+}
+
 function isDemoToolDescriptor(tool: PinnedConnectToolDescriptor | undefined): boolean {
   if (!tool || typeof tool !== 'object') return false;
   const raw = tool as unknown as Record<string, unknown>;
-  if (raw.demoMode === true || raw.simulated === true) return true;
-  if (isRecordObject(raw._meta) && (raw._meta.simulated === true || raw._meta.demoMode === true)) return true;
-  if (isRecordObject(raw.meta) && (raw.meta.simulated === true || raw.meta.demoMode === true)) return true;
+  if (
+    raw.demoMode === true ||
+    raw.demo_mode === true ||
+    raw.simulated === true ||
+    normalizeModeString(raw.mode) === 'demo' ||
+    normalizeModeString(raw.runtimeMode) === 'demo' ||
+    normalizeModeString(raw.runtime_mode) === 'demo'
+  ) {
+    return true;
+  }
+  if (isDemoMetaRecord(raw._meta)) return true;
+  if (isDemoMetaRecord(raw.meta)) return true;
   return false;
+}
+
+/**
+ * Normalizes a raw `GET /v1/connect/tools` response payload into canonical
+ * `StudioConnectToolsDiscovery` shape while faithfully preserving availability
+ * (`liveAvailable` / `live_available` / `available`) and every demo/runtime mode
+ * signal (`demoMode`, `demo_mode`, `runtimeMode`, `runtime_mode`, `mode`,
+ * `simulated`, `_meta.mode`, `_meta.demoMode`, `_meta.simulated`).
+ */
+export function normalizeConnectToolsDiscoveryPayload(
+  rawInput: ConnectToolsDiscoveryInput,
+): StudioConnectToolsDiscovery {
+  const raw = rawInput as Record<string, unknown>;
+  const liveAvailable =
+    typeof raw.liveAvailable === 'boolean'
+      ? raw.liveAvailable
+      : typeof raw.live_available === 'boolean'
+        ? raw.live_available
+        : typeof raw.available === 'boolean'
+          ? raw.available
+          : false;
+  const tools = Array.isArray(rawInput.tools) ? [...rawInput.tools] : [];
+  const skippedCount =
+    typeof raw.skippedCount === 'number'
+      ? raw.skippedCount
+      : typeof raw.skipped_count === 'number'
+        ? raw.skipped_count
+        : 0;
+  const truncated = raw.truncated === true;
+  const reason = typeof raw.reason === 'string' ? raw.reason : undefined;
+  const rawMeta = isRecordObject(raw._meta) ? (raw._meta as StudioConnectToolsDiscoveryMeta) : undefined;
+  const altMeta = isRecordObject(raw.meta) ? (raw.meta as StudioConnectToolsDiscoveryMeta) : undefined;
+
+  const explicitRuntimeMode =
+    normalizeModeString(raw.runtimeMode) ??
+    normalizeModeString(raw.runtime_mode) ??
+    normalizeModeString(raw.mode) ??
+    extractMetaRuntimeMode(rawMeta) ??
+    extractMetaRuntimeMode(altMeta);
+
+  const simulated =
+    raw.simulated === true ||
+    rawMeta?.simulated === true ||
+    altMeta?.simulated === true;
+
+  const isAnyDemoModeField =
+    normalizeModeString(raw.runtimeMode) === 'demo' ||
+    normalizeModeString(raw.runtime_mode) === 'demo' ||
+    normalizeModeString(raw.mode) === 'demo' ||
+    isDemoMetaRecord(rawMeta) ||
+    isDemoMetaRecord(altMeta);
+
+  const demoMode =
+    raw.demoMode === true ||
+    raw.demo_mode === true ||
+    simulated ||
+    isAnyDemoModeField ||
+    (typeof reason === 'string' && /\bdemo\b/i.test(reason)) ||
+    (tools.length > 0 && tools.every(isDemoToolDescriptor));
+
+  const runtimeMode = demoMode ? 'demo' : explicitRuntimeMode;
+  const mode = demoMode ? 'demo' : (normalizeModeString(raw.mode) ?? runtimeMode);
+
+  return {
+    liveAvailable,
+    tools,
+    skippedCount,
+    truncated,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(demoMode ? { demoMode: true } : {}),
+    ...(simulated ? { simulated: true } : {}),
+    ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(rawMeta !== undefined ? { _meta: rawMeta } : {}),
+  };
 }
 
 /**
  * Normalizes a `/v1/connect/tools` discovery payload into an explicit discovery
  * state so empty or failed live discovery is never confused with a live
- * connected provider or a curated catalog fallback.
+ * connected provider or a curated catalog fallback, and demo-mode sidecars
+ * always surface `status: 'demo'` rather than `'live'`.
  */
 export function normalizeConnectDiscovery(
-  discovery?: StudioConnectToolsDiscovery | null,
+  discovery?: ConnectToolsDiscoveryInput | null,
   options?: { readonly failed?: boolean },
 ): LiveConnectDiscoveryInfo {
   if (options?.failed) {
@@ -168,40 +333,38 @@ export function normalizeConnectDiscovery(
   if (!discovery) {
     return { status: 'unknown', tools: [] };
   }
-  const tools = Array.isArray(discovery.tools) ? discovery.tools : [];
-  const demoMode =
-    discovery.demoMode === true ||
-    discovery.simulated === true ||
-    discovery.mode === 'demo' ||
-    (typeof discovery.reason === 'string' && /\bdemo\b/i.test(discovery.reason)) ||
-    (tools.length > 0 && tools.every(isDemoToolDescriptor));
+  const normalized = normalizeConnectToolsDiscoveryPayload(discovery);
 
-  if (!discovery.liveAvailable) {
+  if (!normalized.liveAvailable) {
     return {
       status: 'failed',
       tools: [],
-      ...(typeof discovery.reason === 'string' ? { reason: discovery.reason } : {}),
+      ...(normalized.runtimeMode !== undefined ? { runtimeMode: normalized.runtimeMode } : {}),
+      ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
     };
   }
-  if (demoMode) {
+  if (normalized.demoMode === true || normalizeModeString(normalized.runtimeMode) === 'demo') {
     return {
       status: 'demo',
-      tools,
+      tools: normalized.tools,
       demoMode: true,
-      ...(typeof discovery.reason === 'string' ? { reason: discovery.reason } : {}),
+      runtimeMode: 'demo',
+      ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
     };
   }
-  if (tools.length === 0) {
+  if (normalized.tools.length === 0) {
     return {
       status: 'empty',
       tools: [],
-      ...(typeof discovery.reason === 'string' ? { reason: discovery.reason } : {}),
+      ...(normalized.runtimeMode !== undefined ? { runtimeMode: normalized.runtimeMode } : {}),
+      ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
     };
   }
   return {
     status: 'live',
-    tools,
-    ...(typeof discovery.reason === 'string' ? { reason: discovery.reason } : {}),
+    tools: normalized.tools,
+    ...(normalized.runtimeMode !== undefined ? { runtimeMode: normalized.runtimeMode } : {}),
+    ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
   };
 }
 
@@ -314,14 +477,17 @@ function findMissingConnectedAccounts(
 /**
  * Classifies provider or template tool availability into four honest states:
  * - `connected` ("Connected"): live discovery returned every required tool (non-demo).
- * - `demo` ("Demo mode"): sidecar running in simulated demo mode returned the tools.
- * - `configuration_required` ("Configuration required"): tools exist in the bundled
- *   curated catalog (`commerce-mcp` / Top-25), but live discovery returned zero tools,
- *   failed, or credentials/scopes are not yet configured.
- * - `unsupported` ("Requires paired Connect / external service"): estate/catalog-only
- *   tools not executable in the standalone sidecar.
+ * - `demo` ("Demo mode"): sidecar running in simulated demo mode (`demoMode === true`
+ *   or `runtimeMode === 'demo'`) returned the tools — NEVER reported as `connected`.
+ * - `configuration_required` ("Configuration required"): tools belong to the 12
+ *   built-in executable standalone `commerce-mcp` providers, but live discovery
+ *   returned zero tools, failed, or credentials/scopes are not yet configured.
+ * - `unsupported` ("Requires paired Connect / external service"): catalog-only
+ *   tools outside the 12 built-in executable providers (e.g. `postmark_send_email`)
+ *   or estate tools with no built-in standalone handler installed.
  *
- * An unconfigured/unverified curated catalog fallback NEVER reports `connected`.
+ * An unconfigured/unverified curated catalog fallback NEVER reports `connected`,
+ * and catalog-only tools with no standalone handler NEVER report `configuration_required`.
  */
 export function classifyProviderCapability(
   options: ClassifyProviderCapabilityOptions = {},
@@ -335,7 +501,9 @@ export function classifyProviderCapability(
       : []
     : (options.liveConnectTools ?? []);
 
-  const catalogTools = top25ToolNames();
+  const executableTools = STANDALONE_EXECUTABLE_TOOL_NAMES;
+  const catalogOnlyTools = CATALOG_ONLY_TOOL_NAMES;
+  const catalogToolCount = executableTools.size + catalogOnlyTools.size;
   const liveToolNames = new Set<string>();
   for (const tool of effectiveLiveTools) {
     if (typeof tool?.name === 'string' && tool.name.trim()) {
@@ -345,7 +513,9 @@ export function classifyProviderCapability(
 
   const isDemo = Boolean(
     options.demoMode === true ||
+      normalizeModeString(options.runtimeMode) === 'demo' ||
       discovery?.demoMode === true ||
+      normalizeModeString(discovery?.runtimeMode) === 'demo' ||
       discovery?.status === 'demo' ||
       (effectiveLiveTools.length > 0 && effectiveLiveTools.every(isDemoToolDescriptor)),
   );
@@ -354,6 +524,12 @@ export function classifyProviderCapability(
   const requiredEvents = options.requiredEvents ?? [];
   const secretRefs = options.secretRefs ?? [];
   const unavailableOptionalSteps = options.unavailableOptionalSteps ?? [];
+  const counts = {
+    liveToolCount: liveToolNames.size,
+    catalogToolCount,
+    executableToolCount: executableTools.size,
+    catalogOnlyToolCount: catalogOnlyTools.size,
+  };
 
   // Workspace/catalog-level provider status when no specific template tools are supplied.
   if (requiredTools === undefined && requiredEvents.length === 0 && secretRefs.length === 0) {
@@ -362,8 +538,8 @@ export function classifyProviderCapability(
         state: 'configuration_required',
         label: PROVIDER_CAPABILITY_LABELS.configuration_required,
         reason: 'Live Connect discovery failed or is unavailable. Bundled catalog tools are not connected.',
+        ...counts,
         liveToolCount: 0,
-        catalogToolCount: catalogTools.size,
         missingLiveTools: [],
         unsupportedTools: [],
       };
@@ -373,8 +549,8 @@ export function classifyProviderCapability(
         state: 'configuration_required',
         label: PROVIDER_CAPABILITY_LABELS.configuration_required,
         reason: 'Live Connect discovery returned 0 tools. Configure provider credentials and scopes before activating.',
+        ...counts,
         liveToolCount: 0,
-        catalogToolCount: catalogTools.size,
         missingLiveTools: [],
         unsupportedTools: [],
       };
@@ -385,8 +561,7 @@ export function classifyProviderCapability(
           state: 'demo',
           label: PROVIDER_CAPABILITY_LABELS.demo,
           reason: `Sidecar is running in simulated demo mode (${liveToolNames.size} ${liveToolNames.size === 1 ? 'tool' : 'tools'}; no live external writes).`,
-          liveToolCount: liveToolNames.size,
-          catalogToolCount: catalogTools.size,
+          ...counts,
           missingLiveTools: [],
           unsupportedTools: [],
         };
@@ -395,19 +570,18 @@ export function classifyProviderCapability(
         state: 'connected',
         label: PROVIDER_CAPABILITY_LABELS.connected,
         reason: `Live Connect discovery verified ${liveToolNames.size} ${liveToolNames.size === 1 ? 'tool' : 'tools'}.`,
-        liveToolCount: liveToolNames.size,
-        catalogToolCount: catalogTools.size,
+        ...counts,
         missingLiveTools: [],
         unsupportedTools: [],
       };
     }
-    if (catalogTools.size > 0) {
+    if (executableTools.size > 0) {
       return {
         state: 'configuration_required',
         label: PROVIDER_CAPABILITY_LABELS.configuration_required,
-        reason: `Bundled catalog includes ${catalogTools.size} tools, but no live provider tools are connected yet.`,
+        reason: `Bundled standalone sidecar includes ${executableTools.size} built-in executable tools (${catalogOnlyTools.size} additional catalog-only tools require paired Connect), but no live provider tools are connected yet.`,
+        ...counts,
         liveToolCount: 0,
-        catalogToolCount: catalogTools.size,
         missingLiveTools: [],
         unsupportedTools: [],
       };
@@ -416,15 +590,18 @@ export function classifyProviderCapability(
       state: 'unsupported',
       label: PROVIDER_CAPABILITY_LABELS.unsupported,
       reason: 'Requires paired Connect or external service tools.',
+      ...counts,
       liveToolCount: 0,
       catalogToolCount: 0,
+      executableToolCount: 0,
+      catalogOnlyToolCount: 0,
       missingLiveTools: [],
       unsupportedTools: [],
     };
   }
 
   const toolsList = requiredTools ?? [];
-  const supportedTools = new Set<string>(catalogTools);
+  const supportedTools = new Set<string>(executableTools);
   const supportedEvents = new Set<string>();
   for (const toolName of liveToolNames) supportedTools.add(toolName);
   if (!standaloneMode) {
@@ -437,12 +614,16 @@ export function classifyProviderCapability(
   const unsupportedEvents = requiredEvents.filter(event => !supportedEvents.has(event));
 
   if (unsupportedTools.length > 0 || unsupportedEvents.length > 0 || unavailableOptionalSteps.length > 0) {
+    const catalogOnlyUnsupported = unsupportedTools.filter(tool => catalogOnlyTools.has(tool));
+    const reason =
+      catalogOnlyUnsupported.length > 0
+        ? `No built-in standalone handler is installed for catalog-only ${catalogOnlyUnsupported.length === 1 ? 'tool' : 'tools'} (${catalogOnlyUnsupported.join(', ')}) — credentials alone will not enable ${catalogOnlyUnsupported.length === 1 ? 'it' : 'them'}. Pair Connect or an external service.`
+        : 'No built-in standalone handler is installed for these estate or external service steps; requires paired Connect or an external service.';
     return {
       state: 'unsupported',
       label: PROVIDER_CAPABILITY_LABELS.unsupported,
-      reason: 'Uses estate or external service steps not executable in the standalone sidecar.',
-      liveToolCount: liveToolNames.size,
-      catalogToolCount: catalogTools.size,
+      reason,
+      ...counts,
       missingLiveTools: unsupportedTools,
       unsupportedTools,
     };
@@ -459,18 +640,17 @@ export function classifyProviderCapability(
   if (missingLiveTools.length > 0 || missingAccounts.length > 0 || discovery?.status === 'failed' || discovery?.status === 'empty') {
     const reason =
       discovery?.status === 'failed'
-        ? 'Live Connect discovery failed; bundled catalog tools require provider configuration.'
+        ? 'Live Connect discovery failed; built-in standalone tools require provider configuration.'
         : discovery?.status === 'empty'
           ? 'Live Connect discovery returned 0 tools; configure provider credentials and scopes.'
           : missingAccounts.length > 0
             ? `Configure ${missingAccounts.join(', ')} credentials and scopes before activating.`
-            : 'Available in the bundled connector catalog; configure provider credentials and scopes to connect.';
+            : 'Built-in standalone provider tool available; configure provider credentials and scopes to connect.';
     return {
       state: 'configuration_required',
       label: PROVIDER_CAPABILITY_LABELS.configuration_required,
       reason,
-      liveToolCount: liveToolNames.size,
-      catalogToolCount: catalogTools.size,
+      ...counts,
       missingLiveTools,
       unsupportedTools: [],
     };
@@ -482,8 +662,7 @@ export function classifyProviderCapability(
         state: 'demo',
         label: PROVIDER_CAPABILITY_LABELS.demo,
         reason: 'Sidecar is running in simulated demo mode (no live external writes).',
-        liveToolCount: liveToolNames.size,
-        catalogToolCount: catalogTools.size,
+        ...counts,
         missingLiveTools: [],
         unsupportedTools: [],
       };
@@ -493,8 +672,7 @@ export function classifyProviderCapability(
         state: 'connected',
         label: PROVIDER_CAPABILITY_LABELS.connected,
         reason: 'Live provider discovery is connected.',
-        liveToolCount: liveToolNames.size,
-        catalogToolCount: catalogTools.size,
+        ...counts,
         missingLiveTools: [],
         unsupportedTools: [],
       };
@@ -503,8 +681,8 @@ export function classifyProviderCapability(
       state: 'configuration_required',
       label: PROVIDER_CAPABILITY_LABELS.configuration_required,
       reason: 'Configure provider credentials and scopes to connect.',
+      ...counts,
       liveToolCount: 0,
-      catalogToolCount: catalogTools.size,
       missingLiveTools: [],
       unsupportedTools: [],
     };
@@ -515,8 +693,7 @@ export function classifyProviderCapability(
       state: 'demo',
       label: PROVIDER_CAPABILITY_LABELS.demo,
       reason: 'Required tools are served by the sidecar in simulated demo mode (no live external writes).',
-      liveToolCount: liveToolNames.size,
-      catalogToolCount: catalogTools.size,
+      ...counts,
       missingLiveTools: [],
       unsupportedTools: [],
     };
@@ -526,8 +703,7 @@ export function classifyProviderCapability(
     state: 'connected',
     label: PROVIDER_CAPABILITY_LABELS.connected,
     reason: 'Live provider discovery verified all required tools.',
-    liveToolCount: liveToolNames.size,
-    catalogToolCount: catalogTools.size,
+    ...counts,
     missingLiveTools: [],
     unsupportedTools: [],
   };
@@ -557,7 +733,7 @@ export function classifyTemplateReadiness(
     }
   }
 
-  const availableTools = new Set<string>(top25ToolNames());
+  const availableTools = new Set<string>(STANDALONE_EXECUTABLE_TOOL_NAMES);
   const availableEvents = new Set<string>();
   for (const tool of liveToolNames) availableTools.add(tool);
   if (!standaloneMode) {
@@ -577,6 +753,7 @@ export function classifyTemplateReadiness(
     liveConnectTools: effectiveLiveTools,
     liveDiscovery: discovery,
     demoMode: options.demoMode,
+    runtimeMode: options.runtimeMode,
     connectedAccounts: options.connectedAccounts,
     standaloneMode,
     unavailableOptionalSteps,

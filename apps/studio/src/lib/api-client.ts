@@ -1,5 +1,6 @@
 import { normalizeProvenanceBundle } from './wave5c-api';
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { normalizeConnectToolsDiscoveryPayload } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
@@ -276,7 +277,7 @@ export class FlowsApiClient {
   listExtensions() { return this.request<{ extensions: ExtensionManifest[] }>('/v1/extensions'); }
   listConnectTools(profile: string, options?: { refresh?: boolean }) {
     const refreshQuery = options?.refresh ? '&refresh=1' : '';
-    return this.request<StudioConnectToolsDiscovery & { ok: true; profile: string }>(
+    return this.request<StudioConnectToolsDiscovery & { ok?: boolean; profile?: string }>(
       `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
     );
   }
@@ -757,21 +758,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async listExtensions() { return (await client.listExtensions()).extensions; },
     async listConnectTools(profileSlug, options) {
       const res = await client.listConnectTools(profileSlug, options);
-      const demoMode =
-        res.demoMode === true ||
-        res.simulated === true ||
-        res.mode === 'demo' ||
-        (typeof res.reason === 'string' && /\bdemo\b/i.test(res.reason));
-      return {
-        liveAvailable: Boolean(res.liveAvailable),
-        tools: Array.isArray(res.tools) ? res.tools : [],
-        skippedCount: typeof res.skippedCount === 'number' ? res.skippedCount : 0,
-        truncated: res.truncated === true,
-        ...(typeof res.reason === 'string' ? { reason: res.reason } : {}),
-        ...(demoMode ? { demoMode: true } : {}),
-        ...(res.simulated === true ? { simulated: true } : {}),
-        ...(typeof res.mode === 'string' ? { mode: res.mode } : {}),
-      };
+      return normalizeConnectToolsDiscoveryPayload(res);
     },
     async getObservedSchemas(slug) {
       const res = await client.getObservedSchemas(slug);

@@ -159,15 +159,31 @@ export interface StudioCopilotDraftResponse {
   diff: CopilotFlowDiff;
   usedTools: string[];
 }
+export interface StudioConnectToolsDiscoveryMeta {
+  mode?: 'live' | 'demo' | 'catalog' | string;
+  runtimeMode?: 'live' | 'demo' | 'catalog' | string;
+  runtime_mode?: 'live' | 'demo' | 'catalog' | string;
+  demoMode?: boolean;
+  demo_mode?: boolean;
+  simulated?: boolean;
+  [key: string]: unknown;
+}
 export interface StudioConnectToolsDiscovery {
   liveAvailable: boolean;
+  available?: boolean;
+  live_available?: boolean;
   tools: PinnedConnectToolDescriptor[];
   skippedCount: number;
   truncated: boolean;
   reason?: string;
   demoMode?: boolean;
+  demo_mode?: boolean;
   simulated?: boolean;
+  runtimeMode?: 'live' | 'demo' | 'catalog' | string;
+  runtime_mode?: 'live' | 'demo' | 'catalog' | string;
   mode?: 'live' | 'demo' | 'catalog' | string;
+  _meta?: StudioConnectToolsDiscoveryMeta;
+  meta?: StudioConnectToolsDiscoveryMeta;
 }
 export interface StudioObservedNodeMetadata {
   type: string;
