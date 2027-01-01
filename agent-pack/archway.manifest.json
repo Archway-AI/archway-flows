@@ -1,5 +1,5 @@
 {
-  "schema": "archway.agent_pack.v1",
+  "schema": "archway.agent-pack.v1",
   "package": "@archwayai/flows-cli",
   "package_version": "0.1.0",
   "config_schema": "archway.flows.config.v1",
