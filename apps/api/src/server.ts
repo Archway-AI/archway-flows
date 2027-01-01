@@ -140,6 +140,7 @@ await assertPostgresVersionSupported(pool);
 await assertNonPrivilegedRuntimeRole(pool);
 if (callbackEncryptionKeyring) await assertEncKvWebhookSecretRefSupported(pool);
 const allowLoopbackConnectBindings = process.env.ARCHWAY_FLOWS_ALLOW_LOOPBACK_CONNECT_BINDINGS === '1';
+const allowEnvVendorSecrets = process.env.ARCHWAY_FLOWS_ALLOW_ENV_VENDOR_SECRETS === '1';
 const bridgeUrl = process.env.ARCHWAY_FLOWS_BRIDGE_URL;
 const bridgeSecret = process.env.ARCHWAY_FLOWS_BRIDGE_SECRET || internalSecret;
 const resolveWebhookSecret = (ref: string): string | null => {
@@ -171,6 +172,7 @@ const app = createApp({
   pool,
   rateLimiters: createIngressOnlyRateLimiters(ingressRateLimiter),
   ...(allowLoopbackConnectBindings ? { allowLoopbackConnectBindings: true } : {}),
+  ...(allowEnvVendorSecrets ? { allowEnvVendorSecrets: true } : {}),
   ...(blobStore ? { blobStore } : {}),
   ...(blobDir ? { blobDir } : {}),
   quotaCeiling,

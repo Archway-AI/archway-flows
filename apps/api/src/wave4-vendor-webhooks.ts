@@ -7,7 +7,7 @@ import { SLUG_RE, VENDOR_WEBHOOKS_NAMESPACE, VENDOR_WEBHOOK_LEASES_NAMESPACE, is
 
 export const VENDOR_WEBHOOK_VENDORS = ['stripe', 'github', 'linear', 'zendesk', 'shopify'] as const;
 export type VendorWebhookVendor = (typeof VENDOR_WEBHOOK_VENDORS)[number];
-export const SHOPIFY_ADMIN_API_VERSION = '2025-10';
+export const SHOPIFY_ADMIN_API_VERSION = '2026-10';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_VENDOR_RESPONSE_BYTES = 64 * 1024;

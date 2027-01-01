@@ -27,6 +27,7 @@ const MAX_ERROR_CHARS = 200;
 
 export interface ConnectBindingValidationOptions {
   readonly allowLoopbackConnectBindings?: boolean;
+  readonly allowEnvVendorSecrets?: boolean;
 }
 
 export interface StoredConnectBinding {
@@ -86,7 +87,7 @@ function isAllowedBindingCredentialRef(
   if (credentialRef.startsWith(connectPrefix) && isValidConnectSecretKey(credentialRef.slice(connectPrefix.length))) {
     return true;
   }
-  return options.allowLoopbackConnectBindings === true && VENDOR_CREDENTIAL_ENV_REF_RE.test(credentialRef);
+  return options.allowEnvVendorSecrets === true && VENDOR_CREDENTIAL_ENV_REF_RE.test(credentialRef);
 }
 
 export function parseConnectBindingInput(
@@ -363,6 +364,7 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
     if (!CONNECT_PROFILE_SLUG_RE.test(profileSlug)) return c.json({ ok: false, error: 'invalid_profile_slug' }, 400);
     const parsed = parseConnectBindingInput(profileSlug, await readJsonObject(c.req.raw), {
       ...(ctx.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
+      ...(ctx.allowEnvVendorSecrets === true ? { allowEnvVendorSecrets: true } : {}),
     });
     if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, parsed.error === 'raw_secrets_forbidden' ? 422 : 400);
     const outcome = await withOrgTx(ctx.pool, identity.orgId, async (client) => {

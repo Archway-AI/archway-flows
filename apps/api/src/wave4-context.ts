@@ -137,6 +137,7 @@ export interface Wave4Context {
   readonly internalAuthSecrets: readonly string[];
   readonly blobDir: string | null;
   readonly allowLoopbackConnectBindings?: boolean;
+  readonly allowEnvVendorSecrets?: boolean;
   readonly dnsLookup?: CallbackDnsLookup;
   readonly probeFetch?: typeof fetch;
   readonly nowSec: () => number;

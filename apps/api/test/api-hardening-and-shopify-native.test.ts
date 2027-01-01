@@ -280,7 +280,7 @@ test('OpenAPI spec and llms.txt match runtime query params and config apply cont
   assert.equal((await app.request('/v1/runs?flow=a&flowSlug=b', { headers: bearer('reader') })).status, 400);
 });
 
-test('Connect binding health probe treats 405 as reachable, rejects 400/404, and gates env vendor refs to allowLoopbackConnectBindings', async () => {
+test('Connect binding health probe treats 405 as reachable, rejects 400/404, and separates allowEnvVendorSecrets from allowLoopbackConnectBindings', async () => {
   const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
   const probeStatus = (status: number) =>
     probeConnectBindingHealth('https://mcp.partner-tools.com/mcp', {
@@ -320,7 +320,7 @@ test('Connect binding health probe treats 405 as reachable, rejects 400/404, and
     }),
     { ok: false, error: 'invalid_credential_ref' },
   );
-  assert.equal(
+  assert.deepEqual(
     parseConnectBindingInput(
       'store-primary',
       {
@@ -329,17 +329,80 @@ test('Connect binding health probe treats 405 as reachable, rejects 400/404, and
         credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
       },
       { allowLoopbackConnectBindings: true },
+    ),
+    { ok: false, error: 'invalid_credential_ref' },
+    'allowLoopbackConnectBindings alone must still reject env:ARCHWAY_FLOWS_VENDOR_* refs',
+  );
+  assert.deepEqual(
+    parseConnectBindingInput(
+      'store-primary',
+      {
+        url: 'https://mcp.partner-tools.com/mcp',
+        authKind: 'header_ref',
+        credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
+      },
+      { allowLoopbackConnectBindings: true },
+    ),
+    { ok: false, error: 'invalid_credential_ref' },
+  );
+  assert.equal(
+    parseConnectBindingInput(
+      'store-primary',
+      {
+        url: 'http://commerce-mcp:4105/api/mcp',
+        authKind: 'header_ref',
+        credentialRef: 'connect:store-primary/shopify_admin',
+      },
+      { allowLoopbackConnectBindings: true },
+    ).ok,
+    true,
+    'allowLoopbackConnectBindings permits Compose Connect URLs with connect:* refs without enabling env:* secrets',
+  );
+  assert.equal(
+    parseConnectBindingInput(
+      'store-primary',
+      {
+        url: 'https://mcp.partner-tools.com/mcp',
+        authKind: 'header_ref',
+        credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
+      },
+      { allowEnvVendorSecrets: true },
     ).ok,
     true,
   );
-  assert.deepEqual(
-    parseConnectBindingInput('store-primary', {
-      url: 'https://mcp.partner-tools.com/mcp',
-      authKind: 'header_ref',
-      credentialRef: 'env:PATH',
-    }),
-    { ok: false, error: 'invalid_credential_ref' },
+  assert.equal(
+    parseConnectBindingInput(
+      'store-primary',
+      {
+        url: 'http://commerce-mcp:4105/api/mcp',
+        authKind: 'header_ref',
+        credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_TOKEN',
+      },
+      { allowLoopbackConnectBindings: true, allowEnvVendorSecrets: true },
+    ).ok,
+    true,
   );
+  for (const blockedRef of [
+    'env:DATABASE_URL',
+    'env:PATH',
+    'env:ARCHWAY_FLOWS_WH_SHOPIFY',
+    'env:SHOPIFY_TOKEN',
+    'env:ARCHWAY_FLOWS_VENDOR_lowercase',
+  ]) {
+    assert.deepEqual(
+      parseConnectBindingInput(
+        'store-primary',
+        {
+          url: 'https://mcp.partner-tools.com/mcp',
+          authKind: 'header_ref',
+          credentialRef: blockedRef,
+        },
+        { allowEnvVendorSecrets: true },
+      ),
+      { ok: false, error: 'invalid_credential_ref' },
+      `${blockedRef} must be rejected even when allowEnvVendorSecrets is true`,
+    );
+  }
 
   let nextCode = 200;
   const server = createServer((_req, res) => {
@@ -373,7 +436,7 @@ test('direct Shopify webhooks preserve shopDomain, apiVersion, and triggeredAt h
       'x-shopify-topic': 'orders/create',
       'x-shopify-webhook-id': 'sh_wh_5511',
       'x-shopify-shop-domain': 'acme-store.myshopify.com',
-      'x-shopify-api-version': '2025-10',
+      'x-shopify-api-version': '2026-10',
       'x-shopify-triggered-at': '2026-04-01T12:34:56.789Z',
     }),
     secret,
@@ -384,7 +447,7 @@ test('direct Shopify webhooks preserve shopDomain, apiVersion, and triggeredAt h
   assert.equal(verified.ok, true);
   if (verified.ok && verified.kind === 'event') {
     assert.equal(verified.shopDomain, 'acme-store.myshopify.com');
-    assert.equal(verified.apiVersion, '2025-10');
+    assert.equal(verified.apiVersion, '2026-10');
     assert.equal(verified.triggeredAt, '2026-04-01T12:34:56.789Z');
   }
 });
@@ -430,7 +493,7 @@ test('Shopify payload normalizer enriches commerce recipe fields and inventory_l
 });
 
 test('Shopify vendor webhook adapter creates, lists, recovers existing subscriptions, deletes, and pins *.myshopify.com', async () => {
-  assert.equal(SHOPIFY_ADMIN_API_VERSION, '2025-10');
+  assert.equal(SHOPIFY_ADMIN_API_VERSION, '2026-10');
   assert.ok(VENDOR_WEBHOOK_VENDORS.includes('shopify'));
   assert.equal(toShopifyGraphqlTopic('orders/create'), 'ORDERS_CREATE');
   assert.equal(toShopifyGraphqlTopic('inventory_levels/update'), 'INVENTORY_LEVELS_UPDATE');
@@ -785,11 +848,29 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
     fetchImpl: (async () => { throw new Error('must not send bearer token over plaintext non-loopback HTTP'); }) as unknown as typeof fetch,
   });
 
+  const loopbackOnlyApp = createApp({
+    pool,
+    rateLimiters: createIngressOnlyRateLimiters(new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 })),
+    controlPlaneRateLimiter: new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 }),
+    allowLoopbackConnectBindings: true,
+    authResolver: createStaticTokenAuthResolver({
+      [tokEditor]: { orgId, actorId: 'editor_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: currentInternal,
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
   const app = createApp({
     pool,
     rateLimiters: createIngressOnlyRateLimiters(new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 })),
     controlPlaneRateLimiter: new TenantRateLimiter({ capacity: 1000, refillPerSec: 1000 }),
     allowLoopbackConnectBindings: true,
+    allowEnvVendorSecrets: true,
     authResolver: createStaticTokenAuthResolver({
       [tokAdmin]: { orgId, actorId: 'admin_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
       [tokEditor]: { orgId, actorId: 'editor_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
@@ -859,6 +940,18 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal((await signedInternalOrg('POST', `/internal/triggers/poll/${orgId}/missing-poll`, { flowId: 'f1', flowVersionId: 'v1', expectedRevision: 0, items: [] }, previousInternal)).status, 404);
   assert.equal((await signedInternalOrg('POST', `/internal/triggers/poll/${orgId}/missing-poll/cursor`, { flowId: 'f1', flowVersionId: 'v1' }, unknownInternal)).status, 401);
 
+  const putEnvRejected = await loopbackOnlyApp.request('/v1/connect/bindings/shopify-env', {
+    method: 'PUT',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({
+      url: 'http://commerce-mcp:4105/api/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'env:ARCHWAY_FLOWS_VENDOR_SHOPIFY_MAIN',
+    }),
+  });
+  assert.equal(putEnvRejected.status, 400);
+  assert.deepEqual(await putEnvRejected.json(), { ok: false, error: 'invalid_credential_ref' });
+
   const putEnvBinding = await app.request('/v1/connect/bindings/shopify-env', {
     method: 'PUT',
     headers: bearer(tokEditor),
@@ -870,7 +963,19 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   });
   assert.equal(putEnvBinding.status, 201);
 
-  const putBrokerBinding = await app.request('/v1/connect/bindings/broker-profile', {
+  const putDatabaseUrlRejected = await app.request('/v1/connect/bindings/shopify-bad-env', {
+    method: 'PUT',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({
+      url: 'http://commerce-mcp:4105/api/mcp',
+      authKind: 'header_ref',
+      credentialRef: 'env:DATABASE_URL',
+    }),
+  });
+  assert.equal(putDatabaseUrlRejected.status, 400);
+  assert.deepEqual(await putDatabaseUrlRejected.json(), { ok: false, error: 'invalid_credential_ref' });
+
+  const putBrokerBinding = await loopbackOnlyApp.request('/v1/connect/bindings/broker-profile', {
     method: 'PUT',
     headers: bearer(tokEditor),
     body: JSON.stringify({
@@ -1007,7 +1112,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
       'x-shopify-topic': 'orders/create',
       'x-shopify-webhook-id': `sh_direct_${suffix}`,
       'x-shopify-shop-domain': shopDomain,
-      'x-shopify-api-version': '2025-10',
+      'x-shopify-api-version': '2026-10',
       'x-shopify-triggered-at': '2026-04-01T15:00:00Z',
     },
     body: rawOrder,
@@ -1015,7 +1120,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(directRes.status, 202);
   const directStarted = startedRuns[startedRuns.length - 1]!;
   assert.equal(directStarted.event.shopDomain, shopDomain);
-  assert.equal(directStarted.event.apiVersion, '2025-10');
+  assert.equal(directStarted.event.apiVersion, '2026-10');
   assert.equal(directStarted.event.triggeredAt, '2026-04-01T15:00:00Z');
 
   const withSchedule = buildFlowsConfigEnvelope({

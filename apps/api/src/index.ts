@@ -447,6 +447,7 @@ export interface ApiDependencies {
   readonly controlPlaneRateLimiter?: TenantRateLimiter;
   readonly rateLimiters?: Partial<Record<RateLimitClass, TenantRateLimiter>>;
   readonly allowLoopbackConnectBindings?: boolean;
+  readonly allowEnvVendorSecrets?: boolean;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
@@ -3647,6 +3648,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     internalAuthSecrets,
     blobDir: deps.blobDir?.trim() || null,
     ...(deps.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
+    ...(deps.allowEnvVendorSecrets === true ? { allowEnvVendorSecrets: true } : {}),
     ...(deps.callbackDnsLookup ? { dnsLookup: deps.callbackDnsLookup } : {}),
     ...(deps.connectProbeFetch ? { probeFetch: deps.connectProbeFetch } : {}),
     nowSec: recipeNowSec,
