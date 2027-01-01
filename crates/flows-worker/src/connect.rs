@@ -13,8 +13,8 @@ use reqwest::header::HeaderValue;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, PaginatedRequestParams,
-        ProtocolVersion, RequestMetaObject,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, MetaObject,
+        PaginatedRequestParams, ProtocolVersion, RequestMetaObject,
     },
     service::{ClientCacheConfig, RunningService, ServiceError},
     transport::{
@@ -66,6 +66,14 @@ pub struct ConnectToolDiscovery {
     pub tools: Vec<DiscoveredConnectTool>,
     pub skipped_count: usize,
     pub truncated: bool,
+    #[serde(default, rename = "demoMode")]
+    pub demo_mode: bool,
+    #[serde(
+        default,
+        rename = "runtimeMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_mode: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -509,6 +517,10 @@ impl ConnectClient {
             let mut cursor: Option<String> = None;
             let mut seen_cursors: HashSet<String> = HashSet::new();
             let mut transport_retry = false;
+            let mut runtime_mode = DiscoveryRuntimeMode::Unspecified;
+            if let Some(peer_info) = client.peer_info() {
+                runtime_mode.observe_meta(peer_info.meta.as_ref());
+            }
 
             for page_idx in 0..MAX_DISCOVERY_PAGES {
                 let params = cursor.as_ref().map(|c| {
@@ -541,6 +553,10 @@ impl ConnectClient {
                         return Err(ConnectError::Timeout);
                     }
                 };
+                runtime_mode.observe_meta(page.meta.as_ref());
+                for tool in &page.tools {
+                    runtime_mode.observe_meta(tool.meta.as_ref());
+                }
                 for tool in page.tools {
                     let name = tool.name.as_ref();
                     if name.is_empty()
@@ -652,10 +668,22 @@ impl ConnectClient {
             if transport_retry {
                 continue;
             }
+            let demo_mode = runtime_mode.demo_mode();
+            let runtime_mode = runtime_mode.runtime_mode();
+            if demo_mode {
+                tracing::warn!(
+                    org_id = %org_id,
+                    profile = %connect_profile_slug,
+                    demo_mode = true,
+                    "connect tool discovery returned demo/simulated runtime metadata"
+                );
+            }
             return Ok(ConnectToolDiscovery {
                 tools: discovered,
                 skipped_count,
                 truncated,
+                demo_mode,
+                runtime_mode,
             });
         }
     }
@@ -997,6 +1025,60 @@ impl PreparedCall {
         }
         result
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum DiscoveryRuntimeMode {
+    #[default]
+    Unspecified,
+    Live,
+    Demo,
+}
+
+impl DiscoveryRuntimeMode {
+    fn observe_meta(&mut self, meta: Option<&MetaObject>) {
+        let Some(meta) = meta else {
+            return;
+        };
+        if is_demo_meta(meta) {
+            *self = Self::Demo;
+            return;
+        }
+        if *self == Self::Unspecified && is_explicit_live_meta(meta) {
+            *self = Self::Live;
+        }
+    }
+
+    fn demo_mode(self) -> bool {
+        matches!(self, Self::Demo)
+    }
+
+    fn runtime_mode(self) -> Option<String> {
+        match self {
+            Self::Demo => Some("demo".to_owned()),
+            Self::Live => Some("live".to_owned()),
+            Self::Unspecified => None,
+        }
+    }
+}
+
+fn meta_str_eq_ignore_ascii_case(meta: &MetaObject, key: &str, expected: &str) -> bool {
+    meta.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+}
+
+fn is_demo_meta(meta: &MetaObject) -> bool {
+    meta.get("demoMode").and_then(Value::as_bool) == Some(true)
+        || meta.get("demo_mode").and_then(Value::as_bool) == Some(true)
+        || meta.get("simulated").and_then(Value::as_bool) == Some(true)
+        || meta_str_eq_ignore_ascii_case(meta, "mode", "demo")
+        || meta_str_eq_ignore_ascii_case(meta, "runtimeMode", "demo")
+}
+
+fn is_explicit_live_meta(meta: &MetaObject) -> bool {
+    meta_str_eq_ignore_ascii_case(meta, "mode", "live")
+        || meta_str_eq_ignore_ascii_case(meta, "runtimeMode", "live")
 }
 
 fn is_simulated_result(result: &CallToolResult) -> bool {

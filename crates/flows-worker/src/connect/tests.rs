@@ -28,6 +28,8 @@ struct Log {
     sessions: BTreeMap<String, (String, String)>,
     listings: usize,
     tools: Option<Vec<Value>>,
+    list_meta: Option<Value>,
+    initialize_meta: Option<Value>,
     fail_next: Option<&'static str>,
     rpc_error: bool,
     tool_result: Option<Value>,
@@ -93,17 +95,25 @@ async fn rpc(
             let id = format!("session-{}", log.sessions.len());
             log.sessions.insert(id.clone(), route);
             session_id = server.stateful.then_some(id);
-            json!({
+            let mut init = json!({
                 "protocolVersion": request["params"]["protocolVersion"],
                 "serverInfo":{"name":"echo","version":"1.0.0"},
                 "capabilities":{"tools":{}}
-            })
+            });
+            if let Some(meta) = log.initialize_meta.clone() {
+                init["_meta"] = meta;
+            }
+            init
         }
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             log.listings += 1;
             let tools = log.tools.clone().unwrap_or_else(|| vec![echo_tool()]);
-            json!({"tools":tools, "ttlMs":60000})
+            let mut res = json!({"tools":tools, "ttlMs":60000});
+            if let Some(meta) = log.list_meta.clone() {
+                res["_meta"] = meta;
+            }
+            res
         }
         "tools/call" if request["params"]["name"] == "echo" => {
             log.calls += 1;
@@ -204,6 +214,18 @@ impl MockConnect {
 
     pub fn set_tool_result(&self, result: Option<Value>) {
         self.log.lock().unwrap().tool_result = result;
+    }
+
+    pub fn set_list_meta(&self, meta: Option<Value>) {
+        self.log.lock().unwrap().list_meta = meta;
+    }
+
+    pub fn set_initialize_meta(&self, meta: Option<Value>) {
+        self.log.lock().unwrap().initialize_meta = meta;
+    }
+
+    pub fn set_tools(&self, tools: Option<Vec<Value>>) {
+        self.log.lock().unwrap().tools = tools;
     }
 }
 
@@ -1117,4 +1139,100 @@ async fn invoke_with_meta_propagates_simulated_flag_over_mcp_wire_without_mutati
         .unwrap();
     assert!(!live_out.simulated);
     assert_eq!(live_out.value, expected);
+}
+
+#[tokio::test]
+async fn list_tools_propagates_demo_and_live_runtime_mode_metadata() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // 1. Combined demo metadata on tools/list sets demo_mode = true and runtime_mode = Some("demo").
+    mock.set_list_meta(Some(json!({
+        "mode": "demo",
+        "demoMode": true,
+        "simulated": true
+    })));
+    let demo = client.list_tools("org", "primary").await.unwrap();
+    assert!(demo.demo_mode);
+    assert_eq!(demo.runtime_mode.as_deref(), Some("demo"));
+    let demo_json = serde_json::to_value(&demo).unwrap();
+    assert_eq!(demo_json["demoMode"], json!(true));
+    assert_eq!(demo_json["runtimeMode"], json!("demo"));
+
+    // 2. Explicit live metadata on tools/list sets demo_mode = false and runtime_mode = Some("live").
+    mock.set_list_meta(Some(json!({
+        "mode": "live",
+        "demoMode": false
+    })));
+    let live = client.list_tools("org", "primary").await.unwrap();
+    assert!(!live.demo_mode);
+    assert_eq!(live.runtime_mode.as_deref(), Some("live"));
+    let live_json = serde_json::to_value(&live).unwrap();
+    assert_eq!(live_json["demoMode"], json!(false));
+    assert_eq!(live_json["runtimeMode"], json!("live"));
+
+    // 3. Individual demo signals and contradictory live+demo metadata all resolve fail-closed to demo.
+    for (label, meta) in [
+        ("demoMode_only", json!({"demoMode": true})),
+        ("mode_demo_only", json!({"mode": "demo"})),
+        ("simulated_only", json!({"simulated": true})),
+        (
+            "contradictory_live_and_demo",
+            json!({"mode": "live", "demoMode": true}),
+        ),
+    ] {
+        mock.set_list_meta(Some(meta));
+        let discovered = client.list_tools("org", "primary").await.unwrap();
+        assert!(discovered.demo_mode, "{label}");
+        assert_eq!(discovered.runtime_mode.as_deref(), Some("demo"), "{label}");
+    }
+
+    // 4. Absent or non-explicit metadata resolves to demo_mode = false and runtime_mode = None.
+    for (label, meta) in [
+        ("no_meta", None),
+        ("demoMode_false_only", Some(json!({"demoMode": false}))),
+    ] {
+        mock.set_list_meta(meta);
+        let unspecified = client.list_tools("org", "primary").await.unwrap();
+        assert!(!unspecified.demo_mode, "{label}");
+        assert_eq!(unspecified.runtime_mode, None, "{label}");
+        let serialized = serde_json::to_value(&unspecified).unwrap();
+        assert_eq!(serialized["demoMode"], json!(false), "{label}");
+        assert!(serialized.get("runtimeMode").is_none(), "{label}");
+    }
+
+    // 5. Legacy ConnectToolDiscovery JSON without demoMode/runtimeMode still deserializes cleanly.
+    let legacy: ConnectToolDiscovery = serde_json::from_value(json!({
+        "tools": [],
+        "skippedCount": 0,
+        "truncated": false
+    }))
+    .unwrap();
+    assert!(!legacy.demo_mode);
+    assert_eq!(legacy.runtime_mode, None);
+
+    // 6. Tool-level _meta demo markers override absent or live list-level _meta.
+    let mut demo_tool = echo_tool();
+    demo_tool["_meta"] = json!({"demoMode": true});
+    mock.set_tools(Some(vec![demo_tool]));
+    mock.set_list_meta(Some(json!({"mode": "live", "demoMode": false})));
+    let tool_meta_demo = client.list_tools("org", "primary").await.unwrap();
+    assert!(tool_meta_demo.demo_mode);
+    assert_eq!(tool_meta_demo.runtime_mode.as_deref(), Some("demo"));
+
+    let mut simulated_tool = echo_tool();
+    simulated_tool["_meta"] = json!({"simulated": true});
+    mock.set_tools(Some(vec![simulated_tool]));
+    mock.set_list_meta(None);
+    let tool_meta_simulated = client.list_tools("org", "primary").await.unwrap();
+    assert!(tool_meta_simulated.demo_mode);
+    assert_eq!(tool_meta_simulated.runtime_mode.as_deref(), Some("demo"));
+
+    // 7. Initialize-level _meta demo markers also surface during discovery.
+    let init_mock = MockConnect::start("org", "primary", "dev").await;
+    init_mock.set_initialize_meta(Some(json!({"mode": "demo"})));
+    let init_client = ConnectClient::new(&init_mock.endpoint.url, "dev");
+    let init_demo = init_client.list_tools("org", "primary").await.unwrap();
+    assert!(init_demo.demo_mode);
+    assert_eq!(init_demo.runtime_mode.as_deref(), Some("demo"));
 }
