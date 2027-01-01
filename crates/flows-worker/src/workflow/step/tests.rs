@@ -730,6 +730,7 @@ fn multi_action_compensation_is_bounded_and_collects_receipts_in_sorted_action_o
             action_id: format!("act_{index:02}"),
             warrant_id: format!("war_{index:02}"),
             payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            claims: None,
         })
         .collect::<Vec<_>>();
     let expected = (0..32)
@@ -828,6 +829,7 @@ fn a_governed_write_that_commits_then_fails_externalization_keeps_its_completed_
         output: Value::Null,
         action_id: "act_1".into(),
         receipt_id: "rcpt_1".into(),
+        simulated: false,
     };
     let externalization_failed = || surfaced(committed.committed_failure("BYTE_LIMIT_EXCEEDED"));
     for strategy in ["continue", "route"] {
@@ -1019,4 +1021,149 @@ fn merging_thousands_of_compensation_records_seals_into_bounded_evidence_with_an
             "{malformed}"
         );
     }
+}
+
+#[test]
+fn connect_tool_error_preserves_safe_and_redacted_details_while_keeping_code() {
+    use temporalio_common::error::ApplicationFailure;
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+
+    for (message, expected_detail) in [
+        ("CONNECT_TOOL_ERROR", None),
+        (
+            "PROVIDER_UNCONFIGURED: Slack token not set",
+            Some("PROVIDER_UNCONFIGURED: Slack token not set"),
+        ),
+        ("PROVIDER_UNCONFIGURED", Some("PROVIDER_UNCONFIGURED")),
+        (
+            "connect tool error (redacted)",
+            Some("connect tool error (redacted)"),
+        ),
+    ] {
+        let err = surfaced(
+            ApplicationFailure::builder(message)
+                .type_name("CONNECT_TOOL_ERROR".to_owned())
+                .build()
+                .into(),
+        );
+        let mut step = Step::new(&input, "slack_post", WorkflowCancellationToken::new());
+        assert_eq!(
+            step.decode_activity_error(&err, false, false, || true),
+            "CONNECT_TOOL_ERROR"
+        );
+        assert_eq!(step.error_detail.as_deref(), expected_detail, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn ungoverned_connect_tool_propagates_simulated_meta_into_step_record_without_mutating_value()
+{
+    use crate::{
+        activities::WorkerServices,
+        connect::{ConnectClient, tests::MockConnect},
+        control_plane::ControlPlaneClient,
+        shadow::ShadowContext,
+    };
+
+    assert_eq!(
+        CONNECT_SIMULATED_META_V1_PATCH,
+        "flows-connect-simulated-meta-v1"
+    );
+
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org_01", "flow_slug": "demo-flow", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+    let server = MockConnect::start("org_01", "primary", "dev").await;
+    let connect = ConnectClient::new(&server.endpoint.url, &server.endpoint.bearer);
+    let activities = FlowActivities::new(
+        &WorkerServices::default(),
+        connect,
+        None,
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+
+    // 1. Ungoverned connect_tool returning `_meta: { simulated: true, mode: "demo" }`
+    // preserves untouched `value` AND sets `body["simulated"] = true` in Step::record.
+    let expected = json!({"orderId": "ord_42", "status": "refunded"});
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let demo_out = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"orderId": "ord_42"}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(SideEffects::None),
+                flow_slug: Some("demo-flow".into()),
+                run_id: Some("r1".into()),
+                step_id: Some("lookup_order".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(demo_out.simulated);
+    assert_eq!(demo_out.value, expected);
+    assert!(demo_out.value.get("_meta").is_none());
+    assert!(demo_out.value.get("simulated").is_none());
+
+    let mut demo_step = Step::new(&input, "lookup_order", WorkflowCancellationToken::new());
+    demo_step.set_simulated(demo_out.simulated);
+    let demo_body = demo_step
+        .build_record_body("succeeded", "running", &demo_out.value, None, || true)
+        .unwrap();
+    assert_eq!(demo_body["simulated"], json!(true));
+    assert_eq!(demo_body["output_json"], expected);
+
+    // 2. Live ungoverned connect_tool call does NOT set `simulated: true` in Step::record.
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected
+    })));
+    let live_out = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"orderId": "ord_42"}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(SideEffects::None),
+                flow_slug: Some("demo-flow".into()),
+                run_id: Some("r1".into()),
+                step_id: Some("lookup_order_live".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!live_out.simulated);
+    assert_eq!(live_out.value, expected);
+
+    let mut live_step = Step::new(
+        &input,
+        "lookup_order_live",
+        WorkflowCancellationToken::new(),
+    );
+    live_step.set_simulated(live_out.simulated);
+    let live_body = live_step
+        .build_record_body("succeeded", "running", &live_out.value, None, || true)
+        .unwrap();
+    assert!(live_body.get("simulated").is_none());
+    assert_eq!(live_body["output_json"], expected);
 }

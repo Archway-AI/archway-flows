@@ -38,6 +38,7 @@ struct Tool {
     read_only_override: Option<bool>,
     input_schema_override: Option<Value>,
     next_output: Option<Value>,
+    next_meta: Option<Value>,
     fail_after_send: bool,
     pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     delay: Duration,
@@ -170,6 +171,14 @@ impl Connect {
             .get_mut(tool)
             .unwrap()
             .next_output = Some(output);
+    }
+
+    #[allow(dead_code)]
+    pub fn reply_once_with_meta(&self, tool: &str, output: Value, meta: Value) {
+        let mut catalog = self.catalog.lock().unwrap();
+        let entry = catalog.get_mut(tool).unwrap();
+        entry.next_output = Some(output);
+        entry.next_meta = Some(meta);
     }
 
     pub fn fail_after_send(&self, tool: &str, enabled: bool) {
@@ -309,7 +318,8 @@ async fn rpc(
             }
             pause = tool.pause.take();
             delay = tool.delay;
-            if let Some(output) = tool.next_output.take() {
+            let meta = tool.next_meta.take();
+            let mut call_result = if let Some(output) = tool.next_output.take() {
                 json!({"content":[], "structuredContent":output})
             } else {
                 match name {
@@ -322,7 +332,11 @@ async fn rpc(
                     }
                     _ => json!({"content":[{"type":"text","text":"Sent"}]}),
                 }
+            };
+            if let Some(meta) = meta {
+                call_result["_meta"] = meta;
             }
+            call_result
         }
         _ => {
             return Json(json!({

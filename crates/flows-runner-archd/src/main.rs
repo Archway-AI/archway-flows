@@ -1,4 +1,4 @@
-use flows_runner_archd::sandbox::{IsolationReport, probe_linux_isolation};
+use flows_runner_archd::sandbox::check_isolation;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -6,13 +6,7 @@ fn main() -> ExitCode {
     let arg = args.next();
     match (arg.as_deref().and_then(|s| s.to_str()), args.next()) {
         (Some("--check-isolation"), None) => {
-            let report = probe_linux_isolation().unwrap_or_else(|err| {
-                let details = match err {
-                    flows_runner_archd::CliError::IsolationUnavailable { details } => details,
-                    _ => err.to_string(),
-                };
-                IsolationReport::unavailable(details)
-            });
+            let report = check_isolation();
             println!("{}", serde_json::json!(report));
             if report.enforced {
                 ExitCode::SUCCESS
@@ -22,7 +16,7 @@ fn main() -> ExitCode {
         }
         (Some("--help" | "-h"), None) => {
             println!(
-                "Usage: flows-runner-archd --check-isolation\nProbe Linux sandbox enforcement and print a JSON report."
+                "Usage: flows-runner-archd --check-isolation\nProbe Linux sandbox enforcement and print a JSON report.\nTo run the Temporal CLI runner worker daemon, use `flows-runner serve`."
             );
             ExitCode::SUCCESS
         }

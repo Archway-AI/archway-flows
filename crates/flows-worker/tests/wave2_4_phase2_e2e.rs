@@ -393,6 +393,55 @@ async fn code(s: &Suite, blobs: &dyn BlobStore, base_config: &WorkerConfig) -> R
     s.start(ORG, "routed", spin(true), json!({})).await?;
     assert_eq!(s.success("routed").await?, "SANDBOX_OUT_OF_FUEL");
 
+    let js_ergonomics = flow(vec![json!({
+        "id": "erg",
+        "type": "code",
+        "language": "javascript",
+        "code": "console.log('sku', input.sku); return { sku: input.sku, dropped: undefined, at: new Date(0), b64: btoa('ok'), q: new URLSearchParams('a=1&b=2').get('b') };",
+        "input": {"$expr": "trigger"}
+    })]);
+    s.start(ORG, "js-erg", js_ergonomics, json!({"sku": "ABC"}))
+        .await?;
+    assert_eq!(
+        s.success("js-erg").await?,
+        json!({"sku": "ABC", "at": "1970-01-01T00:00:00.000Z", "b64": "b2s=", "q": "2"})
+    );
+
+    let js_throw = flow(vec![json!({
+        "id": "boom",
+        "type": "code",
+        "language": "javascript",
+        "code": "const k = ['sk', 'proj', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('-'); throw new TypeError('missing sku ' + k);",
+        "input": {}
+    })]);
+    s.start(ORG, "js-throw", js_throw, json!({})).await?;
+    let throw_handle = s.worker.client.get_workflow_handle::<FlowRun>("js-throw");
+    let throw_err = timeout(DEADLINE, throw_handle.get_result(Default::default())).await?;
+    assert!(throw_err.is_err());
+    let throw_rec = s
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|r| r["run_id"] == "js-throw")
+        .unwrap()
+        .clone();
+    let throw_summary = throw_rec["error_summary"].as_str().unwrap();
+    assert!(
+        throw_summary.starts_with("SANDBOX_TRAP: TypeError: missing sku"),
+        "{throw_summary}"
+    );
+    assert!(!throw_summary.contains("sk-proj-"), "{throw_summary}");
+
+    let stop_msg_flow = flow(vec![json!({
+        "id": "halt",
+        "type": "stop_and_error",
+        "message": "Order rejected by rule"
+    })]);
+    s.start(ORG, "stop-msg", stop_msg_flow, json!({})).await?;
+    s.failed("stop-msg", "STOP_AND_ERROR: Order rejected by rule")
+        .await?;
+
     let large = json!({"data":"a".repeat(70_000)});
     let identity = json!({"id":"large","type":"code","transformSpec":TransformSpec::Identity,"input":{"$expr":"trigger"}});
     s.start(ORG, "large", flow(vec![identity]), large.clone())
@@ -408,6 +457,9 @@ async fn code(s: &Suite, blobs: &dyn BlobStore, base_config: &WorkerConfig) -> R
     let sole_limiter = TenantConcurrencyLimiter::new(1, 1);
     let mut cancel_cfg = base_config.clone();
     cancel_cfg.task_queue = "flows-cancel-test".into();
+    // Prove a worker configured without Action Ledger boots and runs non-warranted flows live.
+    cancel_cfg.ledger_url = String::new();
+    cancel_cfg.ledger_token = String::new();
     cancel_cfg.services.tenant_limiter = sole_limiter.clone();
     cancel_cfg.services.tenant_acquire_timeout = Duration::from_millis(100);
     let cancel_worker = start_worker_and_bridge(cancel_cfg).await?;
@@ -832,7 +884,7 @@ async fn strict_rate(s: &Suite, pin: &str) -> Result<()> {
                     && started.attempt > 1
                     && history.events().iter().any(|e| e.event_id == started.scheduled_event_id
                         && matches!(&e.attributes,Some(Attributes::ActivityTaskScheduledEventAttributes(a))
-                            if a.activity_type.as_ref().is_some_and(|t| t.name == "connect.invoke_tool"))) {
+                            if a.activity_type.as_ref().is_some_and(|t| t.name == "connect.invoke_tool_with_meta"))) {
                     retried = true;
                     assert_eq!(started.last_failure.as_ref().unwrap().message, "CONNECTOR_RATE_LIMITED");
                 }

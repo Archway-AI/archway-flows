@@ -1,4 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
+    pin::Pin,
+    task::Poll,
+};
 
 use crate::activities::{
     ExternalizeInput, ExternalizeRequest, FlowActivities, HydrateInput, LoopHttpKeyCheck,
@@ -19,15 +24,16 @@ use serde_json::{Value, json};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ChildWorkflowCancellationType, ChildWorkflowExecutionError, ChildWorkflowOptions,
-    LocalActivityOptions, ParentClosePolicy, SyncWorkflowContext, WorkflowCancellationToken,
-    WorkflowContext, WorkflowContextView, WorkflowIdReusePolicy, WorkflowResult,
-    WorkflowTermination,
+    LocalActivityOptions, ParentClosePolicy, SignalWorkflowOptions, SyncWorkflowContext,
+    WaitConditionOptions, WorkflowCancellationToken, WorkflowContext, WorkflowContextView,
+    WorkflowIdReusePolicy, WorkflowResult, WorkflowTermination,
 };
 
 use super::{
-    ConnectionsEventSignal, Execution, FlowRun, FlowRunInput, FlowRunV2, Graph,
-    LedgerDecisionSignal, Output, State, Step, StepResult,
+    ChildApprovalPendingSignal, ConnectionsEventSignal, Execution, FlowRun, FlowRunInput,
+    FlowRunV2, Graph, LedgerDecisionSignal, Output, State, Step, StepResult,
     actions::ActionIds,
+    approval::STANDALONE_CHILD_APPROVAL_V1_PATCH,
     data::json_size,
     definition_requires_v2_worker, evidenced_termination,
     graph::{is_terminal_error_code, terminal_error_code},
@@ -133,6 +139,86 @@ fn definition_has_non_idempotent_http(
         .get("nodes")
         .and_then(Value::as_array)
         .is_some_and(|nodes| value_has_non_idempotent_http_nodes(nodes, subflows, 0))
+}
+
+fn value_may_wait_for_approval(
+    nodes: &[Value],
+    subflows: &BTreeMap<String, Value>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for raw in nodes {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        if obj.get("runMode").and_then(Value::as_str) == Some("manual") {
+            return true;
+        }
+        match obj.get("type").and_then(Value::as_str) {
+            Some("approval") => return true,
+            Some("for_each") => {
+                if let Some(body) = obj.get("body") {
+                    if let Some(arr) = body.as_array()
+                        && value_may_wait_for_approval(arr, subflows, depth + 1)
+                    {
+                        return true;
+                    }
+                    if let Some(arr) = body.get("nodes").and_then(Value::as_array)
+                        && value_may_wait_for_approval(arr, subflows, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            Some("subflow") => {
+                if let Some(def_nodes) = obj
+                    .get("definition")
+                    .and_then(|d| d.get("nodes"))
+                    .and_then(Value::as_array)
+                    && value_may_wait_for_approval(def_nodes, subflows, depth + 1)
+                {
+                    return true;
+                }
+                if let Some((slug, version)) = resolve_strict_subflow_pin(obj)
+                    && let Some(ext_nodes) = subflows
+                        .get(&format!("{slug}:{version}"))
+                        .and_then(|d| d.get("nodes"))
+                        .and_then(Value::as_array)
+                    && value_may_wait_for_approval(ext_nodes, subflows, depth + 1)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn body_may_wait_for_approval(body: &Body, subflows: &BTreeMap<String, Value>) -> bool {
+    serde_json::to_value(&body.nodes)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .is_some_and(|nodes| value_may_wait_for_approval(&nodes, subflows, 0))
+}
+
+type BoxedChildResult<'a> = Pin<Box<dyn Future<Output = Result<Value, ChildFailure>> + 'a>>;
+
+async fn next_child_result(
+    pending: &mut Vec<(usize, BoxedChildResult<'_>)>,
+) -> (usize, Result<Value, ChildFailure>) {
+    std::future::poll_fn(|cx| {
+        for pos in 0..pending.len() {
+            if let Poll::Ready(res) = pending[pos].1.as_mut().poll(cx) {
+                let (idx, _) = pending.remove(pos);
+                return Poll::Ready((idx, res));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[derive(Default)]
@@ -542,6 +628,15 @@ impl FlowBatchChildV2 {
         self.0.state.receive_decision(signal);
     }
 
+    #[signal(name = "flows.child_approval_pending")]
+    pub fn child_approval_pending(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ChildApprovalPendingSignal,
+    ) {
+        self.0.state.register_child_approval(signal);
+    }
+
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
         run_batch_child(ctx).await
@@ -576,6 +671,15 @@ impl FlowBatchChild {
         signal: LedgerDecisionSignal,
     ) {
         self.state.receive_decision(signal);
+    }
+
+    #[signal(name = "flows.child_approval_pending")]
+    pub fn child_approval_pending(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ChildApprovalPendingSignal,
+    ) {
+        self.state.register_child_approval(signal);
     }
 
     #[run]
@@ -729,6 +833,7 @@ fn termination_after_mutations(
     code: &'static str,
     completed: &ActionIds,
     evidence: Option<FailureEvidence>,
+    detail: Option<String>,
     governed_terminal: impl Fn() -> bool,
 ) -> WorkflowTermination {
     let failure = after_completed_mutations(
@@ -736,21 +841,27 @@ fn termination_after_mutations(
         completed,
         governed_terminal,
     );
-    evidenced_termination(failure.code, failure.evidence.map(|evidence| *evidence))
+    evidenced_termination(
+        failure.code,
+        failure.evidence.map(|evidence| *evidence),
+        detail,
+    )
 }
 
 pub(super) fn child_termination<W: State>(
     ctx: &WorkflowContext<W>,
     code: &'static str,
 ) -> WorkflowTermination {
-    let (completed, evidence) = ctx.state(|s| {
+    let (completed, evidence, detail) = ctx.state(|s| {
         let flow = s.flow();
         (
             flow.completed_action_ids.clone(),
             flow.failure_evidence.clone(),
+            flow.error_detail.clone(),
         )
     });
-    termination_after_mutations(code, &completed, evidence, || {
+    let detail = detail.filter(|_| ctx.patched(super::step::ERROR_DETAIL_V1_PATCH));
+    termination_after_mutations(code, &completed, evidence, detail, || {
         ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
     })
 }
@@ -888,10 +999,21 @@ fn child_failure(
 ) -> ChildFailure {
     while let Some(failure) = cause {
         let message = failure.message.as_str();
+        let app_type = match &failure.failure_info {
+            Some(FailureInfo::ApplicationFailureInfo(app)) if !app.r#type.is_empty() => {
+                Some(app.r#type.as_str())
+            }
+            _ => None,
+        };
         let code = CHILD_VERBATIM
             .into_iter()
-            .find(|code| *code == message)
-            .or_else(|| terminal_error_code(message).filter(|_| governed_terminal()));
+            .find(|code| *code == message || app_type == Some(*code))
+            .or_else(|| {
+                app_type
+                    .and_then(terminal_error_code)
+                    .or_else(|| terminal_error_code(message))
+                    .filter(|_| governed_terminal())
+            });
         if let Some(code) = code {
             return ChildFailure::evidenced(
                 code,
@@ -989,6 +1111,205 @@ impl<W: State> Execution<'_, W> {
         Ok(value)
     }
 
+    async fn run_approval_forwarding_wave(
+        &self,
+        wave_specs: Vec<(String, BatchInput, ChildWorkflowOptions)>,
+        batch_uses_v2: bool,
+    ) -> Vec<Result<Value, ChildFailure>> {
+        enum StartedChildSlot<'a> {
+            Started {
+                pos: usize,
+                workflow_id: String,
+                run_id: String,
+                result_fut: BoxedChildResult<'a>,
+            },
+            StartFailed {
+                pos: usize,
+                workflow_id: String,
+            },
+        }
+        enum BatchWaveEvent {
+            ChildDone(usize, Result<Value, ChildFailure>),
+            DecisionReady,
+            Cancelled,
+        }
+
+        let wave_len = wave_specs.len();
+        let mut decision_cursor = self.ctx.state(|s| s.flow().child_decision_cursor());
+        for (workflow_id, _, _) in &wave_specs {
+            self.ctx
+                .state_mut(|s| s.flow_mut().register_batch_child(workflow_id.clone()));
+        }
+
+        let start_futs = wave_specs.into_iter().enumerate().map(
+            |(pos, (workflow_id, batch, opts))| async move {
+                if batch_uses_v2 {
+                    match self
+                        .ctx
+                        .start_child_workflow(FlowBatchChildV2::run, batch, opts)
+                        .await
+                    {
+                        Ok(child) => {
+                            let run_id = child.run_id.clone();
+                            let ctx = self.ctx;
+                            let result_fut: BoxedChildResult<'_> = Box::pin(async move {
+                                child.result().await.map_err(|error| {
+                                    child_error(error, || ctx.patched(GOVERNED_TERMINAL_V1_PATCH))
+                                })
+                            });
+                            StartedChildSlot::Started {
+                                pos,
+                                workflow_id,
+                                run_id,
+                                result_fut,
+                            }
+                        }
+                        Err(_) => StartedChildSlot::StartFailed { pos, workflow_id },
+                    }
+                } else {
+                    match self
+                        .ctx
+                        .start_child_workflow(FlowBatchChild::run, batch, opts)
+                        .await
+                    {
+                        Ok(child) => {
+                            let run_id = child.run_id.clone();
+                            let ctx = self.ctx;
+                            let result_fut: BoxedChildResult<'_> = Box::pin(async move {
+                                child.result().await.map_err(|error| {
+                                    child_error(error, || ctx.patched(GOVERNED_TERMINAL_V1_PATCH))
+                                })
+                            });
+                            StartedChildSlot::Started {
+                                pos,
+                                workflow_id,
+                                run_id,
+                                result_fut,
+                            }
+                        }
+                        Err(_) => StartedChildSlot::StartFailed { pos, workflow_id },
+                    }
+                }
+            },
+        );
+
+        let started = join_all(start_futs).await;
+        let mut slot_outputs: Vec<Option<Result<Value, ChildFailure>>> =
+            (0..wave_len).map(|_| None).collect();
+        let mut active_children: BTreeMap<usize, (String, String)> = BTreeMap::new();
+        let mut pending_results: Vec<(usize, BoxedChildResult<'_>)> = Vec::with_capacity(wave_len);
+
+        for slot in started {
+            match slot {
+                StartedChildSlot::Started {
+                    pos,
+                    workflow_id,
+                    run_id,
+                    result_fut,
+                } => {
+                    active_children.insert(pos, (workflow_id, run_id));
+                    pending_results.push((pos, result_fut));
+                }
+                StartedChildSlot::StartFailed { pos, workflow_id } => {
+                    self.ctx
+                        .state_mut(|s| s.flow_mut().unregister_batch_child(&workflow_id));
+                    slot_outputs[pos] = Some(Err(ChildFailure::bare("CHILD_START_FAILED")));
+                }
+            }
+        }
+
+        while !pending_results.is_empty() {
+            let event = if self.cancel.is_cancelled() {
+                let (pos, res) = next_child_result(&mut pending_results).await;
+                BatchWaveEvent::ChildDone(pos, res)
+            } else {
+                let wait_cancel = self.cancel.child_token();
+                let wait_opts = WaitConditionOptions::builder()
+                    .cancellation_token(wait_cancel.clone())
+                    .build();
+                let ev = tokio::select! {
+                    biased;
+                    (pos, res) = next_child_result(&mut pending_results) => {
+                        BatchWaveEvent::ChildDone(pos, res)
+                    }
+                    wait = self.ctx.wait_condition_with_options(
+                        |s| s.flow().has_child_decision_since(decision_cursor),
+                        wait_opts,
+                    ) => match wait {
+                        Ok(()) => BatchWaveEvent::DecisionReady,
+                        Err(_) => BatchWaveEvent::Cancelled,
+                    }
+                };
+                wait_cancel.cancel();
+                ev
+            };
+
+            match event {
+                BatchWaveEvent::ChildDone(pos, res) => {
+                    slot_outputs[pos] = Some(res);
+                    if let Some((workflow_id, _)) = active_children.remove(&pos) {
+                        self.ctx
+                            .state_mut(|s| s.flow_mut().unregister_batch_child(&workflow_id));
+                    }
+                }
+                BatchWaveEvent::DecisionReady => {
+                    let (next_cursor, decisions) = self
+                        .ctx
+                        .state(|s| s.flow().take_child_decisions_since(decision_cursor));
+                    decision_cursor = next_cursor;
+                    let mut signal_futs = Vec::new();
+                    for signal in decisions {
+                        if self
+                            .ctx
+                            .state(|s| s.flow().is_child_action_forwarded(&signal.action_id))
+                        {
+                            continue;
+                        }
+                        let routed = self
+                            .ctx
+                            .state(|s| s.flow().child_approval_target(&signal.action_id));
+                        let targets: Vec<(String, String)> = match routed {
+                            Some(target_wf_id) => {
+                                if let Some((wf_id, run_id)) = active_children
+                                    .values()
+                                    .find(|(wf_id, _)| wf_id == &target_wf_id)
+                                {
+                                    self.ctx.state_mut(|s| {
+                                        s.flow_mut().mark_child_action_forwarded(&signal.action_id);
+                                    });
+                                    vec![(wf_id.clone(), run_id.clone())]
+                                } else {
+                                    // Owned by a sibling concurrent for_each wave or already completed.
+                                    Vec::new()
+                                }
+                            }
+                            None => active_children.values().cloned().collect(),
+                        };
+                        for (target_wf_id, target_run_id) in targets {
+                            let opts = SignalWorkflowOptions::builder()
+                                .cancellation_token(self.cancel.clone())
+                                .build();
+                            signal_futs.push(
+                                self.ctx
+                                    .external_workflow(target_wf_id, Some(target_run_id))
+                                    .signal(FlowBatchChild::ledger_decision, signal.clone(), opts),
+                            );
+                        }
+                    }
+                    if !signal_futs.is_empty() {
+                        let _ = join_all(signal_futs).await;
+                    }
+                }
+                BatchWaveEvent::Cancelled => {}
+            }
+        }
+
+        slot_outputs
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(ChildFailure::bare("CHILD_WORKFLOW_FAILED"))))
+            .collect()
+    }
+
     pub(super) async fn for_each(
         &self,
         body: Option<&InlineBody>,
@@ -996,7 +1317,8 @@ impl<W: State> Execution<'_, W> {
         data: &Value,
         step: &mut Step<'_>,
     ) -> StepResult<Output> {
-        let batch_size = size(extra, "batchSize", 25, 100)?;
+        let explicit_batch_size = extra.contains_key("batchSize");
+        let mut batch_size = size(extra, "batchSize", 25, 100)?;
         let concurrency = size(extra, "maxConcurrency", 5, 20)?;
         let raw_items = template(extra.get("items").ok_or(INVALID)?, data).map_err(|_| INVALID)?;
         let (
@@ -1021,9 +1343,18 @@ impl<W: State> Execution<'_, W> {
                 flow.http_dedupe_deadline_ms,
             )
         });
+        let inspected_body = Body::new(self.graph, step.id, body).ok();
+        let body_has_approval = inspected_body
+            .as_ref()
+            .is_some_and(|b| body_may_wait_for_approval(b, &self.run.subflows));
+        let forward_child_approvals =
+            body_has_approval && self.ctx.patched(STANDALONE_CHILD_APPROVAL_V1_PATCH);
+        if !explicit_batch_size && forward_child_approvals {
+            batch_size = 1;
+        }
         let dedupe_patched = parent_strict_http && !parent_dedupe_scope.is_empty();
         let prebuilt_body = if dedupe_patched {
-            Body::new(self.graph, step.id, body).ok()
+            inspected_body.clone()
         } else {
             None
         };
@@ -1114,7 +1445,7 @@ impl<W: State> Execution<'_, W> {
         step.input =
             json!({"count":total_count,"batchSize":batch_size,"maxConcurrency":concurrency});
         if !batch_payloads.is_empty() {
-            let body = match prebuilt_body {
+            let body = match prebuilt_body.or(inspected_body) {
                 Some(b) => b,
                 None => Body::new(self.graph, step.id, body)?,
             };
@@ -1149,7 +1480,7 @@ impl<W: State> Execution<'_, W> {
                         governed_terminal,
                     ));
                 }
-                let wave = (start..(start + concurrency).min(batches))
+                let wave_specs = (start..(start + concurrency).min(batches))
                     .map(|idx| {
                         let start_index = idx * batch_size;
                         let batch = BatchInput::new(
@@ -1186,36 +1517,12 @@ impl<W: State> Execution<'_, W> {
                         let id =
                             self.scope
                                 .id(self.ctx.workflow_id(), step.id, &format!("batch:{idx}"));
-                        let opts = child_options(id, &self.cancel, true, false);
-                        Ok(async move {
-                            if batch_uses_v2 {
-                                let child = self
-                                    .ctx
-                                    .start_child_workflow(FlowBatchChildV2::run, batch, opts)
-                                    .await
-                                    .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
-                                child.result().await.map_err(|error| {
-                                    child_error(error, || {
-                                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
-                                    })
-                                })
-                            } else {
-                                let child = self
-                                    .ctx
-                                    .start_child_workflow(FlowBatchChild::run, batch, opts)
-                                    .await
-                                    .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
-                                child.result().await.map_err(|error| {
-                                    child_error(error, || {
-                                        self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH)
-                                    })
-                                })
-                            }
-                        })
+                        let opts = child_options(id.clone(), &self.cancel, true, false);
+                        Ok((id, batch, opts))
                     })
                     .collect::<StepResult<Vec<_>>>();
-                let wave = match wave {
-                    Ok(wave) => wave,
+                let wave_specs = match wave_specs {
+                    Ok(wave_specs) => wave_specs,
                     Err(code) => {
                         return Err(fail_wave(
                             step,
@@ -1225,7 +1532,34 @@ impl<W: State> Execution<'_, W> {
                         ));
                     }
                 };
-                let outputs = collect_wave(join_all(wave).await, &mut completed);
+                let raw_outputs = if forward_child_approvals {
+                    self.run_approval_forwarding_wave(wave_specs, batch_uses_v2)
+                        .await
+                } else {
+                    let wave = wave_specs.into_iter().map(|(_, batch, opts)| async move {
+                        if batch_uses_v2 {
+                            let child = self
+                                .ctx
+                                .start_child_workflow(FlowBatchChildV2::run, batch, opts)
+                                .await
+                                .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
+                            child.result().await.map_err(|error| {
+                                child_error(error, || self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH))
+                            })
+                        } else {
+                            let child = self
+                                .ctx
+                                .start_child_workflow(FlowBatchChild::run, batch, opts)
+                                .await
+                                .map_err(|_| ChildFailure::bare("CHILD_START_FAILED"))?;
+                            child.result().await.map_err(|error| {
+                                child_error(error, || self.ctx.patched(GOVERNED_TERMINAL_V1_PATCH))
+                            })
+                        }
+                    });
+                    join_all(wave).await
+                };
+                let outputs = collect_wave(raw_outputs, &mut completed);
                 if let Some(failure) = wave_failure(&outputs) {
                     return Err(fail_wave(step, failure, &completed, governed_terminal));
                 }

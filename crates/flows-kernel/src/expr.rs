@@ -103,7 +103,7 @@ impl Expr {
                         && (matches!(parts[1].as_str(), "executionId" | "scheduledAt")
                             || (trigger_is_schedule && parts[1] == "event_id"))
                 }
-                Term::Concat(args) | Term::Coalesce(args) => {
+                Term::Concat(args) | Term::Coalesce(args) | Term::Call(_, args) => {
                     args.iter().any(|a| has_sched_ref(a, trigger_is_schedule))
                 }
                 Term::Unary(_, inner) => has_sched_ref(inner, trigger_is_schedule),
@@ -828,6 +828,7 @@ enum Term {
     Concat(Vec<Term>),
     Coalesce(Vec<Term>),
     Unary(Unary, Box<Term>),
+    Call(Builtin, Vec<Term>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -837,6 +838,26 @@ enum Unary {
     Upper,
     Str,
     Int,
+    Trim,
+    ParseFloat,
+    JsonStringify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Builtin {
+    Split,
+    Join,
+    Replace,
+    Slice,
+    Contains,
+    StartsWith,
+    EndsWith,
+    At,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Round,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -965,33 +986,74 @@ impl Parser<'_> {
 
     fn call(&mut self, name: &str, depth: usize) -> Result<Term, ExprError> {
         let first = self.term(depth + 1, name == "coalesce")?;
+        let mut args = vec![first];
+        while self.consume(',') {
+            args.push(self.term(depth + 1, name == "coalesce")?);
+        }
+        if !self.consume(')') {
+            return Err(ExprError::Syntax("expected closing parenthesis"));
+        }
         let term = match name {
-            "concat" | "coalesce" => {
-                let mut args = vec![first];
-                while self.consume(',') {
-                    args.push(self.term(depth + 1, name == "coalesce")?);
+            "concat" => Term::Concat(args),
+            "coalesce" => Term::Coalesce(args),
+            "len" | "lower" | "upper" | "str" | "int" | "trim" | "parse_float"
+            | "json_stringify" => {
+                if args.len() != 1 {
+                    return Err(ExprError::Syntax("expected closing parenthesis"));
                 }
-                if name == "concat" {
-                    Term::Concat(args)
-                } else {
-                    Term::Coalesce(args)
-                }
-            }
-            _ => {
                 let function = match name {
                     "len" => Unary::Len,
                     "lower" => Unary::Lower,
                     "upper" => Unary::Upper,
                     "str" => Unary::Str,
                     "int" => Unary::Int,
-                    _ => return Err(ExprError::Syntax("unknown function")),
+                    "trim" => Unary::Trim,
+                    "parse_float" => Unary::ParseFloat,
+                    "json_stringify" => Unary::JsonStringify,
+                    _ => unreachable!(),
                 };
-                Term::Unary(function, Box::new(first))
+                Term::Unary(function, Box::new(args.pop().unwrap()))
             }
+            "split" | "join" | "contains" | "starts_with" | "ends_with" | "at" | "add" | "sub"
+            | "mul" | "div" => {
+                if args.len() != 2 {
+                    return Err(ExprError::Syntax("expected 2 arguments"));
+                }
+                let builtin = match name {
+                    "split" => Builtin::Split,
+                    "join" => Builtin::Join,
+                    "contains" => Builtin::Contains,
+                    "starts_with" => Builtin::StartsWith,
+                    "ends_with" => Builtin::EndsWith,
+                    "at" => Builtin::At,
+                    "add" => Builtin::Add,
+                    "sub" => Builtin::Sub,
+                    "mul" => Builtin::Mul,
+                    "div" => Builtin::Div,
+                    _ => unreachable!(),
+                };
+                Term::Call(builtin, args)
+            }
+            "replace" => {
+                if args.len() != 3 {
+                    return Err(ExprError::Syntax("expected 3 arguments"));
+                }
+                Term::Call(Builtin::Replace, args)
+            }
+            "slice" => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(ExprError::Syntax("expected 2 or 3 arguments"));
+                }
+                Term::Call(Builtin::Slice, args)
+            }
+            "round" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(ExprError::Syntax("expected 1 or 2 arguments"));
+                }
+                Term::Call(Builtin::Round, args)
+            }
+            _ => return Err(ExprError::Syntax("unknown function")),
         };
-        if !self.consume(')') {
-            return Err(ExprError::Syntax("expected closing parenthesis"));
-        }
         Ok(term)
     }
 
@@ -1039,6 +1101,8 @@ impl Term {
             Self::Literal(value) => !value.is_null(),
             Self::Path(parts) => parts.len() == 2 && parts[0] == "loop" && parts[1] == "index",
             Self::Concat(_) | Self::Unary(_, _) => true,
+            Self::Call(Builtin::At, _) => false,
+            Self::Call(_, _) => true,
             Self::Coalesce(args) => args.iter().any(Self::is_always_non_null),
         }
     }
@@ -1065,8 +1129,24 @@ impl Term {
                 }
                 true
             }
-            Self::Unary(Unary::Len | Unary::Int, _) => true,
-            Self::Unary(Unary::Lower | Unary::Upper | Unary::Str, _) => false,
+            Self::Unary(Unary::Len | Unary::Int | Unary::ParseFloat, _) => true,
+            Self::Unary(
+                Unary::Lower | Unary::Upper | Unary::Str | Unary::Trim | Unary::JsonStringify,
+                _,
+            ) => false,
+            Self::Call(
+                Builtin::Split
+                | Builtin::Contains
+                | Builtin::StartsWith
+                | Builtin::EndsWith
+                | Builtin::Add
+                | Builtin::Sub
+                | Builtin::Mul
+                | Builtin::Div
+                | Builtin::Round,
+                _,
+            ) => true,
+            Self::Call(Builtin::Join | Builtin::Replace | Builtin::Slice | Builtin::At, _) => false,
         }
     }
 
@@ -1091,10 +1171,12 @@ impl Term {
                 }
                 saw_non_null
             }
-            Self::Unary(Unary::Lower | Unary::Upper | Unary::Str, inner) => {
-                inner.guarantees(matcher)
-            }
-            Self::Unary(Unary::Len | Unary::Int, _) => false,
+            Self::Unary(
+                Unary::Lower | Unary::Upper | Unary::Str | Unary::Trim | Unary::JsonStringify,
+                inner,
+            ) => inner.guarantees(matcher),
+            Self::Unary(Unary::Len | Unary::Int | Unary::ParseFloat, _) => false,
+            Self::Call(_, _) => false,
         }
     }
 
@@ -1419,7 +1501,7 @@ impl Term {
             Self::Unary(function, inner) => {
                 let child = inner.eval_runtime_identity(ctx, trigger_id)?;
                 let value = function.apply(child.value).ok()?;
-                if matches!(function, Unary::Len | Unary::Int) {
+                if matches!(function, Unary::Len | Unary::Int | Unary::ParseFloat) {
                     return Some(RuntimeIdentity {
                         value,
                         has_dynamic: false,
@@ -1440,6 +1522,27 @@ impl Term {
                     has_local_loop_item: child.has_local_loop_item && keeps_identity,
                     has_outer_loop: child.has_outer_loop && keeps_identity,
                     distinct_literal: child.distinct_literal && keeps_identity,
+                })
+            }
+            Self::Call(builtin, args) => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                let mut any_unresolved = false;
+                for arg in args {
+                    let child = arg.eval_runtime_identity(ctx, trigger_id)?;
+                    if child.has_dynamic && !child.all_dynamic_resolved {
+                        any_unresolved = true;
+                    }
+                    evaluated.push(child.value);
+                }
+                let value = builtin.apply(evaluated).ok()?;
+                Some(RuntimeIdentity {
+                    value,
+                    has_dynamic: any_unresolved,
+                    all_dynamic_resolved: !any_unresolved,
+                    has_local_loop: false,
+                    has_local_loop_item: false,
+                    has_outer_loop: false,
+                    distinct_literal: false,
                 })
             }
         }
@@ -1474,7 +1577,287 @@ impl Term {
                 Ok(Value::String(output))
             }
             Self::Unary(function, arg) => function.apply(arg.eval(ctx)?),
+            Self::Call(builtin, args) => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for arg in args {
+                    evaluated.push(arg.eval(ctx)?);
+                }
+                builtin.apply(evaluated)
+            }
         }
+    }
+}
+
+const MAX_SPLIT_PARTS: usize = 10_000;
+const MAX_DECIMAL_SCALE: u8 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExactDec {
+    mantissa: i128,
+    scale: u8,
+}
+
+impl ExactDec {
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return Some(Self {
+                        mantissa: i128::from(i),
+                        scale: 0,
+                    });
+                }
+                if let Some(u) = n.as_u64() {
+                    return Some(Self {
+                        mantissa: i128::from(u),
+                        scale: 0,
+                    });
+                }
+                Self::parse_str(&n.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_str(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (neg, rest) = match s.as_bytes()[0] {
+            b'-' => (true, &s[1..]),
+            b'+' => (false, &s[1..]),
+            _ => (false, s),
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let (mant_part, exp) = match rest.find(['e', 'E']) {
+            Some(pos) => {
+                let exp: i32 = rest[pos + 1..].parse().ok()?;
+                (&rest[..pos], exp)
+            }
+            None => (rest, 0),
+        };
+        let (whole, frac) = match mant_part.split_once('.') {
+            Some((w, f)) => {
+                if w.is_empty() && f.is_empty() {
+                    return None;
+                }
+                (w, f)
+            }
+            None => {
+                if mant_part.is_empty() {
+                    return None;
+                }
+                (mant_part, "")
+            }
+        };
+        if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut digits = String::with_capacity(whole.len() + frac.len());
+        digits.push_str(whole);
+        digits.push_str(frac);
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self {
+                mantissa: 0,
+                scale: 0,
+            });
+        }
+        let mut mantissa = trimmed.parse::<i128>().ok()?;
+        let mut scale = i32::try_from(frac.len()).ok()? - exp;
+        while scale > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
+        if scale < 0 {
+            let pow = u32::try_from(-scale).ok()?;
+            let factor = 10_i128.checked_pow(pow)?;
+            mantissa = mantissa.checked_mul(factor)?;
+            scale = 0;
+        }
+        let scale = u8::try_from(scale).ok()?;
+        if scale > MAX_DECIMAL_SCALE {
+            return None;
+        }
+        if neg {
+            mantissa = mantissa.checked_neg()?;
+        }
+        Some(Self { mantissa, scale }.normalize())
+    }
+
+    fn normalize(mut self) -> Self {
+        if self.mantissa == 0 {
+            return Self {
+                mantissa: 0,
+                scale: 0,
+            };
+        }
+        while self.scale > 0 && self.mantissa % 10 == 0 {
+            self.mantissa /= 10;
+            self.scale -= 1;
+        }
+        self
+    }
+
+    fn align(self, other: Self) -> Option<(i128, i128, u8)> {
+        let scale = self.scale.max(other.scale);
+        let a = self
+            .mantissa
+            .checked_mul(10_i128.checked_pow(u32::from(scale - self.scale))?)?;
+        let b = other
+            .mantissa
+            .checked_mul(10_i128.checked_pow(u32::from(scale - other.scale))?)?;
+        Some((a, b, scale))
+    }
+
+    fn add(self, other: Self) -> Option<Self> {
+        let (a, b, scale) = self.align(other)?;
+        Some(
+            Self {
+                mantissa: a.checked_add(b)?,
+                scale,
+            }
+            .normalize(),
+        )
+    }
+
+    fn sub(self, other: Self) -> Option<Self> {
+        let (a, b, scale) = self.align(other)?;
+        Some(
+            Self {
+                mantissa: a.checked_sub(b)?,
+                scale,
+            }
+            .normalize(),
+        )
+    }
+
+    fn mul(self, other: Self) -> Option<Self> {
+        let scale = self.scale.checked_add(other.scale)?;
+        let mut mantissa = self.mantissa.checked_mul(other.mantissa)?;
+        let mut s = scale;
+        while s > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            s -= 1;
+        }
+        if s > MAX_DECIMAL_SCALE {
+            return None;
+        }
+        Some(Self { mantissa, scale: s }.normalize())
+    }
+
+    fn round(self, decimals: u8) -> Option<Self> {
+        if self.scale <= decimals {
+            return Some(self.normalize());
+        }
+        let drop = u32::from(self.scale - decimals);
+        let factor = 10_i128.checked_pow(drop)?;
+        let half = factor / 2;
+        let quot = self.mantissa / factor;
+        let rem = (self.mantissa % factor).abs();
+        let rounded = if rem >= half {
+            if self.mantissa >= 0 {
+                quot.checked_add(1)?
+            } else {
+                quot.checked_sub(1)?
+            }
+        } else {
+            quot
+        };
+        Some(
+            Self {
+                mantissa: rounded,
+                scale: decimals,
+            }
+            .normalize(),
+        )
+    }
+
+    fn to_value(self) -> Result<Value, ExprError> {
+        let d = self.normalize();
+        if d.scale == 0 {
+            if d.mantissa.unsigned_abs() > canonical::MAX_SAFE_INTEGER as u128 {
+                return Err(ExprError::Argument("numeric result out of safe range"));
+            }
+            return Ok(Value::Number(Number::from(d.mantissa as i64)));
+        }
+        let neg = d.mantissa < 0;
+        let digits = d.mantissa.unsigned_abs().to_string();
+        let scale = usize::from(d.scale);
+        let mut formatted = String::with_capacity(digits.len() + scale + 3);
+        if neg {
+            formatted.push('-');
+        }
+        if digits.len() <= scale {
+            formatted.push_str("0.");
+            for _ in 0..(scale - digits.len()) {
+                formatted.push('0');
+            }
+            formatted.push_str(&digits);
+        } else {
+            let split = digits.len() - scale;
+            formatted.push_str(&digits[..split]);
+            formatted.push('.');
+            formatted.push_str(&digits[split..]);
+        }
+        let f: f64 = formatted
+            .parse()
+            .map_err(|_| ExprError::Argument("numeric result not representable"))?;
+        finite_number_value(f)
+    }
+}
+
+fn finite_number_value(f: f64) -> Result<Value, ExprError> {
+    if !f.is_finite() || f.abs() > canonical::MAX_SAFE_INTEGER as f64 {
+        return Err(ExprError::Argument(
+            "numeric result must be finite and in safe range",
+        ));
+    }
+    let normalized = if f == 0.0 { 0.0 } else { f };
+    if normalized.fract() == 0.0 {
+        return Ok(Value::Number(Number::from(normalized as i64)));
+    }
+    Number::from_f64(normalized)
+        .map(Value::Number)
+        .ok_or(ExprError::Argument("numeric result must be finite"))
+}
+
+fn as_finite_f64(value: &Value) -> Result<f64, ExprError> {
+    let f = value
+        .as_f64()
+        .ok_or(ExprError::Argument("expected a finite number"))?;
+    if !f.is_finite() {
+        return Err(ExprError::Argument("expected a finite number"));
+    }
+    Ok(f)
+}
+
+fn resolve_slice_index(index: i64, len: usize) -> usize {
+    if index < 0 {
+        let offset = index.unsigned_abs();
+        let len_u64 = len as u64;
+        len_u64.saturating_sub(offset) as usize
+    } else {
+        usize::try_from(index).unwrap_or(len).min(len)
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+        return fa.is_finite() && fb.is_finite() && fa == fb;
+    }
+    match (
+        canonical::canonicalize_json(a),
+        canonical::canonicalize_json(b),
+    ) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -1501,10 +1884,341 @@ impl Unary {
                     text.to_uppercase()
                 }))
             }
+            Self::Trim => {
+                let text = value
+                    .as_str()
+                    .ok_or(ExprError::Argument("trim requires a string"))?;
+                Ok(Value::String(text.trim().to_owned()))
+            }
             Self::Str => stringify(value).map(Value::String),
             Self::Int => integer(&value).map(Value::from).ok_or(ExprError::Argument(
                 "int requires a whole number in i64 range or a boolean",
             )),
+            Self::ParseFloat => match &value {
+                Value::Number(_) => {
+                    if let Some(d) = ExactDec::from_value(&value) {
+                        d.to_value()
+                    } else {
+                        finite_number_value(as_finite_f64(&value)?)
+                    }
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(ExprError::Argument(
+                            "parse_float requires a numeric string or number",
+                        ));
+                    }
+                    if let Some(d) = ExactDec::parse_str(trimmed) {
+                        return d.to_value();
+                    }
+                    let f: f64 = trimmed.parse().map_err(|_| {
+                        ExprError::Argument("parse_float requires a numeric string or number")
+                    })?;
+                    finite_number_value(f)
+                }
+                _ => Err(ExprError::Argument(
+                    "parse_float requires a numeric string or number",
+                )),
+            },
+            Self::JsonStringify => canonical::canonicalize_json(&value)
+                .map(Value::String)
+                .map_err(|err| match err {
+                    CanonicalError::Depth => ExprError::Limit("JSON depth"),
+                    CanonicalError::Values => ExprError::Limit("JSON value count"),
+                    CanonicalError::Bytes => ExprError::Limit("string output"),
+                    _ => ExprError::Argument("value cannot be represented as canonical JSON"),
+                }),
+        }
+    }
+}
+
+impl Builtin {
+    fn apply(self, args: Vec<Value>) -> Result<Value, ExprError> {
+        match self {
+            Self::Split => {
+                let text = args[0]
+                    .as_str()
+                    .ok_or(ExprError::Argument("split requires two strings"))?;
+                let sep = args[1]
+                    .as_str()
+                    .ok_or(ExprError::Argument("split requires two strings"))?;
+                let mut parts = Vec::new();
+                let mut total_bytes = 0usize;
+                if sep.is_empty() {
+                    for ch in text.chars() {
+                        if parts.len() == MAX_SPLIT_PARTS {
+                            return Err(ExprError::Limit("array output"));
+                        }
+                        let s = ch.to_string();
+                        total_bytes = total_bytes.saturating_add(s.len());
+                        if total_bytes > CANONICAL_MAX_BYTES {
+                            return Err(ExprError::Limit("string output"));
+                        }
+                        parts.push(Value::String(s));
+                    }
+                } else {
+                    for piece in text.split(sep) {
+                        if parts.len() == MAX_SPLIT_PARTS {
+                            return Err(ExprError::Limit("array output"));
+                        }
+                        total_bytes = total_bytes.saturating_add(piece.len());
+                        if total_bytes > CANONICAL_MAX_BYTES {
+                            return Err(ExprError::Limit("string output"));
+                        }
+                        parts.push(Value::String(piece.to_owned()));
+                    }
+                }
+                Ok(Value::Array(parts))
+            }
+            Self::Join => {
+                let items = args[0].as_array().ok_or(ExprError::Argument(
+                    "join requires an array and separator string",
+                ))?;
+                let sep = args[1].as_str().ok_or(ExprError::Argument(
+                    "join requires an array and separator string",
+                ))?;
+                let mut out = String::new();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        if sep.len() > CANONICAL_MAX_BYTES - out.len() {
+                            return Err(ExprError::Limit("string output"));
+                        }
+                        out.push_str(sep);
+                    }
+                    let piece = stringify(item.clone())?;
+                    if piece.len() > CANONICAL_MAX_BYTES - out.len() {
+                        return Err(ExprError::Limit("string output"));
+                    }
+                    out.push_str(&piece);
+                }
+                Ok(Value::String(out))
+            }
+            Self::Replace => {
+                let text = args[0]
+                    .as_str()
+                    .ok_or(ExprError::Argument("replace requires three strings"))?;
+                let from = args[1]
+                    .as_str()
+                    .ok_or(ExprError::Argument("replace requires three strings"))?;
+                let to = args[2]
+                    .as_str()
+                    .ok_or(ExprError::Argument("replace requires three strings"))?;
+                let mut out = String::new();
+                if from.is_empty() {
+                    let boundaries = text.chars().count().saturating_add(1);
+                    let needed = boundaries
+                        .saturating_mul(to.len())
+                        .saturating_add(text.len());
+                    if needed > CANONICAL_MAX_BYTES {
+                        return Err(ExprError::Limit("string output"));
+                    }
+                    out.push_str(to);
+                    for ch in text.chars() {
+                        out.push(ch);
+                        out.push_str(to);
+                    }
+                    return Ok(Value::String(out));
+                }
+                let mut rest = text;
+                while let Some(pos) = rest.find(from) {
+                    let head = &rest[..pos];
+                    if head.len() > CANONICAL_MAX_BYTES - out.len() {
+                        return Err(ExprError::Limit("string output"));
+                    }
+                    out.push_str(head);
+                    if to.len() > CANONICAL_MAX_BYTES - out.len() {
+                        return Err(ExprError::Limit("string output"));
+                    }
+                    out.push_str(to);
+                    rest = &rest[pos + from.len()..];
+                }
+                if rest.len() > CANONICAL_MAX_BYTES - out.len() {
+                    return Err(ExprError::Limit("string output"));
+                }
+                out.push_str(rest);
+                Ok(Value::String(out))
+            }
+            Self::Slice => {
+                let start = integer(&args[1])
+                    .ok_or(ExprError::Argument("slice start index must be an integer"))?;
+                let end = match args.get(2) {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        integer(v)
+                            .ok_or(ExprError::Argument("slice end index must be an integer"))?,
+                    ),
+                };
+                match &args[0] {
+                    Value::String(s) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        let len = chars.len();
+                        let lo = resolve_slice_index(start, len);
+                        let hi = end.map_or(len, |e| resolve_slice_index(e, len));
+                        if lo >= hi {
+                            Ok(Value::String(String::new()))
+                        } else {
+                            Ok(Value::String(chars[lo..hi].iter().collect()))
+                        }
+                    }
+                    Value::Array(items) => {
+                        let len = items.len();
+                        let lo = resolve_slice_index(start, len);
+                        let hi = end.map_or(len, |e| resolve_slice_index(e, len));
+                        if lo >= hi {
+                            Ok(Value::Array(Vec::new()))
+                        } else {
+                            Ok(Value::Array(items[lo..hi].to_vec()))
+                        }
+                    }
+                    _ => Err(ExprError::Argument("slice requires a string or array")),
+                }
+            }
+            Self::Contains => match &args[0] {
+                Value::String(s) => {
+                    let needle = args[1].as_str().ok_or(ExprError::Argument(
+                        "contains on string requires a string needle",
+                    ))?;
+                    Ok(Value::Bool(s.contains(needle)))
+                }
+                Value::Array(items) => Ok(Value::Bool(
+                    items.iter().any(|item| values_equal(item, &args[1])),
+                )),
+                _ => Err(ExprError::Argument(
+                    "contains requires a string or array haystack",
+                )),
+            },
+            Self::StartsWith => {
+                let text = args[0]
+                    .as_str()
+                    .ok_or(ExprError::Argument("starts_with requires two strings"))?;
+                let prefix = args[1]
+                    .as_str()
+                    .ok_or(ExprError::Argument("starts_with requires two strings"))?;
+                Ok(Value::Bool(text.starts_with(prefix)))
+            }
+            Self::EndsWith => {
+                let text = args[0]
+                    .as_str()
+                    .ok_or(ExprError::Argument("ends_with requires two strings"))?;
+                let suffix = args[1]
+                    .as_str()
+                    .ok_or(ExprError::Argument("ends_with requires two strings"))?;
+                Ok(Value::Bool(text.ends_with(suffix)))
+            }
+            Self::At => {
+                let idx =
+                    integer(&args[1]).ok_or(ExprError::Argument("at index must be an integer"))?;
+                match &args[0] {
+                    Value::Null => Ok(Value::Null),
+                    Value::Array(items) => {
+                        let resolved = if idx < 0 {
+                            let len = i128::try_from(items.len()).unwrap_or(i128::MAX);
+                            let pos = len + i128::from(idx);
+                            if pos < 0 {
+                                return Ok(Value::Null);
+                            }
+                            usize::try_from(pos).ok()
+                        } else {
+                            usize::try_from(idx).ok()
+                        };
+                        Ok(resolved
+                            .and_then(|i| items.get(i))
+                            .cloned()
+                            .unwrap_or(Value::Null))
+                    }
+                    _ => Err(ExprError::Argument("at requires an array or null")),
+                }
+            }
+            Self::Add => {
+                if let (Some(a), Some(b)) = (
+                    ExactDec::from_value(&args[0]),
+                    ExactDec::from_value(&args[1]),
+                ) && let Some(sum) = a.add(b)
+                {
+                    return sum.to_value();
+                }
+                finite_number_value(as_finite_f64(&args[0])? + as_finite_f64(&args[1])?)
+            }
+            Self::Sub => {
+                if let (Some(a), Some(b)) = (
+                    ExactDec::from_value(&args[0]),
+                    ExactDec::from_value(&args[1]),
+                ) && let Some(diff) = a.sub(b)
+                {
+                    return diff.to_value();
+                }
+                finite_number_value(as_finite_f64(&args[0])? - as_finite_f64(&args[1])?)
+            }
+            Self::Mul => {
+                if let (Some(a), Some(b)) = (
+                    ExactDec::from_value(&args[0]),
+                    ExactDec::from_value(&args[1]),
+                ) && let Some(prod) = a.mul(b)
+                {
+                    return prod.to_value();
+                }
+                finite_number_value(as_finite_f64(&args[0])? * as_finite_f64(&args[1])?)
+            }
+            Self::Div => {
+                let a_f = as_finite_f64(&args[0])?;
+                let b_f = as_finite_f64(&args[1])?;
+                if b_f == 0.0 {
+                    return Err(ExprError::Argument("division by zero"));
+                }
+                if let (Some(a), Some(b)) = (
+                    ExactDec::from_value(&args[0]),
+                    ExactDec::from_value(&args[1]),
+                ) && let Some((an, bn, _)) = a.align(b)
+                    && bn != 0
+                {
+                    if an % bn == 0 {
+                        return ExactDec {
+                            mantissa: an / bn,
+                            scale: 0,
+                        }
+                        .to_value();
+                    }
+                    for extra in 1..=MAX_DECIMAL_SCALE {
+                        if let Some(factor) = 10_i128.checked_pow(u32::from(extra))
+                            && let Some(scaled) = an.checked_mul(factor)
+                            && scaled % bn == 0
+                        {
+                            return ExactDec {
+                                mantissa: scaled / bn,
+                                scale: extra,
+                            }
+                            .to_value();
+                        }
+                    }
+                }
+                finite_number_value(a_f / b_f)
+            }
+            Self::Round => {
+                let decimals = match args.get(1) {
+                    None => 0u8,
+                    Some(v) => {
+                        let d = integer(v).ok_or(ExprError::Argument(
+                            "round decimals must be an integer from 0 to 12",
+                        ))?;
+                        if !(0..=i64::from(MAX_DECIMAL_SCALE)).contains(&d) {
+                            return Err(ExprError::Argument(
+                                "round decimals must be an integer from 0 to 12",
+                            ));
+                        }
+                        d as u8
+                    }
+                };
+                if let Some(d) = ExactDec::from_value(&args[0])
+                    && let Some(rounded) = d.round(decimals)
+                {
+                    return rounded.to_value();
+                }
+                let f = as_finite_f64(&args[0])?;
+                let factor = 10_f64.powi(i32::from(decimals));
+                let scaled = (f * factor).round();
+                finite_number_value(scaled / factor)
+            }
         }
     }
 }
@@ -2065,5 +2779,91 @@ mod tests {
                     distinct_lit_ti.as_ref(),
                 )
         );
+    }
+
+    #[test]
+    fn commerce_expr_functions_are_pure_deterministic_and_bounded() {
+        let ctx = json!({
+            "trigger": {
+                "title": "  VIP Order #42  ",
+                "tags": "vip, priority, wholesale",
+                "items": [{"sku": "SKU-1", "price": "19.99"}, {"sku": "SKU-2", "price": "0.01"}],
+                "nums": [10, 20, 30],
+                "null_list": null
+            }
+        });
+        let run = |src: &str| eval_expr(&parse_expr(src).unwrap(), &ctx);
+
+        assert_eq!(run("trim(trigger.title)"), Ok(json!("VIP Order #42")));
+        assert_eq!(
+            run("split(trigger.tags, ', ')"),
+            Ok(json!(["vip", "priority", "wholesale"]))
+        );
+        assert_eq!(run("split('ab', '')"), Ok(json!(["a", "b"])));
+        assert_eq!(
+            run("join(split(trigger.tags, ', '), '|')"),
+            Ok(json!("vip|priority|wholesale"))
+        );
+        assert_eq!(
+            run("replace(trim(trigger.title), 'VIP', 'Gold')"),
+            Ok(json!("Gold Order #42"))
+        );
+        assert_eq!(run("slice('A😀éZ', 1, 3)"), Ok(json!("😀é")));
+        assert_eq!(run("slice('abcdef', -2)"), Ok(json!("ef")));
+        assert_eq!(run("slice(trigger.nums, 1, 3)"), Ok(json!([20, 30])));
+        assert_eq!(run("slice(trigger.nums, -1)"), Ok(json!([30])));
+        assert_eq!(run("contains(trigger.title, 'VIP')"), Ok(json!(true)));
+        assert_eq!(run("contains(trigger.nums, 20)"), Ok(json!(true)));
+        assert_eq!(run("contains(trigger.nums, 20.0)"), Ok(json!(true)));
+        assert_eq!(run("contains(trigger.nums, 99)"), Ok(json!(false)));
+        assert_eq!(
+            run("starts_with(trim(trigger.title), 'VIP')"),
+            Ok(json!(true))
+        );
+        assert_eq!(
+            run("ends_with(trim(trigger.title), '#42')"),
+            Ok(json!(true))
+        );
+        assert_eq!(run("at(trigger.nums, 0)"), Ok(json!(10)));
+        assert_eq!(run("at(trigger.nums, -1)"), Ok(json!(30)));
+        assert_eq!(run("at(trigger.nums, 9)"), Ok(Value::Null));
+        assert_eq!(run("at(trigger.null_list, 0)"), Ok(Value::Null));
+
+        assert_eq!(run("add(0.1, 0.2)"), Ok(json!(0.3)));
+        assert_eq!(run("add(19.99, 0.01)"), Ok(json!(20)));
+        assert_eq!(run("sub(20, 0.01)"), Ok(json!(19.99)));
+        assert_eq!(run("mul(19.99, 3)"), Ok(json!(59.97)));
+        assert_eq!(run("div(10, 4)"), Ok(json!(2.5)));
+        assert_eq!(run("div(10, 2)"), Ok(json!(5)));
+        assert!(matches!(run("div(10, 0)"), Err(ExprError::Argument(_))));
+
+        assert_eq!(run("round(19.995, 2)"), Ok(json!(20)));
+        assert_eq!(run("round(19.994, 2)"), Ok(json!(19.99)));
+        assert_eq!(run("round(2.5)"), Ok(json!(3)));
+        assert_eq!(run("round(-2.5)"), Ok(json!(-3)));
+        assert_eq!(run("parse_float(' 19.99 ')"), Ok(json!(19.99)));
+        assert_eq!(run("parse_float('42')"), Ok(json!(42)));
+        assert!(matches!(
+            run("parse_float('NaN')"),
+            Err(ExprError::Argument(_))
+        ));
+        assert!(matches!(
+            run("parse_float('Infinity')"),
+            Err(ExprError::Argument(_))
+        ));
+        assert_eq!(
+            run("json_stringify(at(trigger.items, 0))"),
+            Ok(json!("{\"price\":\"19.99\",\"sku\":\"SKU-1\"}"))
+        );
+
+        let big = "a".repeat(200_000);
+        let big_ctx = json!({"trigger": {"s": big, "rep": "b".repeat(1000)}});
+        assert!(matches!(
+            eval_expr(
+                &parse_expr("replace(trigger.s, 'a', trigger.rep)").unwrap(),
+                &big_ctx
+            ),
+            Err(ExprError::Limit(_))
+        ));
     }
 }
