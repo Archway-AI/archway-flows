@@ -138,7 +138,15 @@ test('test command simulates estate flows, accepts trigger input, and rejects in
     const path = fileURLToPath(new URL(`../../../examples/extensions/${name}.flow.json`, import.meta.url));
     const result = capture();
     assert.equal(await runCli(['test', path, '--dry-run'], result.io), 0);
-    assert.equal(JSON.parse(result.out()).executedExternalWrites, 0);
+    const parsed = JSON.parse(result.out()) as {
+      executedExternalWrites: number;
+      simulatedDecisionPathVerified: boolean;
+      businessOutcomeVerified: boolean;
+      liveProviderVerified: boolean;
+    };
+    assert.equal(parsed.executedExternalWrites, 0);
+    assert.equal(parsed.liveProviderVerified, false);
+    assert.equal(parsed.simulatedDecisionPathVerified, parsed.businessOutcomeVerified);
   }
   const flowPath = join(dir, 'sim-flow.json');
   const triggerPath = join(dir, 'trigger.json');
@@ -146,11 +154,29 @@ test('test command simulates estate flows, accepts trigger input, and rejects in
   await writeFile(triggerPath, JSON.stringify({ name: 'Ada' }));
   const result = capture();
   assert.equal(await runCli(['test', flowPath, '--trigger', triggerPath], result.io), 0);
-  assert.equal(JSON.parse(result.out()).steps[0].output, 'Ada');
+  const simOut = JSON.parse(result.out()) as {
+    steps: Array<{ output: unknown }>;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
+  assert.equal(simOut.steps[0]?.output, 'Ada');
+  assert.equal(simOut.simulatedDecisionPathVerified, true);
+  assert.equal(simOut.businessOutcomeVerified, true);
+  assert.equal(simOut.liveProviderVerified, false);
   await writeFile(flowPath, '{}');
   const invalid = capture();
   assert.equal(await runCli(['test', flowPath], invalid.io), 1);
-  assert.equal(JSON.parse(invalid.out()).ok, false);
+  const invalidOut = JSON.parse(invalid.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
+  assert.equal(invalidOut.ok, false);
+  assert.equal(invalidOut.simulatedDecisionPathVerified, false);
+  assert.equal(invalidOut.businessOutcomeVerified, false);
+  assert.equal(invalidOut.liveProviderVerified, false);
 });
 
 test('replay reports policy refusal and supports explicit override', async () => {
@@ -1306,6 +1332,13 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   assert.match(testHelp.out(), /--input <file\|json>/);
   assert.match(testHelp.out(), /--ignore-pins/);
   assert.match(testHelp.out(), /--strict/);
+  assert.match(testHelp.out(), /simulated decision path/i);
+  assert.match(testHelp.out(), /simulatedDecisionPathVerified/);
+  assert.match(testHelp.out(), /zero live provider writes/i);
+
+  const mintHelp = capture();
+  assert.equal(await runCli(['mint-token', '--help'], mintHelp.io), 0);
+  assert.match(mintHelp.out(), /ARCHWAY_FLOWS_WH_/);
 
   const badHelp = capture();
   assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);
@@ -1439,8 +1472,17 @@ test('test command emits accurate provenance across executed, simulated, pinned,
   await writeFile(invalidPath, '{}');
   const invalidCap = capture();
   assert.equal(await runCli(['test', invalidPath], invalidCap.io), 1);
-  const invalidBody = JSON.parse(invalidCap.out()) as { ok: boolean; provenance: DryRunProvenanceSummary };
+  const invalidBody = JSON.parse(invalidCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+    provenance: DryRunProvenanceSummary;
+  };
   assert.equal(invalidBody.ok, false);
+  assert.equal(invalidBody.simulatedDecisionPathVerified, false);
+  assert.equal(invalidBody.businessOutcomeVerified, false);
+  assert.equal(invalidBody.liveProviderVerified, false);
   assert.deepEqual(invalidBody.provenance, {
     externalCallsExecuted: 0,
     counts: { executed: 0, simulated: 0, pinned: 0, suppressed: 0, skipped: 0 },
@@ -1777,6 +1819,7 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
         'pnpm --filter @archwayai/flows-cli exec archway-flows --version',
         'pnpm --filter @archwayai/flows-commerce-mcp run seal-credentials -- --in /tmp/c.json --out ./vault.enc.json',
         'Confirm Flows API can discover all 60 live pinned tools.',
+        'Set ARCHWAY_FLOWS_WEBHOOK_SECRET=secret for Shopify webhooks.',
       ].join('\n') + '\n',
     );
 
@@ -1789,13 +1832,18 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[stale-tool-count-52\]/);
     assert.match(badRun.stderr, /\[stale-shopify-count-18\]/);
     assert.match(badRun.stderr, /\[stale-ledger-required\]/);
+    assert.match(badRun.stderr, /\[ambiguous-webhook-secret-env\]/);
     assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
     assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
     assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
     assert.match(badRun.stderr, /\[quickstart-seal-cwd\]/);
     assert.match(badRun.stderr, /\[quickstart-all-60-live-tools\]/);
     assert.match(badRun.stderr, /\[readme-rust-wasm-prereq\]/);
+    assert.match(badRun.stderr, /\[readme-simulated-decision-path\]/);
+    assert.match(badRun.stderr, /\[readme-token-bound-webhook\]/);
     assert.match(badRun.stderr, /\[quickstart-rust-wasm-prereq\]/);
+    assert.match(badRun.stderr, /\[quickstart-simulated-decision-path\]/);
+    assert.match(badRun.stderr, /\[quickstart-token-bound-webhook\]/);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
@@ -1943,18 +1991,22 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   const customInputPath = join(workDir, 'custom-10.json');
   await writeFile(customInputPath, customInputRaw);
 
-  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings, businessOutcomeVerified=true.
+  // 1. Default run (no --input): uses static pinData ($610) -> platinum branch, no pinWarnings, simulatedDecisionPathVerified=true.
   const defaultRun = capture();
   assert.equal(await runCli(['test', flowPath, '--dry-run'], defaultRun.io), 0);
   const defaultBody = JSON.parse(defaultRun.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean }>;
   };
   assert.equal(defaultBody.ok, true);
+  assert.equal(defaultBody.simulatedDecisionPathVerified, true);
   assert.equal(defaultBody.businessOutcomeVerified, true);
+  assert.equal(defaultBody.liveProviderVerified, false);
   assert.deepEqual(defaultBody.requiredFixtures, []);
   assert.equal(defaultBody.pinWarnings, undefined);
   assert.equal(defaultRun.err(), '');
@@ -1965,13 +2017,17 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--dry-run'], shadowedRun.io), 0);
   const shadowedBody = JSON.parse(shadowedRun.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
   };
   assert.equal(shadowedBody.ok, true);
+  assert.equal(shadowedBody.simulatedDecisionPathVerified, false);
   assert.equal(shadowedBody.businessOutcomeVerified, false);
+  assert.equal(shadowedBody.liveProviderVerified, false);
   assert.deepEqual(shadowedBody.requiredFixtures, []);
   const extractShadowed = shadowedBody.steps.find(s => s.nodeId === 'extract_order');
   assert.strictEqual(extractShadowed?.output?.order_id, '9007199254740993');
@@ -1981,18 +2037,26 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.match(shadowedBody.pinWarnings[0]!, /get_order/);
   assert.match(shadowedBody.pinWarnings[0]!, /--ignore-pins/);
   assert.match(shadowedRun.err(), /Warning:.*get_order.*--ignore-pins/);
-  assert.match(shadowedRun.err(), /businessOutcomeVerified=false/);
+  assert.match(shadowedRun.err(), /simulatedDecisionPathVerified=false/);
+  assert.match(shadowedRun.err(), /liveProviderVerified=false/);
 
   // 2b. Custom --input WITHOUT --ignore-pins WITH --strict exits 1 due to pinWarnings.
   const shadowedStrict = capture();
   assert.equal(await runCli(['test', flowPath, '--input', customInputRaw, '--strict', '--dry-run'], shadowedStrict.io), 1);
-  const shadowedStrictBody = JSON.parse(shadowedStrict.out()) as { ok: boolean; businessOutcomeVerified: boolean };
+  const shadowedStrictBody = JSON.parse(shadowedStrict.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
+  };
   assert.equal(shadowedStrictBody.ok, true);
+  assert.equal(shadowedStrictBody.simulatedDecisionPathVerified, false);
   assert.equal(shadowedStrictBody.businessOutcomeVerified, false);
-  assert.match(shadowedStrict.err(), /Strict test failed: businessOutcomeVerified=false/);
+  assert.equal(shadowedStrictBody.liveProviderVerified, false);
+  assert.match(shadowedStrict.err(), /Strict test failed: simulatedDecisionPathVerified=false/);
 
   // 3. Custom --input WITH --ignore-pins (inline JSON): preserves 64-bit ID verbatim, routes $10 order to standard,
-  // emits businessOutcomeVerified=false + requiredFixtures=['get_order'], and exits 0 by default!
+  // emits simulatedDecisionPathVerified=false + liveProviderVerified=false + requiredFixtures=['get_order'], and exits 0 by default!
   const ignoredInline = capture();
   assert.equal(
     await runCli(['test', flowPath, '--input', customInputRaw, '--ignore-pins', '--dry-run'], ignoredInline.io),
@@ -2000,18 +2064,23 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   );
   const ignoredBody = JSON.parse(ignoredInline.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     pinWarnings?: string[];
     steps: Array<{ nodeId: string; usedPinData: boolean; output?: Record<string, unknown> }>;
     provenance: DryRunProvenanceSummary;
   };
   assert.equal(ignoredBody.ok, true);
+  assert.equal(ignoredBody.simulatedDecisionPathVerified, false);
   assert.equal(ignoredBody.businessOutcomeVerified, false);
+  assert.equal(ignoredBody.liveProviderVerified, false);
   assert.deepEqual(ignoredBody.requiredFixtures, ['get_order']);
   assert.equal(ignoredBody.pinWarnings, undefined);
   assert.equal(ignoredInline.err().includes('Warning:'), false);
-  assert.match(ignoredInline.err(), /businessOutcomeVerified=false/);
+  assert.match(ignoredInline.err(), /simulatedDecisionPathVerified=false/);
+  assert.match(ignoredInline.err(), /liveProviderVerified=false/);
   assert.match(ignoredInline.err(), /spend_tier/);
   assert.match(ignoredInline.err(), /get_order/);
   assert.strictEqual(ignoredBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
@@ -2028,15 +2097,19 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   );
   const ignoredStrictBody = JSON.parse(ignoredStrict.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     provenance: DryRunProvenanceSummary;
   };
   assert.equal(ignoredStrictBody.ok, true);
+  assert.equal(ignoredStrictBody.simulatedDecisionPathVerified, false);
   assert.equal(ignoredStrictBody.businessOutcomeVerified, false);
+  assert.equal(ignoredStrictBody.liveProviderVerified, false);
   assert.deepEqual(ignoredStrictBody.requiredFixtures, ['get_order']);
   assert.deepEqual(ignoredStrictBody.provenance.inconclusive, ['spend_tier']);
-  assert.match(ignoredStrict.err(), /Strict test failed: businessOutcomeVerified=false/);
+  assert.match(ignoredStrict.err(), /Strict test failed: simulatedDecisionPathVerified=false/);
   assert.match(ignoredStrict.err(), /inconclusive=\[spend_tier\]/);
   assert.match(ignoredStrict.err(), /requiredFixtures=\[get_order\]/);
 
@@ -2048,12 +2121,16 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   );
   const ignoredFileBody = JSON.parse(ignoredFile.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
   };
   assert.equal(ignoredFileBody.ok, true);
+  assert.equal(ignoredFileBody.simulatedDecisionPathVerified, false);
   assert.equal(ignoredFileBody.businessOutcomeVerified, false);
+  assert.equal(ignoredFileBody.liveProviderVerified, false);
   assert.deepEqual(ignoredFileBody.requiredFixtures, ['get_order']);
   assert.strictEqual(ignoredFileBody.steps.find(s => s.nodeId === 'extract_order')?.output?.order_id, '9007199254740993');
   assert.ok(ignoredFileBody.steps.some(s => s.nodeId === 'tag_standard'));
@@ -2085,7 +2162,7 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   }
 });
 
-test('test --strict succeeds (exit 0) with businessOutcomeVerified=true on a deterministic flow with 0 inconclusive steps and 0 pinWarnings', async (t) => {
+test('test --strict succeeds (exit 0) with simulatedDecisionPathVerified=true and liveProviderVerified=false on a deterministic flow with 0 inconclusive steps and 0 pinWarnings', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-strict-pass-'));
   t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
   const deterministicFlow = {
@@ -2133,13 +2210,17 @@ test('test --strict succeeds (exit 0) with businessOutcomeVerified=true on a det
   assert.equal(strictCap.err(), '');
   const body = JSON.parse(strictCap.out()) as {
     ok: boolean;
+    simulatedDecisionPathVerified: boolean;
     businessOutcomeVerified: boolean;
+    liveProviderVerified: boolean;
     requiredFixtures: string[];
     provenance: DryRunProvenanceSummary;
     steps: Array<{ nodeId: string; output?: Record<string, unknown> }>;
   };
   assert.equal(body.ok, true);
+  assert.equal(body.simulatedDecisionPathVerified, true);
   assert.equal(body.businessOutcomeVerified, true);
+  assert.equal(body.liveProviderVerified, false);
   assert.deepEqual(body.requiredFixtures, []);
   assert.deepEqual(body.provenance.inconclusive, []);
   assert.strictEqual(body.steps.find(s => s.nodeId === 'calc')?.output?.order_id, '9007199254740993');

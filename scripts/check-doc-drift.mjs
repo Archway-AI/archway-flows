@@ -50,6 +50,11 @@ const GLOBAL_FORBIDDEN_RULES = [
     pattern: /production-ready\s+out\s+of\s+the\s+box/i,
     message: 'Avoid premature "production-ready out of the box" wording; use Developer preview / Workflow-tested in CI framing and advise verifying on a Shopify Partners dev store.',
   },
+  {
+    id: 'ambiguous-webhook-secret-env',
+    pattern: /\bARCHWAY_FLOWS_WEBHOOK_SECRET\b/,
+    message: 'Do not document ARCHWAY_FLOWS_WEBHOOK_SECRET for per-flow signed webhooks; use token-bound env:ARCHWAY_FLOWS_WH_* references via mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_....',
+  },
 ];
 
 function findLineNumber(text, index) {
@@ -97,11 +102,17 @@ export function checkDocDrift(root = ROOT) {
     }
   }
 
-  // README.md build-from-source Rust WASM prerequisite
+  // README.md build-from-source Rust WASM prerequisite, simulated-path semantics, and token-bound webhook signing
   const readme = docs.get('README.md');
   if (readme) {
     if (!/wasm32-unknown-unknown/.test(readme) || !/\bRust\b/.test(readme)) {
       errors.push('[readme-rust-wasm-prereq] README.md: must document the Rust toolchain + wasm32-unknown-unknown prerequisite alongside pnpm build.');
+    }
+    if (!readme.includes('simulatedDecisionPathVerified') || !readme.includes('liveProviderVerified')) {
+      errors.push('[readme-simulated-decision-path] README.md: must clarify simulatedDecisionPathVerified and liveProviderVerified: false on archway-flows test.');
+    }
+    if (!readme.includes('mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_')) {
+      errors.push('[readme-token-bound-webhook] README.md: must document token-bound webhook signing via mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_....');
     }
   }
 
@@ -110,6 +121,12 @@ export function checkDocDrift(root = ROOT) {
   if (quickstart) {
     if (!/wasm32-unknown-unknown/.test(quickstart) || !/\bRust\b/.test(quickstart)) {
       errors.push('[quickstart-rust-wasm-prereq] docs/SHOPIFY-QUICKSTART.md: must document the Rust toolchain + wasm32-unknown-unknown prerequisite alongside pnpm build.');
+    }
+    if (!quickstart.includes('simulatedDecisionPathVerified') || !quickstart.includes('liveProviderVerified')) {
+      errors.push('[quickstart-simulated-decision-path] docs/SHOPIFY-QUICKSTART.md: must clarify simulatedDecisionPathVerified and liveProviderVerified: false for dry-run tests.');
+    }
+    if (!quickstart.includes('env:ARCHWAY_FLOWS_WH_')) {
+      errors.push('[quickstart-token-bound-webhook] docs/SHOPIFY-QUICKSTART.md: must document token-bound env:ARCHWAY_FLOWS_WH_* webhook secret references.');
     }
     const badTemplateMatch = /examples\/templates\/commerce-high-value-order-hold\.flow\.json/.exec(quickstart);
     if (badTemplateMatch) {

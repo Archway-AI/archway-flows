@@ -201,11 +201,11 @@ Start with **`examples/standalone/shopify-webhook-vip-order-tag.flow.json`** (`s
 
 *(Want a custom VIP tag name such as `vip-high-value`? Copy `examples/standalone/shopify-webhook-vip-order-tag.flow.json`, edit `"tag": "spend-platinum"` in `tag_platinum` to `"tag": "vip-high-value"`, and apply your copy instead.)*
 
-### 1. Configure the Shopify webhook signing secret
+### 1. Configure the token-bound Shopify webhook signing secret (`ARCHWAY_FLOWS_WH_*`)
 
-`flows-api` verifies every inbound Shopify webhook using constant-time base64 HMAC-SHA256 (`X-Shopify-Hmac-Sha256`) over the raw request bytes, deduplicates retries via `X-Shopify-Webhook-Id`, and reads the signing secret from an environment variable matching `^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$` so the secret never enters Postgres.
+`flows-api` verifies every inbound signed provider webhook using **token-bound secret references** — there is no global unnamed webhook signing env var for provider triggers. Each minted webhook token binds to an explicit secret reference via `mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_...` (validated against `^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$`), so multiple stores or providers can each use their own signing secret without any secret entering Postgres. For Shopify webhooks, `flows-api` verifies constant-time base64 HMAC-SHA256 (`X-Shopify-Hmac-Sha256`) over the raw request bytes and deduplicates retries via `X-Shopify-Webhook-Id`.
 
-Add your Shopify webhook signing secret to `.env` and restart `flows-api`:
+Add your Shopify webhook signing secret to `.env` under a descriptive `ARCHWAY_FLOWS_WH_*` variable (for example `ARCHWAY_FLOWS_WH_SHOPIFY`) and restart `flows-api`:
 
 ```env
 ARCHWAY_FLOWS_WH_SHOPIFY=<your-shopify-webhook-signing-secret>
@@ -228,7 +228,7 @@ node packages/cli/dist/index.js test \
   --dry-run
 ```
 
-Confirm `"ok": true`, `"businessOutcomeVerified": true`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch. To dry-run with a custom order payload instead of static step `pinData` (for example, a `$10.00` order with a 64-bit Shopify ID preserved losslessly), pass `--input` with `--ignore-pins` (and add `--strict` in CI to exit `1` whenever `businessOutcomeVerified` is `false` due to unpinned lookups listed in `requiredFixtures`):
+Confirm `"ok": true`, `"simulatedDecisionPathVerified": true` (alongside `"businessOutcomeVerified": true`), `"liveProviderVerified": false`, `"externalCallsExecuted": 0`, and that the dry-run takes the `platinum` -> `tag_platinum` branch. To dry-run with a custom order payload instead of static step `pinData` (for example, a `$10.00` order with a 64-bit Shopify ID preserved losslessly), pass `--input` with `--ignore-pins` (and add `--strict` in CI to verify the **simulated decision path** — exiting `1` whenever `simulatedDecisionPathVerified` is `false` due to unpinned lookups listed in `requiredFixtures` or shadowed `pinWarnings`, still with zero live provider writes and `"liveProviderVerified": false`):
 
 ```sh
 node packages/cli/dist/index.js test \
@@ -440,7 +440,7 @@ Inspect the **`provenance`** summary in the JSON output:
 }
 ```
 
-Every step is explicitly classified as `executed` (pure kernel/transform/branch or JavaScript `code` evaluated inside a bounded isolated `node:vm` sandbox), `simulated` (synthetic dry-run output), `pinned` (user `pinData`), `suppressed` (external write, HTTP write, or approval skipped in dry-run), or `skipped` (`draft` mode or unreached branch), and `externalCallsExecuted` is always `0`. Any branch that reads from a `simulated` or `suppressed` step (such as `is_unfulfilled` after an unpinned `refresh_order`) is explicitly flagged in `provenance.inconclusive` so you can pin realistic mock data before relying on its path.
+Every step is explicitly classified as `executed` (pure kernel/transform/branch or JavaScript `code` evaluated inside a bounded isolated `node:vm` sandbox), `simulated` (synthetic dry-run output), `pinned` (user `pinData`), `suppressed` (external write, HTTP write, or approval skipped in dry-run), or `skipped` (`draft` mode or unreached branch), and `externalCallsExecuted` is always `0`. Any branch that reads from a `simulated` or `suppressed` step (such as `is_unfulfilled` after an unpinned `refresh_order`) is explicitly flagged in `provenance.inconclusive` so you can pin realistic mock data before relying on its path. Whenever `provenance.inconclusive` is non-empty (or static `pinData` shadows custom `--input`), top-level `simulatedDecisionPathVerified` (and `businessOutcomeVerified`) is `false` and `--strict` exits `1`; `liveProviderVerified` is always `false` in `test` output because dry-runs verify the simulated decision path rather than live provider writes.
 
 ---
 

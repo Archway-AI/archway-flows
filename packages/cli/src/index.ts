@@ -107,7 +107,7 @@ const COMMANDS: readonly CommandHelp[] = [
       ['--input <file|json>', 'Trigger payload JSON file or inline JSON (preserves 64-bit integer IDs losslessly)'],
       ['--trigger <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
       ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
-      ['--strict', 'Exit non-zero (1) when businessOutcomeVerified is false (inconclusive branches or pin warnings)'],
+      ['--strict', 'Verify the simulated decision path (zero inconclusive branches and zero shadowed pinWarnings; zero live provider writes) and exit 1 when simulatedDecisionPathVerified is false'],
       ['--dry-run', 'Explicitly mark dry-run simulation mode'],
     ],
     examples: [
@@ -341,11 +341,12 @@ const COMMANDS: readonly CommandHelp[] = [
       ['<slug>', 'Flow slug (or pass --slug <slug>)'],
       ['--slug <slug>', 'Flow slug'],
       ['--kind <kind>', 'Trigger kind: webhook (default), form, or chat'],
-      ['--secret-ref <ref>', 'Optional webhook_secret_ref value'],
+      ['--secret-ref <ref>', 'Token-bound webhook_secret_ref (for example env:ARCHWAY_FLOWS_WH_SHOPIFY)'],
       ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
       ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
     ],
     examples: [
+      'archway-flows mint-token shopify-webhook-vip-order-tag --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_SHOPIFY',
       'archway-flows mint-token crm-intake --kind form',
     ],
   },
@@ -1928,14 +1929,16 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         ignorePins: options.ignorePins,
       });
       const requiredFixtures = computeRequiredFixtures(provenance, result.steps);
-      const businessOutcomeVerified =
+      const simulatedDecisionPathVerified =
         result.ok && provenance.inconclusive.length === 0 && pinWarnings.length === 0;
+      const businessOutcomeVerified = simulatedDecisionPathVerified;
+      const liveProviderVerified = false as const;
       if (pinWarnings.length > 0) {
         for (const warning of pinWarnings) {
           io.stderr(`Warning: ${warning}\n`);
         }
       }
-      if (result.ok && !businessOutcomeVerified) {
+      if (result.ok && !simulatedDecisionPathVerified) {
         const details: string[] = [];
         if (provenance.inconclusive.length > 0) {
           details.push(`inconclusive=[${provenance.inconclusive.join(', ')}]`);
@@ -1956,23 +1959,25 @@ export async function runCli(argv: readonly string[], io: CliIo = {
           }
           const actionHint = hints.length > 0 ? ` Next step: ${hints.join(' and ')}.` : '';
           io.stderr(
-            `Strict test failed: businessOutcomeVerified=false (${details.join('; ')}).${actionHint}\n`,
+            `Strict test failed: simulatedDecisionPathVerified=false (${details.join('; ')}; liveProviderVerified=false).${actionHint}\n`,
           );
         } else {
           io.stderr(
-            `Dry-run summary: businessOutcomeVerified=false (${details.join('; ')}). Pass --strict to fail CI when business outcomes are unverified.\n`,
+            `Dry-run summary: simulatedDecisionPathVerified=false (${details.join('; ')}; liveProviderVerified=false). Pass --strict to fail CI when the simulated decision path is unverified.\n`,
           );
         }
       }
       io.stdout(json({
         ...result,
+        simulatedDecisionPathVerified,
         businessOutcomeVerified,
+        liveProviderVerified,
         requiredFixtures,
         provenance,
         ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
       }));
       if (!result.ok) return 1;
-      if (options.strict && !businessOutcomeVerified) return 1;
+      if (options.strict && !simulatedDecisionPathVerified) return 1;
       return 0;
     }
     if (command === 'import-n8n') {
