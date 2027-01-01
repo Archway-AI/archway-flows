@@ -67,8 +67,11 @@ export function studioSearch(source: StudioDataSource, create: boolean, visit: (
     }
     const failure = [automations, history, catalog].find(reply => reply.status === 'rejected');
     if (failure && !rows.length) throw failure.reason;
-    if (rows.length) rows.push(result('Runs', 'Run search covers the 50 newest runs.', '/runs',
-      failure ? 'Some results could not load.' : undefined, 'Open runs'));
+    if (rows.length) {
+      const label = history.status === 'rejected' ? 'Recent runs could not load.' : 'Run search covers the 50 newest runs.';
+      const otherFailure = automations.status === 'rejected' || catalog.status === 'rejected';
+      rows.push(result('Runs', label, '/runs', otherFailure ? 'Some results could not load.' : undefined, 'Open runs'));
+    }
     return rows;
   };
 }

@@ -266,6 +266,28 @@ it('shows the signed-in organization and bound store while navigating settings',
   }
 });
 
+it('keeps the run search limit when only the app catalog fails', async () => {
+  const source = makeDataSource();
+  source.listExtensions = async () => { throw new Error('Catalog unavailable'); };
+  const rows = await studioSearch(source, false, vi.fn())('General');
+  expect(rows).toContainEqual(expect.objectContaining({ group: 'Pages', label: 'General' }));
+  expect(rows.at(-1)).toMatchObject({
+    label: 'Run search covers the 50 newest runs.', detail: 'Some results could not load.', hint: 'Open runs',
+  });
+});
+
+it('distinguishes a failed run search without matches from an empty result', async () => {
+  const source = makeDataSource();
+  const failure = new Error('Runs unavailable');
+  const runs = vi.spyOn(source, 'listRuns').mockRejectedValueOnce(failure);
+  const search = studioSearch(source, false, vi.fn());
+  expect((await search('')).some(row => row.group === 'Runs')).toBe(false);
+  expect(runs).not.toHaveBeenCalled();
+  const query = 'no-such-automation-or-run';
+  await expect(search(query)).rejects.toBe(failure);
+  await expect(search(query)).resolves.toEqual([]);
+});
+
 it('shares one record lookup between keystrokes and limits creation to editors', async () => {
   const source = makeDataSource();
   const lookup = vi.spyOn(source, 'listFlowSummaries').mockResolvedValue([
@@ -279,9 +301,13 @@ it('shares one record lookup between keystrokes and limits creation to editors',
   expect((await studioSearch(source, true, visit)('')).some(row => row.label === 'New automation')).toBe(true);
   const partial = await search('fr');
   expect(partial.some(row => row.label === SAMPLE_FLOW.title)).toBe(true);
-  expect(partial.at(-1)?.detail).toContain('Some results could not load.');
+  expect(partial.at(-1)).toMatchObject({ label: 'Recent runs could not load.', hint: 'Open runs' });
+  expect(partial.at(-1)?.detail).toBeUndefined();
   expect(partial[0]?.icon).toBeTruthy();
-  await studioSearch(source, false, visit, lists)('fr');
+  partial.at(-1)!.onSelect();
+  expect(visit).toHaveBeenCalledWith('/runs');
+  const recovered = await studioSearch(source, false, visit, lists)('fr');
+  expect(recovered.at(-1)?.label).toBe('Run search covers the 50 newest runs.');
   expect(runs).toHaveBeenCalledTimes(2);
   const rows = await search('frame test');
   rows.find(row => row.label === SAMPLE_FLOW.title)!.onSelect();
