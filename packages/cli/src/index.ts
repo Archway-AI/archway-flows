@@ -3,7 +3,7 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
@@ -96,7 +96,7 @@ const COMMANDS: readonly CommandHelp[] = [
     name: 'test',
     group: 'authoring',
     usage: 'archway-flows test <file> [--trigger <file>] [--dry-run]',
-    summary: 'Simulate a flow locally with zero external writes.',
+    summary: 'Simulate a flow locally with zero external writes and per-step provenance.',
     options: [
       ['<file>', 'Path to a flow definition JSON file'],
       ['--trigger <file>', 'JSON file providing the trigger payload'],
@@ -213,6 +213,19 @@ const COMMANDS: readonly CommandHelp[] = [
     ],
     examples: [
       'archway-flows apply archway.flows.config.json --live --api http://127.0.0.1:4101',
+    ],
+  },
+  {
+    name: 'list',
+    group: 'runtime',
+    usage: 'archway-flows list [--api <url>] [--token <token>]',
+    summary: 'List flows in the current organization.',
+    options: [
+      ['--api <url>', 'Flows API base URL (or ARCHWAY_FLOWS_API_URL)'],
+      ['--token <token>', 'Bearer token (or ARCHWAY_FLOWS_TOKEN)'],
+    ],
+    examples: [
+      'archway-flows list --api http://127.0.0.1:4101',
     ],
   },
   {
@@ -490,6 +503,213 @@ function packFromInput(value: unknown) {
 
 function json(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+export type DryRunStepProvenanceKind = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
+
+export interface DryRunStepProvenance {
+  readonly nodeId: string;
+  readonly type: string;
+  readonly status: 'succeeded' | 'failed' | 'unreached';
+  readonly provenance: DryRunStepProvenanceKind;
+  readonly reason: string;
+}
+
+export interface DryRunProvenanceSummary {
+  readonly externalCallsExecuted: 0;
+  readonly counts: Readonly<Record<DryRunStepProvenanceKind, number>>;
+  readonly steps: readonly DryRunStepProvenance[];
+}
+
+interface DeclaredNodeInfo {
+  readonly id: string;
+  readonly type: string;
+  readonly node: Record<string, unknown>;
+}
+
+const PURE_KERNEL_NODE_TYPES = new Set([
+  'transform',
+  'branch',
+  'switch',
+  'split_out',
+  'aggregate',
+  'sort',
+  'limit',
+  'dedupe',
+  'compare_datasets',
+  'noop',
+  'for_each',
+  'parallel',
+  'merge',
+  'respond_to_webhook',
+  'stop_and_error',
+]);
+
+const EXTERNAL_ACTION_NODE_TYPES = new Set(['cli', 'subflow', 'agent', 'agent_loop']);
+const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function collectDeclaredNodes(
+  rawNodes: unknown,
+  out: DeclaredNodeInfo[],
+  byId: Map<string, Record<string, unknown>>,
+  depth = 0,
+): void {
+  if (depth > 16 || !Array.isArray(rawNodes)) return;
+  for (const entry of rawNodes) {
+    if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.type !== 'string') continue;
+    if (!byId.has(entry.id)) {
+      byId.set(entry.id, entry);
+      out.push({ id: entry.id, type: entry.type, node: entry });
+    }
+    if (entry.type === 'for_each') {
+      if (Array.isArray(entry.body)) {
+        collectDeclaredNodes(entry.body, out, byId, depth + 1);
+      } else if (isRecord(entry.body) && Array.isArray(entry.body.nodes)) {
+        collectDeclaredNodes(entry.body.nodes, out, byId, depth + 1);
+      }
+    }
+  }
+}
+
+function classifyDryRunStep(
+  step: DryRunStepTrace,
+  nodeDef: Record<string, unknown> | undefined,
+  executedReadOnlyHooks: number,
+): { readonly provenance: DryRunStepProvenanceKind; readonly reason: string } {
+  if (step.usedPinData) {
+    return { provenance: 'pinned', reason: 'pin_data' };
+  }
+  const outputObj = isRecord(step.output) ? step.output : null;
+  if (
+    outputObj !== null &&
+    outputObj.skipped === true &&
+    (outputObj.runMode === 'draft' || nodeDef?.runMode === 'draft')
+  ) {
+    return { provenance: 'skipped', reason: 'draft_mode' };
+  }
+  if (
+    step.paused === true ||
+    (outputObj !== null && outputObj.paused === true && (outputObj.runMode === 'manual' || nodeDef?.runMode === 'manual'))
+  ) {
+    return { provenance: 'suppressed', reason: 'manual_approval_paused' };
+  }
+  if (step.type === 'approval') {
+    return { provenance: 'suppressed', reason: 'approval_suppressed_in_dry_run' };
+  }
+  if (step.type === 'http_request') {
+    const method = typeof nodeDef?.method === 'string' ? nodeDef.method.toUpperCase() : 'GET';
+    const isReadOnlyHttp =
+      READ_ONLY_HTTP_METHODS.has(method) &&
+      nodeDef?.sideEffects !== 'idempotent' &&
+      nodeDef?.sideEffects !== 'non_idempotent';
+    return isReadOnlyHttp
+      ? { provenance: 'simulated', reason: 'synthetic_http_read_output' }
+      : { provenance: 'suppressed', reason: 'http_write_suppressed' };
+  }
+  if (step.type === 'connect_tool') {
+    return nodeDef?.sideEffects === 'none'
+      ? { provenance: 'simulated', reason: 'synthetic_read_only_tool_output' }
+      : { provenance: 'suppressed', reason: 'external_write_suppressed' };
+  }
+  if (EXTERNAL_ACTION_NODE_TYPES.has(step.type)) {
+    return { provenance: 'suppressed', reason: 'external_action_suppressed' };
+  }
+  if (step.type === 'file_transform') {
+    return step.skippedWrite === true || nodeDef?.operation === 'blob_put'
+      ? { provenance: 'suppressed', reason: 'external_write_suppressed' }
+      : { provenance: 'simulated', reason: 'synthetic_file_transform_output' };
+  }
+  if (step.type === 'code') {
+    const isStubbedCode =
+      step.skippedWrite === true ||
+      (outputObj !== null &&
+        outputObj.dryRun === true &&
+        (outputObj.skippedWrite === true || outputObj.simulated === true));
+    return isStubbedCode
+      ? { provenance: 'simulated', reason: 'code_not_evaluated_in_dry_run' }
+      : { provenance: 'executed', reason: 'code_evaluated' };
+  }
+  if (step.type === 'query' || step.type === 'refresh_entity') {
+    const isSynthetic = outputObj !== null && outputObj.dryRun === true;
+    return !isSynthetic && executedReadOnlyHooks > 0
+      ? { provenance: 'executed', reason: 'read_only_hook_executed' }
+      : { provenance: 'simulated', reason: 'synthetic_read_only_output' };
+  }
+  if (step.type === 'wait' || step.type === 'hold_until') {
+    return { provenance: 'simulated', reason: 'timer_simulated' };
+  }
+  if (step.type === 'llm') {
+    return { provenance: 'simulated', reason: 'synthetic_llm_preview' };
+  }
+  if (step.skippedWrite === true) {
+    return { provenance: 'suppressed', reason: 'external_write_suppressed' };
+  }
+  if (outputObj !== null && outputObj.dryRun === true && outputObj.simulated === true) {
+    return { provenance: 'simulated', reason: 'synthetic_dry_run_output' };
+  }
+  if (PURE_KERNEL_NODE_TYPES.has(step.type)) {
+    return { provenance: 'executed', reason: 'kernel_evaluated' };
+  }
+  return { provenance: 'simulated', reason: 'synthetic_dry_run_output' };
+}
+
+export function buildDryRunProvenance(
+  definition: unknown,
+  result: DryRunSimulationResult & { readonly trace?: readonly DryRunStepTrace[] },
+): DryRunProvenanceSummary {
+  const declaredNodes: DeclaredNodeInfo[] = [];
+  const nodeMap = new Map<string, Record<string, unknown>>();
+  if (isRecord(definition)) {
+    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap);
+  }
+  const traceSteps: readonly DryRunStepTrace[] = Array.isArray(result.steps)
+    ? result.steps
+    : Array.isArray(result.trace)
+      ? result.trace
+      : [];
+  const reachedIds = new Set<string>();
+  const classifiedSteps: DryRunStepProvenance[] = [];
+  for (const step of traceSteps) {
+    reachedIds.add(step.nodeId);
+    const { provenance, reason } = classifyDryRunStep(
+      step,
+      nodeMap.get(step.nodeId),
+      result.executedReadOnlyHooks,
+    );
+    classifiedSteps.push({
+      nodeId: step.nodeId,
+      type: step.type,
+      status: step.status,
+      provenance,
+      reason,
+    });
+  }
+  for (const declared of declaredNodes) {
+    if (!reachedIds.has(declared.id)) {
+      classifiedSteps.push({
+        nodeId: declared.id,
+        type: declared.type,
+        status: 'unreached',
+        provenance: 'skipped',
+        reason: 'unreached',
+      });
+    }
+  }
+  const counts: Record<DryRunStepProvenanceKind, number> = {
+    executed: 0,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 0,
+    skipped: 0,
+  };
+  for (const entry of classifiedSteps) {
+    counts[entry.provenance] += 1;
+  }
+  return {
+    externalCallsExecuted: 0,
+    counts,
+    steps: classifiedSteps,
+  };
 }
 
 async function responseBody(response: Response): Promise<unknown> {
@@ -1084,7 +1304,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (command === 'test') {
       const definition = await readJson(options.path);
       const result = await simulateFlowDryRun(definition, options.trigger ? { triggerPayload: await readJson(options.trigger) } : {});
-      io.stdout(json(result));
+      const provenance = buildDryRunProvenance(definition, result);
+      io.stdout(json({ ...result, provenance }));
       return result.ok ? 0 : 1;
     }
     if (command === 'import-n8n') {
@@ -1237,6 +1458,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         if (!planResponse.ok || !isRecord(planBody) || planBody.ok !== true || typeof planBody.before_revision !== 'string' || typeof planBody.plan_hash !== 'string') { io.stdout(json(planBody)); return 1; }
         request = { method: 'POST', headers, body: JSON.stringify({ config, dry_run: false, prune: options.prune, expected_revision: planBody.before_revision, plan_hash: planBody.plan_hash }) };
       }
+    } else if (command === 'list') {
+      if (options.path) throw new Error('Unexpected positional argument');
+      url = new URL('v1/flows', base);
     } else if (command === 'export') {
       url = new URL('v1/config/export', base);
     } else {

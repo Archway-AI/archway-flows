@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { importN8nWorkflow } from '@archwayai/flows-config';
 import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
-import { runCli, type CliIo, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
+import { buildDryRunProvenance, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
 const example = fileURLToPath(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url));
 let dir = '';
@@ -1267,7 +1267,7 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
     assert.match(res.out(), /Usage:\n  archway-flows <command> \[options\]/);
     for (const cmd of [
       'init', 'validate', 'test', 'import-n8n', 'import-shopify-flow', 'import-openapi',
-      'verify-bundle', 'plan', 'apply', 'export', 'runs', 'replay',
+      'verify-bundle', 'plan', 'apply', 'list', 'export', 'runs', 'replay',
       'discover-tools', 'trigger', 'watch', 'mint-token', 'approvals',
     ]) {
       assert.ok(res.out().includes(cmd), `global help should list ${cmd}`);
@@ -1309,4 +1309,150 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   assert.equal(await runCli(['unknown-cmd', '--help'], unknownWithHelp.io), 1);
   assert.equal(unknownWithHelp.out(), '');
   assert.match(JSON.parse(unknownWithHelp.err()).error, /Usage: archway-flows/);
+});
+
+test('test command emits accurate provenance across executed, simulated, pinned, suppressed, and skipped steps', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-provenance-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'a'.repeat(64)}`;
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'provenance-demo',
+    title: 'Dry-run provenance classification',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      pinned_lookup: { customer_id: 'cust_pinned_1', tier: 'vip' },
+    },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'normalize', type: 'transform', input: {}, fields: { tier: { $expr: 'upper(trigger.tier)' } } },
+      { id: 'pinned_lookup', type: 'query', tool: 'shopify_get_customer', schemaHash, sideEffects: 'none', args: { customer_id: 'cust_1' } },
+      { id: 'sim_refresh', type: 'refresh_entity', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'wait_step', type: 'wait', durationSec: 3600 },
+      { id: 'http_read', type: 'http_request', method: 'GET', url: 'https://api.example.com/v1/orders' },
+      { id: 'code_stub', type: 'code', language: 'javascript', code: 'export default function run(input) { return input; }', input: {} },
+      { id: 'check_tier', type: 'branch', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'VIP' } },
+      { id: 'approve_hold', type: 'approval', title: 'Approve VIP hold', input: { order_id: 'ord_1' } },
+      { id: 'http_write', type: 'http_request', method: 'POST', url: 'https://api.example.com/v1/holds', sideEffects: 'non_idempotent', idempotencyKey: 'hold:ord_1', body: {} },
+      { id: 'tag_order', type: 'connect_tool', tool: 'shopify_add_order_tag', schemaHash, sideEffects: 'idempotent', args: { order_id: 'ord_1', tag: 'vip' } },
+      { id: 'draft_alert', type: 'connect_tool', tool: 'slack_post_message', schemaHash, sideEffects: 'non_idempotent', idempotencyKey: 'slack:ord_1', runMode: 'draft', args: { channel: '#ops', text: 'VIP' } },
+      { id: 'unreached_fallback', type: 'noop', output: { path: 'standard' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'normalize' },
+      { from: 'normalize', port: 'out', to: 'pinned_lookup' },
+      { from: 'pinned_lookup', port: 'out', to: 'sim_refresh' },
+      { from: 'sim_refresh', port: 'out', to: 'wait_step' },
+      { from: 'wait_step', port: 'out', to: 'http_read' },
+      { from: 'http_read', port: 'out', to: 'code_stub' },
+      { from: 'code_stub', port: 'out', to: 'check_tier' },
+      { from: 'check_tier', port: 'true', to: 'approve_hold' },
+      { from: 'approve_hold', port: 'approved', to: 'http_write' },
+      { from: 'http_write', port: 'out', to: 'tag_order' },
+      { from: 'tag_order', port: 'out', to: 'draft_alert' },
+      { from: 'check_tier', port: 'false', to: 'unreached_fallback' },
+    ],
+  };
+  const flowPath = join(workDir, 'provenance.flow.json');
+  const triggerPath = join(workDir, 'trigger.json');
+  await writeFile(flowPath, JSON.stringify(flowDef));
+  await writeFile(triggerPath, JSON.stringify({ tier: 'vip' }));
+
+  const captured = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', triggerPath, '--dry-run'], captured.io), 0);
+  const body = JSON.parse(captured.out()) as {
+    ok: boolean;
+    executedExternalWrites: number;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.executedExternalWrites, 0);
+  assert.equal(body.provenance.externalCallsExecuted, 0);
+
+  const byNode = new Map(body.provenance.steps.map(step => [step.nodeId, step]));
+  assert.equal(byNode.get('normalize')?.provenance, 'executed');
+  assert.equal(byNode.get('check_tier')?.provenance, 'executed');
+  assert.equal(byNode.get('pinned_lookup')?.provenance, 'pinned');
+  assert.equal(byNode.get('sim_refresh')?.provenance, 'simulated');
+  assert.equal(byNode.get('wait_step')?.provenance, 'simulated');
+  assert.equal(byNode.get('http_read')?.provenance, 'simulated');
+  assert.equal(byNode.get('code_stub')?.provenance, 'simulated');
+  assert.equal(byNode.get('approve_hold')?.provenance, 'suppressed');
+  assert.equal(byNode.get('http_write')?.provenance, 'suppressed');
+  assert.equal(byNode.get('tag_order')?.provenance, 'suppressed');
+  assert.equal(byNode.get('draft_alert')?.provenance, 'skipped');
+  assert.equal(byNode.get('draft_alert')?.reason, 'draft_mode');
+  assert.equal(byNode.get('unreached_fallback')?.provenance, 'skipped');
+  assert.equal(byNode.get('unreached_fallback')?.status, 'unreached');
+  assert.equal(byNode.get('unreached_fallback')?.reason, 'unreached');
+
+  assert.deepEqual(body.provenance.counts, {
+    executed: 2,
+    simulated: 4,
+    pinned: 1,
+    suppressed: 3,
+    skipped: 2,
+  });
+
+  // Evaluated code node (e.g., when simulator runs with codeEvaluator) classifies as executed.
+  const evaluatedCodeProvenance = buildDryRunProvenance(
+    {
+      nodes: [
+        { id: 'eval_js', type: 'code' },
+        { id: 'manual_gate', type: 'connect_tool', runMode: 'manual' },
+        { id: 'write_blob', type: 'file_transform', operation: 'blob_put' },
+        { id: 'after_manual', type: 'noop' },
+      ],
+    },
+    {
+      ok: true,
+      dryRun: true,
+      executedExternalWrites: 0,
+      executedReadOnlyHooks: 0,
+      finalStatus: 'succeeded',
+      steps: [
+        { nodeId: 'eval_js', type: 'code', status: 'succeeded', usedPinData: false, output: { total: 42 } },
+        { nodeId: 'write_blob', type: 'file_transform', status: 'succeeded', usedPinData: false, skippedWrite: true, output: { $blob: { sha256: '0'.repeat(64) } } },
+        { nodeId: 'manual_gate', type: 'connect_tool', status: 'succeeded', usedPinData: false, skippedWrite: true, paused: true, output: { dryRun: true, runMode: 'manual', paused: true, pendingApproval: true, nodeId: 'manual_gate' } },
+      ],
+    },
+  );
+  const evalMap = new Map(evaluatedCodeProvenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(evalMap.get('eval_js')?.provenance, 'executed');
+  assert.equal(evalMap.get('eval_js')?.reason, 'code_evaluated');
+  assert.equal(evalMap.get('write_blob')?.provenance, 'suppressed');
+  assert.equal(evalMap.get('manual_gate')?.provenance, 'suppressed');
+  assert.equal(evalMap.get('manual_gate')?.reason, 'manual_approval_paused');
+  assert.equal(evalMap.get('after_manual')?.provenance, 'skipped');
+  assert.equal(evalMap.get('after_manual')?.status, 'unreached');
+
+  // Invalid flow still includes provenance with zero counts.
+  const invalidPath = join(workDir, 'invalid.flow.json');
+  await writeFile(invalidPath, '{}');
+  const invalidCap = capture();
+  assert.equal(await runCli(['test', invalidPath], invalidCap.io), 1);
+  const invalidBody = JSON.parse(invalidCap.out()) as { ok: boolean; provenance: DryRunProvenanceSummary };
+  assert.equal(invalidBody.ok, false);
+  assert.deepEqual(invalidBody.provenance, {
+    externalCallsExecuted: 0,
+    counts: { executed: 0, simulated: 0, pinned: 0, suppressed: 0, skipped: 0 },
+    steps: [],
+  });
+});
+
+test('list command fetches GET /v1/flows and rejects unexpected positional args', async () => {
+  const seen: string[] = [];
+  const listed = capture();
+  listed.io.fetch = async (input) => {
+    seen.push(String(input));
+    return Response.json({ ok: true, flows: [{ slug: 'order-vip', status: 'active' }] });
+  };
+  assert.equal(await runCli(['list', '--api', 'https://example.test', '--token', 'tok'], listed.io), 0);
+  assert.deepEqual(seen, ['https://example.test/v1/flows']);
+  assert.equal(JSON.parse(listed.out()).flows[0].slug, 'order-vip');
+
+  const extraArg = capture();
+  extraArg.io.fetch = async () => { throw new Error('should not be called'); };
+  assert.equal(await runCli(['list', 'unexpected', '--api', 'https://example.test'], extraArg.io), 1);
+  assert.match(JSON.parse(extraArg.err()).error, /Unexpected positional argument/);
 });

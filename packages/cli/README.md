@@ -26,13 +26,14 @@ Set `ARCHWAY_FLOWS_API_URL` and `ARCHWAY_FLOWS_TOKEN` (or pass `--api` and `--to
 | --- | --- |
 | `init` | Write a starter `archway.flows.config.v1` pack |
 | `validate` | Validate a flow definition or config pack locally |
-| `test` | Simulate a flow locally with zero external writes |
+| `test` | Simulate a flow locally with zero external writes and per-step provenance |
 | `import-shopify-flow` | Convert a Shopify Flow `.flow` or JSON export into an Archway Flow |
 | `import-n8n` | Convert an n8n workflow JSON export into an Archway Flow |
 | `import-openapi` | Generate a hash-pinned Connect tool pack from an OpenAPI 3.x spec |
 | `verify-bundle` | Verify an exported run provenance bundle offline |
 | `plan` | Preview config-as-code changes against the API |
 | `apply` | Apply a flow or config pack (`--live` to write) |
+| `list` | List flows in the current organization |
 | `export` | Export live flows and schedules as an `archway.flows.config.v1` pack |
 | `runs` | List recent workflow runs |
 | `replay` | Replay a historical run from a specific node |
