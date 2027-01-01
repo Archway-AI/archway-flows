@@ -103,14 +103,24 @@ fn anthropic_pricing(model: &str) -> Option<Pricing> {
 }
 
 fn openai_pricing(model: &str) -> Option<Pricing> {
-    let (input_per_million, output_per_million) = match () {
-        () if model
+    let has_segment = |needle: &str| {
+        model
             .split(['-', '.', ':', '_'])
-            .any(|segment| segment == "mini") =>
-        {
-            (0.4, 1.6)
-        }
+            .any(|segment| segment == needle)
+    };
+    if has_segment("pro") {
+        return None;
+    }
+    let (input_per_million, output_per_million) = match () {
+        () if model.starts_with("o3-mini") || model.starts_with("o4-mini") => (1.1, 4.4),
+        () if has_segment("nano") => (0.1, 0.4),
+        () if has_segment("mini") => (0.4, 1.6),
         () if model.starts_with("gpt-4o") => (2.5, 10.0),
+        () if model.starts_with("gpt-4.1") => (2.0, 8.0),
+        () if model.starts_with("gpt-5") => (1.25, 10.0),
+        () if model.starts_with("o1") => (15.0, 60.0),
+        () if model.starts_with("o3") => (2.0, 8.0),
+        () if model.starts_with("o4") => (1.1, 4.4),
         () => return None,
     };
     Some(Pricing {
@@ -139,7 +149,12 @@ fn known_pricing(provider: LlmProvider, model: &str) -> Option<Pricing> {
         LlmProvider::Openai => openai_pricing(model),
         LlmProvider::Gemini => gemini_pricing(model),
         LlmProvider::Openrouter | LlmProvider::Gateway => anthropic_pricing(model)
-            .or_else(|| gemini_pricing(model))
+            .or_else(|| {
+                model
+                    .starts_with("gemini")
+                    .then(|| gemini_pricing(model))
+                    .flatten()
+            })
             .or_else(|| openai_pricing(model)),
     }
 }
@@ -423,7 +438,19 @@ impl FlowActivities {
             timeout_ms,
         } = request;
         let invalid = || failure("LLM_INVALID_REQUEST", true);
-        if !spec.credential_ref.starts_with("connect:")
+        let env_ref_ok = self.has_dev_secret_bindings
+            && spec
+                .credential_ref
+                .strip_prefix("env:")
+                .is_some_and(|name| {
+                    (1..=128).contains(&name.len())
+                        && name
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+        if !(spec.credential_ref.starts_with("connect:") || env_ref_ok)
             || spec.model.is_empty()
             || spec
                 .max_cost_usd
@@ -1096,14 +1123,135 @@ mod tests {
             estimate_cost_usd(LlmProvider::Gateway, "google/gemini-2.5-pro", 0, 10_000) > budget
         );
         assert!(estimate_cost_usd(LlmProvider::Gateway, "gpt-4o-mini", 0, 10_000) < budget);
-        for mini in [
-            "gpt-4o-mini",
-            "gpt-5-mini",
-            "o4-mini",
-            "openai/gpt-4.1-mini",
-        ] {
+        for mini in ["gpt-4o-mini", "gpt-5-mini", "openai/gpt-4.1-mini"] {
             let cost = estimate_cost_usd(LlmProvider::Gateway, mini, 1_000_000, 1_000_000);
             assert!((cost - 2.0).abs() < 1e-9, "{mini}");
         }
+        for (model, expected) in [
+            ("gpt-4.1", 10.0),
+            ("gpt-5", 11.25),
+            ("o1-preview", 75.0),
+            ("o3", 10.0),
+            ("o4", 5.5),
+            ("gpt-4.1-nano", 0.5),
+        ] {
+            let cost = estimate_cost_usd(LlmProvider::Openai, model, 1_000_000, 1_000_000);
+            assert!(
+                (cost - expected).abs() < 1e-9,
+                "{model}: {cost} != {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_pro_models_fail_closed_and_reasoning_minis_use_reasoning_rates() {
+        for provider in [
+            LlmProvider::Openai,
+            LlmProvider::Gateway,
+            LlmProvider::Openrouter,
+        ] {
+            for pro in [
+                "gpt-5-pro",
+                "o1-pro",
+                "o3-pro",
+                "openai/gpt-5-pro",
+                "openai/o1-pro",
+                "openai/o3-pro",
+            ] {
+                assert!(
+                    known_pricing(provider, pro).is_none(),
+                    "{provider:?} {pro} should fail closed"
+                );
+            }
+            for reasoning_mini in [
+                "o3-mini",
+                "o4-mini",
+                "openai/o3-mini",
+                "openai/o4-mini",
+                "o3-mini-2025-01-31",
+            ] {
+                let input = estimate_cost_usd(provider, reasoning_mini, 1_000_000, 0);
+                let output = estimate_cost_usd(provider, reasoning_mini, 0, 1_000_000);
+                assert!(
+                    (input - 1.1).abs() < 1e-9,
+                    "{provider:?} {reasoning_mini} input: {input}"
+                );
+                assert!(
+                    (output - 4.4).abs() < 1e-9,
+                    "{provider:?} {reasoning_mini} output: {output}"
+                );
+            }
+        }
+
+        let server = mock(json_reply(200, chat("ok", 1, 1))).await;
+        let activities = flow_activities(&[server.addr], None);
+        for pro in ["gpt-5-pro", "o1-pro", "o3-pro"] {
+            let budgeted_gateway = spec(pro, &server, json!({"maxCostUsd": 1000.0}));
+            expect_code(
+                activities
+                    .complete_llm(request(budgeted_gateway, None))
+                    .await,
+                "LLM_PRICING_UNKNOWN",
+                true,
+            );
+            let budgeted_openai = pretty(LlmProvider::Openai, pro, json!({"maxCostUsd": 1000.0}));
+            expect_code(
+                activities
+                    .complete_llm(request(budgeted_openai, None))
+                    .await,
+                "LLM_PRICING_UNKNOWN",
+                true,
+            );
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn env_secret_ref_requires_dev_secret_bindings_and_resolves_when_enabled() {
+        use crate::{
+            activities::{FlowActivities, WorkerServices, outbound_testkit::outbound_for},
+            connect::ConnectClient,
+            control_plane::ControlPlaneClient,
+            secrets::{BoundSecret, BoundSecretSource, CompositeSecretResolver},
+        };
+        use std::collections::BTreeMap;
+
+        let server = mock(json_reply(200, chat("ok", 3, 2))).await;
+        let mut s = spec("gpt-4.1-mini", &server, json!({}));
+        s.credential_ref = "env:OPENAI_API_KEY".into();
+
+        // Rejected when dev_secret_bindings are not configured.
+        let without_dev = flow_activities(&[server.addr], None);
+        expect_code(
+            without_dev.complete_llm(request(s.clone(), None)).await,
+            "LLM_INVALID_REQUEST",
+            true,
+        );
+        assert!(server.requests().is_empty());
+
+        // Succeeds when dev_secret_bindings are configured and allowedHosts match.
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            ("org".to_owned(), "env:OPENAI_API_KEY".to_owned()),
+            BoundSecret {
+                source: BoundSecretSource::Static(API_KEY.to_owned()),
+                allowed_hosts: vec!["mock.test".to_owned()],
+            },
+        );
+        let resolver = Arc::new(CompositeSecretResolver::new(bindings.clone(), None));
+        let services = WorkerServices {
+            dev_secret_bindings: bindings,
+            outbound: outbound_for(&[server.addr]).with_secret_resolver(resolver),
+            ..WorkerServices::default()
+        };
+        let with_dev = FlowActivities::new(
+            &services,
+            ConnectClient::new("", ""),
+            None,
+            ControlPlaneClient::new("", "").unwrap(),
+        );
+        let out = with_dev.complete_llm(request(s, None)).await.unwrap();
+        assert_eq!(out.output, json!({"text": "ok"}));
+        assert_eq!(server.requests().len(), 1);
     }
 }

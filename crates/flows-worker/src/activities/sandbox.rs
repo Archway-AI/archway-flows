@@ -1,5 +1,5 @@
-use super::{FlowActivities, data_error, failure, hydrate};
-use flows_sandbox::{JsSource, SandboxError, SandboxLimits, TransformSpec};
+use super::{FlowActivities, data_error, failure, failure_with_message, hydrate};
+use flows_sandbox::{JsSource, SandboxError, SandboxFailure, SandboxLimits, TransformSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::Future, time::Duration};
@@ -18,6 +18,14 @@ pub struct SandboxRunInput {
 
 fn sandbox_error(error: SandboxError) -> ActivityError {
     failure(error.code(), true)
+}
+
+fn sandbox_failure(err: SandboxFailure) -> ActivityError {
+    let code = err.code();
+    match err.detail {
+        Some(detail) => failure_with_message(code, detail, true),
+        None => failure(code, true),
+    }
 }
 
 impl FlowActivities {
@@ -72,9 +80,9 @@ impl FlowActivities {
                     .map_err(sandbox_error),
                 (None, None, Some(source)) => self
                     .sandbox
-                    .execute_js_with_guard(&source, input, limits, permit)
+                    .execute_js_with_guard_detailed(&source, input, limits, permit)
                     .await
-                    .map_err(sandbox_error),
+                    .map_err(sandbox_failure),
                 _ => {
                     drop(permit);
                     Err(failure("INVALID_CONFIG", true))

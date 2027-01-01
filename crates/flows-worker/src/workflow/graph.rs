@@ -446,7 +446,13 @@ impl<'a, W: State> Execution<'a, W> {
             }
             data["steps"][&node.id] = match error {
                 Some(code) => {
-                    json!({"error":{"code":code,"message":code.replace('_'," ").to_ascii_lowercase()}})
+                    let message = step
+                        .error_detail
+                        .as_deref()
+                        .filter(|_| self.ctx.patched(super::step::ERROR_DETAIL_V1_PATCH))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| code.replace('_', " ").to_ascii_lowercase());
+                    json!({"error":{"code":code,"message":message}})
                 }
                 None => json!({"output":value}),
             };
@@ -551,6 +557,12 @@ impl<'a, W: State> Execution<'a, W> {
                         .get_or_insert_default()
                         .merge(evidence)
                 });
+            }
+            if let Some(detail) = step.error_detail.clone()
+                && self.ctx.patched(super::step::ERROR_DETAIL_V1_PATCH)
+            {
+                self.ctx
+                    .state_mut(|s| s.flow_mut().error_detail = Some(detail));
             }
             return Err(code);
         };

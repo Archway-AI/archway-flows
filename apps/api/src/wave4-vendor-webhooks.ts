@@ -5,8 +5,9 @@ import { SECRET_REF_RE, canonicalizeJson, isPublicHttpsUrl, scanRawSecrets, sha2
 import { canAuthor, canRead, recordAuditEvent } from './governance.js';
 import { SLUG_RE, VENDOR_WEBHOOKS_NAMESPACE, VENDOR_WEBHOOK_LEASES_NAMESPACE, isObject, readJsonObject, type JsonObject, type Wave4Context, type Wave4RouteContext } from './wave4-context.js';
 
-export const VENDOR_WEBHOOK_VENDORS = ['stripe', 'github', 'linear', 'zendesk'] as const;
+export const VENDOR_WEBHOOK_VENDORS = ['stripe', 'github', 'linear', 'zendesk', 'shopify'] as const;
 export type VendorWebhookVendor = (typeof VENDOR_WEBHOOK_VENDORS)[number];
+export const SHOPIFY_ADMIN_API_VERSION = '2026-10';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_VENDOR_RESPONSE_BYTES = 64 * 1024;
@@ -15,8 +16,10 @@ const LEASE_TTL_SECONDS = 60;
 const SLOT_LEASE_WAIT_MS = 30_000;
 const MAX_RECONCILE_PASSES = 2;
 const MAX_RECONCILE_ATTEMPTS = 2;
-const EVENT_RE = /^[A-Za-z*][A-Za-z0-9_.:*-]{0,127}$/;
+const EVENT_RE = /^[A-Za-z*][A-Za-z0-9_.:/*-]{0,127}$/;
 const WEBHOOK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const SHOPIFY_WEBHOOK_GID_RE = /^gid:\/\/shopify\/WebhookSubscription\/[1-9]\d{0,19}$/;
+const SHOPIFY_TOPIC_ENUM_RE = /^[A-Z][A-Z0-9_]{1,127}$/;
 const TOKEN_RE = /^[\x21-\x7e]{8,4096}$/;
 
 export interface VendorHttpRequest {
@@ -34,12 +37,20 @@ export interface VendorWebhookTarget {
   readonly signingSecret?: string;
 }
 
+export interface RemoteVendorWebhookEntry {
+  readonly webhookId: string;
+  readonly topic?: string;
+  readonly callbackUrl?: string;
+}
+
 export interface VendorWebhookAdapter {
   readonly vendor: VendorWebhookVendor;
   readonly accountPattern: RegExp | null;
   readonly allowedHost: (account: string | undefined) => string;
   readonly create: (target: VendorWebhookTarget) => VendorHttpRequest;
   readonly parseCreated: (body: unknown) => { readonly webhookId: string; readonly signingSecret?: string } | null;
+  readonly list?: (target: Pick<VendorWebhookTarget, 'account' | 'accessToken'> & { readonly callbackUrl?: string }) => VendorHttpRequest;
+  readonly parseListed?: (body: unknown) => readonly RemoteVendorWebhookEntry[];
   readonly remove: (webhookId: string, target: Pick<VendorWebhookTarget, 'account' | 'accessToken'>) => VendorHttpRequest;
   readonly removed: (status: number, body: unknown) => boolean;
   readonly fetchSigningSecret?: (webhookId: string, target: Pick<VendorWebhookTarget, 'account' | 'accessToken'>) => VendorHttpRequest;
@@ -53,9 +64,24 @@ const jsonHeaders = (authorization: string): Record<string, string> => ({
   'user-agent': 'archway-flows-webhook-provisioner',
 });
 
+const shopifyHeaders = (accessToken: string): Record<string, string> => ({
+  'x-shopify-access-token': accessToken,
+  accept: 'application/json',
+  'content-type': 'application/json',
+  'user-agent': 'archway-flows-webhook-provisioner',
+});
+
+export function toShopifyGraphqlTopic(event: string): string {
+  const normalized = event.trim().replace(/[/-]+/g, '_').toUpperCase();
+  if (!SHOPIFY_TOPIC_ENUM_RE.test(normalized)) {
+    throw new VendorWebhookError('invalid_events');
+  }
+  return normalized;
+}
+
 const idOf = (value: unknown): string | null => {
   const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
-  return typeof id === 'string' && WEBHOOK_ID_RE.test(id) ? id : null;
+  return typeof id === 'string' && (WEBHOOK_ID_RE.test(id) || SHOPIFY_WEBHOOK_GID_RE.test(id)) ? id : null;
 };
 
 const linearAuthorization = (token: string): string => (token.startsWith('lin_api_') ? token : `Bearer ${token}`);
@@ -190,6 +216,92 @@ export const VENDOR_WEBHOOK_ADAPTERS: Readonly<Record<VendorWebhookVendor, Vendo
       headers: jsonHeaders(`Bearer ${target.accessToken}`),
     }),
     removed: status => (status >= 200 && status < 300) || status === 404,
+  },
+  shopify: {
+    vendor: 'shopify',
+    accountPattern: /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/,
+    allowedHost: account => account ?? '',
+    create: target => {
+      if (target.events.length !== 1) throw new VendorWebhookError('invalid_events');
+      const topic = toShopifyGraphqlTopic(target.events[0]!);
+      return {
+        method: 'POST',
+        url: `https://${target.account}/admin/api/${SHOPIFY_ADMIN_API_VERSION}/graphql.json`,
+        headers: shopifyHeaders(target.accessToken),
+        body: JSON.stringify({
+          query:
+            'mutation ArchwayShopifyWebhookCreate($topic: WebhookSubscriptionTopic!, $webhookSubscription: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $webhookSubscription) { webhookSubscription { id topic } userErrors { field message } } }',
+          variables: {
+            topic,
+            webhookSubscription: {
+              callbackUrl: target.targetUrl,
+              format: 'JSON',
+            },
+          },
+        }),
+      };
+    },
+    parseCreated: (body) => {
+      const data = isObject(body) && isObject(body.data) && isObject(body.data.webhookSubscriptionCreate)
+        ? body.data.webhookSubscriptionCreate
+        : null;
+      if (!data) return null;
+      if (Array.isArray(data.userErrors) && data.userErrors.length > 0) return null;
+      const webhookId = isObject(data.webhookSubscription) ? idOf(data.webhookSubscription.id) : null;
+      return webhookId === null ? null : { webhookId };
+    },
+    list: target => ({
+      method: 'POST',
+      url: `https://${target.account}/admin/api/${SHOPIFY_ADMIN_API_VERSION}/graphql.json`,
+      headers: shopifyHeaders(target.accessToken),
+      body: JSON.stringify({
+        query:
+          'query ArchwayShopifyWebhooks($first: Int!, $callbackUrl: URL) { webhookSubscriptions(first: $first, callbackUrl: $callbackUrl) { edges { node { id topic endpoint { ... on WebhookHttpEndpoint { callbackUrl } } } } } }',
+        variables: {
+          first: 100,
+          ...(target.callbackUrl === undefined ? {} : { callbackUrl: target.callbackUrl }),
+        },
+      }),
+    }),
+    parseListed: (body) => {
+      const conn = isObject(body) && isObject(body.data) && isObject(body.data.webhookSubscriptions)
+        ? body.data.webhookSubscriptions
+        : null;
+      if (!conn || !Array.isArray(conn.edges)) return [];
+      const entries: RemoteVendorWebhookEntry[] = [];
+      for (const edge of conn.edges) {
+        const node = isObject(edge) && isObject(edge.node) ? edge.node : null;
+        const webhookId = node ? idOf(node.id) : null;
+        if (!node || webhookId === null) continue;
+        const endpoint = isObject(node.endpoint) ? node.endpoint : null;
+        entries.push({
+          webhookId,
+          ...(typeof node.topic === 'string' ? { topic: node.topic } : {}),
+          ...(typeof endpoint?.callbackUrl === 'string' ? { callbackUrl: endpoint.callbackUrl } : {}),
+        });
+      }
+      return entries;
+    },
+    remove: (webhookId, target) => ({
+      method: 'POST',
+      url: `https://${target.account}/admin/api/${SHOPIFY_ADMIN_API_VERSION}/graphql.json`,
+      headers: shopifyHeaders(target.accessToken),
+      body: JSON.stringify({
+        query:
+          'mutation ArchwayShopifyWebhookDelete($id: ID!) { webhookSubscriptionDelete(id: $id) { deletedWebhookSubscriptionId userErrors { field message } } }',
+        variables: { id: webhookId },
+      }),
+    }),
+    removed: (status, body) => {
+      if (status < 200 || status >= 300 || !isObject(body)) return false;
+      const result = isObject(body.data) && isObject(body.data.webhookSubscriptionDelete)
+        ? body.data.webhookSubscriptionDelete
+        : null;
+      if (!result) return false;
+      if (idOf(result.deletedWebhookSubscriptionId) !== null) return true;
+      return Array.isArray(result.userErrors)
+        && result.userErrors.some(err => isObject(err) && /not found|does not exist/i.test(String(err.message ?? '')));
+    },
   },
 };
 
@@ -488,7 +600,33 @@ async function createVendorSide(
 ): Promise<VendorWebhookCreatedContext> {
   const created = await sendVendorRequest(adapter, input.account, adapter.create({ ...input, events }), fetchImpl);
   if (created.status < 200 || created.status >= 300) throw new VendorWebhookError('vendor_create_failed', created.status);
-  const parsed = adapter.parseCreated(created.body);
+  let parsed = adapter.parseCreated(created.body);
+  if (!parsed && adapter.vendor === 'shopify' && adapter.list && adapter.parseListed && events.length === 1) {
+    const createPayload = isObject(created.body) && isObject(created.body.data) && isObject(created.body.data.webhookSubscriptionCreate)
+      ? created.body.data.webhookSubscriptionCreate
+      : null;
+    const alreadyExists = Array.isArray(createPayload?.userErrors)
+      && createPayload.userErrors.some(err => isObject(err) && /already\s+(?:been\s+)?taken|already\s+exists/i.test(String(err.message ?? '')));
+    if (alreadyExists) {
+      const wantedTopic = toShopifyGraphqlTopic(events[0]!);
+      const listed = await sendVendorRequest(
+        adapter,
+        input.account,
+        adapter.list({
+          accessToken: input.accessToken,
+          ...(input.account === undefined ? {} : { account: input.account }),
+          callbackUrl: input.targetUrl,
+        }),
+        fetchImpl,
+      );
+      if (listed.status >= 200 && listed.status < 300) {
+        const matched = adapter.parseListed(listed.body).find(
+          entry => entry.topic === wantedTopic && (entry.callbackUrl === undefined || entry.callbackUrl === input.targetUrl),
+        );
+        if (matched) parsed = { webhookId: matched.webhookId };
+      }
+    }
+  }
   if (!parsed) throw new VendorWebhookError('vendor_create_invalid_response', created.status);
   let signingSecret = parsed.signingSecret;
   if (signingSecret === undefined && adapter.fetchSigningSecret && adapter.parseSigningSecret) {
@@ -498,6 +636,29 @@ async function createVendorSide(
     if (secret !== null) signingSecret = secret;
   }
   return { webhookId: parsed.webhookId, ...(signingSecret === undefined ? {} : { signingSecret }) };
+}
+
+export async function listRemoteVendorWebhooks(
+  deps: Pick<VendorWebhookDeps, 'fetchImpl'>,
+  input: { readonly vendor: VendorWebhookVendor; readonly account?: string; readonly accessToken: string; readonly callbackUrl?: string },
+): Promise<readonly RemoteVendorWebhookEntry[]> {
+  const adapter = adapterFor(input.vendor);
+  if (!adapter.list || !adapter.parseListed) throw new VendorWebhookError('vendor_list_unsupported');
+  assertAccount(adapter, input.account);
+  assertToken(input.accessToken);
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  const response = await sendVendorRequest(
+    adapter,
+    input.account,
+    adapter.list({
+      accessToken: input.accessToken,
+      ...(input.account === undefined ? {} : { account: input.account }),
+      ...(input.callbackUrl === undefined ? {} : { callbackUrl: input.callbackUrl }),
+    }),
+    fetchImpl,
+  );
+  if (response.status < 200 || response.status >= 300) throw new VendorWebhookError('vendor_list_failed', response.status);
+  return adapter.parseListed(response.body);
 }
 
 export async function listVendorWebhooks(deps: VendorWebhookDeps, orgId: string): Promise<VendorWebhookState[]> {
@@ -516,7 +677,12 @@ export async function ensureWebhook(deps: VendorWebhookDeps, input: EnsureVendor
   assertAccount(adapter, input.account);
   assertToken(input.accessToken);
   const events = [...new Set(input.events)].sort();
-  if (events.length < 1 || events.length > MAX_EVENTS || !events.every(event => typeof event === 'string' && EVENT_RE.test(event))) {
+  if (
+    events.length < 1 ||
+    events.length > MAX_EVENTS ||
+    !events.every(event => typeof event === 'string' && EVENT_RE.test(event) && !event.includes('..')) ||
+    (adapter.vendor === 'shopify' && events.length !== 1)
+  ) {
     throw new VendorWebhookError('invalid_events');
   }
   const persistedTargetUrl = input.persistedTargetUrl ?? input.targetUrl;

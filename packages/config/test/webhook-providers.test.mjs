@@ -23,9 +23,9 @@ function webhookFlow(triggerExtra = {}, triggerType = 'webhook') {
   };
 }
 
-test('webhook provider catalog exposes all 15 providers with complete metadata', () => {
-  assert.equal(WEBHOOK_PROVIDER_IDS.length, 15);
-  assert.equal(WEBHOOK_PROVIDERS.length, 15);
+test('webhook provider catalog exposes all 17 providers with complete metadata', () => {
+  assert.equal(WEBHOOK_PROVIDER_IDS.length, 17);
+  assert.equal(WEBHOOK_PROVIDERS.length, 17);
   const seen = new Set();
   for (const id of WEBHOOK_PROVIDER_IDS) {
     assert.equal(isWebhookProviderId(id), true);
@@ -44,6 +44,30 @@ test('webhook provider catalog exposes all 15 providers with complete metadata',
   }
   const hubspot = getWebhookProvider('hubspot');
   assert.ok(Array.isArray(hubspot?.samplePayload.items));
+  const loopReturns = getWebhookProvider('loop_returns');
+  assert.equal(loopReturns?.signatureHeader, 'X-Loop-Signature');
+  assert.equal(loopReturns?.requiresSecretRef, true);
+  const recharge = getWebhookProvider('recharge');
+  assert.equal(recharge?.signatureHeader, 'X-Recharge-Webhook-Signature');
+  assert.equal(recharge?.timestampHeader, 'X-Recharge-Webhook-Timestamp');
+  assert.equal(recharge?.eventTypeHeader, 'X-Recharge-Topic');
+  assert.equal(recharge?.replayWindowSec, 300);
+  assert.equal(recharge?.requiresSecretRef, true);
+  assert.match(recharge?.algorithm ?? '', /t=<unix>,v1=<hex>/);
+  assert.match(recharge?.algorithm ?? '', /X-Recharge-Hmac-Sha256/);
+  assert.match(recharge?.algorithm ?? '', /SHA-256\(secret \+ rawBody\)/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Webhook-Signature/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Webhook-Timestamp/);
+  assert.match(recharge?.setupSummary ?? '', /X-Recharge-Hmac-Sha256/);
+  const linear = getWebhookProvider('linear');
+  assert.equal(linear?.samplePayload?.data?.identifier, 'DEMO-101');
+  for (const provider of WEBHOOK_PROVIDERS) {
+    assert.doesNotMatch(
+      JSON.stringify(provider.samplePayload),
+      /\bARC-\d+\b/,
+      `${provider.id} samplePayload must not embed internal ARC-* ticket prefixes`,
+    );
+  }
   assert.equal(isWebhookProviderId('unknown_vendor'), false);
   assert.equal(getWebhookProvider('unknown_vendor'), undefined);
 });

@@ -70,6 +70,16 @@ pub fn probe_linux_isolation() -> Result<IsolationReport, CliError> {
     linux::probe()
 }
 
+pub fn check_isolation() -> IsolationReport {
+    probe_linux_isolation().unwrap_or_else(|err| {
+        let details = match err {
+            CliError::IsolationUnavailable { details } => details,
+            _ => err.to_string(),
+        };
+        IsolationReport::unavailable(details)
+    })
+}
+
 pub(crate) fn configure_child(
     cmd: &mut Command,
     binary: &File,

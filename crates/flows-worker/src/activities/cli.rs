@@ -38,6 +38,7 @@ impl CliRunWarrant {
             org_id: self.org_id.clone(),
             token: self.warrant_token.clone(),
             payload_sha256: self.ledger_payload_sha256.clone(),
+            claims: None,
         }
     }
 }
@@ -153,6 +154,7 @@ impl LedgerCliWarrantVerifier {
             org_id: claims.org_id,
             token: warrant.warrant_token.clone(),
             payload_sha256: claims.payload_sha256,
+            claims: None,
         })
     }
 
@@ -199,6 +201,7 @@ impl LedgerCliWarrantVerifier {
             org_id: action.org_id,
             payload_sha256: action.payload_sha256,
             warrant_id: verified.warrant_id,
+            claims: None,
         };
         CompleteAction::new(warrant, outcome, None)
             .seal(&self.ledger, CLI_SEAL_BACKOFF_MS)

@@ -5,7 +5,7 @@ import { scanRawSecrets, sha256Hex, type RecentTriggerEventSample } from '@archw
 import { canonicalShopifyShopId } from '@archwayai/flows-extensions';
 import { recordAuditEvent } from './governance.js';
 import { isValidBlobDigest } from './blobs.js';
-import { resolveTriggerWebhookProvider } from './webhook-providers.js';
+import { parseJsonPreservingUnsafeIds, resolveTriggerWebhookProvider } from './webhook-providers.js';
 import { reentryKeysForEntity } from './wave4-analytics.js';
 import { removeOrgBlob } from './wave4-blobs-email.js';
 import {
@@ -25,11 +25,120 @@ export const SHOPIFY_TOPIC_EVENT_NAMES: Readonly<Record<string, string>> = {
   'orders/create': 'order_created',
   'orders/paid': 'order_paid',
   'orders/fulfilled': 'order_fulfilled',
-  'inventory_levels/update': 'inventory_low',
+  'inventory_levels/update': 'inventory_updated',
   'customers/update': 'customer_updated',
   'checkouts/update': 'checkout_updated',
   'refunds/create': 'refund_created',
 };
+
+export const DEFAULT_SHOPIFY_LOW_INVENTORY_THRESHOLD = 10;
+
+function parseMoneyToCents(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const cents = Math.round(value * 100);
+    return Number.isSafeInteger(cents) ? cents : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const match = /^(-)?(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const sign = match[1] ? -1 : 1;
+  const whole = Number(match[2]);
+  const fracRaw = match[3] ?? '';
+  const fracPadded = `${fracRaw}00`.slice(0, 2);
+  const roundUp = fracRaw.length > 2 && Number(fracRaw[2]) >= 5 ? 1 : 0;
+  const cents = sign * (whole * 100 + Number(fracPadded) + roundUp);
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  }
+  return null;
+}
+
+function extractFirstLineItemSku(payload: JsonObject): string | null {
+  if (!Array.isArray(payload.line_items)) return null;
+  for (const item of payload.line_items) {
+    if (isObject(item) && typeof item.sku === 'string' && item.sku.trim().length > 0) {
+      return item.sku.trim();
+    }
+  }
+  return null;
+}
+
+export function normalizeShopifyEventPayload(topic: string, payload: JsonObject): JsonObject {
+  const normalized: JsonObject = { ...payload };
+  const customer = isObject(payload.customer) ? payload.customer : null;
+  const totalPriceSet = isObject(payload.total_price_set) && isObject(payload.total_price_set.shop_money)
+    ? payload.total_price_set.shop_money.amount
+    : undefined;
+
+  if (normalized.order_id === undefined) {
+    const orderId = topic.startsWith('orders/') ? scalarId(payload.id) : scalarId(payload.order_id);
+    if (orderId !== null) normalized.order_id = orderId;
+  }
+  if (normalized.total_cents === undefined) {
+    const cents = parseMoneyToCents(payload.total_price ?? payload.current_total_price ?? totalPriceSet);
+    if (cents !== null) normalized.total_cents = cents;
+  }
+  if (normalized.order_number === undefined && typeof payload.name === 'string' && ORDER_NUMBER_NAME_RE.test(payload.name)) {
+    normalized.order_number = payload.name.slice(1);
+  }
+  if (topic.startsWith('orders/') && (normalized.fulfillment_status === undefined || normalized.fulfillment_status === null)) {
+    normalized.fulfillment_status = 'unfulfilled';
+  }
+  if (normalized.financial_status === undefined && typeof payload.financial_status === 'string') {
+    normalized.financial_status = payload.financial_status;
+  }
+  if (normalized.customer_id === undefined) {
+    const customerId = topic.startsWith('customers/')
+      ? scalarId(payload.id)
+      : scalarId(customer?.id) ?? scalarId(payload.customer_id);
+    if (customerId !== null) normalized.customer_id = customerId;
+  }
+  if (normalized.sku === undefined) {
+    const variant = isObject(payload.variant) ? payload.variant : null;
+    const sku = firstNonEmptyString(payload.sku, variant?.sku, extractFirstLineItemSku(payload));
+    if (sku !== null) normalized.sku = sku;
+  }
+  if (topic === 'inventory_levels/update') {
+    if (normalized.available_quantity === undefined && typeof payload.available === 'number' && Number.isFinite(payload.available)) {
+      normalized.available_quantity = payload.available;
+    }
+    if (normalized.reorder_threshold === undefined && typeof payload.low_stock_threshold === 'number' && Number.isFinite(payload.low_stock_threshold)) {
+      normalized.reorder_threshold = payload.low_stock_threshold;
+    }
+  }
+  return normalized;
+}
+
+export function resolveShopifyEventName(
+  topic: string,
+  payload: JsonObject,
+  lowInventoryThreshold = DEFAULT_SHOPIFY_LOW_INVENTORY_THRESHOLD,
+): string | undefined {
+  const base = SHOPIFY_TOPIC_EVENT_NAMES[topic];
+  if (base === undefined) return undefined;
+  if (topic !== 'inventory_levels/update') return base;
+  const available = typeof payload.available === 'number' && Number.isFinite(payload.available)
+    ? payload.available
+    : typeof payload.available_quantity === 'number' && Number.isFinite(payload.available_quantity)
+      ? payload.available_quantity
+      : null;
+  if (available === null) return 'inventory_updated';
+  const previousAvailable = typeof payload.previous_available === 'number' && Number.isFinite(payload.previous_available)
+    ? payload.previous_available
+    : null;
+  if (previousAvailable !== null && available > previousAvailable) return 'inventory_updated';
+  const threshold = typeof payload.reorder_threshold === 'number' && Number.isFinite(payload.reorder_threshold)
+    ? payload.reorder_threshold
+    : typeof payload.low_stock_threshold === 'number' && Number.isFinite(payload.low_stock_threshold)
+      ? payload.low_stock_threshold
+      : lowInventoryThreshold;
+  return available <= threshold ? 'inventory_low' : 'inventory_updated';
+}
 
 export const RECENT_EVENTS_MAX_SAMPLES = 25;
 export const RECENT_EVENTS_TTL_SEC = 7 * 86_400;
@@ -225,7 +334,7 @@ async function rewriteRecentSamples(client: PoolClient, keep: (sample: StoredSam
 
 function parseBody(rawBody: Uint8Array): JsonObject | null {
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));
+    const parsed: unknown = parseJsonPreservingUnsafeIds(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));
     return isObject(parsed) ? parsed : null;
   } catch {
     return null;
@@ -472,10 +581,12 @@ export function registerWave4ShopifyRoutes(ctx: Wave4Context): void {
     if (!shopMatches(body, caller, false)) return c.json({ ok: false, error: 'shop_mismatch' }, 400);
     const eventId = body.eventId;
     const topic = body.topic;
-    const eventName = SHOPIFY_TOPIC_EVENT_NAMES[topic];
+    if (SHOPIFY_TOPIC_EVENT_NAMES[topic] === undefined) return c.json({ ok: true, status: 'ignored', reason: 'unsupported_topic', triggeredRuns: 0 });
+    const stripped = stripRawCredentials(body.payload);
+    if (!isObject(stripped) || scanRawSecrets(stripped).length > 0) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
+    const properties = normalizeShopifyEventPayload(topic, stripped);
+    const eventName = resolveShopifyEventName(topic, properties);
     if (eventName === undefined) return c.json({ ok: true, status: 'ignored', reason: 'unsupported_topic', triggeredRuns: 0 });
-    const properties = stripRawCredentials(body.payload);
-    if (!isObject(properties) || scanRawSecrets(properties).length > 0) return c.json({ ok: false, error: 'raw_secrets_forbidden' }, 422);
     const refs = eventRefs(topic, properties);
     const personKey = refs.customerId === null ? undefined : shopifyPersonKey(caller.shopId, refs.customerId);
     const nowSec = ctx.nowSec();

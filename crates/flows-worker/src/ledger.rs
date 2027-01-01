@@ -26,6 +26,8 @@ pub enum LedgerError {
     Response,
     #[error("invalid action id")]
     InvalidActionId,
+    #[error("action ledger is not configured")]
+    Unconfigured,
 }
 
 fn mac(secret: &str) -> Result<Hmac<Sha256>, LedgerError> {
@@ -164,7 +166,17 @@ pub(crate) struct WarrantReference {
     pub sha256: String,
 }
 
-fn warrant_digest(token: &str) -> String {
+pub(crate) const STANDALONE_ACTION_PREFIX: &str = "local_act_";
+pub(crate) const STANDALONE_WARRANT_AGENT_ID: &str = "archway-flows-standalone";
+
+pub fn derive_standalone_approval_secret(internal_secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"archway-flows-standalone-warrant-v1:");
+    hasher.update(internal_secret.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn warrant_digest(token: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(token.as_bytes())))
 }
 
@@ -400,6 +412,19 @@ pub struct ActionLedgerClient {
 }
 
 impl ActionLedgerClient {
+    /// Build an optional Action Ledger client. Returns `Ok(None)` when both URL and bearer
+    /// token are empty so self-hosted/OSS workers can boot cleanly without Action Ledger,
+    /// and fails closed if only one of the two settings is configured.
+    pub fn from_optional(url: &str, bearer: &str) -> Result<Option<Self>, LedgerError> {
+        let url = url.trim();
+        let bearer = bearer.trim();
+        match (url.is_empty(), bearer.is_empty()) {
+            (true, true) => Ok(None),
+            (false, false) => Self::new(url, bearer).map(Some),
+            _ => Err(LedgerError::Unconfigured),
+        }
+    }
+
     pub fn new(url: &str, bearer: &str) -> Result<Self, LedgerError> {
         crate::init_crypto_provider();
         Ok(Self {
@@ -621,5 +646,28 @@ mod tests {
                 "invalid_warrant_window"
             );
         }
+    }
+
+    #[test]
+    fn from_optional_allows_omitted_and_rejects_half_configured() {
+        assert!(ActionLedgerClient::from_optional("", "").unwrap().is_none());
+        assert!(
+            ActionLedgerClient::from_optional("   ", "  ")
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            ActionLedgerClient::from_optional("https://ledger.example", ""),
+            Err(LedgerError::Unconfigured)
+        ));
+        assert!(matches!(
+            ActionLedgerClient::from_optional("", "tok_secret"),
+            Err(LedgerError::Unconfigured)
+        ));
+        assert!(
+            ActionLedgerClient::from_optional("https://ledger.example", "tok_secret")
+                .unwrap()
+                .is_some()
+        );
     }
 }

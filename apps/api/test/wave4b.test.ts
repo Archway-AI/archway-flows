@@ -360,7 +360,7 @@ test('Wave 4B pure rules: window clamp, drop-only anomaly, entity keys, overlaps
     'orders/create': 'order_created',
     'orders/paid': 'order_paid',
     'orders/fulfilled': 'order_fulfilled',
-    'inventory_levels/update': 'inventory_low',
+    'inventory_levels/update': 'inventory_updated',
     'customers/update': 'customer_updated',
     'checkouts/update': 'checkout_updated',
     'refunds/create': 'refund_created',
@@ -569,7 +569,8 @@ test('Postgres 18 API: vendor webhook adapters provision Stripe, GitHub, Linear 
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront', events: [] }), 'invalid_events');
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront', accessToken: 'short' }), 'invalid_access_token');
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront', flowSlug: 'Bad Slug' }), 'invalid_flow_slug');
-  await expectCode(ensureWebhook(deps, { ...base, vendor: 'shopify' as 'github', account: 'acme/storefront' }), 'unsupported_vendor');
+  await expectCode(ensureWebhook(deps, { ...base, vendor: 'shopify', account: 'acme/storefront' }), 'invalid_account');
+  await expectCode(ensureWebhook(deps, { ...base, vendor: 'hubspot' as 'github', account: 'acme/storefront' }), 'unsupported_vendor');
   assert.equal(calls.length, 0, 'rejected inputs never reach the vendor');
   respond = () => jsonResponse({ message: 'Bad credentials' }, 401);
   await expectCode(ensureWebhook(deps, { ...base, vendor: 'github', account: 'acme/storefront' }), 'vendor_create_failed', 401);

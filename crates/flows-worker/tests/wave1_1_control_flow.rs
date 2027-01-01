@@ -931,7 +931,10 @@ async fn replay_inline_shape_and_local_read(h: &Harness) -> TestResult<()> {
 
     assert_eq!(
         run.local_activities()?,
-        ["connect.invoke_tool", "control_plane.record_steps_batch"]
+        [
+            "connect.invoke_tool_with_meta",
+            "control_plane.record_steps_batch"
+        ]
     );
 
     let mut events = run.history.events().to_vec();
@@ -1015,7 +1018,7 @@ async fn error_and_retry(h: &Harness) -> TestResult<()> {
             .iter()
             .filter_map(|e| match &e.attributes {
                 Some(Attributes::ActivityTaskScheduledEventAttributes(task))
-                    if task.activity_type.as_ref()?.name == "connect.invoke_tool" =>
+                    if task.activity_type.as_ref()?.name == "connect.invoke_tool_with_meta" =>
                 {
                     task.retry_policy.as_ref()
                 }
