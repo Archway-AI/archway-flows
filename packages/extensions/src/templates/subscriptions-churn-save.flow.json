@@ -2,7 +2,7 @@
   "schema": "archway.flows.definition.v1",
   "slug": "subscriptions-churn-save",
   "title": "Review a retention offer after cancellation",
-  "description": "For cancelled subscriptions worth $100 or more, ask for approval of a $15 discount. Apply the approved offer and tag the Help Desk ticket.",
+  "description": "Confirm the subscription is still cancelled and worth at least US$100 before requesting a US$15 retention offer. Tag the Help Desk ticket with the decision.",
   "tenant": {
     "connectProfileSlug": "store-primary"
   },
@@ -31,9 +31,24 @@
       "id": "high_value",
       "type": "branch",
       "condition": {
-        "op": "gte",
-        "path": "steps.get_contract.output.amount_cents",
-        "value": 10000
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.get_contract.output.status",
+            "value": "cancelled"
+          },
+          {
+            "op": "eq",
+            "path": "steps.get_contract.output.currency",
+            "value": "USD"
+          },
+          {
+            "op": "gte",
+            "path": "steps.get_contract.output.amount_cents",
+            "value": 10000
+          }
+        ]
       }
     },
     {
