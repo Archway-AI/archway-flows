@@ -106,7 +106,12 @@ export function validateMeasuredCorpusReport(
       options.gitHeadSha !== undefined
         ? options.gitHeadSha
         : resolveGitHeadSha(options.root ?? ROOT);
-    if (gitHeadSha !== null && report.commitSha !== gitHeadSha) {
+    if (gitHeadSha === null) {
+      throw new Error(
+        `--expected-commit <sha> is required to validate a measured corpus report when Git HEAD is unavailable (${sourceLabel}).`,
+      );
+    }
+    if (report.commitSha !== gitHeadSha) {
       throw new Error(
         `Commit SHA mismatch in ${sourceLabel}: report commitSha "${report.commitSha}" does not match Git HEAD "${gitHeadSha}".`,
       );
@@ -154,6 +159,44 @@ export function validateMeasuredCorpusReport(
     const manifestFixture = manifestById.get(row.id);
     if (!manifestFixture) {
       throw new Error(`Unknown fixture ID "${row.id}" in ${sourceLabel} (not declared in manifest).`);
+    }
+    if (typeof row.source !== 'string' || !row.source.trim()) {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} is missing source.`);
+    }
+    if (row.source !== manifestFixture.source) {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} has source="${row.source}", expected "${manifestFixture.source}" from manifest.`,
+      );
+    }
+    if (typeof row.file !== 'string' || !row.file.trim()) {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} is missing file.`);
+    }
+    if (row.file !== manifestFixture.file) {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} has file="${row.file}", expected "${manifestFixture.file}" from manifest.`,
+      );
+    }
+    if (typeof row.postWaitRefreshVerified !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean postWaitRefreshVerified value.`);
+    }
+    if (row.postWaitRefresh !== undefined) {
+      if (typeof row.postWaitRefresh !== 'boolean') {
+        throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean postWaitRefresh value.`);
+      }
+      if (row.postWaitRefresh !== row.postWaitRefreshVerified) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} has inconsistent postWaitRefresh=${row.postWaitRefresh} and postWaitRefreshVerified=${row.postWaitRefreshVerified}.`,
+        );
+      }
+    }
+    if (typeof row.losslessIdsVerified !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean losslessIdsVerified value.`);
+    }
+    if (typeof row.explicitForEachVerified !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean explicitForEachVerified value.`);
+    }
+    if (row.codeNodeVerified !== undefined && typeof row.codeNodeVerified !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean codeNodeVerified value.`);
     }
     if (typeof row.passed !== 'boolean') {
       throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean passed value.`);
@@ -233,6 +276,33 @@ export function validateMeasuredCorpusReport(
       if (row.blockers !== manifestFixture.expectedBlockerCount) {
         throw new Error(
           `Fixture "${row.id}" in ${sourceLabel} has blockers=${row.blockers}, expected ${manifestFixture.expectedBlockerCount} from manifest.`,
+        );
+      }
+      if (manifestFixture.expectPostWaitRefresh === true && row.postWaitRefreshVerified !== true) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} requires post-wait refresh verification (expectPostWaitRefresh=true), got postWaitRefreshVerified=${row.postWaitRefreshVerified}.`,
+        );
+      }
+      const requiresLosslessIds =
+        manifestFixture.expectLosslessIds === true ||
+        manifestFixture.expectUnsafe64BitIds === true ||
+        (typeof manifestFixture.expectLossless64BitId === 'string' &&
+          manifestFixture.expectLossless64BitId.trim().length > 0);
+      if (requiresLosslessIds && row.losslessIdsVerified !== true) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} requires lossless 64-bit ID verification, got losslessIdsVerified=${row.losslessIdsVerified}.`,
+        );
+      }
+      const requiresExplicitForEach =
+        manifestFixture.expectForEach === true || manifestFixture.expectExplicitForEach === true;
+      if (requiresExplicitForEach && row.explicitForEachVerified !== true) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} requires explicit for_each verification, got explicitForEachVerified=${row.explicitForEachVerified}.`,
+        );
+      }
+      if (manifestFixture.expectCodeNode === true && row.codeNodeVerified !== true) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} requires JS code node verification (expectCodeNode=true), got codeNodeVerified=${String(row.codeNodeVerified)}.`,
         );
       }
       if (manifestExpectStrict) {

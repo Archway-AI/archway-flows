@@ -235,6 +235,10 @@ export async function verifyMigrationCorpus({
           migrationStatus: 'missing',
           blockers: 0,
           postWaitRefresh: false,
+          postWaitRefreshVerified: false,
+          losslessIdsVerified: false,
+          explicitForEachVerified: false,
+          codeNodeVerified: false,
           wasmValidated: false,
           secrets: 0,
           secretsClean: false,
@@ -320,37 +324,39 @@ export async function verifyMigrationCorpus({
 
       const allNodes = collectNodeList(def);
 
-      const hasPostWaitRefresh =
+      const postWaitRefreshVerified =
         allNodes.some((n) => n.type === 'wait') &&
         allNodes.some((n) => n.type === 'refresh_entity') &&
         warningCodes.includes('SHOPIFY_POST_WAIT_REFRESH_INSERTED');
-      if (fixture.expectPostWaitRefresh && !hasPostWaitRefresh) {
+      if (fixture.expectPostWaitRefresh && !postWaitRefreshVerified) {
         errors.push('Expected auto-inserted post-wait refresh_entity step + SHOPIFY_POST_WAIT_REFRESH_INSERTED warning.');
       }
 
+      let losslessIdsVerified = false;
       if (fixture.expectLossless64BitId) {
-        const serialized = JSON.stringify(def);
-        if (!serialized.includes(fixture.expectLossless64BitId)) {
+        const serialized = JSON.stringify(def) ?? '';
+        const containsExact = serialized.includes(fixture.expectLossless64BitId);
+        if (!containsExact) {
           errors.push(`Expected lossless 64-bit ID "${fixture.expectLossless64BitId}" in imported definition.`);
         }
         const rounded = String(Number(fixture.expectLossless64BitId));
-        if (rounded !== fixture.expectLossless64BitId && serialized.includes(rounded)) {
+        const containsRounded = rounded !== fixture.expectLossless64BitId && serialized.includes(rounded);
+        if (containsRounded) {
           errors.push(`Detected IEEE-754 rounded 64-bit ID "${rounded}" instead of "${fixture.expectLossless64BitId}".`);
         }
+        losslessIdsVerified = containsExact && !containsRounded;
       }
 
-      if (fixture.expectForEach) {
-        const hasForEach = allNodes.some((n) => n.type === 'for_each');
-        if (!hasForEach || !warningCodes.includes('N8N_LOOP_FLATTENED')) {
-          errors.push('Expected explicit for_each node + N8N_LOOP_FLATTENED warning.');
-        }
+      const explicitForEachVerified =
+        allNodes.some((n) => n.type === 'for_each') &&
+        warningCodes.includes('N8N_LOOP_FLATTENED');
+      if (fixture.expectForEach && !explicitForEachVerified) {
+        errors.push('Expected explicit for_each node + N8N_LOOP_FLATTENED warning.');
       }
 
-      if (fixture.expectCodeNode) {
-        const hasCode = allNodes.some((n) => n.type === 'code');
-        if (!hasCode) {
-          errors.push('Expected JS code node in imported definition.');
-        }
+      const codeNodeVerified = allNodes.some((n) => n.type === 'code');
+      if (fixture.expectCodeNode && !codeNodeVerified) {
+        errors.push('Expected JS code node in imported definition.');
       }
 
       let dryRunStatus = 'skipped (blocker fixture)';
@@ -423,7 +429,11 @@ export async function verifyMigrationCorpus({
         expectDryRunStrict: Boolean(fixture.expectDryRunStrict),
         migrationStatus: report.migrationStatus ?? 'unknown',
         blockers: blockers.length,
-        postWaitRefresh: hasPostWaitRefresh,
+        postWaitRefresh: postWaitRefreshVerified,
+        postWaitRefreshVerified,
+        losslessIdsVerified,
+        explicitForEachVerified,
+        codeNodeVerified,
         wasmValidated: wasmValid === true,
         secrets: totalSecretFindings,
         secretsClean: totalSecretFindings === 0,

@@ -406,4 +406,111 @@ describe('MigrationPlayground interactive UI', () => {
     expect(submittedB?.textContent).toContain(sampleB.filename);
     expect(host.textContent).toContain('High-Value Order Hold + 60m Wait');
   });
+
+  it('disables submission and clears File A payload while replacement File B is still reading (P2-14-05 / P2-15-01)', async () => {
+    const fetchSpy = installLivePlaygroundFetch();
+    const host = await mountPlayground(null);
+    const sampleA = getPlaygroundSample('shopify-vip-order-tag')!;
+    const sampleB = getPlaygroundSample('shopify-high-value-hold-wait')!;
+    const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const sourceTextarea = host.querySelectorAll('textarea')[0] as HTMLTextAreaElement;
+    expect(fileInput).toBeTruthy();
+    expect(sourceTextarea).toBeTruthy();
+
+    // 1. Stage File A first.
+    const fileA = new File([sampleA.source], sampleA.filename, {
+      type: 'application/octet-stream',
+    });
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [fileA],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(host.querySelector('[data-staged-file="true"]')?.getAttribute('data-submission-state')).toBe(
+      'staged',
+    );
+    expect(host.querySelector('[data-staged-file="true"]')?.textContent).toContain(sampleA.filename);
+    expect(sourceTextarea.value).toBe(sampleA.source);
+
+    // 2. Select replacement File B whose arrayBuffer() stays pending until explicitly released.
+    let resolveFileBRead!: (buffer: ArrayBuffer) => void;
+    const pendingRead = new Promise<ArrayBuffer>(resolve => {
+      resolveFileBRead = resolve;
+    });
+    const fileBBytes = new TextEncoder().encode(sampleB.source);
+    const fileB = new File([fileBBytes], sampleB.filename, {
+      type: 'application/octet-stream',
+    });
+    Object.defineProperty(fileB, 'arrayBuffer', {
+      configurable: true,
+      value: () => pendingRead,
+    });
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [fileB],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // While File B is reading: File A payload is cleared, state is reading ("Reading file..."), and Import & Simulate is disabled.
+    const readingNotice = host.querySelector('[data-staged-file="true"]');
+    expect(readingNotice).not.toBeNull();
+    expect(readingNotice?.getAttribute('data-submission-state')).toBe('reading');
+    expect(readingNotice?.textContent).toContain(sampleB.filename);
+    expect(readingNotice?.textContent).toContain('Reading file...');
+    expect(readingNotice?.textContent).not.toContain(sampleA.filename);
+    expect(readingNotice?.textContent).not.toContain('Not yet submitted.');
+    expect(sourceTextarea.value).toBe('');
+
+    const submitWhileReadingBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
+    expect(submitWhileReadingBtn).toBeDefined();
+    expect(submitWhileReadingBtn?.disabled).toBe(true);
+
+    // Clicking Import & Simulate while File B is reading MUST NOT submit File A!
+    await click(submitWhileReadingBtn, false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 3. Resolve File B arrayBuffer() -> transitions to staged ("Not yet submitted."), button re-enables.
+    await act(async () => {
+      resolveFileBRead(
+        fileBBytes.buffer.slice(fileBBytes.byteOffset, fileBBytes.byteOffset + fileBBytes.byteLength),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const stagedB = host.querySelector('[data-staged-file="true"]');
+    expect(stagedB).not.toBeNull();
+    expect(stagedB?.getAttribute('data-submission-state')).toBe('staged');
+    expect(stagedB?.textContent).toContain(sampleB.filename);
+    expect(stagedB?.textContent).toContain('Not yet submitted.');
+    expect(sourceTextarea.value).toBe(sampleB.source);
+
+    const submitFileBBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
+    expect(submitFileBBtn).toBeDefined();
+    expect(submitFileBBtn?.disabled).toBe(false);
+
+    // 4. Clicking Import & Simulate submits File B (never File A)!
+    await click(submitFileBBtn);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const submittedBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? '{}')) as {
+      source?: string;
+    };
+    expect(submittedBody.source).toBe(sampleB.source);
+    expect(submittedBody.source).not.toBe(sampleA.source);
+
+    const submittedB = host.querySelector('[data-staged-file="true"]');
+    expect(submittedB?.getAttribute('data-submission-state')).toBe('submitted');
+    expect(submittedB?.textContent).toContain(sampleB.filename);
+    expect(host.textContent).toContain('High-Value Order Hold + 60m Wait');
+    expect(host.textContent).not.toContain('VIP Order Tagging & Slack Alert');
+  });
 });

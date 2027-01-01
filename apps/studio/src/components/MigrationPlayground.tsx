@@ -41,6 +41,35 @@ export interface MigrationPlaygroundProps {
 
 type ResultTab = 'graph' | 'trace' | 'checklist' | 'export';
 
+type StagedFileState =
+  | {
+      readonly fileId: number;
+      readonly filename: string;
+      readonly byteLength: number;
+      readonly isBinary: boolean;
+      readonly submissionState: 'reading';
+      readonly sourceText: null;
+      readonly sourceBase64: null;
+    }
+  | {
+      readonly fileId: number;
+      readonly filename: string;
+      readonly byteLength: number;
+      readonly isBinary: false;
+      readonly submissionState: 'staged' | 'submitting' | 'submitted' | 'error';
+      readonly sourceText: string;
+      readonly sourceBase64: null;
+    }
+  | {
+      readonly fileId: number;
+      readonly filename: string;
+      readonly byteLength: number;
+      readonly isBinary: true;
+      readonly submissionState: 'staged' | 'submitting' | 'submitted' | 'error';
+      readonly sourceText: null;
+      readonly sourceBase64: string;
+    };
+
 const UTF8_ENCODER = new TextEncoder();
 
 const ROLE_LABELS: Readonly<Record<PlaygroundNodeRole, string>> = {
@@ -110,13 +139,7 @@ export function MigrationPlayground({
   const [selectedSampleId, setSelectedSampleId] = useState<string | null>(defaultSample.id);
   const [format, setFormat] = useState<PlaygroundFormat>('auto');
   const [source, setSource] = useState<string>(defaultSample.source);
-  const [stagedFile, setStagedFile] = useState<{
-    readonly fileId: number;
-    readonly filename: string;
-    readonly byteLength: number;
-    readonly isBinary: boolean;
-    readonly submissionState: 'staged' | 'submitting' | 'submitted' | 'error';
-  } | null>(null);
+  const [stagedFile, setStagedFile] = useState<StagedFileState | null>(null);
   const [binaryUpload, setBinaryUpload] = useState<{
     readonly filename: string;
     readonly base64: string;
@@ -135,12 +158,18 @@ export function MigrationPlayground({
   const requestSeqRef = useRef(0);
   const fileIdSeqRef = useRef(0);
   const activeFileIdRef = useRef<number | null>(null);
+  const readingFileIdRef = useRef<number | null>(null);
   const formatSelectId = useId();
   const sourceTextareaId = useId();
   const triggerTextareaId = useId();
   const fileInputId = useId();
 
-  const sourceBytes = binaryUpload ? binaryUpload.byteLength : utf8Bytes(source);
+  const isReadingFile = stagedFile?.submissionState === 'reading';
+  const sourceBytes = isReadingFile
+    ? stagedFile.byteLength
+    : binaryUpload
+      ? binaryUpload.byteLength
+      : utf8Bytes(source);
   const triggerBytes = utf8Bytes(triggerInputJson);
   const overSourceCap = sourceBytes > MAX_PLAYGROUND_DECODED_SOURCE_BYTES;
   const overTriggerCap = triggerBytes > MAX_PLAYGROUND_TRIGGER_BYTES;
@@ -153,21 +182,36 @@ export function MigrationPlayground({
     readonly triggerInputJson?: string;
     readonly ignorePins?: boolean;
   }): Promise<void> {
+    const isExplicitSourceOverride = overrides?.source !== undefined;
+    if (
+      !isExplicitSourceOverride &&
+      (stagedFile?.submissionState === 'reading' || readingFileIdRef.current !== null)
+    ) {
+      return;
+    }
+
+    const submittedFile =
+      !isExplicitSourceOverride && stagedFile !== null && stagedFile.submissionState !== 'reading'
+        ? stagedFile
+        : null;
     const nextFormat = overrides?.format ?? format;
-    const nextSource = overrides?.source ?? source;
+    const nextSource =
+      overrides?.source ?? (submittedFile && !submittedFile.isBinary ? submittedFile.sourceText : source);
     const nextBase64 =
-      overrides?.sourceBase64 === undefined ? binaryUpload?.base64 ?? null : overrides.sourceBase64;
+      overrides?.sourceBase64 !== undefined
+        ? overrides.sourceBase64
+        : submittedFile !== null
+          ? submittedFile.sourceBase64
+          : binaryUpload?.base64 ?? null;
     const nextTrigger = overrides?.triggerInputJson ?? triggerInputJson;
     const nextIgnorePins = overrides?.ignorePins ?? ignorePins;
 
-    const submittedFile =
-      overrides?.source === undefined && stagedFile !== null ? stagedFile : null;
     const submittedFileId = submittedFile?.fileId ?? null;
     const seq = ++requestSeqRef.current;
     setLoading(true);
     if (submittedFile !== null && submittedFileId !== null) {
       setStagedFile(prev =>
-        prev && prev.fileId === submittedFileId
+        prev && prev.fileId === submittedFileId && prev.submissionState !== 'reading'
           ? { ...prev, submissionState: 'submitting' }
           : prev,
       );
@@ -204,7 +248,7 @@ export function MigrationPlayground({
       if (submittedFile !== null && submittedFileId !== null) {
         const nextSubmissionState = data.ok ? 'submitted' : 'error';
         setStagedFile(prev =>
-          prev && prev.fileId === submittedFileId
+          prev && prev.fileId === submittedFileId && prev.submissionState !== 'reading'
             ? { ...prev, submissionState: nextSubmissionState }
             : prev,
         );
@@ -219,7 +263,7 @@ export function MigrationPlayground({
       if (submittedFileId !== null && activeFileIdRef.current !== submittedFileId) return;
       if (submittedFile !== null && submittedFileId !== null) {
         setStagedFile(prev =>
-          prev && prev.fileId === submittedFileId
+          prev && prev.fileId === submittedFileId && prev.submissionState !== 'reading'
             ? { ...prev, submissionState: 'error' }
             : prev,
         );
@@ -245,6 +289,7 @@ export function MigrationPlayground({
   function handleSelectSample(sample: PlaygroundSample): void {
     requestSeqRef.current += 1;
     activeFileIdRef.current = null;
+    readingFileIdRef.current = null;
     setSelectedSampleId(sample.id);
     setFormat('auto');
     setSource(sample.source);
@@ -264,11 +309,14 @@ export function MigrationPlayground({
   async function ingestFile(file: File): Promise<void> {
     const ingestSeq = ++requestSeqRef.current;
     setLoading(false);
+    setSelectedSampleId(null);
 
     if (file.size > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
       activeFileIdRef.current = null;
+      readingFileIdRef.current = null;
       setStagedFile(null);
       setBinaryUpload(null);
+      setSource('');
       setUploadNotice(
         `${file.name} is ${formatKiB(file.size)}, which exceeds the 512 KiB decoded source limit.`,
       );
@@ -283,12 +331,45 @@ export function MigrationPlayground({
       return;
     }
 
-    const buffer = await file.arrayBuffer();
-    if (ingestSeq !== requestSeqRef.current) return;
-    const bytes = new Uint8Array(buffer);
     const fileId = ++fileIdSeqRef.current;
     activeFileIdRef.current = fileId;
-    setSelectedSampleId(null);
+    readingFileIdRef.current = fileId;
+    setBinaryUpload(null);
+    setSource('');
+    setStagedFile({
+      fileId,
+      filename: file.name,
+      byteLength: file.size,
+      isBinary: false,
+      submissionState: 'reading',
+      sourceText: null,
+      sourceBase64: null,
+    });
+    setUploadNotice(`Reading ${file.name} (${formatKiB(file.size)}) locally...`);
+
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await file.arrayBuffer();
+    } catch {
+      if (ingestSeq !== requestSeqRef.current || activeFileIdRef.current !== fileId) return;
+      if (readingFileIdRef.current === fileId) readingFileIdRef.current = null;
+      activeFileIdRef.current = null;
+      setStagedFile(null);
+      setUploadNotice(`Unable to read ${file.name}. Select the file again to retry.`);
+      setResult({
+        ok: false,
+        errorCode: 'INVALID_REQUEST',
+        error: `Unable to read selected file "${file.name}".`,
+        executedExternalWrites: 0,
+        liveProviderVerified: false,
+        secretFindings: [],
+      });
+      return;
+    }
+
+    if (ingestSeq !== requestSeqRef.current || activeFileIdRef.current !== fileId) return;
+    if (readingFileIdRef.current === fileId) readingFileIdRef.current = null;
+    const bytes = new Uint8Array(buffer);
 
     // Stage locally without auto-submitting; submission happens only on explicit Import & Simulate click.
     try {
@@ -301,6 +382,8 @@ export function MigrationPlayground({
         byteLength: bytes.byteLength,
         isBinary: false,
         submissionState: 'staged',
+        sourceText: decodedText,
+        sourceBase64: null,
       });
       setUploadNotice(
         `Staged ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Review the server-side notice and click Import & Simulate to evaluate.`,
@@ -316,6 +399,8 @@ export function MigrationPlayground({
         byteLength: bytes.byteLength,
         isBinary: true,
         submissionState: 'staged',
+        sourceText: null,
+        sourceBase64: base64,
       });
       setUploadNotice(
         `Staged binary Shopify .flow export ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Click Import & Simulate to evaluate.`,
@@ -509,18 +594,23 @@ export function MigrationPlayground({
               data-submission-state={stagedFile.submissionState}
             >
               <p className="pg-callout-title">
-                {stagedFile.submissionState === 'submitted'
-                  ? 'Evaluated file: '
-                  : stagedFile.submissionState === 'submitting'
-                    ? 'Submitting file: '
-                    : stagedFile.submissionState === 'error'
-                      ? 'File submission error: '
-                      : 'Staged file: '}
+                {stagedFile.submissionState === 'reading'
+                  ? 'Reading file: '
+                  : stagedFile.submissionState === 'submitted'
+                    ? 'Evaluated file: '
+                    : stagedFile.submissionState === 'submitting'
+                      ? 'Submitting file: '
+                      : stagedFile.submissionState === 'error'
+                        ? 'File submission error: '
+                        : 'Staged file: '}
                 <code className="pg-mono">{stagedFile.filename}</code> (
                 {formatKiB(stagedFile.byteLength)} decoded
                 {stagedFile.isBinary ? ', binary .flow' : ''})
               </p>
               <p className="pg-muted">
+                {stagedFile.submissionState === 'reading' && (
+                  <>Reading file...</>
+                )}
                 {stagedFile.submissionState === 'staged' && (
                   <>
                     Not yet submitted. Click <strong>Import &amp; Simulate</strong> below to send this
@@ -564,6 +654,7 @@ export function MigrationPlayground({
               onChange={event => {
                 requestSeqRef.current += 1;
                 activeFileIdRef.current = null;
+                readingFileIdRef.current = null;
                 setLoading(false);
                 setSelectedSampleId(null);
                 setStagedFile(null);
@@ -604,7 +695,7 @@ export function MigrationPlayground({
           <button
             type="button"
             className="pg-primary-btn"
-            disabled={loading || overPayloadCap}
+            disabled={loading || isReadingFile || overPayloadCap}
             onClick={() => void runEvaluation()}
           >
             <Play size={15} aria-hidden="true" />

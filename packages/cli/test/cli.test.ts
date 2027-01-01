@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { importN8nWorkflow } from '@archwayai/flows-config';
+import { importN8nWorkflow, simulateFlowDryRun } from '@archwayai/flows-config';
 import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { buildDryRunProvenance, parseJsonPreservingUnsafeIds, runCli, type CliIo, type DryRunProvenanceSummary, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
@@ -2260,10 +2260,14 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.strictEqual(extractShadowed?.output?.order_id, '9007199254740993');
   assert.equal(shadowedBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, true);
   assert.ok(shadowedBody.steps.some(s => s.nodeId === 'tag_platinum'));
-  assert.ok(Array.isArray(shadowedBody.pinWarnings) && shadowedBody.pinWarnings.length === 1);
+  assert.ok(Array.isArray(shadowedBody.pinWarnings) && shadowedBody.pinWarnings.length === 2);
   assert.match(shadowedBody.pinWarnings[0]!, /get_order/);
-  assert.match(shadowedBody.pinWarnings[0]!, /--ignore-pins/);
-  assert.match(shadowedRun.err(), /Warning:.*get_order.*--ignore-pins/);
+  assert.match(shadowedBody.pinWarnings[0]!, /ignorePins/);
+  assert.match(shadowedBody.pinWarnings[1]!, /Pin ID mismatch on step "get_order"/);
+  assert.match(shadowedBody.pinWarnings[1]!, /9007199254740993/);
+  assert.match(shadowedBody.pinWarnings[1]!, /gid:\/\/shopify\/Order\/820982911946154500/);
+  assert.match(shadowedRun.err(), /Warning:.*get_order.*ignorePins/);
+  assert.match(shadowedRun.err(), /Warning:.*Pin ID mismatch on step "get_order"/);
   assert.match(shadowedRun.err(), /simulatedDecisionPathVerified=false/);
   assert.match(shadowedRun.err(), /liveProviderVerified=false/);
 
@@ -2460,6 +2464,141 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
     assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
     assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
   }
+});
+
+test('test --dry-run uses simulator pinWarnings as the single canonical policy for noop pins and entity-ID mismatches (P2-09)', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-pin-parity-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  // Counterexample 1: custom trigger with an executed pinned noop step -> 0 pinWarnings in BOTH simulator and CLI (--strict succeeds).
+  const pinnedNoopFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'pinned-noop-parity',
+    title: 'Pinned noop parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      on_event: { id: '100' },
+      mark_done: { ok: true, note: 'static-noop-pin' },
+    },
+    trigger: { id: 'on_event', type: 'manual' },
+    nodes: [
+      { id: 'mark_done', type: 'noop', output: { ok: true } },
+    ],
+    edges: [
+      { from: 'on_event', port: 'out', to: 'mark_done' },
+    ],
+  };
+  const noopFlowPath = join(workDir, 'pinned-noop.flow.json');
+  const noopTriggerPath = join(workDir, 'noop-trigger.json');
+  const noopTrigger = { id: '999' };
+  await writeFile(noopFlowPath, JSON.stringify(pinnedNoopFlow));
+  await writeFile(noopTriggerPath, JSON.stringify(noopTrigger));
+
+  const simNoop = await simulateFlowDryRun(pinnedNoopFlow, { triggerPayload: noopTrigger });
+  assert.equal(simNoop.ok, true);
+  assert.equal(simNoop.pinWarnings, undefined);
+  assert.equal(simNoop.steps.find(s => s.nodeId === 'mark_done')?.usedPinData, true);
+
+  const cliNoopCap = capture();
+  assert.equal(
+    await runCli(['test', noopFlowPath, '--trigger', noopTriggerPath, '--dry-run', '--strict'], cliNoopCap.io),
+    0,
+  );
+  assert.equal(cliNoopCap.err(), '');
+  const cliNoopBody = JSON.parse(cliNoopCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string; usedPinData: boolean }>;
+  };
+  assert.equal(cliNoopBody.ok, true);
+  assert.equal(cliNoopBody.simulatedDecisionPathVerified, true);
+  assert.equal(cliNoopBody.pinWarnings, undefined);
+  assert.deepEqual(cliNoopBody.pinWarnings ?? [], simNoop.pinWarnings ?? []);
+  assert.equal(cliNoopBody.steps.find(s => s.nodeId === 'mark_done')?.usedPinData, true);
+
+  // Counterexample 2: custom ID "456" with pinned http_request returning order_id "123" -> exact same 2 warnings (including entity-ID mismatch) in BOTH simulator and CLI.
+  const pinnedHttpFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'pinned-http-id-mismatch-parity',
+    title: 'Pinned HTTP ID mismatch parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      on_order: { id: '123' },
+      fetch_order: { order_id: '123', status: 'paid' },
+    },
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify', topic: 'orders/create' },
+    nodes: [
+      {
+        id: 'fetch_order',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://ops.store.example/orders/lookup',
+      },
+    ],
+    edges: [
+      { from: 'on_order', port: 'out', to: 'fetch_order' },
+    ],
+  };
+  const httpFlowPath = join(workDir, 'pinned-http.flow.json');
+  const httpTrigger = { id: '456' };
+  await writeFile(httpFlowPath, JSON.stringify(pinnedHttpFlow));
+
+  const simHttp = await simulateFlowDryRun(pinnedHttpFlow, { triggerPayload: httpTrigger });
+  assert.equal(simHttp.ok, true);
+  assert.equal(simHttp.pinWarnings?.length, 2);
+  assert.match(simHttp.pinWarnings![0]!, /fetch_order/);
+  assert.match(simHttp.pinWarnings![1]!, /Pin ID mismatch on step "fetch_order"/);
+  assert.match(simHttp.pinWarnings![1]!, /456/);
+  assert.match(simHttp.pinWarnings![1]!, /123/);
+
+  const cliHttpCap = capture();
+  assert.equal(
+    await runCli(['test', httpFlowPath, '--input', JSON.stringify(httpTrigger), '--dry-run'], cliHttpCap.io),
+    0,
+  );
+  const cliHttpBody = JSON.parse(cliHttpCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    pinWarnings?: string[];
+  };
+  assert.equal(cliHttpBody.ok, true);
+  assert.equal(cliHttpBody.simulatedDecisionPathVerified, false);
+  assert.deepEqual(cliHttpBody.pinWarnings, simHttp.pinWarnings);
+  assert.equal(cliHttpBody.pinWarnings?.length, 2);
+  assert.match(cliHttpCap.err(), /Warning:.*fetch_order/);
+  assert.match(cliHttpCap.err(), /Warning:.*Pin ID mismatch on step "fetch_order".*456.*123/);
+
+  const cliHttpStrictCap = capture();
+  assert.equal(
+    await runCli(['test', httpFlowPath, '--input', JSON.stringify(httpTrigger), '--dry-run', '--strict'], cliHttpStrictCap.io),
+    1,
+  );
+  const cliHttpStrictBody = JSON.parse(cliHttpStrictCap.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    pinWarnings?: string[];
+  };
+  assert.equal(cliHttpStrictBody.ok, true);
+  assert.equal(cliHttpStrictBody.simulatedDecisionPathVerified, false);
+  assert.deepEqual(cliHttpStrictBody.pinWarnings, simHttp.pinWarnings);
+  assert.match(cliHttpStrictCap.err(), /pinWarnings=2/);
+
+  const simHttpIgnored = await simulateFlowDryRun(pinnedHttpFlow, {
+    triggerPayload: httpTrigger,
+    ignorePins: true,
+  });
+  const cliHttpIgnoredCap = capture();
+  assert.equal(
+    await runCli(['test', httpFlowPath, '--input', JSON.stringify(httpTrigger), '--ignore-pins', '--dry-run'], cliHttpIgnoredCap.io),
+    0,
+  );
+  const cliHttpIgnoredBody = JSON.parse(cliHttpIgnoredCap.out()) as {
+    pinWarnings?: string[];
+  };
+  assert.equal(simHttpIgnored.pinWarnings, undefined);
+  assert.equal(cliHttpIgnoredBody.pinWarnings, undefined);
+  assert.deepEqual(cliHttpIgnoredBody.pinWarnings ?? [], simHttpIgnored.pinWarnings ?? []);
 });
 
 test('test --strict succeeds (exit 0) with simulatedDecisionPathVerified=true and liveProviderVerified=false on a deterministic flow with 0 inconclusive steps and 0 pinWarnings', async (t) => {
