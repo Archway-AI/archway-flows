@@ -956,15 +956,87 @@ function idList(value: unknown): string[] {
   return [];
 }
 
-const SPECIAL_SHOPIFY_TOPICS: Readonly<Record<string, string>> = {
-  product_variant_inventory_quantity_changed: 'inventory_levels/update',
-  inventory_quantity_changed: 'inventory_levels/update',
-  inventory_item_created: 'inventory_levels/connect',
-  product_status_updated: 'products/update',
-  order_risk_analyzed: 'orders/updated',
-  order_ready_to_fulfill: 'orders/updated',
-  order_transaction_created: 'orders/paid',
-  fulfillment_event_created: 'fulfillments/update',
+export type ShopifyTriggerFidelity = 'exact' | 'derived';
+
+export interface ShopifyTriggerMapping {
+  readonly triggerType: 'webhook' | 'schedule';
+  readonly topic?: string;
+  readonly fidelity: ShopifyTriggerFidelity;
+  readonly approximationReason?: string;
+}
+
+export const SHOPIFY_TRIGGER_MAPPINGS: Readonly<Record<string, ShopifyTriggerMapping>> = {
+  // Exact 1:1 Shopify webhook & schedule triggers
+  order_created: { triggerType: 'webhook', topic: 'orders/create', fidelity: 'exact' },
+  order_paid: { triggerType: 'webhook', topic: 'orders/paid', fidelity: 'exact' },
+  order_cancelled: { triggerType: 'webhook', topic: 'orders/cancelled', fidelity: 'exact' },
+  order_canceled: { triggerType: 'webhook', topic: 'orders/cancelled', fidelity: 'exact' },
+  order_fulfilled: { triggerType: 'webhook', topic: 'orders/fulfilled', fidelity: 'exact' },
+  order_updated: { triggerType: 'webhook', topic: 'orders/updated', fidelity: 'exact' },
+  order_edited: { triggerType: 'webhook', topic: 'orders/edited', fidelity: 'exact' },
+  order_partially_fulfilled: { triggerType: 'webhook', topic: 'orders/partially_fulfilled', fidelity: 'exact' },
+  order_deleted: { triggerType: 'webhook', topic: 'orders/delete', fidelity: 'exact' },
+  customer_created: { triggerType: 'webhook', topic: 'customers/create', fidelity: 'exact' },
+  customer_updated: { triggerType: 'webhook', topic: 'customers/update', fidelity: 'exact' },
+  customer_deleted: { triggerType: 'webhook', topic: 'customers/delete', fidelity: 'exact' },
+  product_created: { triggerType: 'webhook', topic: 'products/create', fidelity: 'exact' },
+  product_updated: { triggerType: 'webhook', topic: 'products/update', fidelity: 'exact' },
+  product_deleted: { triggerType: 'webhook', topic: 'products/delete', fidelity: 'exact' },
+  inventory_quantity_changed: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  product_variant_inventory_quantity_changed: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  inventory_level_updated: { triggerType: 'webhook', topic: 'inventory_levels/update', fidelity: 'exact' },
+  inventory_level_connected: { triggerType: 'webhook', topic: 'inventory_levels/connect', fidelity: 'exact' },
+  inventory_level_disconnected: { triggerType: 'webhook', topic: 'inventory_levels/disconnect', fidelity: 'exact' },
+  refund_created: { triggerType: 'webhook', topic: 'refunds/create', fidelity: 'exact' },
+  fulfillment_created: { triggerType: 'webhook', topic: 'fulfillments/create', fidelity: 'exact' },
+  fulfillment_updated: { triggerType: 'webhook', topic: 'fulfillments/update', fidelity: 'exact' },
+  draft_order_created: { triggerType: 'webhook', topic: 'draft_orders/create', fidelity: 'exact' },
+  draft_order_updated: { triggerType: 'webhook', topic: 'draft_orders/update', fidelity: 'exact' },
+  draft_order_deleted: { triggerType: 'webhook', topic: 'draft_orders/delete', fidelity: 'exact' },
+  scheduled_time: { triggerType: 'schedule', fidelity: 'exact' },
+  // Derived / approximate webhook substitutions — Shopify fires the mapped webhook on unrelated events (or misses events)
+  order_risk_analyzed: {
+    triggerType: 'webhook',
+    topic: 'orders/updated',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_risk_analyzed" fires only when Shopify fraud risk analysis completes, whereas webhook "orders/updated" fires on every order mutation (tag edits, notes, refunds, fulfillments). Add a guard condition verifying order risk state and preventing repeat runs before activating.',
+  },
+  order_ready_to_fulfill: {
+    triggerType: 'webhook',
+    topic: 'orders/updated',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_ready_to_fulfill" fires only when a fulfillment order becomes ready to fulfill, whereas webhook "orders/updated" fires on every order update regardless of fulfillment readiness. Add a guard condition checking fulfillment readiness/status and guarding against duplicate runs before activating.',
+  },
+  order_transaction_created: {
+    triggerType: 'webhook',
+    topic: 'orders/paid',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "order_transaction_created" fires on every order transaction (authorizations, captures, voids, refunds, and failed attempts), whereas webhook "orders/paid" fires only when an order becomes paid and misses non-paid, failed, or refund transactions. Review the trigger and add an explicit transaction/financial-status guard condition before activating.',
+  },
+  product_status_updated: {
+    triggerType: 'webhook',
+    topic: 'products/update',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "product_status_updated" fires only when product status changes, whereas webhook "products/update" fires on any product edit (title, tags, variants, images, metafields). Add a guard condition checking trigger.payload.status before activating.',
+  },
+  fulfillment_event_created: {
+    triggerType: 'webhook',
+    topic: 'fulfillments/update',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "fulfillment_event_created" fires on shipment tracking events, whereas webhook "fulfillments/update" fires on any fulfillment update. Add a guard condition checking shipment status before activating.',
+  },
+  inventory_item_created: {
+    triggerType: 'webhook',
+    topic: 'inventory_levels/connect',
+    fidelity: 'derived',
+    approximationReason:
+      'Shopify Flow "inventory_item_created" fires when a new inventory item is created, whereas webhook "inventory_levels/connect" fires whenever any inventory item (new or existing) is connected to a location. Add a guard condition before activating.',
+  },
 };
 
 function stripShopifyPrefix(raw: string): string {
@@ -974,11 +1046,17 @@ function stripShopifyPrefix(raw: string): string {
     .replace(/^(?:admin|flow)::+/, '');
 }
 
-function canonicalTopic(raw: string): string | null {
+type WebhookTriggerMapping = ShopifyTriggerMapping & { readonly triggerType: 'webhook'; readonly topic: string };
+
+function canonicalTopicMapping(raw: string): WebhookTriggerMapping | null {
   const stripped = stripShopifyPrefix(raw);
   const directKey = stripped.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const special = own(SPECIAL_SHOPIFY_TOPICS, directKey);
-  if (special !== undefined) return special;
+  const special = own(SHOPIFY_TRIGGER_MAPPINGS, directKey);
+  if (special !== undefined) {
+    return special.triggerType === 'webhook' && typeof special.topic === 'string'
+      ? (special as WebhookTriggerMapping)
+      : null;
+  }
   const tokens = stripped
     .replace(/partially[\s_.:-]*fulfilled/g, 'partiallyfulfilled')
     .split(/[/\s_.:-]+/)
@@ -1008,8 +1086,12 @@ function canonicalTopic(raw: string): string | null {
   const resourceTokens = tokens.slice(0, -1);
   const resourceBase = resourceTokens.join('_');
   const resource = resourceBase.endsWith('s') ? resourceBase : `${resourceBase}s`;
-  if (resource === 'orders' && verb === 'update') return 'orders/updated';
-  return `${resource}/${verb}`;
+  if (resource === 'orders' && verb === 'update') return { triggerType: 'webhook', topic: 'orders/updated', fidelity: 'exact' };
+  return { triggerType: 'webhook', topic: `${resource}/${verb}`, fidelity: 'exact' };
+}
+
+function canonicalTopic(raw: string): string | null {
+  return canonicalTopicMapping(raw)?.topic ?? null;
 }
 
 function resourceFamily(topic: string | null): string | null {
@@ -1311,6 +1393,8 @@ const CONFIG_FIELD_BOOL_KEYS = new Set([
   'reverse',
   'allowDuplicates',
   'allow_duplicates',
+  'releaseAll',
+  'release_all',
 ]);
 
 function decodeConfigFieldValue(key: string, value: unknown): unknown {
@@ -1625,6 +1709,13 @@ const KNOWN_CONNECTOR_PREFIXES: ReadonlyArray<readonly [string, string]> = [
 const MANUAL_REVIEW_WARNING_CODES: ReadonlySet<string> = new Set([
   'SHOPIFY_ADMIN_API_HTTP_FALLBACK',
   'SHOPIFY_SECRET_STRIPPED',
+  'SHOPIFY_TRIGGER_APPROXIMATION',
+  'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+]);
+
+const ACTIVATION_BLOCKING_MANUAL_REVIEW_CODES: ReadonlySet<string> = new Set([
+  'SHOPIFY_TRIGGER_APPROXIMATION',
+  'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
 ]);
 
 function normalizeToolDescriptor(desc: ShopifyToolDescriptorPin): ShopifyToolDescriptorPin {
@@ -2160,7 +2251,15 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   const triggerIdentity = (raw: RecordValue): string => {
     const label = triggerLabelOf(raw);
     if (label === null) return 'unmapped';
-    if (!isScheduleLabel(label)) return `topic:${canonicalTopic(label)}`;
+    if (!isScheduleLabel(label)) {
+      const mapping = canonicalTopicMapping(label);
+      if (mapping === null) return 'unmapped';
+      if (mapping.fidelity === 'derived') {
+        const directKey = stripShopifyPrefix(label).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+        return `derived:${directKey}:${mapping.topic}`;
+      }
+      return `topic:${mapping.topic}`;
+    }
     return `schedule:${stableJson([raw.cron, raw.cronExpression, raw.schedule, raw.settings, raw.timezone, raw.timeZone])}`;
   };
   const allTriggerRecs = order.filter(rec => rec.kind === 'TRIGGER');
@@ -2399,8 +2498,33 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       );
     }
   } else {
-    triggerTopic = canonicalTopic(triggerLabel);
-    trigger = { id: triggerId, type: 'webhook', provider: 'shopify', topic: triggerTopic, eventTypes: [triggerTopic] };
+    const triggerMapping = canonicalTopicMapping(triggerLabel);
+    triggerTopic = triggerMapping?.topic ?? null;
+    if (triggerMapping?.fidelity === 'derived') {
+      const approximationReason =
+        triggerMapping.approximationReason ??
+        `Shopify Flow trigger "${safePlaceholderText(triggerLabel, 120)}" is an approximate substitution mapped to webhook topic "${triggerTopic}"; add an explicit guard condition before activating.`;
+      trigger = {
+        id: triggerId,
+        type: 'webhook',
+        provider: 'shopify',
+        topic: triggerTopic,
+        eventTypes: [triggerTopic],
+        manualReviewRequired: true,
+        triggerApproximation: true,
+        triggerFidelity: 'derived',
+        sourceTrigger: safePlaceholderText(triggerLabel, 160),
+        approximationReason: safePlaceholderText(approximationReason, 512),
+      };
+      warnings.push({
+        ...(triggerRec?.sourceId ? { stepId: triggerRec.sourceId } : {}),
+        nodeId: triggerId,
+        code: 'SHOPIFY_TRIGGER_APPROXIMATION',
+        message: approximationReason,
+      });
+    } else {
+      trigger = { id: triggerId, type: 'webhook', provider: 'shopify', topic: triggerTopic, eventTypes: [triggerTopic] };
+    }
     if (triggerTopic && !KNOWN_TOPICS.has(triggerTopic)) {
       warnings.push({
         stepId: triggerRec?.sourceId,
@@ -2485,6 +2609,8 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     get_product_data: 'get_product_data',
     getInventoryData: 'get_inventory_data',
     get_inventory_data: 'get_inventory_data',
+    holdFulfillmentOrder: 'hold_fulfillment_order',
+    hold_fulfillment_order: 'hold_fulfillment_order',
   };
 
   const resolveActionAliasStep = (root: string, scope: string | null): StepRec | null => {
@@ -2531,7 +2657,13 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       if (restRest === null) return null;
       path = ['loop', 'item', ...restRest].join('.');
     } else if (actionTarget !== null) {
-      path = ['steps', actionTarget.nodeId, 'output', ...rest].join('.');
+      const normalizedRest =
+        actionKeyOfStep(actionTarget) === 'hold_fulfillment_order' &&
+        ((rest.length === 1 && rest[0] === 'holdId') ||
+          (rest.length === 2 && (rest[0] === 'fulfillmentHold' || rest[0] === 'fulfillment_hold') && rest[1] === 'id'))
+          ? ['hold_id']
+          : rest;
+      path = ['steps', actionTarget.nodeId, 'output', ...normalizedRest].join('.');
     } else if (isWebhookTrigger && root === 'order' && rest.length === 1 && rest[0] === 'id' && (family === 'fulfillment' || family === 'refund' || family === 'draftOrder')) {
       path = 'trigger.payload.order_id';
     } else if (isWebhookTrigger && family !== null && (own(FAMILY_ROOTS, family))?.includes(root) === true) {
@@ -3203,6 +3335,11 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       tool: 'shopify_release_fulfillment_order_hold',
       sideEffects: 'idempotent',
       resource: 'fulfillment_order',
+      aliases: [
+        ['holdId', 'hold_id', 'fulfillmentHoldId', 'fulfillment_hold_id', 'fulfillmentOrderHoldId', 'fulfillment_order_hold_id'],
+        ['holdIds', 'hold_ids', 'fulfillmentHoldIds', 'fulfillment_hold_ids', 'fulfillmentOrderHoldIds', 'fulfillment_order_hold_ids'],
+        ['releaseAll', 'release_all'],
+      ],
       build: (_r, id) => ({ fulfillment_order_id: id }),
     },
     cancel_order: {
@@ -3822,6 +3959,133 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const built = spec.build(reader, resourceId);
     const args: RecordValue = {};
     for (const [key, value] of Object.entries(built)) if (value !== undefined) args[key] = value;
+    if (spec.tool === 'shopify_release_fulfillment_order_hold') {
+      const holdIdKeys = ['holdId', 'hold_id', 'fulfillmentHoldId', 'fulfillment_hold_id', 'fulfillmentOrderHoldId', 'fulfillment_order_hold_id'] as const;
+      const holdIdsKeys = ['holdIds', 'hold_ids', 'fulfillmentHoldIds', 'fulfillment_hold_ids', 'fulfillmentOrderHoldIds', 'fulfillment_order_hold_ids'] as const;
+      const rawHoldId = reader.get(...holdIdKeys);
+      if (rawHoldId !== undefined && rawHoldId !== null) {
+        if (typeof rawHoldId === 'number' && Number.isFinite(rawHoldId)) {
+          args.hold_id = String(rawHoldId);
+        } else if (typeof rawHoldId === 'string') {
+          const translatedHoldId = reader.text('hold id', ...holdIdKeys);
+          if (typeof translatedHoldId === 'string') {
+            const trimmed = translatedHoldId.trim();
+            if (trimmed.length > 0) args.hold_id = trimmed;
+          } else if (isRecord(translatedHoldId) && typeof translatedHoldId.$expr === 'string') {
+            args.hold_id = asStringExpr(stringifyId(translatedHoldId));
+          }
+        } else if (hasReservedKey(rawHoldId)) {
+          pushImportError(
+            'SHOPIFY_RESERVED_EXPRESSION_KEY',
+            `$.nodes.${nodeId}.args.hold_id`,
+            `Action "${rec.title}" hold id contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.hold_id`,
+            `Action "${rec.title}" supplied a hold_id value that is not a string or expression.`,
+            rec.sourceId,
+            nodeId,
+          );
+        }
+      }
+      const rawHoldIds = reader.get(...holdIdsKeys);
+      if (rawHoldIds !== undefined && rawHoldIds !== null) {
+        if (hasReservedKey(rawHoldIds)) {
+          pushImportError(
+            'SHOPIFY_RESERVED_EXPRESSION_KEY',
+            `$.nodes.${nodeId}.args.hold_ids`,
+            `Action "${rec.title}" hold_ids contains a reserved $expr or $secretRef key supplied by the source; only importer-generated expressions are allowed.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else if (Array.isArray(rawHoldIds) || typeof rawHoldIds === 'string') {
+          const entries = Array.isArray(rawHoldIds) ? rawHoldIds : splitTagList(rawHoldIds);
+          const resolvedHoldIds: unknown[] = [];
+          let holdIdsValid = true;
+          for (const entry of entries) {
+            if (typeof entry === 'number' && Number.isFinite(entry)) {
+              resolvedHoldIds.push(String(entry));
+              continue;
+            }
+            if (typeof entry !== 'string') {
+              holdIdsValid = false;
+              pushImportError(
+                'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+                `$.nodes.${nodeId}.args.hold_ids`,
+                `Action "${rec.title}" hold_ids must contain string or numeric hold identifiers.`,
+                rec.sourceId,
+                nodeId,
+              );
+              break;
+            }
+            const trimmed = entry.trim();
+            if (!trimmed) continue;
+            const translated = translateText(trimmed, scope);
+            if (translated === null) {
+              holdIdsValid = false;
+              pushImportError(
+                'SHOPIFY_TEMPLATE_UNSUPPORTED',
+                `$.nodes.${nodeId}.args.hold_ids`,
+                `Action "${rec.title}" hold_ids uses a Liquid expression that cannot be translated; rewrite it with plain variable paths.`,
+                rec.sourceId,
+                nodeId,
+              );
+              break;
+            }
+            if (!secretSafe(translated, 'hold id', rec.sourceId, nodeId)) {
+              holdIdsValid = false;
+              break;
+            }
+            resolvedHoldIds.push(asStringExpr(stringifyId(translated)));
+          }
+          if (holdIdsValid && resolvedHoldIds.length > 50) {
+            pushImportError(
+              'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+              `$.nodes.${nodeId}.args.hold_ids`,
+              `Action "${rec.title}" specifies more than 50 hold_ids; split into multiple release actions.`,
+              rec.sourceId,
+              nodeId,
+            );
+          } else if (holdIdsValid && resolvedHoldIds.length > 0) {
+            args.hold_ids = resolvedHoldIds;
+          }
+        } else {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.hold_ids`,
+            `Action "${rec.title}" supplied a hold_ids value that is not an array or string list.`,
+            rec.sourceId,
+            nodeId,
+          );
+        }
+      }
+      const rawReleaseAll = reader.get('releaseAll', 'release_all');
+      if (rawReleaseAll !== undefined && rawReleaseAll !== null) {
+        if (typeof rawReleaseAll !== 'boolean') {
+          pushImportError(
+            'SHOPIFY_ACTION_ARGS_UNRESOLVED',
+            `$.nodes.${nodeId}.args.release_all`,
+            `Action "${rec.title}" release_all must be a boolean.`,
+            rec.sourceId,
+            nodeId,
+          );
+        } else if (rawReleaseAll === true) {
+          args.release_all = true;
+        }
+      }
+      if (args.hold_id === undefined && args.hold_ids === undefined) {
+        warnings.push({
+          stepId: rec.sourceId,
+          nodeId,
+          code: 'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING',
+          message: `Action "${rec.title}" releases fulfillment holds without specifying hold_id or hold_ids. Releasing without a specific hold_id requires release_all: true and removes ALL holds on the fulfillment order (including unrelated fraud, payment, or manual holds). Set hold_id/hold_ids or explicitly enable release_all: true after manual review.`,
+        });
+      }
+    }
     const descriptor = descriptors.get(spec.tool);
     const emitTool = (id: string, rawToolArgs: RecordValue): EmittedStep => {
       const toolArgs = spec.nodeType === 'query' ? adaptQueryArgsForSchema(rawToolArgs, descriptor) : rawToolArgs;
@@ -6086,12 +6350,17 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
   visitFinalNodes(convertedNodes);
 
   const manualReviewReasonByNodeId = new Map<string, string>();
+  let hasActivationBlockingManualReview = false;
   for (const w of warnings) {
     if (!w.nodeId || !MANUAL_REVIEW_WARNING_CODES.has(w.code)) continue;
-    const liveNode = finalNodesById.get(w.nodeId);
-    if (!liveNode || isMigrationPlaceholderNode(liveNode)) continue;
+    const isTriggerWarning = w.nodeId === triggerId;
+    const liveNode = isTriggerWarning ? trigger : finalNodesById.get(w.nodeId);
+    if (!liveNode || (!isTriggerWarning && isMigrationPlaceholderNode(liveNode))) continue;
     if (!manualReviewReasonByNodeId.has(w.nodeId)) {
       manualReviewReasonByNodeId.set(w.nodeId, safePlaceholderText(w.message, 512));
+    }
+    if (ACTIVATION_BLOCKING_MANUAL_REVIEW_CODES.has(w.code)) {
+      hasActivationBlockingManualReview = true;
     }
   }
   const manualReviewNodeIds = [...manualReviewReasonByNodeId.keys()];
@@ -6115,14 +6384,17 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         (v): v is string => typeof v === 'string' && v.trim().length > 0,
       ) ?? 'Trigger';
     const triggerError = importErrorFindings.find(f => f.path.startsWith('$.trigger'));
+    const triggerReviewReason = triggerError
+      ? safePlaceholderText(triggerError.message, 512)
+      : manualReviewReasonByNodeId.get(triggerId);
     stepDiffs.push({
       sourceStepId: 'trigger',
       sourceTitle: safePlaceholderText(triggerTitle, 160),
       sourceNodeType: safePlaceholderText(triggerTypeLabel, 160),
       targetNodeId: triggerId,
       targetNodeType: String(trigger.type),
-      status: triggerError ? 'manual_review' : 'translated',
-      ...(triggerError ? { reason: safePlaceholderText(triggerError.message, 512) } : {}),
+      status: triggerReviewReason ? 'manual_review' : 'translated',
+      ...(triggerReviewReason ? { reason: triggerReviewReason } : {}),
     });
   }
 
@@ -6130,14 +6402,17 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     if (consolidatedTriggerIds.has(rec.sourceId)) continue;
     if (rec.kind === 'TRIGGER') {
       const triggerError = importErrorFindings.find(f => f.path.startsWith('$.trigger'));
+      const triggerReviewReason = triggerError
+        ? safePlaceholderText(triggerError.message, 512)
+        : manualReviewReasonByNodeId.get(triggerId);
       stepDiffs.push({
         sourceStepId: rec.sourceId,
         sourceTitle: safePlaceholderText(rec.title, 160),
         sourceNodeType: sourceNodeTypeOf(rec),
         targetNodeId: triggerId,
         targetNodeType: String(trigger.type),
-        status: triggerError ? 'manual_review' : 'translated',
-        ...(triggerError ? { reason: safePlaceholderText(triggerError.message, 512) } : {}),
+        status: triggerReviewReason ? 'manual_review' : 'translated',
+        ...(triggerReviewReason ? { reason: triggerReviewReason } : {}),
       });
       continue;
     }
@@ -6219,7 +6494,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
       ? 'partial'
       : 'complete';
 
-  const activationBlocked = !validation.ok || unresolvedPlaceholderIds.length > 0;
+  const activationBlocked = !validation.ok || unresolvedPlaceholderIds.length > 0 || hasActivationBlockingManualReview;
   const assessmentStatus: ShopifyMigrationAssessmentStatus = activationBlocked
     ? 'blocked'
     : manualReviewNodeIds.length > 0

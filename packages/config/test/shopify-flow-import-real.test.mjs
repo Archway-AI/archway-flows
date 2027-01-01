@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import {
   DEFAULT_COMMERCE_TOOL_DESCRIPTORS,
   SHOPIFY_REFRESHED_RESOURCE_FIELDS,
+  SHOPIFY_TRIGGER_MAPPINGS,
   evaluateKernelExpr,
   importShopifyFlow,
   scanRawSecrets,
@@ -1264,7 +1265,19 @@ function buildCanonicalShopify26Descriptors() {
     makeTop25StyleDescriptor('shopify_remove_order_tags', 'idempotent', strictObj({ order_id: str(64), tags: arr(str(64), 50) }, ['order_id', 'tags'])),
     makeTop25StyleDescriptor('shopify_update_order_note', 'idempotent', strictObj({ order_id: str(64), note: str(4000) }, ['order_id', 'note'])),
     makeTop25StyleDescriptor('shopify_hold_fulfillment_order', 'non_idempotent', strictObj({ fulfillment_order_id: str(128), reason: str(64), reason_notes: str(1000) }, ['fulfillment_order_id', 'reason'])),
-    makeTop25StyleDescriptor('shopify_release_fulfillment_order_hold', 'idempotent', strictObj({ fulfillment_order_id: str(128) }, ['fulfillment_order_id'])),
+    makeTop25StyleDescriptor(
+      'shopify_release_fulfillment_order_hold',
+      'idempotent',
+      strictObj(
+        {
+          fulfillment_order_id: str(128),
+          hold_id: str(128),
+          hold_ids: arr(str(128), 50),
+          release_all: bool(),
+        },
+        ['fulfillment_order_id'],
+      ),
+    ),
     makeTop25StyleDescriptor('shopify_cancel_order', 'non_idempotent', strictObj({ order_id: str(64), reason: str(64), restock: bool(), notify_customer: bool() }, ['order_id'])),
     makeTop25StyleDescriptor(
       'shopify_create_draft_order',
@@ -1645,4 +1658,341 @@ test('unsupported Shopify action stamps migrationPlaceholder metadata, sets migr
   assert.equal(httpFallback.report.migrationAssessment.manualReviewCount, 1);
   const fallbackWasm = await wasmValidateFlow(httpFallback.definition);
   assert.equal(fallbackWasm.valid, true, JSON.stringify(fallbackWasm.errors));
+});
+
+test('derived Shopify trigger probes emit SHOPIFY_TRIGGER_APPROXIMATION, block accidental activation, and pass TS + Rust WASM validation as drafts', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  // Verify trigger classification table explicitly marks every entry as exact or derived
+  // and requires approximationReason on every derived entry.
+  const exactExpected = [
+    'order_created',
+    'order_paid',
+    'order_cancelled',
+    'order_fulfilled',
+    'order_updated',
+    'customer_created',
+    'customer_updated',
+    'product_created',
+    'product_updated',
+    'inventory_quantity_changed',
+    'product_variant_inventory_quantity_changed',
+    'refund_created',
+    'fulfillment_created',
+    'draft_order_created',
+    'scheduled_time',
+  ];
+  for (const key of exactExpected) {
+    assert.equal(SHOPIFY_TRIGGER_MAPPINGS[key]?.fidelity, 'exact', `${key} should be exact`);
+  }
+  for (const [key, mapping] of Object.entries(SHOPIFY_TRIGGER_MAPPINGS)) {
+    assert.ok(mapping.fidelity === 'exact' || mapping.fidelity === 'derived', `${key} must classify fidelity`);
+    if (mapping.fidelity === 'derived') {
+      assert.equal(typeof mapping.approximationReason, 'string', `${key} derived mapping needs approximationReason`);
+      assert.ok(mapping.approximationReason.length > 20, `${key} approximationReason should explain the gap`);
+    }
+  }
+
+  // Astra 6.3 v2 exact 3 trigger probes (plus additional derived substitutions)
+  const derivedProbes = [
+    { taskId: 'shopify::admin::order_risk_analyzed', name: 'Order risk analyzed', expectedTopic: 'orders/updated' },
+    { taskId: 'shopify::admin::order_ready_to_fulfill', name: 'Order ready to fulfill', expectedTopic: 'orders/updated' },
+    { taskId: 'shopify::admin::order_transaction_created', name: 'Order transaction created', expectedTopic: 'orders/paid' },
+    { taskId: 'shopify::admin::product_status_updated', name: 'Product status updated', expectedTopic: 'products/update' },
+    { taskId: 'shopify::admin::fulfillment_event_created', name: 'Fulfillment event created', expectedTopic: 'fulfillments/update' },
+    { taskId: 'shopify::admin::inventory_item_created', name: 'Inventory item created', expectedTopic: 'inventory_levels/connect' },
+  ];
+
+  for (const probe of derivedProbes) {
+    const flowDoc = {
+      __metadata: { version: 0.1, name: `Derived Probe: ${probe.name}` },
+      root: {
+        steps: [
+          {
+            step_id: 'trig_step',
+            task_id: probe.taskId,
+            task_type: 'TRIGGER',
+            name: probe.name,
+            config_field_values: [],
+          },
+          {
+            step_id: 'notify_ops',
+            task_id: 'slack::send_slack_message',
+            task_type: 'ACTION',
+            name: 'Notify ops',
+            config_field_values: [
+              { config_field_id: 'channel', value: '#ops-alerts' },
+              { config_field_id: 'message', value: `Triggered by ${probe.name}` },
+            ],
+          },
+        ],
+        links: [
+          { from_step_id: 'trig_step', from_port_id: 'output', to_step_id: 'notify_ops', to_port_id: 'input' },
+        ],
+      },
+    };
+
+    const result = importShopifyFlow(flowDoc, { toolDescriptors: allWithCompanions });
+    assert.equal(result.ok, true, `${probe.taskId}: ${JSON.stringify(result.report.validation.findings)}`);
+    assert.equal(result.definition.trigger.type, 'webhook', probe.taskId);
+    assert.equal(result.definition.trigger.topic, probe.expectedTopic, probe.taskId);
+    assert.deepEqual(result.definition.trigger.eventTypes, [probe.expectedTopic], probe.taskId);
+    assert.equal(result.definition.trigger.manualReviewRequired, true, probe.taskId);
+    assert.equal(result.definition.trigger.triggerApproximation, true, probe.taskId);
+    assert.equal(result.definition.trigger.triggerFidelity, 'derived', probe.taskId);
+
+    const approxWarning = result.report.warnings.find(w => w.code === 'SHOPIFY_TRIGGER_APPROXIMATION');
+    assert.ok(approxWarning, `${probe.taskId}: expected SHOPIFY_TRIGGER_APPROXIMATION warning`);
+    assert.equal(approxWarning.nodeId, 'trig_step', probe.taskId);
+    assert.match(approxWarning.message, /guard condition/i, probe.taskId);
+
+    assert.deepEqual(result.report.unresolvedPlaceholderIds, [], probe.taskId);
+    assert.deepEqual(result.report.manualReviewNodeIds, ['trig_step'], probe.taskId);
+    assert.equal(result.report.migrationStatus, 'partial', probe.taskId);
+
+    const assessment = result.report.migrationAssessment;
+    assert.equal(assessment.status, 'blocked', probe.taskId);
+    assert.equal(assessment.activationBlocked, true, probe.taskId);
+    assert.equal(assessment.manualReviewCount, 1, probe.taskId);
+    assert.equal(assessment.totalSteps, 2, probe.taskId);
+    assert.equal(assessment.translatedSteps, 1, probe.taskId);
+
+    const triggerDiff = assessment.stepDiffs.find(diff => diff.sourceStepId === 'trig_step');
+    assert.ok(triggerDiff, probe.taskId);
+    assert.equal(triggerDiff.status, 'manual_review', probe.taskId);
+    assert.ok(typeof triggerDiff.reason === 'string' && triggerDiff.reason.length > 0, probe.taskId);
+
+    assert.deepEqual(scanRawSecrets(result.definition), [], probe.taskId);
+    const ts = validateFlowDefinition(result.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(
+      ts.findings.filter(f => f.severity === 'error'),
+      [],
+      `${probe.taskId} TS validation: ${JSON.stringify(ts.findings)}`,
+    );
+    const wasm = await wasmValidateFlow(result.definition);
+    assert.equal(wasm.valid, true, `${probe.taskId} WASM validation: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], `${probe.taskId} WASM errors`);
+  }
+
+  // Also verify top-level trigger envelope form places 'trigger' in manualReviewNodeIds and marks trigger stepDiff as manual_review.
+  const topLevelProbe = importShopifyFlow(
+    {
+      name: 'Top-Level Risk Probe',
+      trigger: { type: 'order_risk_analyzed', name: 'Order risk analyzed' },
+      steps: [
+        {
+          id: 'tag_order',
+          type: 'ACTION',
+          action: 'add_order_tags',
+          properties: { tags: ['high-risk-review'] },
+        },
+      ],
+    },
+    { toolDescriptors: allWithCompanions },
+  );
+  assert.equal(topLevelProbe.ok, true, JSON.stringify(topLevelProbe.report.validation.findings));
+  assert.equal(topLevelProbe.definition.trigger.id, 'trigger');
+  assert.equal(topLevelProbe.definition.trigger.manualReviewRequired, true);
+  assert.equal(topLevelProbe.definition.trigger.triggerApproximation, true);
+  assert.deepEqual(topLevelProbe.report.manualReviewNodeIds, ['trigger']);
+  assert.equal(topLevelProbe.report.migrationStatus, 'partial');
+  assert.equal(topLevelProbe.report.migrationAssessment.status, 'blocked');
+  assert.equal(topLevelProbe.report.migrationAssessment.activationBlocked, true);
+  assert.equal(topLevelProbe.report.migrationAssessment.stepDiffs[0]?.status, 'manual_review');
+  const topLevelWasm = await wasmValidateFlow(topLevelProbe.definition);
+  assert.equal(topLevelWasm.valid, true, JSON.stringify(topLevelWasm.errors));
+});
+
+test('release_fulfillment_order_hold maps explicit hold_id/hold_ids and upstream hold_fulfillment_order references, while unscoped release blocks activation cleanly', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  // 1. Explicit literal hold_id -> complete + ready + activationBlocked: false + TS & WASM valid
+  const withExplicitHoldId = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Release Specific Hold' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_updated', task_type: 'TRIGGER', name: 'Order updated', config_field_values: [] },
+          {
+            step_id: 'rel1',
+            task_id: 'shopify::admin::release_fulfillment_order_hold',
+            task_type: 'ACTION',
+            name: 'Release address hold',
+            config_field_values: [
+              { config_field_id: 'fulfillment_order_id', value: 'gid://shopify/FulfillmentOrder/5001' },
+              { config_field_id: 'hold_id', value: 'gid://shopify/FulfillmentHold/9001' },
+            ],
+          },
+        ],
+        links: [{ from_step_id: 't1', from_port_id: 'output', to_step_id: 'rel1', to_port_id: 'input' }],
+      },
+    },
+    { toolDescriptors: allWithCompanions },
+  );
+  assert.equal(withExplicitHoldId.ok, true, JSON.stringify(withExplicitHoldId.report.validation.findings));
+  assert.equal(withExplicitHoldId.report.migrationStatus, 'complete');
+  assert.equal(withExplicitHoldId.report.migrationAssessment.status, 'ready');
+  assert.equal(withExplicitHoldId.report.migrationAssessment.activationBlocked, false);
+  assert.deepEqual(withExplicitHoldId.report.manualReviewNodeIds, []);
+  assert.equal(
+    withExplicitHoldId.report.warnings.some(w => w.code === 'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING'),
+    false,
+  );
+  const relNode1 = withExplicitHoldId.definition.nodes.find(n => n.id === 'rel1');
+  assert.deepEqual(relNode1.args, {
+    fulfillment_order_id: 'gid://shopify/FulfillmentOrder/5001',
+    hold_id: 'gid://shopify/FulfillmentHold/9001',
+  });
+  const ts1 = validateFlowDefinition(withExplicitHoldId.definition, { strict: true, toolSchemasByProfile });
+  assert.deepEqual(ts1.findings.filter(f => f.severity === 'error'), [], JSON.stringify(ts1.findings));
+  const wasm1 = await wasmValidateFlow(withExplicitHoldId.definition);
+  assert.equal(wasm1.valid, true, JSON.stringify(wasm1.errors));
+
+  // 2. Explicit hold_ids array -> complete + ready + activationBlocked: false + TS & WASM valid
+  const withHoldIds = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Release Multiple Holds' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_updated', task_type: 'TRIGGER', name: 'Order updated', config_field_values: [] },
+          {
+            step_id: 'rel_multi',
+            task_id: 'shopify::admin::release_fulfillment_order_hold',
+            task_type: 'ACTION',
+            name: 'Release listed holds',
+            config_field_values: [
+              { config_field_id: 'fulfillment_order_id', value: 'gid://shopify/FulfillmentOrder/5002' },
+              { config_field_id: 'hold_ids', value: '["gid://shopify/FulfillmentHold/9002","gid://shopify/FulfillmentHold/9003"]' },
+            ],
+          },
+        ],
+        links: [{ from_step_id: 't1', from_port_id: 'output', to_step_id: 'rel_multi', to_port_id: 'input' }],
+      },
+    },
+    { toolDescriptors: allWithCompanions },
+  );
+  assert.equal(withHoldIds.ok, true, JSON.stringify(withHoldIds.report.validation.findings));
+  assert.equal(withHoldIds.report.migrationStatus, 'complete');
+  assert.equal(withHoldIds.report.migrationAssessment.activationBlocked, false);
+  const relMultiNode = withHoldIds.definition.nodes.find(n => n.id === 'rel_multi');
+  assert.deepEqual(relMultiNode.args, {
+    fulfillment_order_id: 'gid://shopify/FulfillmentOrder/5002',
+    hold_ids: ['gid://shopify/FulfillmentHold/9002', 'gid://shopify/FulfillmentHold/9003'],
+  });
+  const tsMulti = validateFlowDefinition(withHoldIds.definition, { strict: true, toolSchemasByProfile });
+  assert.deepEqual(tsMulti.findings.filter(f => f.severity === 'error'), [], JSON.stringify(tsMulti.findings));
+  const wasmMulti = await wasmValidateFlow(withHoldIds.definition);
+  assert.equal(wasmMulti.valid, true, JSON.stringify(wasmMulti.errors));
+
+  // 3. Reference to upstream hold_fulfillment_order step's hold_id (both by step_id and by holdFulfillmentOrder alias)
+  for (const refExpr of ['{{ hold_step.hold_id }}', '{{ hold_step.holdId }}', '{{ holdFulfillmentOrder.hold_id }}']) {
+    const chained = importShopifyFlow(
+      {
+        __metadata: { version: 0.1, name: `Hold Then Release (${refExpr})` },
+        root: {
+          steps: [
+            { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+            {
+              step_id: 'hold_step',
+              task_id: 'shopify::admin::hold_fulfillment_order',
+              task_type: 'ACTION',
+              name: 'Place temporary hold',
+              config_field_values: [
+                { config_field_id: 'fulfillment_order_id', value: 'gid://shopify/FulfillmentOrder/5003' },
+                { config_field_id: 'reason', value: 'AWAITING_PAYMENT' },
+              ],
+            },
+            {
+              step_id: 'rel_step',
+              task_id: 'shopify::admin::release_fulfillment_order_hold',
+              task_type: 'ACTION',
+              name: 'Release created hold',
+              config_field_values: [
+                { config_field_id: 'fulfillment_order_id', value: 'gid://shopify/FulfillmentOrder/5003' },
+                { config_field_id: 'hold_id', value: refExpr },
+              ],
+            },
+          ],
+          links: [
+            { from_step_id: 't1', from_port_id: 'output', to_step_id: 'hold_step', to_port_id: 'input' },
+            { from_step_id: 'hold_step', from_port_id: 'output', to_step_id: 'rel_step', to_port_id: 'input' },
+          ],
+        },
+      },
+      { toolDescriptors: allWithCompanions },
+    );
+    assert.equal(chained.ok, true, `${refExpr}: ${JSON.stringify(chained.report.validation.findings)}`);
+    assert.equal(chained.report.migrationStatus, 'complete', refExpr);
+    assert.equal(chained.report.migrationAssessment.status, 'ready', refExpr);
+    assert.equal(chained.report.migrationAssessment.activationBlocked, false, refExpr);
+    assert.deepEqual(chained.report.manualReviewNodeIds, [], refExpr);
+    const relStep = chained.definition.nodes.find(n => n.id === 'rel_step');
+    assert.deepEqual(
+      relStep.args,
+      {
+        fulfillment_order_id: 'gid://shopify/FulfillmentOrder/5003',
+        hold_id: { $expr: 'str(steps.hold_step.output.hold_id)' },
+      },
+      refExpr,
+    );
+    const tsChained = validateFlowDefinition(chained.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(tsChained.findings.filter(f => f.severity === 'error'), [], `${refExpr}: ${JSON.stringify(tsChained.findings)}`);
+    const wasmChained = await wasmValidateFlow(chained.definition);
+    assert.equal(wasmChained.valid, true, `${refExpr}: ${JSON.stringify(wasmChained.errors)}`);
+  }
+
+  // 4. Without hold_id or hold_ids -> emits SHOPIFY_RELEASE_HOLD_SCOPE_WARNING, flags manualReviewNodeIds,
+  // sets migrationStatus 'partial', migrationAssessment.status 'blocked', activationBlocked true,
+  // does NOT silently set release_all: true, and still passes TS + Rust WASM validation as a draft!
+  const unscoped = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Unscoped Release Hold' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_updated', task_type: 'TRIGGER', name: 'Order updated', config_field_values: [] },
+          {
+            step_id: 'rel_all_risk',
+            task_id: 'shopify::admin::release_fulfillment_order_hold',
+            task_type: 'ACTION',
+            name: 'Release fulfillment hold',
+            config_field_values: [
+              { config_field_id: 'fulfillment_order_id', value: 'gid://shopify/FulfillmentOrder/5004' },
+            ],
+          },
+        ],
+        links: [{ from_step_id: 't1', from_port_id: 'output', to_step_id: 'rel_all_risk', to_port_id: 'input' }],
+      },
+    },
+    { toolDescriptors: allWithCompanions },
+  );
+  assert.equal(unscoped.ok, true, JSON.stringify(unscoped.report.validation.findings));
+  assert.equal(unscoped.report.migrationStatus, 'partial');
+  assert.deepEqual(unscoped.report.unresolvedPlaceholderIds, []);
+  assert.deepEqual(unscoped.report.manualReviewNodeIds, ['rel_all_risk']);
+  assert.equal(unscoped.report.migrationAssessment.status, 'blocked');
+  assert.equal(unscoped.report.migrationAssessment.activationBlocked, true);
+  assert.equal(unscoped.report.migrationAssessment.manualReviewCount, 1);
+
+  const scopeWarning = unscoped.report.warnings.find(w => w.code === 'SHOPIFY_RELEASE_HOLD_SCOPE_WARNING');
+  assert.ok(scopeWarning, 'expected SHOPIFY_RELEASE_HOLD_SCOPE_WARNING');
+  assert.equal(scopeWarning.nodeId, 'rel_all_risk');
+  assert.match(scopeWarning.message, /release_all:\s*true/i);
+  assert.match(scopeWarning.message, /ALL holds/i);
+
+  const relDiff = unscoped.report.migrationAssessment.stepDiffs.find(diff => diff.sourceStepId === 'rel_all_risk');
+  assert.ok(relDiff);
+  assert.equal(relDiff.status, 'manual_review');
+
+  const relUnscopedNode = unscoped.definition.nodes.find(n => n.id === 'rel_all_risk');
+  assert.deepEqual(relUnscopedNode.args, { fulfillment_order_id: 'gid://shopify/FulfillmentOrder/5004' });
+  assert.equal(relUnscopedNode.args.release_all, undefined);
+
+  assert.deepEqual(scanRawSecrets(unscoped.definition), []);
+  const tsUnscoped = validateFlowDefinition(unscoped.definition, { strict: true, toolSchemasByProfile });
+  assert.deepEqual(tsUnscoped.findings.filter(f => f.severity === 'error'), [], JSON.stringify(tsUnscoped.findings));
+  const wasmUnscoped = await wasmValidateFlow(unscoped.definition);
+  assert.equal(wasmUnscoped.valid, true, JSON.stringify(wasmUnscoped.errors));
+  assert.deepEqual(wasmUnscoped.errors, []);
 });

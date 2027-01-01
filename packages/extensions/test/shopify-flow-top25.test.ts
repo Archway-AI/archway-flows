@@ -62,7 +62,19 @@ function buildMissingShopifyFallbackDescriptors(existingNames: ReadonlySet<strin
     makeDesc('shopify_remove_order_tags', 'idempotent', strictObj({ order_id: str(64), tags: arr(str(64), 50) }, ['order_id', 'tags'])),
     makeDesc('shopify_update_order_note', 'idempotent', strictObj({ order_id: str(64), note: str(4000) }, ['order_id', 'note'])),
     makeDesc('shopify_hold_fulfillment_order', 'non_idempotent', strictObj({ fulfillment_order_id: str(128), reason: str(64), reason_notes: str(1000) }, ['fulfillment_order_id', 'reason'])),
-    makeDesc('shopify_release_fulfillment_order_hold', 'idempotent', strictObj({ fulfillment_order_id: str(128) }, ['fulfillment_order_id'])),
+    makeDesc(
+      'shopify_release_fulfillment_order_hold',
+      'idempotent',
+      strictObj(
+        {
+          fulfillment_order_id: str(128),
+          hold_id: str(128),
+          hold_ids: arr(str(128), 50),
+          release_all: bool(),
+        },
+        ['fulfillment_order_id'],
+      ),
+    ),
     makeDesc('shopify_cancel_order', 'non_idempotent', strictObj({ order_id: str(64), reason: str(64), restock: bool(), notify_customer: bool() }, ['order_id'])),
     makeDesc(
       'shopify_create_draft_order',
