@@ -20,28 +20,95 @@
         "return_id": {
           "$expr": "str(coalesce(trigger.return_id, trigger.payload.return_id, trigger.admin_graphql_api_id, trigger.payload.admin_graphql_api_id, trigger.id, trigger.payload.id))"
         },
-        "customer_email": {
-          "$expr": "str(coalesce(trigger.customer_email, trigger.payload.customer_email, trigger.customer.email, trigger.payload.customer.email, trigger.email, trigger.payload.email))"
+        "explicit_email": {
+          "$expr": "str(coalesce(trigger.customer_detail.email, trigger.payload.customer_detail.email, trigger.customer.email, trigger.payload.customer.email, trigger.customer_email, trigger.payload.customer_email, trigger.email, trigger.payload.email))"
         }
       }
     },
     {
-      "id": "has_required_inputs",
+      "id": "has_return_id",
       "type": "branch",
       "condition": {
-        "op": "and",
-        "children": [
-          {
+        "op": "neq",
+        "path": "steps.extract_return.output.return_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "resolve_customer_email",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "explicit",
+          "condition": {
             "op": "neq",
-            "path": "steps.extract_return.output.return_id",
-            "value": ""
-          },
-          {
-            "op": "neq",
-            "path": "steps.extract_return.output.customer_email",
+            "path": "steps.extract_return.output.explicit_email",
             "value": ""
           }
-        ]
+        },
+        {
+          "port": "top_level_customer_str",
+          "condition": {
+            "op": "and",
+            "children": [
+              {
+                "op": "starts_with",
+                "path": "trigger.customer",
+                "value": ""
+              },
+              {
+                "op": "contains",
+                "path": "trigger.customer",
+                "value": "@"
+              }
+            ]
+          }
+        },
+        {
+          "port": "wrapped_customer_str",
+          "condition": {
+            "op": "and",
+            "children": [
+              {
+                "op": "starts_with",
+                "path": "trigger.payload.customer",
+                "value": ""
+              },
+              {
+                "op": "contains",
+                "path": "trigger.payload.customer",
+                "value": "@"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "use_explicit_email",
+      "type": "transform",
+      "output": {
+        "customer_email": {
+          "$expr": "steps.extract_return.output.explicit_email"
+        }
+      }
+    },
+    {
+      "id": "use_top_level_customer",
+      "type": "transform",
+      "output": {
+        "customer_email": {
+          "$expr": "trigger.customer"
+        }
+      }
+    },
+    {
+      "id": "use_wrapped_customer",
+      "type": "transform",
+      "output": {
+        "customer_email": {
+          "$expr": "trigger.payload.customer"
+        }
       }
     },
     {
@@ -53,7 +120,7 @@
       "id": "get_return",
       "type": "query",
       "tool": "loop_returns_get_return",
-      "schemaHash": "sha256:78738d3618dcccab35d1c7fe7f4a5f5c1f72e7ae720813bfb0085ef7c79f59e1",
+      "schemaHash": "sha256:cf20bf54e84c41fec7b00510e406db43c1a5014888457bce01c5049fe92fb242",
       "sideEffects": "none",
       "args": {
         "return_id": {
@@ -69,12 +136,12 @@
         "children": [
           {
             "op": "exists",
-            "path": "steps.get_return.output.order_id",
+            "path": "steps.get_return.output.provider_order_id",
             "value": true
           },
           {
             "op": "neq",
-            "path": "steps.get_return.output.order_id",
+            "path": "steps.get_return.output.provider_order_id",
             "value": ""
           }
         ]
@@ -83,7 +150,7 @@
     {
       "id": "missing_linked_order",
       "type": "stop_and_error",
-      "message": "Loop Returns record has no linked Shopify order_id; refusing to mutate Shopify without a verified order ID."
+      "message": "Loop Returns record has no linked Shopify provider_order_id; refusing to mutate Shopify without a verified Shopify order ID."
     },
     {
       "id": "tag_shopify_order",
@@ -93,7 +160,7 @@
       "sideEffects": "idempotent",
       "args": {
         "order_id": {
-          "$expr": "steps.get_return.output.order_id"
+          "$expr": "steps.get_return.output.provider_order_id"
         },
         "tag": "loop-return-triage"
       }
@@ -109,13 +176,13 @@
       },
       "args": {
         "customer_email": {
-          "$expr": "steps.extract_return.output.customer_email"
+          "$expr": "str(coalesce(steps.use_explicit_email.output.customer_email, steps.use_top_level_customer.output.customer_email, steps.use_wrapped_customer.output.customer_email))"
         },
         "subject": {
           "$expr": "concat(\"Loop Return triage for return \", steps.get_return.output.return_id)"
         },
         "body": {
-          "$expr": "concat(\"Loop Return \", steps.get_return.output.return_id, \" (state: \", steps.get_return.output.state, \") linked to Shopify order \", steps.get_return.output.order_id, \" was tagged for warehouse triage.\")"
+          "$expr": "concat(\"Loop Return \", steps.get_return.output.return_id, \" (state: \", steps.get_return.output.state, \") linked to Shopify order \", steps.get_return.output.provider_order_id, \" was tagged for warehouse triage.\")"
         },
         "channel": "api",
         "priority": "normal"
@@ -131,17 +198,52 @@
     {
       "from": "extract_return",
       "port": "out",
-      "to": "has_required_inputs"
+      "to": "has_return_id"
     },
     {
-      "from": "has_required_inputs",
+      "from": "has_return_id",
       "port": "true",
+      "to": "resolve_customer_email"
+    },
+    {
+      "from": "has_return_id",
+      "port": "false",
+      "to": "missing_return_inputs"
+    },
+    {
+      "from": "resolve_customer_email",
+      "port": "explicit",
+      "to": "use_explicit_email"
+    },
+    {
+      "from": "resolve_customer_email",
+      "port": "top_level_customer_str",
+      "to": "use_top_level_customer"
+    },
+    {
+      "from": "resolve_customer_email",
+      "port": "wrapped_customer_str",
+      "to": "use_wrapped_customer"
+    },
+    {
+      "from": "resolve_customer_email",
+      "port": "default",
+      "to": "missing_return_inputs"
+    },
+    {
+      "from": "use_explicit_email",
+      "port": "out",
       "to": "get_return"
     },
     {
-      "from": "has_required_inputs",
-      "port": "false",
-      "to": "missing_return_inputs"
+      "from": "use_top_level_customer",
+      "port": "out",
+      "to": "get_return"
+    },
+    {
+      "from": "use_wrapped_customer",
+      "port": "out",
+      "to": "get_return"
     },
     {
       "from": "get_return",
@@ -169,13 +271,20 @@
       "deliveryId": "del_loop_1001",
       "receivedAt": "2026-01-01T13:00:00.000Z",
       "payload": {
-        "return_id": "lr_1001",
-        "customer_email": "returner@merchant.test"
+        "id": "lr_1001",
+        "customer": "returner@merchant.test",
+        "customer_detail": {
+          "email": "returner@merchant.test"
+        },
+        "order_id": 3838173,
+        "provider_order_id": "10001"
       }
     },
     "get_return": {
       "return_id": "lr_1001",
       "order_id": "10001",
+      "provider_order_id": "10001",
+      "loop_order_id": "3838173",
       "refund_cents": 14900,
       "state": "flagged"
     }

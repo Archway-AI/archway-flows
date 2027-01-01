@@ -74,16 +74,18 @@ export function createLoopReturnsHandlers(cfg: LoopReturnsProviderConfig): Recor
       const returnId = ret.id !== undefined && ret.id !== null
         ? String(ret.id)
         : nonEmptyStr(ret.return_id) ?? rawId;
-      const orderId =
+      const providerOrderId =
         nonEmptyId(ret.provider_order_id) ??
         nonEmptyId(ret.shopify_order_id) ??
-        nonEmptyId(ret.order_id) ??
         null;
+      const loopOrderId = nonEmptyId(ret.order_id) ?? null;
       const state = nonEmptyStr(ret.state) ?? nonEmptyStr(ret.status) ?? 'open';
       const refundCents = parseRefundCents(ret);
       return {
         return_id: returnId,
-        order_id: orderId,
+        order_id: providerOrderId,
+        provider_order_id: providerOrderId,
+        loop_order_id: loopOrderId,
         ...(refundCents !== undefined ? { refund_cents: refundCents } : {}),
         state,
       };

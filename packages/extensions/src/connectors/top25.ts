@@ -1324,7 +1324,17 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       sideEffects: 'none',
       defaultRisk: 'low',
       inputSchema: obj({ return_id: str(64) }, ['return_id']),
-      outputSchema: obj({ return_id: str(64), order_id: nullableStr(64), refund_cents: int(0), state: str(32) }, ['return_id', 'order_id', 'state']),
+      outputSchema: obj(
+        {
+          return_id: str(64),
+          order_id: nullableStr(64),
+          provider_order_id: nullableStr(64),
+          loop_order_id: nullableStr(64),
+          refund_cents: int(0),
+          state: str(32),
+        },
+        ['return_id', 'order_id', 'state'],
+      ),
     },
     {
       name: 'loop_returns_approve_return',
@@ -2819,7 +2829,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
     slug: 'shopify-loop-return-triage',
     title: 'Verify Loop return order linkage, tag Shopify order, and open Gorgias triage ticket',
     category: 'support',
-    description: 'Verifies a Loop return has a linked Shopify order, tags the Shopify order for warehouse triage, and opens a Gorgias support ticket.',
+    description: 'Checks that a Loop return is linked to a real Shopify order, tags the Shopify order for warehouse review, and opens a Gorgias support ticket.',
     connectors: ['loop_returns', 'shopify', 'gorgias'],
     definition: {
       schema: 'archway.flows.definition.v1',
@@ -2838,20 +2848,65 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
             return_id: {
               $expr: 'str(coalesce(trigger.return_id, trigger.payload.return_id, trigger.admin_graphql_api_id, trigger.payload.admin_graphql_api_id, trigger.id, trigger.payload.id))',
             },
-            customer_email: {
-              $expr: 'str(coalesce(trigger.customer_email, trigger.payload.customer_email, trigger.customer.email, trigger.payload.customer.email, trigger.email, trigger.payload.email))',
+            explicit_email: {
+              $expr: 'str(coalesce(trigger.customer_detail.email, trigger.payload.customer_detail.email, trigger.customer.email, trigger.payload.customer.email, trigger.customer_email, trigger.payload.customer_email, trigger.email, trigger.payload.email))',
             },
           },
         },
         {
-          id: 'has_required_inputs',
+          id: 'has_return_id',
           type: 'branch',
-          condition: {
-            op: 'and',
-            children: [
-              { op: 'neq', path: 'steps.extract_return.output.return_id', value: '' },
-              { op: 'neq', path: 'steps.extract_return.output.customer_email', value: '' },
-            ],
+          condition: { op: 'neq', path: 'steps.extract_return.output.return_id', value: '' },
+        },
+        {
+          id: 'resolve_customer_email',
+          type: 'switch',
+          cases: [
+            {
+              port: 'explicit',
+              condition: { op: 'neq', path: 'steps.extract_return.output.explicit_email', value: '' },
+            },
+            {
+              port: 'top_level_customer_str',
+              condition: {
+                op: 'and',
+                children: [
+                  { op: 'starts_with', path: 'trigger.customer', value: '' },
+                  { op: 'contains', path: 'trigger.customer', value: '@' },
+                ],
+              },
+            },
+            {
+              port: 'wrapped_customer_str',
+              condition: {
+                op: 'and',
+                children: [
+                  { op: 'starts_with', path: 'trigger.payload.customer', value: '' },
+                  { op: 'contains', path: 'trigger.payload.customer', value: '@' },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          id: 'use_explicit_email',
+          type: 'transform',
+          output: {
+            customer_email: { $expr: 'steps.extract_return.output.explicit_email' },
+          },
+        },
+        {
+          id: 'use_top_level_customer',
+          type: 'transform',
+          output: {
+            customer_email: { $expr: 'trigger.customer' },
+          },
+        },
+        {
+          id: 'use_wrapped_customer',
+          type: 'transform',
+          output: {
+            customer_email: { $expr: 'trigger.payload.customer' },
           },
         },
         {
@@ -2873,15 +2928,15 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           condition: {
             op: 'and',
             children: [
-              { op: 'exists', path: 'steps.get_return.output.order_id', value: true },
-              { op: 'neq', path: 'steps.get_return.output.order_id', value: '' },
+              { op: 'exists', path: 'steps.get_return.output.provider_order_id', value: true },
+              { op: 'neq', path: 'steps.get_return.output.provider_order_id', value: '' },
             ],
           },
         },
         {
           id: 'missing_linked_order',
           type: 'stop_and_error',
-          message: 'Loop Returns record has no linked Shopify order_id; refusing to mutate Shopify without a verified order ID.',
+          message: 'Loop Returns record has no linked Shopify provider_order_id; refusing to mutate Shopify without a verified Shopify order ID.',
         },
         {
           id: 'tag_shopify_order',
@@ -2889,7 +2944,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           tool: 'shopify_add_order_tag',
           schemaHash: pinFor('shopify_add_order_tag'),
           sideEffects: 'idempotent',
-          args: { order_id: { $expr: 'steps.get_return.output.order_id' }, tag: 'loop-return-triage' },
+          args: { order_id: { $expr: 'steps.get_return.output.provider_order_id' }, tag: 'loop-return-triage' },
         },
         {
           id: 'open_return_ticket',
@@ -2899,9 +2954,11 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           sideEffects: 'non_idempotent',
           idempotencyKey: { $expr: 'concat("loop-return-ticket:", steps.get_return.output.return_id)' },
           args: {
-            customer_email: { $expr: 'steps.extract_return.output.customer_email' },
+            customer_email: {
+              $expr: 'str(coalesce(steps.use_explicit_email.output.customer_email, steps.use_top_level_customer.output.customer_email, steps.use_wrapped_customer.output.customer_email))',
+            },
             subject: { $expr: 'concat("Loop Return triage for return ", steps.get_return.output.return_id)' },
-            body: { $expr: 'concat("Loop Return ", steps.get_return.output.return_id, " (state: ", steps.get_return.output.state, ") linked to Shopify order ", steps.get_return.output.order_id, " was tagged for warehouse triage.")' },
+            body: { $expr: 'concat("Loop Return ", steps.get_return.output.return_id, " (state: ", steps.get_return.output.state, ") linked to Shopify order ", steps.get_return.output.provider_order_id, " was tagged for warehouse triage.")' },
             channel: 'api',
             priority: 'normal',
           },
@@ -2909,9 +2966,16 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       ],
       edges: [
         { from: 'on_loop_return_webhook', port: 'out', to: 'extract_return' },
-        { from: 'extract_return', port: 'out', to: 'has_required_inputs' },
-        { from: 'has_required_inputs', port: 'true', to: 'get_return' },
-        { from: 'has_required_inputs', port: 'false', to: 'missing_return_inputs' },
+        { from: 'extract_return', port: 'out', to: 'has_return_id' },
+        { from: 'has_return_id', port: 'true', to: 'resolve_customer_email' },
+        { from: 'has_return_id', port: 'false', to: 'missing_return_inputs' },
+        { from: 'resolve_customer_email', port: 'explicit', to: 'use_explicit_email' },
+        { from: 'resolve_customer_email', port: 'top_level_customer_str', to: 'use_top_level_customer' },
+        { from: 'resolve_customer_email', port: 'wrapped_customer_str', to: 'use_wrapped_customer' },
+        { from: 'resolve_customer_email', port: 'default', to: 'missing_return_inputs' },
+        { from: 'use_explicit_email', port: 'out', to: 'get_return' },
+        { from: 'use_top_level_customer', port: 'out', to: 'get_return' },
+        { from: 'use_wrapped_customer', port: 'out', to: 'get_return' },
         { from: 'get_return', port: 'out', to: 'has_linked_order' },
         { from: 'has_linked_order', port: 'true', to: 'tag_shopify_order' },
         { from: 'has_linked_order', port: 'false', to: 'missing_linked_order' },
@@ -2922,13 +2986,20 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           deliveryId: 'del_loop_1001',
           receivedAt: '2026-01-01T13:00:00.000Z',
           payload: {
-            return_id: 'lr_1001',
-            customer_email: 'returner@merchant.test',
+            id: 'lr_1001',
+            customer: 'returner@merchant.test',
+            customer_detail: {
+              email: 'returner@merchant.test',
+            },
+            order_id: 3838173,
+            provider_order_id: '10001',
           },
         },
         get_return: {
           return_id: 'lr_1001',
           order_id: '10001',
+          provider_order_id: '10001',
+          loop_order_id: '3838173',
           refund_cents: 14900,
           state: 'flagged',
         },
@@ -2939,7 +3010,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
     slug: 'shopify-recharge-failed-charge-recovery',
     title: 'Recover failed Recharge subscription charges via Klaviyo and Resend',
     category: 'payments',
-    description: 'Verifies the Recharge subscription is still active after a failed charge, tracks a dunning event in Klaviyo, and sends a payment update email via Resend.',
+    description: 'Confirms a Recharge charge failed on a single active subscription, logs a recovery event in Klaviyo, and sends a payment update email through Resend.',
     connectors: ['recharge', 'klaviyo', 'resend'],
     definition: {
       schema: 'archway.flows.definition.v1',
@@ -2955,15 +3026,203 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           id: 'extract_charge',
           type: 'transform',
           output: {
-            subscription_id: {
-              $expr: 'str(coalesce(trigger.subscription_id, trigger.payload.subscription_id, trigger.charge.subscription_id, trigger.payload.charge.subscription_id, trigger.admin_graphql_api_id, trigger.payload.admin_graphql_api_id, trigger.id, trigger.payload.id))',
-            },
             charge_id: {
-              $expr: 'str(coalesce(trigger.charge_id, trigger.payload.charge_id, trigger.charge.id, trigger.payload.charge.id, trigger.id, trigger.payload.id))',
+              $expr: 'str(coalesce(trigger.charge.id, trigger.payload.charge.id, trigger.charge_id, trigger.payload.charge_id))',
+            },
+            direct_subscription_id: {
+              $expr: 'str(coalesce(trigger.charge.subscription_id, trigger.payload.charge.subscription_id, trigger.subscription_id, trigger.payload.subscription_id))',
             },
             customer_email: {
-              $expr: 'str(coalesce(trigger.customer_email, trigger.payload.customer_email, trigger.customer.email, trigger.payload.customer.email, trigger.charge.email, trigger.payload.charge.email, trigger.email, trigger.payload.email))',
+              $expr: 'str(coalesce(trigger.charge.customer.email, trigger.payload.charge.customer.email, trigger.customer.email, trigger.payload.customer.email, trigger.charge.email, trigger.payload.charge.email, trigger.customer_email, trigger.payload.customer_email, trigger.email, trigger.payload.email))',
             },
+            charge_status: {
+              $expr: 'lower(str(coalesce(trigger.charge.status, trigger.payload.charge.status, trigger.status, trigger.payload.status)))',
+            },
+            event_topic: {
+              $expr: 'lower(str(coalesce(trigger.eventType, trigger.topic, trigger.event_type, trigger.payload.eventType, trigger.payload.topic, trigger.payload.event_type)))',
+            },
+            line_items: {
+              $expr: 'coalesce(trigger.charge.line_items, trigger.payload.charge.line_items, trigger.line_items, trigger.payload.line_items)',
+            },
+          },
+        },
+        {
+          id: 'is_failed_charge',
+          type: 'branch',
+          condition: {
+            op: 'or',
+            children: [
+              {
+                op: 'in',
+                path: 'steps.extract_charge.output.charge_status',
+                values: ['error', 'failed', 'declined'],
+              },
+              {
+                op: 'and',
+                children: [
+                  {
+                    op: 'eq',
+                    path: 'steps.extract_charge.output.charge_status',
+                    value: '',
+                  },
+                  {
+                    op: 'in',
+                    path: 'steps.extract_charge.output.event_topic',
+                    values: ['charge/failed', 'charge/max_retries_reached'],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          id: 'skip_non_failed_charge',
+          type: 'noop',
+        },
+        {
+          id: 'has_line_items',
+          type: 'branch',
+          condition: {
+            op: 'any',
+            path: 'steps.extract_charge.output.line_items',
+            where: {
+              op: 'or',
+              children: [
+                { op: 'exists', path: 'purchase_item_type', value: true },
+                { op: 'exists', path: 'purchase_item_id', value: true },
+                { op: 'exists', path: 'subscription_id', value: true },
+              ],
+            },
+          },
+        },
+        {
+          id: 'extract_line_item_subscriptions',
+          type: 'for_each',
+          items: { $expr: 'steps.extract_charge.output.line_items' },
+          maxItems: 100,
+          body: {
+            entry: 'normalize_line_item',
+            nodes: [
+              {
+                id: 'normalize_line_item',
+                type: 'transform',
+                output: {
+                  item_type: { $expr: 'lower(str(coalesce(loop.item.purchase_item_type, "")))' },
+                  subscription_id: { $expr: 'str(coalesce(loop.item.purchase_item_id, loop.item.subscription_id))' },
+                },
+              },
+              {
+                id: 'is_subscription_line_item',
+                type: 'branch',
+                condition: {
+                  op: 'and',
+                  children: [
+                    { op: 'eq', path: 'steps.normalize_line_item.output.item_type', value: 'subscription' },
+                    { op: 'neq', path: 'steps.normalize_line_item.output.subscription_id', value: '' },
+                  ],
+                },
+              },
+              {
+                id: 'keep_subscription_id',
+                type: 'transform',
+                output: {
+                  subscription_id: { $expr: 'steps.normalize_line_item.output.subscription_id' },
+                },
+              },
+              {
+                id: 'skip_non_subscription_item',
+                type: 'transform',
+                output: {
+                  subscription_id: null,
+                },
+              },
+            ],
+            edges: [
+              { from: 'normalize_line_item', port: 'out', to: 'is_subscription_line_item' },
+              { from: 'is_subscription_line_item', port: 'true', to: 'keep_subscription_id' },
+              { from: 'is_subscription_line_item', port: 'false', to: 'skip_non_subscription_item' },
+            ],
+          },
+        },
+        {
+          id: 'collect_subscription_ids',
+          type: 'aggregate',
+          input: { $expr: 'steps.extract_line_item_subscriptions.output.results' },
+          op: 'collect',
+          field: 'subscription_id',
+          skipNulls: true,
+        },
+        {
+          id: 'dedupe_subscription_ids',
+          type: 'dedupe',
+          items: { $expr: 'steps.collect_subscription_ids.output' },
+          keyExpr: 'loop.item',
+        },
+        {
+          id: 'count_line_item_subscriptions',
+          type: 'transform',
+          output: {
+            subscription_count: { $expr: 'len(steps.dedupe_subscription_ids.output)' },
+          },
+        },
+        {
+          id: 'has_multiple_subscriptions',
+          type: 'branch',
+          condition: {
+            op: 'gt',
+            path: 'steps.count_line_item_subscriptions.output.subscription_count',
+            value: 1,
+          },
+        },
+        {
+          id: 'flag_multiple_subscriptions',
+          type: 'transform',
+          output: {
+            multiple_subscriptions: true,
+            subscription_count: { $expr: 'steps.count_line_item_subscriptions.output.subscription_count' },
+            subscription_ids: { $expr: 'steps.dedupe_subscription_ids.output' },
+            charge_id: { $expr: 'steps.extract_charge.output.charge_id' },
+          },
+        },
+        {
+          id: 'ambiguous_multiple_subscriptions',
+          type: 'stop_and_error',
+          message: 'Recharge failed charge spans multiple distinct subscription line items; refusing to guess which subscription to recover.',
+        },
+        {
+          id: 'pick_single_subscription',
+          type: 'aggregate',
+          input: { $expr: 'steps.dedupe_subscription_ids.output' },
+          op: 'min',
+        },
+        {
+          id: 'use_line_item_subscription',
+          type: 'transform',
+          output: {
+            subscription_id: {
+              $expr: 'str(coalesce(steps.pick_single_subscription.output, steps.extract_charge.output.direct_subscription_id))',
+            },
+            multiple_subscriptions: false,
+          },
+        },
+        {
+          id: 'use_direct_subscription',
+          type: 'transform',
+          output: {
+            subscription_id: { $expr: 'steps.extract_charge.output.direct_subscription_id' },
+            multiple_subscriptions: false,
+          },
+        },
+        {
+          id: 'resolve_charge_fields',
+          type: 'transform',
+          output: {
+            subscription_id: {
+              $expr: 'str(coalesce(steps.use_line_item_subscription.output.subscription_id, steps.use_direct_subscription.output.subscription_id))',
+            },
+            charge_id: { $expr: 'steps.extract_charge.output.charge_id' },
+            customer_email: { $expr: 'steps.extract_charge.output.customer_email' },
+            multiple_subscriptions: false,
           },
         },
         {
@@ -2972,9 +3231,9 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           condition: {
             op: 'and',
             children: [
-              { op: 'neq', path: 'steps.extract_charge.output.subscription_id', value: '' },
-              { op: 'neq', path: 'steps.extract_charge.output.charge_id', value: '' },
-              { op: 'neq', path: 'steps.extract_charge.output.customer_email', value: '' },
+              { op: 'neq', path: 'steps.resolve_charge_fields.output.subscription_id', value: '' },
+              { op: 'neq', path: 'steps.resolve_charge_fields.output.charge_id', value: '' },
+              { op: 'neq', path: 'steps.resolve_charge_fields.output.customer_email', value: '' },
             ],
           },
         },
@@ -2989,7 +3248,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           tool: 'recharge_get_subscription',
           schemaHash: pinFor('recharge_get_subscription'),
           sideEffects: 'none',
-          args: { subscription_id: { $expr: 'steps.extract_charge.output.subscription_id' } },
+          args: { subscription_id: { $expr: 'steps.resolve_charge_fields.output.subscription_id' } },
         },
         {
           id: 'is_active_subscription',
@@ -3003,9 +3262,9 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           schemaHash: pinFor('klaviyo_track_event'),
           sideEffects: 'idempotent',
           args: {
-            profile_id: { $expr: 'steps.extract_charge.output.customer_email' },
+            profile_id: { $expr: 'steps.resolve_charge_fields.output.customer_email' },
             metric_name: 'Subscription Charge Failed',
-            event_id: { $expr: 'concat("recharge-failed-charge:", steps.extract_charge.output.charge_id)' },
+            event_id: { $expr: 'concat("recharge-failed-charge:", steps.resolve_charge_fields.output.charge_id)' },
           },
         },
         {
@@ -3014,12 +3273,12 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           tool: 'resend_send_email',
           schemaHash: pinFor('resend_send_email'),
           sideEffects: 'non_idempotent',
-          idempotencyKey: { $expr: 'concat("recharge-recovery-email:", steps.extract_charge.output.charge_id)' },
+          idempotencyKey: { $expr: 'concat("recharge-recovery-email:", steps.resolve_charge_fields.output.charge_id)' },
           args: {
-            to: { $expr: 'steps.extract_charge.output.customer_email' },
+            to: { $expr: 'steps.resolve_charge_fields.output.customer_email' },
             from: 'billing@store.example',
             subject: 'Action needed: update your subscription payment method',
-            text: { $expr: 'concat("We could not process charge ", steps.extract_charge.output.charge_id, " for subscription ", steps.get_subscription.output.subscription_id, ". Please update your payment method so your next shipment stays on schedule.")' },
+            text: { $expr: 'concat("We could not process charge ", steps.resolve_charge_fields.output.charge_id, " for subscription ", steps.get_subscription.output.subscription_id, ". Please update your payment method so your next shipment stays on schedule.")' },
           },
         },
         {
@@ -3029,7 +3288,22 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       ],
       edges: [
         { from: 'on_recharge_charge_failed', port: 'out', to: 'extract_charge' },
-        { from: 'extract_charge', port: 'out', to: 'has_required_fields' },
+        { from: 'extract_charge', port: 'out', to: 'is_failed_charge' },
+        { from: 'is_failed_charge', port: 'true', to: 'has_line_items' },
+        { from: 'is_failed_charge', port: 'false', to: 'skip_non_failed_charge' },
+        { from: 'has_line_items', port: 'true', to: 'extract_line_item_subscriptions' },
+        { from: 'has_line_items', port: 'false', to: 'use_direct_subscription' },
+        { from: 'extract_line_item_subscriptions', port: 'after_loop', to: 'collect_subscription_ids' },
+        { from: 'collect_subscription_ids', port: 'out', to: 'dedupe_subscription_ids' },
+        { from: 'dedupe_subscription_ids', port: 'out', to: 'count_line_item_subscriptions' },
+        { from: 'count_line_item_subscriptions', port: 'out', to: 'has_multiple_subscriptions' },
+        { from: 'has_multiple_subscriptions', port: 'true', to: 'flag_multiple_subscriptions' },
+        { from: 'flag_multiple_subscriptions', port: 'out', to: 'ambiguous_multiple_subscriptions' },
+        { from: 'has_multiple_subscriptions', port: 'false', to: 'pick_single_subscription' },
+        { from: 'pick_single_subscription', port: 'out', to: 'use_line_item_subscription' },
+        { from: 'use_line_item_subscription', port: 'out', to: 'resolve_charge_fields' },
+        { from: 'use_direct_subscription', port: 'out', to: 'resolve_charge_fields' },
+        { from: 'resolve_charge_fields', port: 'out', to: 'has_required_fields' },
         { from: 'has_required_fields', port: 'true', to: 'get_subscription' },
         { from: 'has_required_fields', port: 'false', to: 'missing_required_fields' },
         { from: 'get_subscription', port: 'out', to: 'is_active_subscription' },
@@ -3041,10 +3315,21 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         on_recharge_charge_failed: {
           deliveryId: 'del_rc_801',
           receivedAt: '2026-01-01T14:00:00.000Z',
+          eventType: 'charge/failed',
           payload: {
-            subscription_id: 'rc_sub_801',
-            charge_id: 'rc_chg_801',
-            customer_email: 'vip-repeat@merchant.test',
+            charge: {
+              id: 'rc_chg_801',
+              status: 'error',
+              customer: {
+                email: 'vip-repeat@merchant.test',
+              },
+              line_items: [
+                {
+                  purchase_item_type: 'subscription',
+                  purchase_item_id: 'rc_sub_801',
+                },
+              ],
+            },
           },
         },
         get_subscription: {

@@ -17,6 +17,7 @@ import {
   startCommerceMcpServer,
   type StartedCommerceMcpServer,
 } from '../dist/index.js';
+import { parseJsonPreservingUnsafeIds } from '../dist/http-client.js';
 
 interface RecordedRequest {
   readonly method: string;
@@ -2018,6 +2019,38 @@ test('P0.5 fail-closed Shopify mutation outcomes: capture failure throws SHOPIFY
   const shopifyStub = await startStubHttpServer(req => {
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
     const q = body.query;
+    if (q.includes('query GetOrderTransactions')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: body.variables.id,
+              currencyCode: 'USD',
+              presentmentCurrencyCode: 'USD',
+              totalCapturableSet: {
+                presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
+                shopMoney: { amount: '199.95', currencyCode: 'USD' },
+              },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/8101',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
+                    shopMoney: { amount: '199.95', currencyCode: 'USD' },
+                  },
+                  totalUnsettledSet: {
+                    presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
+                    shopMoney: { amount: '199.95', currencyCode: 'USD' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
     if (q.includes('mutation OrderCapture')) {
       if (captureStatus === 'NULL_TX') {
         return { body: { data: { orderCapture: { transaction: null, userErrors: [] } } } };
@@ -2425,7 +2458,7 @@ test('§5.5 klaviyo_get_profile requests additional-fields[profile]=subscription
 });
 
 test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails closed on ambiguity/missing auth, and preserves presentmentMoney + zero-decimal currencies', async (t) => {
-  type TxScenario = 'two_auths' | 'no_auths' | 'eur_presentment' | 'jpy_presentment' | 'unsettled_partial';
+  type TxScenario = 'two_auths' | 'no_auths' | 'eur_presentment' | 'jpy_presentment' | 'krw_presentment' | 'unsettled_partial';
   let scenario: TxScenario = 'two_auths';
   const captureInputs: Array<Record<string, unknown>> = [];
   let sawTransactionsQuery = '';
@@ -2546,6 +2579,30 @@ test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails cl
                     amountSet: {
                       presentmentMoney: { amount: '1500', currencyCode: 'JPY' },
                       shopMoney: { amount: '10.00', currencyCode: 'USD' },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        };
+      }
+      if (scenario === 'krw_presentment') {
+        return {
+          body: {
+            data: {
+              order: {
+                id: body.variables.id,
+                currencyCode: 'USD',
+                presentmentCurrencyCode: 'KRW',
+                transactions: [
+                  {
+                    id: 'gid://shopify/OrderTransaction/402',
+                    kind: 'AUTHORIZATION',
+                    status: 'SUCCESS',
+                    amountSet: {
+                      presentmentMoney: { amount: '25000', currencyCode: 'KRW' },
+                      shopMoney: { amount: '18.50', currencyCode: 'USD' },
                     },
                   },
                 ],
@@ -2732,13 +2789,14 @@ test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails cl
   assert.equal(jpyRes.json.result.structuredContent.currency, 'JPY');
 
   // 7. Zero-decimal KRW numeric amount respects ISO decimals without adding .00
+  scenario = 'krw_presentment';
   const krwRes = await mcpRpc(started.url, token, {
     jsonrpc: '2.0',
     id: 'cap-krw',
     method: 'tools/call',
     params: {
       name: 'shopify_capture_payment',
-      arguments: { order_id: '5001', parent_transaction_id: '401', amount: 25000, currency: 'KRW' },
+      arguments: { order_id: '5001', parent_transaction_id: '402', amount: 25000, currency: 'KRW' },
     },
   });
   assert.equal(krwRes.json.result.isError, false);
@@ -3091,4 +3149,348 @@ test('Astra 6.3 v4 P0-4 shopify_get_order returns presentment money and binds au
   assert.equal(noneOut.authorization_transaction_id, null);
   assert.equal(noneOut.capturable_amount, null);
   assert.equal(noneOut.capturable_currency, null);
+});
+
+test('Astra 6.3 v5 P0-3 shopify_capture_payment rejects conflicting currency and pending/exhausted capture balances before orderCapture', async (t) => {
+  type Scenario = 'eur_auth' | 'pending_capture_zero_capturable' | 'awaiting_response_capture' | 'partial_capturable_200' | 'zero_capturable_no_pending';
+  let scenario: Scenario = 'eur_auth';
+  let orderCaptureCalls = 0;
+  let seenCaptureLookupQuery = '';
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('mutation OrderCapture')) {
+      orderCaptureCalls += 1;
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: 'gid://shopify/OrderTransaction/9999',
+                status: 'SUCCESS',
+                amountSet: { presentmentMoney: { amount: '200.00', currencyCode: 'EUR' } },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    if (q.includes('query GetOrderTransactions')) {
+      seenCaptureLookupQuery = q;
+    }
+
+    const baseOrder = {
+      id: 'gid://shopify/Order/5098',
+      name: '#5098',
+      email: 'eur@example.com',
+      note: null,
+      tags: ['high-risk'],
+      currencyCode: 'USD',
+      presentmentCurrencyCode: 'EUR',
+      displayFulfillmentStatus: 'UNFULFILLED',
+      displayFinancialStatus: 'AUTHORIZED',
+      currentTotalPriceSet: {
+        shopMoney: { amount: '650.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+      },
+      totalPriceSet: {
+        shopMoney: { amount: '650.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+      },
+      customer: { id: 'gid://shopify/Customer/801' },
+      fulfillmentOrders: { nodes: [] },
+    };
+
+    const authTx = {
+      id: 'gid://shopify/OrderTransaction/7701',
+      kind: 'AUTHORIZATION',
+      status: 'SUCCESS',
+      amountSet: {
+        presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+        shopMoney: { amount: '650.00', currencyCode: 'USD' },
+      },
+      totalUnsettledSet: {
+        presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+        shopMoney: { amount: '650.00', currencyCode: 'USD' },
+      },
+    };
+
+    if (scenario === 'eur_auth') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              totalCapturableSet: {
+                presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '650.00', currencyCode: 'USD' },
+              },
+              transactions: [authTx],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'pending_capture_zero_capturable') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              totalCapturableSet: {
+                presentmentMoney: { amount: '0.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '0.00', currencyCode: 'USD' },
+              },
+              transactions: [
+                authTx,
+                {
+                  id: 'gid://shopify/OrderTransaction/7702',
+                  kind: 'CAPTURE',
+                  status: 'PENDING',
+                  amountSet: {
+                    presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+                    shopMoney: { amount: '650.00', currencyCode: 'USD' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'awaiting_response_capture') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              totalCapturableSet: {
+                presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '650.00', currencyCode: 'USD' },
+              },
+              transactions: [
+                authTx,
+                {
+                  id: 'gid://shopify/OrderTransaction/7703',
+                  kind: 'CAPTURE',
+                  status: 'AWAITING_RESPONSE',
+                  amountSet: {
+                    presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    if (scenario === 'partial_capturable_200') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              totalCapturableSet: {
+                presentmentMoney: { amount: '200.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '216.00', currencyCode: 'USD' },
+              },
+              transactions: [authTx],
+            },
+          },
+        },
+      };
+    }
+
+    return {
+      body: {
+        data: {
+          order: {
+            ...baseOrder,
+            totalCapturableSet: {
+              presentmentMoney: { amount: '0.00', currencyCode: 'EUR' },
+              shopMoney: { amount: '0.00', currencyCode: 'USD' },
+            },
+            transactions: [authTx],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p0-3-capture-guards-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  const getOrderSchema = top25ByName.get('shopify_get_order')!.outputSchema as JsonSchema;
+
+  // Defect A: explicit currency 'USD' (even lowercase 'usd') against EUR authorization MUST fail closed with CAPTURE_CURRENCY_MISMATCH
+  // both when parent_transaction_id + amount are provided AND when omitted
+  scenario = 'eur_auth';
+  for (const args of [
+    { order_id: '5098', currency: 'USD' },
+    { order_id: '5098', currency: 'usd', amount: '600.00' },
+    { order_id: '5098', parent_transaction_id: '7701', amount: '600.00', currency: 'USD' },
+  ]) {
+    const mismatchRes = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `mismatch-${JSON.stringify(args)}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: args },
+    });
+    assert.equal(mismatchRes.json.result.isError, true, JSON.stringify(args));
+    assert.equal(JSON.parse(mismatchRes.json.result.content[0].text).code, 'CAPTURE_CURRENCY_MISMATCH', JSON.stringify(args));
+  }
+  assert.equal(orderCaptureCalls, 0, 'conflicting currency must never issue orderCapture');
+  assert.match(seenCaptureLookupQuery, /totalCapturableSet/);
+
+  // Defect B1: auth totalUnsettledSet is EUR 600, but PENDING capture exists and totalCapturableSet is EUR 0
+  scenario = 'pending_capture_zero_capturable';
+  const pendingOrderRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-pending-capture',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(pendingOrderRes.json.result.isError, false);
+  const pendingOrderOut = pendingOrderRes.json.result.structuredContent;
+  assert.equal(matchesJsonSchema(pendingOrderOut, getOrderSchema), true);
+  assert.equal(pendingOrderOut.capturable_amount, null);
+  assert.equal(pendingOrderOut.capturable_currency, null);
+  assert.equal(pendingOrderOut.authorization_transaction_id, null);
+
+  const pendingCapRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-pending-exists',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5098', parent_transaction_id: '7701', amount: '600.00', currency: 'EUR' } },
+  });
+  assert.equal(pendingCapRes.json.result.isError, true);
+  assert.equal(JSON.parse(pendingCapRes.json.result.content[0].text).code, 'CAPTURE_PENDING_EXISTS');
+  assert.equal(orderCaptureCalls, 0);
+
+  // Defect B2: AWAITING_RESPONSE capture also blocks both shopify_get_order and shopify_capture_payment
+  scenario = 'awaiting_response_capture';
+  const awaitingOrderRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-awaiting-capture',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(awaitingOrderRes.json.result.structuredContent.capturable_amount, null);
+  assert.equal(awaitingOrderRes.json.result.structuredContent.authorization_transaction_id, null);
+
+  const awaitingCapRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-awaiting-exists',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5098' } },
+  });
+  assert.equal(awaitingCapRes.json.result.isError, true);
+  assert.equal(JSON.parse(awaitingCapRes.json.result.content[0].text).code, 'CAPTURE_PENDING_EXISTS');
+  assert.equal(orderCaptureCalls, 0);
+
+  // Defect B3: totalCapturableSet === 0 with no pending capture -> shopify_get_order returns null and capture throws CAPTURE_EXCEEDS_CAPTURABLE
+  scenario = 'zero_capturable_no_pending';
+  const zeroOrderRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-zero-capturable',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(zeroOrderRes.json.result.structuredContent.capturable_amount, null);
+  assert.equal(zeroOrderRes.json.result.structuredContent.authorization_transaction_id, null);
+
+  const zeroCapRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-zero-capturable',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5098', amount: '10.00', currency: 'EUR' } },
+  });
+  assert.equal(zeroCapRes.json.result.isError, true);
+  assert.equal(JSON.parse(zeroCapRes.json.result.content[0].text).code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  assert.equal(orderCaptureCalls, 0);
+
+  // Defect B4: partial totalCapturableSet EUR 200 vs auth unsettled EUR 600 -> shopify_get_order caps at 200.00,
+  // requesting 200.01 fails closed with CAPTURE_EXCEEDS_CAPTURABLE, requesting 200.00 succeeds
+  scenario = 'partial_capturable_200';
+  const partialOrderRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-partial-capturable',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(partialOrderRes.json.result.structuredContent.capturable_amount, '200.00');
+  assert.equal(partialOrderRes.json.result.structuredContent.capturable_currency, 'EUR');
+  assert.equal(partialOrderRes.json.result.structuredContent.authorization_transaction_id, '7701');
+
+  const overCapRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-over-capturable',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5098', amount: '200.01', currency: 'EUR' } },
+  });
+  assert.equal(overCapRes.json.result.isError, true);
+  assert.equal(JSON.parse(overCapRes.json.result.content[0].text).code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  assert.equal(orderCaptureCalls, 0);
+
+  const exactCapRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-exact-capturable',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '5098', parent_transaction_id: '7701', amount: '200.00', currency: 'EUR' } },
+  });
+  assert.equal(exactCapRes.json.result.isError, false, JSON.stringify(exactCapRes.json.result));
+  assert.equal(orderCaptureCalls, 1);
+  assert.equal(exactCapRes.json.result.structuredContent.amount, '200.00');
+  assert.equal(exactCapRes.json.result.structuredContent.currency, 'EUR');
+});
+
+test('Astra 6.3 v5 P0-2 parseJsonPreservingUnsafeIds preserves 64-bit integer literals without altering strings, floats, booleans, or safe integers', () => {
+  const parsed = parseJsonPreservingUnsafeIds(
+    '{"provider_order_id":9007199254740993,"shopify_id":820982911946154501,"neg_unsafe":-9007199254740993,"safe_max":9007199254740991,"safe_min":-9007199254740991,"order_id":3838173,"price":9007199254740993.5,"sci":1e20,"flag":true,"empty":null,"note":"literal 9007199254740993 \\"820982911946154501\\" unchanged","arr":[9007199254740992,42,-9007199254740992]}',
+  ) as Record<string, unknown>;
+
+  assert.equal(parsed.provider_order_id, '9007199254740993');
+  assert.equal(parsed.shopify_id, '820982911946154501');
+  assert.equal(parsed.neg_unsafe, '-9007199254740993');
+  assert.equal(parsed.safe_max, 9007199254740991);
+  assert.equal(typeof parsed.safe_max, 'number');
+  assert.equal(parsed.safe_min, -9007199254740991);
+  assert.equal(typeof parsed.safe_min, 'number');
+  assert.equal(parsed.order_id, 3838173);
+  assert.equal(typeof parsed.order_id, 'number');
+  assert.equal(typeof parsed.price, 'number');
+  assert.equal(parsed.sci, 1e20);
+  assert.equal(parsed.flag, true);
+  assert.equal(parsed.empty, null);
+  assert.equal(parsed.note, 'literal 9007199254740993 "820982911946154501" unchanged');
+  assert.deepEqual(parsed.arr, ['9007199254740992', 42, '-9007199254740992']);
+
+  // Bare top-level unsafe integer
+  assert.equal(parseJsonPreservingUnsafeIds('9007199254740993'), '9007199254740993');
+
+  // Malformed JSON MUST still fail closed (never turned into valid JSON by quoting)
+  for (const invalid of [
+    '{9007199254740993: 1}',
+    '{"a": 09007199254740993}',
+    '{"a": 9007199254740993bad}',
+    '{"a": 9007199254740993 123}',
+    '"unterminated\\',
+  ]) {
+    assert.throws(() => parseJsonPreservingUnsafeIds(invalid), SyntaxError, invalid);
+  }
 });

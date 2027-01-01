@@ -17,9 +17,17 @@ Every file in this directory mirrors `STANDALONE_SHOPIFY_RECIPE_CATALOG` (`@arch
 | 5 | `shopify-webhook-48h-unfulfilled-alert.flow.json` | Shopify `orders/create` (+ 48h `wait` + `refresh_entity`) | Multi-provider | Shopify, Slack | `read_orders`, `write_orders` | `archway-flows test examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json` |
 | 6 | `shopify-webhook-low-inventory-restock.flow.json` | Shopify `inventory_levels/update` | Multi-provider | Shopify, Slack | `read_inventory`, `read_locations` | `archway-flows test examples/standalone/shopify-webhook-low-inventory-restock.flow.json` |
 | 7 | `shopify-webhook-high-risk-approval-capture.flow.json` | Shopify `orders/create` (+ governed `approval`) | Shopify-only | Shopify | `read_orders`, `write_orders` | `archway-flows test examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json` |
-| 8 | `shopify-loop-return-triage.flow.json` | Webhook (Loop Returns; raw or wrapped) | Multi-provider | Loop Returns, Shopify, Gorgias | `write_orders` | `archway-flows test examples/standalone/shopify-loop-return-triage.flow.json` |
-| 9 | `shopify-recharge-failed-charge-recovery.flow.json` | Webhook (Recharge; raw or wrapped) | Multi-provider | Recharge, Klaviyo, Resend | None | `archway-flows test examples/standalone/shopify-recharge-failed-charge-recovery.flow.json` |
+| 8 | `shopify-loop-return-triage.flow.json` | Webhook (Loop Returns official Return payload; raw or wrapped) | Multi-provider | Loop Returns, Shopify, Gorgias | `write_orders` | `archway-flows test examples/standalone/shopify-loop-return-triage.flow.json` |
+| 9 | `shopify-recharge-failed-charge-recovery.flow.json` | Webhook (Recharge `2021-11` failed charge; raw or wrapped) | Multi-provider | Recharge, Klaviyo, Resend | None | `archway-flows test examples/standalone/shopify-recharge-failed-charge-recovery.flow.json` |
 | 10 | `shopify-vip-order-thank-you-email.flow.json` | Shopify `orders/paid` | Multi-provider | Shopify, Resend | `read_orders`, `read_customers`, `write_customers` | `archway-flows test examples/standalone/shopify-vip-order-thank-you-email.flow.json` |
+
+## Webhook Ingress & Merchant Configuration Notes
+
+- **Signed webhook ingress for Loop Returns (`#8`) and Recharge (`#9`):** Shopify recipes (`#1`–`#7`, `#10`) use `provider: "shopify"` with Shopify's native `X-Shopify-Hmac-Sha256` verification. Generic third-party webhook recipes (`#8` Loop Returns and `#9` Recharge) do **not** terminate provider-specific webhook signatures inside the workflow definition — authenticate ingress with Archway's signed webhook header (`X-Archway-Signature` via `ARCHWAY_FLOWS_WEBHOOK_SECRET`) or a verified upstream relay/normalized ingress that validates Loop/Recharge webhook signatures before forwarding the raw or wrapped JSON payload.
+- **Configurable merchant placeholders:** Before activating any workflow in production, replace the starter placeholder values to match your store:
+  - **Sender email addresses:** `billing@store.example` (`#9`) and `concierge@store.example` (`#10`) must be updated to a verified Resend sending domain.
+  - **Slack channels:** `#ops-orders`, `#ops-vip`, `#ops-support`, `#ops-fulfillment`, and `#ops-inventory` should be updated to your workspace channels (and the Slack app invited to each channel).
+  - **Thresholds & SLA windows:** Review spend-tier cutoffs (`$500` / `$200`), VIP thresholds (`orders_count >= 3` or `$250+`), low-inventory threshold (`< 10`), and the 48-hour unfulfilled wait duration before go-live.
 
 ## Usage
 

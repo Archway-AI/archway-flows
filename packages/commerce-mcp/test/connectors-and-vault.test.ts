@@ -246,7 +246,8 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
         return {
           body: {
             id: 'ret_501',
-            order_id: '5678904821',
+            order_id: 3838173,
+            provider_order_id: '5678904821',
             refund: '89.50',
             state: 'flagged',
           },
@@ -394,7 +395,14 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
 
   // Loop Returns (2 tools)
   const lrGet = await invoke('loop_returns_get_return', { return_id: 'ret_501' });
-  assert.deepEqual(lrGet, { return_id: 'ret_501', order_id: '5678904821', refund_cents: 8950, state: 'flagged' });
+  assert.deepEqual(lrGet, {
+    return_id: 'ret_501',
+    order_id: '5678904821',
+    provider_order_id: '5678904821',
+    loop_order_id: '3838173',
+    refund_cents: 8950,
+    state: 'flagged',
+  });
 
   const lrApprove = await invoke('loop_returns_approve_return', { return_id: 'ret_501', reason: 'Inspected and verified' });
   assert.deepEqual(lrApprove, { return_id: 'ret_501', approved: true });
@@ -845,7 +853,7 @@ test('AES-256-GCM credentials vault loads SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SEC
   assert.equal(calls.length, 2);
 });
 
-test('P0-7 loop_returns_get_return never fabricates order_id from return_id, order_name, or order_number', async (t) => {
+test('P0-7 & Astra 6.3 v5 P0-2 loop_returns_get_return separates Loop internal order_id from Shopify provider_order_id and preserves 64-bit numeric IDs losslessly', async (t) => {
   const { fetchImpl } = makeMockFetch(call => {
     const parsed = new URL(call.url);
     assert.equal(parsed.pathname, '/api/v1/warehouse/return/details');
@@ -857,10 +865,18 @@ test('P0-7 loop_returns_get_return never fabricates order_id from return_id, ord
       return { body: { id: 45, state: 'open', order_name: '#999', order_number: 999 } };
     }
     if (id === '46') {
-      return { body: { id: 46, state: 'open', provider_order_id: '5678901234' } };
+      return { body: { id: 46, state: 'open', order_id: 3838173, provider_order_id: '5678901234' } };
     }
     if (id === '47') {
-      return { body: { id: 47, state: 'open', shopify_order_id: '5678905678' } };
+      return { body: { id: 47, state: 'open', order_id: 3838174, shopify_order_id: '5678905678' } };
+    }
+    if (id === '48') {
+      // Loop internal order_id present, provider_order_id explicitly null: MUST NEVER leak 3838173 as Shopify order_id!
+      return { body: { id: 48, state: 'open', order_id: 3838173, provider_order_id: null } };
+    }
+    if (id === '49') {
+      // Raw JSON text with 64-bit integer literal provider_order_id exceeding Number.MAX_SAFE_INTEGER
+      return { body: '{"id":49,"state":"open","order_id":3838173,"provider_order_id":9007199254740993}' };
     }
     throw new Error(`Unexpected return_id: ${id}`);
   });
@@ -890,20 +906,64 @@ test('P0-7 loop_returns_get_return never fabricates order_id from return_id, ord
     return out;
   };
 
-  // Exact P0-7 probe: { id: 44, state: 'open' } -> return_id === '44' and order_id === null (NEVER '44')
+  // Exact P0-7 probe: { id: 44, state: 'open' } -> return_id === '44' and order_id/provider_order_id/loop_order_id === null
   const noOrder = await callGet('44');
-  assert.deepEqual(noOrder, { return_id: '44', order_id: null, state: 'open' });
+  assert.deepEqual(noOrder, {
+    return_id: '44',
+    order_id: null,
+    provider_order_id: null,
+    loop_order_id: null,
+    state: 'open',
+  });
 
   // order_name / order_number must NEVER be fabricated into order_id
   const nameOnly = await callGet('45');
-  assert.deepEqual(nameOnly, { return_id: '45', order_id: null, state: 'open' });
+  assert.deepEqual(nameOnly, {
+    return_id: '45',
+    order_id: null,
+    provider_order_id: null,
+    loop_order_id: null,
+    state: 'open',
+  });
 
-  // Explicit provider_order_id and shopify_order_id ARE populated accurately
+  // Explicit provider_order_id and shopify_order_id ARE separated cleanly from Loop internal order_id
   const withProvider = await callGet('46');
-  assert.deepEqual(withProvider, { return_id: '46', order_id: '5678901234', state: 'open' });
+  assert.deepEqual(withProvider, {
+    return_id: '46',
+    order_id: '5678901234',
+    provider_order_id: '5678901234',
+    loop_order_id: '3838173',
+    state: 'open',
+  });
 
   const withShopify = await callGet('47');
-  assert.deepEqual(withShopify, { return_id: '47', order_id: '5678905678', state: 'open' });
+  assert.deepEqual(withShopify, {
+    return_id: '47',
+    order_id: '5678905678',
+    provider_order_id: '5678905678',
+    loop_order_id: '3838174',
+    state: 'open',
+  });
+
+  // Astra 6.3 v5 P0-2: Loop internal order_id 3838173 with provider_order_id: null MUST NOT leak into order_id
+  const loopInternalOnly = await callGet('48');
+  assert.deepEqual(loopInternalOnly, {
+    return_id: '48',
+    order_id: null,
+    provider_order_id: null,
+    loop_order_id: '3838173',
+    state: 'open',
+  });
+
+  // Astra 6.3 v5 P0-2: 64-bit JSON integer provider_order_id 9007199254740993 MUST be preserved verbatim (NEVER rounded to 9007199254740992)
+  const big64 = await callGet('49');
+  assert.deepEqual(big64, {
+    return_id: '49',
+    order_id: '9007199254740993',
+    provider_order_id: '9007199254740993',
+    loop_order_id: '3838173',
+    state: 'open',
+  });
 });
 
 test('Astra 6.3 §7.1 shopify_get_inventory_data paginates inventoryLevels across 25+ locations and flags cap truncation', async (t) => {

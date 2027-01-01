@@ -149,6 +149,37 @@ function isSuccessfulAuthorization(tx: Record<string, unknown>): boolean {
   );
 }
 
+function isPendingCapture(tx: Record<string, unknown>): boolean {
+  const kind = String(tx.kind ?? '').trim().toUpperCase();
+  const status = String(tx.status ?? '').trim().toUpperCase();
+  return kind === 'CAPTURE' && (status === 'PENDING' || status === 'AWAITING_RESPONSE');
+}
+
+function parseDecimalToScaledBigInt(raw: unknown): { readonly scaled: bigint; readonly scale: number } | undefined {
+  const str = typeof raw === 'number' && Number.isFinite(raw)
+    ? String(raw)
+    : typeof raw === 'string'
+      ? raw.trim()
+      : '';
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(str);
+  if (!match) return undefined;
+  const neg = match[1] === '-';
+  const intPart = match[2]!;
+  const fracPart = match[3] ?? '';
+  const magnitude = BigInt(`${intPart}${fracPart}`);
+  return { scaled: neg ? -magnitude : magnitude, scale: fracPart.length };
+}
+
+function compareDecimalAmounts(a: unknown, b: unknown): number | undefined {
+  const pa = parseDecimalToScaledBigInt(a);
+  const pb = parseDecimalToScaledBigInt(b);
+  if (!pa || !pb) return undefined;
+  const maxScale = Math.max(pa.scale, pb.scale);
+  const va = pa.scaled * (10n ** BigInt(maxScale - pa.scale));
+  const vb = pb.scaled * (10n ** BigInt(maxScale - pb.scale));
+  return va < vb ? -1 : va > vb ? 1 : 0;
+}
+
 function extractConnectionNodes(conn: unknown): Record<string, unknown>[] {
   if (!isObject(conn)) return [];
   if (Array.isArray(conn.nodes)) {
@@ -684,25 +715,38 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ? order.transactions.filter(isObject)
         : extractConnectionNodes(order.transactions);
       const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+      const hasPendingCapture = rawTxs.some(isPendingCapture);
+      const orderCapturableMoney =
+        selectPresentmentMoneyFromBag(order.totalCapturableSet) ??
+        selectMoneyFromBag(order.totalCapturableSet);
+      const orderHasNoCapturableBalance =
+        orderCapturableMoney !== undefined &&
+        (compareDecimalAmounts(orderCapturableMoney.amount, '0') ?? 0) <= 0;
       let authorizationTransactionId: string | null = null;
       let capturableAmount: string | null = null;
       let capturableCurrency: string | null = null;
-      if (successfulAuths.length === 1) {
+      if (successfulAuths.length === 1 && !hasPendingCapture && !orderHasNoCapturableBalance) {
         const authTx = successfulAuths[0]!;
-        authorizationTransactionId = stripGid(String(authTx.id).trim());
-        const capturableMoney =
+        const authMoney =
           selectPresentmentMoneyFromBag(authTx.totalUnsettledSet) ??
           selectPresentmentMoneyFromBag(order.totalUnsettledSet) ??
-          selectPresentmentMoneyFromBag(order.totalCapturableSet) ??
           selectPresentmentMoneyFromBag(authTx.amountSet);
-        if (capturableMoney) {
-          const numericAmt = Number(
-            typeof capturableMoney.amount === 'string' ? capturableMoney.amount.trim() : capturableMoney.amount,
-          );
-          if (Number.isFinite(numericAmt) && numericAmt > 0) {
-            capturableCurrency = capturableMoney.currencyCode;
-            capturableAmount = formatExactMoney(capturableMoney.amount, capturableCurrency);
-          }
+        let chosenAmount = authMoney?.amount ?? orderCapturableMoney?.amount;
+        let chosenCurrency = authMoney?.currencyCode ?? orderCapturableMoney?.currencyCode;
+        if (
+          authMoney &&
+          orderCapturableMoney &&
+          orderCapturableMoney.amount !== undefined &&
+          (!orderCapturableMoney.currencyCode || orderCapturableMoney.currencyCode === authMoney.currencyCode) &&
+          (compareDecimalAmounts(authMoney.amount, orderCapturableMoney.amount) ?? 0) > 0
+        ) {
+          chosenAmount = orderCapturableMoney.amount;
+          chosenCurrency = orderCapturableMoney.currencyCode ?? authMoney.currencyCode;
+        }
+        if (chosenAmount !== undefined && chosenCurrency && (compareDecimalAmounts(chosenAmount, '0') ?? 0) > 0) {
+          authorizationTransactionId = stripGid(String(authTx.id).trim());
+          capturableCurrency = chosenCurrency;
+          capturableAmount = formatExactMoney(chosenAmount, capturableCurrency);
         }
       }
 
@@ -1333,120 +1377,172 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       let parentTransactionId = typeof args.parent_transaction_id === 'string' && args.parent_transaction_id.trim()
         ? toShopifyGid('OrderTransaction', args.parent_transaction_id)
         : undefined;
-      let captureCurrency = typeof args.currency === 'string' && args.currency.trim()
+      const explicitCurrency = typeof args.currency === 'string' && args.currency.trim()
         ? args.currency.trim().toUpperCase()
         : undefined;
       const hasExplicitAmount = args.amount !== undefined && args.amount !== null;
       if (hasExplicitAmount) {
         // Fail fast on invalid amounts before querying upstream
-        parsePositiveAmountString(args.amount, 'amount', captureCurrency);
+        parsePositiveAmountString(args.amount, 'amount', explicitCurrency);
       }
-      let captureAmount = hasExplicitAmount && captureCurrency
-        ? parsePositiveAmountString(args.amount, 'amount', captureCurrency)
-        : undefined;
 
-      if (!parentTransactionId || !hasExplicitAmount || !captureCurrency) {
-        const txData = await runGraphql(
-          `query GetOrderTransactions($id: ID!) {
-            order(id: $id) {
-              id
-              currencyCode
-              presentmentCurrencyCode
-              transactions(first: 20) {
-                id kind status
-                amountSet {
-                  presentmentMoney { amount currencyCode }
-                  shopMoney { amount currencyCode }
-                }
-                totalUnsettledSet {
-                  presentmentMoney { amount currencyCode }
-                  shopMoney { amount currencyCode }
-                }
+      const txData = await runGraphql(
+        `query GetOrderTransactions($id: ID!) {
+          order(id: $id) {
+            id
+            currencyCode
+            presentmentCurrencyCode
+            totalCapturableSet {
+              presentmentMoney { amount currencyCode }
+              shopMoney { amount currencyCode }
+            }
+            transactions(first: 20) {
+              id kind status
+              amountSet {
+                presentmentMoney { amount currencyCode }
+                shopMoney { amount currencyCode }
+              }
+              totalUnsettledSet {
+                presentmentMoney { amount currencyCode }
+                shopMoney { amount currencyCode }
               }
             }
-          }`,
-          { id: orderGid },
-          ctx,
-          'shopify_capture_payment_lookup',
+          }
+        }`,
+        { id: orderGid },
+        ctx,
+        'shopify_capture_payment_lookup',
+      );
+      const order = txData.order;
+      if (!isObject(order)) {
+        throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
+      }
+      const rawTxs = Array.isArray(order.transactions)
+        ? order.transactions.filter(isObject)
+        : extractConnectionNodes(order.transactions);
+
+      if (rawTxs.some(isPendingCapture)) {
+        throw new CommerceMcpError(
+          'CAPTURE_PENDING_EXISTS',
+          'shopify shopify_capture_payment: order already has a pending capture transaction awaiting settlement',
+          { provider: 'shopify' },
         );
-        const order = txData.order;
-        if (!isObject(order)) {
-          throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
-        }
-        const rawTxs = Array.isArray(order.transactions)
-          ? order.transactions.filter(isObject)
-          : extractConnectionNodes(order.transactions);
+      }
 
-        let selectedTx: Record<string, unknown>;
-        if (parentTransactionId) {
-          const requestedNumeric = stripGid(parentTransactionId);
-          const matched = rawTxs.find(tx => {
-            if (typeof tx.id !== 'string' || !tx.id.trim()) return false;
-            const txId = tx.id.trim();
-            return (
-              toShopifyGid('OrderTransaction', txId) === parentTransactionId ||
-              stripGid(txId) === requestedNumeric
-            );
-          });
-          if (!matched || !isSuccessfulAuthorization(matched)) {
-            throw new CommerceMcpError(
-              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
-              `shopify shopify_capture_payment: successful authorization transaction "${requestedNumeric}" not found for order`,
-              { provider: 'shopify' },
-            );
-          }
-          selectedTx = matched;
-          parentTransactionId = toShopifyGid('OrderTransaction', String(matched.id).trim());
-        } else {
-          const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
-          if (successfulAuths.length === 0) {
-            throw new CommerceMcpError(
-              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
-              'shopify shopify_capture_payment: no successful authorization transaction found for order',
-              { provider: 'shopify' },
-            );
-          }
-          if (successfulAuths.length > 1) {
-            throw new CommerceMcpError(
-              'SHOPIFY_AMBIGUOUS_AUTHORIZATION',
-              'Multiple successful authorizations exist; specify parent_transaction_id explicitly',
-              { provider: 'shopify' },
-            );
-          }
-          selectedTx = successfulAuths[0]!;
-          parentTransactionId = toShopifyGid('OrderTransaction', String(selectedTx.id).trim());
+      let selectedTx: Record<string, unknown>;
+      if (parentTransactionId) {
+        const requestedNumeric = stripGid(parentTransactionId);
+        const matched = rawTxs.find(tx => {
+          if (typeof tx.id !== 'string' || !tx.id.trim()) return false;
+          const txId = tx.id.trim();
+          return (
+            toShopifyGid('OrderTransaction', txId) === parentTransactionId ||
+            stripGid(txId) === requestedNumeric
+          );
+        });
+        if (!matched || !isSuccessfulAuthorization(matched)) {
+          throw new CommerceMcpError(
+            'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+            `shopify shopify_capture_payment: successful authorization transaction "${requestedNumeric}" not found for order`,
+            { provider: 'shopify' },
+          );
         }
+        selectedTx = matched;
+        parentTransactionId = toShopifyGid('OrderTransaction', String(matched.id).trim());
+      } else {
+        const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+        if (successfulAuths.length === 0) {
+          throw new CommerceMcpError(
+            'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+            'shopify shopify_capture_payment: no successful authorization transaction found for order',
+            { provider: 'shopify' },
+          );
+        }
+        if (successfulAuths.length > 1) {
+          throw new CommerceMcpError(
+            'SHOPIFY_AMBIGUOUS_AUTHORIZATION',
+            'Multiple successful authorizations exist; specify parent_transaction_id explicitly',
+            { provider: 'shopify' },
+          );
+        }
+        selectedTx = successfulAuths[0]!;
+        parentTransactionId = toShopifyGid('OrderTransaction', String(selectedTx.id).trim());
+      }
 
-        const txMoney = selectMoneyFromBag(selectedTx.totalUnsettledSet) ?? selectMoneyFromBag(selectedTx.amountSet);
-        if (!captureCurrency) {
-          const fallbackCurrency = txMoney?.currencyCode ??
-            (typeof order.presentmentCurrencyCode === 'string' && order.presentmentCurrencyCode.trim()
-              ? order.presentmentCurrencyCode.trim().toUpperCase()
-              : typeof order.currencyCode === 'string' && order.currencyCode.trim()
-                ? order.currencyCode.trim().toUpperCase()
-                : undefined);
-          if (fallbackCurrency) captureCurrency = fallbackCurrency;
+      const authTxMoney = selectMoneyFromBag(selectedTx.totalUnsettledSet) ?? selectMoneyFromBag(selectedTx.amountSet);
+      const orderCapturableMoney =
+        selectPresentmentMoneyFromBag(order.totalCapturableSet) ??
+        selectMoneyFromBag(order.totalCapturableSet);
+      const txPresentmentCurrency =
+        selectPresentmentMoneyFromBag(selectedTx.totalUnsettledSet)?.currencyCode ??
+        selectPresentmentMoneyFromBag(selectedTx.amountSet)?.currencyCode;
+      const orderPresentmentCurrency =
+        (typeof order.presentmentCurrencyCode === 'string' && order.presentmentCurrencyCode.trim()
+          ? order.presentmentCurrencyCode.trim().toUpperCase()
+          : undefined) ??
+        orderCapturableMoney?.currencyCode;
+      const knownCurrency =
+        txPresentmentCurrency ??
+        orderPresentmentCurrency ??
+        authTxMoney?.currencyCode ??
+        (typeof order.currencyCode === 'string' && order.currencyCode.trim()
+          ? order.currencyCode.trim().toUpperCase()
+          : undefined);
+
+      if (explicitCurrency && knownCurrency && explicitCurrency !== knownCurrency) {
+        throw new CommerceMcpError(
+          'CAPTURE_CURRENCY_MISMATCH',
+          `shopify shopify_capture_payment: requested currency "${explicitCurrency}" conflicts with authorization currency "${knownCurrency}"`,
+          { provider: 'shopify' },
+        );
+      }
+
+      const captureCurrency = explicitCurrency ?? knownCurrency;
+
+      if (
+        orderCapturableMoney !== undefined &&
+        (compareDecimalAmounts(orderCapturableMoney.amount, '0') ?? 0) <= 0
+      ) {
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          'shopify shopify_capture_payment: order has no remaining capturable balance',
+          { provider: 'shopify' },
+        );
+      }
+
+      let captureAmount: string;
+      if (hasExplicitAmount) {
+        captureAmount = parsePositiveAmountString(args.amount, 'amount', captureCurrency);
+      } else {
+        if (!authTxMoney || authTxMoney.amount === undefined || authTxMoney.amount === null) {
+          throw new CommerceMcpError(
+            'SHOPIFY_AUTHORIZATION_NOT_FOUND',
+            'shopify shopify_capture_payment: selected authorization transaction is missing amount',
+            { provider: 'shopify' },
+          );
         }
-        if (hasExplicitAmount) {
-          captureAmount = parsePositiveAmountString(args.amount, 'amount', captureCurrency);
-        } else {
-          if (!txMoney || txMoney.amount === undefined || txMoney.amount === null) {
-            throw new CommerceMcpError(
-              'SHOPIFY_AUTHORIZATION_NOT_FOUND',
-              'shopify shopify_capture_payment: selected authorization transaction is missing amount',
-              { provider: 'shopify' },
-            );
-          }
-          const numericDerived = Number(typeof txMoney.amount === 'string' ? txMoney.amount.trim() : txMoney.amount);
-          if (Number.isFinite(numericDerived) && numericDerived <= 0) {
-            throw new CommerceMcpError(
-              'SHOPIFY_PAYMENT_FAILED',
-              'shopify shopify_capture_payment: selected authorization has no unsettled balance to capture',
-              { provider: 'shopify' },
-            );
-          }
-          captureAmount = parsePositiveAmountString(txMoney.amount, 'amount', captureCurrency);
+        const numericDerived = Number(typeof authTxMoney.amount === 'string' ? authTxMoney.amount.trim() : authTxMoney.amount);
+        if (Number.isFinite(numericDerived) && numericDerived <= 0) {
+          throw new CommerceMcpError(
+            'SHOPIFY_PAYMENT_FAILED',
+            'shopify shopify_capture_payment: selected authorization has no unsettled balance to capture',
+            { provider: 'shopify' },
+          );
         }
+        captureAmount = parsePositiveAmountString(authTxMoney.amount, 'amount', captureCurrency);
+      }
+
+      if (
+        orderCapturableMoney !== undefined &&
+        orderCapturableMoney.amount !== undefined &&
+        (!orderCapturableMoney.currencyCode || !captureCurrency || orderCapturableMoney.currencyCode === captureCurrency) &&
+        (compareDecimalAmounts(captureAmount, orderCapturableMoney.amount) ?? 0) > 0
+      ) {
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          `shopify shopify_capture_payment: requested capture amount ${captureAmount} ${captureCurrency ?? ''} exceeds order capturable balance ${orderCapturableMoney.amount} ${orderCapturableMoney.currencyCode ?? ''}`.trim(),
+          { provider: 'shopify' },
+        );
       }
 
       const captureData = await runGraphql(

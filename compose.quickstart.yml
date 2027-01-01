@@ -133,7 +133,7 @@ services:
       - "mkdir -p /data && chown 1000:1000 /data && chmod 0755 /data"
 
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.10.2
     depends_on:
       temporal-init:
         condition: service_completed_successfully

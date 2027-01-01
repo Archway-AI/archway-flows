@@ -1,5 +1,130 @@
 import { CommerceMcpError, type ProviderName, type ToolCallContext } from './types.js';
 
+const MIN_SAFE_INTEGER_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+/**
+ * Pure zero-dependency RFC 8259 JSON parser that quotes integer literals
+ * outside `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` before calling
+ * `JSON.parse`, preserving exact 64-bit IDs as strings without altering
+ * strings, floats, scientific notation, booleans, null, or safe integers.
+ */
+export function parseJsonPreservingUnsafeIds(rawText: string): unknown {
+  const len = rawText.length;
+  let out = '';
+  let lastCopied = 0;
+  let i = 0;
+  let prevNonWs = '';
+
+  while (i < len) {
+    const ch = rawText.charCodeAt(i);
+
+    if (isJsonWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === 0x22 /* " */) {
+      i += 1;
+      while (i < len) {
+        const s = rawText.charCodeAt(i);
+        if (s === 0x5c /* \ */) {
+          i += 2;
+          continue;
+        }
+        if (s === 0x22 /* " */) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      prevNonWs = '"';
+      continue;
+    }
+
+    if (ch === 0x2d /* - */ || isAsciiDigit(ch)) {
+      const start = i;
+      const validPrev = prevNonWs === '' || prevNonWs === ':' || prevNonWs === '[' || prevNonWs === ',';
+      const isNeg = ch === 0x2d;
+      if (isNeg) i += 1;
+
+      const digitsStart = i;
+      if (i < len && isAsciiDigit(rawText.charCodeAt(i))) {
+        const firstDigit = rawText.charCodeAt(i);
+        i += 1;
+        let leadingZeroInvalid = false;
+        if (firstDigit === 0x30 /* 0 */) {
+          if (i < len && isAsciiDigit(rawText.charCodeAt(i))) {
+            leadingZeroInvalid = true;
+            while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+          }
+        } else {
+          while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+        }
+        const digitsEnd = i;
+        let isFloatOrExp = false;
+        if (i < len && rawText.charCodeAt(i) === 0x2e /* . */) {
+          isFloatOrExp = true;
+          i += 1;
+          while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+        }
+        if (i < len && (rawText.charCodeAt(i) === 0x65 /* e */ || rawText.charCodeAt(i) === 0x45 /* E */)) {
+          isFloatOrExp = true;
+          i += 1;
+          if (i < len && (rawText.charCodeAt(i) === 0x2b /* + */ || rawText.charCodeAt(i) === 0x2d /* - */)) {
+            i += 1;
+          }
+          while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+        }
+
+        const digitCount = digitsEnd - digitsStart;
+        if (validPrev && !leadingZeroInvalid && !isFloatOrExp && digitCount >= 16) {
+          const immediateOk =
+            i === len ||
+            isJsonWhitespace(rawText.charCodeAt(i)) ||
+            rawText.charCodeAt(i) === 0x2c /* , */ ||
+            rawText.charCodeAt(i) === 0x7d /* } */ ||
+            rawText.charCodeAt(i) === 0x5d /* ] */;
+          let lookahead = i;
+          while (lookahead < len && isJsonWhitespace(rawText.charCodeAt(lookahead))) {
+            lookahead += 1;
+          }
+          const nextNonWs = lookahead < len ? rawText[lookahead]! : '';
+          const validNext =
+            immediateOk && (nextNonWs === '' || nextNonWs === ',' || nextNonWs === '}' || nextNonWs === ']');
+
+          if (validNext) {
+            const token = rawText.slice(start, i);
+            const big = BigInt(token);
+            if (big < MIN_SAFE_INTEGER_BIGINT || big > MAX_SAFE_INTEGER_BIGINT) {
+              out += `${rawText.slice(lastCopied, start)}"${token}"`;
+              lastCopied = i;
+            }
+          }
+        }
+        prevNonWs = '0';
+      } else {
+        prevNonWs = '-';
+      }
+      continue;
+    }
+
+    prevNonWs = rawText[i]!;
+    i += 1;
+  }
+
+  const rewritten = lastCopied === 0 ? rawText : out + rawText.slice(lastCopied);
+  return JSON.parse(rewritten) as unknown;
+}
+
 export interface BoundedHttpResponse {
   readonly status: number;
   readonly ok: boolean;
@@ -78,7 +203,7 @@ export async function boundedHttpFetch(
   let json: unknown = undefined;
   if (text.trim()) {
     try {
-      json = JSON.parse(text) as unknown;
+      json = parseJsonPreservingUnsafeIds(text);
     } catch {
       json = undefined;
     }

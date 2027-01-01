@@ -465,6 +465,68 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
   });
   assert.equal(cancelMissingEmail.ok, false);
   assert.equal(cancelMissingEmail.error, 'STOP_AND_ERROR');
+
+  // 5. Official Loop Returns & Recharge 2021-11 catalog recipes handle official payloads and fail closed on non-failed/ambiguous/unlinked events
+  const loopRecipe = stripPins(getStandaloneShopifyRecipe('shopify-loop-return-triage')!.buildDefinition());
+  const loopOfficial = await simulateFlowDryRun(loopRecipe, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      id: 987654,
+      customer: 'audit@example.test',
+      customer_detail: { email: 'audit@example.test' },
+      order_id: 3838173,
+      provider_order_id: '9007199254740993',
+    },
+    onReadOnlyTool: () => ({
+      return_id: '987654',
+      order_id: '9007199254740993',
+      provider_order_id: '9007199254740993',
+      loop_order_id: '3838173',
+      state: 'open',
+    }),
+  });
+  assert.equal(loopOfficial.ok, true, JSON.stringify(loopOfficial));
+  assert.equal(
+    (loopOfficial.steps.find(s => s.nodeId === 'tag_shopify_order')!.output as { args: Record<string, unknown> }).args.order_id,
+    '9007199254740993',
+  );
+
+  const rechargeRecipe = stripPins(getStandaloneShopifyRecipe('shopify-recharge-failed-charge-recovery')!.buildDefinition());
+  const rechargeOfficial = await simulateFlowDryRun(rechargeRecipe, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      charge: {
+        id: 123,
+        status: 'error',
+        customer: { email: 'audit@example.test' },
+        line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }],
+      },
+    },
+    onReadOnlyTool: (_node, args) => {
+      assert.deepEqual(args, { subscription_id: '456' });
+      return { subscription_id: '456', status: 'active' };
+    },
+  });
+  assert.equal(rechargeOfficial.ok, true, JSON.stringify(rechargeOfficial));
+  assert.equal(
+    (rechargeOfficial.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
+    'audit@example.test',
+  );
+
+  const rechargeSuccess = await simulateFlowDryRun(rechargeRecipe, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      charge: {
+        id: 123,
+        status: 'success',
+        customer: { email: 'audit@example.test' },
+        line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }],
+      },
+    },
+  });
+  assert.equal(rechargeSuccess.ok, true);
+  assert.equal(rechargeSuccess.steps.some(s => s.nodeId === 'track_dunning_klaviyo'), false);
+  assert.equal(rechargeSuccess.steps.some(s => s.nodeId === 'send_recovery_email'), false);
 });
 
 test('every recipe builds a strictly valid, secret-free definition that dry-runs cleanly', async () => {

@@ -241,7 +241,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-loop-return-triage',
     title: 'Verify Loop return order linkage, tag Shopify order, and open Gorgias triage ticket',
-    summary: 'Accepts raw or wrapped Loop Returns webhooks, verifies a linked Shopify order_id via loop_returns_get_return, tags the Shopify order, and opens a Gorgias ticket.',
+    summary: 'Accepts raw or wrapped Loop Returns webhooks (including customer_detail.email and string customer), verifies a linked Shopify provider_order_id via loop_returns_get_return, tags the Shopify order, and opens a Gorgias ticket.',
     category: 'orders',
     triggerLabel: 'Loop Returns webhook',
     estimatedMinutesSaved: 25,
@@ -251,7 +251,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-recharge-failed-charge-recovery',
     title: 'Recover failed Recharge subscription charges via Klaviyo and Resend',
-    summary: 'Accepts raw or wrapped Recharge failed-charge webhooks, checks subscription status via recharge_get_subscription, tracks a Klaviyo dunning event, and sends a Resend recovery email.',
+    summary: 'Accepts raw or wrapped Recharge 2021-11 failed-charge webhooks, verifies failed status and single-subscription linkage, checks active status via recharge_get_subscription, tracks a Klaviyo dunning event, and sends a Resend recovery email.',
     category: 'retention',
     triggerLabel: 'Recharge failed charge webhook',
     estimatedMinutesSaved: 25,

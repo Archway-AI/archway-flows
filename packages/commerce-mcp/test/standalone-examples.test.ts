@@ -479,10 +479,14 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
   assert.equal(capRejected.steps.some(s => s.nodeId === 'capture_payment'), false);
   assert.equal(capRejected.steps.at(-1)!.nodeId, 'tag_capture_declined');
 
-  // 8. shopify-loop-return-triage (§5.1 raw + wrapped payloads, str(coalesce(...)) ordering, and P0-7 null order_id guard)
+  // 8. shopify-loop-return-triage (Astra 6.3 v5 P0-1 & P0-2 official Loop Return payloads, string customer vs object, and strict provider_order_id gate)
   const loopTriage = stripPins(loadStandaloneFlow('shopify-loop-return-triage.flow.json'));
   for (const [label, triggerPayload, expectedReturnId, expectedEmail] of [
-    ['wrapped return_id', { deliveryId: 'del_lr_1', payload: { return_id: 'lr_1001', customer_email: 'returner@merchant.test' } }, 'lr_1001', 'returner@merchant.test'],
+    ['official raw Loop payload (customer_detail.email + string customer)', { id: 987654, state: 'open', customer: 'audit@example.test', customer_detail: { email: 'audit@example.test' }, order_id: 3838173, provider_order_id: '9007199254740993' }, '987654', 'audit@example.test'],
+    ['official wrapped Loop payload (customer_detail.email)', { deliveryId: 'del_lr_off', payload: { id: 987655, customer_detail: { email: 'wrapped-audit@example.test' }, order_id: 3838173, provider_order_id: '10001' } }, '987655', 'wrapped-audit@example.test'],
+    ['official raw string-only customer', { id: 987656, customer: 'string-customer@example.test' }, '987656', 'string-customer@example.test'],
+    ['official wrapped string-only customer', { deliveryId: 'del_lr_str', payload: { id: 987657, customer: 'wrapped-string@example.test' } }, '987657', 'wrapped-string@example.test'],
+    ['wrapped return_id + customer_email', { deliveryId: 'del_lr_1', payload: { return_id: 'lr_1001', customer_email: 'returner@merchant.test' } }, 'lr_1001', 'returner@merchant.test'],
     ['wrapped numeric id fallback', { deliveryId: 'del_lr_2', payload: { id: 4402, email: 'wrapped-id@merchant.test' } }, '4402', 'wrapped-id@merchant.test'],
     ['raw top-level id', { id: 4401, customer_email: 'raw-loop@merchant.test' }, '4401', 'raw-loop@merchant.test'],
     ['raw return_id + nested customer.email', { return_id: 'lr_raw_9', customer: { email: 'nested-loop@merchant.test' } }, 'lr_raw_9', 'nested-loop@merchant.test'],
@@ -493,18 +497,23 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
       onReadOnlyTool: (node, args) => {
         assert.equal(node.tool, 'loop_returns_get_return', label);
         assert.deepEqual(args, { return_id: expectedReturnId }, label);
-        return { return_id: expectedReturnId, order_id: '10001', refund_cents: 14900, state: 'flagged' };
+        return {
+          return_id: expectedReturnId,
+          order_id: '9007199254740993',
+          provider_order_id: '9007199254740993',
+          loop_order_id: '3838173',
+          refund_cents: 14900,
+          state: 'flagged',
+        };
       },
     });
     assert.equal(loopPos.ok, true, `${label}: ${JSON.stringify(loopPos)}`);
-    assert.deepEqual(loopPos.steps.map(s => s.nodeId), [
-      'extract_return',
-      'has_required_inputs',
-      'get_return',
-      'has_linked_order',
-      'tag_shopify_order',
-      'open_return_ticket',
-    ], label);
+    assert.equal(loopPos.steps.some(s => s.nodeId === 'tag_shopify_order'), true, label);
+    assert.equal(
+      (loopPos.steps.find(s => s.nodeId === 'tag_shopify_order')!.output as { args: Record<string, unknown> }).args.order_id,
+      '9007199254740993',
+      label,
+    );
     assert.equal(
       (loopPos.steps.find(s => s.nodeId === 'open_return_ticket')!.output as { args: Record<string, unknown> }).args.customer_email,
       expectedEmail,
@@ -515,58 +524,111 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
   for (const missingPayload of [
     { customer_email: 'missing-id@merchant.test' },
     { deliveryId: 'del_lr_missing', payload: { customer_email: 'missing-id@merchant.test' } },
+    { id: 4409, customer: { name: 'Object Without Email' } },
+    { id: 4410, customer: 'not-an-email-string' },
   ]) {
     const loopMissing = await simulateFlowDryRun(loopTriage, {
       strictKernelExpr: true,
       triggerPayload: missingPayload,
     });
-    assert.equal(loopMissing.ok, false);
-    assert.equal(loopMissing.error, 'STOP_AND_ERROR');
-    assert.equal(loopMissing.steps.some(s => s.nodeId === 'get_return'), false);
+    assert.equal(loopMissing.ok, false, JSON.stringify(missingPayload));
+    assert.equal(loopMissing.error, 'STOP_AND_ERROR', JSON.stringify(missingPayload));
+    assert.equal(loopMissing.steps.some(s => s.nodeId === 'get_return'), false, JSON.stringify(missingPayload));
   }
 
+  // P0-2: Loop internal loop_order_id: '3838173' with provider_order_id: null MUST stop without tagging Shopify
   const loopNullOrder = await simulateFlowDryRun(loopTriage, {
     strictKernelExpr: true,
     triggerPayload: {
       deliveryId: 'del_lr_null',
-      payload: { return_id: 'lr_no_order', customer_email: 'returner@merchant.test' },
+      payload: { id: 'lr_no_order', customer: 'returner@merchant.test', order_id: 3838173 },
     },
-    onReadOnlyTool: () => ({ return_id: 'lr_no_order', order_id: null, state: 'open' }),
+    onReadOnlyTool: () => ({
+      return_id: 'lr_no_order',
+      order_id: null,
+      provider_order_id: null,
+      loop_order_id: '3838173',
+      state: 'open',
+    }),
   });
   assert.equal(loopNullOrder.ok, false);
   assert.equal(loopNullOrder.error, 'STOP_AND_ERROR');
   assert.equal(loopNullOrder.steps.some(s => s.nodeId === 'tag_shopify_order'), false);
 
-  // 9. shopify-recharge-failed-charge-recovery (§5.1 raw + wrapped payloads, str(coalesce(...)) ordering, active vs cancelled)
+  // 9. shopify-recharge-failed-charge-recovery (Astra 6.3 v5 P0-1 official 2021-11 failed-charge contract, status gating, and multi-subscription safety)
   const rechargeFlow = stripPins(loadStandaloneFlow('shopify-recharge-failed-charge-recovery.flow.json'));
   for (const [label, triggerPayload, expectedSubId, expectedChargeId, expectedEmail] of [
     [
-      'wrapped flat payload',
-      { deliveryId: 'del_rc_1', payload: { subscription_id: 'rc_sub_801', charge_id: 'rc_chg_801', customer_email: 'vip-repeat@merchant.test' } },
+      'official Recharge 2021-11 raw failed charge payload',
+      {
+        charge: {
+          id: 123,
+          status: 'error',
+          customer: { email: 'audit@example.test' },
+          line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }],
+        },
+      },
+      '456',
+      '123',
+      'audit@example.test',
+    ],
+    [
+      'official Recharge 2021-11 wrapped failed charge with mixed onetime + subscription line_items',
+      {
+        deliveryId: 'del_rc_2021_11',
+        payload: {
+          charge: {
+            id: 124,
+            status: 'ERROR',
+            customer: { email: 'wrapped-audit@example.test' },
+            line_items: [
+              { purchase_item_type: 'onetime', purchase_item_id: 999 },
+              { purchase_item_type: 'subscription', purchase_item_id: 457 },
+            ],
+          },
+        },
+      },
+      '457',
+      '124',
+      'wrapped-audit@example.test',
+    ],
+    [
+      'official Recharge 2021-11 duplicate line items for same subscription ID deduplicate cleanly',
+      {
+        charge: {
+          id: 125,
+          status: 'failed',
+          customer: { email: 'dedupe-sub@example.test' },
+          line_items: [
+            { purchase_item_type: 'subscription', purchase_item_id: 458 },
+            { purchase_item_type: 'subscription', subscription_id: 458 },
+          ],
+        },
+      },
+      '458',
+      '125',
+      'dedupe-sub@example.test',
+    ],
+    [
+      'wrapped flat payload with eventType charge/failed',
+      { deliveryId: 'del_rc_1', eventType: 'charge/failed', payload: { subscription_id: 'rc_sub_801', charge_id: 'rc_chg_801', customer_email: 'vip-repeat@merchant.test' } },
       'rc_sub_801',
       'rc_chg_801',
       'vip-repeat@merchant.test',
     ],
     [
-      'wrapped nested charge payload',
-      { deliveryId: 'del_rc_nested', payload: { charge: { id: 8802, subscription_id: 7702, email: 'nested-wrapped@merchant.test' } } },
+      'wrapped nested charge payload with status declined',
+      { deliveryId: 'del_rc_nested', payload: { charge: { id: 8802, status: 'declined', subscription_id: 7702, email: 'nested-wrapped@merchant.test' } } },
       '7702',
       '8802',
       'nested-wrapped@merchant.test',
     ],
     [
-      'raw top-level flat payload',
-      { subscription_id: 'rc_raw_1', charge_id: 'chg_raw_1', customer: { email: 'raw-rc@merchant.test' } },
+      'raw top-level flat payload with topic charge/max_retries_reached',
+      { topic: 'charge/max_retries_reached', subscription_id: 'rc_raw_1', charge_id: 'chg_raw_1', customer: { email: 'raw-rc@merchant.test' } },
       'rc_raw_1',
       'chg_raw_1',
       'raw-rc@merchant.test',
-    ],
-    [
-      'raw nested charge payload',
-      { charge: { id: 8801, subscription_id: 7701, email: 'raw-charge@merchant.test' } },
-      '7701',
-      '8801',
-      'raw-charge@merchant.test',
     ],
   ] as const) {
     const rcPos = await simulateFlowDryRun(rechargeFlow, {
@@ -579,14 +641,8 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
       },
     });
     assert.equal(rcPos.ok, true, `${label}: ${JSON.stringify(rcPos)}`);
-    assert.deepEqual(rcPos.steps.map(s => s.nodeId), [
-      'extract_charge',
-      'has_required_fields',
-      'get_subscription',
-      'is_active_subscription',
-      'track_dunning_klaviyo',
-      'send_recovery_email',
-    ], label);
+    assert.equal(rcPos.steps.some(s => s.nodeId === 'track_dunning_klaviyo'), true, label);
+    assert.equal(rcPos.steps.some(s => s.nodeId === 'send_recovery_email'), true, label);
     assert.equal(
       (rcPos.steps.find(s => s.nodeId === 'track_dunning_klaviyo')!.output as { args: Record<string, unknown> }).args.event_id,
       `recharge-failed-charge:${expectedChargeId}`,
@@ -599,24 +655,83 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
     );
   }
 
+  // Non-failed events (status: "success", "queued", or unrelated events) MUST stop cleanly with ZERO Recharge/Klaviyo/Resend calls
+  for (const [label, nonFailedPayload] of [
+    ['status: success', { charge: { id: 201, status: 'success', customer: { email: 'ok@example.test' }, line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }] } }],
+    ['status: queued', { charge: { id: 202, status: 'queued', customer: { email: 'ok@example.test' }, line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }] } }],
+    ['unrelated event without failed status/topic', { topic: 'order/created', charge: { id: 203, customer: { email: 'ok@example.test' }, line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }] } }],
+    ['contradictory success status under charge/failed topic', { eventType: 'charge/failed', payload: { charge: { id: 204, status: 'success', customer: { email: 'ok@example.test' }, line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 456 }] } } }],
+  ] as const) {
+    const rcSkipped = await simulateFlowDryRun(rechargeFlow, {
+      strictKernelExpr: true,
+      triggerPayload: nonFailedPayload,
+      onReadOnlyTool: () => {
+        throw new Error(`${label} must not call recharge_get_subscription`);
+      },
+    });
+    assert.equal(rcSkipped.ok, true, `${label}: ${JSON.stringify(rcSkipped)}`);
+    assert.equal(rcSkipped.steps.at(-1)!.nodeId, 'skip_non_failed_charge', label);
+    assert.equal(rcSkipped.steps.some(s => s.nodeId === 'track_dunning_klaviyo'), false, label);
+    assert.equal(rcSkipped.steps.some(s => s.nodeId === 'send_recovery_email'), false, label);
+  }
+
+  // Multiple distinct subscription line items MUST flag multiple_subscriptions: true and stop cleanly without guessing
+  const rcMultiSub = await simulateFlowDryRun(rechargeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      charge: {
+        id: 301,
+        status: 'error',
+        customer: { email: 'multi@example.test' },
+        line_items: [
+          { purchase_item_type: 'subscription', purchase_item_id: 456 },
+          { purchase_item_type: 'subscription', purchase_item_id: 789 },
+        ],
+      },
+    },
+    onReadOnlyTool: () => {
+      throw new Error('multi-subscription charge must not guess and call recharge_get_subscription');
+    },
+  });
+  assert.equal(rcMultiSub.ok, false);
+  assert.equal(rcMultiSub.error, 'STOP_AND_ERROR');
+  assert.equal(
+    (rcMultiSub.steps.find(s => s.nodeId === 'flag_multiple_subscriptions')!.output as { multiple_subscriptions: boolean }).multiple_subscriptions,
+    true,
+  );
+  assert.equal(rcMultiSub.steps.some(s => s.nodeId === 'get_subscription'), false);
+  assert.equal(rcMultiSub.steps.some(s => s.nodeId === 'track_dunning_klaviyo'), false);
+  assert.equal(rcMultiSub.steps.some(s => s.nodeId === 'send_recovery_email'), false);
+
+  // Missing subscription_id or charge_id (including onetime-only line_items or generic id only) MUST stop without falling back to charge.id or generic id
   for (const missingRcPayload of [
-    { charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' },
-    { deliveryId: 'del_rc_missing', payload: { charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' } },
+    { status: 'error', charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' },
+    { deliveryId: 'del_rc_missing', eventType: 'charge/failed', payload: { charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' } },
+    { charge: { id: 302, status: 'error', customer: { email: 'onetime@example.test' }, line_items: [{ purchase_item_type: 'onetime', purchase_item_id: 999 }] } },
+    { id: 303, status: 'error', subscription_id: '456', customer_email: 'generic-id@example.test' },
   ]) {
     const rcMissing = await simulateFlowDryRun(rechargeFlow, {
       strictKernelExpr: true,
       triggerPayload: missingRcPayload,
     });
-    assert.equal(rcMissing.ok, false);
-    assert.equal(rcMissing.error, 'STOP_AND_ERROR');
-    assert.equal(rcMissing.steps.some(s => s.nodeId === 'get_subscription'), false);
+    assert.equal(rcMissing.ok, false, JSON.stringify(missingRcPayload));
+    assert.equal(rcMissing.error, 'STOP_AND_ERROR', JSON.stringify(missingRcPayload));
+    assert.equal(rcMissing.steps.some(s => s.nodeId === 'get_subscription'), false, JSON.stringify(missingRcPayload));
   }
 
   const rcInactive = await simulateFlowDryRun(rechargeFlow, {
     strictKernelExpr: true,
     triggerPayload: {
       deliveryId: 'del_rc_2',
-      payload: { subscription_id: 'rc_sub_802', charge_id: 'rc_chg_802', customer_email: 'first-time@merchant.test' },
+      eventType: 'charge/failed',
+      payload: {
+        charge: {
+          id: 'rc_chg_802',
+          status: 'error',
+          customer: { email: 'first-time@merchant.test' },
+          line_items: [{ purchase_item_type: 'subscription', purchase_item_id: 'rc_sub_802' }],
+        },
+      },
     },
     onReadOnlyTool: () => ({ subscription_id: 'rc_sub_802', status: 'cancelled' }),
   });
