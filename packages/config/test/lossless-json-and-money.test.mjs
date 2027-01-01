@@ -175,13 +175,21 @@ test('quoteUnsafeJsonIntegers and parseJsonPreservingUnsafeIds strictly reject m
 
 test('ISO_4217_ACTIVE_CURRENCIES and getIsoCurrencyDecimals cover complete active ISO-4217 set and reject unknown codes', () => {
   assert.ok(ISO_4217_ACTIVE_CURRENCIES instanceof Set);
-  assert.ok(ISO_4217_ACTIVE_CURRENCIES.size >= 160, `expected full active ISO-4217 set, got ${ISO_4217_ACTIVE_CURRENCIES.size}`);
+  assert.equal(ISO_4217_ACTIVE_CURRENCIES.size, 166);
 
+  const scaleCounts = new Map([
+    [0, 0],
+    [2, 0],
+    [3, 0],
+    [4, 0],
+  ]);
   for (const code of ISO_4217_ACTIVE_CURRENCIES) {
     assert.match(code, /^[A-Z]{3}$/);
     const decimals = getIsoCurrencyDecimals(code);
-    assert.ok(decimals === 0 || decimals === 2 || decimals === 3 || decimals === 4, `${code} decimals=${decimals}`);
+    assert.ok(scaleCounts.has(decimals), `${code} decimals=${decimals}`);
+    scaleCounts.set(decimals, (scaleCounts.get(decimals) ?? 0) + 1);
   }
+  assert.deepEqual(Object.fromEntries(scaleCounts), { 0: 17, 2: 140, 3: 7, 4: 2 });
 
   for (const zeroCode of ['JPY', 'KRW', 'VND', 'CLP', 'ISK', 'UGX', 'RWF', 'BIF', 'DJF', 'GNF', 'KMF', 'PYG', 'VUV', 'XAF', 'XOF', 'XPF', 'UYI']) {
     assert.equal(ISO_4217_ACTIVE_CURRENCIES.has(zeroCode), true, zeroCode);
@@ -208,8 +216,21 @@ test('ISO_4217_ACTIVE_CURRENCIES and getIsoCurrencyDecimals cover complete activ
   assert.equal(getIsoCurrencyDecimals(' kwd '), 3);
   assert.equal(getIsoCurrencyDecimals('jpy'), 0);
 
-  // Unknown, retired, non-decimal, and prototype-polluting keys strictly throw
-  for (const invalidCode of ['ZZZ', 'XXX', 'XTS', 'XAU', 'XDR', 'BTC', 'US', 'USDX', '', '   ', '123', '__proto__', 'constructor', 'toString', 'ANG', 'HRK', 'SLL', 'ZWL']) {
+  for (const retiredCode of ['BGN', 'ANG', 'HRK', 'SLL', 'ZWL']) {
+    assert.equal(ISO_4217_ACTIVE_CURRENCIES.has(retiredCode), false, retiredCode);
+    assert.throws(
+      () => getIsoCurrencyDecimals(retiredCode),
+      /ISO-4217/i,
+      `must reject retired currency "${retiredCode}"`,
+    );
+    assert.throws(
+      () => parseExactMoneyMinorUnits('10.00', retiredCode),
+      /ISO-4217/i,
+      `parseExactMoneyMinorUnits must reject retired currency "${retiredCode}"`,
+    );
+  }
+
+  for (const invalidCode of ['ZZZ', 'XXX', 'XTS', 'XAU', 'XDR', 'BTC', 'US', 'USDX', '', '   ', '123', '__proto__', 'constructor', 'toString']) {
     assert.throws(
       () => getIsoCurrencyDecimals(invalidCode),
       /ISO-4217/i,
@@ -300,12 +321,22 @@ test('parseExactMoneyMinorUnits performs exact zero-float parsing, normalization
     decimals: 0,
     currency: 'JPY',
   });
-  assert.deepEqual(parseExactMoneyMinorUnits('1.2345', 'CLF'), {
-    formatted: '1.2345',
-    minorUnits: 12345n,
-    decimals: 4,
-    currency: 'CLF',
-  });
+  for (const replacementCode of ['EUR', 'XCG', 'SLE', 'ZWG']) {
+    assert.deepEqual(parseExactMoneyMinorUnits('12.3', replacementCode), {
+      formatted: '12.30',
+      minorUnits: 1230n,
+      decimals: 2,
+      currency: replacementCode,
+    });
+  }
+  for (const fourDecimalCode of ['CLF', 'UYW']) {
+    assert.deepEqual(parseExactMoneyMinorUnits('1.2345', fourDecimalCode), {
+      formatted: '1.2345',
+      minorUnits: 12345n,
+      decimals: 4,
+      currency: fourDecimalCode,
+    });
+  }
   // Beyond IEEE-754 safe integer: exact BigInt preservation with zero float rounding
   assert.deepEqual(parseExactMoneyMinorUnits('9007199254740993.99', 'USD'), {
     formatted: '9007199254740993.99',

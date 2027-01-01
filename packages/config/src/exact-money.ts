@@ -46,7 +46,6 @@ const ISO_4217_TWO_DECIMAL_CURRENCIES = [
   'BAM',
   'BBD',
   'BDT',
-  'BGN',
   'BMD',
   'BND',
   'BOB',
