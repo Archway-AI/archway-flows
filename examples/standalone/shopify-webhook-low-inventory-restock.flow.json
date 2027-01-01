@@ -25,10 +25,10 @@
           "$expr": "str(coalesce(trigger.payload.inventory_item_id, trigger.payload.id))"
         },
         "event_entity_id": {
-          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id), str(trigger.payload.inventory_item_id))"
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id, trigger.payload.inventory_item_id))"
         },
         "delivery_id": {
-          "$expr": "coalesce(trigger.deliveryId, trigger.payload.admin_graphql_api_id, str(trigger.payload.inventory_item_id), str(trigger.payload.id))"
+          "$expr": "str(coalesce(trigger.deliveryId, trigger.payload.admin_graphql_api_id, trigger.payload.inventory_item_id, trigger.payload.id))"
         }
       }
     },

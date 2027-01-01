@@ -61,29 +61,42 @@ test('core Shopify recipes require no Slack workspace, contain no vault refs, an
   ]);
 });
 
-test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*, and pass unpinned API envelope simulations', async () => {
-  assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 4);
-  assert.equal(listStandaloneShopifyRecipes().length, 4);
+test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes on Shopify webhooks, and pass unpinned API envelope simulations', async () => {
+  assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 10);
+  assert.equal(listStandaloneShopifyRecipes().length, 10);
   assert.equal(getStandaloneShopifyRecipe('unknown'), undefined);
 
-  const expectedEventTypes: Record<string, string[]> = {
+  const expectedShopifyEventTypes: Record<string, string[]> = {
     'shopify-webhook-vip-order-tag': ['orders/paid'],
     'shopify-webhook-high-value-hold-slack': ['orders/create'],
     'shopify-webhook-customer-vip-klaviyo': ['orders/paid'],
     'shopify-webhook-order-cancel-triage': ['orders/cancelled'],
+    'shopify-webhook-48h-unfulfilled-alert': ['orders/create'],
+    'shopify-webhook-low-inventory-restock': ['inventory_levels/update'],
+    'shopify-webhook-high-risk-approval-capture': ['orders/create'],
+    'shopify-vip-order-thank-you-email': ['orders/paid'],
   };
+  const genericWebhookSlugs = new Set([
+    'shopify-loop-return-triage',
+    'shopify-recharge-failed-charge-recovery',
+  ]);
 
   for (const recipe of STANDALONE_SHOPIFY_RECIPE_CATALOG) {
     const def = recipe.buildDefinition({ connectProfileSlug: 'acme-shop' });
     assert.equal(def.tenant.connectProfileSlug, 'acme-shop');
     const serialized = JSON.stringify(def);
     assert.doesNotMatch(serialized, /slack_postMessage|vault:|support@example\.com|"unknown"/, recipe.slug);
-    assert.doesNotMatch(serialized, /trigger\.(?:total_price|properties\b|customer\b|email\b|order_id\b|cancel_reason\b)/, `${recipe.slug} must read from trigger.payload.*`);
+    assert.doesNotMatch(serialized, /coalesce\([^)]*\bstr\(/, `${recipe.slug} must apply str() outside coalesce(), never inside`);
     const trig = def.trigger as Record<string, unknown>;
     assert.equal(trig.type, 'webhook', recipe.slug);
-    assert.equal(trig.provider, 'shopify', recipe.slug);
-    assert.deepEqual(trig.eventTypes, expectedEventTypes[recipe.slug], recipe.slug);
     assert.equal('event' in trig, false, `${recipe.slug} must use eventTypes, not legacy event`);
+    if (genericWebhookSlugs.has(recipe.slug)) {
+      assert.equal(trig.provider, undefined, `${recipe.slug} uses generic third-party webhook trigger`);
+    } else {
+      assert.doesNotMatch(serialized, /trigger\.(?:total_price|properties\b|customer\b|email\b|order_id\b|cancel_reason\b)/, `${recipe.slug} must read from trigger.payload.*`);
+      assert.equal(trig.provider, 'shopify', recipe.slug);
+      assert.deepEqual(trig.eventTypes, expectedShopifyEventTypes[recipe.slug], recipe.slug);
+    }
 
     assert.deepEqual(scanRawSecrets(def), [], recipe.slug);
     const validation = validateFlowDefinition(def, { strict: true });
@@ -95,6 +108,10 @@ test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*,
     for (const node of def.nodes) {
       if (node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity') {
         assert.equal(node.schemaHash, toolPins.get(String(node.tool)), `${recipe.slug}.${node.id}`);
+      }
+      if (node.type === 'approval' && typeof (node as Record<string, unknown>).governedTool === 'string') {
+        const approval = node as Record<string, unknown>;
+        assert.equal(approval.governedSchemaHash, toolPins.get(String(approval.governedTool)), `${recipe.slug}.${node.id}`);
       }
     }
     const sim = await simulateFlowDryRun(def, { strictKernelExpr: true });

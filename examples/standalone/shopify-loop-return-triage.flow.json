@@ -18,10 +18,10 @@
       "type": "transform",
       "output": {
         "return_id": {
-          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.return_id), str(trigger.payload.id))"
+          "$expr": "str(coalesce(trigger.return_id, trigger.payload.return_id, trigger.admin_graphql_api_id, trigger.payload.admin_graphql_api_id, trigger.id, trigger.payload.id))"
         },
         "customer_email": {
-          "$expr": "str(coalesce(trigger.payload.customer_email, trigger.payload.customer.email, trigger.payload.email))"
+          "$expr": "str(coalesce(trigger.customer_email, trigger.payload.customer_email, trigger.customer.email, trigger.payload.customer.email, trigger.email, trigger.payload.email))"
         }
       }
     },

@@ -71,6 +71,11 @@ function makeOrderOutput(
     total_cents: 65000,
     total_price: '650.00',
     currency: 'USD',
+    presentment_total_price: '650.00',
+    presentment_currency: 'USD',
+    capturable_amount: null,
+    capturable_currency: null,
+    authorization_transaction_id: null,
     fulfillment_status: 'unfulfilled',
     display_fulfillment_status: 'UNFULFILLED',
     financial_status: 'paid',
@@ -136,6 +141,7 @@ test('P0-4 all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) 
   assert.equal(actualFiles.length, 10, 'expected 10 standalone workflow examples');
   assert.deepEqual(actualFiles, [...EXPECTED_STANDALONE_FILES]);
 
+  assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 10, 'STANDALONE_SHOPIFY_RECIPE_CATALOG must expose all 10 standalone workflows');
   const recipesBySlug = new Map(STANDALONE_SHOPIFY_RECIPE_CATALOG.map(item => [item.slug, item]));
 
   for (const filename of actualFiles) {
@@ -143,11 +149,10 @@ test('P0-4 all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) 
     const slug = filename.replace(/\.flow\.json$/, '');
     assert.equal(definition.slug, slug, `${filename} slug mismatch`);
 
-    // Preserve exact parity for recipes mirrored in STANDALONE_SHOPIFY_RECIPE_CATALOG
+    // Exact 1:1 parity across ALL 10 recipes in STANDALONE_SHOPIFY_RECIPE_CATALOG
     const catalogRecipe = recipesBySlug.get(slug);
-    if (catalogRecipe) {
-      assert.deepEqual(definition, catalogRecipe.buildDefinition(), `${filename} drifted from STANDALONE_SHOPIFY_RECIPE_CATALOG`);
-    }
+    assert.ok(catalogRecipe, `${filename} missing from STANDALONE_SHOPIFY_RECIPE_CATALOG`);
+    assert.deepEqual(definition, catalogRecipe.buildDefinition(), `${filename} drifted from STANDALONE_SHOPIFY_RECIPE_CATALOG`);
 
     assert.deepEqual(scanRawSecrets(definition), [], `${filename} raw secret scan`);
 
@@ -283,18 +288,73 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
   assert.equal(lowInvTruncated.steps.some(s => s.nodeId === 'notify_restock_slack'), false);
   assert.equal(lowInvTruncated.steps.at(-1)!.nodeId, 'skip_sufficient_stock');
 
-  // 7. shopify-webhook-high-risk-approval-capture: approved -> capture + tag; rejected -> declined tag (no capture)
+  // 7. shopify-webhook-high-risk-approval-capture (P0-3 & P0-4):
+  // - Multi-currency order (USD 610.00 shop / EUR 550.00 presentment + single EUR auth) captures EUR 550.00 (NEVER USD 610.00)
+  // - SUCCESS capture (captured: true) routes to tag_captured; PENDING/AWAITING_RESPONSE (captured: false) routes to tag_capture_pending
+  // - Ambiguous multiple-authorization order (authorization_transaction_id: null) stops before approval without capturing
   const highRiskCap = stripPins(loadStandaloneFlow('shopify-webhook-high-risk-approval-capture.flow.json'));
-  const capApproved = await simulateFlowDryRun(highRiskCap, {
+
+  // 7a. Unpinned capture_payment verifies warrant governedArgs binding with EUR 550.00 presentment money (never USD 610.00)
+  const capMultiCurrencyArgsRun = await simulateFlowDryRun(highRiskCap, {
     strictKernelExpr: true,
     triggerPayload: makeShopifyEnvelope('orders/create', {
-      id: 5099,
-      admin_graphql_api_id: 'gid://shopify/Order/5099',
+      id: 5098,
+      admin_graphql_api_id: 'gid://shopify/Order/5098',
       risk_level: 'high',
     }),
-    onReadOnlyTool: () => makeOrderOutput('5099', {
-      total_cents: 92000,
-      total_price: '920.00',
+    onReadOnlyTool: () => makeOrderOutput('5098', {
+      total_cents: 61000,
+      total_price: '610.00',
+      currency: 'USD',
+      presentment_total_price: '550.00',
+      presentment_currency: 'EUR',
+      capturable_amount: '550.00',
+      capturable_currency: 'EUR',
+      authorization_transaction_id: 'auth_eur_5098',
+      financial_status: 'authorized',
+      tags: ['high-risk'],
+    }),
+  });
+  assert.equal(capMultiCurrencyArgsRun.ok, true, JSON.stringify(capMultiCurrencyArgsRun));
+  const captureStepArgs = (
+    capMultiCurrencyArgsRun.steps.find(s => s.nodeId === 'capture_payment')!.output as { args: Record<string, unknown> }
+  ).args;
+  assert.deepEqual(captureStepArgs, {
+    order_id: '5098',
+    parent_transaction_id: 'auth_eur_5098',
+    amount: '550.00',
+    currency: 'EUR',
+  });
+
+  // 7b. Confirmed capture (captured: true) routes to tag_captured (payment-captured-approved)
+  const capConfirmedFlow = structuredClone(highRiskCap);
+  capConfirmedFlow.pinData = {
+    capture_payment: {
+      order_id: '5098',
+      transaction_id: 'cap_eur_5098',
+      status: 'success',
+      captured: true,
+      pending: false,
+      amount: '550.00',
+      currency: 'EUR',
+    },
+  };
+  const capApproved = await simulateFlowDryRun(capConfirmedFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5098,
+      admin_graphql_api_id: 'gid://shopify/Order/5098',
+      risk_level: 'high',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5098', {
+      total_cents: 61000,
+      total_price: '610.00',
+      currency: 'USD',
+      presentment_total_price: '550.00',
+      presentment_currency: 'EUR',
+      capturable_amount: '550.00',
+      capturable_currency: 'EUR',
+      authorization_transaction_id: 'auth_eur_5098',
       financial_status: 'authorized',
       tags: ['high-risk'],
     }),
@@ -305,11 +365,95 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
     'has_order_id',
     'get_order',
     'needs_capture_review',
+    'has_unambiguous_authorization',
     'approve_capture',
     'capture_payment',
+    'capture_confirmed',
     'tag_captured',
   ]);
+  assert.deepEqual(
+    (capApproved.steps.find(s => s.nodeId === 'tag_captured')!.output as { args: Record<string, unknown> }).args,
+    { order_id: '5098', tag: 'payment-captured-approved' },
+  );
 
+  // 7c. Pending / AWAITING_RESPONSE capture (captured: false, pending: true) routes to tag_capture_pending and NEVER tag_captured
+  const capPendingFlow = structuredClone(highRiskCap);
+  capPendingFlow.pinData = {
+    capture_payment: {
+      order_id: '5097',
+      transaction_id: 'cap_pend_5097',
+      status: 'pending',
+      captured: false,
+      pending: true,
+      amount: '550.00',
+      currency: 'EUR',
+    },
+  };
+  const capPending = await simulateFlowDryRun(capPendingFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5097,
+      admin_graphql_api_id: 'gid://shopify/Order/5097',
+      risk_level: 'high',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5097', {
+      total_cents: 61000,
+      total_price: '610.00',
+      currency: 'USD',
+      presentment_total_price: '550.00',
+      presentment_currency: 'EUR',
+      capturable_amount: '550.00',
+      capturable_currency: 'EUR',
+      authorization_transaction_id: 'auth_eur_5097',
+      financial_status: 'authorized',
+      tags: ['high-risk'],
+    }),
+  });
+  assert.equal(capPending.ok, true, JSON.stringify(capPending));
+  assert.equal(capPending.steps.some(s => s.nodeId === 'tag_captured'), false);
+  assert.deepEqual(capPending.steps.map(s => s.nodeId), [
+    'extract_order',
+    'has_order_id',
+    'get_order',
+    'needs_capture_review',
+    'has_unambiguous_authorization',
+    'approve_capture',
+    'capture_payment',
+    'capture_confirmed',
+    'tag_capture_pending',
+  ]);
+  assert.deepEqual(
+    (capPending.steps.find(s => s.nodeId === 'tag_capture_pending')!.output as { args: Record<string, unknown> }).args,
+    { order_id: '5097', tag: 'payment-capture-pending-reconciliation' },
+  );
+
+  // 7d. Ambiguous multiple-authorization order (authorization_transaction_id: null) stops before approval without capturing
+  const capAmbiguous = await simulateFlowDryRun(highRiskCap, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/create', {
+      id: 5096,
+      admin_graphql_api_id: 'gid://shopify/Order/5096',
+      risk_level: 'high',
+    }),
+    onReadOnlyTool: () => makeOrderOutput('5096', {
+      total_cents: 92000,
+      total_price: '920.00',
+      currency: 'USD',
+      presentment_total_price: '920.00',
+      presentment_currency: 'USD',
+      capturable_amount: null,
+      capturable_currency: null,
+      authorization_transaction_id: null,
+      financial_status: 'authorized',
+      tags: ['high-risk'],
+    }),
+  });
+  assert.equal(capAmbiguous.ok, true, JSON.stringify(capAmbiguous));
+  assert.equal(capAmbiguous.steps.some(s => s.nodeId === 'approve_capture'), false);
+  assert.equal(capAmbiguous.steps.some(s => s.nodeId === 'capture_payment'), false);
+  assert.equal(capAmbiguous.steps.at(-1)!.nodeId, 'skip_manual_capture_review');
+
+  // 7e. Rejected approval tags capture-review-declined with zero capture
   const capRejected = await simulateFlowDryRun(highRiskCap, {
     strictKernelExpr: true,
     triggerPayload: makeShopifyEnvelope('orders/create', {
@@ -320,6 +464,12 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
     onReadOnlyTool: () => makeOrderOutput('5099', {
       total_cents: 92000,
       total_price: '920.00',
+      currency: 'USD',
+      presentment_total_price: '920.00',
+      presentment_currency: 'USD',
+      capturable_amount: '920.00',
+      capturable_currency: 'USD',
+      authorization_transaction_id: 'auth_5099',
       financial_status: 'authorized',
       tags: ['high-risk'],
     }),
@@ -329,29 +479,51 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
   assert.equal(capRejected.steps.some(s => s.nodeId === 'capture_payment'), false);
   assert.equal(capRejected.steps.at(-1)!.nodeId, 'tag_capture_declined');
 
-  // 8. shopify-loop-return-triage: non-null order_id -> tag + Gorgias; null order_id -> stops cleanly (P0-7)
+  // 8. shopify-loop-return-triage (§5.1 raw + wrapped payloads, str(coalesce(...)) ordering, and P0-7 null order_id guard)
   const loopTriage = stripPins(loadStandaloneFlow('shopify-loop-return-triage.flow.json'));
-  const loopPos = await simulateFlowDryRun(loopTriage, {
-    strictKernelExpr: true,
-    triggerPayload: {
-      deliveryId: 'del_lr_1',
-      payload: { return_id: 'lr_1001', customer_email: 'returner@merchant.test' },
-    },
-    onReadOnlyTool: (node, args) => {
-      assert.equal(node.tool, 'loop_returns_get_return');
-      assert.deepEqual(args, { return_id: 'lr_1001' });
-      return { return_id: 'lr_1001', order_id: '10001', refund_cents: 14900, state: 'flagged' };
-    },
-  });
-  assert.equal(loopPos.ok, true, JSON.stringify(loopPos));
-  assert.deepEqual(loopPos.steps.map(s => s.nodeId), [
-    'extract_return',
-    'has_required_inputs',
-    'get_return',
-    'has_linked_order',
-    'tag_shopify_order',
-    'open_return_ticket',
-  ]);
+  for (const [label, triggerPayload, expectedReturnId, expectedEmail] of [
+    ['wrapped return_id', { deliveryId: 'del_lr_1', payload: { return_id: 'lr_1001', customer_email: 'returner@merchant.test' } }, 'lr_1001', 'returner@merchant.test'],
+    ['wrapped numeric id fallback', { deliveryId: 'del_lr_2', payload: { id: 4402, email: 'wrapped-id@merchant.test' } }, '4402', 'wrapped-id@merchant.test'],
+    ['raw top-level id', { id: 4401, customer_email: 'raw-loop@merchant.test' }, '4401', 'raw-loop@merchant.test'],
+    ['raw return_id + nested customer.email', { return_id: 'lr_raw_9', customer: { email: 'nested-loop@merchant.test' } }, 'lr_raw_9', 'nested-loop@merchant.test'],
+  ] as const) {
+    const loopPos = await simulateFlowDryRun(loopTriage, {
+      strictKernelExpr: true,
+      triggerPayload,
+      onReadOnlyTool: (node, args) => {
+        assert.equal(node.tool, 'loop_returns_get_return', label);
+        assert.deepEqual(args, { return_id: expectedReturnId }, label);
+        return { return_id: expectedReturnId, order_id: '10001', refund_cents: 14900, state: 'flagged' };
+      },
+    });
+    assert.equal(loopPos.ok, true, `${label}: ${JSON.stringify(loopPos)}`);
+    assert.deepEqual(loopPos.steps.map(s => s.nodeId), [
+      'extract_return',
+      'has_required_inputs',
+      'get_return',
+      'has_linked_order',
+      'tag_shopify_order',
+      'open_return_ticket',
+    ], label);
+    assert.equal(
+      (loopPos.steps.find(s => s.nodeId === 'open_return_ticket')!.output as { args: Record<string, unknown> }).args.customer_email,
+      expectedEmail,
+      label,
+    );
+  }
+
+  for (const missingPayload of [
+    { customer_email: 'missing-id@merchant.test' },
+    { deliveryId: 'del_lr_missing', payload: { customer_email: 'missing-id@merchant.test' } },
+  ]) {
+    const loopMissing = await simulateFlowDryRun(loopTriage, {
+      strictKernelExpr: true,
+      triggerPayload: missingPayload,
+    });
+    assert.equal(loopMissing.ok, false);
+    assert.equal(loopMissing.error, 'STOP_AND_ERROR');
+    assert.equal(loopMissing.steps.some(s => s.nodeId === 'get_return'), false);
+  }
 
   const loopNullOrder = await simulateFlowDryRun(loopTriage, {
     strictKernelExpr: true,
@@ -365,29 +537,80 @@ test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positi
   assert.equal(loopNullOrder.error, 'STOP_AND_ERROR');
   assert.equal(loopNullOrder.steps.some(s => s.nodeId === 'tag_shopify_order'), false);
 
-  // 9. shopify-recharge-failed-charge-recovery: active -> Klaviyo + Resend; cancelled -> skip
+  // 9. shopify-recharge-failed-charge-recovery (§5.1 raw + wrapped payloads, str(coalesce(...)) ordering, active vs cancelled)
   const rechargeFlow = stripPins(loadStandaloneFlow('shopify-recharge-failed-charge-recovery.flow.json'));
-  const rcPos = await simulateFlowDryRun(rechargeFlow, {
-    strictKernelExpr: true,
-    triggerPayload: {
-      deliveryId: 'del_rc_1',
-      payload: { subscription_id: 'rc_sub_801', charge_id: 'rc_chg_801', customer_email: 'vip-repeat@merchant.test' },
-    },
-    onReadOnlyTool: (node, args) => {
-      assert.equal(node.tool, 'recharge_get_subscription');
-      assert.deepEqual(args, { subscription_id: 'rc_sub_801' });
-      return { subscription_id: 'rc_sub_801', status: 'active', next_charge_at: '2026-02-01T00:00:00Z' };
-    },
-  });
-  assert.equal(rcPos.ok, true, JSON.stringify(rcPos));
-  assert.deepEqual(rcPos.steps.map(s => s.nodeId), [
-    'extract_charge',
-    'has_required_fields',
-    'get_subscription',
-    'is_active_subscription',
-    'track_dunning_klaviyo',
-    'send_recovery_email',
-  ]);
+  for (const [label, triggerPayload, expectedSubId, expectedChargeId, expectedEmail] of [
+    [
+      'wrapped flat payload',
+      { deliveryId: 'del_rc_1', payload: { subscription_id: 'rc_sub_801', charge_id: 'rc_chg_801', customer_email: 'vip-repeat@merchant.test' } },
+      'rc_sub_801',
+      'rc_chg_801',
+      'vip-repeat@merchant.test',
+    ],
+    [
+      'wrapped nested charge payload',
+      { deliveryId: 'del_rc_nested', payload: { charge: { id: 8802, subscription_id: 7702, email: 'nested-wrapped@merchant.test' } } },
+      '7702',
+      '8802',
+      'nested-wrapped@merchant.test',
+    ],
+    [
+      'raw top-level flat payload',
+      { subscription_id: 'rc_raw_1', charge_id: 'chg_raw_1', customer: { email: 'raw-rc@merchant.test' } },
+      'rc_raw_1',
+      'chg_raw_1',
+      'raw-rc@merchant.test',
+    ],
+    [
+      'raw nested charge payload',
+      { charge: { id: 8801, subscription_id: 7701, email: 'raw-charge@merchant.test' } },
+      '7701',
+      '8801',
+      'raw-charge@merchant.test',
+    ],
+  ] as const) {
+    const rcPos = await simulateFlowDryRun(rechargeFlow, {
+      strictKernelExpr: true,
+      triggerPayload,
+      onReadOnlyTool: (node, args) => {
+        assert.equal(node.tool, 'recharge_get_subscription', label);
+        assert.deepEqual(args, { subscription_id: expectedSubId }, label);
+        return { subscription_id: expectedSubId, status: 'active', next_charge_at: '2026-02-01T00:00:00Z' };
+      },
+    });
+    assert.equal(rcPos.ok, true, `${label}: ${JSON.stringify(rcPos)}`);
+    assert.deepEqual(rcPos.steps.map(s => s.nodeId), [
+      'extract_charge',
+      'has_required_fields',
+      'get_subscription',
+      'is_active_subscription',
+      'track_dunning_klaviyo',
+      'send_recovery_email',
+    ], label);
+    assert.equal(
+      (rcPos.steps.find(s => s.nodeId === 'track_dunning_klaviyo')!.output as { args: Record<string, unknown> }).args.event_id,
+      `recharge-failed-charge:${expectedChargeId}`,
+      label,
+    );
+    assert.equal(
+      (rcPos.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
+      expectedEmail,
+      label,
+    );
+  }
+
+  for (const missingRcPayload of [
+    { charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' },
+    { deliveryId: 'del_rc_missing', payload: { charge_id: 'chg_only', customer_email: 'missing-sub@merchant.test' } },
+  ]) {
+    const rcMissing = await simulateFlowDryRun(rechargeFlow, {
+      strictKernelExpr: true,
+      triggerPayload: missingRcPayload,
+    });
+    assert.equal(rcMissing.ok, false);
+    assert.equal(rcMissing.error, 'STOP_AND_ERROR');
+    assert.equal(rcMissing.steps.some(s => s.nodeId === 'get_subscription'), false);
+  }
 
   const rcInactive = await simulateFlowDryRun(rechargeFlow, {
     strictKernelExpr: true,

@@ -22,7 +22,7 @@
       "type": "transform",
       "output": {
         "order_id": {
-          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))"
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
         },
         "risk_level": {
           "$expr": "lower(coalesce(trigger.payload.risk_level, \"normal\"))"
@@ -47,7 +47,7 @@
       "id": "get_order",
       "type": "query",
       "tool": "shopify_get_order",
-      "schemaHash": "sha256:6825df40b1fe6d20b899cdca0a6d62872d836db74fb38b8e64f45dd53b2f99ea",
+      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
       "sideEffects": "none",
       "args": {
         "order_id": {
@@ -90,6 +90,45 @@
       }
     },
     {
+      "id": "has_unambiguous_authorization",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.authorization_transaction_id",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.authorization_transaction_id",
+            "value": ""
+          },
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.capturable_amount",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.capturable_amount",
+            "value": ""
+          },
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.capturable_currency",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.capturable_currency",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
       "id": "approve_capture",
       "type": "approval",
       "ledgerAction": "shopify.order.capture_payment",
@@ -99,11 +138,14 @@
         "order_id": {
           "$expr": "steps.get_order.output.order_id"
         },
+        "parent_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
         "amount": {
-          "$expr": "steps.get_order.output.total_price"
+          "$expr": "steps.get_order.output.capturable_amount"
         },
         "currency": {
-          "$expr": "steps.get_order.output.currency"
+          "$expr": "steps.get_order.output.capturable_currency"
         }
       },
       "risk": "high",
@@ -123,6 +165,21 @@
         },
         "order_number": {
           "$expr": "steps.get_order.output.order_number"
+        },
+        "authorization_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
+        "capturable_amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "capturable_currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
+        },
+        "presentment_total_price": {
+          "$expr": "steps.get_order.output.presentment_total_price"
+        },
+        "presentment_currency": {
+          "$expr": "steps.get_order.output.presentment_currency"
         },
         "total_price": {
           "$expr": "steps.get_order.output.total_price"
@@ -154,12 +211,24 @@
         "order_id": {
           "$expr": "steps.get_order.output.order_id"
         },
+        "parent_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
         "amount": {
-          "$expr": "steps.get_order.output.total_price"
+          "$expr": "steps.get_order.output.capturable_amount"
         },
         "currency": {
-          "$expr": "steps.get_order.output.currency"
+          "$expr": "steps.get_order.output.capturable_currency"
         }
+      }
+    },
+    {
+      "id": "capture_confirmed",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.capture_payment.output.captured",
+        "value": true
       }
     },
     {
@@ -176,6 +245,19 @@
       }
     },
     {
+      "id": "tag_capture_pending",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "payment-capture-pending-reconciliation"
+      }
+    },
+    {
       "id": "tag_capture_declined",
       "type": "connect_tool",
       "tool": "shopify_add_order_tag",
@@ -187,6 +269,10 @@
         },
         "tag": "capture-review-declined"
       }
+    },
+    {
+      "id": "skip_manual_capture_review",
+      "type": "noop"
     },
     {
       "id": "skip_standard_order",
@@ -222,12 +308,22 @@
     {
       "from": "needs_capture_review",
       "port": "true",
-      "to": "approve_capture"
+      "to": "has_unambiguous_authorization"
     },
     {
       "from": "needs_capture_review",
       "port": "false",
       "to": "skip_standard_order"
+    },
+    {
+      "from": "has_unambiguous_authorization",
+      "port": "true",
+      "to": "approve_capture"
+    },
+    {
+      "from": "has_unambiguous_authorization",
+      "port": "false",
+      "to": "skip_manual_capture_review"
     },
     {
       "from": "approve_capture",
@@ -237,7 +333,17 @@
     {
       "from": "capture_payment",
       "port": "out",
+      "to": "capture_confirmed"
+    },
+    {
+      "from": "capture_confirmed",
+      "port": "true",
       "to": "tag_captured"
+    },
+    {
+      "from": "capture_confirmed",
+      "port": "false",
+      "to": "tag_capture_pending"
     },
     {
       "from": "approve_capture",
@@ -276,6 +382,11 @@
       "total_cents": 92000,
       "total_price": "920.00",
       "currency": "USD",
+      "presentment_total_price": "920.00",
+      "presentment_currency": "USD",
+      "capturable_amount": "920.00",
+      "capturable_currency": "USD",
+      "authorization_transaction_id": "auth_5099",
       "fulfillment_status": "unfulfilled",
       "display_fulfillment_status": "UNFULFILLED",
       "financial_status": "authorized",
@@ -298,6 +409,15 @@
           "status": "open"
         }
       ]
+    },
+    "capture_payment": {
+      "order_id": "5678905099",
+      "transaction_id": "cap_5099",
+      "status": "success",
+      "captured": true,
+      "pending": false,
+      "amount": "920.00",
+      "currency": "USD"
     }
   }
 }

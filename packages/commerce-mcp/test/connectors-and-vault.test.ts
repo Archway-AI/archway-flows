@@ -22,6 +22,7 @@ import {
   type EncryptedCredentialsEnvelope,
   type SidecarCredentialsPayload,
 } from '../dist/index.js';
+import { parseSealArgs } from '../dist/seal-cli.js';
 
 const top25ByName = new Map(exportTop25ConnectTools().map(t => [t.name, t]));
 
@@ -621,6 +622,26 @@ test('seal-cli writes mode-0600 vault, fails closed without master key, and live
   const verified = runSealCli(['--verify', vaultPath], { COMMERCE_MCP_MASTER_KEY: masterKey });
   assert.equal(verified.envKeyCount, 3);
   assert.equal(verified.secretCount, 2);
+
+  // pnpm/npm script separator "--" is ignored cleanly by parseSealArgs and runSealCli
+  assert.deepEqual(parseSealArgs(['--', '--help']), {
+    help: true,
+    keyEnvName: 'COMMERCE_MCP_MASTER_KEY',
+    verifyOnly: false,
+  });
+  assert.deepEqual(parseSealArgs(['--', '--in', 'a.json', '--out', 'b.enc.json']), {
+    help: false,
+    inPath: 'a.json',
+    outPath: 'b.enc.json',
+    keyEnvName: 'COMMERCE_MCP_MASTER_KEY',
+    verifyOnly: false,
+  });
+  const sealedWithSeparator = runSealCli(['--', '--in', plainPath, '--out', vaultPath], {
+    COMMERCE_MCP_MASTER_KEY: masterKey,
+  });
+  assert.equal(sealedWithSeparator.outPath, vaultPath);
+  assert.equal(sealedWithSeparator.envKeyCount, 3);
+  assert.equal(sealedWithSeparator.secretCount, 2);
 
   // Fail closed when COMMERCE_MCP_CREDENTIALS_FILE is set without COMMERCE_MCP_MASTER_KEY
   assert.throws(

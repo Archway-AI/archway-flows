@@ -101,6 +101,26 @@ function formatExactMoney(raw: unknown, currency?: string): string {
   return (0).toFixed(getIsoCurrencyDecimals(currency));
 }
 
+function selectPresentmentMoneyFromBag(
+  bag: unknown,
+): { readonly amount: unknown; readonly currencyCode: string } | undefined {
+  if (!isObject(bag)) return undefined;
+  const presentment = isObject(bag.presentmentMoney) ? bag.presentmentMoney : undefined;
+  if (
+    presentment &&
+    presentment.amount !== undefined &&
+    presentment.amount !== null &&
+    typeof presentment.currencyCode === 'string' &&
+    presentment.currencyCode.trim().length > 0
+  ) {
+    return {
+      amount: presentment.amount,
+      currencyCode: presentment.currencyCode.trim().toUpperCase(),
+    };
+  }
+  return undefined;
+}
+
 function selectMoneyFromBag(bag: unknown): { readonly amount?: unknown; readonly currencyCode?: string } | undefined {
   if (!isObject(bag)) return undefined;
   const presentment = isObject(bag.presentmentMoney) ? bag.presentmentMoney : undefined;
@@ -607,9 +627,31 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         `query GetOrder($id: ID!) {
           order(id: $id) {
             id name email note tags displayFulfillmentStatus displayFinancialStatus
-            currentTotalPriceSet { shopMoney { amount currencyCode } }
+            currentTotalPriceSet {
+              shopMoney { amount currencyCode }
+              presentmentMoney { amount currencyCode }
+            }
+            totalPriceSet {
+              shopMoney { amount currencyCode }
+              presentmentMoney { amount currencyCode }
+            }
+            totalCapturableSet {
+              presentmentMoney { amount currencyCode }
+              shopMoney { amount currencyCode }
+            }
             customer { id }
             fulfillmentOrders(first: 50) { nodes { id status } }
+            transactions(first: 20) {
+              id kind status
+              amountSet {
+                presentmentMoney { amount currencyCode }
+                shopMoney { amount currencyCode }
+              }
+              totalUnsettledSet {
+                presentmentMoney { amount currencyCode }
+                shopMoney { amount currencyCode }
+              }
+            }
           }
         }`,
         { id: gid },
@@ -620,11 +662,50 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (!isObject(order)) {
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
       }
-      const shopMoney = isObject(order.currentTotalPriceSet) && isObject(order.currentTotalPriceSet.shopMoney)
-        ? order.currentTotalPriceSet.shopMoney
-        : {};
+      const currentPriceSet = isObject(order.currentTotalPriceSet) ? order.currentTotalPriceSet : undefined;
+      const totalPriceSet = isObject(order.totalPriceSet) ? order.totalPriceSet : undefined;
+      const shopMoney =
+        (isObject(currentPriceSet?.shopMoney) ? currentPriceSet.shopMoney : undefined) ??
+        (isObject(totalPriceSet?.shopMoney) ? totalPriceSet.shopMoney : undefined) ??
+        {};
+      const currency = String(shopMoney.currencyCode ?? 'USD').trim().toUpperCase() || 'USD';
       const totalCents = moneyAmountToCents(shopMoney.amount);
       const totalPrice = formatDecimalMoney(shopMoney.amount, totalCents);
+
+      const rawPresentmentMoney =
+        selectPresentmentMoneyFromBag(currentPriceSet) ??
+        selectPresentmentMoneyFromBag(totalPriceSet);
+      const presentmentCurrency = rawPresentmentMoney ? rawPresentmentMoney.currencyCode : currency;
+      const presentmentTotalPrice = rawPresentmentMoney
+        ? formatExactMoney(rawPresentmentMoney.amount, presentmentCurrency)
+        : totalPrice;
+
+      const rawTxs = Array.isArray(order.transactions)
+        ? order.transactions.filter(isObject)
+        : extractConnectionNodes(order.transactions);
+      const successfulAuths = rawTxs.filter(isSuccessfulAuthorization);
+      let authorizationTransactionId: string | null = null;
+      let capturableAmount: string | null = null;
+      let capturableCurrency: string | null = null;
+      if (successfulAuths.length === 1) {
+        const authTx = successfulAuths[0]!;
+        authorizationTransactionId = stripGid(String(authTx.id).trim());
+        const capturableMoney =
+          selectPresentmentMoneyFromBag(authTx.totalUnsettledSet) ??
+          selectPresentmentMoneyFromBag(order.totalUnsettledSet) ??
+          selectPresentmentMoneyFromBag(order.totalCapturableSet) ??
+          selectPresentmentMoneyFromBag(authTx.amountSet);
+        if (capturableMoney) {
+          const numericAmt = Number(
+            typeof capturableMoney.amount === 'string' ? capturableMoney.amount.trim() : capturableMoney.amount,
+          );
+          if (Number.isFinite(numericAmt) && numericAmt > 0) {
+            capturableCurrency = capturableMoney.currencyCode;
+            capturableAmount = formatExactMoney(capturableMoney.amount, capturableCurrency);
+          }
+        }
+      }
+
       const displayFulfillmentStatus = String(order.displayFulfillmentStatus ?? 'UNFULFILLED').trim().toUpperCase() || 'UNFULFILLED';
       const fulfillmentStatus = normalizeFulfillmentStatus(displayFulfillmentStatus);
       const financialStatus = String(order.displayFinancialStatus ?? 'PENDING').trim().toLowerCase() || 'pending';
@@ -656,7 +737,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         name: orderNumber,
         total_cents: totalCents,
         total_price: totalPrice,
-        currency: String(shopMoney.currencyCode ?? 'USD'),
+        currency,
+        presentment_total_price: presentmentTotalPrice,
+        presentment_currency: presentmentCurrency,
+        capturable_amount: capturableAmount,
+        capturable_currency: capturableCurrency,
+        authorization_transaction_id: authorizationTransactionId,
         fulfillment_status: fulfillmentStatus,
         display_fulfillment_status: displayFulfillmentStatus,
         financial_status: financialStatus,

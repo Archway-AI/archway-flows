@@ -163,7 +163,7 @@ test('Top-25 lookup and filtering return isolated deep clones', () => {
 });
 
 test('all Top-25 starter templates validate strictly, align with flow-definition JSON schema, and dry-run cleanly', async () => {
-  assert.equal(TOP25_STARTER_TEMPLATES.length, 8);
+  assert.equal(TOP25_STARTER_TEMPLATES.length, 14);
   const toolHashes = new Map(exportTop25ConnectTools().map(t => [t.name, t.schemaHash]));
   const flowSchema = JSON.parse(
     readFileSync(new URL('../../../schemas/flow-definition.v1.schema.json', import.meta.url), 'utf8'),

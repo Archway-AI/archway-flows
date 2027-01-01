@@ -22,10 +22,10 @@
       "type": "transform",
       "output": {
         "order_id": {
-          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))"
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
         },
         "customer_id": {
-          "$expr": "coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))"
+          "$expr": "str(coalesce(trigger.payload.customer.admin_graphql_api_id, trigger.payload.customer.id))"
         }
       }
     },
@@ -52,7 +52,7 @@
       "id": "get_order",
       "type": "query",
       "tool": "shopify_get_order",
-      "schemaHash": "sha256:6825df40b1fe6d20b899cdca0a6d62872d836db74fb38b8e64f45dd53b2f99ea",
+      "schemaHash": "sha256:49fdad82dc8faa5939eb5cbd3c42eecda998464552eb09de8d5e6a7dc5c40bfc",
       "sideEffects": "none",
       "args": {
         "order_id": {

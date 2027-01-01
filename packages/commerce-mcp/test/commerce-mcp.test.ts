@@ -646,6 +646,11 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     total_cents: 19995,
     total_price: '199.95',
     currency: 'USD',
+    presentment_total_price: '199.95',
+    presentment_currency: 'USD',
+    capturable_amount: null,
+    capturable_currency: null,
+    authorization_transaction_id: null,
     fulfillment_status: 'partial',
     display_fulfillment_status: 'PARTIALLY_FULFILLED',
     financial_status: 'paid',
@@ -2916,4 +2921,174 @@ test('P0-3 & P0-5 shopify_get_order returns name, queries fulfillmentOrders(firs
     { id: '444', status: 'in_progress' },
     { id: '666', status: 'scheduled' },
   ]);
+});
+
+test('Astra 6.3 v4 P0-4 shopify_get_order returns presentment money and binds authorization_transaction_id only when single unambiguous AUTHORIZATION exists', async (t) => {
+  let scenario: 'single_eur' | 'multi_auth' | 'no_auth' = 'single_eur';
+  let seenQuery = '';
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    seenQuery = body.query;
+    const baseOrder = {
+      id: 'gid://shopify/Order/5098',
+      name: '#5098',
+      email: 'eur@example.com',
+      note: null,
+      tags: ['high-risk'],
+      displayFulfillmentStatus: 'UNFULFILLED',
+      displayFinancialStatus: 'AUTHORIZED',
+      currentTotalPriceSet: {
+        shopMoney: { amount: '610.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+      },
+      totalPriceSet: {
+        shopMoney: { amount: '610.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+      },
+      totalCapturableSet: {
+        presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+        shopMoney: { amount: '610.00', currencyCode: 'USD' },
+      },
+      customer: { id: 'gid://shopify/Customer/801' },
+      fulfillmentOrders: { nodes: [] },
+    };
+    if (scenario === 'single_eur') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/7701',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+                    shopMoney: { amount: '610.00', currencyCode: 'USD' },
+                  },
+                  totalUnsettledSet: {
+                    presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+                    shopMoney: { amount: '610.00', currencyCode: 'USD' },
+                  },
+                },
+                {
+                  id: 'gid://shopify/OrderTransaction/7702',
+                  kind: 'AUTHORIZATION',
+                  status: 'FAILURE',
+                  amountSet: {
+                    presentmentMoney: { amount: '550.00', currencyCode: 'EUR' },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'multi_auth') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/7701',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '250.00', currencyCode: 'EUR' } },
+                },
+                {
+                  id: 'gid://shopify/OrderTransaction/7702',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '300.00', currencyCode: 'EUR' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        data: {
+          order: {
+            ...baseOrder,
+            transactions: [],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'p0-4-get-order-presentment-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  const schema = top25ByName.get('shopify_get_order')!.outputSchema as JsonSchema;
+
+  // 1. Single unambiguous EUR authorization returns presentment money & auth transaction ID
+  scenario = 'single_eur';
+  const singleRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'single-eur',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(singleRes.json.result.isError, false, JSON.stringify(singleRes.json.result));
+  assert.match(seenQuery, /totalPriceSet/);
+  assert.match(seenQuery, /presentmentMoney/);
+  assert.match(seenQuery, /transactions\(first: 20\)/);
+  assert.match(seenQuery, /totalUnsettledSet/);
+  const singleOut = singleRes.json.result.structuredContent;
+  assert.equal(matchesJsonSchema(singleOut, schema), true);
+  assert.equal(singleOut.total_price, '610.00');
+  assert.equal(singleOut.currency, 'USD');
+  assert.equal(singleOut.presentment_total_price, '550.00');
+  assert.equal(singleOut.presentment_currency, 'EUR');
+  assert.equal(singleOut.capturable_amount, '550.00');
+  assert.equal(singleOut.capturable_currency, 'EUR');
+  assert.equal(singleOut.authorization_transaction_id, '7701');
+
+  // 2. Multiple successful authorizations -> authorization_transaction_id & capturable fields MUST be null
+  scenario = 'multi_auth';
+  const multiRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'multi-auth',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(multiRes.json.result.isError, false);
+  const multiOut = multiRes.json.result.structuredContent;
+  assert.equal(matchesJsonSchema(multiOut, schema), true);
+  assert.equal(multiOut.presentment_total_price, '550.00');
+  assert.equal(multiOut.presentment_currency, 'EUR');
+  assert.equal(multiOut.authorization_transaction_id, null);
+  assert.equal(multiOut.capturable_amount, null);
+  assert.equal(multiOut.capturable_currency, null);
+
+  // 3. Zero authorizations -> authorization_transaction_id & capturable fields MUST be null
+  scenario = 'no_auth';
+  const noneRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'no-auth',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5098' } },
+  });
+  assert.equal(noneRes.json.result.isError, false);
+  const noneOut = noneRes.json.result.structuredContent;
+  assert.equal(matchesJsonSchema(noneOut, schema), true);
+  assert.equal(noneOut.authorization_transaction_id, null);
+  assert.equal(noneOut.capturable_amount, null);
+  assert.equal(noneOut.capturable_currency, null);
 });

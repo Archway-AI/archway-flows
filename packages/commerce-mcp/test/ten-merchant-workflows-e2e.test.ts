@@ -397,12 +397,26 @@ async function executeStandaloneFlowAgainstMcp(
   };
 }
 
+interface ShopifyOrderTransactionRecord {
+  readonly id: string;
+  readonly kind: string;
+  readonly status: string;
+  readonly presentmentAmount: string;
+  readonly presentmentCurrencyCode: string;
+  readonly shopAmount: string;
+  readonly shopCurrencyCode: string;
+}
+
 interface ShopifyOrderRecord {
   id: string;
   name: string;
   email: string;
   amount: string;
   currencyCode: string;
+  presentmentAmount?: string;
+  presentmentCurrencyCode?: string;
+  transactions?: ShopifyOrderTransactionRecord[];
+  captureStatus?: 'SUCCESS' | 'PENDING' | 'AWAITING_RESPONSE';
   displayFulfillmentStatus: string;
   displayFinancialStatus: string;
   tags: string[];
@@ -471,7 +485,7 @@ interface LiveMerchantHarness {
     products: Map<string, ShopifyProductRecord>;
     inventory: Map<string, ShopifyInventoryRecord>;
     metafields: Map<string, { ownerId: string; namespace: string; key: string; type: string; value: string }>;
-    capturedPayments: Map<string, { orderId: string; transactionId: string; amount: string; currency: string }>;
+    capturedPayments: Map<string, { orderId: string; transactionId: string; parentTransactionId?: string; amount: string; currency: string; status: string }>;
     slackMessages: Array<{ channel: string; text: string; ts: string }>;
     klaviyoEvents: Map<string, { metric: string; profile: string }>;
     klaviyoLists: Map<string, Set<string>>;
@@ -630,6 +644,20 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         email: 'risk@merchant.test',
         amount: '920.00',
         currencyCode: 'USD',
+        presentmentAmount: '920.00',
+        presentmentCurrencyCode: 'USD',
+        transactions: [
+          {
+            id: 'gid://shopify/OrderTransaction/auth_5099',
+            kind: 'AUTHORIZATION',
+            status: 'SUCCESS',
+            presentmentAmount: '920.00',
+            presentmentCurrencyCode: 'USD',
+            shopAmount: '920.00',
+            shopCurrencyCode: 'USD',
+          },
+        ],
+        captureStatus: 'SUCCESS',
         displayFulfillmentStatus: 'UNFULFILLED',
         displayFinancialStatus: 'AUTHORIZED',
         tags: ['high-risk'],
@@ -638,6 +666,102 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95099', status: 'OPEN' }],
         closedAt: null,
         createdAt: '2026-01-01T14:00:00Z',
+      }],
+      ['5098', {
+        id: 'gid://shopify/Order/5098',
+        name: '#5098',
+        email: 'eur-risk@merchant.test',
+        amount: '610.00',
+        currencyCode: 'USD',
+        presentmentAmount: '550.00',
+        presentmentCurrencyCode: 'EUR',
+        transactions: [
+          {
+            id: 'gid://shopify/OrderTransaction/auth_5098_eur',
+            kind: 'AUTHORIZATION',
+            status: 'SUCCESS',
+            presentmentAmount: '550.00',
+            presentmentCurrencyCode: 'EUR',
+            shopAmount: '610.00',
+            shopCurrencyCode: 'USD',
+          },
+        ],
+        captureStatus: 'SUCCESS',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'AUTHORIZED',
+        tags: ['high-risk'],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95098', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T14:05:00Z',
+      }],
+      ['5097', {
+        id: 'gid://shopify/Order/5097',
+        name: '#5097',
+        email: 'pending-risk@merchant.test',
+        amount: '610.00',
+        currencyCode: 'USD',
+        presentmentAmount: '550.00',
+        presentmentCurrencyCode: 'EUR',
+        transactions: [
+          {
+            id: 'gid://shopify/OrderTransaction/auth_5097_eur',
+            kind: 'AUTHORIZATION',
+            status: 'SUCCESS',
+            presentmentAmount: '550.00',
+            presentmentCurrencyCode: 'EUR',
+            shopAmount: '610.00',
+            shopCurrencyCode: 'USD',
+          },
+        ],
+        captureStatus: 'AWAITING_RESPONSE',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'AUTHORIZED',
+        tags: ['high-risk'],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95097', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T14:10:00Z',
+      }],
+      ['5096', {
+        id: 'gid://shopify/Order/5096',
+        name: '#5096',
+        email: 'multi-auth-risk@merchant.test',
+        amount: '920.00',
+        currencyCode: 'USD',
+        presentmentAmount: '920.00',
+        presentmentCurrencyCode: 'USD',
+        transactions: [
+          {
+            id: 'gid://shopify/OrderTransaction/auth_5096_a',
+            kind: 'AUTHORIZATION',
+            status: 'SUCCESS',
+            presentmentAmount: '420.00',
+            presentmentCurrencyCode: 'USD',
+            shopAmount: '420.00',
+            shopCurrencyCode: 'USD',
+          },
+          {
+            id: 'gid://shopify/OrderTransaction/auth_5096_b',
+            kind: 'AUTHORIZATION',
+            status: 'SUCCESS',
+            presentmentAmount: '500.00',
+            presentmentCurrencyCode: 'USD',
+            shopAmount: '500.00',
+            shopCurrencyCode: 'USD',
+          },
+        ],
+        captureStatus: 'SUCCESS',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'AUTHORIZED',
+        tags: ['high-risk'],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95096', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T14:15:00Z',
       }],
     ]),
     customers: new Map([
@@ -746,6 +870,21 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     if (query.includes('query GetOrder(')) {
       const order = state.orders.get(strip(String(variables.id)));
       if (!order) return { body: { data: { order: null } } };
+      const presAmt = order.presentmentAmount ?? order.amount;
+      const presCur = order.presentmentCurrencyCode ?? order.currencyCode;
+      const txs = (order.transactions ?? []).map(tx => ({
+        id: tx.id,
+        kind: tx.kind,
+        status: tx.status,
+        amountSet: {
+          presentmentMoney: { amount: tx.presentmentAmount, currencyCode: tx.presentmentCurrencyCode },
+          shopMoney: { amount: tx.shopAmount, currencyCode: tx.shopCurrencyCode },
+        },
+        totalUnsettledSet: {
+          presentmentMoney: { amount: tx.presentmentAmount, currencyCode: tx.presentmentCurrencyCode },
+          shopMoney: { amount: tx.shopAmount, currencyCode: tx.shopCurrencyCode },
+        },
+      }));
       return {
         body: {
           data: {
@@ -757,9 +896,21 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
               tags: order.tags,
               displayFulfillmentStatus: order.displayFulfillmentStatus,
               displayFinancialStatus: order.displayFinancialStatus,
-              currentTotalPriceSet: { shopMoney: { amount: order.amount, currencyCode: order.currencyCode } },
+              currentTotalPriceSet: {
+                shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                presentmentMoney: { amount: presAmt, currencyCode: presCur },
+              },
+              totalPriceSet: {
+                shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                presentmentMoney: { amount: presAmt, currencyCode: presCur },
+              },
+              totalCapturableSet: {
+                presentmentMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? presAmt : '0.00', currencyCode: presCur },
+                shopMoney: { amount: order.displayFinancialStatus === 'AUTHORIZED' ? order.amount : '0.00', currencyCode: order.currencyCode },
+              },
               customer: { id: order.customerId },
               fulfillmentOrders: { nodes: order.fulfillmentOrders.map(fo => ({ id: fo.id, status: fo.status })) },
+              transactions: txs,
             },
           },
         },
@@ -1006,19 +1157,25 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     }
 
     if (query.includes('mutation OrderCapture')) {
-      const input = variables.input as { id: string; amount: string; currency?: string };
+      const input = variables.input as { id: string; parentTransactionId?: string; amount: string; currency?: string };
       const orderId = strip(input.id);
       const order = state.orders.get(orderId);
       if (!order) {
         return { body: { data: { orderCapture: { transaction: null, userErrors: [{ message: 'Order not found' }] } } } };
       }
       const txId = `cap_${orderId}`;
-      order.displayFinancialStatus = 'PAID';
+      const txStatus = order.captureStatus ?? 'SUCCESS';
+      if (txStatus === 'SUCCESS') {
+        order.displayFinancialStatus = 'PAID';
+      }
+      const resolvedCurrency = input.currency ?? order.presentmentCurrencyCode ?? order.currencyCode;
       state.capturedPayments.set(orderId, {
         orderId,
         transactionId: txId,
+        ...(input.parentTransactionId ? { parentTransactionId: input.parentTransactionId } : {}),
         amount: input.amount,
-        currency: input.currency ?? order.currencyCode,
+        currency: resolvedCurrency,
+        status: txStatus,
       });
       return {
         body: {
@@ -1026,11 +1183,11 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
             orderCapture: {
               transaction: {
                 id: `gid://shopify/OrderTransaction/${txId}`,
-                status: 'SUCCESS',
+                status: txStatus,
                 errorCode: null,
                 amountSet: {
-                  presentmentMoney: { amount: input.amount, currencyCode: input.currency ?? order.currencyCode },
-                  shopMoney: { amount: input.amount, currencyCode: input.currency ?? order.currencyCode },
+                  presentmentMoney: { amount: input.amount, currencyCode: resolvedCurrency },
+                  shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
                 },
               },
               userErrors: [],
@@ -1710,7 +1867,74 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   );
   assert.equal(capApproved.ok, true, JSON.stringify(capApproved));
   assert.equal(h.state.capturedPayments.get('5099')?.amount, '920.00');
+  assert.equal(h.state.capturedPayments.get('5099')?.currency, 'USD');
+  assert.equal(h.state.capturedPayments.get('5099')?.parentTransactionId, 'gid://shopify/OrderTransaction/auth_5099');
   assert.ok(h.state.orders.get('5099')!.tags.includes('payment-captured-approved'));
+
+  // P0-4 live E2E: multi-currency order (USD 610.00 shop / EUR 550.00 presentment + EUR auth) sends EUR 550.00 (NEVER USD 610.00)
+  const capEurApproved = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-risk-approval-capture.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_cap_eur',
+      verified: true,
+      payload: { id: 5098, admin_graphql_api_id: 'gid://shopify/Order/5098', risk_level: 'high' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(capEurApproved.ok, true, JSON.stringify(capEurApproved));
+  assert.deepEqual(h.state.capturedPayments.get('5098'), {
+    orderId: '5098',
+    transactionId: 'cap_5098',
+    parentTransactionId: 'gid://shopify/OrderTransaction/auth_5098_eur',
+    amount: '550.00',
+    currency: 'EUR',
+    status: 'SUCCESS',
+  });
+  assert.ok(h.state.orders.get('5098')!.tags.includes('payment-captured-approved'));
+  assert.equal(h.state.orders.get('5098')!.tags.includes('payment-capture-pending-reconciliation'), false);
+
+  // P0-3 live E2E: AWAITING_RESPONSE / PENDING capture (captured: false, pending: true) routes to tag_capture_pending and NEVER tag_captured
+  const capPendingRun = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-risk-approval-capture.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_cap_pending',
+      verified: true,
+      payload: { id: 5097, admin_graphql_api_id: 'gid://shopify/Order/5097', risk_level: 'high' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(capPendingRun.ok, true, JSON.stringify(capPendingRun));
+  assert.equal(h.state.capturedPayments.get('5097')?.amount, '550.00');
+  assert.equal(h.state.capturedPayments.get('5097')?.currency, 'EUR');
+  assert.ok(capPendingRun.executedNodes.includes('tag_capture_pending'));
+  assert.equal(capPendingRun.executedNodes.includes('tag_captured'), false);
+  assert.ok(h.state.orders.get('5097')!.tags.includes('payment-capture-pending-reconciliation'));
+  assert.equal(h.state.orders.get('5097')!.tags.includes('payment-captured-approved'), false);
+
+  // P0-4 live E2E: ambiguous multiple-authorization order (authorization_transaction_id: null) stops before approval without capturing
+  const capAmbiguousRun = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-risk-approval-capture.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_cap_ambiguous',
+      verified: true,
+      payload: { id: 5096, admin_graphql_api_id: 'gid://shopify/Order/5096', risk_level: 'high' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(capAmbiguousRun.ok, true, JSON.stringify(capAmbiguousRun));
+  assert.equal(capAmbiguousRun.executedNodes.includes('approve_capture'), false);
+  assert.equal(capAmbiguousRun.executedNodes.includes('capture_payment'), false);
+  assert.equal(capAmbiguousRun.executedNodes.at(-1), 'skip_manual_capture_review');
+  assert.equal(h.state.capturedPayments.has('5096'), false);
   assertWorkflowCoverage(3);
 });
 
@@ -2249,6 +2473,20 @@ test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — p
   );
   assert.equal(rcFlowDup.ok, true);
   assert.equal(h.state.resendEmails.length, 1);
+
+  // §5.1 live E2E: raw top-level Recharge webhook JSON body (without payload wrapper) routes cleanly
+  const rcFlowRaw = await executeStandaloneFlowAgainstMcp(
+    'shopify-recharge-failed-charge-recovery.flow.json',
+    h.mcp.url,
+    {
+      subscription_id: 'rc_sub_801',
+      charge_id: 'rc_chg_805_raw',
+      customer: { email: 'vip-repeat@merchant.test' },
+    },
+  );
+  assert.equal(rcFlowRaw.ok, true, JSON.stringify(rcFlowRaw));
+  assert.equal(h.state.klaviyoEvents.has('recharge-failed-charge:rc_chg_805_raw'), true);
+  assert.equal(h.state.resendEmails.length, 2);
   assertWorkflowCoverage(8);
 });
 
@@ -2454,6 +2692,19 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   assert.ok(h.state.orders.get('10001')!.tags.includes('loop-return-triage'));
   assert.equal(h.state.gorgiasTickets.length, 1);
 
+  // §5.1 live E2E: raw top-level Loop Returns JSON body (without payload wrapper) routes cleanly
+  const loopTriageRaw = await executeStandaloneFlowAgainstMcp(
+    'shopify-loop-return-triage.flow.json',
+    h.mcp.url,
+    {
+      id: 'lr_1001',
+      customer_email: 'raw-returner@merchant.test',
+    },
+  );
+  assert.equal(loopTriageRaw.ok, true, JSON.stringify(loopTriageRaw));
+  assert.equal(h.state.gorgiasTickets.length, 2);
+  assert.equal(h.state.gorgiasTickets[1]!.customerEmail, 'raw-returner@merchant.test');
+
   // Safety guard (P0-7): lr_no_order returns order_id: null -> stops cleanly WITHOUT tagging Shopify or opening ticket
   const tagsBeforeNull = h.shopify.requests.filter(r => r.operation === 'TagsAdd').length;
   const loopTriageNull = await executeStandaloneFlowAgainstMcp(
@@ -2467,7 +2718,7 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   assert.equal(loopTriageNull.ok, false);
   assert.match(loopTriageNull.stoppedMessage ?? '', /no linked Shopify order_id/);
   assert.equal(h.shopify.requests.filter(r => r.operation === 'TagsAdd').length, tagsBeforeNull);
-  assert.equal(h.state.gorgiasTickets.length, 1);
+  assert.equal(h.state.gorgiasTickets.length, 2);
   assertWorkflowCoverage(10);
 });
 

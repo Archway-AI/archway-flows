@@ -16,6 +16,15 @@ export interface SealCliResult {
   readonly secretCount: number;
 }
 
+export interface ParsedSealArgs {
+  readonly help: boolean;
+  readonly inPath?: string;
+  readonly outPath?: string;
+  readonly keyEnvName: string;
+  readonly kdf?: CredentialsKdf;
+  readonly verifyOnly: boolean;
+}
+
 const USAGE = [
   'Usage:',
   '  archway-commerce-mcp-seal --in <plaintext.json> --out <vault.enc.json> [--key-env COMMERCE_MCP_MASTER_KEY] [--kdf raw|scrypt]',
@@ -25,21 +34,21 @@ const USAGE = [
   'Pass --verify to verify an existing encrypted vault file without printing plaintext secrets.',
 ].join('\n');
 
-export function runSealCli(
-  argv: readonly string[],
-  env: NodeJS.ProcessEnv = process.env,
-): SealCliResult {
+export function parseSealArgs(argv: readonly string[]): ParsedSealArgs {
   let inPath: string | undefined;
   let outPath: string | undefined;
   let keyEnvName = 'COMMERCE_MCP_MASTER_KEY';
   let kdf: CredentialsKdf | undefined;
   let verifyOnly = false;
+  let help = false;
   const positional: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '-h' || arg === '--help') {
-      throw new Error(USAGE);
+    if (arg === '--') {
+      continue;
+    } else if (arg === '-h' || arg === '--help') {
+      help = true;
     } else if (arg === '--in' || arg === '-i') {
       inPath = argv[++i];
     } else if (arg === '--out' || arg === '-o') {
@@ -63,6 +72,25 @@ export function runSealCli(
 
   if (!inPath && positional[0]) inPath = positional[0];
   if (!outPath && positional[1]) outPath = positional[1];
+
+  return {
+    help,
+    ...(inPath !== undefined ? { inPath } : {}),
+    ...(outPath !== undefined ? { outPath } : {}),
+    keyEnvName,
+    ...(kdf !== undefined ? { kdf } : {}),
+    verifyOnly,
+  };
+}
+
+export function runSealCli(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): SealCliResult {
+  const { help, inPath, outPath, keyEnvName, kdf, verifyOnly } = parseSealArgs(argv);
+  if (help) {
+    throw new Error(USAGE);
+  }
 
   const masterKey = env[keyEnvName]?.trim();
   if (!masterKey) {
@@ -115,6 +143,11 @@ export function runSealCli(
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   try {
+    const parsed = parseSealArgs(process.argv.slice(2));
+    if (parsed.help) {
+      process.stdout.write(`${USAGE}\n`);
+      process.exit(0);
+    }
     const res = runSealCli(process.argv.slice(2), process.env);
     process.stdout.write(
       `${JSON.stringify({ ok: true, file: res.outPath, kdf: res.kdf, envKeys: res.envKeyCount, secrets: res.secretCount })}\n`,
