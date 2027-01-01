@@ -52,6 +52,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Root layout | `apps/studio/src/app/layout.tsx` |
 | Signed-in frame layout (reads the session) | `apps/studio/src/app/(studio)/layout.tsx` |
 | Public form and chat layout (no session, no Console call) | `apps/studio/src/app/(public)/layout.tsx` |
+| Public migration playground (`/playground`, zero-write evaluator API, samples, UI) | `apps/studio/src/app/(public)/playground/page.tsx`, `apps/studio/src/app/api/playground/evaluate/route.ts`, `apps/studio/src/lib/playground-engine.ts`, `apps/studio/src/lib/playground-samples.ts`, `apps/studio/src/components/MigrationPlayground.tsx`, `apps/studio/src/playground.css` |
 | List pages | `apps/studio/src/app/_components/{AutomationsPage,TemplatesPage,RunsPage,AppStepsPage}.tsx` |
 | New automation dialog (empty, template, import) | `apps/studio/src/app/_components/NewAutomationDialog.tsx`, `apps/studio/src/lib/new-automation.ts` |
 | Words for state and what starts an automation | `apps/studio/src/lib/automations.ts` |
@@ -260,6 +261,13 @@ A flow runs left to right or top to bottom. "Along" is the way it runs and "acro
 - Recorded non-dry-run runs with `has_simulated_steps: true` (or any loaded step with `simulated: true` / `_meta.simulated: true`) never display a green `Succeeded` or `Done` badge: the run header and Runs list row display an amber `Simulated (Demo mode — no live external write)` provenance indicator (`data-run-provenance="simulated"`), and each simulated step renders an amber `Simulated` badge (`data-provenance="simulated"`) explaining that the connector returned demo fixture data (`_meta.simulated: true`).
 - Recorded non-simulated external operation steps (`connect_tool`, `refresh_entity`, `http_request`, `approval`) that succeed with provider receipt identifiers in `output` (such as `order_id`, `order_number`, `hold_id`, `hold_ids`, `transaction_id`, `ticket_id`, `message_ts`, `workflow_version` / `flowVersionId`, or `receiptId`) render a compact **Operation Receipt** summary row inside step details showing provider mode (`Live`), version, and returned provider ID(s).
 - Place Filter beside search. Keep controls available during loading and on an empty result. Use a neutral action to open a destructive confirmation and focus Cancel first.
+
+## Public migration playground (`/playground`)
+
+- Lives under `apps/studio/src/app/(public)/playground/page.tsx` using the unauthenticated `(public)` layout and `PublicBrandHeader`, with zero Console session, zero database, zero Docker, and zero external network calls. `apps/studio/src/proxy.ts` excludes `/playground` so `?org_id=` never gates it.
+- Uses a responsive two-column layout built solely on Archway design tokens (`apps/studio/src/playground.css`, zero raw hex values): input controls on the left (four one-click sample pills, format selector, `.flow`/`.json` file drop zone, paste editor with live 512 KiB byte counter, optional custom Trigger JSON, `Ignore static pins` toggle, and `Translate & Simulate (0 external writes)`) and evaluation results on the right.
+- Ships four one-click realistic sample workflows (`apps/studio/src/lib/playground-samples.ts`): Shopify Flow VIP Order Tagging (checksum-prefixed `.flow` + lossless 64-bit order IDs), Shopify Flow High-Value Order Hold + 60m Wait (automatic post-wait `refresh_entity` insertion), Shopify Flow Payment Capture Approval Guard (durable `manualReviewRequired` activation blocker), and n8n Order Paid -> Code Transform -> Slack + Klaviyo (explicit `steps.<id>.output` context + bounded zero-network JS execution).
+- Always surfaces permanent honesty disclosures in the Migration Assessment banner and Simulation Trace (`0 external writes performed`, `Simulated decision path: Verified/Unverified`, `Live provider: Not verified`, plus per-step provenance badges `Executed`, `Simulated`, `Pinned`, `Suppressed`, and `Skipped`), fails closed on payloads above 512 KiB (HTTP 413) or raw secret literals without echoing secret values, reuses the Pre-Activation Checklist (`apps/studio/src/lib/merchant-config-checklist.ts`), and offers one-click `.flow.json` download and CLI `--dry-run --strict` command copy.
 
 ## Look at it
 
