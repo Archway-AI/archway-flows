@@ -4,7 +4,15 @@ This guide explains how to import Shopify Flow automations and map Shopify Flow 
 
 ## Automated import (CLI and Flows Studio)
 
-Export a workflow from Shopify Flow as a `.flow` or JSON file and convert it with the CLI or the Flows Studio importer.
+Want to see a Shopify Flow import and zero-write dry-run locally before touching Postgres, Temporal, or Docker? Run the 3-second zero-Docker demo from the repository root:
+
+```sh
+pnpm install && pnpm build && pnpm demo
+```
+
+The demo imports a real Shopify Flow export (and a sample n8n workflow), validates both with the TypeScript and Rust WASM kernels, verifies zero raw secrets, and runs a deterministic dry-run with zero external writes.
+
+To convert your own workflow, export it from Shopify Flow as a `.flow` or JSON file and convert it with the CLI or the Flows Studio importer:
 
 ```sh
 archway-flows import-shopify-flow order-tag.flow \
@@ -18,36 +26,40 @@ Pass `--json` instead of `--out` to inspect the converted definition and migrati
 
 The importer performs these checks before producing output:
 
-- Accepts plain JSON exports as well as Shopify `.flow` files carrying a hex checksum or 32-byte binary digest prefix.
-- Translates Shopify Liquid expressions into `$expr` expressions and maps Shopify triggers and actions onto hash-pinned Connect tools from the curated Top-25 connector pack.
+- Parses real Shopify checksummed `.flow` exports (`root.steps`, `config_field_values`, `shopify::admin::*`, with hex checksum or 32-byte binary digest prefixes) as well as plain JSON exports.
+- Compiles Shopify Liquid expressions, control tags (`if`, `unless`, `for`, `assign`, `capture`), and 47 Liquid filters (24 core plus 23 commerce, formatting, and collection filters) into `$expr` expressions or isolated QuickJS-NG `code` steps.
+- Converts Shopify `run_code` actions into isolated QuickJS-NG `code` steps and maps Shopify Admin GraphQL (`2026-10`) actions, triggers, and lookups onto hash-pinned MCP tools.
+- **Automatically inserts a post-wait `refresh_entity` step** (`shopify_get_order`, `shopify_get_customer`, `shopify_get_product`, `shopify_get_draft_order`, or `shopify_get_fulfillment_order`) whenever downstream conditions or actions read mutable fields after a `wait`.
 - Strips embedded credentials and fails closed if `scanRawSecrets` finds a raw secret in the output or report.
 - Validates the generated flow definition before writing `--out`.
 
-In Flows Studio, open the import dialog to upload a `.flow` export, review fallback steps and warnings, and verify connected accounts before publishing.
+In Flows Studio, open the import dialog to upload a `.flow` export, review auto-inserted refresh steps, fallback steps, and warnings, and verify connected accounts before publishing.
 
 ## Concept mapping
 
 | Shopify Flow | Archway Flows | Notes |
 | --- | --- | --- |
-| Trigger (for example Order created) | `trigger` (`connections_event` or `webhook`) | Event-driven through Archway Connections with consent gating and event-level `filter` AST, or direct signed Shopify webhooks |
+| Trigger (for example Order created) | `trigger` (`connections_event` or `webhook`) | Event-driven through Archway Connections with consent gating and event-level `filter` AST, or direct signed Shopify `2026-10` webhooks |
 | Condition (`If / Then / Otherwise`) | `branch` or `switch` | Deterministic workflow code with `any`, `all`, and `none` list quantifiers in Filter AST |
 | Wait (`Wait 48 hours`) | `wait` (`durationSec`) or `hold_until` | Backed by durable Temporal timers that survive deploys and restarts |
-| Stale entity data after Wait | `refresh_entity` or `query` | Re-fetches fresh state after a wait instead of reading stale trigger snapshots |
+| Stale entity data after Wait | Auto-inserted `refresh_entity` (`shopify_get_order`, etc.) or `query` | The `.flow` importer automatically inserts a `refresh_entity` step after `wait` when downstream steps read mutable fields instead of stale trigger snapshots |
+| Liquid templates & tags | `$expr` or QuickJS-NG `code` | Compiles Liquid control tags (`if`/`unless`/`for`/`assign`/`capture`) and 47 filters (24 core + 23 commerce/collection/formatting filters) deterministically |
 | For each (`For each line item`) | `for_each` | Runs a bounded sub-graph per item with deterministic ordering |
-| Get order or customer data | `query` (`sideEffects: "none"`) | Calls read-only Archway Connect MCP tools with pinned `schemaHash` |
-| Action (Add tag, Hold fulfillment, Send Slack) | `connect_tool` | Declares `sideEffects` (`idempotent` or `non_idempotent`) and `idempotencyKey` |
+| Get order or customer data (`shopify::admin::*`) | `query` (`sideEffects: "none"`) | Calls read-only MCP tools (`shopify_get_order`, `shopify_get_order_data`, etc.) against Shopify Admin GraphQL `2026-10` with pinned `schemaHash` |
+| Action (Add tag, Hold fulfillment, Send Admin API request, Send Slack) | `connect_tool` | Declares `sideEffects` (`idempotent` or `non_idempotent`) and `idempotencyKey`; runs against the bundled `packages/commerce-mcp` sidecar or Archway Connect (supports Admin GraphQL `2026-10`) |
 | Manual approval (not native in Shopify Flow) | `approval` + `connect_tool` | Pauses durably for an Action Ledger human approval and passes `warrant.actionId` as the idempotency key |
 | Send HTTP request | `http_request` | SSRF-hardened client with `$secretRef` headers and response size caps |
-| Run code (JavaScript) | `code` (inline JS/TS or WebAssembly) or `transform` | Inline JavaScript and TypeScript (`language: "javascript" | "js" | "typescript" | "ts"`, `code`, up to 512 KiB) run in the isolated `flows-js-runner` binary (QuickJS-NG + OXC) with zero network access. WebAssembly (`wasmBase64`) runs in `wasmi`. Pure field mapping uses `transform` in the Rust kernel. |
+| Run code (`run_code` JavaScript) | `code` (inline JS/TS or WebAssembly) or `transform` | Imported `run_code` actions convert directly into isolated QuickJS-NG `code` steps (`flows-js-runner`, QuickJS-NG + OXC, up to 512 KiB) with zero network access. WebAssembly (`wasmBase64`) runs in `wasmi`. Pure field mapping uses `transform` in the Rust kernel. |
 | Scheduled time trigger | `trigger` (`schedule`) | Backed by Temporal Schedules with overlap protection (`skip` by default) |
 
 ## Key behavioral differences
 
-1. **Explicit state refresh after waits.** In Shopify Flow, variables read after a long wait can reflect stale trigger snapshots unless you re-query. In Archway Flows, place a `refresh_entity` or `query` node immediately after `wait` and check the refreshed fields in a downstream `branch`.
-2. **Idempotency is checked at publish time.** Non-idempotent writes (`sideEffects: "non_idempotent"`) require an explicit `idempotencyKey`. Publish validation rejects flows that omit it so retries cannot double-charge or double-hold orders.
-3. **Consent withdrawal stops marketing automations automatically.** Set `"cancelOnWithdrawal": true` on marketing or outreach flows. If Archway Connections delivers a consent withdrawal for the run's `person_key`, Temporal cancels the workflow before the next side effect.
-4. **Zero-network `code` nodes.** Inline JavaScript and TypeScript `code` nodes run inside the process-isolated `flows-js-runner` binary (QuickJS-NG + OXC) with `env_clear()`, memory and interrupt limits, and no outbound network access. Place external API calls in `http_request` or `connect_tool` steps before or after the `code` step.
-5. **GitOps and versioned rollbacks.** Export and diff flows as `archway.flows.config.v1` JSON files with `archway-flows export`, `archway-flows plan`, and `archway-flows apply --live`, or edit visually in Flows Studio.
+1. **Automatic post-wait state refresh (`refresh_entity`).** In Shopify Flow, variables read after a long wait reflect stale trigger snapshots unless you manually re-query. When importing a `.flow` file, Archway Flows inspects downstream steps after each `wait` and **automatically inserts a `refresh_entity` step** (`shopify_get_order`, `shopify_get_customer`, `shopify_get_product`, `shopify_get_draft_order`, or `shopify_get_fulfillment_order`) when mutable fields are referenced, wiring downstream branches and actions to the live refreshed output.
+2. **Standalone self-hosting with the bundled `packages/commerce-mcp` sidecar.** You do not need an external SaaS control plane to self-host Shopify automations. The quickstart (`./deploy/single-host/up.sh`) ships the Apache-2.0 `packages/commerce-mcp` sidecar with 38 built-in tools—18 Shopify Admin GraphQL `2026-10` tools plus Slack, Stripe, Klaviyo, Gorgias, Zendesk, and Resend—alongside an OpenAPI pack runtime, while keeping all third-party credentials out of Flows Postgres (or pair with Archway Connect for multi-tenant OAuth custody).
+3. **Idempotency is checked at publish time.** Non-idempotent writes (`sideEffects: "non_idempotent"`) require an explicit `idempotencyKey`. Publish validation rejects flows that omit it so retries cannot double-charge or double-hold orders.
+4. **Consent withdrawal stops marketing automations automatically.** Set `"cancelOnWithdrawal": true` on marketing or outreach flows. If Archway Connections delivers a consent withdrawal for the run's `person_key`, Temporal cancels the workflow before the next side effect.
+5. **Zero-network `code` nodes (including imported `run_code` and complex Liquid).** Inline JavaScript and TypeScript `code` nodes—whether authored directly, converted from Shopify `run_code`, or compiled from Liquid control tags (`if`/`unless`/`for`/`assign`/`capture`) and filters—run inside the process-isolated `flows-js-runner` binary (QuickJS-NG + OXC) with `env_clear()`, memory and interrupt limits, and no outbound network access. Place external API calls in `http_request` or `connect_tool` steps before or after the `code` step.
+6. **GitOps and versioned rollbacks.** Export and diff flows as `archway.flows.config.v1` JSON files with `archway-flows export`, `archway-flows plan`, and `archway-flows apply --live`, or edit visually in Flows Studio.
 
 ## Concrete example: unfulfilled order follow-up
 
