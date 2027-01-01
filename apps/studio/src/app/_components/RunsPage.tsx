@@ -4,6 +4,7 @@ import { startsWhen } from '../../lib/automations';
 import { recordedOrder } from '../../lib/display-values';
 import { Badge, Disclosure, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
 import { InlineApprovalControls, describeApprovalError } from '../../components/InlineApprovalControls';
+import { ReconciliationQueueBanner } from '../../components/ReconciliationQueueBanner';
 import { ReplayDialog, useReplayVersion } from '../../components/ReplayDialog';
 import { Clock, Search, Check, TriangleAlert, ExternalLink } from 'lucide-react';
 import Link from 'next/link';
@@ -15,6 +16,7 @@ import { buildActionLedgerUrl, FlowsApiError, ReplayConflictError } from '../../
 import { StepIcon, classifyFlowStep } from '../../components/FlowNodeCard';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
+import { buildReconciliationQueue, type ReconciliationCategory } from '../../lib/reconciliation-queue';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { classifyDryRunStepProvenance } from '../../lib/test-results';
@@ -88,6 +90,11 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
   const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
+  const [queueCategory, setQueueCategory] = useState<ReconciliationCategory | null>(null);
+  const [loadedStepsByRunId, setLoadedStepsByRunId] = useState<ReadonlyMap<string, readonly StudioRunStep[]>>(() => new Map());
+  const handleRunStepsLoaded = useCallback((runId: string, loadedSteps: readonly StudioRunStep[]) => {
+    setLoadedStepsByRunId(prev => (prev.get(runId) === loadedSteps ? prev : new Map(prev).set(runId, loadedSteps)));
+  }, []);
   const opener = useRef<HTMLElement>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
   function ask(next: Again | undefined) {
@@ -139,18 +146,49 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const opened = linked.state === 'ready' && linked.data?.id === wanted ? linked.data : undefined;
   const { rows: loaded, said, count, none } = readRuns(list, flow, filter, opened);
   const query = search.get('q') ?? '';
-  const shown = loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
-    run.trigger && startsWhen(run.trigger).words,
-    automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
-  ].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const matchedBySearch = useMemo(
+    () =>
+      loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
+        run.trigger && startsWhen(run.trigger).words,
+        automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
+      ].join(' ').toLowerCase().includes(query.trim().toLowerCase())),
+    [loaded, wanted, automations, query],
+  );
   const openId = chosen ?? opened?.id ?? wanted;
   const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
-  const titles = new Map(automations.state === 'ready' ? automations.data.map(item => [item.slug, item.title]) : []);
-  for (const run of [...(list?.newest ?? []), ...(shown ?? [])]) {
-    if (run.flowSlug && !titles.has(run.flowSlug)) titles.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
-  }
-  if (flow && !titles.has(flow)) titles.set(flow, readableName(flow));
+  const titles = useMemo(() => {
+    const map = new Map(automations.state === 'ready' ? automations.data.map(item => [item.slug, item.title]) : []);
+    for (const run of [...(list?.newest ?? []), ...(matchedBySearch ?? [])]) {
+      if (run.flowSlug && !map.has(run.flowSlug)) map.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
+    }
+    if (flow && !map.has(flow)) map.set(flow, readableName(flow));
+    return map;
+  }, [automations, list, matchedBySearch, flow]);
+
+  const reconciliationQueue = useMemo(
+    () =>
+      buildReconciliationQueue({
+        runs: matchedBySearch ?? [],
+        stepsByRunId: loadedStepsByRunId,
+        flowTitles: titles,
+      }),
+    [matchedBySearch, loadedStepsByRunId, titles],
+  );
+  const activeQueueCategory =
+    queueCategory && reconciliationQueue.counts[queueCategory] > 0 ? queueCategory : null;
+  const activeQueueRunIds = useMemo(() => {
+    if (!activeQueueCategory) return null;
+    const summary = reconciliationQueue.byCategory.find(entry => entry.category === activeQueueCategory);
+    return new Set(summary?.runIds ?? []);
+  }, [activeQueueCategory, reconciliationQueue]);
+  const shown = useMemo(
+    () =>
+      activeQueueRunIds && matchedBySearch
+        ? matchedBySearch.filter(run => activeQueueRunIds.has(run.id))
+        : matchedBySearch,
+    [activeQueueRunIds, matchedBySearch],
+  );
 
   const counted = (value: string) => {
     const number = count(value);
@@ -217,6 +255,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         dataSource={dataSource}
         actionLedgerUrl={actionLedgerUrl}
         mayRunAgain={mayRunAgain}
+        onStepsLoaded={handleRunStepsLoaded}
         onApprovalDecided={decision => {
           setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
           retry();
@@ -267,6 +306,20 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         </> : notice || (missingRun ? 'The run in the link could not be opened.' : '')}
       </p>
 
+      {resource.state !== 'error' && (
+        <ReconciliationQueueBanner
+          queue={reconciliationQueue}
+          activeCategory={activeQueueCategory}
+          onSelectCategory={setQueueCategory}
+          onInspectItem={item => setChosen(item.runId)}
+          buildInspectHref={item =>
+            item.flowSlug
+              ? `/flows/${encodeURIComponent(item.flowSlug)}?tab=runs&run=${encodeURIComponent(item.runId)}${item.focusStepId ? `&node=${encodeURIComponent(item.focusStepId)}` : ''}`
+              : null
+          }
+        />
+      )}
+
       {featured && resource.state !== 'error' && <ul className="runs-featured">{renderRun(featured)}</ul>}
       {(!featured || remaining.length > 0) && (shown || resource.state !== 'ready') && (
         <div className="runs-table">
@@ -293,12 +346,12 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
             </ul>
           ) : (
             <EmptyState icon={<Search />} title="No runs match these filters" description="Try another word or clear the filters.">
-              <Button variant="primary" onClick={() => setParam({ flow: '', status: '', run: '', q: '' })}>
+              <Button variant="primary" onClick={() => { setQueueCategory(null); setParam({ flow: '', status: '', run: '', q: '' }); }}>
                 Clear filters
               </Button>
             </EmptyState>
           )}
-          {shown && !nothingYet && <p className="studio-table-foot" role="status">{query ? `${shown.length} matches in ${said}` : said}</p>}
+          {shown && !nothingYet && <p className="studio-table-foot" role="status">{query || activeQueueCategory ? `${shown.length} matches in ${said}` : said}</p>}
         </div>
       )}
 
@@ -486,6 +539,7 @@ function RunDetail({
   dataSource,
   actionLedgerUrl,
   mayRunAgain,
+  onStepsLoaded,
   onApprovalDecided,
   onRunAgain,
 }: {
@@ -494,6 +548,7 @@ function RunDetail({
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
   showSubject: (order?: string) => void;
+  onStepsLoaded?: (runId: string, steps: readonly StudioRunStep[]) => void;
   onApprovalDecided?: (decision: 'approved' | 'declined') => void;
   onRunAgain: (nodeId: string, from: HTMLElement, snapshot: Again['snapshot']) => void;
 }) {
@@ -503,8 +558,9 @@ function RunDetail({
   const [resource, retry] = useResource(useCallback(() => dataSource.getRunSteps(run.id), [dataSource, run.id]));
   useEffect(() => {
     showSubject(resource.state === 'ready' ? recordedOrder(resource.data) : undefined);
+    if (resource.state === 'ready') onStepsLoaded?.(run.id, resource.data);
     return () => showSubject(undefined);
-  }, [resource, showSubject]);
+  }, [resource, showSubject, onStepsLoaded, run.id]);
   const state = runState(run);
   const openFlow = run.flowSlug && <Link className={resource.state !== 'error' && state.filter === 'failed' ? "runs-flow-link" : "studio-button runs-action"} href={`/flows/${encodeURIComponent(run.flowSlug)}`}>Open automation</Link>;
 
