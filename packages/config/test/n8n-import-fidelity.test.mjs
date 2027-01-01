@@ -1690,3 +1690,296 @@ test('N8nImportReport exposes structured migrationAssessment across ready, needs
     ],
   );
 });
+
+test('P0.2: Astra Shopify orders/paid -> Get all paid orders (returnAll: true, financialStatus: paid) -> Slack {{ $json.name }} preserves topic/filters and flags dropped params + cardinality mismatch', async () => {
+  const hash = `sha256:${'f'.repeat(64)}`;
+  const descriptors = [
+    {
+      name: 'shopify_list_orders',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cursor: { type: 'string' },
+          limit: { type: 'integer', minimum: 1 },
+          status: { type: 'string' },
+          financial_status: { type: 'string' },
+          fulfillment_status: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'slack_post_message',
+      schemaHash: hash,
+      sideEffects: 'non_idempotent',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1 },
+          thread_ts: { type: 'string' },
+        },
+        required: ['channel', 'text'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const astraWorkflow = {
+    name: 'Astra Paid Orders Digest',
+    nodes: [
+      {
+        name: 'Shopify Trigger',
+        type: 'n8n-nodes-base.shopifyTrigger',
+        parameters: { topic: 'orders/paid' },
+        credentials: { shopifyApi: { id: '1', name: 'Store' } },
+      },
+      {
+        name: 'Get all paid Shopify orders',
+        type: 'n8n-nodes-base.shopify',
+        parameters: {
+          resource: 'order',
+          operation: 'getAll',
+          returnAll: true,
+          options: { financialStatus: 'paid' },
+        },
+        credentials: { shopifyApi: { id: '1', name: 'Store' } },
+      },
+      {
+        name: 'Slack Post Message',
+        type: 'n8n-nodes-base.slack',
+        parameters: {
+          resource: 'message',
+          operation: 'post',
+          channel: '#orders',
+          text: '=Paid order {{ $json.name }}',
+        },
+        credentials: { slackApi: { id: '2', name: 'Ops Slack' } },
+      },
+    ],
+    connections: {
+      'Shopify Trigger': main(['Get all paid Shopify orders']),
+      'Get all paid Shopify orders': main(['Slack Post Message']),
+    },
+  };
+
+  const imported = importN8nWorkflow(astraWorkflow, { toolDescriptors: descriptors });
+  await assertStrictAndWasmParity(imported);
+
+  // 1. Trigger preserves provider: 'shopify' and eventTypes: ['orders/paid']
+  assert.equal(imported.definition.trigger.type, 'webhook');
+  assert.equal(imported.definition.trigger.provider, 'shopify');
+  assert.deepEqual(imported.definition.trigger.eventTypes, ['orders/paid']);
+
+  // 2. Lookup preserves financialStatus: 'paid' as financial_status: 'paid'
+  const lookupNode = imported.definition.nodes.find(n => n.tool === 'shopify_list_orders');
+  assert.ok(lookupNode, 'expected shopify_list_orders node');
+  assert.equal(lookupNode.args.financial_status, 'paid');
+  assert.equal(lookupNode.manualReviewRequired, true);
+
+  const slackNode = imported.definition.nodes.find(n => n.tool === 'slack_post_message');
+  assert.ok(slackNode, 'expected slack_post_message node');
+  assert.equal(slackNode.manualReviewRequired, true);
+
+  // 3. Explicit N8N_PARAMETER_DROPPED + N8N_COLLECTION_CARDINALITY_MISMATCH warnings, never 'complete' / 'ready'
+  const droppedWarn = imported.report.warnings.find(w => w.code === 'N8N_PARAMETER_DROPPED' && w.nodeId === lookupNode.id);
+  assert.ok(droppedWarn, JSON.stringify(imported.report.warnings));
+  assert.match(droppedWarn.message, /returnAll/);
+
+  const cardWarn = imported.report.warnings.find(
+    w => w.code === 'N8N_COLLECTION_CARDINALITY_MISMATCH' && w.nodeId === slackNode.id,
+  );
+  assert.ok(cardWarn, JSON.stringify(imported.report.warnings));
+  assert.match(cardWarn.message, /name/);
+
+  assert.ok(imported.report.manualReviewNodeIds.includes(lookupNode.id));
+  assert.ok(imported.report.manualReviewNodeIds.includes(slackNode.id));
+  assert.equal(imported.report.migrationStatus, 'partial');
+  assert.equal(imported.report.migrationAssessment.status, 'needs_review');
+  assert.equal(imported.report.migrationAssessment.activationBlocked, true);
+
+  // Also without descriptors: never claims complete/ready and still warns on dropped params & cardinality mismatch
+  const withoutDesc = importN8nWorkflow(astraWorkflow);
+  await assertStrictAndWasmParity(withoutDesc);
+  assert.deepEqual(withoutDesc.definition.trigger.eventTypes, ['orders/paid']);
+  assert.ok(withoutDesc.report.warnings.some(w => w.code === 'N8N_PARAMETER_DROPPED'));
+  assert.ok(withoutDesc.report.warnings.some(w => w.code === 'N8N_COLLECTION_CARDINALITY_MISMATCH'));
+  assert.equal(withoutDesc.report.migrationStatus, 'partial');
+  assert.equal(withoutDesc.report.migrationAssessment.status, 'needs_review');
+});
+
+test('P0.2: Shopify trigger topic normalization, unresolved topic flagging, dropped options.* params, and clean filtered Split Out path', async () => {
+  const hash = `sha256:${'9'.repeat(64)}`;
+  const descriptors = [
+    { name: 'shopify_list_orders', schemaHash: hash, sideEffects: 'none' },
+    { name: 'shopify_list_products', schemaHash: hash, sideEffects: 'none' },
+    { name: 'slack_post_message', schemaHash: hash, sideEffects: 'non_idempotent' },
+  ];
+
+  // 1. Static Shopify trigger topics normalize cleanly (string, array, GraphQL enum)
+  for (const [rawTopic, expected] of [
+    ['orders/create', ['orders/create']],
+    ['ORDERS_PAID', ['orders/paid']],
+    [['orders/paid', 'orders/cancelled', 'customers/create'], ['orders/paid', 'orders/cancelled', 'customers/create']],
+  ]) {
+    const res = importN8nWorkflow({
+      name: 'Shopify Topic Check',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: rawTopic } },
+        noop('Done'),
+      ],
+      connections: { 'Shopify Trigger': main(['Done']) },
+    });
+    await assertStrictAndWasmParity(res);
+    assert.equal(res.definition.trigger.provider, 'shopify');
+    assert.deepEqual(res.definition.trigger.eventTypes, expected);
+    assert.equal(res.report.warnings.some(w => w.code === 'N8N_TRIGGER_TOPIC_UNRESOLVED'), false);
+    assert.equal(res.report.migrationStatus, 'complete');
+    assert.equal(res.report.migrationAssessment.status, 'ready');
+  }
+
+  // 2. Missing, empty, or expression Shopify trigger topic flags 'trigger' in manualReviewNodeIds + N8N_TRIGGER_TOPIC_UNRESOLVED
+  for (const [label, params] of [
+    ['missing', {}],
+    ['empty', { topic: '   ' }],
+    ['expression', { topic: '={{ $env.SHOPIFY_TOPIC }}' }],
+  ]) {
+    const res = importN8nWorkflow({
+      name: `Unresolved Topic ${label}`,
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: params },
+        noop('Done'),
+      ],
+      connections: { 'Shopify Trigger': main(['Done']) },
+    });
+    await assertStrictAndWasmParity(res);
+    assert.equal(res.definition.trigger.provider, 'shopify');
+    assert.equal(res.definition.trigger.eventTypes, undefined, label);
+    assert.ok(res.report.warnings.some(w => w.code === 'N8N_TRIGGER_TOPIC_UNRESOLVED'), label);
+    assert.ok(res.report.manualReviewNodeIds.includes('trigger'), label);
+    assert.equal(res.report.migrationStatus, 'partial', label);
+    assert.equal(res.report.migrationAssessment.status, 'needs_review', label);
+    assert.equal(res.report.migrationAssessment.activationBlocked, true, label);
+    assert.equal(res.report.migrationAssessment.stepDiffs[0].status, 'manual_review', label);
+  }
+
+  // 3. Unrecognized Shopify options.* keys (processedAtMin, sinceId, attributionAppId) and multi-page limit > 250 are flagged explicitly
+  const droppedOptsRes = importN8nWorkflow(
+    {
+      name: 'Shopify Options Dropped',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/updated' } },
+        {
+          name: 'List Orders',
+          type: 'n8n-nodes-base.shopify',
+          parameters: {
+            resource: 'order',
+            operation: 'getAll',
+            limit: 500,
+            options: {
+              financialStatus: 'paid',
+              fulfillmentStatus: 'unfulfilled',
+              status: 'open',
+              processedAtMin: '2026-01-01T00:00:00Z',
+              sinceId: '987654',
+              attributionAppId: '42',
+            },
+          },
+        },
+        {
+          name: 'List Products',
+          type: 'n8n-nodes-base.shopify',
+          parameters: {
+            resource: 'product',
+            operation: 'getAll',
+            returnAll: true,
+            options: { status: 'active', vendor: 'Archway' },
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['List Orders']),
+        'List Orders': main(['List Products']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+  await assertStrictAndWasmParity(droppedOptsRes);
+  const ordersNode = droppedOptsRes.definition.nodes.find(n => n.id === 'list_orders');
+  assert.deepEqual(ordersNode.args, {
+    limit: 500,
+    status: 'open',
+    financial_status: 'paid',
+    fulfillment_status: 'unfulfilled',
+  });
+  const ordersDropWarn = droppedOptsRes.report.warnings.find(w => w.code === 'N8N_PARAMETER_DROPPED' && w.nodeId === 'list_orders');
+  assert.ok(ordersDropWarn);
+  for (const droppedKey of ['options.processedAtMin', 'options.sinceId', 'options.attributionAppId', 'limit']) {
+    assert.ok(ordersDropWarn.message.includes(droppedKey), `expected ${droppedKey} in ${ordersDropWarn.message}`);
+  }
+  const productsNode = droppedOptsRes.definition.nodes.find(n => n.id === 'list_products');
+  assert.deepEqual(productsNode.args, { status: 'active' });
+  const productsDropWarn = droppedOptsRes.report.warnings.find(w => w.code === 'N8N_PARAMETER_DROPPED' && w.nodeId === 'list_products');
+  assert.ok(productsDropWarn);
+  assert.ok(productsDropWarn.message.includes('returnAll'));
+  assert.ok(productsDropWarn.message.includes('options.vendor'));
+  assert.equal(droppedOptsRes.report.migrationStatus, 'partial');
+  assert.equal(droppedOptsRes.report.migrationAssessment.status, 'needs_review');
+
+  // 4. Clean single-page filtered lookup + Split Out over 'orders' -> Slack auto-loops with ZERO dropped params and ZERO cardinality warnings
+  const cleanRes = importN8nWorkflow(
+    {
+      name: 'Shopify Clean Looped Orders',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get Paid Orders',
+          type: 'n8n-nodes-base.shopify',
+          parameters: {
+            resource: 'order',
+            operation: 'getAll',
+            returnAll: false,
+            limit: 25,
+            options: { financialStatus: 'paid', fulfillmentStatus: 'unfulfilled', status: 'open' },
+          },
+        },
+        {
+          name: 'Split Orders',
+          type: 'n8n-nodes-base.splitOut',
+          parameters: { fieldToSplitOut: 'orders' },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#orders',
+            text: '=Order {{ $json.order_number }}',
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['Get Paid Orders']),
+        'Get Paid Orders': main(['Split Orders']),
+        'Split Orders': main(['Notify Slack']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+  await assertStrictAndWasmParity(cleanRes);
+  assert.deepEqual(cleanRes.definition.trigger.eventTypes, ['orders/paid']);
+  assert.deepEqual(cleanRes.definition.nodes.find(n => n.id === 'get_paid_orders').args, {
+    limit: 25,
+    status: 'open',
+    financial_status: 'paid',
+    fulfillment_status: 'unfulfilled',
+  });
+  assert.equal(cleanRes.report.warnings.some(w => w.code === 'N8N_PARAMETER_DROPPED'), false);
+  assert.equal(cleanRes.report.warnings.some(w => w.code === 'N8N_COLLECTION_CARDINALITY_MISMATCH'), false);
+  assert.equal(cleanRes.report.migrationStatus, 'complete');
+  assert.equal(cleanRes.report.migrationAssessment.status, 'ready');
+  assert.deepEqual(cleanRes.report.manualReviewNodeIds, []);
+});

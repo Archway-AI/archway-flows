@@ -133,8 +133,8 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       kind: 'query',
       sideEffects: 'none',
       defaultRisk: 'low',
-      inputSchema: obj({ cursor: str(256), limit: int(1), status: str(32) }, []),
-      outputSchema: obj({ orders: arr(obj({ order_id: str(64), order_number: str(64), total_cents: int(0), fulfillment_status: str(32) }, ['order_id', 'total_cents'])), next_cursor: str(256) }, ['orders']),
+      inputSchema: obj({ cursor: str(256), limit: int(1), status: str(32), financial_status: str(32), fulfillment_status: str(32) }, []),
+      outputSchema: obj({ orders: arr(obj({ order_id: str(64), order_number: str(64), total_cents: int(0), financial_status: str(32), fulfillment_status: str(32) }, ['order_id', 'total_cents'])), next_cursor: str(256) }, ['orders']),
     },
     {
       name: 'shopify_add_order_tag',

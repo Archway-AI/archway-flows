@@ -2232,7 +2232,222 @@ function planHttpPagination(params: RecordValue): PlannedHttpPagination {
 
 interface SaasOperationSpec {
   readonly tool: string;
+  readonly alternateTools?: readonly string[];
+  readonly returnsCollection?: boolean;
+  readonly collectionField?: string;
+  readonly maxSinglePageLimit?: number;
+  readonly consumedParams?: readonly string[];
+  readonly consumedNestedParams?: Readonly<Record<string, readonly string[]>>;
   readonly extractArgs: (params: RecordValue) => RecordValue;
+}
+
+const SAAS_STRUCTURAL_PARAMS = new Set(['resource', 'operation', 'authentication', 'notice']);
+const SAAS_NESTED_PARAM_CONTAINERS = new Set(['options', 'additionalFields', 'updateFields', 'otherOptions', 'filters']);
+
+function isMeaningfulSaasParamValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === '' || value === false) return false;
+  if (Array.isArray(value)) return value.some(isMeaningfulSaasParamValue);
+  if (isRecord(value)) {
+    return Object.values(value).some(isMeaningfulSaasParamValue);
+  }
+  return true;
+}
+
+function detectDroppedSaasParameters(spec: SaasOperationSpec, params: RecordValue): string[] {
+  const dropped: string[] = [];
+  const consumedTop = new Set(spec.consumedParams ?? []);
+  const consumedNested = spec.consumedNestedParams ?? {};
+
+  for (const [key, val] of Object.entries(params)) {
+    if (FORBIDDEN_KEYS.has(key) || SAAS_STRUCTURAL_PARAMS.has(key)) continue;
+    if (SAAS_NESTED_PARAM_CONTAINERS.has(key) && isRecord(val)) {
+      const allowedSub = new Set(own(consumedNested, key) ?? []);
+      for (const [subKey, subVal] of Object.entries(val)) {
+        if (FORBIDDEN_KEYS.has(subKey)) continue;
+        if (allowedSub.has(subKey)) continue;
+        if (isMeaningfulSaasParamValue(subVal)) {
+          dropped.push(`${key}.${subKey}`);
+        }
+      }
+      continue;
+    }
+    if (consumedTop.has(key)) continue;
+    if (isMeaningfulSaasParamValue(val)) {
+      dropped.push(key);
+    }
+  }
+
+  if (spec.maxSinglePageLimit !== undefined) {
+    const rawLimit = params.limit ?? (isRecord(params.options) ? params.options.limit : undefined);
+    if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > spec.maxSinglePageLimit) {
+      dropped.push(`limit (${rawLimit} exceeds single-page max ${spec.maxSinglePageLimit})`);
+    }
+  }
+
+  return dropped;
+}
+
+const SHOPIFY_TOPIC_ENUM_ALIASES: Readonly<Record<string, string>> = {
+  orders_paid: 'orders/paid',
+  orders_create: 'orders/create',
+  orders_created: 'orders/create',
+  orders_cancelled: 'orders/cancelled',
+  orders_canceled: 'orders/cancelled',
+  orders_updated: 'orders/updated',
+  orders_update: 'orders/updated',
+  orders_fulfilled: 'orders/fulfilled',
+  orders_partially_fulfilled: 'orders/partially_fulfilled',
+  orders_delete: 'orders/delete',
+  orders_edited: 'orders/edited',
+  customers_create: 'customers/create',
+  customers_update: 'customers/update',
+  customers_delete: 'customers/delete',
+  customers_enable: 'customers/enable',
+  customers_disable: 'customers/disable',
+  products_create: 'products/create',
+  products_update: 'products/update',
+  products_delete: 'products/delete',
+  refunds_create: 'refunds/create',
+  checkouts_create: 'checkouts/create',
+  checkouts_update: 'checkouts/update',
+  checkouts_delete: 'checkouts/delete',
+  fulfillments_create: 'fulfillments/create',
+  fulfillments_update: 'fulfillments/update',
+  inventory_levels_update: 'inventory_levels/update',
+  inventory_items_create: 'inventory_items/create',
+  inventory_items_update: 'inventory_items/update',
+  app_uninstalled: 'app/uninstalled',
+};
+
+const WEBHOOK_EVENT_TYPE_RE = /^[A-Za-z0-9._:/-]+$/;
+
+function resolveShopifyTriggerEventTypes(params: RecordValue): {
+  readonly eventTypes: string[];
+  readonly unresolvedReason?: string;
+} {
+  const rawTopic = params.topic !== undefined ? params.topic : params.topics;
+  if (rawTopic === undefined || rawTopic === null) {
+    return { eventTypes: [], unresolvedReason: 'missing Shopify trigger topic parameter' };
+  }
+  const entries = Array.isArray(rawTopic) ? rawTopic : [rawTopic];
+  if (entries.length === 0) {
+    return { eventTypes: [], unresolvedReason: 'empty Shopify trigger topic list' };
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  let unresolvedReason: string | undefined;
+  for (const entry of entries) {
+    if (typeof entry !== 'string') {
+      unresolvedReason ??= 'Shopify trigger topic is not a static string';
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      unresolvedReason ??= 'Shopify trigger topic is empty';
+      continue;
+    }
+    if (trimmed.startsWith('=') || trimmed.includes('{{') || trimmed.includes('}}')) {
+      unresolvedReason ??= `Shopify trigger topic "${safeLabel(trimmed)}" is a dynamic expression that cannot be resolved statically`;
+      continue;
+    }
+    if (contentHoldsRawSecret(trimmed)) {
+      unresolvedReason ??= 'Shopify trigger topic contained sensitive content and was stripped';
+      continue;
+    }
+    const lower = trimmed.toLowerCase();
+    const normalized = own(SHOPIFY_TOPIC_ENUM_ALIASES, lower) ?? lower;
+    if (normalized.length > 128 || !WEBHOOK_EVENT_TYPE_RE.test(normalized)) {
+      unresolvedReason ??= `Shopify trigger topic "${safeLabel(trimmed)}" is not a valid webhook event type`;
+      continue;
+    }
+    if (!seen.has(normalized) && resolved.length < 50) {
+      seen.add(normalized);
+      resolved.push(normalized);
+    }
+  }
+  if (resolved.length === 0 && !unresolvedReason) {
+    unresolvedReason = 'Shopify trigger topic could not be resolved statically';
+  }
+  return { eventTypes: resolved, ...(unresolvedReason ? { unresolvedReason } : {}) };
+}
+
+const COLLECTION_ENVELOPE_FIELDS = new Set([
+  'orders', 'products', 'messages', 'items', 'data', 'results', 'records', 'values', 'rows', 'entries', 'list',
+  'next_cursor', 'nextCursor', 'cursor', 'count', 'total', 'has_more', 'hasMore', 'length', 'pageInfo', 'page_info',
+]);
+
+function collectStepOutputFieldAccesses(value: unknown, targetStepId: string, out = new Set<string>(), depth = 0): Set<string> {
+  if (depth > 24 || value === null || value === undefined) return out;
+  const escapedId = targetStepId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const dotRe = new RegExp(`\\bsteps\\.${escapedId}\\.output\\.([A-Za-z_][A-Za-z0-9_-]*)`, 'g');
+  const bracketRe = new RegExp(`\\bsteps\\.${escapedId}\\.output\\[['"]([A-Za-z_][A-Za-z0-9_-]*)['"]\\]`, 'g');
+  const scanStr = (text: string) => {
+    let m: RegExpExecArray | null;
+    dotRe.lastIndex = 0;
+    while ((m = dotRe.exec(text)) !== null) {
+      if (m[1]) out.add(m[1]);
+    }
+    bracketRe.lastIndex = 0;
+    while ((m = bracketRe.exec(text)) !== null) {
+      if (m[1]) out.add(m[1]);
+    }
+  };
+  if (typeof value === 'string') {
+    scanStr(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStepOutputFieldAccesses(item, targetStepId, out, depth + 1);
+    return out;
+  }
+  if (isRecord(value)) {
+    for (const child of Object.values(value)) {
+      collectStepOutputFieldAccesses(child, targetStepId, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+function collectRawN8nJsonFieldAccesses(
+  value: unknown,
+  collectionSourceName: string,
+  includeDirectJson: boolean,
+  out = new Set<string>(),
+  depth = 0,
+): Set<string> {
+  if (depth > 24 || value === null || value === undefined) return out;
+  const escapedName = collectionSourceName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const namedDotRe = new RegExp(`\\$\\(\\s*['"]${escapedName}['"]\\s*\\)\\.(?:item|first\\(\\))\\.json\\.([A-Za-z_][A-Za-z0-9_-]*)`, 'g');
+  const namedBracketRe = new RegExp(`\\$\\(\\s*['"]${escapedName}['"]\\s*\\)\\.(?:item|first\\(\\))\\.json\\[['"]([A-Za-z_][A-Za-z0-9_-]*)['"]\\]`, 'g');
+  const directDotRe = /\$json\.([A-Za-z_][A-Za-z0-9_-]*)/g;
+  const directBracketRe = /\$json\[['"]([A-Za-z_][A-Za-z0-9_-]*)['"]\]/g;
+  const scanStr = (text: string) => {
+    let m: RegExpExecArray | null;
+    namedDotRe.lastIndex = 0;
+    while ((m = namedDotRe.exec(text)) !== null) if (m[1]) out.add(m[1]);
+    namedBracketRe.lastIndex = 0;
+    while ((m = namedBracketRe.exec(text)) !== null) if (m[1]) out.add(m[1]);
+    if (includeDirectJson) {
+      directDotRe.lastIndex = 0;
+      while ((m = directDotRe.exec(text)) !== null) if (m[1]) out.add(m[1]);
+      directBracketRe.lastIndex = 0;
+      while ((m = directBracketRe.exec(text)) !== null) if (m[1]) out.add(m[1]);
+    }
+  };
+  if (typeof value === 'string') {
+    scanStr(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectRawN8nJsonFieldAccesses(item, collectionSourceName, includeDirectJson, out, depth + 1);
+    return out;
+  }
+  if (isRecord(value)) {
+    for (const child of Object.values(value)) {
+      collectRawN8nJsonFieldAccesses(child, collectionSourceName, includeDirectJson, out, depth + 1);
+    }
+  }
+  return out;
 }
 
 const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; readonly operations: Readonly<Record<string, SaasOperationSpec>> }>> = {
@@ -2241,6 +2456,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'order/get': {
         tool: 'shopify_get_order',
+        consumedParams: ['orderId', 'order_id'],
         extractArgs: p => {
           const orderId = unwrapResourceLocator(p.orderId ?? p.order_id);
           return { ...(orderId !== undefined ? { order_id: orderId } : {}) };
@@ -2248,19 +2464,34 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'order/getAll': {
         tool: 'shopify_list_orders',
+        alternateTools: ['shopify_get_order_data'],
+        returnsCollection: true,
+        collectionField: 'orders',
+        maxSinglePageLimit: 250,
+        consumedParams: ['cursor', 'limit', 'status', 'financialStatus', 'financial_status', 'fulfillmentStatus', 'fulfillment_status'],
+        consumedNestedParams: {
+          options: ['cursor', 'limit', 'status', 'financialStatus', 'financial_status', 'fulfillmentStatus', 'fulfillment_status'],
+        },
         extractArgs: p => {
           const opts = isRecord(p.options) ? p.options : {};
           const cursor = p.cursor ?? opts.cursor;
+          const limit = p.limit ?? opts.limit;
           const status = opts.status ?? p.status;
+          const financialStatus = opts.financialStatus ?? opts.financial_status ?? p.financialStatus ?? p.financial_status;
+          const fulfillmentStatus = opts.fulfillmentStatus ?? opts.fulfillment_status ?? p.fulfillmentStatus ?? p.fulfillment_status;
           return {
             ...(cursor !== undefined ? { cursor } : {}),
-            ...(p.limit !== undefined ? { limit: p.limit } : {}),
+            ...(limit !== undefined ? { limit } : {}),
             ...(status !== undefined ? { status } : {}),
+            ...(financialStatus !== undefined ? { financial_status: financialStatus } : {}),
+            ...(fulfillmentStatus !== undefined ? { fulfillment_status: fulfillmentStatus } : {}),
           };
         },
       },
       'order/create': {
         tool: 'shopify_create_order',
+        consumedParams: ['email', 'lineItemsUi'],
+        consumedNestedParams: { additionalFields: ['email', 'tags', 'note'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           return {
@@ -2273,6 +2504,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'order/update': {
         tool: 'shopify_update_order',
+        consumedParams: ['orderId', 'order_id', 'tags', 'note'],
+        consumedNestedParams: { updateFields: ['tags', 'note', 'email'] },
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
           const orderId = unwrapResourceLocator(p.orderId ?? p.order_id);
@@ -2286,14 +2519,38 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'product/get': {
         tool: 'shopify_get_product',
+        consumedParams: ['productId', 'product_id'],
         extractArgs: p => {
           const productId = unwrapResourceLocator(p.productId ?? p.product_id);
           return { ...(productId !== undefined ? { product_id: productId } : {}) };
         },
       },
-      'product/getAll': { tool: 'shopify_list_products', extractArgs: p => ({ ...(p.limit !== undefined ? { limit: p.limit } : {}) }) },
+      'product/getAll': {
+        tool: 'shopify_list_products',
+        alternateTools: ['shopify_get_product_data'],
+        returnsCollection: true,
+        collectionField: 'products',
+        maxSinglePageLimit: 250,
+        consumedParams: ['cursor', 'limit', 'status'],
+        consumedNestedParams: {
+          options: ['cursor', 'limit', 'status'],
+        },
+        extractArgs: p => {
+          const opts = isRecord(p.options) ? p.options : {};
+          const cursor = p.cursor ?? opts.cursor;
+          const limit = p.limit ?? opts.limit;
+          const status = opts.status ?? p.status;
+          return {
+            ...(cursor !== undefined ? { cursor } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(status !== undefined ? { status } : {}),
+          };
+        },
+      },
       'product/update': {
         tool: 'shopify_update_product',
+        consumedParams: ['productId', 'product_id'],
+        consumedNestedParams: { updateFields: ['title', 'tags'] },
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
           const productId = unwrapResourceLocator(p.productId ?? p.product_id);
@@ -2311,6 +2568,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'message/post': {
         tool: 'slack_post_message',
+        consumedParams: ['channelId', 'channel', 'text', 'thread_ts', 'threadTs', 'select', 'messageType'],
+        consumedNestedParams: { otherOptions: ['thread_ts'] },
         extractArgs: p => {
           const channel = unwrapResourceLocator(p.channelId ?? p.channel);
           const other = isRecord(p.otherOptions) ? p.otherOptions : {};
@@ -2324,6 +2583,9 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'message/getAll': {
         tool: 'slack_list_channel_messages',
+        returnsCollection: true,
+        collectionField: 'messages',
+        consumedParams: ['channelId', 'channel', 'cursor', 'limit', 'select'],
         extractArgs: p => {
           const channel = unwrapResourceLocator(p.channelId ?? p.channel);
           return {
@@ -2340,6 +2602,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'customer/get': {
         tool: 'stripe_get_customer',
+        consumedParams: ['customerId', 'customer_id'],
         extractArgs: p => {
           const customerId = p.customerId ?? p.customer_id;
           return { ...(customerId !== undefined ? { customer_id: customerId } : {}) };
@@ -2347,6 +2610,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'customer/create': {
         tool: 'stripe_create_customer',
+        consumedParams: ['name', 'email'],
+        consumedNestedParams: { additionalFields: ['email'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           return {
@@ -2357,6 +2622,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'charge/create': {
         tool: 'stripe_create_charge',
+        consumedParams: ['customerId', 'amount', 'currency'],
         extractArgs: p => ({
           ...(p.customerId !== undefined ? { customer: p.customerId } : {}),
           ...(p.amount !== undefined ? { amount: p.amount } : {}),
@@ -2365,6 +2631,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'refund/create': {
         tool: 'stripe_create_refund',
+        consumedParams: ['paymentIntentId', 'payment_intent_id', 'amountCents', 'amount_cents', 'amount', 'reason'],
         extractArgs: p => {
           const paymentIntentId = p.paymentIntentId ?? p.payment_intent_id;
           const amountCents = p.amountCents ?? p.amount_cents ?? p.amount;
@@ -2382,6 +2649,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'event/create': {
         tool: 'klaviyo_track_event',
+        consumedParams: ['profileId', 'profile_id', 'email', 'metricName', 'metric_name', 'metric', 'event', 'eventId', 'event_id'],
         extractArgs: p => {
           const profileId = p.profileId ?? p.profile_id ?? p.email;
           const metricName = p.metricName ?? p.metric_name ?? p.metric ?? p.event;
@@ -2395,6 +2663,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'profile/create': {
         tool: 'klaviyo_upsert_profile',
+        consumedParams: ['email', 'firstName', 'first_name', 'lastName', 'last_name'],
         extractArgs: p => ({
           ...(p.email !== undefined ? { email: p.email } : {}),
           ...(p.firstName !== undefined ? { first_name: p.firstName } : p.first_name !== undefined ? { first_name: p.first_name } : {}),
@@ -2403,6 +2672,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'profile/upsert': {
         tool: 'klaviyo_upsert_profile',
+        consumedParams: ['email', 'firstName', 'first_name', 'lastName', 'last_name'],
         extractArgs: p => ({
           ...(p.email !== undefined ? { email: p.email } : {}),
           ...(p.firstName !== undefined ? { first_name: p.firstName } : p.first_name !== undefined ? { first_name: p.first_name } : {}),
@@ -2416,6 +2686,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'ticket/create': {
         tool: 'gorgias_create_ticket',
+        consumedParams: ['customerEmail', 'customer_email', 'email', 'subject', 'body', 'message', 'channel', 'priority'],
         extractArgs: p => {
           const customerEmail = p.customerEmail ?? p.customer_email ?? p.email;
           const body = p.body ?? p.message;
@@ -2430,6 +2701,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'ticket/get': {
         tool: 'gorgias_get_ticket',
+        consumedParams: ['ticketId', 'ticket_id'],
         extractArgs: p => {
           const ticketId = p.ticketId ?? p.ticket_id;
           return { ...(ticketId !== undefined ? { ticket_id: ticketId } : {}) };
@@ -2442,6 +2714,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'ticket/create': {
         tool: 'zendesk_create_ticket',
+        consumedParams: ['subject', 'comment', 'description', 'requesterEmail', 'requester_email', 'email', 'priority', 'tags'],
+        consumedNestedParams: { additionalFields: ['subject', 'requesterEmail', 'requester_email', 'priority', 'tags'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           const subject = p.subject ?? extra.subject;
@@ -2460,6 +2734,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'ticket/update': {
         tool: 'zendesk_update_ticket',
+        consumedParams: ['id', 'ticketId', 'ticket_id'],
+        consumedNestedParams: { updateFields: ['status', 'comment', 'tags'] },
         extractArgs: p => {
           const upd = isRecord(p.updateFields) ? p.updateFields : {};
           const ticketId = p.id ?? p.ticketId ?? p.ticket_id;
@@ -2473,6 +2749,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'ticket/get': {
         tool: 'zendesk_get_ticket',
+        consumedParams: ['id', 'ticketId', 'ticket_id'],
         extractArgs: p => {
           const ticketId = p.id ?? p.ticketId ?? p.ticket_id;
           return { ...(ticketId !== undefined ? { ticket_id: ticketId } : {}) };
@@ -2485,6 +2762,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'contact/upsert': {
         tool: 'hubspot_upsert_contact',
+        consumedParams: ['email', 'firstName', 'first_name', 'lastName', 'last_name'],
+        consumedNestedParams: { additionalFields: ['firstName', 'lastName', 'companyName'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           const firstName = extra.firstName ?? p.firstName ?? p.first_name;
@@ -2499,6 +2778,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'contact/create': {
         tool: 'hubspot_upsert_contact',
+        consumedParams: ['email', 'firstName', 'first_name', 'lastName', 'last_name'],
+        consumedNestedParams: { additionalFields: ['firstName', 'lastName'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           const firstName = extra.firstName ?? p.firstName ?? p.first_name;
@@ -2512,6 +2793,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'contact/get': {
         tool: 'hubspot_get_contact',
+        consumedParams: ['contactId', 'contact_id'],
         extractArgs: p => {
           const contactId = p.contactId ?? p.contact_id;
           return { ...(contactId !== undefined ? { contact_id: contactId } : {}) };
@@ -2519,6 +2801,8 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'deal/create': {
         tool: 'hubspot_create_deal',
+        consumedParams: ['dealName', 'deal_name', 'stage', 'amount'],
+        consumedNestedParams: { additionalFields: ['dealName', 'amount'] },
         extractArgs: p => {
           const extra = isRecord(p.additionalFields) ? p.additionalFields : {};
           const dealName = extra.dealName ?? p.dealName ?? p.deal_name;
@@ -2536,6 +2820,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'email/send': {
         tool: 'resend_send_email',
+        consumedParams: ['from', 'to', 'subject', 'text', 'html'],
         extractArgs: p => {
           const text = p.text ?? p.html;
           return {
@@ -2553,6 +2838,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
     operations: {
       'sheet/append': {
         tool: 'google_sheets_append_row',
+        consumedParams: ['documentId', 'spreadsheetId', 'spreadsheet_id', 'range', 'sheetName', 'columns', 'values'],
         extractArgs: p => {
           const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
           const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
@@ -2565,6 +2851,7 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'sheet/appendOrUpdate': {
         tool: 'google_sheets_append_row',
+        consumedParams: ['documentId', 'spreadsheetId', 'spreadsheet_id', 'range', 'sheetName', 'columns', 'values'],
         extractArgs: p => {
           const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
           const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
@@ -2577,6 +2864,9 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
       },
       'sheet/read': {
         tool: 'google_sheets_read_range',
+        returnsCollection: true,
+        collectionField: 'values',
+        consumedParams: ['documentId', 'spreadsheetId', 'spreadsheet_id', 'range', 'sheetName'],
         extractArgs: p => {
           const spreadsheetId = unwrapResourceLocator(p.documentId ?? p.spreadsheetId ?? p.spreadsheet_id);
           const range = p.range !== undefined ? p.range : unwrapResourceLocator(p.sheetName);
@@ -2597,6 +2887,21 @@ function resolveSaasSpec(lower: string, params: RecordValue): SaasOperationSpec 
   const operation = typeof params.operation === 'string' && params.operation.trim() ? params.operation.trim() : undefined;
   const key = resource === undefined && operation === undefined ? service.defaultKey : `${resource ?? ''}/${operation ?? ''}`;
   return own(service.operations, key) ?? null;
+}
+
+function resolveSaasDescriptor(
+  descriptors: N8nImportOptions['toolDescriptors'],
+  spec: SaasOperationSpec,
+): N8nToolDescriptor | undefined {
+  const primary = resolveToolDescriptor(descriptors, spec.tool);
+  if (primary) return primary;
+  if (spec.alternateTools) {
+    for (const alt of spec.alternateTools) {
+      const found = resolveToolDescriptor(descriptors, alt);
+      if (found) return found;
+    }
+  }
+  return undefined;
 }
 
 type MustacheSegment = { readonly kind: 'text'; readonly text: string } | { readonly kind: 'expr'; readonly code: string };
@@ -3317,7 +3622,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     }
     if (mappedType === 'noop') {
       const saasSpec = resolveSaasSpec(lower, node.parameters);
-      if (saasSpec && resolveToolDescriptor(options.toolDescriptors, saasSpec.tool)) {
+      if (saasSpec && resolveSaasDescriptor(options.toolDescriptors, saasSpec)) {
         mappedType = 'connect_tool';
       }
     }
@@ -3344,6 +3649,19 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     positions[triggerId] = { x: triggerRaw.position[0], y: triggerRaw.position[1] };
   }
 
+  const manualReviewNodeIds = new Set<string>();
+  const markManualReview = (node: RecordValue, nodeId: string, reason: string): void => {
+    manualReviewNodeIds.add(nodeId);
+    node.manualReviewRequired = true;
+    if (typeof node.manualReviewReason === 'string' && node.manualReviewReason.trim().length > 0) {
+      if (!node.manualReviewReason.includes(reason)) {
+        node.manualReviewReason = `${node.manualReviewReason} ${reason}`;
+      }
+    } else {
+      node.manualReviewReason = reason;
+    }
+  };
+
   let trigger: RecordValue;
   const formFieldByRawKey = new Map<string, string>();
   if (!triggerRaw) {
@@ -3367,7 +3685,26 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     const tLower = triggerRaw.type.toLowerCase();
     const provider = own(SAAS_TRIGGER_PROVIDER_MAP, tLower);
     if (provider) {
-      trigger = { id: triggerId, type: 'webhook', provider };
+      if (tLower === 'n8n-nodes-base.shopifytrigger') {
+        const topicCheck = resolveShopifyTriggerEventTypes(triggerRaw.parameters);
+        trigger = {
+          id: triggerId,
+          type: 'webhook',
+          provider,
+          ...(topicCheck.eventTypes.length > 0 ? { eventTypes: topicCheck.eventTypes } : {}),
+        };
+        if (topicCheck.unresolvedReason !== undefined) {
+          manualReviewNodeIds.add('trigger');
+          warnings.push({
+            nodeName: triggerRaw.name,
+            nodeId: triggerId,
+            code: 'N8N_TRIGGER_TOPIC_UNRESOLVED',
+            message: `Shopify trigger "${triggerRaw.name}" topic could not be resolved statically (${topicCheck.unresolvedReason}); configure eventTypes explicitly in Studio before activation.`,
+          });
+        }
+      } else {
+        trigger = { id: triggerId, type: 'webhook', provider };
+      }
     } else if (tLower === 'n8n-nodes-base.webhook') {
       trigger = { id: triggerId, type: 'webhook' };
     } else if (tLower === 'n8n-nodes-base.scheduletrigger' || tLower === 'n8n-nodes-base.cron') {
@@ -4793,9 +5130,14 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const convertedNodes: RecordValue[] = [];
   const rejectedLoopIds = new Set<string>();
   const severedNodeIds = new Set<string>();
-  const manualReviewNodeIds = new Set<string>();
   const sourceSplitOutNodeIds = new Set<string>();
   const perItemCodeNodeIds = new Set<string>();
+  const collectionSaasNodes = new Map<string, { readonly sourceName: string; readonly toolName: string; readonly collectionField?: string }>();
+  const rawActionById = new Map<string, RawN8nNode>();
+  for (const rawNode of reachableActionRawNodes) {
+    const id = nameToId.get(rawNode.name);
+    if (id) rawActionById.set(id, rawNode);
+  }
   const upstreamItemBound = (sourceId: string): number => {
     const seen = new Set<string>();
     let cursor = sourceId;
@@ -7052,7 +7394,21 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       };
     } else {
       const saasSpec = resolveSaasSpec(lower, params);
-      const descriptor = saasSpec ? resolveToolDescriptor(options.toolDescriptors, saasSpec.tool) : undefined;
+      const descriptor = saasSpec ? resolveSaasDescriptor(options.toolDescriptors, saasSpec) : undefined;
+      const droppedSaasParams = saasSpec ? detectDroppedSaasParameters(saasSpec, params) : [];
+      const rawOperation = typeof params.operation === 'string' ? params.operation.trim() : '';
+      const isCollectionSaasOp =
+        saasSpec?.returnsCollection === true ||
+        rawOperation === 'getAll' ||
+        rawOperation === 'list' ||
+        (descriptor !== undefined && (descriptor.name.includes('_list_') || descriptor.name.endsWith('_list')));
+      if (isCollectionSaasOp) {
+        collectionSaasNodes.set(nodeId, {
+          sourceName: rawNode.name,
+          toolName: descriptor?.name ?? saasSpec?.tool ?? rawNode.type,
+          ...(saasSpec?.collectionField ? { collectionField: saasSpec.collectionField } : {}),
+        });
+      }
       if (saasSpec && descriptor) {
         const rawArgs = saasSpec.extractArgs(params);
         const mappedArgs: RecordValue = {};
@@ -7118,6 +7474,17 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
                 }
               : {}),
           };
+          if (droppedSaasParams.length > 0) {
+            const droppedList = droppedSaasParams.map(safeLabel).join(', ');
+            const reason = `Node "${rawNode.name}" (${descriptor.name}) dropped unsupported source parameter(s): ${droppedList}; review pagination/filter behavior before activation.`;
+            markManualReview(converted, nodeId, reason);
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_PARAMETER_DROPPED',
+              message: reason,
+            });
+          }
         }
       } else {
         fallbackNodes += 1;
@@ -7147,6 +7514,15 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
               : `Node "${rawNode.name}" (${rawNode.type}) has no direct mapping and was converted to a migration placeholder.`,
             ...(suggested ? { suggestedConnectTool: suggested } : {}),
           });
+          if (droppedSaasParams.length > 0) {
+            const droppedList = droppedSaasParams.map(safeLabel).join(', ');
+            warnings.push({
+              nodeName: rawNode.name,
+              nodeId,
+              code: 'N8N_PARAMETER_DROPPED',
+              message: `Node "${rawNode.name}" (${suggested ?? rawNode.type}) has unsupported source parameter(s) that cannot be reproduced automatically: ${droppedList}.`,
+            });
+          }
           converted = buildMigrationPlaceholderNode(
             nodeId,
             rawNode.name,
@@ -7421,6 +7797,73 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             code: 'N8N_SPLIT_OUT_IMPLICIT_FANOUT',
             message: `Split Out "${splitTitle}" feeds "${targetTitle}" directly without a for_each loop; n8n fans out per item implicitly whereas Archway Flows passes steps.${splitId}.output explicitly as an array. Wrap "${targetTitle}" in a for_each node over steps.${splitId}.output before activation.`,
           });
+        }
+      }
+    }
+  }
+
+  if (collectionSaasNodes.size > 0) {
+    const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));
+    const collectionBarrierTypes = new Set(['for_each', 'split_out', 'aggregate', 'compare_datasets']);
+    const flaggedCardinalityPairs = new Set<string>();
+    for (const [colId, colInfo] of collectionSaasNodes) {
+      const colNode = convertedById.get(colId);
+      if (!colNode) continue;
+      const colScope = loopOfNode.get(colId);
+      const envelopeKeys = new Set(COLLECTION_ENVELOPE_FIELDS);
+      if (colInfo.collectionField) envelopeKeys.add(colInfo.collectionField);
+      const visited = new Set<string>([colId]);
+      const queue: string[] = [colId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const edge of edges) {
+          if (edge.from !== current) continue;
+          const targetId = edge.to;
+          if (visited.has(targetId)) continue;
+          visited.add(targetId);
+          if (rejectedLoopIds.has(targetId)) continue;
+          const targetNode = convertedById.get(targetId);
+          if (!targetNode) continue;
+          if (loopOfNode.get(targetId) !== colScope) continue;
+          const targetType = String(targetNode.type);
+          if (collectionBarrierTypes.has(targetType)) continue;
+
+          const scalarFields = new Set<string>();
+          for (const fieldName of collectStepOutputFieldAccesses(targetNode, colId)) {
+            if (!envelopeKeys.has(fieldName)) scalarFields.add(fieldName);
+          }
+          const rawTarget = rawActionById.get(targetId);
+          if (rawTarget) {
+            const directIncoming = incomingFrom.get(targetId) ?? [];
+            const primaryUpstream = resolveDataSourceId(directIncoming[0]);
+            const includeDirectJson = primaryUpstream === colId || directIncoming.includes(colId);
+            for (const fieldName of collectRawN8nJsonFieldAccesses(rawTarget.parameters, colInfo.sourceName, includeDirectJson)) {
+              if (!envelopeKeys.has(fieldName)) scalarFields.add(fieldName);
+            }
+          }
+
+          if (scalarFields.size > 0) {
+            const pairKey = `${colId}->${targetId}`;
+            if (!flaggedCardinalityPairs.has(pairKey)) {
+              flaggedCardinalityPairs.add(pairKey);
+              const targetTitle = String(targetNode.title ?? targetId);
+              const fieldList = [...scalarFields].sort().slice(0, 6).join(', ');
+              const collectionRef = colInfo.collectionField
+                ? `steps.${colId}.output.${colInfo.collectionField}`
+                : `steps.${colId}.output`;
+              const reason = `Collection step "${colInfo.sourceName}" (${colInfo.toolName}) returns a collection, but downstream step "${targetTitle}" references scalar item field(s) (${fieldList}) without an intervening split_out or for_each loop over ${collectionRef}.`;
+              if (!isMigrationPlaceholderNode(targetNode)) {
+                markManualReview(targetNode, targetId, reason);
+              }
+              warnings.push({
+                nodeName: targetTitle,
+                nodeId: targetId,
+                code: 'N8N_COLLECTION_CARDINALITY_MISMATCH',
+                message: reason,
+              });
+            }
+          }
+          queue.push(targetId);
         }
       }
     }
@@ -7877,7 +8320,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     .filter(node => isRecord(node) && isMigrationPlaceholderNode(node))
     .map(node => String(node.id));
   const liveNodeIds = new Set(finalNodeById.keys());
-  const finalManualReviewNodeIds = [...manualReviewNodeIds].filter(id => liveNodeIds.has(id));
+  const finalManualReviewNodeIds = [...manualReviewNodeIds].filter(id => liveNodeIds.has(id) || id === 'trigger');
   const finalManualReviewSet = new Set(finalManualReviewNodeIds);
   const migrationStatus: N8nMigrationStatus = !validation.ok
     ? 'blocked'
@@ -7899,7 +8342,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     const sourceNodeType = rawNode.type.slice(0, 160);
     if (triggerRaw !== null && rawNode === triggerRaw) {
       const trigWarn = warningByNodeId.get(triggerId);
-      const status: N8nMigrationStepDiffStatus = triggerHasImportError ? 'manual_review' : 'translated';
+      const status: N8nMigrationStepDiffStatus =
+        triggerHasImportError || finalManualReviewSet.has('trigger') || finalManualReviewSet.has(triggerId)
+          ? 'manual_review'
+          : 'translated';
       stepDiffs.push({
         sourceName: sourceNodeName,
         sourceType: sourceNodeType,

@@ -3292,9 +3292,11 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
     ],
   };
 
+  // 1. Executed (deterministic + default bounded JS evaluator), simulated (read-only external + disabled code eval), pinned, suppressed (writes/approval/blob_put/cli), skipped (draft + untaken branch)
   const simNoHooks = await simulateFlowDryRun(mixedFlow, {
     triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
     pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    disableDefaultCodeEvaluator: true,
   });
   assert.equal(simNoHooks.ok, true, simNoHooks.error);
   const kindById = Object.fromEntries(simNoHooks.steps.map(s => [s.nodeId, s.executionKind]));
@@ -3337,6 +3339,21 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
   ]);
   assert.deepEqual(simNoHooks.provenanceSummary.skipped, ['draft_step', 'untaken']);
   assert.equal(simNoHooks.provenanceSummary.executedExternalWrites, 0);
+
+  // 1b. With default bounded JS evaluator enabled (no custom hooks), JS code_no_hook executes directly
+  const simDefaultCode = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+  });
+  assert.equal(simDefaultCode.ok, true, simDefaultCode.error);
+  assert.equal(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.executionKind, 'executed');
+  assert.deepEqual(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.output, {
+    event_id: 'evt_1',
+    items: [{ id: 1 }],
+    payload: 'hello',
+  });
+  assert.ok(simDefaultCode.provenanceSummary.executed.includes('code_no_hook'));
+  assert.equal(simDefaultCode.provenanceSummary.simulated.includes('code_no_hook'), false);
 
   // 2. Supplying evaluateCode and onReadOnlyTool upgrades those steps from simulated -> executed
   const simWithHooks = await simulateFlowDryRun(mixedFlow, {
@@ -3386,4 +3403,390 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
     skipped: [],
     executedExternalWrites: 0,
   });
+});
+
+test('P0.1: default bounded JS code evaluator runs Astra VIP order workflow without custom codeEvaluator and resolves VIP branch + Slack text', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'b'.repeat(64)}`;
+  const vipOrderFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'astra-vip-order-routing',
+    title: 'Astra VIP Order Routing',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_paid', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+    nodes: [
+      {
+        id: 'classify_order',
+        type: 'code',
+        language: 'javascript',
+        code: `export default function run(input) {
+          const total = Number(input.total_price || 0);
+          const tags = String(input.customer?.tags || '').split(',').map(t => t.trim().toUpperCase());
+          const isVip = total >= 500 || tags.includes('VIP');
+          return {
+            isVip,
+            tier: isVip ? 'VIP' : 'Standard',
+            orderTag: isVip ? 'vip-priority' : 'standard-order',
+            slackText: isVip
+              ? 'VIP order ' + input.name + ' ($' + total.toFixed(2) + ') for ' + input.customer.email
+              : 'Standard order ' + input.name + ' ($' + total.toFixed(2) + ')',
+          };
+        }`,
+        input: { $expr: 'trigger' },
+      },
+      {
+        id: 'route_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.classify_order.output.isVip', value: true },
+      },
+      {
+        id: 'tag_vip_order',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: {
+          order_id: { $expr: 'str(trigger.id)' },
+          tag: { $expr: 'steps.classify_order.output.orderTag' },
+        },
+      },
+      {
+        id: 'notify_vip_slack',
+        type: 'connect_tool',
+        tool: 'slack_post_message',
+        schemaHash,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'concat("vip-slack:", str(trigger.id))' },
+        args: {
+          channel: '#vip-orders',
+          text: { $expr: 'steps.classify_order.output.slackText' },
+        },
+      },
+      {
+        id: 'tag_standard_order',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: {
+          order_id: { $expr: 'str(trigger.id)' },
+          tag: { $expr: 'steps.classify_order.output.orderTag' },
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_paid', port: 'out', to: 'classify_order' },
+      { from: 'classify_order', port: 'out', to: 'route_vip' },
+      { from: 'route_vip', port: 'true', to: 'tag_vip_order' },
+      { from: 'tag_vip_order', port: 'out', to: 'notify_vip_slack' },
+      { from: 'route_vip', port: 'false', to: 'tag_standard_order' },
+    ],
+  };
+
+  // Astra 6.3 v2 exact VIP order repro ($785 order, customer tagged VIP), NO custom codeEvaluator passed
+  const vipPayload = {
+    id: 'ord_785',
+    name: '#10785',
+    total_price: '785.00',
+    currency: 'USD',
+    customer: { id: 'cust_vip_1', email: 'vip@example.com', tags: 'VIP, repeat-buyer' },
+  };
+  const vipSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+  });
+  assert.equal(vipSim.ok, true, vipSim.error);
+  assert.equal(vipSim.executedExternalWrites, 0);
+
+  const classifyStep = vipSim.steps.find(s => s.nodeId === 'classify_order');
+  assert.equal(classifyStep?.executionKind, 'executed');
+  assert.equal(classifyStep?.skippedWrite, undefined);
+  assert.deepEqual(classifyStep?.output, {
+    isVip: true,
+    tier: 'VIP',
+    orderTag: 'vip-priority',
+    slackText: 'VIP order #10785 ($785.00) for vip@example.com',
+  });
+
+  const branchStep = vipSim.steps.find(s => s.nodeId === 'route_vip');
+  assert.equal(branchStep?.executionKind, 'executed');
+  assert.equal(branchStep?.inconclusive, undefined);
+  assert.deepEqual(branchStep?.output, { result: true });
+
+  const vipTagStep = vipSim.steps.find(s => s.nodeId === 'tag_vip_order');
+  assert.equal(vipTagStep?.executionKind, 'suppressed');
+  assert.deepEqual(vipTagStep?.output?.args, { order_id: 'ord_785', tag: 'vip-priority' });
+
+  const vipSlackStep = vipSim.steps.find(s => s.nodeId === 'notify_vip_slack');
+  assert.equal(vipSlackStep?.executionKind, 'suppressed');
+  assert.deepEqual(vipSlackStep?.output?.args, {
+    channel: '#vip-orders',
+    text: 'VIP order #10785 ($785.00) for vip@example.com',
+  });
+
+  assert.equal(vipSim.steps.some(s => s.nodeId === 'tag_standard_order'), false);
+  assert.deepEqual(vipSim.provenanceSummary.executed, ['classify_order', 'route_vip']);
+  assert.deepEqual(vipSim.provenanceSummary.suppressed, ['tag_vip_order', 'notify_vip_slack']);
+  assert.deepEqual(vipSim.provenanceSummary.skipped, ['tag_standard_order']);
+  assert.equal(vipSim.provenanceSummary.inconclusive, undefined);
+
+  // Non-VIP order takes Standard branch cleanly
+  const stdSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      id: 'ord_45',
+      name: '#10045',
+      total_price: '45.00',
+      currency: 'USD',
+      customer: { id: 'cust_std_1', email: 'buyer@example.com', tags: 'newsletter' },
+    },
+  });
+  assert.equal(stdSim.ok, true, stdSim.error);
+  assert.deepEqual(stdSim.steps.find(s => s.nodeId === 'route_vip')?.output, { result: false });
+  assert.deepEqual(stdSim.steps.find(s => s.nodeId === 'tag_standard_order')?.output?.args, {
+    order_id: 'ord_45',
+    tag: 'standard-order',
+  });
+  assert.equal(stdSim.steps.some(s => s.nodeId === 'notify_vip_slack'), false);
+  assert.equal(stdSim.provenanceSummary.inconclusive, undefined);
+
+  // pinData overrides default code evaluator (executionKind: 'pinned'), and runMode: 'draft' skips (executionKind: 'skipped')
+  const pinnedSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+    pinData: { classify_order: { isVip: false, tier: 'Standard', orderTag: 'pinned-standard', slackText: 'pinned' } },
+  });
+  assert.equal(pinnedSim.ok, true, pinnedSim.error);
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'classify_order')?.executionKind, 'pinned');
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'route_vip')?.inconclusive, undefined);
+  assert.equal(pinnedSim.steps.some(s => s.nodeId === 'tag_standard_order'), true);
+
+  const draftCodeFlow = {
+    ...vipOrderFlow,
+    nodes: vipOrderFlow.nodes.map(n => (n.id === 'classify_order' ? { ...n, runMode: 'draft' } : n)),
+  };
+  const draftSim = await simulateFlowDryRun(draftCodeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+  });
+  assert.equal(draftSim.ok, true, draftSim.error);
+  assert.equal(draftSim.steps.find(s => s.nodeId === 'classify_order')?.executionKind, 'skipped');
+  assert.equal(draftSim.steps.find(s => s.nodeId === 'route_vip')?.inconclusive, true);
+  assert.deepEqual(draftSim.provenanceSummary.inconclusive, ['route_vip']);
+});
+
+test('P0.1: inconclusive branch and switch propagation flags routing over simulated/suppressed steps and clears with pinData', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'c'.repeat(64)}`;
+
+  const branchOverToolFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-branch-over-tool',
+    title: 'Inconclusive branch over stubbed connect_tool',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'lookup_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.orderId' } },
+      },
+      {
+        id: 'check_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.lookup_order.output.tier', value: 'VIP' },
+      },
+      { id: 'vip_path', type: 'noop' },
+      { id: 'std_path', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'lookup_order' },
+      { from: 'lookup_order', port: 'out', to: 'check_vip' },
+      { from: 'check_vip', port: 'true', to: 'vip_path' },
+      { from: 'check_vip', port: 'false', to: 'std_path' },
+    ],
+  };
+
+  // Un-hooked, un-pinned connect_tool -> executionKind: 'simulated', branch is explicitly inconclusive
+  const stubSim = await simulateFlowDryRun(branchOverToolFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_785' },
+  });
+  assert.equal(stubSim.ok, true, stubSim.error);
+  assert.equal(stubSim.steps.find(s => s.nodeId === 'lookup_order')?.executionKind, 'simulated');
+  const checkStep = stubSim.steps.find(s => s.nodeId === 'check_vip');
+  assert.equal(checkStep?.executionKind, 'executed');
+  assert.equal(checkStep?.inconclusive, true);
+  assert.deepEqual(stubSim.provenanceSummary.inconclusive, ['check_vip']);
+
+  // With pinData on lookup_order -> executionKind: 'pinned', branch is conclusive!
+  const pinnedSim = await simulateFlowDryRun(branchOverToolFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_785' },
+    pinData: { lookup_order: { tier: 'VIP' } },
+  });
+  assert.equal(pinnedSim.ok, true, pinnedSim.error);
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'lookup_order')?.executionKind, 'pinned');
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'check_vip')?.inconclusive, undefined);
+  assert.equal(pinnedSim.provenanceSummary.inconclusive, undefined);
+  assert.equal(pinnedSim.steps.some(s => s.nodeId === 'vip_path'), true);
+
+  // Transitive taint through transform + switch reading from simulated step
+  const transitiveSwitchFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-transitive-switch',
+    title: 'Inconclusive transitive switch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'lookup_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: 'ord_1' },
+      },
+      {
+        id: 'normalize',
+        type: 'transform',
+        input: { $expr: 'steps.lookup_order.output' },
+        fields: { tier: { $expr: 'steps.lookup_order.output.tier' } },
+      },
+      {
+        id: 'route_tier',
+        type: 'switch',
+        cases: [
+          { port: 'vip', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'VIP' } },
+          { port: 'gold', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'GOLD' } },
+        ],
+      },
+      { id: 'vip_step', type: 'noop' },
+      { id: 'gold_step', type: 'noop' },
+      { id: 'default_step', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'lookup_order' },
+      { from: 'lookup_order', port: 'out', to: 'normalize' },
+      { from: 'normalize', port: 'out', to: 'route_tier' },
+      { from: 'route_tier', port: 'vip', to: 'vip_step' },
+      { from: 'route_tier', port: 'gold', to: 'gold_step' },
+      { from: 'route_tier', port: 'default', to: 'default_step' },
+    ],
+  };
+
+  const switchSim = await simulateFlowDryRun(transitiveSwitchFlow, { strictKernelExpr: true });
+  assert.equal(switchSim.ok, true, switchSim.error);
+  assert.equal(switchSim.steps.find(s => s.nodeId === 'route_tier')?.inconclusive, true);
+  assert.deepEqual(switchSim.provenanceSummary.inconclusive, ['route_tier']);
+});
+
+test('P0.1: bounded default JS code evaluator enforces VM isolation, 150ms timeout, 256 KiB cap, frozen input, honest errors, and multiple JS formats', async () => {
+  const { createDefaultBoundedCodeEvaluator, simulateFlowDryRun } = await import('../dist/index.js');
+  const runCodeFlow = (code, triggerPayload = { n: 21, nested: { label: 'ok' } }, opts = {}) =>
+    simulateFlowDryRun(
+      {
+        schema: 'archway.flows.definition.v1',
+        slug: 'bounded-code-check',
+        title: 'Bounded code check',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'calc', type: 'code', language: 'javascript', code, input: { $expr: 'trigger' } }],
+        edges: [{ from: 'start', port: 'out', to: 'calc' }],
+      },
+      { strictKernelExpr: true, triggerPayload, ...opts },
+    );
+
+  // 1. All supported JS code node shapes + safe VM built-ins (console, Map, Set, RegExp, URLSearchParams, Math, Date, JSON)
+  const formatCases = [
+    ['export default function run(input) { console.log("hi"); return { doubled: input.n * 2 }; }', { doubled: 42 }],
+    ['export default (input) => ({ doubled: input.n * 2 });', { doubled: 42 }],
+    ['return { doubled: input.n * 2 };', { doubled: 42 }],
+    ['function run(input) { return { doubled: input.n * 2 }; }', { doubled: 42 }],
+    ['module.exports = (input) => ({ doubled: input.n * 2 });', { doubled: 42 }],
+    ['({ doubled: input.n * 2 })', { doubled: 42 }],
+    [
+      `export default function run(input) {
+        const qs = new URLSearchParams('a=1&b=two');
+        const set = new Set(['vip', 'vip']);
+        const map = new Map([['k', input.n]]);
+        console.warn('check'); console.error('check');
+        return {
+          a: qs.get('a'),
+          qs: qs.toString(),
+          setSize: set.size,
+          mapVal: map.get('k'),
+          re: /^ok$/i.test(input.nested.label),
+          noGlobals: typeof process === 'undefined' && typeof require === 'undefined' && typeof fetch === 'undefined' && typeof Buffer === 'undefined',
+        };
+      }`,
+      { a: '1', qs: 'a=1&b=two', setSize: 1, mapVal: 21, re: true, noGlobals: true },
+    ],
+  ];
+  for (const [src, expected] of formatCases) {
+    const sim = await runCodeFlow(src);
+    assert.equal(sim.ok, true, `${src}: ${sim.error}`);
+    assert.equal(sim.steps[0].executionKind, 'executed');
+    assert.deepEqual(sim.steps[0].output, expected);
+  }
+
+  // 2. Sandbox escape attempts, eval, Function, import, and frozen input mutation all fail honestly
+  const inputFixture = { n: 21, nested: { label: 'ok' } };
+  const blockedSnippets = [
+    'return input.constructor.constructor("return process")();',
+    'return ({}).constructor.constructor("return process")();',
+    'return eval("1 + 1");',
+    'return new Function("return 1")();',
+    'import fs from "node:fs"; export default function run() { return { ok: true }; }',
+    'return import("node:fs");',
+    'input.nested.label = "mutated"; return input;',
+    'throw new Error("boom-runtime-failure");',
+  ];
+  for (const bad of blockedSnippets) {
+    const sim = await runCodeFlow(bad, inputFixture);
+    assert.equal(sim.ok, false, `expected failure for: ${bad}`);
+    assert.equal(sim.steps[0].status, 'failed');
+    assert.equal(sim.steps[0].executionKind, 'executed');
+    assert.equal(sim.steps[0].output, undefined);
+  }
+  assert.equal(inputFixture.nested.label, 'ok', 'host triggerPayload must never be mutated');
+
+  // Runtime error message is preserved honestly (not masked by a dryRun stub)
+  const errSim = await runCodeFlow('throw new Error("custom_calc_error");');
+  assert.equal(errSim.ok, false);
+  assert.match(String(errSim.error), /custom_calc_error/);
+
+  // 3. Strict 150ms timeout kills infinite loops and microtask loops promptly
+  const t0 = Date.now();
+  const loopSim = await runCodeFlow('while (true) {}');
+  const elapsedMs = Date.now() - t0;
+  assert.equal(loopSim.ok, false);
+  assert.equal(loopSim.steps[0].status, 'failed');
+  assert.equal(loopSim.steps[0].executionKind, 'executed');
+  assert.match(String(loopSim.error), /timed out/i);
+  assert.ok(elapsedMs < 2000, `expected bounded timeout, took ${elapsedMs}ms`);
+
+  const microSim = await runCodeFlow('Promise.resolve().then(function f() { return Promise.resolve().then(f); }); return { ok: true };');
+  assert.equal(microSim.ok, false);
+  assert.equal(microSim.steps[0].status, 'failed');
+  assert.equal(microSim.steps[0].executionKind, 'executed');
+
+  // 4. 256 KiB JSON output cap enforced
+  const hugeSim = await runCodeFlow('return { big: "x".repeat(300000) };');
+  assert.equal(hugeSim.ok, false);
+  assert.equal(hugeSim.steps[0].status, 'failed');
+  assert.match(String(hugeSim.error), /byte limit/i);
+
+  // 5. Raw secrets in default VM code output are still blocked
+  const secretSim = await runCodeFlow(`return { token: ["sk", "live", "0123456789abcdef0123456789abcdef"].join("_") };`);
+  assert.equal(secretSim.ok, false);
+  assert.equal(secretSim.error, 'Raw secrets forbidden in code output');
+
+  // 6. Exported createDefaultBoundedCodeEvaluator works directly
+  const evaluator = createDefaultBoundedCodeEvaluator({ timeoutMs: 150, maxOutputBytes: 256 * 1024 });
+  const direct = await evaluator({ id: 'c', type: 'code', code: 'return { sum: input.a + input.b };' }, { a: 7, b: 8 });
+  assert.deepEqual(direct, { sum: 15 });
 });
