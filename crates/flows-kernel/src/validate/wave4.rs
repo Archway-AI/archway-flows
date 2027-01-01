@@ -130,6 +130,22 @@ fn connect_credential_ref(value: &Value, connect_profile_slug: &str) -> bool {
         && !secrets::contains_secret(reference)
 }
 
+fn env_credential_ref(value: &Value) -> bool {
+    let Some(reference) = value.as_str() else {
+        return false;
+    };
+    let Some(name) = reference.strip_prefix("env:") else {
+        return false;
+    };
+    (1..=128).contains(&name.len())
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !secrets::contains_secret(reference)
+}
+
 fn dns_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     (1..=63).contains(&bytes.len())
@@ -537,6 +553,8 @@ fn llm_fields_invalid(
     llm: &Map<String, Value>,
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
+    min_tokens: i64,
+    require_credential_ref: bool,
 ) -> Vec<&'static str> {
     let mut bad = vec![];
     let provider = llm.get("provider").and_then(Value::as_str);
@@ -546,10 +564,11 @@ fn llm_fields_invalid(
     if !llm.get("model").is_some_and(model_name) {
         bad.push("model");
     }
-    if !llm
-        .get("credentialRef")
-        .is_some_and(|v| connect_credential_ref(v, connect_profile_slug))
-    {
+    let cred_ok = match llm.get("credentialRef") {
+        Some(v) => connect_credential_ref(v, connect_profile_slug) || env_credential_ref(v),
+        None => !require_credential_ref,
+    };
+    if !cred_ok {
         bad.push("credentialRef");
     }
     let endpoint = llm.get("endpointUrl");
@@ -569,7 +588,7 @@ fn llm_fields_invalid(
     }
     if llm
         .get("maxTokens")
-        .is_some_and(|v| !int_in(v, 1, LLM_MAX_TOKENS))
+        .is_some_and(|v| !int_in(v, min_tokens, LLM_MAX_TOKENS))
     {
         bad.push("maxTokens");
     }
@@ -594,6 +613,318 @@ fn llm_fields_invalid(
     bad
 }
 
+const LLM_NODE_FORBIDDEN_KEYS: [&str; 6] = [
+    "allowedTools",
+    "mutationPolicy",
+    "allowGovernedWrites",
+    "warrantRef",
+    "warrant",
+    "warrants",
+];
+
+fn llm_instruction_valid(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            !text.trim().is_empty()
+                && text.chars().count() <= super::AGENT_LOOP_MAX_INSTRUCTION_CHARS
+        }
+        other => is_expression(other),
+    }
+}
+
+fn standalone_system_valid(val: &Value) -> bool {
+    if let Some(s) = val.as_str() {
+        return s.chars().count() <= 16_000;
+    }
+    val.as_object().is_some_and(|m| {
+        m.len() == 1
+            && m.get("$expr")
+                .and_then(Value::as_str)
+                .is_some_and(|expr| !expr.trim().is_empty())
+    })
+}
+
+fn check_standalone_llm_node(
+    node: &Value,
+    base: &str,
+    id: Option<&str>,
+    connect_profile_slug: &str,
+    allow_legacy_patterns: bool,
+    report: &mut ValidationReport,
+) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    for forbidden in LLM_NODE_FORBIDDEN_KEYS {
+        if obj.contains_key(forbidden) {
+            report.error(
+                "INVALID_LLM_CONFIG",
+                &format!("{base}.{forbidden}"),
+                id,
+                "LLM nodes are pure generation and do not accept tool or warrant fields.",
+            );
+        }
+    }
+    if !obj.get("instructions").is_some_and(llm_instruction_valid) {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.instructions"),
+            id,
+            "Expected non-empty instructions of at most 16000 characters or one $expr.",
+        );
+    }
+    if let Some(schema) = obj.get("outputSchema")
+        && !response_schema_valid(schema, allow_legacy_patterns)
+    {
+        let message = super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
+            .map(|issue| super::format_schema_pattern_issue(&issue))
+            .unwrap_or_else(|| "Invalid outputSchema on llm node.".to_string());
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.outputSchema"),
+            id,
+            &message,
+        );
+    }
+    if let Some(timeout) = obj.get("timeoutMs")
+        && !int_in(
+            timeout,
+            *super::AGENT_LOOP_TIMEOUT_MS.start(),
+            *super::AGENT_LOOP_TIMEOUT_MS.end(),
+        )
+    {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.timeoutMs"),
+            id,
+            "Expected an integer timeout from 1000 to 300000 milliseconds.",
+        );
+    }
+    if obj.contains_key("system") && obj.contains_key("systemPrompt") {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.system"),
+            id,
+            "Set system or systemPrompt, never both.",
+        );
+    }
+    if obj.contains_key("baseUrl") && obj.contains_key("endpointUrl") {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.baseUrl"),
+            id,
+            "Set baseUrl or endpointUrl, never both.",
+        );
+    }
+    if obj.contains_key("outputSchema") && obj.contains_key("responseSchema") {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.outputSchema"),
+            id,
+            "Set outputSchema or responseSchema, never both.",
+        );
+    }
+
+    if let Some(llm) = obj.get("llm") {
+        let path = format!("{base}.llm");
+        let Some(map) = llm.as_object() else {
+            report.error("INVALID_LLM_CONFIG", &path, id, "llm must be an object.");
+            return;
+        };
+        if map
+            .keys()
+            .any(|key| !LLM_KEYS.contains(&key.as_str()) && key != "baseUrl" && key != "system")
+        {
+            report.error(
+                "INVALID_LLM_CONFIG",
+                &path,
+                id,
+                "llm contains an unsupported key.",
+            );
+        }
+        if map.contains_key("system") && map.contains_key("systemPrompt") {
+            report.error(
+                "INVALID_LLM_CONFIG",
+                &format!("{path}.system"),
+                id,
+                "Set system or systemPrompt, never both.",
+            );
+        }
+        if map.contains_key("baseUrl") && map.contains_key("endpointUrl") {
+            report.error(
+                "INVALID_LLM_CONFIG",
+                &format!("{path}.baseUrl"),
+                id,
+                "Set baseUrl or endpointUrl, never both.",
+            );
+        }
+        let mut normalized = map.clone();
+        let used_nested_base_url =
+            !normalized.contains_key("endpointUrl") && normalized.contains_key("baseUrl");
+        if used_nested_base_url && let Some(val) = normalized.remove("baseUrl") {
+            normalized.insert("endpointUrl".to_owned(), val);
+        }
+        let used_nested_system =
+            !normalized.contains_key("systemPrompt") && normalized.contains_key("system");
+        if used_nested_system && let Some(val) = normalized.remove("system") {
+            normalized.insert("systemPrompt".to_owned(), val);
+        }
+        if normalized
+            .get("systemPrompt")
+            .is_some_and(|v| v.is_object() && standalone_system_valid(v))
+        {
+            normalized.remove("systemPrompt");
+        }
+        for field in llm_fields_invalid(
+            &normalized,
+            connect_profile_slug,
+            allow_legacy_patterns,
+            1,
+            false,
+        ) {
+            let reported = if field == "endpointUrl" && used_nested_base_url {
+                "baseUrl"
+            } else if field == "systemPrompt" && used_nested_system {
+                "system"
+            } else {
+                field
+            };
+            let message = if field == "responseSchema"
+                && let Some(schema) = normalized.get("responseSchema")
+                && let Some(issue) =
+                    super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
+            {
+                super::format_schema_pattern_issue(&issue)
+            } else {
+                "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.".to_string()
+            };
+            report.error(
+                "INVALID_LLM_CONFIG",
+                &format!("{path}.{reported}"),
+                id,
+                &message,
+            );
+        }
+        for field in [
+            "provider",
+            "model",
+            "credentialRef",
+            "endpointUrl",
+            "baseUrl",
+        ] {
+            if obj.contains_key(field) {
+                report.error(
+                    "INVALID_LLM_CONFIG",
+                    &format!("{base}.{field}"),
+                    id,
+                    "Set provider, model, credentialRef, and endpointUrl/baseUrl either inside llm or at the top level, never both.",
+                );
+            }
+        }
+        for (top_field, llm_field) in [
+            ("maxTokens", "maxTokens"),
+            ("temperature", "temperature"),
+            ("maxCostUsd", "maxCostUsd"),
+            ("responseSchema", "responseSchema"),
+            ("outputSchema", "responseSchema"),
+            ("systemPrompt", "systemPrompt"),
+            ("system", "systemPrompt"),
+        ] {
+            if let Some(val) = obj.get(top_field) {
+                if map.contains_key(llm_field)
+                    || (llm_field == "systemPrompt" && map.contains_key("system"))
+                {
+                    report.error(
+                        "INVALID_LLM_CONFIG",
+                        &format!("{base}.{top_field}"),
+                        id,
+                        "Set optional LLM parameters either on the llm node or inside llm, never both.",
+                    );
+                    continue;
+                }
+                let ok = match top_field {
+                    "maxTokens" => int_in(val, 1, LLM_MAX_TOKENS),
+                    "temperature" => finite_in(val, 0.0, 2.0, false),
+                    "maxCostUsd" => finite_in(val, 0.0, LLM_MAX_COST_USD, true),
+                    "system" | "systemPrompt" => standalone_system_valid(val),
+                    "responseSchema" | "outputSchema" => {
+                        response_schema_valid(val, allow_legacy_patterns)
+                    }
+                    _ => true,
+                };
+                if !ok {
+                    let message = if matches!(top_field, "responseSchema" | "outputSchema")
+                        && let Some(issue) =
+                            super::find_schema_pattern_issue(val, 0, "", allow_legacy_patterns)
+                    {
+                        super::format_schema_pattern_issue(&issue)
+                    } else {
+                        "Invalid LLM parameter on llm node.".to_string()
+                    };
+                    report.error(
+                        "INVALID_LLM_CONFIG",
+                        &format!("{base}.{top_field}"),
+                        id,
+                        &message,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let mut synthetic = Map::new();
+    for key in LLM_KEYS {
+        if let Some(val) = obj.get(key) {
+            synthetic.insert(key.to_owned(), val.clone());
+        }
+    }
+    let used_system_alias = !obj.contains_key("systemPrompt") && obj.contains_key("system");
+    if used_system_alias && let Some(val) = obj.get("system") {
+        synthetic.insert("systemPrompt".to_owned(), val.clone());
+    }
+    if synthetic
+        .get("systemPrompt")
+        .is_some_and(|v| v.is_object() && standalone_system_valid(v))
+    {
+        synthetic.remove("systemPrompt");
+    }
+    let used_base_url_alias = !obj.contains_key("endpointUrl") && obj.contains_key("baseUrl");
+    if used_base_url_alias && let Some(val) = obj.get("baseUrl") {
+        synthetic.insert("endpointUrl".to_owned(), val.clone());
+    }
+    for field in llm_fields_invalid(
+        &synthetic,
+        connect_profile_slug,
+        allow_legacy_patterns,
+        1,
+        false,
+    ) {
+        let reported_field = if field == "systemPrompt" && used_system_alias {
+            "system"
+        } else if field == "endpointUrl" && used_base_url_alias {
+            "baseUrl"
+        } else {
+            field
+        };
+        let message = if field == "responseSchema"
+            && let Some(schema) = synthetic.get("responseSchema")
+            && let Some(issue) =
+                super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
+        {
+            super::format_schema_pattern_issue(&issue)
+        } else {
+            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.".to_string()
+        };
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.{reported_field}"),
+            id,
+            &message,
+        );
+    }
+}
+
 pub fn check_llm(
     node: &Value,
     base: &str,
@@ -602,17 +933,28 @@ pub fn check_llm(
     allow_legacy_patterns: bool,
     report: &mut ValidationReport,
 ) {
+    let node_type = node.get("type").and_then(Value::as_str);
+    if node_type == Some("llm") {
+        check_standalone_llm_node(
+            node,
+            base,
+            id,
+            connect_profile_slug,
+            allow_legacy_patterns,
+            report,
+        );
+        return;
+    }
     let Some(llm) = node.get("llm") else {
         return;
     };
     let path = format!("{base}.llm");
-    let node_type = node.get("type").and_then(Value::as_str);
     if !matches!(node_type, Some("agent" | "agent_loop")) {
         report.error(
             "INVALID_LLM_CONFIG",
             &path,
             id,
-            "llm is only valid on agent and agent_loop nodes.",
+            "llm is only valid on agent, agent_loop, and llm nodes.",
         );
         return;
     }
@@ -628,15 +970,28 @@ pub fn check_llm(
             "llm contains an unsupported key.",
         );
     }
-    for field in llm_fields_invalid(map, connect_profile_slug, allow_legacy_patterns) {
+    let min_tokens = if node_type == Some("agent_loop") {
+        *super::AGENT_LOOP_TOKENS.start()
+    } else {
+        1
+    };
+    for field in llm_fields_invalid(
+        map,
+        connect_profile_slug,
+        allow_legacy_patterns,
+        min_tokens,
+        true,
+    ) {
         let message = if field == "responseSchema"
             && let Some(schema) = map.get("responseSchema")
             && let Some(issue) =
                 super::find_schema_pattern_issue(schema, 0, "", allow_legacy_patterns)
         {
             super::format_schema_pattern_issue(&issue)
+        } else if field == "maxTokens" && node_type == Some("agent_loop") {
+            format!("Expected an integer token budget from {min_tokens} to {LLM_MAX_TOKENS}.")
         } else {
-            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.".to_string()
+            "Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.".to_string()
         };
         report.error(
             "INVALID_LLM_CONFIG",

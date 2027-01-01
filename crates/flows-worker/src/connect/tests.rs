@@ -28,8 +28,11 @@ struct Log {
     sessions: BTreeMap<String, (String, String)>,
     listings: usize,
     tools: Option<Vec<Value>>,
+    list_meta: Option<Value>,
+    initialize_meta: Option<Value>,
     fail_next: Option<&'static str>,
     rpc_error: bool,
+    tool_result: Option<Value>,
     require_input: bool,
     keys: BTreeMap<u64, (Option<String>, Option<String>)>,
 }
@@ -92,17 +95,25 @@ async fn rpc(
             let id = format!("session-{}", log.sessions.len());
             log.sessions.insert(id.clone(), route);
             session_id = server.stateful.then_some(id);
-            json!({
+            let mut init = json!({
                 "protocolVersion": request["params"]["protocolVersion"],
                 "serverInfo":{"name":"echo","version":"1.0.0"},
                 "capabilities":{"tools":{}}
-            })
+            });
+            if let Some(meta) = log.initialize_meta.clone() {
+                init["_meta"] = meta;
+            }
+            init
         }
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             log.listings += 1;
             let tools = log.tools.clone().unwrap_or_else(|| vec![echo_tool()]);
-            json!({"tools":tools, "ttlMs":60000})
+            let mut res = json!({"tools":tools, "ttlMs":60000});
+            if let Some(meta) = log.list_meta.clone() {
+                res["_meta"] = meta;
+            }
+            res
         }
         "tools/call" if request["params"]["name"] == "echo" => {
             log.calls += 1;
@@ -116,7 +127,9 @@ async fn rpc(
             if let Some(index) = request["params"]["arguments"]["index"].as_u64() {
                 log.keys.insert(index, (key, meta));
             }
-            if log.require_input {
+            if let Some(custom) = log.tool_result.clone() {
+                custom
+            } else if log.require_input {
                 json!({"resultType":"input_required","requestState":"next"})
             } else {
                 json!({"content":[], "structuredContent":request["params"]["arguments"]})
@@ -197,6 +210,22 @@ impl MockConnect {
 
     pub fn requests(&self) -> usize {
         self.log.lock().unwrap().requests
+    }
+
+    pub fn set_tool_result(&self, result: Option<Value>) {
+        self.log.lock().unwrap().tool_result = result;
+    }
+
+    pub fn set_list_meta(&self, meta: Option<Value>) {
+        self.log.lock().unwrap().list_meta = meta;
+    }
+
+    pub fn set_initialize_meta(&self, meta: Option<Value>) {
+        self.log.lock().unwrap().initialize_meta = meta;
+    }
+
+    pub fn set_tools(&self, tools: Option<Vec<Value>>) {
+        self.log.lock().unwrap().tools = tools;
     }
 }
 
@@ -299,7 +328,9 @@ async fn rpc_tool_error_keeps_the_session_for_the_next_call() {
     let mock = MockConnect::start_server(Some(("org", "primary")), "dev", true).await;
     let client = ConnectClient::new(&mock.endpoint.url, "dev");
     mock.log.lock().unwrap().rpc_error = true;
-    assert!(matches!(echo(&client).await, Err(ConnectError::ToolError)));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert_eq!(err.detail(), Some("Invalid arguments"));
     mock.log.lock().unwrap().rpc_error = false;
     assert_eq!(echo(&client).await.unwrap(), json!({}));
     let log = mock.log.lock().unwrap();
@@ -812,4 +843,396 @@ async fn dynamic_store_outage_falls_back_only_in_single_tenant_dev() {
             .code(),
         "CONNECT_TRANSPORT"
     );
+}
+
+#[tokio::test]
+async fn mcp_tool_error_preserves_safe_structured_provider_detail() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // Structured JSON payload in structuredContent.
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [],
+        "structuredContent": {
+            "code": "PROVIDER_UNCONFIGURED",
+            "message": "Slack token not set"
+        }
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert!(!err.is_provably_pre_send());
+    assert_eq!(
+        err.detail(),
+        Some("PROVIDER_UNCONFIGURED: Slack token not set")
+    );
+    assert_eq!(
+        err.to_string(),
+        "CONNECT_TOOL_ERROR: PROVIDER_UNCONFIGURED: Slack token not set"
+    );
+
+    // Structured JSON encoded inside MCP text content block (e.g. Shopify userErrors).
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&json!({
+                "code": "SHOPIFY_USER_ERRORS",
+                "userErrors": [{"field": ["id"], "message": "Order already refunded"}]
+            })).unwrap()
+        }]
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert_eq!(
+        err.detail(),
+        Some("SHOPIFY_USER_ERRORS: Order already refunded")
+    );
+
+    // Plain multi-line text content block is collapsed to a single line and bounded to 300 chars.
+    let long_tail = "x".repeat(350);
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": format!("PROVIDER_UNCONFIGURED:\n\tSlack token not set {long_tail}")
+        }]
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    let detail = err.detail().expect("bounded detail");
+    assert!(detail.starts_with("PROVIDER_UNCONFIGURED: Slack token not set "));
+    assert!(!detail.contains('\n'));
+    assert!(!detail.contains('\t'));
+    assert_eq!(detail.chars().count(), MAX_TOOL_ERROR_DETAIL_CHARS);
+}
+
+#[tokio::test]
+async fn mcp_tool_error_redacts_raw_secrets_fail_closed() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    let shpat = format!("{}{}", "shpat_", "0123456789abcdef".repeat(2));
+    let sk_proj = format!("{}{}", "sk-proj-", "a".repeat(30));
+    let late_secret_padding = "a".repeat(320);
+
+    for (label, payload) in [
+        (
+            "shopify_admin_token_in_text",
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("Shopify auth failed for token {shpat}")
+                }]
+            }),
+        ),
+        (
+            "openai_project_key_in_structured_json",
+            json!({
+                "isError": true,
+                "content": [],
+                "structuredContent": {
+                    "code": "INVALID_API_KEY",
+                    "message": format!("Rejected key {sk_proj}")
+                }
+            }),
+        ),
+        (
+            "secret_past_truncation_boundary",
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("Upstream error {late_secret_padding} {shpat}")
+                }]
+            }),
+        ),
+        (
+            "raw_json_fallback_with_sensitive_key",
+            json!({
+                "isError": true,
+                "content": [],
+                "structuredContent": {
+                    "apiKey": "raw-unprefixed-secret-value"
+                }
+            }),
+        ),
+    ] {
+        mock.log.lock().unwrap().tool_result = Some(payload);
+        let err = echo(&client).await.unwrap_err();
+        assert_eq!(err.code(), "CONNECT_TOOL_ERROR", "{label}");
+        assert_eq!(err.detail(), Some(REDACTED_TOOL_ERROR_DETAIL), "{label}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("shpat_"), "{label}: {rendered}");
+        assert!(!rendered.contains("sk-proj-"), "{label}: {rendered}");
+        assert!(
+            !rendered.contains("raw-unprefixed-secret-value"),
+            "{label}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn extract_tool_output_with_meta_detects_simulated_demo_calls_without_mutating_value() {
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct BufferGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferGuard(self.0.clone())
+        }
+    }
+
+    let run_with_logs = |tool: &str, payload: Value| -> (ToolCallOutput, String) {
+        let buffer = BufferWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let parsed: CallToolResult = serde_json::from_value(payload).unwrap();
+        let out = tracing::subscriber::with_default(subscriber, || {
+            extract_tool_output_with_meta(tool, parsed)
+        })
+        .unwrap();
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (out, logs)
+    };
+
+    // 1. `_meta: { simulated: true, mode: "demo" }` marks `simulated = true` while preserving `value` untouched.
+    let expected = json!({"refundId": "ref_demo_1", "amountCents": 1500});
+    let (demo_structured, demo_logs) = run_with_logs(
+        "shopify.create_refund",
+        json!({
+            "content": [],
+            "structuredContent": expected,
+            "_meta": {"simulated": true, "mode": "demo"}
+        }),
+    );
+    assert!(demo_structured.simulated);
+    assert_eq!(demo_structured.value, expected);
+    assert!(
+        demo_logs.contains(
+            "connect tool executed in demo/simulated mode; no external provider mutation occurred"
+        ),
+        "expected simulated warning log, got: {demo_logs}"
+    );
+    assert!(demo_logs.contains("shopify.create_refund"), "{demo_logs}");
+    assert!(demo_logs.contains("simulated=true"), "{demo_logs}");
+
+    // 2. JSON text content block with `_meta.simulated: true` also sets `simulated = true` and preserves `value`.
+    let (demo_text, text_logs) = run_with_logs(
+        "stripe.issue_refund",
+        json!({
+            "content": [{"type": "text", "text": serde_json::to_string(&expected).unwrap()}],
+            "_meta": {"simulated": true}
+        }),
+    );
+    assert!(demo_text.simulated);
+    assert_eq!(demo_text.value, expected);
+    assert!(text_logs.contains("stripe.issue_refund"), "{text_logs}");
+
+    // 3. `_meta.mode == "demo"` alone also triggers `simulated = true`.
+    let (mode_only, mode_logs) = run_with_logs(
+        "shopify.cancel_order",
+        json!({
+            "content": [],
+            "structuredContent": expected,
+            "_meta": {"mode": "demo"}
+        }),
+    );
+    assert!(mode_only.simulated);
+    assert_eq!(mode_only.value, expected);
+    assert!(mode_logs.contains("shopify.cancel_order"), "{mode_logs}");
+
+    // 4. Normal live CallToolResult without `_meta.simulated` sets `simulated = false` and emits no warning.
+    for (label, payload) in [
+        (
+            "no_meta",
+            json!({
+                "content": [],
+                "structuredContent": expected
+            }),
+        ),
+        (
+            "live_meta",
+            json!({
+                "content": [],
+                "structuredContent": expected,
+                "_meta": {"simulated": false, "mode": "live"}
+            }),
+        ),
+    ] {
+        let (live, live_logs) = run_with_logs("shopify.create_refund", payload);
+        assert!(!live.simulated, "{label}");
+        assert_eq!(live.value, expected, "{label}");
+        assert!(
+            live_logs.is_empty(),
+            "{label}: unexpected warn logs: {live_logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invoke_with_meta_propagates_simulated_flag_over_mcp_wire_without_mutating_value() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // Demo/simulated MCP response over Streamable HTTP JSON-RPC.
+    let expected = json!({"orderId": "ord_42", "status": "refunded"});
+    mock.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let demo_out = client
+        .prepare(
+            "org",
+            "primary",
+            "echo",
+            &MockConnect::pin(),
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap()
+        .invoke_with_meta()
+        .await
+        .unwrap();
+    assert!(demo_out.simulated);
+    assert_eq!(demo_out.value, expected);
+
+    // Normal live MCP response without `_meta.simulated`.
+    mock.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected
+    })));
+    let live_out = client
+        .prepare(
+            "org",
+            "primary",
+            "echo",
+            &MockConnect::pin(),
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap()
+        .invoke_with_meta()
+        .await
+        .unwrap();
+    assert!(!live_out.simulated);
+    assert_eq!(live_out.value, expected);
+}
+
+#[tokio::test]
+async fn list_tools_propagates_demo_and_live_runtime_mode_metadata() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // 1. Combined demo metadata on tools/list sets demo_mode = true and runtime_mode = Some("demo").
+    mock.set_list_meta(Some(json!({
+        "mode": "demo",
+        "demoMode": true,
+        "simulated": true
+    })));
+    let demo = client.list_tools("org", "primary").await.unwrap();
+    assert!(demo.demo_mode);
+    assert_eq!(demo.runtime_mode.as_deref(), Some("demo"));
+    let demo_json = serde_json::to_value(&demo).unwrap();
+    assert_eq!(demo_json["demoMode"], json!(true));
+    assert_eq!(demo_json["runtimeMode"], json!("demo"));
+
+    // 2. Explicit live metadata on tools/list sets demo_mode = false and runtime_mode = Some("live").
+    mock.set_list_meta(Some(json!({
+        "mode": "live",
+        "demoMode": false
+    })));
+    let live = client.list_tools("org", "primary").await.unwrap();
+    assert!(!live.demo_mode);
+    assert_eq!(live.runtime_mode.as_deref(), Some("live"));
+    let live_json = serde_json::to_value(&live).unwrap();
+    assert_eq!(live_json["demoMode"], json!(false));
+    assert_eq!(live_json["runtimeMode"], json!("live"));
+
+    // 3. Individual demo signals and contradictory live+demo metadata all resolve fail-closed to demo.
+    for (label, meta) in [
+        ("demoMode_only", json!({"demoMode": true})),
+        ("mode_demo_only", json!({"mode": "demo"})),
+        ("simulated_only", json!({"simulated": true})),
+        (
+            "contradictory_live_and_demo",
+            json!({"mode": "live", "demoMode": true}),
+        ),
+    ] {
+        mock.set_list_meta(Some(meta));
+        let discovered = client.list_tools("org", "primary").await.unwrap();
+        assert!(discovered.demo_mode, "{label}");
+        assert_eq!(discovered.runtime_mode.as_deref(), Some("demo"), "{label}");
+    }
+
+    // 4. Absent or non-explicit metadata resolves to demo_mode = false and runtime_mode = None.
+    for (label, meta) in [
+        ("no_meta", None),
+        ("demoMode_false_only", Some(json!({"demoMode": false}))),
+    ] {
+        mock.set_list_meta(meta);
+        let unspecified = client.list_tools("org", "primary").await.unwrap();
+        assert!(!unspecified.demo_mode, "{label}");
+        assert_eq!(unspecified.runtime_mode, None, "{label}");
+        let serialized = serde_json::to_value(&unspecified).unwrap();
+        assert_eq!(serialized["demoMode"], json!(false), "{label}");
+        assert!(serialized.get("runtimeMode").is_none(), "{label}");
+    }
+
+    // 5. Legacy ConnectToolDiscovery JSON without demoMode/runtimeMode still deserializes cleanly.
+    let legacy: ConnectToolDiscovery = serde_json::from_value(json!({
+        "tools": [],
+        "skippedCount": 0,
+        "truncated": false
+    }))
+    .unwrap();
+    assert!(!legacy.demo_mode);
+    assert_eq!(legacy.runtime_mode, None);
+
+    // 6. Tool-level _meta demo markers override absent or live list-level _meta.
+    let mut demo_tool = echo_tool();
+    demo_tool["_meta"] = json!({"demoMode": true});
+    mock.set_tools(Some(vec![demo_tool]));
+    mock.set_list_meta(Some(json!({"mode": "live", "demoMode": false})));
+    let tool_meta_demo = client.list_tools("org", "primary").await.unwrap();
+    assert!(tool_meta_demo.demo_mode);
+    assert_eq!(tool_meta_demo.runtime_mode.as_deref(), Some("demo"));
+
+    let mut simulated_tool = echo_tool();
+    simulated_tool["_meta"] = json!({"simulated": true});
+    mock.set_tools(Some(vec![simulated_tool]));
+    mock.set_list_meta(None);
+    let tool_meta_simulated = client.list_tools("org", "primary").await.unwrap();
+    assert!(tool_meta_simulated.demo_mode);
+    assert_eq!(tool_meta_simulated.runtime_mode.as_deref(), Some("demo"));
+
+    // 7. Initialize-level _meta demo markers also surface during discovery.
+    let init_mock = MockConnect::start("org", "primary", "dev").await;
+    init_mock.set_initialize_meta(Some(json!({"mode": "demo"})));
+    let init_client = ConnectClient::new(&init_mock.endpoint.url, "dev");
+    let init_demo = init_client.list_tools("org", "primary").await.unwrap();
+    assert!(init_demo.demo_mode);
+    assert_eq!(init_demo.runtime_mode.as_deref(), Some("demo"));
 }

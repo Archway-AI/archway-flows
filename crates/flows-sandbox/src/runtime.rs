@@ -1,6 +1,6 @@
 use crate::{
     ABI_ALLOC_EXPORT, ABI_MEMORY_EXPORT, ABI_RUN_EXPORT, CacheStats, CompiledModuleCache,
-    DEFAULT_CACHE_CAPACITY, JsSource, SandboxError, SandboxLimits, TransformSpec,
+    DEFAULT_CACHE_CAPACITY, JsSource, SandboxError, SandboxFailure, SandboxLimits, TransformSpec,
     cache::Source,
     js::{JsExecRequest, JsSourceCache, JsStandbyPool, RunnerMode},
     limiter::Limiter,
@@ -98,6 +98,16 @@ impl WasmSandbox {
         self.execute_js_with_guard(source, input, limits, ()).await
     }
 
+    pub async fn execute_js_detailed(
+        &self,
+        source: &JsSource,
+        input: Value,
+        limits: SandboxLimits,
+    ) -> Result<SandboxExecutionResult, SandboxFailure> {
+        self.execute_js_with_guard_detailed(source, input, limits, ())
+            .await
+    }
+
     /// Runs `source` in a dedicated process-isolated `flows-js-runner` child while
     /// keeping `guard` (e.g. a tenant concurrency permit) and the sandbox semaphore
     /// owned by a supervising task until preparation, child kill, and OS reap finish.
@@ -108,6 +118,20 @@ impl WasmSandbox {
         limits: SandboxLimits,
         guard: G,
     ) -> Result<SandboxExecutionResult, SandboxError> {
+        self.execute_js_with_guard_detailed(source, input, limits, guard)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Runs `source` in a dedicated process-isolated `flows-js-runner` child,
+    /// returning sanitized, secret-scrubbed diagnostics on failure.
+    pub async fn execute_js_with_guard_detailed<G: Send + 'static>(
+        &self,
+        source: &JsSource,
+        input: Value,
+        limits: SandboxLimits,
+        guard: G,
+    ) -> Result<SandboxExecutionResult, SandboxFailure> {
         limits.validate()?;
         source.validate(limits.max_module_bytes)?;
         let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
@@ -121,7 +145,8 @@ impl WasmSandbox {
         let js_cache = self.js_cache.clone();
         let js_standby = self.js_standby.clone();
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<Result<SandboxExecutionResult, SandboxError>>();
+        let (done_tx, done_rx) =
+            oneshot::channel::<Result<SandboxExecutionResult, SandboxFailure>>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_for_drop = Arc::clone(&cancelled);
 
@@ -184,7 +209,7 @@ impl WasmSandbox {
             let (input_bytes, key, cached, source_owned) = match prep_outcome {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = done_tx.send(Err(err));
+                    let _ = done_tx.send(Err(err.into()));
                     return;
                 }
             };
@@ -226,7 +251,9 @@ impl WasmSandbox {
             }
         });
 
-        let result = done_rx.await.unwrap_or(Err(SandboxError::Trap));
+        let result = done_rx
+            .await
+            .unwrap_or_else(|_| Err(SandboxFailure::new(SandboxError::Trap)));
         cancel_handle.tx.take();
         result
     }

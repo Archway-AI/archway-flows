@@ -12,7 +12,8 @@ use temporalio_common::RetryPolicy;
 use temporalio_sdk::{ActivityOptions, LocalActivityOptions};
 
 const LOCAL_CODE_V1_PATCH: &str = "flows-local-code-v1";
-const MAX_LOCAL_CODE_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS;
+const CODE_TIMEOUT_V2_PATCH: &str = "flows-code-timeout-v2";
+const LEGACY_DEFAULT_TIMEOUT_MS: u64 = 250;
 const LOCAL_CODE_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn eligible_local_code(
@@ -20,9 +21,10 @@ fn eligible_local_code(
     request: &SandboxRunInput,
     local_timeout: Duration,
     options: &ActivityOptions,
+    max_local_timeout_ms: u64,
 ) -> bool {
     node.retry.is_none()
-        && request.limits.timeout_ms <= MAX_LOCAL_CODE_TIMEOUT_MS
+        && request.limits.timeout_ms <= max_local_timeout_ms
         && within_local_read_limits(local_timeout, options)
 }
 
@@ -44,6 +46,7 @@ fn prepare_sandbox(
     config: &Config,
     data: &Value,
     inline_js: bool,
+    timeout_v2: bool,
 ) -> StepResult<SandboxRunInput> {
     let (wasm_base64, transform_spec, js_source) = if !inline_js {
         // Legacy pre-Wave-5.1 replay path: ignore extra `language` / `code` fields
@@ -124,9 +127,14 @@ fn prepare_sandbox(
             })
             .collect(),
     };
-    let limits = serde_json::from_value::<SandboxLimits>(Value::Object(fields))
+    let has_explicit_timeout =
+        fields.contains_key("timeoutMs") || fields.contains_key("timeout_ms");
+    let mut limits = serde_json::from_value::<SandboxLimits>(Value::Object(fields))
         .map_err(|_| "INVALID_CONFIG")?
         .clamped();
+    if !timeout_v2 && !has_explicit_timeout {
+        limits.timeout_ms = LEGACY_DEFAULT_TIMEOUT_MS;
+    }
     Ok(SandboxRunInput {
         org_id: org_id.to_owned(),
         wasm_base64,
@@ -148,16 +156,27 @@ impl<W: State> Execution<'_, W> {
             return Err("UNSUPPORTED_NODE");
         };
         let inline_js = self.ctx.state(|state| state.flow().inline_js_code);
-        let request = prepare_sandbox(&self.run.org_id, config, data, inline_js)?;
+        let timeout_v2 = self.ctx.patched(CODE_TIMEOUT_V2_PATCH);
+        let max_local_timeout_ms = if timeout_v2 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            LEGACY_DEFAULT_TIMEOUT_MS
+        };
+        let request = prepare_sandbox(&self.run.org_id, config, data, inline_js, timeout_v2)?;
         step.input = request.input.clone();
         let mut options = self.run.options(Some(node));
         options.cancellation_token = Some(step.cancel.clone());
         let local_timeout = local_activity_timeout(self.run, LOCAL_CODE_ACTIVITY_TIMEOUT);
         let history_length = self.ctx.history_length();
-        if eligible_local_code(node, &request, local_timeout, &options)
-            && self
-                .ctx
-                .state(|s| s.flow().can_reserve_local_activity(history_length))
+        if eligible_local_code(
+            node,
+            &request,
+            local_timeout,
+            &options,
+            max_local_timeout_ms,
+        ) && self
+            .ctx
+            .state(|s| s.flow().can_reserve_local_activity(history_length))
             && self.ctx.patched(LOCAL_CODE_V1_PATCH)
             && let Some(reserved_task) = self
                 .ctx
@@ -215,6 +234,7 @@ mod tests {
             config.as_object().unwrap(),
             &json!({"trigger":{"value":42}}),
             true,
+            true,
         )
     }
 
@@ -271,29 +291,43 @@ mod tests {
     fn unpatched_replay_preserves_legacy_code_node_selection() {
         let data = json!({"trigger":{"value":42}});
         let legacy_wasm = json!({"wasmBase64":"AA==","language":"rust","code":"ignored"});
-        let req = prepare_sandbox("org", legacy_wasm.as_object().unwrap(), &data, false).unwrap();
+        let req =
+            prepare_sandbox("org", legacy_wasm.as_object().unwrap(), &data, false, false).unwrap();
         assert_eq!(req.wasm_base64.as_deref(), Some("AA=="));
         assert_eq!(req.js_source, None);
         assert_eq!(
-            prepare_sandbox("org", legacy_wasm.as_object().unwrap(), &data, true).err(),
+            prepare_sandbox("org", legacy_wasm.as_object().unwrap(), &data, true, true).err(),
             Some("INVALID_CONFIG")
         );
 
         let legacy_transform = json!({"transformSpec":"Identity","language":"rust"});
-        let req =
-            prepare_sandbox("org", legacy_transform.as_object().unwrap(), &data, false).unwrap();
+        let req = prepare_sandbox(
+            "org",
+            legacy_transform.as_object().unwrap(),
+            &data,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(req.transform_spec, Some(TransformSpec::Identity));
         assert_eq!(
-            prepare_sandbox("org", legacy_transform.as_object().unwrap(), &data, true).err(),
+            prepare_sandbox(
+                "org",
+                legacy_transform.as_object().unwrap(),
+                &data,
+                true,
+                true
+            )
+            .err(),
             Some("INVALID_CONFIG")
         );
 
         let code_only = json!({"code":"return 1;"});
         assert_eq!(
-            prepare_sandbox("org", code_only.as_object().unwrap(), &data, false).err(),
+            prepare_sandbox("org", code_only.as_object().unwrap(), &data, false, false).err(),
             Some("INVALID_CONFIG")
         );
-        assert!(prepare_sandbox("org", code_only.as_object().unwrap(), &data, true).is_ok());
+        assert!(prepare_sandbox("org", code_only.as_object().unwrap(), &data, true, true).is_ok());
 
         // Pre-Wave-5.1 histories rejected float spellings (5.0, 5e0) in IntArithmetic.operand.
         for raw in [
@@ -302,10 +336,10 @@ mod tests {
         ] {
             let cfg: Value = serde_json::from_str(raw).unwrap();
             assert_eq!(
-                prepare_sandbox("org", cfg.as_object().unwrap(), &data, false).err(),
+                prepare_sandbox("org", cfg.as_object().unwrap(), &data, false, false).err(),
                 Some("INVALID_CONFIG")
             );
-            assert!(prepare_sandbox("org", cfg.as_object().unwrap(), &data, true).is_ok());
+            assert!(prepare_sandbox("org", cfg.as_object().unwrap(), &data, true, true).is_ok());
         }
     }
 
@@ -372,13 +406,14 @@ mod tests {
         let NodeKind::Code(ref cfg) = fast_node.kind else {
             unreachable!()
         };
-        let fast_req = prepare_sandbox("org", cfg, &Value::Null, true).unwrap();
+        let fast_req = prepare_sandbox("org", cfg, &Value::Null, true, true).unwrap();
         let fast_opts = default_run.options(Some(&fast_node));
         assert!(eligible_local_code(
             &fast_node,
             &fast_req,
             local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
-            &fast_opts
+            &fast_opts,
+            DEFAULT_TIMEOUT_MS,
         ));
 
         let slow_node: NodeSpec = serde_json::from_value(json!({
@@ -392,12 +427,13 @@ mod tests {
         let NodeKind::Code(ref slow_cfg) = slow_node.kind else {
             unreachable!()
         };
-        let slow_req = prepare_sandbox("org", slow_cfg, &Value::Null, true).unwrap();
+        let slow_req = prepare_sandbox("org", slow_cfg, &Value::Null, true, true).unwrap();
         assert!(!eligible_local_code(
             &slow_node,
             &slow_req,
             local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
-            &default_run.options(Some(&slow_node))
+            &default_run.options(Some(&slow_node)),
+            DEFAULT_TIMEOUT_MS,
         ));
 
         let retry_node: NodeSpec = serde_json::from_value(json!({
@@ -411,7 +447,8 @@ mod tests {
             &retry_node,
             &fast_req,
             local_activity_timeout(&default_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
-            &default_run.options(Some(&retry_node))
+            &default_run.options(Some(&retry_node)),
+            DEFAULT_TIMEOUT_MS,
         ));
 
         let long_run = run(Some(60));
@@ -419,7 +456,8 @@ mod tests {
             &fast_node,
             &fast_req,
             local_activity_timeout(&long_run, LOCAL_CODE_ACTIVITY_TIMEOUT),
-            &long_run.options(Some(&fast_node))
+            &long_run.options(Some(&fast_node)),
+            DEFAULT_TIMEOUT_MS,
         ));
     }
 }

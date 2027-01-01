@@ -806,7 +806,8 @@ fn evidenced_child(code: &'static str, evidence: FailureEvidence) -> Failure {
         protos::temporal::api::failure::v1::ChildWorkflowExecutionFailureInfo,
     };
     use temporalio_sdk::WorkflowTermination;
-    let WorkflowTermination::Failed(failed) = evidenced_termination(code, Some(evidence)) else {
+    let WorkflowTermination::Failed(failed) = evidenced_termination(code, Some(evidence), None)
+    else {
         panic!("expected a failed batch child");
     };
     let encoded = DataConverter::default().to_failure(
@@ -926,7 +927,7 @@ fn only_terminal_child_failures_carry_evidence_across_the_boundary() {
     let run = run_input();
     let evidence = settled_evidence(&run);
     assert!(matches!(
-        evidenced_termination("CANCELLED", Some(evidence.clone())),
+        evidenced_termination("CANCELLED", Some(evidence.clone()), None),
         WorkflowTermination::Cancelled { .. }
     ));
     let recoverable = evidenced_child("AGENT_TOOL_ERROR", evidence.clone());
@@ -959,6 +960,7 @@ fn item_zero_refund(run: &FlowRunInput) -> FlowRun {
             action_id: action.into(),
             warrant_id: format!("war_{action}"),
             payload_sha256: format!("sha256:{}", "c".repeat(64)),
+            claims: None,
         })
         .to_vec();
     let receipt = AgentLoopFailureEvidence {
@@ -1161,7 +1163,7 @@ fn cancellation_never_replaces_a_governed_child_failure() {
         .chain(["AGENT_LOOP_RECEIPT_INVALID", "AGENT_TRANSCRIPT_MISMATCH"]);
     for code in governed {
         assert!(matches!(
-            evidenced_termination(code, Some(evidence.clone())),
+            evidenced_termination(code, Some(evidence.clone()), None),
             WorkflowTermination::Failed(_)
         ));
         let returned = evidenced_child(code, evidence.clone());
@@ -1302,8 +1304,13 @@ fn a_root_run_that_fails_to_record_a_step_after_a_mutation_keeps_the_completed_a
     assert_eq!(flow.failure_evidence, None);
 
     let details = |code: &'static str, completed: &ActionIds, patched: bool| {
-        let terminated =
-            termination_after_mutations(code, completed, flow.failure_evidence.clone(), || patched);
+        let terminated = termination_after_mutations(
+            code,
+            completed,
+            flow.failure_evidence.clone(),
+            None,
+            || patched,
+        );
         let WorkflowTermination::Failed(failed) = terminated else {
             panic!("expected a failed root run");
         };
@@ -1333,7 +1340,7 @@ fn a_root_run_that_fails_to_record_a_step_after_a_mutation_keeps_the_completed_a
     assert!(!root_keeps_cancellation("CANCELLED", false));
     assert!(!root_keeps_cancellation("STEP_RECORD_FAILED", true));
     assert!(matches!(
-        termination_after_mutations("CANCELLED", &flow.completed_action_ids, None, || true),
+        termination_after_mutations("CANCELLED", &flow.completed_action_ids, None, None, || true),
         WorkflowTermination::Failed(_)
     ));
 }
@@ -1422,7 +1429,7 @@ fn terminated(
     };
     use temporalio_sdk::WorkflowTermination;
     let WorkflowTermination::Failed(failed) =
-        termination_after_mutations(code, completed, evidence, || patched)
+        termination_after_mutations(code, completed, evidence, None, || patched)
     else {
         panic!("expected a failed run");
     };
@@ -1447,6 +1454,7 @@ fn a_governed_connect_write_on_an_earlier_item_turns_a_later_item_failure_into_a
                 output: json!({"refunded":true}),
                 action_id: "act_item_1".into(),
                 receipt_id: "rcpt_item_1".into(),
+                simulated: false,
             },
             tracked,
         );
@@ -1647,4 +1655,63 @@ fn thousands_of_completed_actions_keep_every_child_envelope_under_the_temporal_p
     let surfaced = child_evidence(&root).unwrap();
     assert_eq!(surfaced.completed_action_ids.count(), 9_001);
     assert_eq!(surfaced.cause.as_deref(), Some("HTTP_ERROR"));
+}
+
+#[test]
+fn body_may_wait_for_approval_detects_direct_manual_and_nested_approvals() {
+    let subflows = BTreeMap::new();
+    let plain_body = Body {
+        entry: "loop".into(),
+        nodes: vec![serde_json::from_value(json!({"id": "n", "type": "noop"})).unwrap()],
+        edges: vec![],
+    };
+    assert!(!body_may_wait_for_approval(&plain_body, &subflows));
+
+    let direct_approval = Body {
+        entry: "loop".into(),
+        nodes: vec![
+            serde_json::from_value(json!({
+                "id": "approve_hold",
+                "type": "approval",
+                "ledgerAction": "shopify.fulfillment_order.hold",
+                "target": "fo_1"
+            }))
+            .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&direct_approval, &subflows));
+
+    let manual_step = Body {
+        entry: "loop".into(),
+        nodes: vec![
+            serde_json::from_value(json!({"id": "n", "type": "noop", "runMode": "manual"}))
+                .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&manual_step, &subflows));
+
+    let nested_for_each = Body {
+        entry: "outer".into(),
+        nodes: vec![
+            serde_json::from_value(json!({
+                "id": "inner",
+                "type": "for_each",
+                "items": {"$expr": "loop.item.sub"},
+                "body": {
+                    "nodes": [{
+                        "id": "approve_inner",
+                        "type": "approval",
+                        "ledgerAction": "shopify.fulfillment_order.hold",
+                        "target": "fo_2"
+                    }],
+                    "edges": []
+                }
+            }))
+            .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&nested_for_each, &subflows));
 }

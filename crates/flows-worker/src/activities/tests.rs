@@ -599,3 +599,283 @@ async fn sandbox_holds_tenant_permit_during_execution_and_releases_it_afterwards
     assert_eq!(first.await.unwrap(), json!(42));
     assert_eq!(run_fast("busy").await.unwrap(), json!(42));
 }
+
+#[tokio::test]
+async fn unconfigured_ledger_fails_closed_only_on_ledger_activities() {
+    use flows_sandbox::{SandboxLimits, TransformSpec};
+
+    let services = WorkerServices::default();
+    let activities = FlowActivities::new(
+        &services,
+        ConnectClient::new("", ""),
+        None,
+        ControlPlaneClient::new("", "").unwrap(),
+    );
+    let sandbox_out = activities
+        .run_sandbox(SandboxRunInput {
+            org_id: "org_a".into(),
+            wasm_base64: None,
+            transform_spec: Some(TransformSpec::Identity),
+            js_source: None,
+            input: json!({ "ok": true }),
+            limits: SandboxLimits::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sandbox_out, json!({ "ok": true }));
+
+    let complete_err = activities
+        .run_complete_action(
+            CompleteAction::new(
+                Warrant {
+                    action_id: "act_1".into(),
+                    warrant_id: "war_1".into(),
+                    org_id: "org_a".into(),
+                    token: "war_v1.x.y".into(),
+                    payload_sha256: "a".repeat(64),
+                    claims: None,
+                },
+                "succeeded",
+                None,
+            ),
+            ShadowContext::default(),
+        )
+        .await;
+    assert_error(complete_err, "LEDGER_UNCONFIGURED", true);
+}
+
+#[tokio::test]
+async fn standalone_approvals_issue_verify_complete_and_fail_closed_with_configured_ledger() {
+    let secret = crate::ledger::derive_standalone_approval_secret("standalone-unit-secret");
+    let digest = "b".repeat(64);
+    let req = || StandaloneWarrantRequest {
+        org_id: "org_a".into(),
+        action_id: "local_act_0123456789abcdef".into(),
+        action: "orders.refund".into(),
+        payload_sha256: digest.clone(),
+    };
+
+    // 1. Standalone enabled with ledger=None issues a reference with no raw token and verifies cleanly.
+    let standalone_services = WorkerServices {
+        standalone_approval_secret: Some(secret.clone()),
+        ..WorkerServices::default()
+    };
+    let standalone = FlowActivities::new(
+        &standalone_services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        None,
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    let warrant_ref = standalone.run_issue_standalone_warrant(req()).unwrap();
+    assert!(!warrant_ref.to_string().contains("war_v1."));
+    let parsed: crate::ledger::WarrantReference = serde_json::from_value(warrant_ref).unwrap();
+    assert!(parsed.claims.warrant_id.starts_with("local_war_"));
+    assert_eq!(parsed.claims.org_id, "org_a");
+    assert_eq!(parsed.claims.action_id, "local_act_0123456789abcdef");
+    assert_eq!(parsed.claims.action, "orders.refund");
+    assert_eq!(parsed.claims.payload_sha256, digest);
+
+    let warrant = Warrant {
+        token: parsed.sha256.clone(),
+        org_id: parsed.claims.org_id.clone(),
+        action_id: parsed.claims.action_id.clone(),
+        warrant_id: parsed.claims.warrant_id.clone(),
+        payload_sha256: parsed.claims.payload_sha256.clone(),
+        claims: Some(parsed.claims.clone()),
+    };
+    assert!(verify_standalone_warrant(&secret, &warrant, "org_a").is_ok());
+    assert_eq!(
+        verify_standalone_warrant(&secret, &warrant, "other_org").unwrap_err(),
+        "WARRANT_ORG_MISMATCH"
+    );
+    let wrong_secret = crate::ledger::derive_standalone_approval_secret("different-secret");
+    assert_eq!(
+        verify_standalone_warrant(&wrong_secret, &warrant, "org_a").unwrap_err(),
+        "WARRANT_INVALID"
+    );
+    let mut tampered = warrant.clone();
+    tampered.token = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(
+        verify_standalone_warrant(&secret, &tampered, "org_a").unwrap_err(),
+        "WARRANT_INVALID"
+    );
+
+    // Non-local_act_ action ID is rejected even in standalone mode.
+    let mut non_local = req();
+    non_local.action_id = "act_external_1234".into();
+    assert_error(
+        standalone.run_issue_standalone_warrant(non_local),
+        "WARRANT_INVALID",
+        true,
+    );
+
+    // Complete action succeeds for local_act_ in standalone mode.
+    let completed = standalone
+        .run_complete_action(
+            CompleteAction::new(warrant.clone(), "succeeded", None),
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.action_id, "local_act_0123456789abcdef");
+    assert_eq!(completed.status, "succeeded");
+    assert!(completed.receipt_id.starts_with("local_rcpt_"));
+
+    // 2. Configured Action Ledger ALWAYS disables standalone approvals and refuses local_act_* fail-closed.
+    let ledger = MockLedger::start("org_a", &[], "succeeded").await;
+    let with_ledger = FlowActivities::new(
+        &standalone_services,
+        ConnectClient::new("http://127.0.0.1:1", "tok"),
+        ledger.client.clone(),
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    assert!(with_ledger.standalone_approval_secret.is_none());
+    assert_error(
+        with_ledger.run_issue_standalone_warrant(req()),
+        "STANDALONE_APPROVAL_DISABLED",
+        true,
+    );
+    let call = ToolCall {
+        org_id: "org_a".into(),
+        connect_profile_slug: "primary".into(),
+        tool: "orders.refund".into(),
+        schema_hash: format!("sha256:{}", "a".repeat(64)),
+        args: json!({"orderId": "ord_1"}),
+        idempotency_key: None,
+        read_only: false,
+        enforce_classification: None,
+        flow_slug: None,
+        run_id: None,
+        step_id: None,
+    };
+    assert_error(
+        execute_governed_tool(
+            &ledger.client,
+            &with_ledger.connect,
+            GovernedCall { call, warrant },
+        )
+        .await,
+        "WARRANT_INVALID",
+        true,
+    );
+}
+
+#[tokio::test]
+async fn connect_tools_propagate_simulated_meta_without_mutating_output_or_breaking_replay_json() {
+    let server = MockConnect::start("org_01", "primary", "dev").await;
+    let connect = ConnectClient::new(&server.endpoint.url, &server.endpoint.bearer);
+
+    // 1. Governed tool call with `_meta: { simulated: true, mode: "demo" }` propagates `simulated: true`
+    //    on GovernedResult while leaving schema-pinned `output` untouched.
+    let expected = json!({"order": 42, "refunded": true});
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let ledger = MockLedger::start("org_01", &[], "succeeded").await;
+    let demo_res = execute_governed_tool(&ledger.client, &connect, governed())
+        .await
+        .unwrap();
+    assert!(demo_res.simulated);
+    assert_eq!(demo_res.output, expected);
+    let demo_json = serde_json::to_value(&demo_res).unwrap();
+    assert_eq!(demo_json["simulated"], json!(true));
+    assert_eq!(demo_json["output"], expected);
+
+    // 2. Normal live governed tool call keeps `simulated: false` and omits `"simulated"` on the wire
+    //    for byte-identical Temporal replay compatibility with pre-existing histories.
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected
+    })));
+    let live_ledger = MockLedger::start("org_01", &[], "succeeded").await;
+    let live_res = execute_governed_tool(&live_ledger.client, &connect, governed())
+        .await
+        .unwrap();
+    assert!(!live_res.simulated);
+    assert_eq!(live_res.output, expected);
+    let live_json = serde_json::to_value(&live_res).unwrap();
+    assert!(live_json.get("simulated").is_none());
+
+    // 3. Legacy f7681eb GovernedResult JSON lacking `simulated` deserializes cleanly as `false`.
+    let legacy: GovernedResult = serde_json::from_value(json!({
+        "output": {"order": 42},
+        "action_id": "act_legacy",
+        "receipt_id": "rcpt_legacy"
+    }))
+    .unwrap();
+    assert!(!legacy.simulated);
+    assert_eq!(legacy.output, json!({"order": 42}));
+
+    // 4. Ungoverned Connect tool activity helper propagates `simulated` while preserving `value`.
+    let activities = FlowActivities::new(
+        &WorkerServices::default(),
+        connect,
+        None,
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let demo_tool = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"order": 42}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(flows_kernel::ir::SideEffects::None),
+                flow_slug: Some("demo-flow".into()),
+                run_id: Some("run_1".into()),
+                step_id: Some("step_1".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(demo_tool.simulated);
+    assert_eq!(demo_tool.value, expected);
+    let demo_tool_json = serde_json::to_value(&demo_tool).unwrap();
+    assert_eq!(demo_tool_json["simulated"], json!(true));
+    assert_eq!(demo_tool_json["value"], expected);
+    assert_eq!(
+        serde_json::from_value::<ToolCallOutput>(demo_tool_json).unwrap(),
+        demo_tool
+    );
+
+    server.set_tool_result(None);
+    let live_tool = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"order": 42}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(flows_kernel::ir::SideEffects::None),
+                flow_slug: Some("live-flow".into()),
+                run_id: Some("run_2".into()),
+                step_id: Some("step_2".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!live_tool.simulated);
+    assert_eq!(live_tool.value, json!({"order": 42}));
+    let live_tool_json = serde_json::to_value(&live_tool).unwrap();
+    assert!(live_tool_json.get("simulated").is_none());
+    assert_eq!(live_tool_json["value"], json!({"order": 42}));
+    assert_eq!(
+        serde_json::from_value::<ToolCallOutput>(live_tool_json).unwrap(),
+        live_tool
+    );
+}

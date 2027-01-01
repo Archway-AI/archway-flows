@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use temporalio_sdk::LocalActivityOptions;
 
 const INVALID: &str = "DATA_ERROR";
+const DATA_SHAPING_V2_PATCH: &str = "flows-data-shaping-v2";
 const TRANSFORM_FIELDS: &[&str] = &["fields", "pick", "omit", "merge", "rename"];
 
 pub(super) fn json_size(value: &impl Serialize, limit: usize) -> StepResult<Option<usize>> {
@@ -108,14 +109,27 @@ fn context(template: &Value, data: &Value) -> StepResult<Value> {
     Ok(ctx)
 }
 
-fn operation(kind: &NodeKind, data: &Value) -> StepResult<ShapeOperation> {
+fn operation(kind: &NodeKind, data: &Value, v2: bool) -> StepResult<ShapeOperation> {
     let input =
         |config: &Config, aliases: &[&str]| template(field(config, aliases).ok_or(INVALID)?, data);
     let items = |config| input(config, &["input", "items"]);
     Ok(match kind {
         NodeKind::SplitOut(config) => ShapeOperation::SplitOut {
             input: input(config, &["input", "source"])?,
-            spec: parse(select(config, &["path", "includeParentFields", "maxItems"]))?,
+            spec: parse(select(
+                config,
+                if v2 {
+                    &[
+                        "path",
+                        "includeParentFields",
+                        "maxItems",
+                        "ignoreMissing",
+                        "parentPrefix",
+                    ]
+                } else {
+                    &["path", "includeParentFields", "maxItems"]
+                },
+            ))?,
         },
         NodeKind::Aggregate(config) => {
             ShapeOperation::Aggregate {
@@ -257,7 +271,8 @@ impl<W: State> Execution<'_, W> {
                 spec: parse::<TransformSpec>(spec)?,
             }
         } else {
-            operation(&node.kind, data)?
+            let shaping_v2 = self.ctx.patched(DATA_SHAPING_V2_PATCH);
+            operation(&node.kind, data, shaping_v2)?
         };
         let request = ShapeInput { org_id, operation };
         step.input = shape_input_summary(&request)?;
@@ -266,10 +281,12 @@ impl<W: State> Execution<'_, W> {
         // DEFAULT_EXTERNALIZE_THRESHOLD_BYTES MUST use a new Temporal patch ID.
         if self.ctx.patched(super::step::BATCH_V1_REPLAY_PATCH) && inline(&request.operation)? {
             flows_data::validate_org_id(&request.org_id).map_err(|_| INVALID)?;
-            let output = request
-                .operation
-                .compute()
-                .map_err(|e| crate::activities::data_code(&e))?;
+            let output = if self.ctx.patched(DATA_SHAPING_V2_PATCH) {
+                request.operation.compute()
+            } else {
+                request.operation.compute_legacy()
+            }
+            .map_err(|e| crate::activities::data_code(&e))?;
             return self.externalize_output(output, step).await.map(Output::out);
         }
         let mut options = self.run.options(Some(node));
@@ -323,7 +340,8 @@ mod tests {
         let mut config = Config::new();
         config.insert("items".into(), json!([]));
         config.insert("field".into(), json!("_account.User2.id_3"));
-        let prepare = |config: &Config| operation(&NodeKind::Dedupe(config.clone()), &json!({}));
+        let prepare =
+            |config: &Config| operation(&NodeKind::Dedupe(config.clone()), &json!({}), true);
         let ShapeOperation::Dedupe { key_expr, .. } = prepare(&config).unwrap() else {
             panic!("expected dedupe");
         };

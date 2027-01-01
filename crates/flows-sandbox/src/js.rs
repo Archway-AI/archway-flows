@@ -1,6 +1,6 @@
 use crate::{
-    CacheStats, HARD_MAX_MODULE_BYTES, SandboxError, SandboxExecutionResult, SandboxLimits,
-    validation::parse_output,
+    CacheStats, HARD_MAX_MODULE_BYTES, SandboxError, SandboxExecutionResult, SandboxFailure,
+    SandboxLimits, sanitize_diagnostic, validation::parse_output,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -268,6 +268,8 @@ pub enum RunnerResponseMeta {
     },
     Err {
         error: SandboxError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 
@@ -424,7 +426,7 @@ impl JsStandbyPool {
         self: &Arc<Self>,
         req: JsExecRequest<'_>,
         mut cancel_rx: oneshot::Receiver<()>,
-    ) -> Result<(SandboxExecutionResult, Option<String>), SandboxError> {
+    ) -> Result<(SandboxExecutionResult, Option<String>), SandboxFailure> {
         let JsExecRequest {
             mode,
             language,
@@ -434,13 +436,13 @@ impl JsStandbyPool {
             deadline,
         } = req;
         if cancel_rx.try_recv().is_ok() {
-            return Err(SandboxError::TimedOut);
+            return Err(SandboxError::TimedOut.into());
         }
         let Some(remaining) = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
         else {
-            return Err(SandboxError::TimedOut);
+            return Err(SandboxError::TimedOut.into());
         };
         let header = RunnerRequestHeader {
             mode,
@@ -452,7 +454,7 @@ impl JsStandbyPool {
         };
         let header_bytes = serde_json::to_vec(&header).map_err(|_| SandboxError::Trap)?;
         if header_bytes.len() > MAX_HEADER_BYTES {
-            return Err(SandboxError::Trap);
+            return Err(SandboxError::Trap.into());
         }
 
         let runner_bin = resolve_js_runner_bin()?;
@@ -464,7 +466,7 @@ impl JsStandbyPool {
                 let Some(stdout) = spawned.stdout.take() else {
                     let _ = spawned.kill().await;
                     let _ = spawned.wait().await;
-                    return Err(SandboxError::Trap);
+                    return Err(SandboxError::Trap.into());
                 };
                 (spawned, stdout, false)
             };
@@ -495,7 +497,7 @@ impl JsStandbyPool {
                 if let Err(err) = write_res
                     && err.kind() != std::io::ErrorKind::BrokenPipe
                 {
-                    return Err(SandboxError::Trap);
+                    return Err(SandboxFailure::new(SandboxError::Trap));
                 }
             }
 
@@ -516,36 +518,39 @@ impl JsStandbyPool {
                             execution_started = true;
                         }
                         PHASE_RESPONSE => break,
-                        _ => return Err(phase_error(execution_started)),
+                        _ => return Err(phase_error(execution_started).into()),
                     },
-                    Err(_) => return Err(phase_error(execution_started)),
+                    Err(_) => return Err(phase_error(execution_started).into()),
                 }
             }
             let mut len_buf = [0u8; 4];
             if stdout.read_exact(&mut len_buf).await.is_err() {
-                return Err(phase_error(execution_started));
+                return Err(phase_error(execution_started).into());
             }
             let meta_len = u32::from_be_bytes(len_buf) as usize;
             if meta_len == 0 || meta_len > MAX_HEADER_BYTES {
-                return Err(phase_error(execution_started));
+                return Err(phase_error(execution_started).into());
             }
             let mut meta_buf = vec![0u8; meta_len];
             if stdout.read_exact(&mut meta_buf).await.is_err() {
-                return Err(phase_error(execution_started));
+                return Err(phase_error(execution_started).into());
             }
             let meta: RunnerResponseMeta =
                 serde_json::from_slice(&meta_buf).map_err(|_| phase_error(execution_started))?;
 
             match meta {
-                RunnerResponseMeta::Err { error } => {
+                RunnerResponseMeta::Err { error, detail } => {
                     let status = child
                         .wait()
                         .await
                         .map_err(|_| phase_error(execution_started))?;
                     if !status.success() {
-                        return Err(phase_error(execution_started));
+                        return Err(phase_error(execution_started).into());
                     }
-                    Err(error)
+                    Err(SandboxFailure::with_detail(
+                        error,
+                        detail.and_then(|d| sanitize_diagnostic(&d)),
+                    ))
                 }
                 RunnerResponseMeta::Ok {
                     output_bytes,
@@ -556,19 +561,19 @@ impl JsStandbyPool {
                     if output_json_len > limits.max_output_bytes
                         || output_bytes > limits.max_output_bytes
                     {
-                        return Err(SandboxError::OutputTooLarge);
+                        return Err(SandboxError::OutputTooLarge.into());
                     }
                     if compiled_len > max_compiled {
-                        return Err(SandboxError::ModuleTooLarge);
+                        return Err(SandboxError::ModuleTooLarge.into());
                     }
                     let mut output_buf = vec![0u8; output_json_len];
                     if stdout.read_exact(&mut output_buf).await.is_err() {
-                        return Err(phase_error(execution_started));
+                        return Err(phase_error(execution_started).into());
                     }
                     let compiled_module = if compiled_len > 0 {
                         let mut compiled_buf = vec![0u8; compiled_len];
                         if stdout.read_exact(&mut compiled_buf).await.is_err() {
-                            return Err(phase_error(execution_started));
+                            return Err(phase_error(execution_started).into());
                         }
                         Some(
                             String::from_utf8(compiled_buf)
@@ -582,7 +587,7 @@ impl JsStandbyPool {
                         .await
                         .map_err(|_| phase_error(execution_started))?;
                     if !status.success() {
-                        return Err(phase_error(execution_started));
+                        return Err(phase_error(execution_started).into());
                     }
                     Ok((output_buf, output_bytes, fuel_consumed, compiled_module))
                 }
@@ -591,10 +596,10 @@ impl JsStandbyPool {
 
         let outcome = tokio::select! {
             biased;
-            _ = &mut cancel_rx => Err(SandboxError::TimedOut),
+            _ = &mut cancel_rx => Err(SandboxFailure::new(SandboxError::TimedOut)),
             timed = timeout_at(deadline.into(), io_future) => match timed {
                 Ok(inner) => inner,
-                Err(_) => Err(SandboxError::TimedOut),
+                Err(_) => Err(SandboxFailure::new(SandboxError::TimedOut)),
             }
         };
 
@@ -604,19 +609,19 @@ impl JsStandbyPool {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 if Instant::now() >= deadline {
-                    return Err(SandboxError::TimedOut);
+                    return Err(SandboxError::TimedOut.into());
                 }
                 return Err(err);
             }
         };
 
         if Instant::now() >= deadline {
-            return Err(SandboxError::TimedOut);
+            return Err(SandboxError::TimedOut.into());
         }
 
         let output = parse_output(&output_buf)?;
         if Instant::now() >= deadline {
-            return Err(SandboxError::TimedOut);
+            return Err(SandboxError::TimedOut.into());
         }
         Ok((
             SandboxExecutionResult {

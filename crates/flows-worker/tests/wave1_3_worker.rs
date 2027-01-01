@@ -421,7 +421,7 @@ async fn replay_steps(h: &Harness) -> TestResult<()> {
     assert_eq!(run.records.len(), 1);
     assert_eq!(run.step("write_step")["replayed"], true);
     assert_eq!(run.step("write_step")["replay_start_node_id"], "write_step");
-    assert_no_retry(&run, "connect.invoke_tool");
+    assert_no_retry(&run, "connect.invoke_tool_with_meta");
     assert_eq!(h.connect.count(READ), 0);
     assert_eq!(h.connect.count(WRITE), 1);
     assert_eq!(h.connect.args(WRITE), [json!({"orderId":"from-seed"})]);
