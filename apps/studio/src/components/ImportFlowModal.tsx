@@ -447,16 +447,23 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
   );
 }
 
-export function TurnedOffStepList({ steps }: { steps: readonly ImportTurnedOffStep[] }) {
+function turnedOffStepText(step: ImportTurnedOffStep, refused: boolean): string {
+  if (refused) return 'This step was turned off in the file. Nothing from this file is saved.';
+  if (!step.reviewReason) return describeImportIssue({ code: 'N8N_DISABLED_NODE', message: '' }, 'warning');
+  return `This step was turned off in the file, but it needs review, so it blocks publishing. ${step.reviewReason} Replace it or remove it before publishing.`;
+}
+
+export function TurnedOffStepList({ steps, refused = false }: { steps: readonly ImportTurnedOffStep[]; refused?: boolean }) {
   const count = steps.length;
+  const reviewFirst = [...steps.filter(step => step.reviewReason), ...steps.filter(step => !step.reviewReason)];
   return (
     <section className="w5c-import-section">
       <span className="studio-field-label">Turned-off steps</span>
       {count > PLACEHOLDERS_SHOWN && <p>{`Showing the first ${PLACEHOLDERS_SHOWN} of ${count} turned-off steps.`}</p>}
       <ul className="studio-issue-list">
-        {steps.slice(0, PLACEHOLDERS_SHOWN).map(step => (
+        {reviewFirst.slice(0, PLACEHOLDERS_SHOWN).map(step => (
           <li key={step.nodeId}>
-            <strong>{step.title}</strong>: {describeImportIssue({ code: 'N8N_DISABLED_NODE', message: '' }, 'warning')}
+            <strong>{step.title}</strong>: {turnedOffStepText(step, refused)}
           </li>
         ))}
       </ul>
@@ -856,6 +863,8 @@ export function ImportFlowModal({
       ),
   );
   const turnedOffCount = preview?.kind === 'flow' ? preview.turnedOffSteps.length : 0;
+  const reviewOffCount = preview?.kind === 'flow' ? preview.turnedOffSteps.filter(step => step.reviewReason).length : 0;
+  const quietOffCount = turnedOffCount - reviewOffCount;
   const allTurnedOffInTable = Boolean(
     showsSteps && preview.turnedOffSteps.every(step => preview.graph!.nodes.some(node => node.id === step.nodeId)),
   );
@@ -1330,7 +1339,7 @@ export function ImportFlowModal({
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
-                          preview.turnedOffSteps.some(step => step.nodeId === node.id) ? <Badge tone="idle">Not translated</Badge>
+                          preview.turnedOffSteps.some(step => step.nodeId === node.id && !step.reviewReason) ? <Badge tone="idle">Not translated</Badge>
                             : node.role === 'placeholder' ? <Badge tone="warn">Blocks publishing</Badge>
                             : accountState.rows.some(row => (!row.chosen || row.needsSignIn) && row.need.steps.some(step => step.nodeId === node.id))
                               ? <Badge tone="warn">Needs an account</Badge> : <Badge tone="ok">Brought in</Badge> },
@@ -1351,11 +1360,18 @@ export function ImportFlowModal({
                           : 'Some steps stay as placeholders. Replace or remove them before publishing.'}
                       </p>
                     ) : null}
-                    {turnedOffCount > 0 && (
+                    {reviewOffCount > 0 && (
+                      <p className="studio-muted import-placeholder-note" role="status">
+                        {reviewOffCount === 1
+                          ? 'One turned-off step needs review, so it blocks publishing. Replace it or remove it before publishing.'
+                          : `${reviewOffCount} turned-off steps need review, so they block publishing. Replace or remove them before publishing.`}
+                      </p>
+                    )}
+                    {quietOffCount > 0 && (
                       <p className="studio-muted import-placeholder-note">
-                        {turnedOffCount === 1
+                        {quietOffCount === 1
                           ? 'One turned-off step stays as a placeholder that does nothing. It does not block publishing.'
-                          : `${turnedOffCount} turned-off steps stay as placeholders that do nothing. They do not block publishing.`}
+                          : `${quietOffCount} turned-off steps stay as placeholders that do nothing. They do not block publishing.`}
                       </p>
                     )}
                   </div>
@@ -1398,8 +1414,8 @@ export function ImportFlowModal({
                   <PlaceholderStepList warnings={preview.placeholderWarnings} />
                 )}
 
-                {preview.kind === 'flow' && !allTurnedOffInTable && preview.turnedOffSteps.length > 0 && (
-                  <TurnedOffStepList steps={preview.turnedOffSteps} />
+                {preview.kind === 'flow' && (!allTurnedOffInTable || reviewOffCount > 0) && preview.turnedOffSteps.length > 0 && (
+                  <TurnedOffStepList steps={preview.turnedOffSteps} refused={!preview.ok} />
                 )}
 
                 {notices.length > 0 && (

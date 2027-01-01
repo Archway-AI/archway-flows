@@ -62,6 +62,29 @@ it('saves a file whose only finding is a turned-off step without marking it', ()
   expect(preview.migrationAssessment.unresolvedPlaceholderCount).toBe(0);
 });
 
+const getOrders = {
+  name: 'Get orders',
+  type: 'n8n-nodes-base.shopify',
+  parameters: { resource: 'order', operation: 'getAll', returnAll: false, limit: 25 },
+};
+const turnedOffReader = {
+  name: 'Reader',
+  type: 'n8n-nodes-base.set',
+  disabled: true,
+  parameters: { values: { string: [{ name: 'to', value: '={{ $json.email }}' }] } },
+};
+
+it('names the review that blocks a turned-off step after a list step, as Check does', () => {
+  const { preview, check, step } = previewChain(getOrders, turnedOffReader, turnedOff);
+  expect(check.mustFix.map(finding => [finding.code, finding.nodeId])).toEqual([['MIGRATION_REVIEW_REQUIRED', step('Reader').id]]);
+  expect(publishBlocked(check)).toBe(true);
+  expect(preview.placeholderWarnings).toEqual([]);
+  expect(preview.turnedOffSteps.filter(off => off.reviewReason).map(off => off.nodeId))
+    .toEqual(check.mustFix.map(finding => finding.nodeId));
+  expect(preview.turnedOffSteps.map(off => off.title)).toEqual(['Reader', 'Off']);
+  expect(preview.turnedOffSteps[0]!.reviewReason).toContain('(email)');
+});
+
 it('still marks and blocks an unsupported step beside a turned-off one', () => {
   const { preview, check, step } = previewChain(turnedOff, { name: 'Mystery', type: 'example.unsupported', parameters: {} });
   expect(preview.placeholderWarnings.map(warning => warning.title)).toEqual(['Mystery']);

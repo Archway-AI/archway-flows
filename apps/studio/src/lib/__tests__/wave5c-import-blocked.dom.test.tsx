@@ -179,16 +179,23 @@ describe('import preview step names', () => {
 });
 
 describe('a turned-off step in the preview', () => {
-  const chain = (...extra: readonly Record<string, unknown>[]) => {
-    const nodes = [
-      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
-      { name: 'Off', type: 'n8n-nodes-base.set', disabled: true, parameters: {} },
-      ...extra,
-    ];
+  const chainOf = (...steps: readonly Record<string, unknown>[]) => {
+    const nodes = [{ name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} }, ...steps];
     const connections = Object.fromEntries(
       nodes.slice(1).map((node, index) => [nodes[index]!.name, { main: [[{ node: node.name, type: 'main', index: 0 }]] }]),
     );
     return JSON.stringify({ name: 'Chain', nodes, connections });
+  };
+  const quiet = (name: string) => ({ name, type: 'n8n-nodes-base.set', disabled: true, parameters: {} });
+  const reader = (name: string, field: string) => ({
+    ...quiet(name),
+    parameters: { values: { string: [{ name: 'to', value: `={{ $json.${field} }}` }] } },
+  });
+  const chain = (...extra: readonly Record<string, unknown>[]) => chainOf(quiet('Off'), ...extra);
+  const getOrders = {
+    name: 'Get orders',
+    type: 'n8n-nodes-base.shopify',
+    parameters: { resource: 'order', operation: 'getAll', returnAll: false, limit: 25 },
   };
 
   async function open(source: string) {
@@ -220,8 +227,77 @@ describe('a turned-off step in the preview', () => {
     const states = Array.from(dialog.querySelectorAll('.studio-import-steps tbody tr'), row =>
       Array.from(row.querySelectorAll('td'), cell => cell.textContent?.trim()),
     );
-    return { dialog: dialog.textContent, summary: host.querySelector('[data-summary]')!.textContent, states };
+    const turnedOffList = Array.from(dialog.querySelectorAll('section'))
+      .find(section => section.querySelector('.studio-field-label')?.textContent === 'Turned-off steps');
+    const listed = Array.from(turnedOffList?.querySelectorAll('li') ?? [], item => item.textContent);
+    return { dialog: dialog.textContent, summary: host.querySelector('[data-summary]')!.textContent, states, listed };
   }
+
+  it('is shown as blocking, with the reason, when it reads one field after a list step', async () => {
+    const { dialog, summary, states, listed } = await open(chainOf(getOrders, reader('Reader', 'email')));
+    expect(states).toContainEqual(['Reader', 'Placeholder', 'Blocks publishing']);
+    expect(dialog).toContain('Activation blocked');
+    expect(dialog).toContain('One turned-off step needs review, so it blocks publishing. Replace it or remove it before publishing.');
+    expect(dialog).not.toContain('not block publishing');
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatch(/^Reader: This step was turned off in the file, but it needs review, so it blocks publishing\. .*\(email\).* Replace it or remove it before publishing\.$/);
+    expect(summary).toContain('1 turned-off step needs review and blocks publishing. Replace it or remove it before publishing.');
+    expect(summary).not.toContain('stays as a placeholder');
+    expect(summary).not.toContain('setting up');
+  });
+
+  it('counts two of each kind apart in one file', async () => {
+    const { dialog, summary, states, listed } = await open(
+      chainOf(getOrders, quiet('Quiet'), reader('Reader', 'email'), quiet('Still'), reader('Also', 'name')),
+    );
+    expect(states.filter(row => row[2] === 'Blocks publishing').map(row => row[0])).toEqual(['Reader', 'Also']);
+    expect(states.filter(row => row[2] === 'Not translated').map(row => row[0])).toEqual(['Quiet', 'Still']);
+    expect(dialog).toContain('2 turned-off steps need review, so they block publishing. Replace or remove them before publishing.');
+    expect(dialog).toContain('2 turned-off steps stay as placeholders that do nothing. They do not block publishing.');
+    expect(listed.map(item => item!.split(':')[0])).toEqual(['Reader', 'Also', 'Quiet', 'Still']);
+    expect(listed[2]).toBe('Quiet: A step was turned off in the file. It stays as a placeholder.');
+    expect(summary).toContain('2 turned-off steps need review and block publishing. Replace or remove them before publishing.');
+    expect(summary).toContain('2 turned-off steps stay as placeholders');
+    expect(summary).not.toContain('setting up');
+  });
+
+  it('uses the plural sentence for two that do not block', async () => {
+    const { dialog, summary, listed } = await open(chain(quiet('Still')));
+    expect(dialog).toContain('2 turned-off steps stay as placeholders that do nothing. They do not block publishing.');
+    expect(dialog).not.toContain('needs review, so');
+    expect(dialog).not.toContain('need review, so');
+    expect(listed).toEqual([]);
+    expect(summary).toContain('2 turned-off steps stay as placeholders');
+    expect(summary).not.toContain('block publishing');
+  });
+
+  it('is still said to block beside a real placeholder', async () => {
+    const { dialog, summary } = await open(
+      chainOf(getOrders, reader('Reader', 'email'), { name: 'Mystery', type: 'example.unsupported', parameters: {} }),
+    );
+    expect(dialog).toContain('1 step stays as an unresolved migration placeholder. Publishing is blocked until you replace or remove it.');
+    expect(dialog).toContain('One turned-off step needs review, so it blocks publishing.');
+    expect(dialog).not.toContain('not block publishing');
+    expect(summary).toContain('1 unresolved migration placeholder blocks publishing until replaced or removed');
+    expect(summary).toContain('1 turned-off step needs review and blocks publishing.');
+  });
+
+  it('is listed ahead of a long run of steps that do not block', async () => {
+    const many = Array.from({ length: 20 }, (_, index) => quiet(`Quiet ${index + 1}`));
+    const { listed } = await open(chainOf(getOrders, ...many, reader('Reader', 'email')));
+    expect(listed).toHaveLength(20);
+    expect(listed[0]).toMatch(/^Reader: .*needs review, so it blocks publishing/);
+  });
+
+  it('is not said to stay as a placeholder in the short list of a refused file', async () => {
+    const agent = { name: 'Agent', type: '@n8n/n8n-nodes-langchain.agent', parameters: { promptType: 'define', text: 'hi' } };
+    const { dialog, listed } = await open(chainOf(getOrders, reader('Reader', 'email'), quiet('Quiet'), agent));
+    expect(dialog).toContain('Blocked');
+    expect(listed).toEqual([
+      'Reader: This step was turned off in the file. Nothing from this file is saved.',
+      'Quiet: This step was turned off in the file. Nothing from this file is saved.',
+    ]);
+  });
 
   it('is listed as a placeholder and is not said to block', async () => {
     const { dialog, summary, states } = await open(chain());

@@ -100,6 +100,7 @@ export interface MigrationAssessment {
 export interface ImportTurnedOffStep {
   readonly nodeId: string;
   readonly title: string;
+  readonly reviewReason?: string;
 }
 
 export interface StudioFlowImportSuccessOrBlocked {
@@ -1046,7 +1047,10 @@ function collectTurnedOffSteps(
   const rawNodes = Array.isArray(definition.nodes) ? definition.nodes : [];
   return collectAllNodes(rawNodes).flatMap(node => {
     if (typeof node.id !== 'string' || !turnedOff.delete(node.id) || isMigrationPlaceholderNode(node)) return [];
-    return [{ nodeId: node.id, title: stepTitle(node) }];
+    const reviewReason = isManualReviewRequired(node)
+      ? withoutRawSecrets(extractManualReviewReasons(node, 'node').join(' '), 'Review this migrated step before publishing.')
+      : undefined;
+    return [{ nodeId: node.id, title: stepTitle(node), ...(reviewReason ? { reviewReason } : {}) }];
   });
 }
 
