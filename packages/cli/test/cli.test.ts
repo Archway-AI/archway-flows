@@ -1843,7 +1843,7 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[stale-ledger-required\]/);
     assert.match(badRun.stderr, /\[ambiguous-webhook-secret-env\]/);
     assert.match(badRun.stderr, /\[stale-recharge-legacy-hmac\]/);
-    assert.match(badRun.stderr, /\[stale-iso4217-count-161\]/);
+    assert.match(badRun.stderr, /\[stale-iso4217-count\]/);
     assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
     assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
     assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
@@ -1968,14 +1968,15 @@ test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-S
         '# commerce-mcp',
         'Klaviyo API revision: `2026-07-15`.',
         'Currency minor-unit precision covers the canonical 166 active ISO-4217 Table A.1 decimal codes (excluding retired codes like BGN, ANG, HRK, SLL, ZWL).',
-        'Latency target: 161 ms median on port 161.',
+        'Latency target: 161 ms median on port 161 and 165 ms p95.',
       ].join('\n') + '\n',
     );
     await writeFile(
       standaloneReadmePath,
       [
         '# Standalone Workflows',
-        'Recharge supports V2 `X-Recharge-Webhook-Signature: t=<epoch>,v1=<hex>` + `X-Recharge-Webhook-Timestamp` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`) and legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`).',
+        'Currency conversion uses the canonical 166 active ISO-4217 Table A.1 decimal codes.',
+        'Recharge supports V2 `X-Recharge-Webhook-Signature: t=<epoch>,v1=<hex>` + `X-Recharge-Webhook-Timestamp` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`, not plain HMAC-SHA256 over the raw body) and legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`).',
         'Alternatively, legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`) is verified alongside V2 `X-Recharge-Webhook-Signature` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`).',
         'Supports Recharge (`X-Recharge-Webhook-Signature` V2 and `X-Recharge-Hmac-Sha256` legacy `SHA-256(clientSecret + rawBody)`) and Shopify (`X-Shopify-Hmac-Sha256`, HMAC-SHA256 over raw body).',
       ].join('\n') + '\n',
@@ -1983,7 +1984,7 @@ test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-S
     const accurateMergedRun = runCheck();
     assert.equal(accurateMergedRun.status, 0, `Expected accurate merged docs to pass: ${accurateMergedRun.stderr}`);
 
-    // Stale Recharge claims in optional examples/standalone/README.md must fail closed.
+    // Stale legacy Recharge claims in optional examples/standalone/README.md must fail closed.
     const staleRechargeCases = [
       'Recharge failed-charge recovery uses `X-Recharge-Hmac-Sha256` HMAC-SHA256 verification.\n',
       'Supports native HMAC-SHA256 webhooks for Shopify (`X-Shopify-Hmac-Sha256`),\nLoop Returns (`X-Loop-Signature`), and Recharge (`X-Recharge-Hmac-Sha256`).\n',
@@ -1997,15 +1998,79 @@ test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-S
       assert.match(staleRechargeRun.stderr, /\[stale-recharge-legacy-hmac\]/, staleText);
     }
 
-    // Restore accurate standalone README and verify stale 161 ISO-4217 count in optional packages/commerce-mcp/README.md fails closed.
+    // Stale Recharge V2 body-only HMAC descriptions (without <timestamp>.<rawBody>) must fail closed across optional AND core docs.
+    const staleRechargeV2Cases = [
+      'Recharge V2 (`X-Recharge-Webhook-Signature`) verifies `HMAC-SHA256(clientSecret, rawBody)`.\n',
+      'Recharge verifies `X-Recharge-Webhook-Signature` with HMAC-SHA256 over the raw body.\n',
+      'Recharge V2 uses HMAC-SHA256 over raw request bytes on `X-Recharge-Webhook-Signature`.\n',
+      'Verifies `X-Recharge-Webhook-Signature` using body-only HMAC-SHA256.\n',
+      'Supports HMAC-SHA256 over the raw body for Shopify (`X-Shopify-Hmac-Sha256`), Loop Returns (`X-Loop-Signature`), and Recharge (`X-Recharge-Webhook-Signature`).\n',
+      'Recharge V2 (`X-Recharge-Webhook-Signature`) verifies HMAC-SHA256 without a timestamp.\n',
+    ];
+    for (const staleV2Text of staleRechargeV2Cases) {
+      await writeFile(standaloneReadmePath, `# Standalone Workflows\n\n${staleV2Text}`);
+      const staleV2Standalone = runCheck();
+      assert.notEqual(staleV2Standalone.status, 0, `Expected failure in standalone README for stale Recharge V2 claim: ${staleV2Text}`);
+      assert.match(staleV2Standalone.stderr, /\[stale-recharge-v2-hmac\]/, staleV2Text);
+    }
+    // Also verify stale Recharge V2 body-only HMAC fails in packages/commerce-mcp/README.md and core README.md.
     await writeFile(standaloneReadmePath, '# Standalone Workflows\n');
     await writeFile(
       mcpReadmePath,
-      '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nSupports all 161 active ISO-4217 currencies.\n',
+      '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nRecharge V2 (`X-Recharge-Webhook-Signature`) verifies HMAC-SHA256 over the raw body.\n',
     );
-    const staleIsoRun = runCheck();
-    assert.notEqual(staleIsoRun.status, 0, 'Expected failure for stale 161 active ISO-4217 count');
-    assert.match(staleIsoRun.stderr, /\[stale-iso4217-count-161\]/);
+    const staleV2Mcp = runCheck();
+    assert.notEqual(staleV2Mcp.status, 0, 'Expected failure in commerce-mcp README for stale Recharge V2 body-only HMAC');
+    assert.match(staleV2Mcp.stderr, /\[stale-recharge-v2-hmac\]/);
+
+    const cleanMcpReadme = '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nSupports 166 active ISO-4217 currencies.\n';
+    await writeFile(mcpReadmePath, cleanMcpReadme);
+    const origReadme = await readFile(join(repoRoot, 'README.md'), 'utf8');
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      `${origReadme}\nRecharge V2 (\`X-Recharge-Webhook-Signature\`) verifies \`HMAC-SHA256(clientSecret, rawBody)\`.\n`,
+    );
+    const staleV2Core = runCheck();
+    assert.notEqual(staleV2Core.status, 0, 'Expected failure in core README.md for stale Recharge V2 body-only HMAC');
+    assert.match(staleV2Core.stderr, /\[stale-recharge-v2-hmac\]/);
+    await writeFile(join(syntheticRoot, 'README.md'), origReadme);
+
+    // Arbitrary wrong ISO-4217 active counts (161, 165, 167) must fail closed in BOTH packages/commerce-mcp/README.md AND examples/standalone/README.md AND core docs.
+    for (const wrongCount of [161, 165, 167]) {
+      await writeFile(standaloneReadmePath, '# Standalone Workflows\n');
+      await writeFile(
+        mcpReadmePath,
+        `# commerce-mcp\n\nKlaviyo API revision: \`2026-07-15\`.\nSupports all ${wrongCount} active ISO-4217 currencies.\n`,
+      );
+      const staleIsoMcp = runCheck();
+      assert.notEqual(staleIsoMcp.status, 0, `Expected failure in commerce-mcp README for ${wrongCount} active ISO-4217`);
+      assert.match(staleIsoMcp.stderr, /\[stale-iso4217-count\]/, `commerce-mcp ${wrongCount}`);
+
+      await writeFile(mcpReadmePath, cleanMcpReadme);
+      await writeFile(
+        standaloneReadmePath,
+        `# Standalone Workflows\n\nCurrency precision covers ${wrongCount} active ISO-4217 Table A.1 codes.\n`,
+      );
+      const staleIsoStandalone = runCheck();
+      assert.notEqual(staleIsoStandalone.status, 0, `Expected failure in standalone README for ${wrongCount} active ISO-4217`);
+      assert.match(staleIsoStandalone.stderr, /\[stale-iso4217-count\]/, `standalone ${wrongCount}`);
+    }
+
+    // Core README.md with arbitrary wrong ISO-4217 active count (165) must also fail closed.
+    await writeFile(standaloneReadmePath, '# Standalone Workflows\nSupports 166 active ISO-4217 currencies.\n');
+    await writeFile(mcpReadmePath, cleanMcpReadme);
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      `${origReadme}\nSupports 165 active ISO-4217 currencies.\n`,
+    );
+    const staleIsoCore = runCheck();
+    assert.notEqual(staleIsoCore.status, 0, 'Expected failure in core README.md for 165 active ISO-4217');
+    assert.match(staleIsoCore.stderr, /\[stale-iso4217-count\]/);
+
+    // Restore accurate core + optional docs -> passes cleanly.
+    await writeFile(join(syntheticRoot, 'README.md'), origReadme);
+    const finalPassRun = runCheck();
+    assert.equal(finalPassRun.status, 0, `Expected accurate restored docs to pass: ${finalPassRun.stderr}`);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }

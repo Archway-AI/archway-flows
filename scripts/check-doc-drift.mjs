@@ -60,22 +60,104 @@ const GLOBAL_FORBIDDEN_RULES = [
     pattern: /\bARCHWAY_FLOWS_WEBHOOK_SECRET\b/,
     message: 'Do not document ARCHWAY_FLOWS_WEBHOOK_SECRET for per-flow signed webhooks; use token-bound env:ARCHWAY_FLOWS_WH_* references via mint-token --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_....',
   },
-  {
-    id: 'stale-iso4217-count-161',
-    pattern: /(?:\b161\b[^\n]{0,80}(?:ISO[- ]?4217|Table\s+A\.1|currenc(?:y|ies)|minor[- ]unit)|(?:ISO[- ]?4217|Table\s+A\.1|currenc(?:y|ies)|minor[- ]unit)[^\n]{0,80}\b161\b)/i,
-    message: 'Stale active ISO-4217 currency precision count (161); must reflect the canonical 166 active ISO-4217 Table A.1 decimal codes (excluding retired historical codes like BGN, ANG, HRK, SLL, ZWL).',
-  },
 ];
 
-const RECHARGE_PLAIN_HMAC_RAW_BODY_RE =
-  /\bRecharge\b(?:(?!\b(?:Shopify|Loop)\b|X-Recharge-Webhook-Signature)[^.\n]){0,120}\bHMAC-SHA-?256\s*(?:\(\s*(?:client)?secret\s*,\s*(?:raw)?body\s*\)|over\s+(?:the\s+)?raw\s+(?:request\s+)?(?:body|bytes))/i;
+const CANONICAL_ISO4217_ACTIVE_COUNT = 166;
+const ISO4217_DIRECT_COUNT_RE = /(?<![-.\w])(\d+)[*`]*\s+(?:active\s+)?ISO[- ]?4217\b/gi;
+const ISO4217_CONTEXT_RE = /(?:ISO[- ]?4217|Table\s+A\.1|minor[- ]unit)/i;
+const ISO4217_CONTEXT_COUNT_RE =
+  /(?<![-.\w])(\d+)[*`]*\s+(?:active\s+)?(?:(?:ISO[- ]?4217|Table\s+A\.1)\s+){0,2}(?:decimal\s+)?(?:currenc(?:y|ies)|(?:currency\s+)?codes|entries)\b/gi;
+const ISO4217_LEGACY_161_RE =
+  /(?:\b161\b[^\n]{0,80}(?:ISO[- ]?4217|Table\s+A\.1|currenc(?:y|ies)|minor[- ]unit)|(?:ISO[- ]?4217|Table\s+A\.1|currenc(?:y|ies)|minor[- ]unit)[^\n]{0,80}\b161\b)/i;
+
+const BODY_ONLY_HMAC_SOURCE =
+  '(?:' +
+  '\\b(?:body[- ]only|raw[- ]body(?:\\s+only)?)\\s+[*`]*HMAC-SHA-?256\\b' +
+  '|\\bHMAC-SHA-?256[*`]*\\s*\\(\\s*["\'`]?(?:(?:client|webhook|signing|shared)[-_ ]?)?(?:secret|key)["\'`]?\\s*,\\s*["\'`<]?(?:the\\s+)?(?:raw[-_ ]?)?(?:request[-_ ]?)?(?:body|payload|bytes)["\'`>]?\\s*\\)' +
+  '|\\bHMAC-SHA-?256[*`]*\\s+(?:over|of|on|using|with)\\s+(?:only\\s+)?(?:the\\s+)?["\'`<]*(?:raw[-_ ]?)?(?:request[-_ ]?)?(?:body|payload|bytes)\\b["\'`>]*(?!\\s*(?:\\+|(?:prefixed\\s+)?with|bound\\s+to|and|including)\\s+(?:the\\s+)?(?:webhook\\s+)?timestamp\\b)' +
+  '|\\bsigns?\\s+(?:the\\s+)?(?:raw\\s+)?(?:request\\s+)?(?:body|payload|bytes)\\s+(?:with|using)\\s+[*`]*HMAC-SHA-?256\\b' +
+  ')';
+const BODY_ONLY_HMAC_RE = new RegExp(BODY_ONLY_HMAC_SOURCE, 'gi');
+const RECHARGE_V2_NO_TIMESTAMP_HMAC_RE =
+  /\bHMAC-SHA-?256[*`]*[^.\n]{0,60}\b(?:without|no)\s+(?:a\s+)?(?:webhook\s+)?timestamp\b/gi;
+const RECHARGE_V2_PLAIN_HMAC_RE = /\bplain\s+[*`]*HMAC-SHA-?256\b/gi;
+const RECHARGE_PLAIN_HMAC_RAW_BODY_RE = new RegExp(
+  `\\bRecharge\\b(?:(?!\\b(?:Shopify|Loop)\\b|X-Recharge-Webhook-Signature)[^.\\n]){0,120}${BODY_ONLY_HMAC_SOURCE}`,
+  'i',
+);
 const RECHARGE_LEGACY_HEADER_RE = /X-Recharge-Hmac-Sha256/gi;
 const RECHARGE_LEGACY_PRE_HMAC_RE = /\blegacy\b[^.\n]{0,60}\bHMAC-SHA-?256\b[^.\n]{0,40}X-Recharge-Hmac-Sha256/i;
 const HMAC_SHA256_RE = /\bHMAC-SHA-?256\b/i;
-const NEGATED_HMAC_RE = /\b(?:not|never|rather\s+than|instead\s+of)\s+(?:plain\s+)?(?:an?\s+)?HMAC-SHA-?256\b/i;
+const NEGATED_HMAC_RE = /\b(?:not|never|rather\s+than|instead\s+of)\s+(?:plain\s+)?(?:an?\s+)?(?:body[- ]only\s+)?HMAC-SHA-?256\b/i;
+const NEGATED_PREFIX_RE = /\b(?:not|never|rather\s+than|instead\s+of)\s+(?:(?:a|an|plain|only|body[- ]only|raw[- ]body)\s+)*[*`]*$/i;
+const TIMESTAMP_MENTION_RE = /\b(?:timestamp|X-Recharge-Webhook-Timestamp)\b|t\s*=\s*<epoch>/i;
 const RECHARGE_V2_HEADER_RE = /X-Recharge-Webhook-Signature/i;
+const RECHARGE_V2_HEADER_GLOBAL_RE = /X-Recharge-Webhook-Signature/gi;
 const NEXT_PROVIDER_OR_HEADER_RE =
   /(?:X-Recharge-Webhook-Signature|\b(?:Shopify|Loop(?:\s+Returns)?|Stripe|GitHub|Linear|Zendesk|Gorgias|Klaviyo|Resend)\b|X-(?!Recharge-Hmac-Sha256)[A-Z][A-Za-z0-9-]+)/i;
+const NEXT_PROVIDER_OR_NON_V2_HEADER_RE =
+  /(?:X-Recharge-Hmac-Sha256|\b(?:Shopify|Loop(?:\s+Returns)?|Stripe|GitHub|Linear|Zendesk|Gorgias|Klaviyo|Resend)\b|X-(?!Recharge-Webhook-(?:Signature|Timestamp))[A-Z][A-Za-z0-9-]+)/i;
+
+function findUnnegatedMatch(text, regex) {
+  regex.lastIndex = 0;
+  let m;
+  while ((m = regex.exec(text)) !== null) {
+    const prefix = text.slice(Math.max(0, m.index - 40), m.index);
+    if (!NEGATED_PREFIX_RE.test(prefix)) {
+      return m[0];
+    }
+  }
+  return null;
+}
+
+function checkIso4217CountDrift(relPath, content, errors) {
+  const flaggedLines = new Set();
+
+  ISO4217_DIRECT_COUNT_RE.lastIndex = 0;
+  let match;
+  while ((match = ISO4217_DIRECT_COUNT_RE.exec(content)) !== null) {
+    const count = Number(match[1]);
+    if (count !== CANONICAL_ISO4217_ACTIVE_COUNT) {
+      const lineNo = findLineNumber(content, match.index);
+      flaggedLines.add(lineNo);
+      errors.push(
+        `[stale-iso4217-count] ${relPath}:${lineNo}: Stale active ISO-4217 currency precision count (${count}); must reflect the canonical ${CANONICAL_ISO4217_ACTIVE_COUNT} active ISO-4217 Table A.1 decimal codes (excluding retired historical codes like BGN, ANG, HRK, SLL, ZWL) (matched "${match[0].replace(/\s+/g, ' ')}").`,
+      );
+    }
+  }
+
+  const lines = content.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    if (flaggedLines.has(lineNo)) continue;
+
+    if (ISO4217_CONTEXT_RE.test(line)) {
+      ISO4217_CONTEXT_COUNT_RE.lastIndex = 0;
+      let ctxMatch;
+      while ((ctxMatch = ISO4217_CONTEXT_COUNT_RE.exec(line)) !== null) {
+        const count = Number(ctxMatch[1]);
+        if (count !== CANONICAL_ISO4217_ACTIVE_COUNT) {
+          flaggedLines.add(lineNo);
+          errors.push(
+            `[stale-iso4217-count] ${relPath}:${lineNo}: Stale active ISO-4217 currency precision count (${count}); must reflect the canonical ${CANONICAL_ISO4217_ACTIVE_COUNT} active ISO-4217 Table A.1 decimal codes (excluding retired historical codes like BGN, ANG, HRK, SLL, ZWL) (matched "${ctxMatch[0]}").`,
+          );
+          break;
+        }
+      }
+    }
+
+    if (!flaggedLines.has(lineNo)) {
+      const legacy161 = ISO4217_LEGACY_161_RE.exec(line);
+      if (legacy161) {
+        flaggedLines.add(lineNo);
+        errors.push(
+          `[stale-iso4217-count] ${relPath}:${lineNo}: Stale active ISO-4217 currency precision count (161); must reflect the canonical ${CANONICAL_ISO4217_ACTIVE_COUNT} active ISO-4217 Table A.1 decimal codes (excluding retired historical codes like BGN, ANG, HRK, SLL, ZWL) (matched "${legacy161[0]}").`,
+        );
+      }
+    }
+  }
+}
 
 function splitLogicalBlocks(content) {
   const lines = content.split('\n');
@@ -128,12 +210,60 @@ function checkRechargeWebhookDrift(relPath, content, errors) {
   for (const block of blocks) {
     const sentences = block.text.split(/(?<=[.!?])\s+/);
     for (const sentence of sentences) {
-      const rawBodyMatch = RECHARGE_PLAIN_HMAC_RAW_BODY_RE.exec(sentence);
-      if (rawBodyMatch && !NEGATED_HMAC_RE.test(rawBodyMatch[0])) {
-        errors.push(
-          `[stale-recharge-legacy-hmac] ${relPath}:${block.startLine}: Do not claim Recharge uses plain HMAC-SHA256 over the raw body; Recharge V2 uses HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>") on X-Recharge-Webhook-Signature + X-Recharge-Webhook-Timestamp, and legacy X-Recharge-Hmac-Sha256 uses SHA-256(clientSecret + rawBody) (matched "${rawBodyMatch[0]}").`,
+      let reportedV2 = false;
+      RECHARGE_V2_HEADER_GLOBAL_RE.lastIndex = 0;
+      let v2Match;
+      while ((v2Match = RECHARGE_V2_HEADER_GLOBAL_RE.exec(sentence)) !== null) {
+        const beforeHeader = sentence.slice(0, v2Match.index);
+        const afterHeader = sentence.slice(v2Match.index + v2Match[0].length);
+
+        const afterBoundaryIdx = afterHeader.search(NEXT_PROVIDER_OR_NON_V2_HEADER_RE);
+        const v2After = afterHeader.slice(
+          0,
+          afterBoundaryIdx !== -1 ? Math.min(afterBoundaryIdx, 220) : Math.min(afterHeader.length, 220),
         );
-        continue;
+
+        let lastBeforeBoundaryEnd = 0;
+        const beforeBoundaryRe = new RegExp(NEXT_PROVIDER_OR_NON_V2_HEADER_RE.source, 'gi');
+        let bMatch;
+        while ((bMatch = beforeBoundaryRe.exec(beforeHeader)) !== null) {
+          lastBeforeBoundaryEnd = bMatch.index + bMatch[0].length;
+        }
+        const v2Before = beforeHeader.slice(Math.max(lastBeforeBoundaryEnd, beforeHeader.length - 220));
+        const v2Clause = `${v2Before}${v2Match[0]}${v2After}`;
+
+        const firstBoundaryIdx = beforeHeader.search(NEXT_PROVIDER_OR_NON_V2_HEADER_RE);
+        const sharedPrefix = firstBoundaryIdx !== -1 ? beforeHeader.slice(0, firstBoundaryIdx) : '';
+
+        const v2BadMatch =
+          findUnnegatedMatch(v2Before, BODY_ONLY_HMAC_RE) ||
+          findUnnegatedMatch(v2After, BODY_ONLY_HMAC_RE) ||
+          findUnnegatedMatch(v2Before, RECHARGE_V2_NO_TIMESTAMP_HMAC_RE) ||
+          findUnnegatedMatch(v2After, RECHARGE_V2_NO_TIMESTAMP_HMAC_RE) ||
+          (!TIMESTAMP_MENTION_RE.test(v2Clause)
+            ? findUnnegatedMatch(v2Before, RECHARGE_V2_PLAIN_HMAC_RE) ||
+              findUnnegatedMatch(v2After, RECHARGE_V2_PLAIN_HMAC_RE) ||
+              (sharedPrefix ? findUnnegatedMatch(sharedPrefix, BODY_ONLY_HMAC_RE) : null)
+            : null);
+
+        if (v2BadMatch) {
+          errors.push(
+            `[stale-recharge-v2-hmac] ${relPath}:${block.startLine}: Recharge V2 (X-Recharge-Webhook-Signature + X-Recharge-Webhook-Timestamp) uses HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>"), not body-only HMAC-SHA256 without timestamp (matched "${v2BadMatch}").`,
+          );
+          reportedV2 = true;
+          break;
+        }
+      }
+
+      if (!reportedV2) {
+        const rawBodyMatch = RECHARGE_PLAIN_HMAC_RAW_BODY_RE.exec(sentence);
+        if (rawBodyMatch && !NEGATED_HMAC_RE.test(rawBodyMatch[0])) {
+          const ruleId = /\bV2\b/i.test(rawBodyMatch[0]) ? 'stale-recharge-v2-hmac' : 'stale-recharge-legacy-hmac';
+          errors.push(
+            `[${ruleId}] ${relPath}:${block.startLine}: Do not claim Recharge uses plain HMAC-SHA256 over the raw body; Recharge V2 uses HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>") on X-Recharge-Webhook-Signature + X-Recharge-Webhook-Timestamp, and legacy X-Recharge-Hmac-Sha256 uses SHA-256(clientSecret + rawBody) (matched "${rawBodyMatch[0]}").`,
+          );
+          continue;
+        }
       }
 
       if (RECHARGE_LEGACY_PRE_HMAC_RE.test(sentence) && !NEGATED_HMAC_RE.test(sentence)) {
@@ -188,6 +318,7 @@ export function checkDocDrift(root = ROOT) {
         errors.push(`[${rule.id}] ${relPath}:${line}: ${rule.message} (matched "${match[0]}")`);
       }
     }
+    checkIso4217CountDrift(relPath, content, errors);
     checkRechargeWebhookDrift(relPath, content, errors);
   };
 
@@ -203,7 +334,7 @@ export function checkDocDrift(root = ROOT) {
   }
 
   // Optional docs (guarded with existsSync so standalone CI on PR #87 / origin/main passes when absent,
-  // while merged main checks them for global drift rules including Recharge HMAC and ISO-4217 161 claims)
+  // while merged main checks them for global drift rules including Recharge V2/legacy HMAC and ISO-4217 counts)
   for (const relPath of OPTIONAL_DOC_FILES) {
     const fullPath = path.join(root, relPath);
     if (!existsSync(fullPath)) continue;
@@ -251,6 +382,9 @@ export function checkDocDrift(root = ROOT) {
     }
     if (!/mock-backed\s+multi-process\s+verification/i.test(readme)) {
       errors.push('[readme-e2e-mock-framing] README.md: must distinguish scripts/e2e-standalone-stack.mjs and the 10-workflow Node harness as mock-backed multi-process verification rather than live external vendor store qualification.');
+    }
+    if (/\b31\/31\s+examples\b|\bAll\s+31\s+repository\s+examples\b/i.test(readme)) {
+      errors.push('[readme-stale-example-count-31] README.md: stale example count (31); repository ships 32 examples (10 standalone + 18 estate templates + 3 extension starters + 1 root examples/commerce-order-review.flow.json).');
     }
   }
 
@@ -325,6 +459,9 @@ export function checkDocDrift(root = ROOT) {
     }
     if (!/mock-backed\s+multi-process\s+verification/i.test(quickstart)) {
       errors.push('[quickstart-e2e-mock-framing] docs/SHOPIFY-QUICKSTART.md: must distinguish scripts/e2e-standalone-stack.mjs and the 10-workflow Node harness as mock-backed multi-process verification rather than live external vendor store qualification.');
+    }
+    if (/\b31\/31\s+examples\b|\bAll\s+31\s+repository\s+examples\b/i.test(quickstart)) {
+      errors.push('[quickstart-stale-example-count-31] docs/SHOPIFY-QUICKSTART.md: stale example count (31); repository ships 32 examples (10 standalone + 18 estate templates + 3 extension starters + 1 root examples/commerce-order-review.flow.json).');
     }
   }
 
