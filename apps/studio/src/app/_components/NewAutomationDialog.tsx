@@ -188,9 +188,12 @@ export function ImportSummary({ preview, children, fileError }: { fileError?: st
               <li>
                 {counted(report.placeholderWarnings.length, 'unresolved migration placeholder blocks', 'unresolved migration placeholders block')} publishing until replaced or removed
               </li>
-            ) : report.fallbackNodes > 0 ? (
-              <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>
+            ) : report.fallbackNodes > report.turnedOffSteps.length ? (
+              <li>{counted(report.fallbackNodes - report.turnedOffSteps.length, 'step needs', 'steps need')} setting up</li>
             ) : null}
+            {report.turnedOffSteps.length > 0 && (
+              <li>{counted(report.turnedOffSteps.length, 'turned-off step stays as a placeholder', 'turned-off steps stay as placeholders')}</li>
+            )}
             {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
             {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
             {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}

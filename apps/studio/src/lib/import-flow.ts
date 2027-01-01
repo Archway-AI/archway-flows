@@ -97,6 +97,11 @@ export interface MigrationAssessment {
   readonly stepDiffs: readonly MigrationStepDiff[];
 }
 
+export interface ImportTurnedOffStep {
+  readonly nodeId: string;
+  readonly title: string;
+}
+
 export interface StudioFlowImportSuccessOrBlocked {
   readonly kind: 'flow';
   readonly source: 'n8n' | 'shopify';
@@ -112,6 +117,7 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly warnings: readonly StudioImportIssue[];
   readonly liquidTranslations: readonly LiquidTranslationPreviewRow[];
   readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
+  readonly turnedOffSteps: readonly ImportTurnedOffStep[];
   readonly credentialMappings: readonly N8nCredentialMapping[];
   readonly graph: ImportGraphPreview | null;
   readonly migrationAssessment: MigrationAssessment;
@@ -358,6 +364,7 @@ function blockedFlowPreview(
     warnings: [],
     liquidTranslations: [],
     placeholderWarnings: [],
+    turnedOffSteps: [],
     credentialMappings: [],
     graph: null,
     migrationAssessment: {
@@ -871,6 +878,7 @@ function finalizeFlowImport(
   }
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
   const placeholders = withoutRawSecrets(collectPlaceholderWarnings(result.definition, result.report.warnings), []);
+  const turnedOffSteps = withoutRawSecrets(collectTurnedOffSteps(result.definition, result.report.warnings), []);
   const clonedDefinition = ok ? (structuredClone(result.definition) as Record<string, unknown>) : null;
   if (clonedDefinition && placeholders.length > 0) {
     stampMigrationPlaceholders(clonedDefinition, new Map(placeholders.map(item => [item.nodeId, item])));
@@ -912,8 +920,9 @@ function finalizeFlowImport(
     warnings,
     liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
     placeholderWarnings: placeholders,
+    turnedOffSteps,
     credentialMappings: safeCredentialMappings,
-    graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set(placeholders.map(item => item.nodeId))), null) : null,
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set([...placeholders, ...turnedOffSteps].map(item => item.nodeId))), null) : null,
     migrationAssessment,
   };
 }
@@ -996,16 +1005,6 @@ function stampMigrationPlaceholders(
   visit(definition.nodes, 0);
 }
 
-const PLACEHOLDER_CODES = new Set([
-  'N8N_UNSUPPORTED_NODE',
-  'N8N_DISABLED_NODE',
-  'N8N_AGGREGATE_UNSUPPORTED',
-  'N8N_HTTP_URL_PLACEHOLDER',
-  'N8N_SPLIT_IN_BATCHES_REPLACED',
-  'SHOPIFY_ACTION_UNSUPPORTED',
-  'SHOPIFY_STEP_UNSUPPORTED',
-]);
-
 function collectPlaceholderWarnings(
   definition: Record<string, unknown>,
   warnings: readonly {
@@ -1019,7 +1018,7 @@ function collectPlaceholderWarnings(
   const seen = new Set<string>();
   return collectAllNodes(rawNodes).flatMap(node => {
     if (typeof node.id !== 'string' || seen.has(node.id)) return [];
-    const unsupported = warnings.find(warning => warning.nodeId === node.id && (PLACEHOLDER_WARNING_CODES.has(warning.code) || PLACEHOLDER_CODES.has(warning.code)));
+    const unsupported = warnings.find(warning => warning.nodeId === node.id && PLACEHOLDER_WARNING_CODES.has(warning.code));
     const isMarked = isMigrationPlaceholderNode(node);
     if (!isMarked && !(node.type === 'noop' && unsupported)) return [];
     seen.add(node.id);
@@ -1034,6 +1033,20 @@ function collectPlaceholderWarnings(
         ...(suggested ? { suggestedConnectTool: suggested } : {}),
       },
     ];
+  });
+}
+
+function collectTurnedOffSteps(
+  definition: Record<string, unknown>,
+  warnings: readonly { readonly code: string; readonly nodeId?: string }[],
+): ImportTurnedOffStep[] {
+  const turnedOff = new Set(
+    warnings.flatMap(warning => (warning.code === 'N8N_DISABLED_NODE' && warning.nodeId ? [warning.nodeId] : [])),
+  );
+  const rawNodes = Array.isArray(definition.nodes) ? definition.nodes : [];
+  return collectAllNodes(rawNodes).flatMap(node => {
+    if (typeof node.id !== 'string' || !turnedOff.delete(node.id) || isMigrationPlaceholderNode(node)) return [];
+    return [{ nodeId: node.id, title: stepTitle(node) }];
   });
 }
 

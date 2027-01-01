@@ -1,6 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ImportSummary } from '../../app/_components/NewAutomationDialog';
 import { ImportFlowModal, PlaceholderStepList } from '../../components/ImportFlowModal';
 import { previewStudioImport } from '../import-flow';
 import type { StudioDataSource } from '../types';
@@ -174,6 +175,73 @@ describe('import preview step names', () => {
     expect(Array.from(rows, row => row.lastElementChild?.textContent?.trim())).toEqual([
       'Brought in', 'Blocks publishing',
     ]);
+  });
+});
+
+describe('a turned-off step in the preview', () => {
+  const chain = (...extra: readonly Record<string, unknown>[]) => {
+    const nodes = [
+      { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      { name: 'Off', type: 'n8n-nodes-base.set', disabled: true, parameters: {} },
+      ...extra,
+    ];
+    const connections = Object.fromEntries(
+      nodes.slice(1).map((node, index) => [nodes[index]!.name, { main: [[{ node: node.name, type: 'main', index: 0 }]] }]),
+    );
+    return JSON.stringify({ name: 'Chain', nodes, connections });
+  };
+
+  async function open(source: string) {
+    const preview = previewStudioImport({ tab: 'n8n', rawText: source });
+    if (preview.kind !== 'flow') throw new Error('Expected a flow preview');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted = { root, host };
+    await act(async () => {
+      root.render(
+        <>
+          <ImportFlowModal
+            open
+            initialText={source}
+            initialAddress="chain"
+            dataSource={{} as StudioDataSource}
+            onClose={() => undefined}
+            onImportedFlow={() => undefined}
+            loadConnectedAccounts={async () => ({ status: 'ok', accounts: [] })}
+          />
+          <section data-summary>
+            <ImportSummary preview={preview} />
+          </section>
+        </>,
+      );
+    });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const states = Array.from(dialog.querySelectorAll('.studio-import-steps tbody tr'), row =>
+      Array.from(row.querySelectorAll('td'), cell => cell.textContent?.trim()),
+    );
+    return { dialog: dialog.textContent, summary: host.querySelector('[data-summary]')!.textContent, states };
+  }
+
+  it('is listed as a placeholder and is not said to block', async () => {
+    const { dialog, summary, states } = await open(chain());
+    expect(states).toContainEqual(['Off', 'Placeholder', 'Not translated']);
+    expect(dialog).toContain('A step was turned off in the file. It stays as a placeholder.');
+    expect(dialog).toContain('One turned-off step stays as a placeholder that does nothing. It does not block publishing.');
+    expect(dialog).not.toContain('Blocks publishing');
+    expect(dialog).not.toContain('Activation blocked');
+    expect(dialog).not.toContain('Replace');
+    expect(summary).toContain('1 turned-off step stays as a placeholder');
+    expect(summary).not.toContain('setting up');
+    expect(summary).not.toContain('publishing until');
+  });
+
+  it('is not counted with the steps that do block', async () => {
+    const { dialog, summary, states } = await open(chain({ name: 'Mystery', type: 'example.unsupported', parameters: {} }));
+    expect(states.map(row => row[2]).filter(state => state === 'Blocks publishing')).toHaveLength(1);
+    expect(states).toContainEqual(['Off', 'Placeholder', 'Not translated']);
+    expect(dialog).toContain('1 step stays as an unresolved migration placeholder.');
+    expect(summary).toContain('1 unresolved migration placeholder blocks publishing');
   });
 });
 
