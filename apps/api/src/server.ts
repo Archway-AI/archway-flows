@@ -173,6 +173,7 @@ const app = createApp({
   rateLimiters: createIngressOnlyRateLimiters(ingressRateLimiter),
   ...(allowLoopbackConnectBindings ? { allowLoopbackConnectBindings: true } : {}),
   ...(allowEnvVendorSecrets ? { allowEnvVendorSecrets: true } : {}),
+  ...(hasStatic && !hasConsoleJwt ? { standaloneMode: true } : {}),
   ...(blobStore ? { blobStore } : {}),
   ...(blobDir ? { blobDir } : {}),
   quotaCeiling,

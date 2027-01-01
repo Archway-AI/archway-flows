@@ -4,8 +4,14 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import type { Pool } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
-import { buildFlowsConfigEnvelope } from '@archwayai/flows-config';
-import { signShopifyFlowsBridgeRequest } from '@archwayai/flows-extensions';
+import { buildFlowsConfigEnvelope, importN8nWorkflow } from '@archwayai/flows-config';
+import {
+  SHOPIFY_RECIPE_CATALOG,
+  createEstateExtensionRegistry,
+  exportTop25ConnectTools,
+  signShopifyFlowsBridgeRequest,
+  type ShopifyRecipe,
+} from '@archwayai/flows-extensions';
 import {
   SHOPIFY_ADMIN_API_VERSION,
   TenantRateLimiter,
@@ -18,6 +24,7 @@ import {
   createVendorWebhookRuntime,
   deleteWebhook,
   ensureWebhook,
+  findUnresolvedMigrationPlaceholders,
   listRemoteVendorWebhooks,
   normalizeShopifyEventPayload,
   parseConnectBindingInput,
@@ -28,6 +35,7 @@ import {
   toShopifyGraphqlTopic,
   validateConnectBindingUrl,
   verifyProviderWebhook,
+  type N8nImportOptionsWithTools,
   type StartWorkflowRequest,
   type SyncScheduleRequest,
 } from '../dist/index.js';
@@ -1402,6 +1410,588 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   for (const expectedAction of ['flow.run_started', 'flow.paused', 'flow.resumed', 'flow.archived', 'flow.deleted']) {
     assert.ok(actions.has(expectedAction), `audit log missing ${expectedAction}`);
   }
+
+  // Real PG18 draft save + publish rejection for unresolved migration placeholders (top-level + inside for_each)
+  const migSlug = `mig-placeholder-${suffix}`;
+  const migDraftWithPlaceholders = {
+    schema: SCHEMA,
+    slug: migSlug,
+    title: 'Imported Draft With Placeholders',
+    tenant: { connectProfileSlug: 'shopify-env' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'top_placeholder', type: 'noop', title: 'Unmapped Slack Action', config: { migrationPlaceholder: true } },
+      {
+        id: 'loop_orders',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        maxIterations: 10,
+        body: {
+          nodes: [
+            { id: 'loop_placeholder', type: 'noop', title: 'Unmapped Loop Step', migrationPlaceholder: true },
+          ],
+          edges: [],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'top_placeholder' },
+      { from: 'top_placeholder', port: 'out', to: 'loop_orders' },
+    ],
+  };
+  assert.equal(
+    (await app.request('/v1/flows', { method: 'POST', headers: bearer(tokAdmin), body: JSON.stringify({ slug: migSlug, title: 'Imported Draft With Placeholders' }) })).status,
+    201,
+  );
+  const migSave1 = await app.request(`/v1/flows/${migSlug}/versions`, {
+    method: 'POST',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ definition: migDraftWithPlaceholders }),
+  });
+  assert.equal(migSave1.status, 201, 'saving draft with migrationPlaceholder nodes must succeed');
+  const migVer1 = (await migSave1.json()) as Json;
+
+  const migPubBlocked = await app.request(`/v1/flows/${migSlug}/publish`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ flow_version_id: migVer1.id }),
+  });
+  assert.equal(migPubBlocked.status, 422);
+  const migPubBlockedBody = (await migPubBlocked.json()) as Json;
+  assert.equal(migPubBlockedBody.ok, false);
+  assert.equal(migPubBlockedBody.error, 'unresolved_migration_placeholders');
+  assert.deepEqual(migPubBlockedBody.node_ids, ['top_placeholder', 'loop_placeholder']);
+  assert.match(String(migPubBlockedBody.message), /replaced or removed before activating/i);
+
+  const migCleanDraft = {
+    ...migDraftWithPlaceholders,
+    nodes: [{ id: 'clean_done', type: 'noop', title: 'Replaced Step' }],
+    edges: [{ from: 'start', port: 'out', to: 'clean_done' }],
+  };
+  const migSave2 = await app.request(`/v1/flows/${migSlug}/versions`, {
+    method: 'POST',
+    headers: bearer(tokEditor),
+    body: JSON.stringify({ definition: migCleanDraft }),
+  });
+  assert.equal(migSave2.status, 201);
+  const migVer2 = (await migSave2.json()) as Json;
+  const migPubOk = await app.request(`/v1/flows/${migSlug}/publish`, {
+    method: 'POST',
+    headers: bearer(tokAdmin),
+    body: JSON.stringify({ flow_version_id: migVer2.id }),
+  });
+  assert.equal(migPubOk.status, 200);
+});
+
+test('publishing a draft with unresolved migrationPlaceholder nodes (top-level, for_each, and embedded subflow) returns 422 while draft save succeeds', async () => {
+  const flowsBySlug = new Map<string, { id: string; slug: string; title: string; description: string | null; status: string; active_version_id: string | null }>();
+  const versionsByFlowId = new Map<string, Array<{ id: string; flow_id: string; version_num: number; definition_json: Json; content_sha256: string }>>();
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.startsWith('BEGIN') || sql.startsWith('COMMIT') || sql.startsWith('ROLLBACK') || sql.includes('set_config') || sql.includes('pg_advisory_xact_lock')) {
+          return { rows: [] };
+        }
+        if (sql.includes('INSERT INTO fl_flows')) {
+          const [id, _orgId, slug, title, description] = params as [string, string, string, string, string | null];
+          const row = { id, slug, title, description, status: 'draft', active_version_id: null };
+          flowsBySlug.set(slug, row);
+          versionsByFlowId.set(id, []);
+          return { rows: [row] };
+        }
+        if (sql.includes('INSERT INTO fl_flow_versions')) {
+          const [id, _orgId, flowId, defStr, contentSha256] = params as [string, string, string, string, string];
+          const list = versionsByFlowId.get(flowId) ?? [];
+          const row = {
+            id,
+            flow_id: flowId,
+            version_num: list.length + 1,
+            definition_json: JSON.parse(defStr) as Json,
+            content_sha256: contentSha256,
+          };
+          list.push(row);
+          versionsByFlowId.set(flowId, list);
+          return { rows: [row] };
+        }
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          const [slug, versionId] = params as [string, string | null];
+          const flow = flowsBySlug.get(slug);
+          if (!flow) return { rows: [] };
+          const list = versionsByFlowId.get(flow.id) ?? [];
+          const matched = versionId
+            ? list.find(v => v.id === versionId)
+            : list[list.length - 1];
+          if (!matched) return { rows: [] };
+          return {
+            rows: [{
+              flow_id: flow.id,
+              id: matched.id,
+              definition_json: matched.definition_json,
+              version_num: matched.version_num,
+              active_version_id: flow.active_version_id,
+              active_version_num: null,
+            }],
+          };
+        }
+        if (sql.includes('FROM fl_flows WHERE slug=$1')) {
+          const slug = params?.[0] as string;
+          const flow = flowsBySlug.get(slug);
+          return { rows: flow ? [flow] : [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      admin: { orgId: 'org_mig', actorId: 'adm_1', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      editor: { orgId: 'org_mig', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-mig-test-0000000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const slug = 'imported-n8n-draft';
+  const draftDefinition = {
+    schema: SCHEMA,
+    slug,
+    title: 'Imported Draft With Unresolved Placeholders',
+    tenant: { connectProfileSlug: 'default' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'top_unmapped', type: 'noop', title: 'Unmapped Top Node', migrationPlaceholder: true },
+      { id: 'config_unmapped', type: 'noop', title: 'Unmapped Importer Node', config: { migrationPlaceholder: true } },
+      {
+        id: 'loop_batch',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        maxIterations: 25,
+        body: {
+          nodes: [
+            { id: 'inner_loop_placeholder', type: 'noop', title: 'Unmapped Loop Node', config: { migrationPlaceholder: true } },
+            { id: 'inner_flag_placeholder', type: 'noop', title: 'Direct Loop Placeholder', placeholder: true },
+          ],
+          edges: [
+            { from: 'inner_loop_placeholder', port: 'out', to: 'inner_flag_placeholder' },
+          ],
+        },
+      },
+      {
+        id: 'embedded_child',
+        type: 'subflow',
+        definition: {
+          schema: SCHEMA,
+          slug: 'embedded-child-flow',
+          title: 'Embedded Child',
+          tenant: { connectProfileSlug: 'default' },
+          trigger: { id: 'sub_start', type: 'subflow' },
+          nodes: [
+            { id: 'subflow_placeholder', type: 'noop', title: 'Embedded Placeholder', config: { migrationPlaceholder: true } },
+          ],
+          edges: [{ from: 'sub_start', port: 'out', to: 'subflow_placeholder' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'top_unmapped' },
+      { from: 'top_unmapped', port: 'out', to: 'config_unmapped' },
+      { from: 'config_unmapped', port: 'out', to: 'loop_batch' },
+      { from: 'loop_batch', port: 'after_loop', to: 'embedded_child' },
+    ],
+  };
+
+  assert.deepEqual(
+    findUnresolvedMigrationPlaceholders(draftDefinition).nodeIds,
+    ['top_unmapped', 'config_unmapped', 'inner_loop_placeholder', 'inner_flag_placeholder', 'subflow_placeholder'],
+  );
+
+  // Creating flow & saving draft version via REST succeeds
+  const createRes = await app.request('/v1/flows', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ slug, title: draftDefinition.title }),
+  });
+  assert.equal(createRes.status, 201);
+
+  const versionRes = await app.request(`/v1/flows/${slug}/versions`, {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({ definition: draftDefinition }),
+  });
+  assert.equal(versionRes.status, 201, await versionRes.clone().text());
+  const savedVersion = (await versionRes.json()) as Json;
+
+  // Saving draft via MCP archway_flows_save_draft also succeeds
+  const mcpSaveRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'archway_flows_save_draft', arguments: { definition: draftDefinition } },
+    }),
+  });
+  assert.equal(mcpSaveRes.status, 200);
+  const mcpSaveBody = (await mcpSaveRes.json()) as Json;
+  assert.equal(mcpSaveBody.result.isError, false);
+
+  // Publishing via REST POST /v1/flows/:slug/publish is blocked with HTTP 422
+  const publishRes = await app.request(`/v1/flows/${slug}/publish`, {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ flow_version_id: savedVersion.id }),
+  });
+  assert.equal(publishRes.status, 422);
+  const publishBody = (await publishRes.json()) as Json;
+  assert.equal(publishBody.ok, false);
+  assert.equal(publishBody.error, 'unresolved_migration_placeholders');
+  assert.deepEqual(publishBody.node_ids, [
+    'top_unmapped',
+    'config_unmapped',
+    'inner_loop_placeholder',
+    'inner_flag_placeholder',
+    'subflow_placeholder',
+  ]);
+  assert.match(String(publishBody.message), /replaced or removed before activating/i);
+  assert.equal(Array.isArray(publishBody.findings), true);
+  assert.equal(publishBody.findings.length, 5);
+
+  // Publishing via MCP archway_flows_publish is also rejected with unresolved_migration_placeholders
+  const mcpPubRes = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'archway_flows_publish', arguments: { slug, flowVersionId: savedVersion.id, confirm: true } },
+    }),
+  });
+  assert.equal(mcpPubRes.status, 200);
+  const mcpPubBody = (await mcpPubRes.json()) as Json;
+  assert.equal(mcpPubBody.result.isError, true);
+  assert.equal(mcpPubBody.result.structuredContent.error, 'unresolved_migration_placeholders');
+  assert.deepEqual(mcpPubBody.result.structuredContent.node_ids, [
+    'top_unmapped',
+    'config_unmapped',
+    'inner_loop_placeholder',
+    'inner_flag_placeholder',
+    'subflow_placeholder',
+  ]);
+
+  // Config apply / plan also rejects unresolved migration placeholders with 422
+  const configRes = await app.request('/v1/config/plan', {
+    method: 'POST',
+    headers: bearer('admin'),
+    body: JSON.stringify({ config: buildFlowsConfigEnvelope({ flows: [draftDefinition] }) }),
+  });
+  assert.equal(configRes.status, 422);
+  const configBody = (await configRes.json()) as Json;
+  assert.equal(configBody.error, 'unresolved_migration_placeholders');
+  assert.deepEqual(configBody.node_ids, [
+    'top_unmapped',
+    'config_unmapped',
+    'inner_loop_placeholder',
+    'inner_flag_placeholder',
+    'subflow_placeholder',
+  ]);
+});
+
+test('MCP archway_flows_import_n8n merges live Connect tools with bundled TOP25_CONNECTOR_PACK descriptors and forwards toolDescriptors into importN8nWorkflow', async () => {
+  const capturedCalls: Array<{ workflow: unknown; options?: N8nImportOptionsWithTools }> = [];
+  const discoveredRequests: Array<{ orgId: string; connectProfileSlug: string }> = [];
+  const bundledTools = exportTop25ConnectTools();
+  assert.ok(bundledTools.length > 0, 'TOP25_CONNECTOR_PACK must export bundled tools');
+  const sampleBundled = bundledTools[0]!;
+  const liveOverrideHash = `sha256:${'b'.repeat(64)}`;
+  const liveCustomHash = `sha256:${'c'.repeat(64)}`;
+
+  const mockPool = {
+    connect: async () => ({
+      query: async () => ({ rows: [] }),
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  let liveMode: 'ok' | 'offline' = 'ok';
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      viewer: { orgId: 'org_n8n_mcp', actorId: 'vw_1', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-n8n-mcp-test-000001',
+    n8nImporter: (workflow, options) => {
+      capturedCalls.push({ workflow, options });
+      return importN8nWorkflow(workflow, options);
+    },
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+      async listConnectTools(req) {
+        discoveredRequests.push(req);
+        if (liveMode === 'offline') {
+          return { liveAvailable: false, tools: [], skippedCount: 0, truncated: false, reason: 'offline' };
+        }
+        return {
+          liveAvailable: true,
+          skippedCount: 0,
+          truncated: false,
+          tools: [
+            {
+              name: sampleBundled.name,
+              description: 'Live override of bundled connector tool',
+              schemaHash: liveOverrideHash,
+              inputSchema: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+              annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+            },
+            {
+              name: 'custom_erp_sync_order',
+              description: 'Live-only ERP tool',
+              schemaHash: liveCustomHash,
+              inputSchema: { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'], additionalProperties: false },
+              annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  const sampleWorkflow = {
+    name: 'Order Sync',
+    nodes: [
+      { id: '1', name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+      { id: '2', name: 'Set Fields', type: 'n8n-nodes-base.set', typeVersion: 3, position: [240, 0], parameters: { assignments: { assignments: [{ name: 'ok', value: 'yes', type: 'string' }] } } },
+    ],
+    connections: {
+      'Manual Trigger': { main: [[{ node: 'Set Fields', type: 'main', index: 0 }]] },
+    },
+  };
+
+  const resLive = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('viewer'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_import_n8n',
+        arguments: {
+          slug: 'order-sync-live',
+          title: 'Order Sync Live',
+          connectProfileSlug: 'store-primary',
+          workflow: sampleWorkflow,
+        },
+      },
+    }),
+  });
+  assert.equal(resLive.status, 200);
+  const bodyLive = (await resLive.json()) as Json;
+  assert.equal(bodyLive.result.isError, false);
+  assert.equal(bodyLive.result.structuredContent.ok, true);
+  assert.equal(bodyLive.result.structuredContent.definition.slug, 'order-sync-live');
+
+  assert.deepEqual(discoveredRequests, [{ orgId: 'org_n8n_mcp', connectProfileSlug: 'store-primary' }]);
+  assert.equal(capturedCalls.length, 1);
+  const forwarded = capturedCalls[0]!.options?.toolDescriptors;
+  assert.ok(forwarded instanceof Map, 'toolDescriptors must be forwarded as a Map');
+  assert.equal(forwarded.get(sampleBundled.name)?.schemaHash, liveOverrideHash, 'live Connect descriptor must override bundled hash');
+  assert.equal(forwarded.get('custom_erp_sync_order')?.schemaHash, liveCustomHash, 'live Connect-only tool must be included');
+  const otherBundled = bundledTools.find(t => t.name !== sampleBundled.name)!;
+  assert.equal(forwarded.get(otherBundled.name)?.schemaHash, otherBundled.schemaHash, 'bundled TOP25_CONNECTOR_PACK tools must be included');
+
+  // When live Connect discovery is unavailable, importN8n still succeeds with bundled TOP25_CONNECTOR_PACK descriptors
+  liveMode = 'offline';
+  const resFallback = await app.request('/v1/mcp/agent', {
+    method: 'POST',
+    headers: bearer('viewer'),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'archway_flows_import_n8n',
+        arguments: {
+          slug: 'order-sync-offline',
+          connectProfileSlug: 'offline-profile',
+          workflow: sampleWorkflow,
+        },
+      },
+    }),
+  });
+  assert.equal(resFallback.status, 200);
+  const bodyFallback = (await resFallback.json()) as Json;
+  assert.equal(bodyFallback.result.isError, false);
+  assert.equal(capturedCalls.length, 2);
+  const fallbackDescriptors = capturedCalls[1]!.options?.toolDescriptors;
+  assert.ok(fallbackDescriptors instanceof Map);
+  assert.equal(fallbackDescriptors.get(sampleBundled.name)?.schemaHash, sampleBundled.schemaHash);
+  assert.equal(fallbackDescriptors.has('custom_erp_sync_order'), false);
+});
+
+test('GET /v1/recipes/shopify and install prefer standalone Shopify recipes when standalone tools or standaloneMode are active', async () => {
+  const shopifyTagHash = `sha256:${'d'.repeat(64)}`;
+  const shopifyGetOrderHash = `sha256:${'e'.repeat(64)}`;
+  const standaloneRecipe: ShopifyRecipe = {
+    slug: 'shopify-webhook-vip-order-tag',
+    title: 'Tag paid Shopify orders by spend tier',
+    summary: 'Tags paid Shopify orders using standalone shopify_add_order_tag.',
+    category: 'orders',
+    triggerLabel: 'Shopify orders/paid webhook',
+    estimatedMinutesSaved: 15,
+    requiredModules: [],
+    buildDefinition(options) {
+      return {
+        schema: SCHEMA,
+        slug: 'shopify-webhook-vip-order-tag',
+        title: 'Tag paid Shopify orders by spend tier',
+        tenant: { connectProfileSlug: options?.connectProfileSlug ?? 'store-primary' },
+        trigger: { id: 'on_order_paid', type: 'webhook', provider: 'shopify' },
+        nodes: [
+          {
+            id: 'tag_order',
+            type: 'connect_tool',
+            tool: 'shopify_add_order_tag',
+            schemaHash: shopifyTagHash,
+            sideEffects: 'idempotent',
+            args: { order_id: '1001', tag: 'vip' },
+          },
+        ],
+        edges: [{ from: 'on_order_paid', port: 'out', to: 'tag_order' }],
+      };
+    },
+  };
+
+  const standaloneTools = [
+    {
+      name: 'shopify_get_order',
+      schemaHash: shopifyGetOrderHash,
+      inputSchema: { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'], additionalProperties: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    {
+      name: 'shopify_add_order_tag',
+      schemaHash: shopifyTagHash,
+      inputSchema: { type: 'object', properties: { order_id: { type: 'string' }, tag: { type: 'string' } }, required: ['order_id', 'tag'], additionalProperties: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+  ];
+  const estateTools = [
+    ...Object.values(createEstateExtensionRegistry().exportConnectToolDescriptors()),
+    {
+      name: 'slack_postMessage',
+      schemaHash: 'sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb',
+      inputSchema: { type: 'object' },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+  ];
+
+  const installedSlugs = new Map<string, { status: string; versionId: string }>();
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('SELECT slug, status FROM fl_flows')) {
+          const allowed = new Set((params?.[1] as string[]) ?? []);
+          return {
+            rows: [...installedSlugs.entries()]
+              .filter(([slug]) => allowed.has(slug))
+              .map(([slug, meta]) => ({ slug, status: meta.status })),
+          };
+        }
+        if (sql.includes('AS version_id')) {
+          const slug = params?.[1] as string;
+          const hit = installedSlugs.get(slug);
+          return { rows: hit ? [{ version_id: hit.versionId }] : [] };
+        }
+        if (sql.includes('INSERT INTO fl_flows')) {
+          const [flowId, _orgId, slug] = params as [string, string, string];
+          if (installedSlugs.has(slug)) return { rows: [] };
+          installedSlugs.set(slug, { status: 'draft', versionId: '' });
+          return { rows: [{ id: flowId }] };
+        }
+        if (sql.includes('INSERT INTO fl_flow_versions')) {
+          const versionId = params?.[0] as string;
+          for (const [slug, meta] of installedSlugs) {
+            if (!meta.versionId) installedSlugs.set(slug, { ...meta, versionId });
+          }
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  let activeTools: readonly Json[] = standaloneTools;
+  const makeRecipesApp = (standaloneMode: boolean) =>
+    createApp({
+      pool: mockPool,
+      standaloneMode,
+      standaloneShopifyRecipes: [standaloneRecipe],
+      authResolver: createStaticTokenAuthResolver({
+        editor: { orgId: 'org_rcp_sa', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: 'internal-secret-rcp-sa-test-000001',
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+        async listConnectTools() {
+          return { liveAvailable: true, skippedCount: 0, truncated: false, tools: activeTools as any };
+        },
+      },
+    });
+
+  // 1. Discovered tools have shopify_get_order (no commerce_get_order): standalone recipe surfaces even without standaloneMode
+  const autoApp = makeRecipesApp(false);
+  const autoListRes = await autoApp.request('/v1/recipes/shopify', { headers: bearer('editor') });
+  assert.equal(autoListRes.status, 200);
+  const autoList = (await autoListRes.json()) as { recipes: Array<{ slug: string }> };
+  assert.deepEqual(autoList.recipes.map(r => r.slug), ['shopify-webhook-vip-order-tag']);
+
+  // Installing the standalone recipe succeeds cleanly
+  const installRes = await autoApp.request('/v1/recipes/shopify/shopify-webhook-vip-order-tag/install', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: '{}',
+  });
+  assert.equal(installRes.status, 201, await installRes.clone().text());
+  const installBody = (await installRes.json()) as Json;
+  assert.equal(installBody.ok, true);
+  assert.equal(installBody.status, 'installed');
+  assert.equal(installBody.recipeSlug, 'shopify-webhook-vip-order-tag');
+
+  // 2. Hybrid profile (both shopify_* and commerce_* tools): standaloneMode: true orders standalone first
+  installedSlugs.clear();
+  activeTools = [...standaloneTools, ...estateTools];
+  const standaloneApp = makeRecipesApp(true);
+  const hybridListRes = await standaloneApp.request('/v1/recipes/shopify', { headers: bearer('editor') });
+  assert.equal(hybridListRes.status, 200);
+  const hybridList = (await hybridListRes.json()) as { recipes: Array<{ slug: string }> };
+  assert.equal(hybridList.recipes[0]?.slug, 'shopify-webhook-vip-order-tag');
+  assert.equal(hybridList.recipes.length, 1 + SHOPIFY_RECIPE_CATALOG.length);
+
+  // 3. Estate-only profile (commerce_get_order, no shopify_get_order): only estate recipes returned in canonical order
+  activeTools = estateTools;
+  const estateApp = makeRecipesApp(false);
+  const estateListRes = await estateApp.request('/v1/recipes/shopify', { headers: bearer('editor') });
+  assert.equal(estateListRes.status, 200);
+  const estateList = (await estateListRes.json()) as { recipes: Array<{ slug: string }> };
+  assert.deepEqual(estateList.recipes.map(r => r.slug), SHOPIFY_RECIPE_CATALOG.map(r => r.slug));
 });
 
 test('Shopify vendor webhook lifecycle ensureWebhook + deleteWebhook works cleanly via GraphQL', async (t) => {

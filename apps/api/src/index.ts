@@ -10,6 +10,7 @@ import {
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import * as flowsExtensions from '@archwayai/flows-extensions';
 import {
   AgentCoordinationError,
   COPILOT_PROFILE_RE,
@@ -60,6 +61,7 @@ import {
   type ProvenanceSigningKey,
   type PublishedFlowRecord,
   type RunProvenanceBundle,
+  type ShopifyRecipe,
 } from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
 import { isTenantOrgId } from './tenant-org-id.js';
@@ -437,6 +439,23 @@ export function createIngressOnlyRateLimiters(
   return Object.fromEntries(INGRESS_RATE_LIMIT_CLASSES.map(routeClass => [routeClass, limiter]));
 }
 
+export type N8nImportOptionsWithTools = NonNullable<Parameters<typeof importN8nWorkflow>[1]> & {
+  readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor> | Readonly<Record<string, ToolSchemaPinDescriptor>>;
+};
+
+export type N8nWorkflowImporter = (
+  rawWorkflow: unknown,
+  options?: N8nImportOptionsWithTools,
+) => ReturnType<typeof importN8nWorkflow>;
+
+export interface MigrationPlaceholderFinding {
+  readonly rule: 'UNRESOLVED_MIGRATION_PLACEHOLDER';
+  readonly severity: 'error';
+  readonly path: string;
+  readonly nodeId: string;
+  readonly message: string;
+}
+
 export interface ApiDependencies {
   readonly pool: Pool;
   readonly extensionRegistry?: ExtensionRegistry;
@@ -448,6 +467,9 @@ export interface ApiDependencies {
   readonly rateLimiters?: Partial<Record<RateLimitClass, TenantRateLimiter>>;
   readonly allowLoopbackConnectBindings?: boolean;
   readonly allowEnvVendorSecrets?: boolean;
+  readonly standaloneMode?: boolean;
+  readonly standaloneShopifyRecipes?: readonly ShopifyRecipe[];
+  readonly n8nImporter?: N8nWorkflowImporter;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
@@ -551,6 +573,100 @@ const SHOPIFY_CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const isShopifyRecipeRequest = (method: string, path: string): boolean =>
   (method === 'GET' && path === SHOPIFY_RECIPES_PATH) ||
   (method === 'POST' && SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path));
+
+function loadStandaloneShopifyRecipes(): readonly ShopifyRecipe[] {
+  const raw =
+    Reflect.get(flowsExtensions, 'STANDALONE_SHOPIFY_RECIPE_CATALOG') ??
+    Reflect.get(flowsExtensions, 'STANDALONE_SHOPIFY_RECIPES');
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ShopifyRecipe =>
+    object(item) &&
+    typeof item.slug === 'string' &&
+    SHOPIFY_RECIPE_SLUG_RE.test(item.slug) &&
+    typeof item.title === 'string' &&
+    typeof item.summary === 'string' &&
+    typeof item.category === 'string' &&
+    typeof item.triggerLabel === 'string' &&
+    typeof item.estimatedMinutesSaved === 'number' &&
+    Array.isArray(item.requiredModules) &&
+    typeof item.buildDefinition === 'function',
+  );
+}
+
+function isMigrationPlaceholderNode(node: ObjectValue): boolean {
+  if (node.migrationPlaceholder === true || node.placeholder === true) return true;
+  const cfg = node.config;
+  return object(cfg) && (cfg.migrationPlaceholder === true || cfg.placeholder === true);
+}
+
+export function findUnresolvedMigrationPlaceholders(
+  definition: unknown,
+  externalSubflows?: Readonly<Record<string, ObjectValue>>,
+): { readonly nodeIds: string[]; readonly findings: MigrationPlaceholderFinding[] } {
+  const nodeIds: string[] = [];
+  const seenNodeIds = new Set<string>();
+  const findings: MigrationPlaceholderFinding[] = [];
+  const visitNodes = (nodes: unknown, pathPrefix: string, depth: number): void => {
+    if (!Array.isArray(nodes) || depth > 16) return;
+    nodes.forEach((raw, index) => {
+      if (!object(raw)) return;
+      const nodeId = typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id : `node_${index}`;
+      const nodePath = `${pathPrefix}.${index}`;
+      if (isMigrationPlaceholderNode(raw)) {
+        if (!seenNodeIds.has(nodeId)) {
+          seenNodeIds.add(nodeId);
+          nodeIds.push(nodeId);
+        }
+        const title = typeof raw.title === 'string' && raw.title.trim().length > 0 ? raw.title.trim() : nodeId;
+        findings.push({
+          rule: 'UNRESOLVED_MIGRATION_PLACEHOLDER',
+          severity: 'error',
+          path: nodePath,
+          nodeId,
+          message: `Imported placeholder step "${title}" (${nodeId}) must be replaced or removed before activating this flow.`,
+        });
+      }
+      if (raw.type === 'for_each') {
+        if (Array.isArray(raw.body)) {
+          visitNodes(raw.body, `${nodePath}.body`, depth + 1);
+        } else if (object(raw.body) && Array.isArray(raw.body.nodes)) {
+          visitNodes(raw.body.nodes, `${nodePath}.body.nodes`, depth + 1);
+        }
+      } else if (raw.type === 'subflow' && object(raw.definition) && Array.isArray(raw.definition.nodes)) {
+        visitNodes(raw.definition.nodes, `${nodePath}.definition.nodes`, depth + 1);
+      }
+    });
+  };
+  if (object(definition)) {
+    visitNodes(definition.nodes, '$.nodes', 0);
+  }
+  if (externalSubflows) {
+    for (const [pin, sub] of Object.entries(externalSubflows)) {
+      const displaySlug = pin.split(':')[0] ?? pin;
+      if (object(sub)) {
+        visitNodes(sub.nodes, `subflow:${displaySlug}:$.nodes`, 0);
+      }
+    }
+  }
+  return { nodeIds, findings };
+}
+
+function unresolvedMigrationPlaceholdersResponse(
+  placeholders: { readonly nodeIds: readonly string[]; readonly findings: readonly MigrationPlaceholderFinding[] },
+) {
+  const count = placeholders.nodeIds.length;
+  const list = placeholders.nodeIds.join(', ');
+  return {
+    ok: false as const,
+    error: 'unresolved_migration_placeholders' as const,
+    node_ids: [...placeholders.nodeIds],
+    message:
+      count === 1
+        ? `Flow contains 1 unresolved migration placeholder step (${list}). Unresolved imported steps must be replaced or removed before activating.`
+        : `Flow contains ${count} unresolved migration placeholder steps (${list}). Unresolved imported steps must be replaced or removed before activating.`,
+    findings: [...placeholders.findings],
+  };
+}
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -3710,6 +3826,33 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     ...(deps.vendorWebhookFetch ? { fetchImpl: deps.vendorWebhookFetch } : {}),
   });
   registerWave4VendorWebhookRoutes(wave4, vendorWebhooks);
+  const standaloneShopifyRecipes = deps.standaloneShopifyRecipes ?? loadStandaloneShopifyRecipes();
+  const standaloneShopifyRecipeBySlug = new Map(standaloneShopifyRecipes.map(recipe => [recipe.slug, recipe]));
+  const standaloneShopifyRecipeSlugs = new Set(standaloneShopifyRecipeBySlug.keys());
+  const allShopifyRecipes: readonly ShopifyRecipe[] = (() => {
+    if (standaloneShopifyRecipes.length === 0) return SHOPIFY_RECIPE_CATALOG;
+    const merged: ShopifyRecipe[] = [];
+    const seen = new Set<string>();
+    const appendUnique = (list: readonly ShopifyRecipe[]) => {
+      for (const recipe of list) {
+        if (seen.has(recipe.slug)) continue;
+        seen.add(recipe.slug);
+        merged.push(recipe);
+      }
+    };
+    if (deps.standaloneMode === true) {
+      appendUnique(standaloneShopifyRecipes);
+      appendUnique(SHOPIFY_RECIPE_CATALOG);
+    } else {
+      appendUnique(SHOPIFY_RECIPE_CATALOG);
+      appendUnique(standaloneShopifyRecipes);
+    }
+    return merged;
+  })();
+  const resolveShopifyRecipe = (slug: string): ShopifyRecipe | undefined =>
+    deps.standaloneMode === true
+      ? (standaloneShopifyRecipeBySlug.get(slug) ?? getShopifyRecipe(slug))
+      : (getShopifyRecipe(slug) ?? standaloneShopifyRecipeBySlug.get(slug));
   app.get(SHOPIFY_RECIPES_PATH, async (c) => {
     const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
     if (caller instanceof Response) return caller;
@@ -3720,12 +3863,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const installed = await withOrgTx(deps.pool, caller.orgId, client => client.query<{ slug: string; status: string }>(
       'SELECT slug, status FROM fl_flows WHERE org_id = $1 AND slug = ANY($2::text[])',
-      [caller.orgId, SHOPIFY_RECIPE_CATALOG.map(recipe => recipe.slug)],
+      [caller.orgId, allShopifyRecipes.map(recipe => recipe.slug)],
     ), { readOnly: true });
     const bySlug = new Map(installed.rows.map(row => [row.slug, row]));
     // Existing drafts remain accessible during a Connect outage. New
     // recipes must be satisfiable by the selected profile, including schema pins.
-    const candidates = SHOPIFY_RECIPE_CATALOG
+    const candidates = allShopifyRecipes
       .filter(recipe => !bySlug.has(recipe.slug))
       .map(recipe => recipe.buildDefinition(profile ? { connectProfileSlug: profile } : undefined));
     const resolved = await resolveValidatorForDefinitions(caller.orgId, candidates, undefined, { forceStrict: true });
@@ -3733,7 +3876,37 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const unavailable = new Set(candidates.filter(definition =>
       !resolved.ok || !resolved.validator.validateFlow(definition).ok,
     ).map(definition => definition.slug));
-    const recipes = SHOPIFY_RECIPE_CATALOG.filter(recipe => !unavailable.has(recipe.slug)).map(recipe => {
+    const candidateProfiles = new Set<string>();
+    for (const definition of candidates) {
+      const candidateProfile = extractConnectProfileSlug(definition);
+      if (candidateProfile) candidateProfiles.add(candidateProfile);
+    }
+    if (candidateProfiles.size === 0) {
+      candidateProfiles.add(profile ?? 'store-primary');
+    }
+    const nowMs = currentTimeMs();
+    let hasStandaloneShopifyTools = false;
+    let hasEstateCommerceTools = false;
+    for (const candidateProfile of candidateProfiles) {
+      const cached = liveToolSchemaCache.get(`${caller.orgId}\0${candidateProfile}`);
+      if (!cached || cached.expiresAtMs <= nowMs || !cached.snapshot.liveAvailable) continue;
+      if (cached.snapshot.schemas.has('shopify_get_order') || cached.snapshot.schemas.has('shopify_add_order_tag')) {
+        hasStandaloneShopifyTools = true;
+      }
+      if (cached.snapshot.schemas.has('commerce_get_order') || cached.snapshot.schemas.has('commerce_add_order_tag')) {
+        hasEstateCommerceTools = true;
+      }
+    }
+    const preferStandalone =
+      standaloneShopifyRecipes.length > 0 &&
+      (deps.standaloneMode === true || (hasStandaloneShopifyTools && !hasEstateCommerceTools));
+    const orderedCatalog: readonly ShopifyRecipe[] = preferStandalone
+      ? [
+          ...standaloneShopifyRecipes,
+          ...SHOPIFY_RECIPE_CATALOG.filter(recipe => !standaloneShopifyRecipeSlugs.has(recipe.slug)),
+        ]
+      : allShopifyRecipes;
+    const recipes = orderedCatalog.filter(recipe => !unavailable.has(recipe.slug)).map(recipe => {
       const existing = bySlug.get(recipe.slug);
       return {
         slug: recipe.slug,
@@ -3757,7 +3930,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const caller = await authenticateRecipeCaller(c, 'POST', rawBody);
     if (caller instanceof Response) return caller;
     const slug = c.req.param('slug');
-    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? getShopifyRecipe(slug) : undefined;
+    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? resolveShopifyRecipe(slug) : undefined;
     if (!recipe) return c.json({ ok: false, error: 'recipe_not_found' }, 404);
     let body: unknown;
     try {
@@ -5334,11 +5507,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
       async importN8n(orgId, args) {
         if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const toolDescriptors = new Map<string, ToolSchemaPinDescriptor>(DEFAULT_KNOWN_TOOL_SCHEMAS);
+        const effectiveProfile =
+          args.connectProfileSlug && COPILOT_PROFILE_RE.test(args.connectProfileSlug)
+            ? args.connectProfileSlug
+            : 'default';
+        if (deps.workflowStarter.listConnectTools) {
+          const live = await getLiveToolSchemas(identity.orgId, effectiveProfile);
+          if (live.ok && live.snapshot.liveAvailable) {
+            for (const [toolName, descriptor] of live.snapshot.schemas) {
+              toolDescriptors.set(toolName, descriptor);
+            }
+          }
+        }
+        const runImportN8n: N8nWorkflowImporter = deps.n8nImporter ?? importN8nWorkflow;
         try {
-          const imported = importN8nWorkflow(args.workflow, {
+          const imported = runImportN8n(args.workflow, {
             ...(args.slug ? { slug: args.slug } : {}),
             ...(args.title ? { title: args.title } : {}),
             ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
+            toolDescriptors,
           });
           return { ok: imported.ok, definition: imported.definition, report: imported.report };
         } catch (cause) {
@@ -7395,6 +7583,24 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (normalizedStatus === 'active' && !flow.active_version_id) {
         return { kind: 'no_published_version' as const };
       }
+      let activeVersionDefinition: ObjectValue | undefined;
+      if (normalizedStatus === 'active' && flow.active_version_id) {
+        const versionRes = await client.query<{ definition_json: ObjectValue }>(
+          'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
+          [flow.id, flow.active_version_id],
+        );
+        activeVersionDefinition = versionRes.rows[0]?.definition_json;
+        if (activeVersionDefinition) {
+          const subflowPool = await resolveSubflowSnapshotsBatch(client, [activeVersionDefinition]);
+          const placeholders = findUnresolvedMigrationPlaceholders(
+            activeVersionDefinition,
+            selectSubflowsForDefinition(activeVersionDefinition, subflowPool),
+          );
+          if (placeholders.nodeIds.length > 0) {
+            return { kind: 'unresolved_migration_placeholders' as const, placeholders };
+          }
+        }
+      }
       const nextTitle = typeof requestedTitle === 'string' ? requestedTitle.trim() : flow.title;
       const nextDescription = hasDescription ? (requestedDescription as string | null) : flow.description;
       await client.query(
@@ -7434,11 +7640,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
         ];
       } else if (normalizedStatus === 'active' && flow.active_version_id) {
-        const versionRes = await client.query<{ definition_json: ObjectValue }>(
-          'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
-          [flow.id, flow.active_version_id],
-        );
-        const definition = versionRes.rows[0]?.definition_json;
+        const definition = activeVersionDefinition;
         if (definition) {
           const triggerKind = object(definition.trigger) && typeof definition.trigger.type === 'string'
             ? definition.trigger.type
@@ -7524,6 +7726,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
     if (outcome.kind === 'flow_archived') return c.json({ ok: false, error: 'flow_archived' }, 409);
     if (outcome.kind === 'no_published_version') return c.json({ ok: false, error: 'no_published_version' }, 409);
+    if (outcome.kind === 'unresolved_migration_placeholders') {
+      return c.json(unresolvedMigrationPlaceholdersResponse(outcome.placeholders), 422);
+    }
     if (outcome.targetScheduleIds.length > 0) {
       await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
     }
@@ -8742,6 +8947,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         : {};
       if (candidate) {
         const def = candidate.definition_json;
+        const earlyPlaceholders = findUnresolvedMigrationPlaceholders(def, pubSubflows);
+        if (earlyPlaceholders.nodeIds.length > 0) {
+          return c.json(unresolvedMigrationPlaceholdersResponse(earlyPlaceholders), 422);
+        }
         const earlyAccountCheck = await withOrgTx(deps.pool, identity.orgId, async (earlyClient) => {
           return findPublishAccountFindings(earlyClient, def, pubSubflows);
         });
@@ -8834,6 +9043,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
         const secrets = scanRawSecrets(version.definition_json);
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
+        const placeholders = findUnresolvedMigrationPlaceholders(version.definition_json, pubSubflows);
+        if (placeholders.nodeIds.length > 0) {
+          return { findings: unresolvedMigrationPlaceholdersResponse(placeholders) };
+        }
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
         const accountFindings = await findPublishAccountFindings(client, version.definition_json, pubSubflows);
@@ -9149,6 +9362,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       const requiredBaseDefs: unknown[] = [...desiredFlows, ...explicitReferencedDefs];
       const requiredSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, requiredBaseDefs);
+      for (const desiredFlow of desiredFlows) {
+        if (!object(desiredFlow)) continue;
+        const ownSubflows = selectSubflowsForDefinition(desiredFlow, requiredSubflows);
+        const placeholders = findUnresolvedMigrationPlaceholders(desiredFlow, ownSubflows);
+        if (placeholders.nodeIds.length > 0) {
+          return c.json(
+            {
+              ...unresolvedMigrationPlaceholdersResponse(placeholders),
+              conflict: false,
+              code: 'VALIDATION_ERROR',
+            },
+            422,
+          );
+        }
+      }
       const defRequiresV2InBatch = (def: unknown): boolean => {
         if (!object(def)) return false;
         const ownSubflows = selectSubflowsForDefinition(def, requiredSubflows);
