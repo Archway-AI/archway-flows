@@ -44,6 +44,7 @@ vi.mock('../studio-data-source', async () => {
 
 import { RunsPage } from '../../app/_components/RunsPage';
 import { TemplatesPage, TemplateRows } from '../../app/_components/TemplatesPage';
+import { CheckPanel } from '../../components/CheckPanel';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
 import { ImportFlowModal, MigrationAssessmentCard } from '../../components/ImportFlowModal';
 import { RunInspector } from '../../components/RunInspector';
@@ -73,6 +74,10 @@ import {
   findManualReviewItems,
   findMigrationPlaceholderNodes,
 } from '../migration-placeholders';
+import {
+  buildPreActivationSummary,
+  scanMerchantPlaceholderDefaults,
+} from '../merchant-config-checklist';
 import { extractOperationReceipt, isRunSimulated, isStepSimulated } from '../run-provenance';
 import {
   createStandaloneDataSource,
@@ -2166,5 +2171,419 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
     expect(host.querySelectorAll('[data-readiness-state="ready"]')).toHaveLength(0);
     expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
     expect(host.querySelectorAll('[data-readiness-state="needs_account"]').length).toBeGreaterThan(0);
+  });
+});
+
+describe('Guided merchant configuration checklist and pre-activation summary', () => {
+  function sampleMerchantFlow(overrides?: {
+    channel?: string;
+    fromEmail?: string;
+    toEmail?: string;
+    nestedChannel?: string;
+    subflowEmail?: string;
+  }): StudioFlow {
+    const channel = overrides?.channel ?? '#ops-orders';
+    const fromEmail = overrides?.fromEmail ?? 'billing@store.example';
+    const toEmail = overrides?.toEmail ?? 'concierge@store.example';
+    const nestedChannel = overrides?.nestedChannel ?? '#ops-fulfillment';
+    const subflowEmail = overrides?.subflowEmail ?? 'alerts@example.com';
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: 'merchant-vip-order-ops',
+      title: 'VIP Order Ops',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify' },
+      nodes: [
+        {
+          id: 'lookup_order',
+          type: 'query',
+          title: 'Lookup order',
+          tool: 'shopify_get_order',
+          sideEffects: 'none',
+          args: { order_id: { $expr: 'trigger.order_id' } },
+        },
+        {
+          id: 'fetch_status',
+          type: 'http_request',
+          title: 'Read carrier status',
+          method: 'GET',
+          url: 'https://api.example.com/v1/status',
+          sideEffects: 'none',
+        },
+        {
+          id: 'notify_ops',
+          type: 'connect_tool',
+          title: 'Notify ops in Slack',
+          tool: 'slack_post_message',
+          sideEffects: 'idempotent',
+          args: {
+            channel,
+            text: { $expr: 'trigger.order_id' },
+          },
+        },
+        {
+          id: 'send_receipt',
+          type: 'connect_tool',
+          title: 'Email concierge team',
+          tool: 'resend_send_email',
+          sideEffects: 'non_idempotent',
+          args: {
+            from: fromEmail,
+            to: toEmail,
+            subject: 'High-value order review',
+          },
+        },
+        {
+          id: 'sync_erp',
+          type: 'http_request',
+          title: 'Post order to ERP',
+          method: 'POST',
+          url: 'https://erp.acme.shop/orders',
+        },
+        {
+          id: 'each_item',
+          type: 'for_each',
+          title: 'Each line item',
+          items: { $expr: 'steps.lookup_order.output.items' },
+          body: {
+            nodes: [
+              {
+                id: 'approve_line',
+                type: 'approval',
+                title: 'Approve line override',
+                ledgerAction: 'shopify.refund',
+                target: { $expr: 'loop.item.id' },
+                expiresInSec: 3600,
+              },
+              {
+                id: 'notify_fulfillment',
+                type: 'connect_tool',
+                title: 'Alert warehouse',
+                tool: 'slack_post_message',
+                sideEffects: 'idempotent',
+                args: {
+                  channel: nestedChannel,
+                  text: 'Line item approved',
+                },
+              },
+            ],
+            edges: [{ from: 'approve_line', port: 'approved', to: 'notify_fulfillment' }],
+          },
+        },
+        {
+          id: 'escalate_subflow',
+          type: 'subflow',
+          title: 'Escalation subflow',
+          definition: {
+            trigger: { id: 'sub_start', type: 'manual' },
+            nodes: [
+              {
+                id: 'sub_notify',
+                type: 'connect_tool',
+                title: 'Email escalations',
+                tool: 'resend_send_email',
+                sideEffects: 'non_idempotent',
+                args: {
+                  to: subflowEmail,
+                  subject: 'Escalation',
+                },
+              },
+            ],
+            edges: [{ from: 'sub_start', port: 'out', to: 'sub_notify' }],
+          },
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'lookup_order' },
+        { from: 'lookup_order', port: 'out', to: 'fetch_status' },
+        { from: 'fetch_status', port: 'out', to: 'notify_ops' },
+        { from: 'notify_ops', port: 'out', to: 'send_receipt' },
+        { from: 'send_receipt', port: 'out', to: 'sync_erp' },
+        { from: 'sync_erp', port: 'out', to: 'each_item' },
+        { from: 'each_item', port: 'done', to: 'escalate_subflow' },
+      ],
+    };
+  }
+
+  it('detects sample Slack channels and .example emails across top-level, for_each.body, and embedded subflows, and returns [] once replaced', () => {
+    const flowWithPlaceholders = sampleMerchantFlow();
+    const detected = scanMerchantPlaceholderDefaults(flowWithPlaceholders);
+
+    expect(detected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nodeId: 'notify_ops',
+          ownerId: 'notify_ops',
+          nodeLabel: 'Notify ops in Slack',
+          fieldPath: 'args.channel',
+          fieldLabel: 'Slack channel',
+          currentValue: '#ops-orders',
+          category: 'slack_channel',
+        }),
+        expect.objectContaining({
+          nodeId: 'send_receipt',
+          ownerId: 'send_receipt',
+          nodeLabel: 'Email concierge team',
+          fieldPath: 'args.from',
+          fieldLabel: 'Sender email',
+          currentValue: 'billing@store.example',
+          category: 'email_address',
+        }),
+        expect.objectContaining({
+          nodeId: 'send_receipt',
+          ownerId: 'send_receipt',
+          nodeLabel: 'Email concierge team',
+          fieldPath: 'args.to',
+          fieldLabel: 'Recipient email',
+          currentValue: 'concierge@store.example',
+          category: 'email_address',
+        }),
+        expect.objectContaining({
+          nodeId: 'notify_fulfillment',
+          ownerId: 'each_item',
+          nodeLabel: 'Alert warehouse',
+          parentNodeLabel: 'Each line item',
+          fieldPath: 'args.channel',
+          currentValue: '#ops-fulfillment',
+          category: 'slack_channel',
+        }),
+        expect.objectContaining({
+          nodeId: 'sub_notify',
+          ownerId: 'escalate_subflow',
+          nodeLabel: 'Email escalations',
+          parentNodeLabel: 'Escalation subflow',
+          fieldPath: 'args.to',
+          currentValue: 'alerts@example.com',
+          category: 'email_address',
+        }),
+      ]),
+    );
+    expect(detected).toHaveLength(5);
+    expect(detected.every(item => item.suggestion.length > 0)).toBe(true);
+
+    // Also catches #ops-inventory, #alerts, #ops.
+    const extraChannelsFlow = sampleMerchantFlow({
+      channel: '#ops-inventory',
+      fromEmail: 'support@acme.shop',
+      toEmail: 'ops@acme.shop',
+      nestedChannel: '#alerts',
+      subflowEmail: 'escalations@acme.shop',
+    });
+    expect(scanMerchantPlaceholderDefaults(extraChannelsFlow).map(item => item.currentValue)).toEqual([
+      '#ops-inventory',
+      '#alerts',
+    ]);
+
+    const customizedFlow = sampleMerchantFlow({
+      channel: '#acme-orders',
+      fromEmail: 'support@acme.shop',
+      toEmail: 'support@acme.shop',
+      nestedChannel: '#acme-warehouse',
+      subflowEmail: 'support@acme.shop',
+    });
+    expect(scanMerchantPlaceholderDefaults(customizedFlow)).toEqual([]);
+  });
+
+  it('summarizes external writes, nested for_each approval gates, provider capability states, and placeholder defaults without blocking sample publish', () => {
+    const flow = sampleMerchantFlow();
+    const requiredLiveTools: PinnedConnectToolDescriptor[] = [
+      { name: 'shopify_get_order', description: 'Get order', inputSchema: { type: 'object', properties: {} } },
+      { name: 'slack_post_message', description: 'Post Slack message', inputSchema: { type: 'object', properties: {} } },
+      { name: 'resend_send_email', description: 'Send email', inputSchema: { type: 'object', properties: {} } },
+    ];
+
+    const liveSummary = buildPreActivationSummary(
+      flow,
+      normalizeConnectDiscovery({ available: true, demoMode: false, runtimeMode: 'live', tools: requiredLiveTools }),
+    );
+    expect(liveSummary.providerState.state).toBe('connected');
+    expect(liveSummary.providerState.label).toBe('Connected');
+    expect(liveSummary.externalWriteSteps.map(step => step.nodeId)).toEqual([
+      'notify_ops',
+      'send_receipt',
+      'sync_erp',
+      'notify_fulfillment',
+      'sub_notify',
+    ]);
+    expect(liveSummary.externalWriteSteps.some(step => step.nodeId === 'lookup_order')).toBe(false);
+    expect(liveSummary.externalWriteSteps.some(step => step.nodeId === 'fetch_status')).toBe(false);
+    expect(liveSummary.approvalGates).toEqual([
+      expect.objectContaining({
+        nodeId: 'approve_line',
+        ownerId: 'each_item',
+        nodeLabel: 'Approve line override',
+        parentNodeLabel: 'Each line item',
+        type: 'approval',
+      }),
+    ]);
+    expect(liveSummary.placeholderDefaults).toHaveLength(5);
+    expect(liveSummary.requiredAccounts).toEqual(expect.arrayContaining(['Shopify', 'Slack', 'Resend']));
+
+    const demoSummary = buildPreActivationSummary(
+      flow,
+      normalizeConnectDiscovery({ available: true, demoMode: true, runtimeMode: 'demo', tools: requiredLiveTools }),
+    );
+    expect(demoSummary.providerState.state).toBe('demo');
+    expect(demoSummary.providerState.label).toBe('Demo mode');
+
+    const unconfiguredSummary = buildPreActivationSummary(flow, null);
+    expect(unconfiguredSummary.providerState.state).toBe('configuration_required');
+    expect(unconfiguredSummary.providerState.label).toBe('Configuration required');
+
+    const unsupportedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'postmark-sample',
+      title: 'Postmark Sample',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'send_postmark',
+          type: 'connect_tool',
+          title: 'Send Postmark email',
+          tool: 'postmark_send_email',
+          sideEffects: 'non_idempotent',
+          args: { from: 'billing@store.example', to: 'concierge@store.example' },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'send_postmark' }],
+    };
+    const unsupportedSummary = buildPreActivationSummary(unsupportedFlow, null);
+    expect(unsupportedSummary.providerState.state).toBe('unsupported');
+    expect(unsupportedSummary.providerState.label).toBe('External integration required');
+    expect(unsupportedSummary.placeholderDefaults).toHaveLength(2);
+
+    // Sample placeholder defaults are actionable warnings, NOT hard publish blockers.
+    const slackDescriptor = exportTop25ConnectTools().find(tool => tool.name === 'slack_post_message')!;
+    const cleanValidationFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'sample-slack-publishable',
+      title: 'Sample Slack Alert',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'notify_ops',
+          type: 'connect_tool',
+          title: 'Notify ops',
+          tool: 'slack_post_message',
+          schemaHash: slackDescriptor.schemaHash,
+          sideEffects: 'non_idempotent',
+          idempotencyKey: { $expr: "concat('sample-slack:', trigger.order_id)" },
+          args: { channel: '#ops-orders', text: 'Order arrived' },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'notify_ops' }],
+    };
+    const report = buildCheckReport({
+      flow: cleanValidationFlow,
+      validation: validateStudioFlow(cleanValidationFlow, [slackDescriptor]),
+    });
+    expect(report.mustFix).toEqual([]);
+    expect(publishBlocked(report)).toBe(false);
+    expect(buildPreActivationSummary(cleanValidationFlow, { liveConnectTools: [slackDescriptor] }).placeholderDefaults).toHaveLength(1);
+  });
+
+  it('renders Pre-Activation Checklist in CheckPanel with clickable Configure step actions and wires jump-to-step in FlowsStudioWorkspace', async () => {
+    const flow = sampleMerchantFlow();
+    const summary = buildPreActivationSummary(
+      flow,
+      normalizeConnectDiscovery({
+        available: true,
+        demoMode: true,
+        runtimeMode: 'demo',
+        tools: [
+          { name: 'shopify_get_order', description: 'Get order', inputSchema: { type: 'object', properties: {} } },
+          { name: 'slack_post_message', description: 'Post Slack message', inputSchema: { type: 'object', properties: {} } },
+          { name: 'resend_send_email', description: 'Send email', inputSchema: { type: 'object', properties: {} } },
+        ],
+      }),
+    );
+    const shown: string[] = [];
+    const cleanReport = buildCheckReport({
+      flow,
+      validation: { ok: true, errorCount: 0, warningCount: 0, findings: [], findingsByNode: new Map(), globalFindings: [] },
+    });
+
+    const host = await renderDom(
+      <CheckPanel
+        report={cleanReport}
+        preActivationSummary={summary}
+        stepName={id => id}
+        onShowStep={id => shown.push(id)}
+        onClose={() => undefined}
+      />,
+    );
+
+    const checklist = host.querySelector('[data-pre-activation-checklist="true"]')!;
+    expect(checklist).not.toBeNull();
+    expect(checklist.textContent).toContain('Pre-Activation Checklist');
+    expect(checklist.textContent).toContain('Demo mode');
+    expect(checklist.textContent).toContain('External writes');
+    expect(checklist.textContent).toContain('Approval gate');
+    expect(checklist.textContent).toContain('Approve line override in Each line item');
+    expect(checklist.textContent).toContain('#ops-orders');
+    expect(checklist.textContent).toContain('billing@store.example');
+    expect(checklist.textContent).toContain('concierge@store.example');
+    expect(checklist.textContent).toContain('#ops-fulfillment');
+    expect(host.textContent).not.toContain('No problems');
+
+    const configureButtons = Array.from(checklist.querySelectorAll<HTMLButtonElement>('button.studio-pre-activation-configure'));
+    expect(configureButtons).toHaveLength(5);
+    expect(configureButtons[0]!.textContent).toBe('Configure step');
+
+    await act(async () => configureButtons[0]!.click());
+    await act(async () => configureButtons[1]!.click());
+    await act(async () => configureButtons[3]!.click());
+    expect(shown).toEqual(['notify_ops', 'send_receipt', 'each_item']);
+
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    // End-to-end inside FlowsStudioWorkspace: open Check, click Configure step, verify inspector opens for that step.
+    const ds = createStandaloneDataSource();
+    const workspaceFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'studio-pre-activation-jump',
+      title: 'Studio Pre-Activation Jump',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'notify_ops',
+          type: 'connect_tool',
+          title: 'Notify ops in Slack',
+          tool: 'slack_post_message',
+          sideEffects: 'idempotent',
+          args: { channel: '#ops-orders', text: 'Order placed' },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'notify_ops' }],
+    };
+    const workspaceHost = await renderDom(
+      <FlowsStudioWorkspace
+        initialFlow={workspaceFlow}
+        dataSource={ds}
+        apiEnabled={false}
+        initialQuery={{ mode: 'edit' }}
+      />,
+    );
+
+    const checkBtn = workspaceHost.querySelector<HTMLButtonElement>('.studio-check-button')!;
+    expect(checkBtn).not.toBeNull();
+    await act(async () => checkBtn.click());
+
+    const wsChecklist = workspaceHost.querySelector('[data-pre-activation-checklist="true"]')!;
+    expect(wsChecklist).not.toBeNull();
+    expect(wsChecklist.textContent).toContain('#ops-orders');
+    expect(wsChecklist.textContent).toContain('Configuration required');
+
+    const jumpBtn = wsChecklist.querySelector<HTMLButtonElement>('button.studio-pre-activation-configure')!;
+    expect(jumpBtn).not.toBeNull();
+    await act(async () => jumpBtn.click());
+
+    const inspector = workspaceHost.querySelector('[aria-label="Node inspector"]');
+    expect(inspector).not.toBeNull();
+    expect(inspector?.textContent).toContain('Notify ops in Slack');
   });
 });

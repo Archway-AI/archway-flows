@@ -100,7 +100,8 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
-import { DEFAULT_STUDIO_MANIFESTS } from '../lib/capabilities';
+import { DEFAULT_STUDIO_MANIFESTS, normalizeConnectDiscovery, type LiveConnectDiscoveryInfo } from '../lib/capabilities';
+import { buildPreActivationSummary } from '../lib/merchant-config-checklist';
 import { findManualReviewItems, findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { prepareAuditDraft } from '../lib/audit-draft';
 import { createBackGuard, type BackGuard } from '../lib/back-guard';
@@ -417,6 +418,7 @@ export function FlowsStudioWorkspace({
   const liveApiEnabled = apiEnabled ?? sessionApiEnabled;
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
   const [liveConnectDemoMode, setLiveConnectDemoMode] = useState(false);
+  const [liveConnectDiscovery, setLiveConnectDiscovery] = useState<LiveConnectDiscoveryInfo | null>(null);
   const [discovery, setDiscovery] = useState<'unknown' | 'partial' | 'complete'>('unknown');
   const liveConnectAvailable = discovery !== 'unknown';
   const partialDiscovery = discovery === 'partial';
@@ -686,6 +688,7 @@ export function FlowsStudioWorkspace({
     manualRefreshRequestedRef.current = false;
     setLiveConnectTools([]);
     setLiveConnectDemoMode(false);
+    setLiveConnectDiscovery(null);
     setDiscovery('unknown');
     if (!dataSource.listConnectTools || !profile) {
       return;
@@ -694,11 +697,13 @@ export function FlowsStudioWorkspace({
       .listConnectTools(profile, forceRefresh ? { refresh: true } : undefined)
       .then(result => {
         if (active) {
+          const normalized = normalizeConnectDiscovery(result);
           const partial = result.truncated || result.skippedCount > 0;
-          const demo = result.demoMode === true || result.simulated === true || result.mode === 'demo';
+          const demo = normalized.status === 'demo';
           setDiscovery(result.liveAvailable ? (partial ? 'partial' : 'complete') : 'unknown');
           setLiveConnectTools(result.liveAvailable ? result.tools : []);
           setLiveConnectDemoMode(Boolean(result.liveAvailable && demo));
+          setLiveConnectDiscovery(normalized);
         }
       })
       .catch(() => {
@@ -706,6 +711,7 @@ export function FlowsStudioWorkspace({
           setDiscovery('unknown');
           setLiveConnectTools([]);
           setLiveConnectDemoMode(false);
+          setLiveConnectDiscovery({ status: 'failed', tools: [] });
         }
       });
     return () => {
@@ -2163,6 +2169,18 @@ export function FlowsStudioWorkspace({
   const [shortcuts, setShortcuts] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmPublish, setConfirmPublish] = useState(false);
+  const preActivationSummary = useMemo(
+    () =>
+      showCheck || confirmPublish
+        ? buildPreActivationSummary(flow, {
+            liveDiscovery: liveConnectDiscovery,
+            availableManifests: manifests ?? DEFAULT_STUDIO_MANIFESTS,
+            connectedAccounts,
+            standaloneMode: !frame?.consoleConfigured,
+          })
+        : undefined,
+    [showCheck, confirmPublish, flow, liveConnectDiscovery, manifests, connectedAccounts, frame?.consoleConfigured],
+  );
   const publishWaitTimerRef = useRef(0);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2894,6 +2912,7 @@ export function FlowsStudioWorkspace({
         ) : showCheck ? (
           <CheckPanel
             report={checkReport}
+            preActivationSummary={preActivationSummary}
             stepName={stepName}
             onShowStep={showStepFromCheck}
             onAddStep={editable && !jsonDirty ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}
@@ -3432,6 +3451,77 @@ export function FlowsStudioWorkspace({
             <DialogTitle>Publish “{flow.title}”?</DialogTitle>
             <DialogDescription>This saves the draft and turns it on for new runs. Its steps may contact customers or spend money. Runs in progress keep the version they started with.</DialogDescription>
           </DialogHeader>
+          {confirmPublish && preActivationSummary && (
+            <div className="studio-pre-activation-dialog" data-pre-activation-publish-summary="true">
+              <div className="studio-pre-activation-row">
+                <span className="studio-pre-activation-label">Provider status</span>
+                <span
+                  className={`studio-pre-activation-badge is-${
+                    preActivationSummary.providerState.state === 'connected'
+                      ? 'ok'
+                      : preActivationSummary.providerState.state === 'demo' ||
+                          preActivationSummary.providerState.state === 'configuration_required'
+                        ? 'warn'
+                        : 'idle'
+                  }`}
+                  data-provider-state={preActivationSummary.providerState.state}
+                >
+                  {preActivationSummary.providerState.label}
+                </span>
+              </div>
+              <p className="studio-pre-activation-note">
+                {preActivationSummary.externalWriteSteps.length}{' '}
+                {preActivationSummary.externalWriteSteps.length === 1 ? 'external write' : 'external writes'}
+                {' · '}
+                {preActivationSummary.approvalGates.length}{' '}
+                {preActivationSummary.approvalGates.length === 1 ? 'approval gate' : 'approval gates'}
+                {preActivationSummary.requiredAccounts.length > 0
+                  ? ` · Accounts: ${preActivationSummary.requiredAccounts.join(', ')}`
+                  : ''}
+              </p>
+              {preActivationSummary.placeholderDefaults.length > 0 && (
+                <div className="studio-pre-activation-placeholders">
+                  <div className="studio-pre-activation-warn-head">
+                    <TriangleAlert size={14} aria-hidden="true" />
+                    <strong>
+                      {preActivationSummary.placeholderDefaults.length}{' '}
+                      sample {preActivationSummary.placeholderDefaults.length === 1 ? 'default' : 'defaults'} still set
+                    </strong>
+                  </div>
+                  <ul className="studio-pre-activation-placeholder-list">
+                    {preActivationSummary.placeholderDefaults.map(item => {
+                      const displayStep = item.parentNodeLabel
+                        ? `${item.nodeLabel} in ${item.parentNodeLabel}`
+                        : item.nodeLabel;
+                      return (
+                        <li
+                          key={`publish:${item.ownerId}:${item.nodeId}:${item.fieldPath}:${item.currentValue}`}
+                          className="studio-pre-activation-placeholder-item"
+                        >
+                          <div className="studio-pre-activation-placeholder-body">
+                            <span className="studio-check-step">{displayStep}</span>
+                            <span className="studio-pre-activation-placeholder-detail">
+                              {item.fieldLabel}: <code>{item.currentValue}</code>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="studio-button studio-pre-activation-configure"
+                            onClick={() => {
+                              setConfirmPublish(false);
+                              showStepFromCheck(item.ownerId);
+                            }}
+                          >
+                            Configure step
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
           <DialogFooter>
             <Button onClick={() => setConfirmPublish(false)}>Cancel</Button>
             <Button variant="primary" disabled={needsChannel || Boolean(busyAction) || !canPublishFlow || !editable}
