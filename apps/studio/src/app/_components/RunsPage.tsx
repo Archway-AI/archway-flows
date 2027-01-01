@@ -75,6 +75,23 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const linkedFailure = linked.state === 'ready' && linked.data && runState(linked.data).filter === 'failed';
   const filter = runState({ status: search.get('status') ?? (linkedFailure ? 'failed' : '') }).filter;
   const [resource, retry] = useResource(useCallback(() => loadRuns(dataSource, flow, filter), [dataSource, flow, filter]));
+  const [reconciliationResource, retryReconciliation] = useResource(
+    useCallback(async () => {
+      if (!dataSource.listReconciliationRuns) return undefined;
+      try {
+        return await dataSource.listReconciliationRuns({
+          ...(flow ? { flow } : {}),
+          limit: 200,
+        });
+      } catch {
+        return undefined;
+      }
+    }, [dataSource, flow]),
+  );
+  const refreshAll = useCallback(() => {
+    retry();
+    retryReconciliation();
+  }, [retry, retryReconciliation]);
   const [automations] = useResource(useCallback(() => dataSource.listFlowSummaries(), [dataSource]));
   // The filters stay on screen, and keep the focus, while the next answer is on its way.
   const [last, setLast] = useState<RunList>();
@@ -92,6 +109,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
   const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
+  const [resolvingRunId, setResolvingRunId] = useState<string | null>(null);
   const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
   const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
@@ -151,35 +169,63 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const opened = linked.state === 'ready' && linked.data?.id === wanted ? linked.data : undefined;
   const { rows: loaded, said, count, none } = readRuns(list, flow, filter, opened);
   const query = search.get('q') ?? '';
-  const matchedBySearch = useMemo(
-    () =>
-      loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
+  const matchesQuery = useCallback(
+    (run: StudioRun) =>
+      run.id === wanted ||
+      [
+        run.flowTitle,
+        run.flowSlug,
+        run.id,
+        runState(run).word,
         run.trigger && startsWhen(run.trigger).words,
         automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
-      ].join(' ').toLowerCase().includes(query.trim().toLowerCase())),
-    [loaded, wanted, automations, query],
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
+    [wanted, automations, query],
   );
+  const matchedBySearch = useMemo(() => loaded?.filter(matchesQuery), [loaded, matchesQuery]);
+  const serverReconciliationRuns = useMemo(
+    () =>
+      reconciliationResource.state === 'ready' && reconciliationResource.data
+        ? reconciliationResource.data
+        : [],
+    [reconciliationResource],
+  );
+  const queueRuns = useMemo(() => {
+    const byId = new Map<string, StudioRun>();
+    for (const run of matchedBySearch ?? []) {
+      byId.set(run.id, run);
+    }
+    for (const run of serverReconciliationRuns) {
+      if (!byId.has(run.id) && matchesQuery(run)) {
+        byId.set(run.id, run);
+      }
+    }
+    return [...byId.values()];
+  }, [matchedBySearch, serverReconciliationRuns, matchesQuery]);
   const openId = chosen ?? opened?.id ?? wanted;
   const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
   const titles = useMemo(() => {
     const map = new Map(automations.state === 'ready' ? automations.data.filter(item => item.slug).map(item => [item.slug, item.title]) : []);
-    for (const run of [...(list?.newest ?? []), ...(matchedBySearch ?? [])]) {
+    for (const run of [...(list?.newest ?? []), ...(matchedBySearch ?? []), ...serverReconciliationRuns]) {
       if (run.flowSlug && !map.has(run.flowSlug)) map.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
     }
     if (flow && !map.has(flow)) map.set(flow, readableName(flow));
     return map;
-  }, [automations, list, matchedBySearch, flow]);
+  }, [automations, list, matchedBySearch, serverReconciliationRuns, flow]);
 
   const reconciliationQueue = useMemo(
     () =>
       buildReconciliationQueue({
-        runs: matchedBySearch ?? [],
+        runs: queueRuns,
         stepsByRunId: loadedStepsByRunId,
         flowTitles: titles,
         loading: resource.state === 'loading' && !last,
       }),
-    [matchedBySearch, loadedStepsByRunId, titles, resource.state, last],
+    [queueRuns, loadedStepsByRunId, titles, resource.state, last],
   );
   const activeQueueCategory =
     queueCategory && reconciliationQueue.counts[queueCategory] > 0 ? queueCategory : null;
@@ -188,13 +234,17 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
     const summary = reconciliationQueue.byCategory.find(entry => entry.category === activeQueueCategory);
     return new Set(summary?.runIds ?? []);
   }, [activeQueueCategory, reconciliationQueue]);
-  const shown = useMemo(
-    () =>
-      activeQueueRunIds && matchedBySearch
-        ? matchedBySearch.filter(run => activeQueueRunIds.has(run.id))
-        : matchedBySearch,
-    [activeQueueRunIds, matchedBySearch],
-  );
+  const shown = useMemo(() => {
+    if (!matchedBySearch) return undefined;
+    if (activeQueueRunIds) {
+      return queueRuns.filter(run => activeQueueRunIds.has(run.id));
+    }
+    if (chosen && !matchedBySearch.some(run => run.id === chosen)) {
+      const olderChosen = queueRuns.find(run => run.id === chosen);
+      if (olderChosen) return [...matchedBySearch, olderChosen];
+    }
+    return matchedBySearch;
+  }, [activeQueueRunIds, matchedBySearch, queueRuns, chosen]);
 
   const counted = (value: string) => {
     const number = count(value);
@@ -216,11 +266,35 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       setDeclineTarget(null);
       setDeclineReason('');
       setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
-      retry();
+      refreshAll();
     } catch (reason) {
       setNotice(describeApprovalError(reason));
     } finally {
       setApprovalBusyRunId(null);
+    }
+  }
+
+  async function resolveReconciliationItem(
+    item: { readonly runId: string; readonly focusStepId?: string; readonly category: ReconciliationCategory },
+    note?: string,
+  ): Promise<boolean> {
+    if (!dataSource.resolveReconciliation || resolvingRunId) return false;
+    setResolvingRunId(item.runId);
+    setProblem('');
+    try {
+      await dataSource.resolveReconciliation(item.runId, {
+        ...(note ? { note } : {}),
+        ...(item.focusStepId ? { stepId: item.focusStepId } : {}),
+        category: item.category,
+      });
+      setNotice('Run marked reconciled.');
+      refreshAll();
+      return true;
+    } catch (reason) {
+      setNotice(reason instanceof Error ? reason.message : 'Unable to mark run reconciled.');
+      return false;
+    } finally {
+      setResolvingRunId(null);
     }
   }
 
@@ -265,7 +339,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         onStepsLoaded={handleRunStepsLoaded}
         onApprovalDecided={decision => {
           setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
-          retry();
+          refreshAll();
         }}
         onRunAgain={(nodeId, from, snapshot) => {
           opener.current = from;
@@ -324,6 +398,12 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
               ? `/flows/${encodeURIComponent(item.flowSlug)}?tab=runs&run=${encodeURIComponent(item.runId)}${item.focusStepId ? `&node=${encodeURIComponent(item.focusStepId)}` : ''}`
               : null
           }
+          onResolveItem={
+            mayRunAgain && dataSource.resolveReconciliation
+              ? (item, note) => resolveReconciliationItem(item, note)
+              : undefined
+          }
+          resolvingRunId={resolvingRunId}
         />
       )}
 
@@ -337,11 +417,11 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
             <span aria-hidden="true" />
           </div>
           {resource.state === 'error' ? (
-            <ResourceView failure="Runs could not load." value={resource} retry={retry}>{() => null}</ResourceView>
+            <ResourceView failure="Runs could not load." value={resource} retry={refreshAll}>{() => null}</ResourceView>
           ) : !shown ? (
             <>
               <p className="studio-muted px-4 py-2 text-sm" role="status">Loading runs</p>
-              <ResourceView value={resource} retry={retry}>{() => null}</ResourceView>
+              <ResourceView value={resource} retry={refreshAll}>{() => null}</ResourceView>
             </>
           ) : nothingYet ? (
             <EmptyState icon={<Clock />} title="No runs yet" description="Runs appear here once an automation starts.">
@@ -633,6 +713,15 @@ function RunDetail({
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
         const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
+        const resolvedEvidence =
+          run.reconciliationResolution ??
+          (run.reconciliationSummary?.resolved
+            ? {
+                resolvedAt: run.reconciliationSummary.resolvedAt ?? '',
+                resolvedBy: run.reconciliationSummary.resolvedBy ?? 'operator',
+                note: run.reconciliationSummary.resolutionNote ?? null,
+              }
+            : null);
         const provenance = classifyRunProvenance(run, steps, snapshot.version?.definition ?? null);
         const runFullySimulated = provenance.mode === 'fully_simulated';
         const runMixedProvenance = provenance.mode === 'mixed';
@@ -707,6 +796,13 @@ function RunDetail({
               <span>Started {run.startedAt ? whenText(run.startedAt) : 'Not known'}</span>
               <span>Duration {run.durationMs !== undefined ? durationText(run.durationMs) : 'Not known'}</span>
               {run.dryRun && run.executedExternalWrites === 0 && <span>No external writes performed</span>}
+              {resolvedEvidence && (
+                <span data-reconciliation-resolved="true">
+                  Reconciled by {resolvedEvidence.resolvedBy}
+                  {resolvedEvidence.resolvedAt ? ` (${whenText(resolvedEvidence.resolvedAt)})` : ''}
+                  {resolvedEvidence.note ? ` — ${resolvedEvidence.note}` : ''}
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="runs-steps-title">Steps in this run</h3>

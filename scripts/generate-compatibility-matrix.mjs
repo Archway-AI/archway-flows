@@ -21,28 +21,139 @@ function escapeCell(value) {
   return String(value).replace(/\|/g, '\\|');
 }
 
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+const VALID_DRY_RUN_OUTCOMES = new Set([
+  'passed_zero_writes',
+  'expected_activation_blocker',
+  'failed',
+]);
+
+export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel = 'corpus report') {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    throw new Error(`Invalid corpus verification report at ${sourceLabel}: expected JSON object.`);
+  }
+  if (report.schema !== 'archway.flows.migration-corpus-report.v1') {
+    throw new Error(
+      `Invalid corpus verification report schema at ${sourceLabel}: expected "archway.flows.migration-corpus-report.v1", got "${String(report.schema)}".`,
+    );
+  }
+  if (typeof report.commitSha !== 'string' || !COMMIT_SHA_RE.test(report.commitSha)) {
+    throw new Error(
+      `Invalid commitSha in ${sourceLabel}: expected 40-character lowercase hex SHA, got "${String(report.commitSha)}".`,
+    );
+  }
+  if (typeof report.wasmVerified !== 'boolean') {
+    throw new Error(`Invalid wasmVerified flag in ${sourceLabel}: expected boolean.`);
+  }
+  if (!Array.isArray(report.results)) {
+    throw new Error(`Invalid results array in ${sourceLabel}.`);
+  }
+
+  const manifestById = new Map(corpusFixtures.map((fixture) => [fixture.id, fixture]));
+  const byId = new Map();
+
+  for (const row of report.results) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error(`Invalid fixture result entry in ${sourceLabel}: expected object.`);
+    }
+    if (typeof row.id !== 'string' || !row.id.trim()) {
+      throw new Error(`Invalid fixture result ID in ${sourceLabel}.`);
+    }
+    if (byId.has(row.id)) {
+      throw new Error(`Duplicate fixture ID "${row.id}" in ${sourceLabel}.`);
+    }
+    const manifestFixture = manifestById.get(row.id);
+    if (!manifestFixture) {
+      throw new Error(`Unknown fixture ID "${row.id}" in ${sourceLabel} (not declared in manifest).`);
+    }
+    if (typeof row.passed !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean passed value.`);
+    }
+    if (typeof row.expectDryRunStrict !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean expectDryRunStrict value.`);
+    }
+    if (!Array.isArray(row.errors)) {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} is missing errors array.`);
+    }
+    if (!VALID_DRY_RUN_OUTCOMES.has(row.dryRunOutcome)) {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} has invalid dryRunOutcome "${String(row.dryRunOutcome)}".`,
+      );
+    }
+
+    const manifestExpectStrict = Boolean(manifestFixture.expectDryRunStrict);
+    if (row.expectDryRunStrict !== manifestExpectStrict) {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} has expectDryRunStrict=${row.expectDryRunStrict}, expected ${manifestExpectStrict} from manifest.`,
+      );
+    }
+    if (row.passed) {
+      if (row.errors.length > 0) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} is marked passed=true but contains ${row.errors.length} error(s).`,
+        );
+      }
+      const expectedOutcome = manifestExpectStrict
+        ? 'passed_zero_writes'
+        : 'expected_activation_blocker';
+      if (row.dryRunOutcome !== expectedOutcome) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} has dryRunOutcome="${row.dryRunOutcome}", expected "${expectedOutcome}" for manifest expectation expectDryRunStrict=${manifestExpectStrict}.`,
+        );
+      }
+    } else if (row.dryRunOutcome !== 'failed') {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} is marked passed=false but has dryRunOutcome="${row.dryRunOutcome}" instead of "failed".`,
+      );
+    }
+
+    byId.set(row.id, row);
+  }
+
+  for (const fixture of corpusFixtures) {
+    if (!byId.has(fixture.id)) {
+      throw new Error(`Corpus report at ${sourceLabel} is missing manifest fixture "${fixture.id}".`);
+    }
+  }
+
+  const validatedRows = [...byId.values()];
+  const expectedAggregates = {
+    totalFixtures: corpusFixtures.length,
+    passed: validatedRows.filter((r) => r.passed).length,
+    failed: validatedRows.filter((r) => !r.passed).length,
+    strictDryRunExpected: validatedRows.filter((r) => r.expectDryRunStrict).length,
+    strictDryRunPassed: validatedRows.filter(
+      (r) => r.expectDryRunStrict && r.passed && r.dryRunOutcome === 'passed_zero_writes',
+    ).length,
+    expectedActivationBlockers: validatedRows.filter((r) => !r.expectDryRunStrict).length,
+    expectedActivationBlockersPassed: validatedRows.filter(
+      (r) => !r.expectDryRunStrict && r.passed && r.dryRunOutcome === 'expected_activation_blocker',
+    ).length,
+  };
+
+  for (const [field, expectedValue] of Object.entries(expectedAggregates)) {
+    if (!Number.isInteger(report[field]) || report[field] !== expectedValue) {
+      throw new Error(
+        `Corpus report aggregate mismatch in ${sourceLabel} for "${field}": reported ${String(report[field])}, recomputed ${expectedValue}.`,
+      );
+    }
+  }
+  if (report.total !== undefined && (!Number.isInteger(report.total) || report.total !== expectedAggregates.totalFixtures)) {
+    throw new Error(
+      `Corpus report aggregate mismatch in ${sourceLabel} for "total": reported ${String(report.total)}, recomputed ${expectedAggregates.totalFixtures}.`,
+    );
+  }
+
+  return { report, byId };
+}
+
 function loadMeasuredCorpusReport(reportPath, corpusFixtures) {
   const resolved = path.resolve(reportPath);
   if (!existsSync(resolved)) {
     throw new Error(`Corpus report not found: ${resolved}`);
   }
   const report = JSON.parse(readFileSync(resolved, 'utf8'));
-  if (
-    !report ||
-    report.schema !== 'archway.flows.migration-corpus-report.v1' ||
-    typeof report.commitSha !== 'string' ||
-    !report.commitSha.trim() ||
-    !Array.isArray(report.results)
-  ) {
-    throw new Error(`Invalid corpus verification report schema at ${resolved}`);
-  }
-  const byId = new Map(report.results.map((r) => [r.id, r]));
-  for (const fixture of corpusFixtures) {
-    if (!byId.has(fixture.id)) {
-      throw new Error(`Corpus report at ${resolved} is missing fixture "${fixture.id}"`);
-    }
-  }
-  return { report, byId };
+  return validateMeasuredCorpusReport(report, corpusFixtures, resolved);
 }
 
 export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
@@ -264,11 +375,16 @@ export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
       );
       for (const fixture of corpusFixtures) {
         const measured = measuredCorpus.byId.get(fixture.id);
-        const outcomeCell = !measured?.passed
-          ? `FAIL (${measured?.errors?.length ?? 1} error(s))`
-          : measured.dryRunOutcome === 'passed_zero_writes'
-            ? 'PASS: strict dry-run (0 writes)'
-            : 'PASS: expected activation blocker';
+        let outcomeCell;
+        if (!measured || !measured.passed) {
+          outcomeCell = `FAIL (${measured?.errors?.length || 1} error(s))`;
+        } else if (measured.dryRunOutcome === 'passed_zero_writes') {
+          outcomeCell = 'PASS: strict dry-run (0 writes)';
+        } else if (measured.dryRunOutcome === 'expected_activation_blocker') {
+          outcomeCell = 'PASS: expected activation blocker';
+        } else {
+          throw new Error(`Unexpected validated dryRunOutcome for "${fixture.id}": ${String(measured.dryRunOutcome)}`);
+        }
         lines.push(
           `| \`${escapeCell(fixture.id)}\` | \`${escapeCell(fixture.source)}\` | ${escapeCell(fixture.category)} | \`${escapeCell(fixture.expectedMigrationStatus)}\` | ${fixture.expectedBlockerCount} | ${outcomeCell} |`,
         );
@@ -376,6 +492,7 @@ export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
 function parseCliArgs(argv) {
   let checkOnly = false;
   let corpusReportPath;
+  let outPath;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--check') {
@@ -385,34 +502,40 @@ function parseCliArgs(argv) {
       if (!corpusReportPath) {
         throw new Error('--corpus-report requires a JSON report path');
       }
+    } else if (arg === '--out') {
+      outPath = argv[++i];
+      if (!outPath) {
+        throw new Error('--out requires an output markdown path');
+      }
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
-  return { checkOnly, corpusReportPath };
+  return { checkOnly, corpusReportPath, outPath };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { checkOnly, corpusReportPath } = parseCliArgs(process.argv.slice(2));
+  const { checkOnly, corpusReportPath, outPath } = parseCliArgs(process.argv.slice(2));
+  const targetPath = outPath ? path.resolve(outPath) : OUTPUT_PATH;
   const { markdown, summary } = await generateCompatibilityMatrix({ corpusReportPath });
   if (checkOnly) {
-    if (!existsSync(OUTPUT_PATH)) {
-      console.error(`FAIL: ${path.relative(ROOT, OUTPUT_PATH)} does not exist. Run: node scripts/generate-compatibility-matrix.mjs`);
+    if (!existsSync(targetPath)) {
+      console.error(`FAIL: ${path.relative(ROOT, targetPath)} does not exist. Run: node scripts/generate-compatibility-matrix.mjs`);
       process.exit(1);
     }
-    const existing = readFileSync(OUTPUT_PATH, 'utf8');
+    const existing = readFileSync(targetPath, 'utf8');
     if (existing !== markdown) {
-      console.error(`FAIL: ${path.relative(ROOT, OUTPUT_PATH)} drifted from code. Run: node scripts/generate-compatibility-matrix.mjs`);
+      console.error(`FAIL: ${path.relative(ROOT, targetPath)} drifted from code. Run: node scripts/generate-compatibility-matrix.mjs`);
       process.exit(1);
     }
     console.log(
       `Compatibility matrix OK: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
     );
   } else {
-    writeFileSync(OUTPUT_PATH, markdown, 'utf8');
+    writeFileSync(targetPath, markdown, 'utf8');
     console.log(
-      `Wrote ${path.relative(ROOT, OUTPUT_PATH)}: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
+      `Wrote ${path.relative(ROOT, targetPath)}: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
     );
   }
 }

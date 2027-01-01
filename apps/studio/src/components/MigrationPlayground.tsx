@@ -114,6 +114,7 @@ export function MigrationPlayground({
     readonly filename: string;
     readonly byteLength: number;
     readonly isBinary: boolean;
+    readonly submissionState: 'staged' | 'submitting' | 'submitted' | 'error';
   } | null>(null);
   const [binaryUpload, setBinaryUpload] = useState<{
     readonly filename: string;
@@ -156,8 +157,13 @@ export function MigrationPlayground({
     const nextTrigger = overrides?.triggerInputJson ?? triggerInputJson;
     const nextIgnorePins = overrides?.ignorePins ?? ignorePins;
 
+    const isSubmittingStagedFile = overrides?.source === undefined && stagedFile !== null;
     const seq = ++requestSeqRef.current;
     setLoading(true);
+    if (isSubmittingStagedFile) {
+      setStagedFile(prev => (prev ? { ...prev, submissionState: 'submitting' } : null));
+      setUploadNotice(`Submitting ${stagedFile.filename} to /api/playground/evaluate...`);
+    }
     try {
       const payload: Record<string, unknown> = {
         format: nextFormat,
@@ -185,8 +191,23 @@ export function MigrationPlayground({
       }
       if (seq !== requestSeqRef.current) return;
       setResult(data);
+      if (isSubmittingStagedFile) {
+        const nextSubmissionState = data.ok ? 'submitted' : 'error';
+        setStagedFile(prev => (prev ? { ...prev, submissionState: nextSubmissionState } : null));
+        setUploadNotice(
+          data.ok
+            ? `Submitted ${stagedFile.filename} (${formatKiB(stagedFile.byteLength)} decoded) to /api/playground/evaluate (stateless, no database storage).`
+            : `Submission of ${stagedFile.filename} to /api/playground/evaluate returned an error (stateless, no database storage).`,
+        );
+      }
     } catch {
       if (seq !== requestSeqRef.current) return;
+      if (isSubmittingStagedFile) {
+        setStagedFile(prev => (prev ? { ...prev, submissionState: 'error' } : null));
+        setUploadNotice(
+          `Submission of ${stagedFile.filename} to /api/playground/evaluate failed. Retry in a moment.`,
+        );
+      }
       setResult({
         ok: false,
         errorCode: 'INVALID_REQUEST',
@@ -245,7 +266,7 @@ export function MigrationPlayground({
       const decodedText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       setBinaryUpload(null);
       setSource(decodedText);
-      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: false });
+      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: false, submissionState: 'staged' });
       setUploadNotice(
         `Staged ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Review the server-side notice and click Import & Simulate to evaluate.`,
       );
@@ -254,7 +275,7 @@ export function MigrationPlayground({
       setFormat('shopify_flow');
       setBinaryUpload({ filename: file.name, base64, byteLength: bytes.byteLength });
       setSource(`[Staged binary .flow file: ${file.name}, ${formatKiB(bytes.byteLength)} decoded]`);
-      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: true });
+      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: true, submissionState: 'staged' });
       setUploadNotice(
         `Staged binary Shopify .flow export ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Click Import & Simulate to evaluate.`,
       );
@@ -440,15 +461,49 @@ export function MigrationPlayground({
           </div>
 
           {stagedFile && (
-            <div className="pg-callout" data-tone="warn" data-staged-file="true">
+            <div
+              className="pg-callout"
+              data-tone={stagedFile.submissionState === 'submitted' ? 'ok' : 'warn'}
+              data-staged-file="true"
+              data-submission-state={stagedFile.submissionState}
+            >
               <p className="pg-callout-title">
-                Staged file: <code className="pg-mono">{stagedFile.filename}</code> (
+                {stagedFile.submissionState === 'submitted'
+                  ? 'Evaluated file: '
+                  : stagedFile.submissionState === 'submitting'
+                    ? 'Submitting file: '
+                    : stagedFile.submissionState === 'error'
+                      ? 'File submission error: '
+                      : 'Staged file: '}
+                <code className="pg-mono">{stagedFile.filename}</code> (
                 {formatKiB(stagedFile.byteLength)} decoded
                 {stagedFile.isBinary ? ', binary .flow' : ''})
               </p>
               <p className="pg-muted">
-                Not yet submitted. Click <strong>Import &amp; Simulate</strong> below to send this
-                file to <code>/api/playground/evaluate</code>.
+                {stagedFile.submissionState === 'staged' && (
+                  <>
+                    Not yet submitted. Click <strong>Import &amp; Simulate</strong> below to send this
+                    file to <code>/api/playground/evaluate</code>.
+                  </>
+                )}
+                {stagedFile.submissionState === 'submitting' && (
+                  <>
+                    Submitting to <code>/api/playground/evaluate</code>...
+                  </>
+                )}
+                {stagedFile.submissionState === 'submitted' && (
+                  <>
+                    Submitted to <code>/api/playground/evaluate</code> (stateless, no database
+                    storage).
+                  </>
+                )}
+                {stagedFile.submissionState === 'error' && (
+                  <>
+                    Submission to <code>/api/playground/evaluate</code> did not succeed (stateless,
+                    no database storage). Review the error details or click{ }
+                    <strong>Import &amp; Simulate</strong> to retry.
+                  </>
+                )}
               </p>
             </div>
           )}
@@ -1041,6 +1096,13 @@ export function MigrationPlayground({
                         {copiedState === 'cli' ? 'Copied CLI command' : 'Copy CLI command'}
                       </button>
                     </div>
+
+                    {result.localCliExecutionNote && (
+                      <div className="pg-callout" data-tone="warn" data-local-cli-note="true">
+                        <p className="pg-callout-title">Local CLI execution note</p>
+                        <p className="pg-muted">{result.localCliExecutionNote}</p>
+                      </div>
+                    )}
 
                     <pre className="pg-code-block">{result.definitionJson}</pre>
                   </div>

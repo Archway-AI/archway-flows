@@ -30,16 +30,42 @@ const EXTENSIONS_DIST = path.join(ROOT, 'packages', 'extensions', 'dist', 'index
 const WASM_DIST = path.join(ROOT, 'packages', 'kernel-wasm', 'dist', 'index.js');
 const CLI_DIST = path.join(ROOT, 'packages', 'cli', 'dist', 'index.js');
 
-function resolveGitCommitSha() {
+export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+export function resolveCommitSha({ explicitCommit, env = process.env, root = ROOT } = {}) {
+  if (explicitCommit !== undefined && explicitCommit !== null) {
+    const normalized = String(explicitCommit).trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(normalized)) {
+      throw new Error(
+        `Invalid --commit SHA "${explicitCommit}": expected a 40-character hexadecimal git commit SHA.`,
+      );
+    }
+    return normalized;
+  }
+  if (typeof env?.GITHUB_SHA === 'string' && env.GITHUB_SHA.trim().length > 0) {
+    const normalized = env.GITHUB_SHA.trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(normalized)) {
+      throw new Error(
+        `Invalid GITHUB_SHA "${env.GITHUB_SHA}": expected a 40-character hexadecimal git commit SHA.`,
+      );
+    }
+    return normalized;
+  }
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: ROOT,
+    const gitSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    })
+      .trim()
+      .toLowerCase();
+    if (COMMIT_SHA_RE.test(gitSha)) {
+      return gitSha;
+    }
   } catch {
-    return 'unknown';
+    // Handled below via fail-closed check when a release report is requested.
   }
+  return null;
 }
 
 function buildPinnedDescriptors(exportTop25ConnectTools) {
@@ -82,7 +108,19 @@ function collectNodeList(definition) {
   return nodes;
 }
 
-export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_REQUIRE_WASM === '1' } = {}) {
+export async function verifyMigrationCorpus({
+  requireWasm = process.env.FLOWS_REQUIRE_WASM === '1',
+  commitSha: explicitCommit,
+  requireCommitSha = false,
+  env = process.env,
+  root = ROOT,
+} = {}) {
+  const resolvedCommitSha = resolveCommitSha({ explicitCommit, env, root });
+  if (requireCommitSha && (!resolvedCommitSha || !COMMIT_SHA_RE.test(resolvedCommitSha))) {
+    throw new Error(
+      'Cannot emit measured corpus report: unable to resolve a valid 40-character hex commitSha. Pass --commit <sha>, set GITHUB_SHA, or run inside a git checkout.',
+    );
+  }
   for (const [label, target] of [
     ['@archwayai/flows-config', CONFIG_DIST],
     ['@archwayai/flows-extensions', EXTENSIONS_DIST],
@@ -347,7 +385,7 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
   return {
     schema: 'archway.flows.migration-corpus-report.v1',
     generatedAt: new Date().toISOString(),
-    commitSha: resolveGitCommitSha(),
+    commitSha: resolvedCommitSha,
     wasmVerified: wasmMod !== null,
     totalFixtures: results.length,
     total: results.length,
@@ -364,6 +402,7 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
 function parseCliArgs(argv) {
   let jsonOutput = false;
   let jsonOutPath = null;
+  let commitSha;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') {
@@ -373,18 +412,29 @@ function parseCliArgs(argv) {
       if (!jsonOutPath) {
         throw new Error('--json-out requires an output file path');
       }
+    } else if (arg === '--commit') {
+      commitSha = argv[++i];
+      if (!commitSha) {
+        throw new Error('--commit requires a 40-character hexadecimal git commit SHA');
+      }
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
-  return { jsonOutput, jsonOutPath };
+  return { jsonOutput, jsonOutPath, commitSha };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { jsonOutput, jsonOutPath } = parseCliArgs(process.argv.slice(2));
-  const report = await verifyMigrationCorpus();
+  const { jsonOutput, jsonOutPath, commitSha } = parseCliArgs(process.argv.slice(2));
+  const report = await verifyMigrationCorpus({
+    commitSha,
+    requireCommitSha: Boolean(jsonOutPath),
+  });
   if (jsonOutPath) {
+    if (typeof report.commitSha !== 'string' || !COMMIT_SHA_RE.test(report.commitSha)) {
+      throw new Error('Refusing to write --json-out without a valid 40-character hex commitSha.');
+    }
     const resolvedOut = path.resolve(jsonOutPath);
     mkdirSync(path.dirname(resolvedOut), { recursive: true });
     writeFileSync(resolvedOut, JSON.stringify(report, null, 2) + '\n', 'utf8');
@@ -393,7 +443,7 @@ if (isMain) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(
-      `Archway Flows Migration Corpus Verification (commit=${report.commitSha.slice(0, 12)}, WASM=${report.wasmVerified ? 'enabled' : 'skipped'})`,
+      `Archway Flows Migration Corpus Verification (commit=${(report.commitSha ?? 'uncommitted').slice(0, 12)}, WASM=${report.wasmVerified ? 'enabled' : 'skipped'})`,
     );
     console.log('');
     const header = [

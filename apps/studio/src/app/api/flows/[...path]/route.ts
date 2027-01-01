@@ -43,6 +43,7 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream' || sub === 'bundle')) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'replay' || sub === 'cancel' || sub === 'human-input' || sub === 'human-input-token')) return method === 'POST';
+    if (segments.length === 5 && id && sub === 'reconciliation' && tail === 'resolve') return method === 'POST';
     return false;
   }
   if (resource === 'connectors' && segments.length === 2) return method === 'GET';

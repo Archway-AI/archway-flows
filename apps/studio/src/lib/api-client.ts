@@ -22,6 +22,7 @@ import type {
   StudioObservedSchemas,
   StudioLastRun,
   StudioRun,
+  StudioRunReconciliationResolution,
   StudioRunReconciliationSummary,
   StudioRunStep,
   StudioRunStreamHandlers,
@@ -144,9 +145,26 @@ function nonNegInt(value: unknown): number {
 function nullableStr(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
 }
+function apiReconciliationResolution(value: unknown): StudioRunReconciliationResolution | null | undefined {
+  if (value === null) return null;
+  if (!object(value)) return undefined;
+  const resolvedAt = nullableStr(value.resolvedAt ?? value.resolved_at);
+  const resolvedBy = nullableStr(value.resolvedBy ?? value.resolved_by);
+  if (!resolvedAt || !resolvedBy) return undefined;
+  return {
+    resolvedAt,
+    resolvedBy,
+    note: nullableStr(value.note ?? value.resolution_note),
+    stepId: nullableStr(value.stepId ?? value.step_id),
+    category: nullableStr(value.category),
+  };
+}
 function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummary | undefined {
   if (!object(value)) return undefined;
   const provenanceMode = apiProvenanceMode(value.provenance_mode ?? value.provenanceMode) ?? 'unknown';
+  const resolvedAt = nullableStr(value.resolved_at ?? value.resolvedAt);
+  const resolvedBy = nullableStr(value.resolved_by ?? value.resolvedBy);
+  const resolved = value.resolved === true || Boolean(resolvedAt && resolvedBy);
   return {
     paymentReconciliationCount: nonNegInt(value.payment_reconciliation_count ?? value.paymentReconciliationCount),
     firstPaymentStepId: nullableStr(value.first_payment_step_id ?? value.firstPaymentStepId),
@@ -156,6 +174,20 @@ function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummar
     firstPaymentReceiptId: nullableStr(value.first_payment_receipt_id ?? value.firstPaymentReceiptId),
     truncatedFulfillmentCount: nonNegInt(value.truncated_fulfillment_count ?? value.truncatedFulfillmentCount),
     firstTruncatedStepId: nullableStr(value.first_truncated_step_id ?? value.firstTruncatedStepId),
+    manualReviewRoutingCount: nonNegInt(
+      value.manual_review_routing_count ?? value.manualReviewRoutingCount,
+    ),
+    firstManualReviewRoutingStepId: nullableStr(
+      value.first_manual_review_routing_step_id ?? value.firstManualReviewRoutingStepId,
+    ),
+    expiredApprovalCount: nonNegInt(value.expired_approval_count ?? value.expiredApprovalCount),
+    firstExpiredApprovalStepId: nullableStr(
+      value.first_expired_approval_step_id ?? value.firstExpiredApprovalStepId,
+    ),
+    declinedApprovalCount: nonNegInt(value.declined_approval_count ?? value.declinedApprovalCount),
+    firstDeclinedApprovalStepId: nullableStr(
+      value.first_declined_approval_step_id ?? value.firstDeclinedApprovalStepId,
+    ),
     routedErrorCount: nonNegInt(value.routed_error_count ?? value.routedErrorCount),
     firstRoutedErrorStepId: nullableStr(value.first_routed_error_step_id ?? value.firstRoutedErrorStepId),
     firstRoutedErrorToolName: nullableStr(value.first_routed_error_tool_name ?? value.firstRoutedErrorToolName),
@@ -166,6 +198,10 @@ function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummar
       value.unattested_external_step_count ?? value.unattestedExternalStepCount,
     ),
     provenanceMode,
+    resolved,
+    resolvedAt,
+    resolvedBy,
+    resolutionNote: nullableStr(value.resolution_note ?? value.resolutionNote),
   };
 }
 function apiRun(row: ApiRecord): StudioRun {
@@ -182,6 +218,9 @@ function apiRun(row: ApiRecord): StudioRun {
         : undefined;
   const reconciliationSummary = apiReconciliationSummary(
     row.reconciliation_summary ?? row.reconciliationSummary,
+  );
+  const reconciliationResolution = apiReconciliationResolution(
+    row.reconciliation_resolution ?? row.reconciliationResolution,
   );
   const provenanceMode =
     apiProvenanceMode(row.provenance_mode ?? row.provenanceMode) ??
@@ -205,6 +244,7 @@ function apiRun(row: ApiRecord): StudioRun {
       : {}),
     ...(provenanceMode ? { provenanceMode, provenance_mode: provenanceMode } : {}),
     ...(reconciliationSummary ? { reconciliationSummary } : {}),
+    ...(reconciliationResolution !== undefined ? { reconciliationResolution } : {}),
   };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
@@ -233,6 +273,7 @@ function apiStep(row: ApiRecord): StudioRunStep {
     ...(simulated !== undefined ? { simulated } : {}),
     ...(row.output_truncated === true ? { outputTruncated: true } : {}),
     ...(row.output_cleared === true ? { outputCleared: true } : {}),
+    ...(str(row.output_blob_ref) ? { outputBlobRef: String(row.output_blob_ref) } : {}),
     ...(row.input_json !== undefined ? { input: row.input_json } : {}),
     ...(row.output_json !== undefined ? { output: row.output_json } : {}),
     ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}),
@@ -311,6 +352,28 @@ export class FlowsApiClient {
   setPinData(slug: string, nodeId: string, payload: unknown | null) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'PUT', payload); }
   deletePinData(slug: string, nodeId: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'DELETE'); }
   listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.toString().length > 0 ? `?${query}` : ''}`); }
+  listReconciliationRuns(filters: { flow?: string; limit?: number; includeResolved?: boolean } = {}) {
+    const query = new URLSearchParams();
+    if (filters.flow) query.set('flow', filters.flow);
+    if (typeof filters.limit === 'number' && Number.isInteger(filters.limit) && filters.limit > 0) {
+      query.set('limit', String(filters.limit));
+    }
+    if (filters.includeResolved === true) query.set('include_resolved', 'true');
+    return this.request<{ runs: ApiRecord[]; include_resolved?: boolean }>(
+      `/v1/runs/reconciliation${query.toString().length > 0 ? `?${query}` : ''}`,
+    );
+  }
+  resolveRunReconciliation(id: string, body: { note?: string; stepId?: string; category?: string } = {}) {
+    return this.request<ApiRecord>(
+      `/v1/runs/${safeSegment(id, 'runId')}/reconciliation/resolve`,
+      'POST',
+      {
+        ...(body.note ? { note: body.note } : {}),
+        ...(body.stepId ? { stepId: body.stepId } : {}),
+        ...(body.category ? { category: body.category } : {}),
+      },
+    );
+  }
   async loadRunRecord(id: string) {
     const record = await this.request<ApiRecord>(`/v1/runs/${safeSegment(id, 'runId')}/bundle`);
     return normalizeProvenanceBundle(record);
@@ -773,6 +836,22 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
       }
     },
     async listRuns(filters = {}) { const live = (await client.listRuns(filters)).runs.map(apiRun); const statuses = filters.status?.split(','); const local = [...simulations.values()].filter(item => (!filters.flow || item.flowSlug === filters.flow) && (!statuses || statuses.includes(item.status))); return [...local.reverse(), ...live]; },
+    async listReconciliationRuns(filters = {}) {
+      return (await client.listReconciliationRuns(filters)).runs.map(apiRun);
+    },
+    async resolveReconciliation(runId, input = {}) {
+      const res = await client.resolveRunReconciliation(runId, input);
+      const parsed = apiReconciliationResolution(res.reconciliation_resolution ?? res);
+      return (
+        parsed ?? {
+          resolvedAt: str(res.resolved_at) ?? new Date().toISOString(),
+          resolvedBy: str(res.resolved_by) ?? 'operator',
+          note: nullableStr(res.note),
+          stepId: nullableStr(res.step_id ?? input.stepId),
+          category: nullableStr(res.category ?? input.category),
+        }
+      );
+    },
     loadRunRecord: id => client.loadRunRecord(id),
     stopRun: id => client.stopRun(id),
     async getRun(id) { const local = simulations.get(id); if (local) return structuredClone(local); const run = apiRun(await client.getRun(id)); if (!run.flowSlug) run.flowSlug = (await client.listRuns()).runs.map(apiRun).find(item => item.id === run.id)?.flowSlug ?? ''; return run; },

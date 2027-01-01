@@ -70,6 +70,7 @@ export interface StudioRunStep {
   simulated?: boolean;
   outputTruncated?: boolean;
   outputCleared?: boolean;
+  outputBlobRef?: string;
   status: StudioRunStatus;
   type?: string;
   input?: unknown;
@@ -95,6 +96,14 @@ export interface StudioLastRun {
 }
 export type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
 
+export interface StudioRunReconciliationResolution {
+  readonly resolvedAt: string;
+  readonly resolvedBy: string;
+  readonly note: string | null;
+  readonly stepId: string | null;
+  readonly category: string | null;
+}
+
 export interface StudioRunReconciliationSummary {
   readonly paymentReconciliationCount: number;
   readonly firstPaymentStepId: string | null;
@@ -102,6 +111,12 @@ export interface StudioRunReconciliationSummary {
   readonly firstPaymentReceiptId: string | null;
   readonly truncatedFulfillmentCount: number;
   readonly firstTruncatedStepId: string | null;
+  readonly manualReviewRoutingCount?: number;
+  readonly firstManualReviewRoutingStepId?: string | null;
+  readonly expiredApprovalCount?: number;
+  readonly firstExpiredApprovalStepId?: string | null;
+  readonly declinedApprovalCount?: number;
+  readonly firstDeclinedApprovalStepId?: string | null;
   readonly routedErrorCount: number;
   readonly firstRoutedErrorStepId: string | null;
   readonly firstRoutedErrorToolName: string | null;
@@ -110,6 +125,10 @@ export interface StudioRunReconciliationSummary {
   readonly liveStepCount: number;
   readonly unattestedExternalStepCount: number;
   readonly provenanceMode: RunProvenanceMode;
+  readonly resolved?: boolean;
+  readonly resolvedAt?: string | null;
+  readonly resolvedBy?: string | null;
+  readonly resolutionNote?: string | null;
 }
 
 export interface StudioRun {
@@ -136,6 +155,8 @@ export interface StudioRun {
   provenance_mode?: RunProvenanceMode;
   reconciliationSummary?: StudioRunReconciliationSummary;
   reconciliation_summary?: StudioRunReconciliationSummary;
+  reconciliationResolution?: StudioRunReconciliationResolution | null;
+  reconciliation_resolution?: StudioRunReconciliationResolution | null;
   executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }
@@ -296,6 +317,11 @@ export interface StudioDataSource {
   createFlowFromTemplate?(templateSlug: string, newSlug: string, title: string): Promise<StudioFlow>;
   setPinData?(slug: string, nodeId: string, payload: unknown | null): Promise<void>;
   listRuns(filters?: { flow?: string; status?: string }): Promise<StudioRun[]>;
+  listReconciliationRuns?(filters?: { flow?: string; limit?: number; includeResolved?: boolean }): Promise<StudioRun[]>;
+  resolveReconciliation?(
+    runId: string,
+    input?: { note?: string; stepId?: string; category?: string },
+  ): Promise<StudioRunReconciliationResolution>;
   loadRunRecord?(id: string): Promise<import('./wave5c-api').ProvenanceView>;
   stopRun?(id: string): Promise<{ ok: boolean; error?: string }>;
   getRun(id: string): Promise<StudioRun>;
