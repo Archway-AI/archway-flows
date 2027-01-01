@@ -59,6 +59,10 @@ function buildValidReport({
       migrationStatus: fixture.expectedMigrationStatus,
       blockers: fixture.expectedBlockerCount,
       postWaitRefresh: Boolean(fixture.expectPostWaitRefresh),
+      postWaitRefreshVerified: Boolean(fixture.expectPostWaitRefresh),
+      losslessIdsVerified: Boolean(fixture.expectLossless64BitId),
+      explicitForEachVerified: Boolean(fixture.expectForEach),
+      codeNodeVerified: Boolean(fixture.expectCodeNode),
       wasmValidated: true,
       secrets: 0,
       secretsClean: true,
@@ -122,9 +126,30 @@ test('valid --json-out -> --corpus-report round-trip renders measured Git-HEAD a
     assert.equal(report.strictDryRunPassed, 9);
     assert.equal(report.expectedActivationBlockersPassed, 3);
 
+    const manifestById = new Map(manifestFixtures.map((fixture) => [fixture.id, fixture]));
     for (const row of report.results) {
+      const manifestFixture = manifestById.get(row.id);
+      assert.ok(manifestFixture, `Expected manifest fixture for ${row.id}`);
+      assert.equal(row.source, manifestFixture.source);
+      assert.equal(row.file, manifestFixture.file);
       assert.equal(row.wasmValidated, true, `Expected wasmValidated=true for ${row.id}`);
       assert.equal(row.secretsClean, true, `Expected secretsClean=true for ${row.id}`);
+      assert.equal(typeof row.postWaitRefreshVerified, 'boolean');
+      assert.equal(typeof row.losslessIdsVerified, 'boolean');
+      assert.equal(typeof row.explicitForEachVerified, 'boolean');
+      assert.equal(typeof row.codeNodeVerified, 'boolean');
+      if (manifestFixture.expectPostWaitRefresh) {
+        assert.equal(row.postWaitRefreshVerified, true, `Expected postWaitRefreshVerified=true for ${row.id}`);
+      }
+      if (manifestFixture.expectLossless64BitId) {
+        assert.equal(row.losslessIdsVerified, true, `Expected losslessIdsVerified=true for ${row.id}`);
+      }
+      if (manifestFixture.expectForEach) {
+        assert.equal(row.explicitForEachVerified, true, `Expected explicitForEachVerified=true for ${row.id}`);
+      }
+      if (manifestFixture.expectCodeNode) {
+        assert.equal(row.codeNodeVerified, true, `Expected codeNodeVerified=true for ${row.id}`);
+      }
       if (row.expectDryRunStrict) {
         assert.equal(row.blockers, 0, `Expected blockers=0 for strict fixture ${row.id}`);
         assert.equal(row.strictDryRunExecuted, true);
@@ -483,6 +508,107 @@ test('measured corpus report validation enforces Git HEAD binding, manifestSha25
     assert.throws(
       () => validateMeasuredCorpusReport(errorsOnPass, manifestFixtures, 'errors-on-pass'),
       /marked passed=true but contains 1 error/,
+    );
+
+    // 8. Required post-wait refresh, lossless 64-bit IDs, explicit for_each, and code node measurements fail closed (V13-E).
+    const postWaitIndex = manifestFixtures.findIndex((f) => f.expectPostWaitRefresh === true);
+    assert.ok(postWaitIndex >= 0);
+    const badPostWait = cloneReport(validReport);
+    badPostWait.results[postWaitIndex].postWaitRefresh = false;
+    badPostWait.results[postWaitIndex].postWaitRefreshVerified = false;
+    assert.throws(
+      () => validateMeasuredCorpusReport(badPostWait, manifestFixtures, 'bad-post-wait'),
+      /postWaitRefreshVerified=false/,
+    );
+
+    const mismatchedPostWaitLegacy = cloneReport(validReport);
+    mismatchedPostWaitLegacy.results[postWaitIndex].postWaitRefresh = false;
+    assert.throws(
+      () => validateMeasuredCorpusReport(mismatchedPostWaitLegacy, manifestFixtures, 'mismatched-post-wait'),
+      /inconsistent postWaitRefresh=false and postWaitRefreshVerified=true/,
+    );
+
+    const losslessIndex = manifestFixtures.findIndex((f) => Boolean(f.expectLossless64BitId));
+    assert.ok(losslessIndex >= 0);
+    const badLossless = cloneReport(validReport);
+    badLossless.results[losslessIndex].losslessIdsVerified = false;
+    assert.throws(
+      () => validateMeasuredCorpusReport(badLossless, manifestFixtures, 'bad-lossless'),
+      /losslessIdsVerified=false/,
+    );
+
+    const forEachIndex = manifestFixtures.findIndex((f) => f.expectForEach === true);
+    assert.ok(forEachIndex >= 0);
+    const badForEach = cloneReport(validReport);
+    badForEach.results[forEachIndex].explicitForEachVerified = false;
+    assert.throws(
+      () => validateMeasuredCorpusReport(badForEach, manifestFixtures, 'bad-foreach'),
+      /explicitForEachVerified=false/,
+    );
+
+    const codeNodeIndex = manifestFixtures.findIndex((f) => f.expectCodeNode === true);
+    assert.ok(codeNodeIndex >= 0);
+    const badCodeNode = cloneReport(validReport);
+    badCodeNode.results[codeNodeIndex].codeNodeVerified = false;
+    assert.throws(
+      () => validateMeasuredCorpusReport(badCodeNode, manifestFixtures, 'bad-code-node'),
+      /codeNodeVerified=false/,
+    );
+
+    // 9. Mutated source or wrong file on a manifest fixture fails closed (V13-E).
+    const shopifyIndex = manifestFixtures.findIndex((f) => f.source === 'shopify-flow');
+    assert.ok(shopifyIndex >= 0);
+    const mutatedSource = cloneReport(validReport);
+    mutatedSource.results[shopifyIndex].source = 'n8n';
+    assert.throws(
+      () => validateMeasuredCorpusReport(mutatedSource, manifestFixtures, 'mutated-source'),
+      /has source="n8n", expected "shopify-flow" from manifest/,
+    );
+
+    const wrongFile = cloneReport(validReport);
+    wrongFile.results[shopifyIndex].file = 'n8n/09-order-slack-klaviyo.json';
+    assert.throws(
+      () => validateMeasuredCorpusReport(wrongFile, manifestFixtures, 'wrong-file'),
+      /has file="n8n\/09-order-slack-klaviyo\.json", expected/,
+    );
+
+    // 10. When Git HEAD is unavailable (gitHeadSha: null), fail closed unless --expected-commit matches (V13-E).
+    const noHeadArbitraryReport = buildValidReport({ commitSha: otherSha });
+    assert.throws(
+      () =>
+        validateMeasuredCorpusReport(noHeadArbitraryReport, manifestFixtures, 'no-git-head', {
+          gitHeadSha: null,
+        }),
+      /--expected-commit <sha> is required to validate a measured corpus report when Git HEAD is unavailable/,
+    );
+    assert.throws(
+      () =>
+        validateMeasuredCorpusReport(noHeadArbitraryReport, manifestFixtures, 'outside-git-dir', {
+          root: workDir,
+        }),
+      /--expected-commit <sha> is required to validate a measured corpus report when Git HEAD is unavailable/,
+    );
+
+    // Matching expectedCommit with gitHeadSha: null succeeds cleanly.
+    const acceptedNoHead = validateMeasuredCorpusReport(
+      noHeadArbitraryReport,
+      manifestFixtures,
+      'no-git-head-with-expected',
+      {
+        gitHeadSha: null,
+        expectedCommit: otherSha,
+      },
+    );
+    assert.equal(acceptedNoHead.byId.size, manifestFixtures.length);
+
+    // Mismatched expectedCommit with gitHeadSha: null still fails closed.
+    assert.throws(
+      () =>
+        validateMeasuredCorpusReport(noHeadArbitraryReport, manifestFixtures, 'no-git-head-mismatch', {
+          gitHeadSha: null,
+          expectedCommit: currentHeadSha,
+        }),
+      /does not match --expected-commit/,
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

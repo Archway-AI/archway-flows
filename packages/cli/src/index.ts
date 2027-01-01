@@ -5,7 +5,7 @@ import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, canonicalizeJson, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
@@ -1147,9 +1147,6 @@ async function runCliDryRun(
       : undefined;
   const rawPinData =
     isRecord(definition) && isRecord(definition.pinData) ? definition.pinData : undefined;
-  const nonTriggerPinIds = rawPinData
-    ? Object.keys(rawPinData).filter(id => id !== triggerId)
-    : [];
 
   let effectiveDefinition: unknown = definition;
   if (options.ignorePins && isRecord(definition) && rawPinData) {
@@ -1180,8 +1177,9 @@ async function runCliDryRun(
     return evaluateDryRunJsCode(node, input);
   };
 
-  let simResult: DryRunSimulationResult = await simulateFlowDryRun(effectiveDefinition, {
+  let simResult: DryRunSimulationResult = await simulateFlowDryRun(definition, {
     ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+    ...(options.ignorePins ? { ignorePins: true } : {}),
     codeEvaluator: trackedEvaluator,
   } as DryRunSimulationOptionsWithCode);
 
@@ -1270,8 +1268,11 @@ async function runCliDryRun(
     };
   });
 
+  const pinWarnings = [...(simResult.pinWarnings ?? [])];
+  const { pinWarnings: _simPinWarnings, ...simResultWithoutPinWarnings } = simResult;
   const normalizedResult: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] } = {
-    ...simResult,
+    ...simResultWithoutPinWarnings,
+    ...(pinWarnings.length > 0 ? { pinWarnings } : {}),
     steps: normalizedSteps,
   };
   const provenance = buildDryRunProvenance(effectiveDefinition, normalizedResult);
@@ -1279,41 +1280,6 @@ async function runCliDryRun(
     ...step,
     executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
   }));
-
-  const isCanonicalEqual = (a: unknown, b: unknown): boolean => {
-    try {
-      return canonicalizeJson(a) === canonicalizeJson(b);
-    } catch {
-      try {
-        return JSON.stringify(a) === JSON.stringify(b);
-      } catch {
-        return Object.is(a, b);
-      }
-    }
-  };
-  const hasCustomTriggerInput =
-    triggerPayload !== undefined &&
-    (triggerId === undefined ||
-      !rawPinData ||
-      !Object.hasOwn(rawPinData, triggerId) ||
-      !isCanonicalEqual(triggerPayload, rawPinData[triggerId]));
-  const pinWarnings: string[] = [];
-  if (hasCustomTriggerInput && !options.ignorePins && nonTriggerPinIds.length > 0) {
-    const nonTriggerPinSet = new Set(nonTriggerPinIds);
-    const shadowedSteps: string[] = [];
-    const seenShadowed = new Set<string>();
-    for (const step of stepsWithExecutionKind) {
-      if (step.usedPinData && nonTriggerPinSet.has(step.nodeId) && !seenShadowed.has(step.nodeId)) {
-        seenShadowed.add(step.nodeId);
-        shadowedSteps.push(step.nodeId);
-      }
-    }
-    if (shadowedSteps.length > 0) {
-      pinWarnings.push(
-        `Static pinData shadowed custom trigger input on step(s): ${shadowedSteps.join(', ')}. Re-run with --ignore-pins to bypass static step pins.`,
-      );
-    }
-  }
 
   return {
     result: {
