@@ -78,7 +78,7 @@ import {
   buildPreActivationSummary,
   scanMerchantPlaceholderDefaults,
 } from '../merchant-config-checklist';
-import { extractOperationReceipt, isRunSimulated, isStepSimulated } from '../run-provenance';
+import { extractOperationReceipt, classifyRunProvenance, isRunSimulated, isStepSimulated } from '../run-provenance';
 import {
   createStandaloneDataSource,
   getStudioTemplate,
@@ -1094,7 +1094,9 @@ describe('Live-run simulated provenance and operation receipts', () => {
       ['step_meta_flag', true],
       ['step_live', false],
     ]);
-    expect(isRunSimulated(runs[0], steps)).toBe(true);
+    expect(classifyRunProvenance(runs[0], steps).mode).toBe('mixed');
+    expect(isRunSimulated(runs[0], steps)).toBe(false);
+    expect(isRunSimulated(runs[0], steps.slice(0, 3))).toBe(true);
     expect(isStepSimulated(steps[0]!)).toBe(true);
     expect(isStepSimulated(steps[3]!)).toBe(false);
   });

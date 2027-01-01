@@ -22,10 +22,12 @@ import type {
   StudioObservedSchemas,
   StudioLastRun,
   StudioRun,
+  StudioRunReconciliationSummary,
   StudioRunStep,
   StudioRunStreamHandlers,
   StudioTriggerSummary,
   TriggerEndpointKind,
+  RunProvenanceMode,
 } from './types';
 
 function safeBase(raw: string): URL | null {
@@ -123,6 +125,48 @@ function apiLastRun(value: unknown): StudioLastRun | null | undefined {
       : {}),
   };
 }
+function apiProvenanceMode(value: unknown): RunProvenanceMode | undefined {
+  if (
+    value === 'fully_simulated' ||
+    value === 'fully_live' ||
+    value === 'mixed' ||
+    value === 'none' ||
+    value === 'unknown'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+function nonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+function nullableStr(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummary | undefined {
+  if (!object(value)) return undefined;
+  const provenanceMode = apiProvenanceMode(value.provenance_mode ?? value.provenanceMode) ?? 'unknown';
+  return {
+    paymentReconciliationCount: nonNegInt(value.payment_reconciliation_count ?? value.paymentReconciliationCount),
+    firstPaymentStepId: nullableStr(value.first_payment_step_id ?? value.firstPaymentStepId),
+    firstPaymentSettlementStatus: nullableStr(
+      value.first_payment_settlement_status ?? value.firstPaymentSettlementStatus,
+    ),
+    firstPaymentReceiptId: nullableStr(value.first_payment_receipt_id ?? value.firstPaymentReceiptId),
+    truncatedFulfillmentCount: nonNegInt(value.truncated_fulfillment_count ?? value.truncatedFulfillmentCount),
+    firstTruncatedStepId: nullableStr(value.first_truncated_step_id ?? value.firstTruncatedStepId),
+    routedErrorCount: nonNegInt(value.routed_error_count ?? value.routedErrorCount),
+    firstRoutedErrorStepId: nullableStr(value.first_routed_error_step_id ?? value.firstRoutedErrorStepId),
+    firstRoutedErrorToolName: nullableStr(value.first_routed_error_tool_name ?? value.firstRoutedErrorToolName),
+    recordedStepCount: nonNegInt(value.recorded_step_count ?? value.recordedStepCount),
+    simulatedStepCount: nonNegInt(value.simulated_step_count ?? value.simulatedStepCount),
+    liveStepCount: nonNegInt(value.live_step_count ?? value.liveStepCount),
+    unattestedExternalStepCount: nonNegInt(
+      value.unattested_external_step_count ?? value.unattestedExternalStepCount,
+    ),
+    provenanceMode,
+  };
+}
 function apiRun(row: ApiRecord): StudioRun {
   const trigger = apiTrigger(row.trigger);
   const startedAt = str(row.started_at); const finishedAt = str(row.finished_at);
@@ -135,6 +179,12 @@ function apiRun(row: ApiRecord): StudioRun {
       : row.has_simulated_steps === false || row.hasSimulatedSteps === false
         ? false
         : undefined;
+  const reconciliationSummary = apiReconciliationSummary(
+    row.reconciliation_summary ?? row.reconciliationSummary,
+  );
+  const provenanceMode =
+    apiProvenanceMode(row.provenance_mode ?? row.provenanceMode) ??
+    reconciliationSummary?.provenanceMode;
   return {
     id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''),
     flowSlug: String(row.flow_slug ?? ''),
@@ -152,6 +202,8 @@ function apiRun(row: ApiRecord): StudioRun {
     ...(hasSimulatedSteps !== undefined
       ? { has_simulated_steps: hasSimulatedSteps, hasSimulatedSteps }
       : {}),
+    ...(provenanceMode ? { provenanceMode, provenance_mode: provenanceMode } : {}),
+    ...(reconciliationSummary ? { reconciliationSummary } : {}),
   };
 }
 function apiStep(row: ApiRecord): StudioRunStep {

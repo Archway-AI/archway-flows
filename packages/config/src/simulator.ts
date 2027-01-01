@@ -29,6 +29,7 @@ export interface DryRunSimulationOptions {
   readonly codeEvaluator?: (node: Node, input: unknown) => unknown | Promise<unknown>;
   readonly evaluateCode?: (node: Node, input: unknown) => unknown | Promise<unknown>;
   readonly disableDefaultCodeEvaluator?: boolean;
+  readonly allowCodeExecution?: boolean;
   readonly maxSteps?: number;
   readonly maxStepOutputBytes?: number;
   readonly maxTotalOutputBytes?: number;
@@ -2438,8 +2439,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           return 'simulated';
       }
     };
-    const codeHook = options.codeEvaluator ?? options.evaluateCode;
-    const allowDefaultCodeEvaluator = !codeHook && options.disableDefaultCodeEvaluator !== true;
+    const codeExecutionDisabled = options.allowCodeExecution === false;
+    const codeHook = codeExecutionDisabled ? undefined : (options.codeEvaluator ?? options.evaluateCode);
+    const allowDefaultCodeEvaluator =
+      !codeExecutionDisabled && !codeHook && options.disableDefaultCodeEvaluator !== true;
     const isJsCodeNodeSpec = (node: Node): boolean =>
       node.type === 'code' &&
       typeof node.code === 'string' &&
@@ -2620,6 +2623,19 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               canonicalizeJson(evaluated);
             }
             output = evaluated;
+          } else if (codeExecutionDisabled && node.type === 'code') {
+            syntheticDryRunStepIds.add(node.id);
+            skippedWrite = false;
+            inconclusive = true;
+            execMeta.inconclusive = true;
+            output = {
+              dryRun: true,
+              codeExecutionDisabled: true,
+              reason: 'code_execution_disabled_in_public_playground',
+              message:
+                'Custom JavaScript `code` nodes are disabled in the public playground; run `flows dry-run --strict` locally or in the QuickJS worker sandbox to execute code nodes.',
+              nodeId: node.id,
+            };
           } else {
             syntheticDryRunStepIds.add(node.id);
             output = readOnly

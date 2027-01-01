@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunsPage } from '../../app/_components/RunsPage';
 import { RunInspector } from '../../components/RunInspector';
+import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { StudioSessionContext } from '../studio-session';
 import type { Wave5cClient } from '../wave5c-api';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from '../types';
@@ -290,6 +291,23 @@ describe('ReconciliationQueueBanner on RunsPage', () => {
         flowTitle: 'High-value hold',
         status: 'succeeded',
         has_simulated_steps: false,
+        provenanceMode: 'fully_live',
+        reconciliationSummary: {
+          paymentReconciliationCount: 0,
+          firstPaymentStepId: null,
+          firstPaymentSettlementStatus: null,
+          firstPaymentReceiptId: null,
+          truncatedFulfillmentCount: 0,
+          firstTruncatedStepId: null,
+          routedErrorCount: 0,
+          firstRoutedErrorStepId: null,
+          firstRoutedErrorToolName: null,
+          recordedStepCount: 1,
+          simulatedStepCount: 0,
+          liveStepCount: 1,
+          unattestedExternalStepCount: 0,
+          provenanceMode: 'fully_live',
+        },
         startedAt: '2026-12-27T12:00:00Z',
       },
     ]);
@@ -303,7 +321,191 @@ describe('ReconciliationQueueBanner on RunsPage', () => {
     );
 
     expect(host.querySelector('[data-reconciliation-queue="active"]')).toBeNull();
+    expect(host.querySelector('[data-reconciliation-queue="incomplete"]')).toBeNull();
     expect(host.querySelectorAll('li.runs-item')).toHaveLength(1);
+  });
+
+  it('surfaces a succeeded unresolved payment capture run IMMEDIATELY on /runs from real GET /v1/runs response shape with zero prepopulated steps', async () => {
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/flows')) {
+        return new Response(
+          JSON.stringify({
+            flows: [{ slug: 'high-risk-capture', title: 'High-risk capture', status: 'active' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/runs') && !url.includes('/steps')) {
+        return new Response(
+          JSON.stringify({
+            runs: [
+              {
+                id: 'run_real_api_payment_1',
+                flow_slug: 'high-risk-capture',
+                flow_title: 'High-risk capture',
+                status: 'succeeded',
+                started_at: '2027-01-15T12:00:00.000Z',
+                finished_at: '2027-01-15T12:00:02.000Z',
+                awaiting_approval: false,
+                pending_action_id: null,
+                has_simulated_steps: false,
+                provenance_mode: 'fully_live',
+                reconciliation_summary: {
+                  payment_reconciliation_count: 1,
+                  first_payment_step_id: 'capture_payment',
+                  first_payment_settlement_status: 'reconciliation_required',
+                  first_payment_receipt_id: 'gid://shopify/OrderTransaction/999',
+                  truncated_fulfillment_count: 0,
+                  first_truncated_step_id: null,
+                  routed_error_count: 0,
+                  first_routed_error_step_id: null,
+                  first_routed_error_tool_name: null,
+                  recorded_step_count: 2,
+                  simulated_step_count: 0,
+                  live_step_count: 1,
+                  unattested_external_step_count: 0,
+                  provenance_mode: 'fully_live',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+
+    const ds = createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows', fetch: fetchSpy }));
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    // /v1/runs/.../steps was NEVER fetched, yet the succeeded unresolved capture appears immediately
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/steps'))).toBe(false);
+    const banner = host.querySelector('[data-reconciliation-queue="active"]');
+    expect(banner).not.toBeNull();
+    expect(banner?.querySelector('[data-reconciliation-chip="capture_reconciliation"]')?.textContent).toContain('(1)');
+    expect(banner?.textContent).toContain('gid://shopify/OrderTransaction/999');
+    expect(banner?.textContent).toContain('reconciliation_required');
+    const jumpLink = banner?.querySelector<HTMLAnchorElement>(
+      '[data-reconciliation-item="capture_reconciliation"] a.studio-reconciliation-jump',
+    );
+    expect(jumpLink?.getAttribute('href')).toBe(
+      '/flows/high-risk-capture?tab=runs&run=run_real_api_payment_1&node=capture_payment',
+    );
+  });
+
+  it('shows an explicit incomplete reconciliation notice when summary evidence is missing rather than hiding as healthy', async () => {
+    const ds = makeDataSource([
+      {
+        id: 'run_missing_summary_1',
+        flowSlug: 'high-value-hold',
+        flowTitle: 'High-value hold',
+        status: 'succeeded',
+        startedAt: '2026-12-27T12:00:00Z',
+      },
+    ]);
+
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    const incompleteBanner = host.querySelector('[data-reconciliation-queue="incomplete"]');
+    expect(incompleteBanner).not.toBeNull();
+    expect(incompleteBanner?.textContent).toContain('Reconciliation status incomplete');
+  });
+
+  it('never emits a blanket zero-write claim for a mixed live+demo run on RunsPage or RunInspector', async () => {
+    const mixedRun: StudioRun = {
+      id: 'run_mixed_dom_1',
+      flowSlug: 'high-value-hold',
+      flowTitle: 'High-value hold',
+      status: 'succeeded',
+      has_simulated_steps: true,
+      provenanceMode: 'mixed',
+      reconciliationSummary: {
+        paymentReconciliationCount: 0,
+        firstPaymentStepId: null,
+        firstPaymentSettlementStatus: null,
+        firstPaymentReceiptId: null,
+        truncatedFulfillmentCount: 0,
+        firstTruncatedStepId: null,
+        routedErrorCount: 0,
+        firstRoutedErrorStepId: null,
+        firstRoutedErrorToolName: null,
+        recordedStepCount: 2,
+        simulatedStepCount: 1,
+        liveStepCount: 1,
+        unattestedExternalStepCount: 0,
+        provenanceMode: 'mixed',
+      },
+      startedAt: '2026-12-27T12:12:00Z',
+    };
+    const mixedSteps: StudioRunStep[] = [
+      {
+        nodeId: 'hold_order',
+        type: 'connect_tool',
+        status: 'succeeded',
+        simulated: true,
+        output: { _meta: { simulated: true }, hold_id: 'sim_1' },
+      },
+      {
+        nodeId: 'tag_order',
+        type: 'connect_tool',
+        status: 'succeeded',
+        simulated: false,
+        output: { order_id: '5001', tagged: true },
+      },
+    ];
+
+    const ds = makeDataSource([mixedRun], { run_mixed_dom_1: mixedSteps });
+    const runsHost = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    const banner = runsHost.querySelector('[data-reconciliation-queue="active"]');
+    expect(banner).not.toBeNull();
+    expect(banner?.querySelector('[data-reconciliation-chip="mixed_provenance_run"]')).not.toBeNull();
+    expect(banner?.querySelector('[data-reconciliation-chip="simulated_demo_run"]')).toBeNull();
+    expect(runsHost.textContent?.toLowerCase()).not.toContain('no live external write');
+    expect(runsHost.textContent?.toLowerCase()).not.toContain('zero live external write');
+    expect(runsHost.querySelector('li.runs-item[data-run-provenance="mixed"]')).not.toBeNull();
+    expect(runsHost.textContent).toContain('operation receipt');
+
+    // Also verify RunInspector + ExecutionDebuggerPanel on the same mixed run
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    const inspectorHost = await mount(
+      <RunInspector
+        dataSource={ds}
+        flowSlug="high-value-hold"
+        runId="run_mixed_dom_1"
+        defaultDebuggerOpen
+        onRunChange={vi.fn()}
+        onNodeChange={vi.fn()}
+      />,
+    );
+
+    expect(inspectorHost.querySelector('[data-run-provenance="mixed"]')).not.toBeNull();
+    expect(inspectorHost.querySelector('[data-debugger-provenance-warning="mixed"]')).not.toBeNull();
+    expect(inspectorHost.textContent).toContain('Mixed (Live + Simulated)');
+    expect(inspectorHost.textContent?.toLowerCase()).not.toContain('no live external write');
+    expect(inspectorHost.textContent?.toLowerCase()).not.toContain('zero live external write');
   });
 
   it('filters runs via 1-click reconciliation chips and links directly to focusStepId in RunInspector', async () => {
@@ -347,6 +549,23 @@ describe('ReconciliationQueueBanner on RunsPage', () => {
         flowTitle: 'High-value hold',
         status: 'succeeded',
         has_simulated_steps: true,
+        provenanceMode: 'fully_simulated',
+        reconciliationSummary: {
+          paymentReconciliationCount: 0,
+          firstPaymentStepId: null,
+          firstPaymentSettlementStatus: null,
+          firstPaymentReceiptId: null,
+          truncatedFulfillmentCount: 0,
+          firstTruncatedStepId: null,
+          routedErrorCount: 0,
+          firstRoutedErrorStepId: null,
+          firstRoutedErrorToolName: null,
+          recordedStepCount: 1,
+          simulatedStepCount: 1,
+          liveStepCount: 0,
+          unattestedExternalStepCount: 0,
+          provenanceMode: 'fully_simulated',
+        },
         startedAt: '2026-12-27T12:05:00Z',
       },
       {
@@ -355,6 +574,23 @@ describe('ReconciliationQueueBanner on RunsPage', () => {
         flowTitle: 'High-value hold',
         status: 'succeeded',
         has_simulated_steps: false,
+        provenanceMode: 'fully_live',
+        reconciliationSummary: {
+          paymentReconciliationCount: 0,
+          firstPaymentStepId: null,
+          firstPaymentSettlementStatus: null,
+          firstPaymentReceiptId: null,
+          truncatedFulfillmentCount: 0,
+          firstTruncatedStepId: null,
+          routedErrorCount: 0,
+          firstRoutedErrorStepId: null,
+          firstRoutedErrorToolName: null,
+          recordedStepCount: 1,
+          simulatedStepCount: 0,
+          liveStepCount: 1,
+          unattestedExternalStepCount: 0,
+          provenanceMode: 'fully_live',
+        },
         startedAt: '2026-12-27T12:00:00Z',
       },
     ];

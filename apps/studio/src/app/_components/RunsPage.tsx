@@ -21,11 +21,16 @@ import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
 import { classifyDryRunStepProvenance } from '../../lib/test-results';
 import {
+  classifyRunProvenance,
   extractOperationReceipt,
-  isRunSimulated,
+  FULLY_SIMULATED_RUN_EXPLANATION,
   isStepSimulated,
+  MIXED_PROVENANCE_BANNER_LABEL,
+  MIXED_PROVENANCE_EXPLANATION,
   SIMULATED_RUN_BANNER_LABEL,
   SIMULATED_STEP_EXPLANATION,
+  UNKNOWN_PROVENANCE_BANNER_LABEL,
+  UNKNOWN_PROVENANCE_EXPLANATION,
 } from '../../lib/run-provenance';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
@@ -172,8 +177,9 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         runs: matchedBySearch ?? [],
         stepsByRunId: loadedStepsByRunId,
         flowTitles: titles,
+        loading: resource.state === 'loading' && !last,
       }),
-    [matchedBySearch, loadedStepsByRunId, titles],
+    [matchedBySearch, loadedStepsByRunId, titles, resource.state, last],
   );
   const activeQueueCategory =
     queueCategory && reconciliationQueue.counts[queueCategory] > 0 ? queueCategory : null;
@@ -224,6 +230,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
     <RunRow
       key={run.id}
       run={run}
+      loadedSteps={loadedStepsByRunId.get(run.id)}
       title={run.flowTitle ?? titles.get(run.flowSlug) ?? readableName(run.flowSlug)}
       now={now}
       open={openId === run.id}
@@ -416,6 +423,7 @@ function LedgerLink({ href, children, icon = true, className = 'studio-button ru
 
 export function RunRow({
   run,
+  loadedSteps,
   title,
   now,
   open,
@@ -427,6 +435,7 @@ export function RunRow({
   children,
 }: {
   run: StudioRun;
+  loadedSteps?: readonly StudioRunStep[];
   title: string;
   now: Date;
   open: boolean;
@@ -440,7 +449,19 @@ export function RunRow({
 }) {
   const [subject, setSubject] = useState<string>();
   const state = runState(run);
-  const runSimulated = isRunSimulated(run);
+  const provenance = classifyRunProvenance(run, loadedSteps);
+  const runFullySimulated = provenance.mode === 'fully_simulated';
+  const runMixedProvenance = provenance.mode === 'mixed';
+  const runUnknownProvenance =
+    provenance.mode === 'unknown' &&
+    (provenance.hasSimulatedSignal || provenance.unattestedExternalStepCount > 0);
+  const runProvenanceAttr = runFullySimulated
+    ? 'simulated'
+    : runMixedProvenance
+      ? 'mixed'
+      : runUnknownProvenance
+        ? 'unknown'
+        : undefined;
   const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, run.pendingActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
@@ -458,14 +479,20 @@ export function RunRow({
   }, [linked, state.filter]);
 
   return (
-    <li className="runs-item" data-tone={runSimulated && state.tone === 'ok' ? 'waiting' : state.tone} data-run-provenance={runSimulated ? 'simulated' : undefined}>
+    <li
+      className="runs-item"
+      data-tone={(runFullySimulated || runMixedProvenance || runUnknownProvenance) && state.tone === 'ok' ? 'waiting' : state.tone}
+      data-run-provenance={runProvenanceAttr}
+    >
       <div className="runs-grid">
         <div className="runs-what">
           <div>
             <strong className="studio-row-name" title={title} tabIndex={0}>{title}</strong>
             {open && <span>{subject ?? (run.trigger && startsWhen(run.trigger).words)}</span>}
             {run.dryRun && <span>Test run from the editor</span>}
-            {runSimulated && <span className="runs-note" data-tone="waiting">{SIMULATED_RUN_BANNER_LABEL}</span>}
+            {runFullySimulated && <span className="runs-note" data-tone="waiting">{SIMULATED_RUN_BANNER_LABEL}</span>}
+            {runMixedProvenance && <span className="runs-note" data-tone="waiting">{MIXED_PROVENANCE_BANNER_LABEL}</span>}
+            {runUnknownProvenance && <span className="runs-note" data-tone="waiting">{UNKNOWN_PROVENANCE_BANNER_LABEL}</span>}
             {!open && state.filter === 'failed' && <span className="runs-note" data-tone="failed">{stoppedBecause(run.errorSummary, run.status)}</span>}
           </div>
         </div>
@@ -474,16 +501,34 @@ export function RunRow({
           {howLong && <span>{howLong}</span>}
         </div>
         <div>
-          {runSimulated && state.tone === 'ok' ? (
+          {runFullySimulated && state.tone === 'ok' ? (
             <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
               Simulated
+            </Badge>
+          ) : runMixedProvenance && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+              Mixed provenance
+            </Badge>
+          ) : runUnknownProvenance && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+              Provenance unknown
             </Badge>
           ) : (
             <span className="runs-status-badges">
               <StatusMark tone={state.tone}>{state.word}</StatusMark>
-              {runSimulated && (
+              {runFullySimulated && (
                 <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
                   Simulated
+                </Badge>
+              )}
+              {runMixedProvenance && (
+                <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+                  Mixed provenance
+                </Badge>
+              )}
+              {runUnknownProvenance && (
+                <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+                  Provenance unknown
                 </Badge>
               )}
             </span>
@@ -588,19 +633,44 @@ function RunDetail({
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
         const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
-        const runSimulated = isRunSimulated(run, steps);
+        const provenance = classifyRunProvenance(run, steps, snapshot.version?.definition ?? null);
+        const runFullySimulated = provenance.mode === 'fully_simulated';
+        const runMixedProvenance = provenance.mode === 'mixed';
+        const runUnknownProvenance =
+          provenance.mode === 'unknown' &&
+          (provenance.hasSimulatedSignal || provenance.unattestedExternalStepCount > 0);
         return (
           <>
-            {runSimulated && (
+            {runFullySimulated && (
               <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
                 <TriangleAlert size={16} aria-hidden="true" />
                 <div>
                   <Badge tone="warn" className="studio-provenance-badge is-simulated">
                     {SIMULATED_RUN_BANNER_LABEL}
                   </Badge>
-                  <p className="studio-muted">
-                    One or more steps returned demo fixture data (<code>_meta.simulated: true</code>). No live external write was confirmed by a connected provider.
-                  </p>
+                  <p className="studio-muted">{FULLY_SIMULATED_RUN_EXPLANATION}</p>
+                </div>
+              </div>
+            )}
+            {runMixedProvenance && (
+              <div className="studio-run-provenance-banner is-mixed" data-run-provenance="mixed" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-mixed">
+                    {MIXED_PROVENANCE_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">{MIXED_PROVENANCE_EXPLANATION}</p>
+                </div>
+              </div>
+            )}
+            {runUnknownProvenance && (
+              <div className="studio-run-provenance-banner is-unknown" data-run-provenance="unknown" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-unknown">
+                    {UNKNOWN_PROVENANCE_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">{UNKNOWN_PROVENANCE_EXPLANATION}</p>
                 </div>
               </div>
             )}

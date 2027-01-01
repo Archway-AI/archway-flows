@@ -3347,6 +3347,24 @@ test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary
   });
   assert.equal(simDefaultCode.ok, true, simDefaultCode.error);
   assert.equal(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.executionKind, 'executed');
+
+  // 1c. With allowCodeExecution: false, custom JS codeEvaluator and default node:vm are both bypassed fail-closed
+  let codeHookCalled = false;
+  const simCodeDisabled = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    allowCodeExecution: false,
+    codeEvaluator: () => {
+      codeHookCalled = true;
+      throw new Error('must not be invoked');
+    },
+  });
+  assert.equal(simCodeDisabled.ok, true, simCodeDisabled.error);
+  assert.equal(codeHookCalled, false);
+  const disabledCodeStep = simCodeDisabled.steps.find(s => s.nodeId === 'code_no_hook');
+  assert.equal(disabledCodeStep?.inconclusive, true);
+  assert.equal(disabledCodeStep?.output?.codeExecutionDisabled, true);
+  assert.equal(disabledCodeStep?.output?.reason, 'code_execution_disabled_in_public_playground');
   assert.deepEqual(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.output, {
     event_id: 'evt_1',
     items: [{ id: 1 }],

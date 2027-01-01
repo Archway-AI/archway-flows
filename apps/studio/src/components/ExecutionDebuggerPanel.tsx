@@ -69,6 +69,7 @@ function routingBadgeTone(kind: ExecutionRoutingOutcomeKind): BadgeTone {
     case 'not_taken':
       return 'idle';
     case 'error_routed':
+    case 'routing_unknown':
       return 'warn';
   }
 }
@@ -144,14 +145,31 @@ export function ExecutionDebuggerPanel({
           <Badge tone={trace.pinnedVersion.differsFromPublished ? 'warn' : 'info'}>
             {trace.pinnedVersion.badgeLabel}
           </Badge>
-          {trace.isSimulatedRun && (
+          {trace.provenanceMode === 'fully_simulated' && (
             <Badge tone="warn">Simulated (Demo)</Badge>
           )}
+          {trace.provenanceMode === 'mixed' && (
+            <Badge tone="warn">Mixed (Live + Simulated)</Badge>
+          )}
+          {trace.provenanceMode === 'unknown' &&
+            (trace.provenance.hasSimulatedSignal ||
+              trace.provenance.unattestedExternalStepCount > 0) && (
+              <Badge tone="warn">Provenance unknown</Badge>
+            )}
           {trace.isDryRun && (
             <Badge tone="idle">Dry-run</Badge>
           )}
         </div>
         <p className="studio-muted">{trace.pinnedVersion.replaySafetyNote}</p>
+        {(trace.provenanceMode === 'mixed' ||
+          (trace.provenanceMode === 'unknown' &&
+            (trace.provenance.hasSimulatedSignal ||
+              trace.provenance.unattestedExternalStepCount > 0))) &&
+          trace.provenance.explanation && (
+            <p className="studio-muted" data-debugger-provenance-warning={trace.provenanceMode}>
+              {trace.provenance.explanation}
+            </p>
+          )}
       </div>
 
       <div className="studio-debugger-summary" aria-label="Execution trace summary">
@@ -166,6 +184,9 @@ export function ExecutionDebuggerPanel({
         )}
         {trace.summary.errorRoutedCount > 0 && (
           <Badge tone="warn">{trace.summary.errorRoutedCount} error routed</Badge>
+        )}
+        {trace.summary.routingUnknownCount > 0 && (
+          <Badge tone="warn">{trace.summary.routingUnknownCount} routing unknown</Badge>
         )}
         {trace.summary.failedCount > 0 && (
           <Badge tone="bad">{trace.summary.failedCount} failed</Badge>

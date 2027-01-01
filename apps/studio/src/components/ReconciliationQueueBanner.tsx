@@ -45,6 +45,54 @@ export function ReconciliationQueueBanner({
 
   if (queue.isHealthy) return null;
 
+  if (queue.items.length === 0 && queue.evidenceState === 'loading') {
+    return (
+      <section
+        className="studio-reconciliation-banner"
+        data-reconciliation-queue="loading"
+        aria-label="Operator reconciliation queue"
+        role="status"
+      >
+        <div className="studio-reconciliation-head">
+          <div className="studio-reconciliation-title">
+            <Info size={16} aria-hidden="true" />
+            <strong>Reconciliation &amp; recovery queue</strong>
+            <span className="studio-muted">
+              Loading persisted reconciliation and provenance summaries…
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (queue.items.length === 0 && queue.evidenceState === 'incomplete') {
+    const missingCount = queue.incompleteRunIds.length;
+    return (
+      <section
+        className="studio-reconciliation-banner"
+        data-reconciliation-queue="incomplete"
+        aria-label="Operator reconciliation queue"
+        role="status"
+      >
+        <div className="studio-reconciliation-head">
+          <div className="studio-reconciliation-title">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <strong>Reconciliation status incomplete</strong>
+            <span className="studio-muted">
+              {missingCount}{' '}
+              {missingCount === 1 ? 'run is missing' : 'runs are missing'} persisted reconciliation
+              summary evidence. Open a run or refresh before assuming all runs are healthy.
+            </span>
+          </div>
+          <div className="studio-reconciliation-counts">
+            <Badge tone="warn">Summary unavailable</Badge>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   const matchingItems = activeCategory
     ? queue.items.filter(item => item.category === activeCategory)
     : queue.items;
@@ -68,6 +116,9 @@ export function ReconciliationQueueBanner({
           <span className="studio-muted">
             {queue.affectedRunIds.length}{' '}
             {queue.affectedRunIds.length === 1 ? 'run needs' : 'runs need'} operator attention
+            {queue.evidenceState === 'incomplete'
+              ? ` · ${queue.incompleteRunIds.length} run${queue.incompleteRunIds.length === 1 ? '' : 's'} missing summary evidence`
+              : ''}
           </span>
         </div>
         <div className="studio-reconciliation-counts">

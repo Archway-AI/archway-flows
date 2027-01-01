@@ -1,10 +1,12 @@
 import { displayValue } from './display-values';
 import { diffJsonTree, type JsonDiffStats } from './json-tree-diff';
 import {
+  classifyRunProvenance,
   extractOperationReceipt,
-  isRunSimulated,
   isStepSimulated,
   type OperationReceipt,
+  type RunProvenanceClassification,
+  type RunProvenanceMode,
 } from './run-provenance';
 import { durationText, stepName } from './run-words';
 import { resolveTakenPort } from './test-path';
@@ -50,11 +52,15 @@ export type ExecutionStepRole =
   | 'action'
   | 'end';
 
-export type ExecutionRoutingOutcomeKind = 'branch_taken' | 'not_taken' | 'error_routed';
+export type ExecutionRoutingOutcomeKind =
+  | 'branch_taken'
+  | 'not_taken'
+  | 'error_routed'
+  | 'routing_unknown';
 
 export interface ExecutionRoutingOutcome {
   readonly kind: ExecutionRoutingOutcomeKind;
-  readonly label: 'Branch taken' | 'Not taken' | 'Error routed';
+  readonly label: 'Branch taken' | 'Not taken' | 'Error routed' | 'Routing unknown';
   readonly port?: string;
   readonly portLabel?: string;
   readonly fromNodeId?: string;
@@ -153,6 +159,7 @@ export interface ExecutionDebuggerSummary {
   readonly branchTakenCount: number;
   readonly notTakenCount: number;
   readonly errorRoutedCount: number;
+  readonly routingUnknownCount: number;
   readonly simulatedCount: number;
   readonly approvalCount: number;
   readonly totalDurationMs?: number;
@@ -165,6 +172,8 @@ export interface ExecutionDebuggerTrace {
   readonly runStatus: string;
   readonly isDryRun: boolean;
   readonly isSimulatedRun: boolean;
+  readonly provenanceMode: RunProvenanceMode;
+  readonly provenance: RunProvenanceClassification;
   readonly pinnedVersion: ExecutionPinnedVersionInfo;
   readonly timeline: readonly ExecutionDebuggerStep[];
   readonly summary: ExecutionDebuggerSummary;
@@ -407,10 +416,16 @@ export function formatDebuggerDuration(durationMs: number | undefined): string {
   return durationText(durationMs);
 }
 
-function hasErrorRouteConfig(node: StudioNode | undefined): boolean {
+function isDisablingErrorRouteConfig(node: StudioNode | undefined): boolean {
   if (!node) return false;
-  if (node.onError === 'route') return true;
-  return isRecord(node.onError) && node.onError.strategy === 'route';
+  if (node.onError === 'fail' || node.onError === 'continue') return true;
+  if (!isRecord(node.onError)) return false;
+  return (
+    node.onError.strategy === 'fail' ||
+    node.onError.strategy === 'continue' ||
+    node.onError.mode === 'fail' ||
+    node.onError.mode === 'continue'
+  );
 }
 
 function classifyStepStatus(
@@ -777,14 +792,15 @@ function resolveStepRoutingOutcome(
       return null;
     }
     const errorEdges = outgoing.filter(edge => edge.port === 'error');
-    const reachedErrorEdge = errorEdges.find(edge => executedNodeIds.has(edge.to));
-    const configuredErrorRoute = hasErrorRouteConfig(node) || errorEdges.length > 0;
-    const outputSignalsRoute = output?.errorRouted === true || output?.routed === true;
-    const runContinuedAfterFailure =
-      Boolean(nextDifferentStep) || run.status === 'succeeded' || run.awaitingApproval === true;
+    const reachedErrorEdge = errorEdges.find(
+      edge => edge.to !== step.nodeId && executedNodeIds.has(edge.to),
+    );
+    const explicitRoutedTo = readString(output, ['errorRoutedToStepId', 'error_routed_to_step_id']);
+    const graphValidatedRoute =
+      Boolean(reachedErrorEdge) && !isDisablingErrorRouteConfig(node);
 
-    if (reachedErrorEdge || outputSignalsRoute || (configuredErrorRoute && runContinuedAfterFailure) || (nextDifferentStep && runContinuedAfterFailure && !steps.slice(index + 1).some(later => later.nodeId === step.nodeId))) {
-      const targetNodeId = reachedErrorEdge?.to ?? errorEdges[0]?.to ?? nextDifferentStep?.nodeId;
+    if (explicitRoutedTo || graphValidatedRoute) {
+      const targetNodeId = explicitRoutedTo ?? reachedErrorEdge?.to;
       const targetTitle = targetNodeId ? nodeTitle(targetNodeId, graph.nodesById.get(targetNodeId)) : undefined;
       return {
         kind: 'error_routed',
@@ -794,8 +810,21 @@ function resolveStepRoutingOutcome(
         ...(targetNodeId ? { targetNodeId } : {}),
         ...(targetTitle ? { targetTitle } : {}),
         detail: targetTitle
-          ? `Recovered via onError and routed to ${targetTitle}.`
-          : 'Recovered via onError route while the workflow continued.',
+          ? `Recovered via validated onError edge and routed to ${targetTitle}.`
+          : 'Recovered via validated onError route while the workflow continued.',
+      };
+    }
+
+    const continuedWithoutValidatedEdge =
+      Boolean(nextDifferentStep) || run.status === 'succeeded' || run.awaitingApproval === true;
+    if (continuedWithoutValidatedEdge) {
+      return {
+        kind: 'routing_unknown',
+        label: 'Routing unknown',
+        detail:
+          graph.nodesById.size === 0
+            ? 'Another step executed after this failure, but the pinned workflow definition is unavailable to confirm an onError edge.'
+            : 'Another step executed after this failure without a validated onError edge (possible parallel branch or nested workflow).',
       };
     }
     return null;
@@ -889,7 +918,8 @@ export function buildExecutionDebuggerTrace(
   const graph = flattenFlowGraph(definition);
   const pinnedVersion = buildPinnedVersionInfo(input);
   const isDryRun = Boolean(run.dryRun);
-  const isSimulatedRun = isRunSimulated(run, steps);
+  const provenance = classifyRunProvenance(run, steps, definition);
+  const isSimulatedRun = provenance.mode === 'fully_simulated';
 
   const executedNodeIds = new Set(steps.map(step => step.nodeId));
   const attemptsByNode = new Map<string, number>();
@@ -1063,6 +1093,7 @@ export function buildExecutionDebuggerTrace(
   let branchTakenCount = 0;
   let notTakenCount = 0;
   let errorRoutedCount = 0;
+  let routingUnknownCount = 0;
   let simulatedCount = 0;
   let approvalCount = 0;
   let summedDuration = 0;
@@ -1080,6 +1111,7 @@ export function buildExecutionDebuggerTrace(
     if (entry.routingOutcome?.kind === 'branch_taken') branchTakenCount += 1;
     else if (entry.routingOutcome?.kind === 'not_taken') notTakenCount += 1;
     else if (entry.routingOutcome?.kind === 'error_routed') errorRoutedCount += 1;
+    else if (entry.routingOutcome?.kind === 'routing_unknown') routingUnknownCount += 1;
 
     if (entry.provenance === 'simulated_demo') simulatedCount += 1;
     if (entry.approvalReceipt) approvalCount += 1;
@@ -1102,6 +1134,8 @@ export function buildExecutionDebuggerTrace(
     runStatus: run.status,
     isDryRun,
     isSimulatedRun,
+    provenanceMode: provenance.mode,
+    provenance,
     pinnedVersion,
     timeline,
     summary: {
@@ -1117,6 +1151,7 @@ export function buildExecutionDebuggerTrace(
       branchTakenCount,
       notTakenCount,
       errorRoutedCount,
+      routingUnknownCount,
       simulatedCount,
       approvalCount,
       ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),

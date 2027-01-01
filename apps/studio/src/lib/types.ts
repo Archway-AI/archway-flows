@@ -93,6 +93,25 @@ export interface StudioLastRun {
   has_simulated_steps?: boolean;
   hasSimulatedSteps?: boolean;
 }
+export type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
+
+export interface StudioRunReconciliationSummary {
+  readonly paymentReconciliationCount: number;
+  readonly firstPaymentStepId: string | null;
+  readonly firstPaymentSettlementStatus: string | null;
+  readonly firstPaymentReceiptId: string | null;
+  readonly truncatedFulfillmentCount: number;
+  readonly firstTruncatedStepId: string | null;
+  readonly routedErrorCount: number;
+  readonly firstRoutedErrorStepId: string | null;
+  readonly firstRoutedErrorToolName: string | null;
+  readonly recordedStepCount: number;
+  readonly simulatedStepCount: number;
+  readonly liveStepCount: number;
+  readonly unattestedExternalStepCount: number;
+  readonly provenanceMode: RunProvenanceMode;
+}
+
 export interface StudioRun {
   id: string;
   flowSlug: string;
@@ -113,6 +132,10 @@ export interface StudioRun {
   dryRun?: boolean;
   has_simulated_steps?: boolean;
   hasSimulatedSteps?: boolean;
+  provenanceMode?: RunProvenanceMode;
+  provenance_mode?: RunProvenanceMode;
+  reconciliationSummary?: StudioRunReconciliationSummary;
+  reconciliation_summary?: StudioRunReconciliationSummary;
   executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }

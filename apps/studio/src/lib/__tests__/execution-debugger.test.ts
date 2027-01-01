@@ -283,7 +283,8 @@ describe('buildExecutionDebuggerTrace', () => {
       ],
     });
 
-    expect(recordedTrace.isSimulatedRun).toBe(true);
+    expect(recordedTrace.provenanceMode).toBe('mixed');
+    expect(recordedTrace.isSimulatedRun).toBe(false);
     expect(recordedTrace.timeline.map(s => [s.stepId, s.provenance, s.provenanceLabel, s.statusLabel])).toEqual([
       ['live_step', 'live', 'Live', 'Succeeded'],
       ['demo_step', 'simulated_demo', 'Simulated (Demo)', 'Succeeded'],
@@ -291,6 +292,22 @@ describe('buildExecutionDebuggerTrace', () => {
       ['retried_single_row', 'live', 'Live', 'Retried'],
       ['waiting_step', 'live', 'Live', 'Waiting approval'],
     ]);
+
+    const fullySimTrace = buildExecutionDebuggerTrace({
+      run: {
+        id: 'run_fully_sim',
+        flowSlug: 'prov-flow',
+        status: 'succeeded',
+        has_simulated_steps: true,
+      },
+      steps: [
+        { nodeId: 'demo_step_1', type: 'connect_tool', status: 'succeeded', output: { _meta: { simulated: true }, ok: true } },
+        { nodeId: 'demo_step_2', type: 'connect_tool', status: 'succeeded', simulated: true, output: { ok: true } },
+      ],
+    });
+    expect(fullySimTrace.provenanceMode).toBe('fully_simulated');
+    expect(fullySimTrace.isSimulatedRun).toBe(true);
+    expect(fullySimTrace.provenance.confirmsZeroLiveWrites).toBe(true);
 
     const dryRun: StudioRun = {
       id: 'run_dry',
@@ -506,5 +523,77 @@ describe('buildExecutionDebuggerTrace', () => {
     expect(unavailable.pinnedVersion.badgeLabel).toBe('Version unavailable');
     expect(unavailable.summary.totalDurationMs).toBeUndefined();
     expect(unavailable.summary.totalDurationLabel).toBe('—');
+  });
+
+  it('classifies validated onError routing vs explicit routing_unknown when another step ran without a validated onError edge (P2-07)', () => {
+    // 1. Concurrent/parallel flow with NO onError edge between failed step and later executed step -> routing_unknown (never error_routed)
+    const parallelFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'parallel-orders',
+      title: 'Parallel orders',
+      trigger: { id: 'start', type: 'webhook', title: 'Start' },
+      nodes: [
+        { id: 'branch_a', type: 'connect_tool', title: 'Notify Slack', tool: 'slack_post_message' },
+        { id: 'branch_b', type: 'connect_tool', title: 'Tag Shopify order', tool: 'shopify_add_order_tag' },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'branch_a' },
+        { from: 'start', port: 'out', to: 'branch_b' },
+      ],
+    };
+
+    const parallelTrace = buildExecutionDebuggerTrace({
+      run: { id: 'run_par_1', flowSlug: 'parallel-orders', status: 'succeeded' },
+      pinnedDefinition: parallelFlow,
+      steps: [
+        { nodeId: 'branch_a', status: 'failed', error: 'CONNECT_TRANSPORT', durationMs: 30 },
+        { nodeId: 'branch_b', status: 'succeeded', output: { tagged: true }, durationMs: 40 },
+      ],
+    });
+
+    const failedBranchA = parallelTrace.timeline.find(step => step.stepId === 'branch_a');
+    expect(failedBranchA?.routingOutcome).toMatchObject({
+      kind: 'routing_unknown',
+      label: 'Routing unknown',
+    });
+    expect(parallelTrace.summary.errorRoutedCount).toBe(0);
+    expect(parallelTrace.summary.routingUnknownCount).toBe(1);
+    expect(parallelTrace.timeline.find(step => step.stepId === 'branch_b')?.enteredViaErrorRoute).toBeUndefined();
+
+    // 2. Missing definition graph with a later step after failure -> also routing_unknown
+    const noGraphTrace = buildExecutionDebuggerTrace({
+      run: { id: 'run_no_graph', flowSlug: 'orders', status: 'succeeded' },
+      steps: [
+        { nodeId: 'step_a', status: 'failed', error: 'CONNECT_TIMEOUT' },
+        { nodeId: 'step_b', status: 'succeeded', output: { ok: true } },
+      ],
+    });
+    expect(noGraphTrace.timeline[0]?.routingOutcome).toMatchObject({
+      kind: 'routing_unknown',
+      label: 'Routing unknown',
+    });
+    expect(noGraphTrace.summary.errorRoutedCount).toBe(0);
+    expect(noGraphTrace.summary.routingUnknownCount).toBe(1);
+
+    // 3. Explicit errorRoutedToStepId metadata validates error_routed even without definition
+    const explicitRouteTrace = buildExecutionDebuggerTrace({
+      run: { id: 'run_explicit_route', flowSlug: 'orders', status: 'succeeded' },
+      steps: [
+        {
+          nodeId: 'step_a',
+          status: 'failed',
+          error: 'CONNECT_TIMEOUT',
+          output: { errorRoutedToStepId: 'step_fallback' },
+        },
+        { nodeId: 'step_fallback', status: 'succeeded', output: { ok: true } },
+      ],
+    });
+    expect(explicitRouteTrace.timeline[0]?.routingOutcome).toMatchObject({
+      kind: 'error_routed',
+      label: 'Error routed',
+      targetNodeId: 'step_fallback',
+    });
+    expect(explicitRouteTrace.summary.errorRoutedCount).toBe(1);
+    expect(explicitRouteTrace.summary.routingUnknownCount).toBe(0);
   });
 });
