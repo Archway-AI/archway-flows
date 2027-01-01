@@ -1,6 +1,6 @@
 # Phase 0 evidence and decision log
 
-Recorded on 2026-12-20. Every wave ran in an isolated git worktree under `pstack` 0.15.46 (`poteto-mode`) and the Keystone `agent-engineering-operating-standard.md` process, with cross-family adversarial review on exact commit SHAs, red-to-green regression fixes, and post-merge verification on `main`.
+Recorded on 2026-12-20. Every wave ran in an isolated git worktree with independent adversarial review on exact commit SHAs, red-to-green regression fixes, and post-merge verification on `main`.
 
 ## Wave summary and verdicts
 

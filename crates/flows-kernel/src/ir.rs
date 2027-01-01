@@ -103,6 +103,7 @@ pub enum TriggerType {
     Form,
     Chat,
     Email,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -406,6 +407,7 @@ pub enum NodeKind {
         extra: Config,
     },
     AgentLoop(Config),
+    Llm(Config),
     FileTransform(Config),
     Cli {
         runner_queue: String,

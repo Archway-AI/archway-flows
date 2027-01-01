@@ -6,10 +6,11 @@ import { lookupSubscriptionByTokenHash, withOrgTx } from '@archwayai/flows-db';
 import {
   DEFAULT_CHAT_MAX_MESSAGE_BYTES,
   PureTsFlowValidator, canonicalDigest, canonicalizeJson, sha256Hex, evaluateFilter,
-  exportFlowsConfig, findSchemaPatternIssue, formatSchemaPatternIssue, importN8nWorkflow, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
+  exportFlowsConfig, findSchemaPatternIssue, formatSchemaPatternIssue, importN8nWorkflow, parseKernelExpr, planApply, scanRawSecrets, simulateFlowDryRun, simulateSingleStep, SECRET_REF_RE, validateFlowDefinition,
   WEBHOOK_PROVIDERS, getWebhookProvider,
 } from '@archwayai/flows-config';
 import type { FlowDefinition, FlowValidatorPort, FlowsConfigResources, ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import * as flowsExtensions from '@archwayai/flows-extensions';
 import {
   AgentCoordinationError,
   COPILOT_PROFILE_RE,
@@ -60,6 +61,7 @@ import {
   type ProvenanceSigningKey,
   type PublishedFlowRecord,
   type RunProvenanceBundle,
+  type ShopifyRecipe,
 } from '@archwayai/flows-extensions';
 import { bearer } from './auth.js';
 import { isTenantOrgId } from './tenant-org-id.js';
@@ -75,6 +77,7 @@ import {
   verifyWebhookSignatureDetailed,
 } from './webhook-signature.js';
 import {
+  parseJsonPreservingUnsafeIds,
   resolveTriggerWebhookProvider,
   verifyProviderWebhook,
   type ProviderWebhookInput,
@@ -174,11 +177,53 @@ export {
 } from './client-address.js';
 export { DEFAULT_LINK_LIMITS, effectiveLinkLimits, type LinkLimits } from './link-limits.js';
 export { DEFAULT_ORG_QUOTA, HARD_MAX_QUOTA, QuotaExceededError, type OrgQuota, type QuotaMetric } from './governance.js';
+import {
+  findUnresolvedMigrationBlockers,
+  findUnresolvedMigrationBlockersInConfigFlows,
+  findUnresolvedMigrationPlaceholders,
+  unresolvedMigrationBlockersResponse,
+  type MigrationBlocker,
+  type MigrationBlockerFinding,
+  type MigrationBlockerKind,
+  type MigrationBlockerScope,
+  type MigrationPlaceholderFinding,
+  type UnresolvedMigrationBlockersResponse,
+  type UnresolvedMigrationBlockersResult,
+} from './migration-blockers.js';
+export {
+  findUnresolvedMigrationBlockers,
+  findUnresolvedMigrationPlaceholders,
+  unresolvedMigrationBlockersResponse,
+  type MigrationBlocker,
+  type MigrationBlockerFinding,
+  type MigrationBlockerKind,
+  type MigrationBlockerScope,
+  type MigrationPlaceholderFinding,
+  type UnresolvedMigrationBlockersResponse,
+  type UnresolvedMigrationBlockersResult,
+};
+import {
+  DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES,
+  DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS,
+  createApiBoundedCodeEvaluator,
+  isEvaluableSimulationCodeNode,
+  type ApiBoundedCodeEvaluatorOptions,
+  type SimulationCodeEvaluator,
+} from './simulation-code-evaluator.js';
+export {
+  DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES,
+  DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS,
+  createApiBoundedCodeEvaluator,
+  type ApiBoundedCodeEvaluatorOptions,
+  type SimulationCodeEvaluator,
+};
 
 import {
   HttpWorkflowStarter,
   WorkflowBridgeError,
   definitionRequiresV2Bridge,
+  extractDiscoveryRuntimeMode,
+  type DiscoveryRuntimeModeMetadata,
   type HttpWorkflowStarterOptions,
 } from './starter-http.js';
 import {
@@ -212,19 +257,31 @@ export {
   parseConnectBindingInput,
   probeConnectBindingHealth,
   validateConnectBindingUrl,
+  type ConnectBindingValidationOptions,
   type StoredConnectBinding,
 } from './wave4-connect-bindings.js';
-export { SHOPIFY_TOPIC_EVENT_NAMES, scrubEventPayload, stripRawCredentials } from './wave4-shopify-ingress.js';
 export {
+  DEFAULT_SHOPIFY_LOW_INVENTORY_THRESHOLD,
+  SHOPIFY_TOPIC_EVENT_NAMES,
+  normalizeShopifyEventPayload,
+  resolveShopifyEventName,
+  scrubEventPayload,
+  stripRawCredentials,
+} from './wave4-shopify-ingress.js';
+export {
+  SHOPIFY_ADMIN_API_VERSION,
   VENDOR_WEBHOOK_ADAPTERS,
   VENDOR_WEBHOOK_VENDORS,
   VendorWebhookError,
   createVendorWebhookLifecycle,
   deleteWebhook,
   ensureWebhook,
+  listRemoteVendorWebhooks,
   listVendorWebhooks,
+  toShopifyGraphqlTopic,
   type EnsureVendorWebhookInput,
   type EnsureVendorWebhookResult,
+  type RemoteVendorWebhookEntry,
   type VendorCredential,
   type VendorCredentialRequest,
   type VendorCredentialResolver,
@@ -261,6 +318,7 @@ export {
   verifyWebhookSignature,
 } from './webhook-signature.js';
 export {
+  parseJsonPreservingUnsafeIds,
   resolveTriggerWebhookProvider,
   verifyProviderWebhook,
   type ProviderWebhookInput,
@@ -377,6 +435,8 @@ export interface ConnectToolsDiscoveryResult {
   readonly skippedCount: number;
   readonly truncated: boolean;
   readonly reason?: string;
+  readonly demoMode?: boolean;
+  readonly runtimeMode?: 'demo' | 'live' | string;
 }
 export interface WorkflowStarter {
   signalDecision?(req: DecisionSignalRequest): Promise<void>;
@@ -390,6 +450,50 @@ export interface WorkflowStarter {
   cancelWorkflow?(req: { readonly orgId: string; readonly workflowId: string; readonly reason?: string }): Promise<void>;
   invalidateConnectBindings?(req: { readonly orgId: string }): Promise<void>;
 }
+export type RateLimitClass =
+  | 'connections'
+  | 'trigger'
+  | 'webhook'
+  | 'webhook_preauth'
+  | 'form'
+  | 'chat'
+  | 'human_input'
+  | 'preauth'
+  | 'ledger'
+  | 'mcp'
+  | 'stream'
+  | 'copilot'
+  | 'connect_discovery_ui'
+  | 'connect_discovery_val'
+  | 'blobs'
+  | 'test_step'
+  | 'recipes'
+  | 'read';
+
+export const INGRESS_RATE_LIMIT_CLASSES = [
+  'connections',
+  'webhook',
+  'ledger',
+  'mcp',
+  'blobs',
+  'test_step',
+] as const satisfies readonly RateLimitClass[];
+
+export function createIngressOnlyRateLimiters(
+  limiter: TenantRateLimiter,
+): Partial<Record<RateLimitClass, TenantRateLimiter>> {
+  return Object.fromEntries(INGRESS_RATE_LIMIT_CLASSES.map(routeClass => [routeClass, limiter]));
+}
+
+export type N8nImportOptionsWithTools = NonNullable<Parameters<typeof importN8nWorkflow>[1]> & {
+  readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor> | Readonly<Record<string, ToolSchemaPinDescriptor>>;
+};
+
+export type N8nWorkflowImporter = (
+  rawWorkflow: unknown,
+  options?: N8nImportOptionsWithTools,
+) => ReturnType<typeof importN8nWorkflow>;
+
 export interface ApiDependencies {
   readonly pool: Pool;
   readonly extensionRegistry?: ExtensionRegistry;
@@ -398,6 +502,12 @@ export interface ApiDependencies {
   readonly ledgerWebhookResolver?: (orgSlug: string) => { orgId: string; webhookSecret: string } | null | Promise<{ orgId: string; webhookSecret: string } | null>;
   readonly ingressRateLimiter?: TenantRateLimiter;
   readonly controlPlaneRateLimiter?: TenantRateLimiter;
+  readonly rateLimiters?: Partial<Record<RateLimitClass, TenantRateLimiter>>;
+  readonly allowLoopbackConnectBindings?: boolean;
+  readonly allowEnvVendorSecrets?: boolean;
+  readonly standaloneMode?: boolean;
+  readonly standaloneShopifyRecipes?: readonly ShopifyRecipe[];
+  readonly n8nImporter?: N8nWorkflowImporter;
   readonly internalAuthSecret: string;
   readonly previousInternalAuthSecrets?: readonly string[];
   readonly callbackEncryptionKeyring?: CallbackKeyring;
@@ -409,6 +519,7 @@ export interface ApiDependencies {
   readonly humanInputTokenSecret?: string;
   readonly workflowStarter: WorkflowStarter;
   readonly validator?: FlowValidatorPort;
+  readonly codeEvaluator?: SimulationCodeEvaluator;
   readonly nowSec?: () => number;
   readonly webhookSecretResolver?: (ref: string, orgId: string) => string | null | Promise<string | null>;
   readonly pollSource?: PollSourceAdapter;
@@ -471,6 +582,7 @@ const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
 const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
 const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
 const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
+const SIMULATED_STEPS_NAMESPACE = '_simulated_steps';
 const AGENT_KV_NAMESPACE_RE = /^agent:[a-z0-9][a-z0-9._-]{0,63}$/;
 const AGENT_KV_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const AGENT_KV_MAX_VALUE_BYTES = 65_536;
@@ -501,6 +613,690 @@ const SHOPIFY_CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const isShopifyRecipeRequest = (method: string, path: string): boolean =>
   (method === 'GET' && path === SHOPIFY_RECIPES_PATH) ||
   (method === 'POST' && SHOPIFY_RECIPE_INSTALL_PATH_RE.test(path));
+
+function loadStandaloneShopifyRecipes(): readonly ShopifyRecipe[] {
+  const raw =
+    Reflect.get(flowsExtensions, 'STANDALONE_SHOPIFY_RECIPE_CATALOG') ??
+    Reflect.get(flowsExtensions, 'STANDALONE_SHOPIFY_RECIPES');
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ShopifyRecipe =>
+    object(item) &&
+    typeof item.slug === 'string' &&
+    SHOPIFY_RECIPE_SLUG_RE.test(item.slug) &&
+    typeof item.title === 'string' &&
+    typeof item.summary === 'string' &&
+    typeof item.category === 'string' &&
+    typeof item.triggerLabel === 'string' &&
+    typeof item.estimatedMinutesSaved === 'number' &&
+    Array.isArray(item.requiredModules) &&
+    typeof item.buildDefinition === 'function',
+  );
+}
+export type SimulationExecutionKind =
+  | 'executed'
+  | 'simulated'
+  | 'pinned'
+  | 'suppressed'
+  | 'skipped';
+
+export interface SimulationProvenanceSummary {
+  readonly executed: number;
+  readonly simulated: number;
+  readonly pinned: number;
+  readonly suppressed: number;
+  readonly skipped: number;
+  readonly executed_external_writes: number;
+  readonly inconclusive: string[];
+}
+
+type WithEnrichedSteps<T extends object> = T extends { readonly steps: readonly (infer S)[] }
+  ? Omit<T, 'steps'> & { readonly steps: Array<S & { readonly execution_kind: SimulationExecutionKind }> }
+  : T;
+
+type WithEnrichedTrace<T extends object> = T extends { readonly trace: readonly (infer S)[] }
+  ? Omit<T, 'trace'> & { readonly trace: Array<S & { readonly execution_kind: SimulationExecutionKind }> }
+  : T;
+
+export type EnrichedSimulationResponse<T extends object> = WithEnrichedTrace<WithEnrichedSteps<T>> & {
+  readonly provenance_summary: SimulationProvenanceSummary;
+};
+
+const SIMULATION_EXECUTION_KINDS: ReadonlySet<string> = new Set<SimulationExecutionKind>([
+  'executed',
+  'simulated',
+  'pinned',
+  'suppressed',
+  'skipped',
+]);
+
+const SYNTHETIC_SIMULATED_NODE_TYPES: ReadonlySet<string> = new Set([
+  'query',
+  'refresh_entity',
+  'llm',
+  'approval',
+  'hold_until',
+  'wait',
+]);
+
+const SIMULATION_FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const SIMULATION_NODE_METADATA_KEYS: ReadonlySet<string> = new Set([
+  'id', 'type', 'title', 'description', 'code', 'language', 'body', 'definition', 'ui',
+  'onError', 'limits', 'runMode', 'sideEffects', 'schemaHash', 'tool', 'governance', 'warrantRef',
+]);
+const MAX_FALLBACK_CODE_EVAL_PASSES = 32;
+
+function isSimulationExecutionKind(value: unknown): value is SimulationExecutionKind {
+  return typeof value === 'string' && SIMULATION_EXECUTION_KINDS.has(value);
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function extractStringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function stripQuotedStringLiterals(expr: string): string {
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i]!;
+    if (ch === '\'' || ch === '"') {
+      const quote = ch;
+      out += ' ';
+      i += 1;
+      while (i < expr.length) {
+        if (expr[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (expr[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function collectExprDependencies(
+  expr: string,
+  stepRefs: Set<string>,
+  flags: { readsLoopItem: boolean },
+): void {
+  try {
+    const parsed = parseKernelExpr(expr);
+    for (const ref of parsed.stepRefs) {
+      stepRefs.add(ref.stepId);
+    }
+    for (const path of parsed.paths) {
+      if (path[0] === 'loop' && path[1] === 'item') {
+        flags.readsLoopItem = true;
+      }
+    }
+    return;
+  } catch {
+    // Non-kernel comparison expressions (e.g. legacy simulator syntax) fall back to string-safe scan.
+  }
+  const stripped = stripQuotedStringLiterals(expr);
+  for (const match of stripped.matchAll(/\bsteps\.([A-Za-z_][A-Za-z0-9_-]*)\b/g)) {
+    const stepId = match[1];
+    if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
+  }
+  if (/\bloop\.item\b/.test(stripped)) {
+    flags.readsLoopItem = true;
+  }
+}
+
+function collectValueDependencies(
+  value: unknown,
+  stepRefs: Set<string>,
+  flags: { readsLoopItem: boolean },
+  depth = 0,
+): void {
+  if (depth > 32 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (value.startsWith('steps.')) {
+      const stepId = value.split('.')[1];
+      if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
+    } else if (value === 'loop.item' || value.startsWith('loop.item.')) {
+      flags.readsLoopItem = true;
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      collectValueDependencies(entry, stepRefs, flags, depth + 1);
+    }
+    return;
+  }
+  if (!object(value)) return;
+  if (Object.hasOwn(value, '$expr') && typeof value.$expr === 'string') {
+    collectExprDependencies(value.$expr, stepRefs, flags);
+    return;
+  }
+  if (typeof value.op === 'string') {
+    if (typeof value.path === 'string') {
+      if (value.path.startsWith('steps.')) {
+        const stepId = value.path.split('.')[1];
+        if (stepId && !SIMULATION_FORBIDDEN_KEYS.has(stepId)) stepRefs.add(stepId);
+      } else if (value.path === 'loop.item' || value.path.startsWith('loop.item.')) {
+        flags.readsLoopItem = true;
+      }
+    }
+    if (Array.isArray(value.children)) collectValueDependencies(value.children, stepRefs, flags, depth + 1);
+    if (value.child !== undefined) collectValueDependencies(value.child, stepRefs, flags, depth + 1);
+    if (value.where !== undefined) collectValueDependencies(value.where, stepRefs, flags, depth + 1);
+    return;
+  }
+  for (const child of Object.values(value)) {
+    collectValueDependencies(child, stepRefs, flags, depth + 1);
+  }
+}
+
+interface SimulationGraphIndex {
+  readonly nodesById: Map<string, ObjectValue>;
+  readonly incomingByNodeId: Map<string, Set<string>>;
+  readonly parentLoopByNodeId: Map<string, string>;
+}
+
+function buildSimulationGraphIndex(definition: unknown): SimulationGraphIndex {
+  const nodesById = new Map<string, ObjectValue>();
+  const incomingByNodeId = new Map<string, Set<string>>();
+  const parentLoopByNodeId = new Map<string, string>();
+  const addIncoming = (from: string, to: string) => {
+    let set = incomingByNodeId.get(to);
+    if (!set) {
+      set = new Set();
+      incomingByNodeId.set(to, set);
+    }
+    set.add(from);
+  };
+  const visitScope = (nodesRaw: unknown, edgesRaw: unknown, parentLoopId: string | undefined, depth: number): void => {
+    if (depth > 16 || !Array.isArray(nodesRaw)) return;
+    const scopeNodes: ObjectValue[] = [];
+    for (const raw of nodesRaw) {
+      if (!object(raw) || typeof raw.id !== 'string' || !raw.id) continue;
+      scopeNodes.push(raw);
+      nodesById.set(raw.id, raw);
+      if (parentLoopId !== undefined) parentLoopByNodeId.set(raw.id, parentLoopId);
+    }
+    const scopeEdges: Array<{ from: string; to: string; port: string }> = [];
+    if (Array.isArray(edgesRaw)) {
+      for (const rawEdge of edgesRaw) {
+        if (!object(rawEdge) || typeof rawEdge.from !== 'string' || typeof rawEdge.to !== 'string') continue;
+        const port = typeof rawEdge.port === 'string' ? rawEdge.port : 'out';
+        scopeEdges.push({ from: rawEdge.from, to: rawEdge.to, port });
+        addIncoming(rawEdge.from, rawEdge.to);
+      }
+    }
+    for (const node of scopeNodes) {
+      if (node.type !== 'for_each') continue;
+      const loopId = node.id as string;
+      if (Array.isArray(node.body)) {
+        const linearEdges = node.body
+          .slice(1)
+          .map((child, idx) => {
+            const prev = (node.body as unknown[])[idx];
+            return object(prev) && typeof prev.id === 'string' && object(child) && typeof child.id === 'string'
+              ? { from: prev.id, to: child.id, port: 'out' }
+              : null;
+          })
+          .filter((e): e is { from: string; to: string; port: string } => e !== null);
+        visitScope(node.body, linearEdges, loopId, depth + 1);
+      } else if (object(node.body) && Array.isArray(node.body.nodes)) {
+        visitScope(node.body.nodes, node.body.edges, loopId, depth + 1);
+      } else {
+        const bodyStarts = scopeEdges
+          .filter(e => e.from === loopId && (e.port === 'item' || e.port === 'body'))
+          .map(e => e.to);
+        const reachable = new Set<string>(bodyStarts);
+        const queue = [...bodyStarts];
+        while (queue.length > 0) {
+          const curr = queue.shift()!;
+          for (const e of scopeEdges) {
+            if (e.from === curr && e.to !== loopId && !reachable.has(e.to)) {
+              reachable.add(e.to);
+              queue.push(e.to);
+            }
+          }
+        }
+        for (const bodyNodeId of reachable) {
+          parentLoopByNodeId.set(bodyNodeId, loopId);
+        }
+      }
+    }
+  };
+  if (object(definition)) {
+    visitScope(definition.nodes, definition.edges, undefined, 0);
+  }
+  return { nodesById, incomingByNodeId, parentLoopByNodeId };
+}
+
+function collectNodeDependencies(
+  nodeDef: ObjectValue,
+  graph: SimulationGraphIndex,
+): { readonly stepRefs: Set<string>; readonly readsLoopItem: boolean } {
+  const stepRefs = new Set<string>();
+  const flags = { readsLoopItem: false };
+  const type = typeof nodeDef.type === 'string' ? nodeDef.type : '';
+  if (type === 'branch') {
+    collectValueDependencies(nodeDef.condition, stepRefs, flags);
+  } else if (type === 'switch') {
+    if (Array.isArray(nodeDef.cases)) {
+      for (const entry of nodeDef.cases) {
+        if (!object(entry)) continue;
+        if (entry.condition !== undefined) collectValueDependencies(entry.condition, stepRefs, flags);
+        if (entry.when !== undefined) collectValueDependencies(entry.when, stepRefs, flags);
+      }
+    }
+  } else if (type === 'merge') {
+    const incoming = graph.incomingByNodeId.get(String(nodeDef.id ?? ''));
+    if (incoming) {
+      for (const pred of incoming) stepRefs.add(pred);
+    }
+  } else {
+    for (const [key, val] of Object.entries(nodeDef)) {
+      if (SIMULATION_NODE_METADATA_KEYS.has(key)) continue;
+      collectValueDependencies(val, stepRefs, flags);
+    }
+  }
+  return { stepRefs, readsLoopItem: flags.readsLoopItem };
+}
+
+function deriveInconclusiveSteps(
+  definition: unknown,
+  enrichedItems: readonly unknown[],
+): string[] {
+  const inconclusive: string[] = [];
+  const seenInconclusive = new Set<string>();
+  const markInconclusive = (nodeId: string) => {
+    if (!seenInconclusive.has(nodeId)) {
+      seenInconclusive.add(nodeId);
+      inconclusive.push(nodeId);
+    }
+  };
+
+  const hasDefinition = object(definition) && Array.isArray(definition.nodes);
+  const graph = hasDefinition ? buildSimulationGraphIndex(definition) : null;
+  const taintedStepIds = new Set<string>();
+
+  const isEnclosingLoopTainted = (nodeId: string): boolean => {
+    if (!graph) return false;
+    let cursor = graph.parentLoopByNodeId.get(nodeId);
+    const visited = new Set<string>();
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      if (taintedStepIds.has(cursor)) return true;
+      const loopNode = graph.nodesById.get(cursor);
+      if (loopNode) {
+        const loopDeps = collectNodeDependencies(loopNode, graph);
+        for (const ref of loopDeps.stepRefs) {
+          if (taintedStepIds.has(ref)) return true;
+        }
+      }
+      cursor = graph.parentLoopByNodeId.get(cursor);
+    }
+    return false;
+  };
+
+  for (const rawItem of enrichedItems) {
+    if (!object(rawItem) || typeof rawItem.nodeId !== 'string' || !rawItem.nodeId) continue;
+    const nodeId = rawItem.nodeId;
+    if (rawItem.inconclusive === true) {
+      markInconclusive(nodeId);
+    }
+    const kind = rawItem.execution_kind;
+    if (kind === 'pinned') {
+      taintedStepIds.delete(nodeId);
+      continue;
+    }
+    if (kind === 'simulated' || kind === 'suppressed') {
+      taintedStepIds.add(nodeId);
+      continue;
+    }
+    if (kind === 'skipped') {
+      if (object(rawItem.output) && rawItem.output.dryRun === true) {
+        taintedStepIds.add(nodeId);
+      }
+      continue;
+    }
+    if (kind !== 'executed' || !graph) continue;
+    const nodeDef = graph.nodesById.get(nodeId);
+    if (!nodeDef) continue;
+    const deps = collectNodeDependencies(nodeDef, graph);
+    let dependsOnSynthetic = false;
+    for (const refId of deps.stepRefs) {
+      if (taintedStepIds.has(refId)) {
+        dependsOnSynthetic = true;
+        break;
+      }
+    }
+    if (!dependsOnSynthetic && deps.readsLoopItem && isEnclosingLoopTainted(nodeId)) {
+      dependsOnSynthetic = true;
+    }
+    if (dependsOnSynthetic) {
+      if (rawItem.type === 'branch' || rawItem.type === 'switch') {
+        markInconclusive(nodeId);
+      } else {
+        taintedStepIds.add(nodeId);
+      }
+    }
+  }
+
+  return inconclusive;
+}
+
+export function classifySimulationStepExecutionKind(entry: object): SimulationExecutionKind {
+  const step = entry as ObjectValue;
+  if (isSimulationExecutionKind(step.executionKind)) return step.executionKind;
+  if (isSimulationExecutionKind(step.execution_kind)) return step.execution_kind;
+  if (step.usedPinData === true) return 'pinned';
+  const out = object(step.output) ? step.output : null;
+  const matchesEntryNodeId = (candidate: ObjectValue): boolean =>
+    candidate.nodeId === undefined || candidate.nodeId === step.nodeId;
+  if (
+    step.status === 'skipped' ||
+    step.skipped === true ||
+    (out !== null &&
+      out.dryRun === true &&
+      out.skipped === true &&
+      out.runMode === 'draft' &&
+      matchesEntryNodeId(out))
+  ) {
+    return 'skipped';
+  }
+  if (step.status === 'failed') return 'executed';
+  if (
+    step.skippedWrite === true ||
+    (out !== null && out.dryRun === true && out.skippedWrite === true && matchesEntryNodeId(out))
+  ) {
+    return 'suppressed';
+  }
+  if (step.paused === true) return 'simulated';
+  if (step.type === 'file_transform') return 'simulated';
+  if (
+    out !== null &&
+    ((typeof step.type === 'string' &&
+      SYNTHETIC_SIMULATED_NODE_TYPES.has(step.type) &&
+      (out.dryRun === true || out.simulated === true)) ||
+      (out.dryRun === true && out.simulated === true && matchesEntryNodeId(out)))
+  ) {
+    return 'simulated';
+  }
+  return 'executed';
+}
+
+function enrichSimulationTraceItems(items: readonly unknown[]): unknown[] {
+  return items.map(entry => {
+    if (!object(entry)) return entry;
+    const execution_kind = classifySimulationStepExecutionKind(entry);
+    return { ...entry, execution_kind };
+  });
+}
+
+function resolveSimulationProvenanceSummary(
+  result: ObjectValue,
+  enrichedItems: readonly unknown[],
+  definition?: unknown,
+): SimulationProvenanceSummary {
+  const executedExternalWrites = isNonNegativeSafeInt(result.executedExternalWrites)
+    ? result.executedExternalWrites
+    : isNonNegativeSafeInt(result.executed_external_writes)
+      ? result.executed_external_writes
+      : 0;
+  const rawSummary = object(result.provenanceSummary)
+    ? result.provenanceSummary
+    : object(result.provenance_summary)
+      ? result.provenance_summary
+      : null;
+  const explicitInconclusive =
+    (rawSummary !== null ? extractStringArray(rawSummary.inconclusive) : null) ??
+    extractStringArray(result.inconclusive);
+  const inconclusive = explicitInconclusive ?? deriveInconclusiveSteps(definition, enrichedItems);
+  if (
+    rawSummary !== null &&
+    isNonNegativeSafeInt(rawSummary.executed) &&
+    isNonNegativeSafeInt(rawSummary.simulated) &&
+    isNonNegativeSafeInt(rawSummary.pinned) &&
+    isNonNegativeSafeInt(rawSummary.suppressed) &&
+    isNonNegativeSafeInt(rawSummary.skipped)
+  ) {
+    const summaryWrites = isNonNegativeSafeInt(rawSummary.executedExternalWrites)
+      ? rawSummary.executedExternalWrites
+      : isNonNegativeSafeInt(rawSummary.executed_external_writes)
+        ? rawSummary.executed_external_writes
+        : executedExternalWrites;
+    return {
+      executed: rawSummary.executed,
+      simulated: rawSummary.simulated,
+      pinned: rawSummary.pinned,
+      suppressed: rawSummary.suppressed,
+      skipped: rawSummary.skipped,
+      executed_external_writes: summaryWrites,
+      inconclusive,
+    };
+  }
+  const counts: Record<SimulationExecutionKind, number> = {
+    executed: 0,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 0,
+    skipped: 0,
+  };
+  for (const item of enrichedItems) {
+    if (object(item) && isSimulationExecutionKind(item.execution_kind)) {
+      counts[item.execution_kind] += 1;
+    }
+  }
+  return {
+    ...counts,
+    executed_external_writes: executedExternalWrites,
+    inconclusive,
+  };
+}
+
+export function enrichSimulationResponse<T extends object>(
+  result: T,
+  definition?: unknown,
+): EnrichedSimulationResponse<T> {
+  const raw = result as ObjectValue;
+  const enrichedSteps = Array.isArray(raw.steps)
+    ? enrichSimulationTraceItems(raw.steps)
+    : undefined;
+  const enrichedTrace = Array.isArray(raw.trace)
+    ? enrichSimulationTraceItems(raw.trace)
+    : undefined;
+  const summarySource =
+    enrichedSteps && (enrichedSteps.length > 0 || !enrichedTrace)
+      ? enrichedSteps
+      : (enrichedTrace ?? []);
+  const provenance_summary = resolveSimulationProvenanceSummary(raw, summarySource, definition);
+  return {
+    ...result,
+    ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
+    ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
+    provenance_summary,
+  } as EnrichedSimulationResponse<T>;
+}
+
+type SimulateFlowOptionsWithCodeEvaluator = NonNullable<Parameters<typeof simulateFlowDryRun>[1]> & {
+  readonly codeEvaluator?: SimulationCodeEvaluator;
+};
+
+type SimulatedFlowStep = Awaited<ReturnType<typeof simulateFlowDryRun>>['steps'][number];
+
+function assertSafeCanonicalSimulationValue(value: unknown, depth = 0): void {
+  if (depth > 64) throw new Error('CODE_INVALID_OUTPUT');
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER || Object.is(value, -0)) {
+      throw new Error('CODE_INVALID_OUTPUT');
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) assertSafeCanonicalSimulationValue(item, depth + 1);
+    return;
+  }
+  if (object(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (SIMULATION_FORBIDDEN_KEYS.has(key)) throw new Error('CODE_UNSAFE_OUTPUT_KEY');
+      assertSafeCanonicalSimulationValue(child, depth + 1);
+    }
+  }
+}
+
+function normalizeFallbackEvaluatedCodeSteps(
+  steps: readonly SimulatedFlowStep[],
+  evaluatedCodeNodeIds: ReadonlySet<string>,
+  evaluatedCodeDurations: ReadonlyMap<string, number>,
+): Array<SimulatedFlowStep & { readonly executionKind?: SimulationExecutionKind }> {
+  return steps.map(step => {
+    if (!evaluatedCodeNodeIds.has(step.nodeId)) return step;
+    const { skippedWrite: _removedSkippedWrite, ...rest } = step;
+    return {
+      ...rest,
+      usedPinData: false,
+      executionKind: 'executed' as const,
+      ...(evaluatedCodeDurations.has(step.nodeId) ? { durationMs: evaluatedCodeDurations.get(step.nodeId) } : {}),
+    };
+  });
+}
+
+async function runSimulationWithCodeEvaluator(
+  definition: ObjectValue,
+  baseOptions: NonNullable<Parameters<typeof simulateFlowDryRun>[1]>,
+  codeEvaluator: SimulationCodeEvaluator,
+): Promise<Awaited<ReturnType<typeof simulateFlowDryRun>>> {
+  let nativeCodeEvaluatorInvoked = false;
+  const trackedCodeEvaluator: SimulationCodeEvaluator = async (node, input) => {
+    nativeCodeEvaluatorInvoked = true;
+    return codeEvaluator(node, input);
+  };
+
+  const invokeDryRun = (pinData: Record<string, unknown>) =>
+    simulateFlowDryRun(definition, {
+      ...baseOptions,
+      pinData,
+      codeEvaluator: trackedCodeEvaluator,
+    } as SimulateFlowOptionsWithCodeEvaluator);
+
+  const workingPinData: Record<string, unknown> = { ...(baseOptions.pinData ?? {}) };
+  let simulationResult = await invokeDryRun(workingPinData);
+  if (nativeCodeEvaluatorInvoked) {
+    return simulationResult;
+  }
+
+  // Fallback for base simulateFlowDryRun (before PR #90 adds native codeEvaluator hook):
+  // detect stubbed unpinned live JS code steps, evaluate them via the bounded evaluator,
+  // and replay cleanly with evaluated outputs while preserving executed provenance.
+  const graph = buildSimulationGraphIndex(definition);
+  const evaluatedCodeNodeIds = new Set<string>();
+  const evaluatedCodeDurations = new Map<string, number>();
+
+  for (let pass = 0; pass < MAX_FALLBACK_CODE_EVAL_PASSES; pass += 1) {
+    if (nativeCodeEvaluatorInvoked) break;
+    const stubIndex = simulationResult.steps.findIndex(step => {
+      if (step.type !== 'code' || step.usedPinData === true || step.status !== 'succeeded') return false;
+      if (evaluatedCodeNodeIds.has(step.nodeId) || SIMULATION_FORBIDDEN_KEYS.has(step.nodeId)) return false;
+      if (
+        !object(step.output) ||
+        step.output.dryRun !== true ||
+        step.output.skippedWrite !== true ||
+        step.output.nodeId !== step.nodeId
+      ) {
+        return false;
+      }
+      const nodeDef = graph.nodesById.get(step.nodeId);
+      if (!nodeDef || !isEvaluableSimulationCodeNode(nodeDef)) return false;
+      const occurrences = simulationResult.steps.filter(s => s.nodeId === step.nodeId).length;
+      return occurrences === 1;
+    });
+    if (stubIndex === -1) break;
+
+    const stubStep = simulationResult.steps[stubIndex]!;
+    const nodeDef = graph.nodesById.get(stubStep.nodeId)!;
+    const stubInput = object(stubStep.output) && Object.hasOwn(stubStep.output, 'args') ? stubStep.output.args : {};
+    const startedAt = Date.now();
+    try {
+      const evaluated = await codeEvaluator(nodeDef, stubInput);
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      if (scanRawSecrets(evaluated).length > 0) {
+        throw new Error('RAW_SECRET_IN_CODE_OUTPUT');
+      }
+      assertSafeCanonicalSimulationValue(evaluated);
+      canonicalizeJson(evaluated);
+      Object.defineProperty(workingPinData, stubStep.nodeId, {
+        value: evaluated,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      evaluatedCodeNodeIds.add(stubStep.nodeId);
+      evaluatedCodeDurations.set(stubStep.nodeId, durationMs);
+    } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const errorCode =
+        err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : 'CODE_EVALUATION_FAILED';
+      const priorSteps = normalizeFallbackEvaluatedCodeSteps(
+        simulationResult.steps.slice(0, stubIndex),
+        evaluatedCodeNodeIds,
+        evaluatedCodeDurations,
+      );
+      return {
+        ok: false,
+        dryRun: true,
+        executedExternalWrites: 0,
+        executedReadOnlyHooks: simulationResult.executedReadOnlyHooks,
+        finalStatus: 'failed',
+        steps: [
+          ...priorSteps,
+          {
+            nodeId: stubStep.nodeId,
+            type: stubStep.type,
+            status: 'failed',
+            usedPinData: false,
+            durationMs,
+            error: errorCode,
+          },
+        ],
+        error: errorCode,
+      };
+    }
+
+    simulationResult = await invokeDryRun(workingPinData);
+  }
+
+  if (evaluatedCodeNodeIds.size === 0) {
+    return simulationResult;
+  }
+
+  return {
+    ...simulationResult,
+    steps: normalizeFallbackEvaluatedCodeSteps(
+      simulationResult.steps,
+      evaluatedCodeNodeIds,
+      evaluatedCodeDurations,
+    ),
+  };
+}
+
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -999,17 +1795,79 @@ function buildSyncHttpResponse(response: SyncWebhookResult): Response {
   const body = response.body === null || response.body === undefined ? null : typeof response.body === 'string' ? response.body : JSON.stringify(response.body);
   return new Response(body, { status: response.status, headers });
 }
-function normalizeStepRow(row: ObjectValue): ObjectValue {
+function isSimulatedStepOutput(value: unknown): boolean {
+  return (
+    object(value) &&
+    value.simulated === true &&
+    (value.shadow === true || value.dryRun === true)
+  );
+}
+
+function extractSimulatedStepIds(value: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!object(value) || !object(value.step_ids)) return ids;
+  for (const [stepId, flag] of Object.entries(value.step_ids)) {
+    if (flag === true) ids.add(stepId);
+  }
+  return ids;
+}
+
+async function loadSimulatedStepIdsInTx(client: PoolClient, runRecordId: string): Promise<Set<string>> {
+  const row = await client.query<{ value_json: unknown }>(
+    'SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2',
+    [SIMULATED_STEPS_NAMESPACE, runRecordId],
+  );
+  return extractSimulatedStepIds(row.rows[0]?.value_json);
+}
+
+async function persistSimulatedStepIdsInTx(
+  client: PoolClient,
+  orgId: string,
+  runRecordId: string,
+  stepIds: readonly string[],
+): Promise<void> {
+  const unique = [...new Set(stepIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (unique.length === 0) return;
+  const patch: Record<string, true> = {};
+  for (const id of unique) patch[id] = true;
+  await client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     VALUES ($1,$2,$3,jsonb_build_object('step_ids', $4::jsonb),NULL)
+     ON CONFLICT (org_id,namespace,key) DO UPDATE
+       SET value_json = jsonb_build_object(
+             'step_ids',
+             COALESCE(fl_state_kv.value_json->'step_ids', '{}'::jsonb) || (EXCLUDED.value_json->'step_ids')
+           ),
+           updated_at = now()`,
+    [orgId, SIMULATED_STEPS_NAMESPACE, runRecordId, JSON.stringify(patch)],
+  );
+}
+
+function normalizeStepRow(row: ObjectValue, simulatedOverride?: boolean): ObjectValue {
   let clean = row;
-  if (Object.hasOwn(clean, 'is_new') || Object.hasOwn(clean, 'prev_status')) {
-    const { is_new: _ignoredNew, prev_status: _ignoredPrev, ...rest } = clean;
+  if (
+    Object.hasOwn(clean, 'is_new') ||
+    Object.hasOwn(clean, 'prev_status') ||
+    Object.hasOwn(clean, 'output_simulated')
+  ) {
+    const {
+      is_new: _ignoredNew,
+      prev_status: _ignoredPrev,
+      output_simulated: _ignoredOutSim,
+      ...rest
+    } = clean;
     clean = rest;
   }
+  const simulated =
+    simulatedOverride === true ||
+    row.simulated === true ||
+    row.output_simulated === true ||
+    isSimulatedStepOutput(clean.output_json);
   if (typeof clean.duration_ms === 'string' && /^-?\d+$/.test(clean.duration_ms)) {
     const parsed = Number(clean.duration_ms);
-    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed };
+    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed, simulated };
   }
-  return clean;
+  return { ...clean, simulated };
 }
 function isPinCleared(value: unknown): boolean {
   return object(value) && value[PIN_CLEARED_MARKER] === true && Object.keys(value).length === 1;
@@ -2093,7 +2951,7 @@ async function lookupRunSummary(client: PoolClient, id: string, abortSignal?: Ab
 }
 
 function sanitizeSseRun(row: ObjectValue): ObjectValue {
-  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary', 'is_embedded_child'] as const;
+  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary', 'is_embedded_child', 'has_simulated_steps'] as const;
   const out: ObjectValue = {};
   for (const key of keys) {
     if (Object.hasOwn(row, key) && row[key] !== undefined) {
@@ -2174,6 +3032,37 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     max_concurrent_runs: Math.min(DEFAULT_ORG_QUOTA.max_concurrent_runs, effectiveQuotaCeiling.max_concurrent_runs),
   };
   const app = new Hono<{ Variables: Variables }>();
+  const warn = deps.logWarn ?? ((entry: Record<string, unknown>) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
+  app.onError((err, c) => {
+    warn({
+      level: 'error',
+      component: 'flows_api',
+      method: c.req.method,
+      path: c.req.path,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return c.json({ ok: false, error: 'internal_error' }, 500, { 'Referrer-Policy': 'no-referrer' });
+  });
+  const internalAuthSecrets = [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])];
+  const verifyAnyInternalSignature = (
+    method: string,
+    path: string,
+    rawBody: Buffer,
+    signatureHeader: string | null | undefined,
+  ): boolean =>
+    internalAuthSecrets.some(secret =>
+      verifyInternalSignature(method, path, rawBody, signatureHeader, secret, { nowSec: deps.nowSec?.() }),
+    );
+  const verifyAnyInternalOrgSignature = (
+    method: string,
+    path: string,
+    rawBody: Buffer,
+    signatureHeader: string | null | undefined,
+    orgId: string,
+  ): boolean =>
+    internalAuthSecrets.some(secret =>
+      verifyInternalOrgSignature(method, path, rawBody, signatureHeader, secret, orgId, { nowSec: deps.nowSec?.() }),
+    );
   const defaultCopilotLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
   const defaultConnectDiscoveryUiLimiter = new TenantRateLimiter({ capacity: 30, refillPerSec: 0.5 });
   const defaultConnectDiscoveryValLimiter = new TenantRateLimiter({ capacity: 60, refillPerSec: 2 });
@@ -2189,25 +3078,29 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (next <= 0) counts.delete(key);
     else counts.set(key, next);
   };
-  const rateLimit = (routeClass: 'connections' | 'trigger' | 'webhook' | 'form' | 'chat' | 'human_input' | 'preauth' | 'ledger' | 'mcp' | 'stream' | 'copilot' | 'connect_discovery_ui' | 'connect_discovery_val' | 'blobs' | 'test_step' | 'recipes' | 'read', key: string): Response | null => {
+  const rateLimit = (routeClass: RateLimitClass, key: string): Response | null => {
     const limiter =
-      routeClass === 'preauth'
-        ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
-        : routeClass === 'trigger' || routeClass === 'recipes' || routeClass === 'read'
-          ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
-          : deps.ingressRateLimiter ??
-          (routeClass === 'copilot'
-            ? defaultCopilotLimiter
-            : routeClass === 'connect_discovery_ui'
-              ? defaultConnectDiscoveryUiLimiter
-              : routeClass === 'connect_discovery_val'
-                ? defaultConnectDiscoveryValLimiter
-                : routeClass === 'stream'
-                  ? defaultStreamLimiter
-                  : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
-                    ? defaultPublicIngressLimiter
-                    : undefined);
-    const decision = limiter?.consume(`${routeClass}:${key}`);
+      routeClass === 'webhook_preauth'
+        ? (deps.rateLimiters?.webhook_preauth ?? deps.rateLimiters?.preauth ?? defaultPreAuthLimiter)
+        : deps.rateLimiters?.[routeClass] ??
+          (routeClass === 'preauth'
+            ? (deps.ingressRateLimiter ?? defaultPreAuthLimiter)
+            : routeClass === 'trigger' || routeClass === 'recipes' || routeClass === 'read'
+              ? (deps.controlPlaneRateLimiter ?? defaultControlPlaneLimiter)
+              : deps.ingressRateLimiter ??
+                (routeClass === 'copilot'
+                  ? defaultCopilotLimiter
+                  : routeClass === 'connect_discovery_ui'
+                    ? defaultConnectDiscoveryUiLimiter
+                    : routeClass === 'connect_discovery_val'
+                      ? defaultConnectDiscoveryValLimiter
+                      : routeClass === 'stream'
+                        ? defaultStreamLimiter
+                        : routeClass === 'form' || routeClass === 'chat' || routeClass === 'human_input'
+                          ? defaultPublicIngressLimiter
+                          : undefined));
+    const bucketKey = routeClass === 'webhook_preauth' ? `preauth:webhook:${key}` : `${routeClass}:${key}`;
+    const decision = limiter?.consume(bucketKey);
     return decision && !decision.allowed
       ? new Response(JSON.stringify({ ok: false, error: 'rate_limited', retry_after_sec: decision.retryAfterSec }), {
           status: 429,
@@ -2565,8 +3458,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         readonly truncated: boolean;
         readonly skippedCount: number;
         readonly fingerprint: string;
+        readonly demoMode?: boolean;
+        readonly runtimeMode?: 'demo' | 'live' | string;
       }
-    | { readonly liveAvailable: false; readonly reason?: string; readonly fingerprint?: string };
+    | {
+        readonly liveAvailable: false;
+        readonly reason?: string;
+        readonly fingerprint?: string;
+        readonly demoMode?: boolean;
+        readonly runtimeMode?: 'demo' | 'live' | string;
+      };
   type LiveDiscoveryResult = {
     readonly snapshot: LiveDiscoverySnapshot;
     readonly gen: number;
@@ -2745,10 +3646,32 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     liveToolSchemaCache.set(key, entry);
     return entry;
   };
+  const resolveDiscoveryRuntimeMode = (
+    discovery: Pick<ConnectToolsDiscoveryResult, 'liveAvailable' | 'demoMode' | 'runtimeMode'>,
+  ): DiscoveryRuntimeModeMetadata => {
+    const fromBridge = extractDiscoveryRuntimeMode(discovery as unknown as Record<string, unknown>);
+    if (fromBridge.demoMode !== undefined || fromBridge.runtimeMode !== undefined) {
+      return fromBridge;
+    }
+    if (
+      discovery.liveAvailable &&
+      (process.env.COMMERCE_MCP_DEMO_MODE?.trim() === '1' ||
+        process.env.COMMERCE_MCP_MODE?.trim().toLowerCase() === 'demo')
+    ) {
+      return { demoMode: true, runtimeMode: 'demo' };
+    }
+    return {};
+  };
   const cacheLiveDiscovery = (
     orgId: string,
     profile: string,
-    discovery: { readonly tools: readonly DiscoveredConnectTool[]; readonly truncated: boolean; readonly skippedCount: number },
+    discovery: {
+      readonly tools: readonly DiscoveredConnectTool[];
+      readonly truncated: boolean;
+      readonly skippedCount: number;
+      readonly demoMode?: boolean;
+      readonly runtimeMode?: 'demo' | 'live' | string;
+    },
     seq: number,
   ): LiveDiscoveryResult => {
     const key = `${orgId}\0${profile}`;
@@ -2759,6 +3682,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         liveAvailable: true,
         truncated: discovery.truncated,
         skippedCount: totalSkipped,
+        ...(discovery.demoMode !== undefined ? { demoMode: discovery.demoMode } : {}),
+        ...(discovery.runtimeMode !== undefined ? { runtimeMode: discovery.runtimeMode } : {}),
         tools: [...overlaid.schemas.entries()]
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([name, desc]) => [name, desc.schemaHash, desc.readOnly, desc.idempotent, desc.nonIdempotent]),
@@ -2771,6 +3696,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       truncated: discovery.truncated,
       skippedCount: totalSkipped,
       fingerprint,
+      ...(discovery.demoMode !== undefined ? { demoMode: discovery.demoMode } : {}),
+      ...(discovery.runtimeMode !== undefined ? { runtimeMode: discovery.runtimeMode } : {}),
     };
     const existing = liveToolSchemaCache.get(key);
     const now = currentTimeMs();
@@ -2797,12 +3724,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     profile: string,
     seq: number,
     reason?: string,
+    mode?: DiscoveryRuntimeModeMetadata,
   ): LiveDiscoveryResult => {
     const key = `${orgId}\0${profile}`;
     recordCompletedDiscoveryGen(key, seq);
     return setLiveToolCacheEntry(
       key,
-      { liveAvailable: false, ...(reason ? { reason } : {}) },
+      {
+        liveAvailable: false,
+        ...(reason ? { reason } : {}),
+        ...(mode?.demoMode !== undefined ? { demoMode: mode.demoMode } : {}),
+        ...(mode?.runtimeMode !== undefined ? { runtimeMode: mode.runtimeMode } : {}),
+      },
       NEGATIVE_LIVE_TOOL_SCHEMA_TTL_MS,
       seq,
     );
@@ -2823,10 +3756,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               expiresAtMs: 0,
             };
           }
+          const runtimeModeMeta = resolveDiscoveryRuntimeMode(discovery);
           if (!discovery.liveAvailable) {
-            return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason);
+            return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason, runtimeModeMeta);
           }
-          return cacheLiveDiscovery(orgId, profile, discovery, seq);
+          return cacheLiveDiscovery(
+            orgId,
+            profile,
+            {
+              tools: discovery.tools,
+              truncated: discovery.truncated,
+              skippedCount: discovery.skippedCount,
+              ...(runtimeModeMeta.demoMode !== undefined ? { demoMode: runtimeModeMeta.demoMode } : {}),
+              ...(runtimeModeMeta.runtimeMode !== undefined ? { runtimeMode: runtimeModeMeta.runtimeMode } : {}),
+            },
+            seq,
+          );
         } catch (err) {
           if (err instanceof DiscoveryBusyError) throw err;
           const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;
@@ -3428,7 +4373,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }),
   );
   const forwardedClientSecrets = (deps.forwardedClientSecrets ?? []).filter(secret => secret.length > 0);
-  const warn = deps.logWarn ?? ((entry: Record<string, unknown>) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
   let lastWarnedForwardedUnconfiguredSec = Number.NEGATIVE_INFINITY;
   let lastWarnedForwardedInvalidSec = Number.NEGATIVE_INFINITY;
   const preAuthClientKey = (c: import('hono').Context<{ Variables: Variables }>) => {
@@ -3561,8 +4505,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     pool: deps.pool,
     workflowStarter: deps.workflowStarter,
     validator,
-    internalAuthSecrets: [deps.internalAuthSecret, ...(deps.previousInternalAuthSecrets ?? [])],
+    internalAuthSecrets,
     blobDir: deps.blobDir?.trim() || null,
+    ...(deps.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
+    ...(deps.allowEnvVendorSecrets === true ? { allowEnvVendorSecrets: true } : {}),
     ...(deps.callbackDnsLookup ? { dnsLookup: deps.callbackDnsLookup } : {}),
     ...(deps.connectProbeFetch ? { probeFetch: deps.connectProbeFetch } : {}),
     nowSec: recipeNowSec,
@@ -3624,6 +4570,33 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     ...(deps.vendorWebhookFetch ? { fetchImpl: deps.vendorWebhookFetch } : {}),
   });
   registerWave4VendorWebhookRoutes(wave4, vendorWebhooks);
+  const standaloneShopifyRecipes = deps.standaloneShopifyRecipes ?? loadStandaloneShopifyRecipes();
+  const standaloneShopifyRecipeBySlug = new Map(standaloneShopifyRecipes.map(recipe => [recipe.slug, recipe]));
+  const standaloneShopifyRecipeSlugs = new Set(standaloneShopifyRecipeBySlug.keys());
+  const allShopifyRecipes: readonly ShopifyRecipe[] = (() => {
+    if (standaloneShopifyRecipes.length === 0) return SHOPIFY_RECIPE_CATALOG;
+    const merged: ShopifyRecipe[] = [];
+    const seen = new Set<string>();
+    const appendUnique = (list: readonly ShopifyRecipe[]) => {
+      for (const recipe of list) {
+        if (seen.has(recipe.slug)) continue;
+        seen.add(recipe.slug);
+        merged.push(recipe);
+      }
+    };
+    if (deps.standaloneMode === true) {
+      appendUnique(standaloneShopifyRecipes);
+      appendUnique(SHOPIFY_RECIPE_CATALOG);
+    } else {
+      appendUnique(SHOPIFY_RECIPE_CATALOG);
+      appendUnique(standaloneShopifyRecipes);
+    }
+    return merged;
+  })();
+  const resolveShopifyRecipe = (slug: string): ShopifyRecipe | undefined =>
+    deps.standaloneMode === true
+      ? (standaloneShopifyRecipeBySlug.get(slug) ?? getShopifyRecipe(slug))
+      : (getShopifyRecipe(slug) ?? standaloneShopifyRecipeBySlug.get(slug));
   app.get(SHOPIFY_RECIPES_PATH, async (c) => {
     const caller = await authenticateRecipeCaller(c, 'GET', new Uint8Array());
     if (caller instanceof Response) return caller;
@@ -3634,12 +4607,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
     const installed = await withOrgTx(deps.pool, caller.orgId, client => client.query<{ slug: string; status: string }>(
       'SELECT slug, status FROM fl_flows WHERE org_id = $1 AND slug = ANY($2::text[])',
-      [caller.orgId, SHOPIFY_RECIPE_CATALOG.map(recipe => recipe.slug)],
+      [caller.orgId, allShopifyRecipes.map(recipe => recipe.slug)],
     ), { readOnly: true });
     const bySlug = new Map(installed.rows.map(row => [row.slug, row]));
     // Existing drafts remain accessible during a Connect outage. New
     // recipes must be satisfiable by the selected profile, including schema pins.
-    const candidates = SHOPIFY_RECIPE_CATALOG
+    const candidates = allShopifyRecipes
       .filter(recipe => !bySlug.has(recipe.slug))
       .map(recipe => recipe.buildDefinition(profile ? { connectProfileSlug: profile } : undefined));
     const resolved = await resolveValidatorForDefinitions(caller.orgId, candidates, undefined, { forceStrict: true });
@@ -3647,7 +4620,37 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const unavailable = new Set(candidates.filter(definition =>
       !resolved.ok || !resolved.validator.validateFlow(definition).ok,
     ).map(definition => definition.slug));
-    const recipes = SHOPIFY_RECIPE_CATALOG.filter(recipe => !unavailable.has(recipe.slug)).map(recipe => {
+    const candidateProfiles = new Set<string>();
+    for (const definition of candidates) {
+      const candidateProfile = extractConnectProfileSlug(definition);
+      if (candidateProfile) candidateProfiles.add(candidateProfile);
+    }
+    if (candidateProfiles.size === 0) {
+      candidateProfiles.add(profile ?? 'store-primary');
+    }
+    const nowMs = currentTimeMs();
+    let hasStandaloneShopifyTools = false;
+    let hasEstateCommerceTools = false;
+    for (const candidateProfile of candidateProfiles) {
+      const cached = liveToolSchemaCache.get(`${caller.orgId}\0${candidateProfile}`);
+      if (!cached || cached.expiresAtMs <= nowMs || !cached.snapshot.liveAvailable) continue;
+      if (cached.snapshot.schemas.has('shopify_get_order') || cached.snapshot.schemas.has('shopify_add_order_tag')) {
+        hasStandaloneShopifyTools = true;
+      }
+      if (cached.snapshot.schemas.has('commerce_get_order') || cached.snapshot.schemas.has('commerce_add_order_tag')) {
+        hasEstateCommerceTools = true;
+      }
+    }
+    const preferStandalone =
+      standaloneShopifyRecipes.length > 0 &&
+      (deps.standaloneMode === true || (hasStandaloneShopifyTools && !hasEstateCommerceTools));
+    const orderedCatalog: readonly ShopifyRecipe[] = preferStandalone
+      ? [
+          ...standaloneShopifyRecipes,
+          ...SHOPIFY_RECIPE_CATALOG.filter(recipe => !standaloneShopifyRecipeSlugs.has(recipe.slug)),
+        ]
+      : allShopifyRecipes;
+    const recipes = orderedCatalog.filter(recipe => !unavailable.has(recipe.slug)).map(recipe => {
       const existing = bySlug.get(recipe.slug);
       return {
         slug: recipe.slug,
@@ -3671,7 +4674,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const caller = await authenticateRecipeCaller(c, 'POST', rawBody);
     if (caller instanceof Response) return caller;
     const slug = c.req.param('slug');
-    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? getShopifyRecipe(slug) : undefined;
+    const recipe = SHOPIFY_RECIPE_SLUG_RE.test(slug) ? resolveShopifyRecipe(slug) : undefined;
     if (!recipe) return c.json({ ok: false, error: 'recipe_not_found' }, 404);
     let body: unknown;
     try {
@@ -3827,7 +4830,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const identity = c.get('identity');
     const limited = rateLimit('connect_discovery_ui', identity.orgId);
     if (limited) return limited;
-    const profile = c.req.query('profile')?.trim();
+    const profileParam = c.req.query('profile')?.trim();
+    const aliasParam = c.req.query('connectProfileSlug')?.trim();
+    if (profileParam && aliasParam && profileParam !== aliasParam) {
+      return invalid('Conflicting profile and connectProfileSlug query parameters');
+    }
+    const profile = profileParam || aliasParam;
     if (!profile || !/^[a-z][a-z0-9_-]{1,62}$/.test(profile)) {
       return invalid('Valid profile query parameter is required');
     }
@@ -3857,6 +4865,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             tools: snap.tools,
             skippedCount: snap.skippedCount,
             truncated: snap.truncated,
+            ...(snap.demoMode !== undefined ? { demoMode: snap.demoMode } : {}),
+            ...(snap.runtimeMode !== undefined ? { runtimeMode: snap.runtimeMode } : {}),
           })
         : c.json({
             ok: true,
@@ -3866,6 +4876,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             skippedCount: 0,
             truncated: false,
             ...(snap.reason ? { reason: snap.reason } : {}),
+            ...(snap.demoMode !== undefined ? { demoMode: snap.demoMode } : {}),
+            ...(snap.runtimeMode !== undefined ? { runtimeMode: snap.runtimeMode } : {}),
           });
     if (!forceRefresh) {
       const cached = liveToolSchemaCache.get(key);
@@ -4119,11 +5131,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (expired()) return null;
       const run = await lookupRunSummary(client, runIdOrRecordId, abortSignal, deadlineMs);
       if (!run.rows[0] || expired()) return null;
-      return client.query<ObjectValue>(
+      const stepsRes = await client.query<ObjectValue>(
         `WITH sized AS (
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                   CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                   CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1
          ),
@@ -4135,12 +5148,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          )
          SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                 output_bytes,
+                output_simulated,
                 CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                 CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                 ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
          FROM budgeted ORDER BY started_at,node_id,attempt`,
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
+      const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.rows[0].id));
+      return { rows: stepsRes.rows, simulatedStepIds };
     });
     if (!result || expired()) return null;
     const stepsEncoder = new TextEncoder();
@@ -4148,7 +5164,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const steps: ObjectValue[] = [];
     for (const row of result.rows) {
       const sqlTruncated = row.sql_truncated === true;
-      const clean = normalizeStepRow(row);
+      const stepId = typeof row.id === 'string' ? row.id : '';
+      const clean = normalizeStepRow(row, result.simulatedStepIds.has(stepId));
       const rawBytes = typeof clean.output_bytes === 'number'
         ? clean.output_bytes
         : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
@@ -4530,12 +5547,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')}, EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
                 (SELECT s.ledger_action_id FROM fl_run_steps s
                  WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval' AND s.ledger_action_id IS NOT NULL
-                 ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id
+                 ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id,
+                (
+                  EXISTS (
+                    SELECT 1 FROM fl_state_kv sk
+                    WHERE sk.org_id = r.org_id AND sk.namespace = $2 AND sk.key = r.id
+                      AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
+                      AND sk.value_json->'step_ids' <> '{}'::jsonb
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM fl_run_steps s
+                    WHERE s.org_id = r.org_id AND s.run_record_id = r.id
+                      AND jsonb_typeof(s.output_json) = 'object'
+                      AND s.output_json->'simulated' = 'true'::jsonb
+                      AND (s.output_json->'shadow' = 'true'::jsonb OR s.output_json->'dryRun' = 'true'::jsonb)
+                  )
+                ) AS has_simulated_steps
          FROM fl_runs r
          JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
          LEFT JOIN fl_flow_versions v ON v.org_id = r.org_id AND v.flow_id = r.flow_id AND v.id = r.flow_version_id
          WHERE r.id = ANY($1::text[])`,
-        [runs.map(run => run.id)],
+        [runs.map(run => run.id), SIMULATED_STEPS_NAMESPACE],
       ),
     );
     const facts = new Map(found.rows.map(row => [row.id, row]));
@@ -4548,6 +5580,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         trigger: triggerSummary(fact),
         awaiting_approval: waits,
         pending_action_id: waits ? fact.pending_action_id ?? null : null,
+        has_simulated_steps: fact.has_simulated_steps === true,
       };
     });
   };
@@ -5243,11 +6276,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       },
       async importN8n(orgId, args) {
         if (orgId !== identity.orgId) throw new McpControlPlaneError('forbidden', 'Forbidden');
+        const toolDescriptors = new Map<string, ToolSchemaPinDescriptor>(DEFAULT_KNOWN_TOOL_SCHEMAS);
+        const effectiveProfile =
+          args.connectProfileSlug && COPILOT_PROFILE_RE.test(args.connectProfileSlug)
+            ? args.connectProfileSlug
+            : 'default';
+        if (deps.workflowStarter.listConnectTools) {
+          const live = await getLiveToolSchemas(identity.orgId, effectiveProfile);
+          if (live.ok && live.snapshot.liveAvailable) {
+            for (const [toolName, descriptor] of live.snapshot.schemas) {
+              toolDescriptors.set(toolName, descriptor);
+            }
+          }
+        }
+        const runImportN8n: N8nWorkflowImporter = deps.n8nImporter ?? importN8nWorkflow;
         try {
-          const imported = importN8nWorkflow(args.workflow, {
+          const imported = runImportN8n(args.workflow, {
             ...(args.slug ? { slug: args.slug } : {}),
             ...(args.title ? { title: args.title } : {}),
             ...(args.connectProfileSlug ? { connectProfileSlug: args.connectProfileSlug } : {}),
+            toolDescriptors,
           });
           return { ok: imported.ok, definition: imported.definition, report: imported.report };
         } catch (cause) {
@@ -6470,9 +7518,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const row = applySyncValidationMask(rawRow, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
         const includeSteps = args.includeSteps !== false;
         const steps = includeSteps ? ((await loadBudgetedRunSteps(identity.orgId, String(row.id))) ?? []) : undefined;
+        const hasSimulatedSteps =
+          steps !== undefined
+            ? steps.some(step => step.simulated === true)
+            : (await withOrgTx(deps.pool, identity.orgId, async (client) => {
+                const simIds = await loadSimulatedStepIdsInTx(client, String(row.id));
+                if (simIds.size > 0) return true;
+                const shadowRes = await client.query<{ found: boolean }>(
+                  `SELECT EXISTS (
+                     SELECT 1 FROM fl_run_steps
+                     WHERE run_record_id=$1
+                       AND jsonb_typeof(output_json) = 'object'
+                       AND output_json->'simulated' = 'true'::jsonb
+                       AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)
+                   ) AS found`,
+                  [row.id],
+                );
+                return shadowRes.rows[0]?.found === true;
+              }, { readOnly: true }));
         return {
           ok: true,
-          run: sanitizeSseRun(row),
+          run: sanitizeSseRun({ ...row, has_simulated_steps: hasSimulatedSteps }),
           ...(includeSteps ? { steps } : {}),
         };
       },
@@ -7055,6 +8121,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
   // `last_run` counts embedded child runs, as GET /v1/runs does.
   app.get('/v1/flows', async (c) => {
+    const includeArchivedRaw = c.req.query('include_archived');
+    const includeArchived = includeArchivedRaw === 'true' || includeArchivedRaw === '1';
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) =>
       client.query<ObjectValue>(
         `SELECT f.id, f.slug, f.title, f.description, f.status, f.active_version_id, v.version_num AS active_version_num,
@@ -7075,8 +8143,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          ) l ON TRUE
          LEFT JOIN LATERAL (${waitingStepsSql('f.org_id', 'l.id')} LIMIT 1) w ON TRUE
          LEFT JOIN fl_state_kv k ON k.org_id = f.org_id AND k.namespace = $1 AND k.key = l.id
+         WHERE ($2::boolean OR f.status <> 'archived')
          ORDER BY f.slug`,
-        [SYNC_OUTPUT_VALIDATION_NAMESPACE],
+        [SYNC_OUTPUT_VALIDATION_NAMESPACE, includeArchived],
       ),
     );
     const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
@@ -7111,6 +8180,462 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return { ...row, ...(version.rows[0]?.id ? { loaded_version_id: version.rows[0].id } : {}), ...(resolved.definition ? { definition: resolved.definition } : {}), pin_data: resolved.pinData };
     });
     return result ? c.json(result) : c.json({ ok: false, error: 'not_found' }, 404);
+  });
+  app.post('/v1/flows/:slug/runs', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const text = await c.req.text();
+    let body: unknown;
+    try {
+      body = text.trim() ? JSON.parse(text) : {};
+    } catch {
+      return invalid('Invalid JSON');
+    }
+    if (!object(body)) return invalid('Invalid run request');
+    const allowedRunKeys = new Set(['payload', 'input', 'idempotencyKey', 'idempotency_key']);
+    if (Object.keys(body).some(key => !allowedRunKeys.has(key))) return invalid('Unsupported fields in run request');
+    const secretsResponse = rawSecretFindings(body);
+    if (secretsResponse) return secretsResponse;
+    if (body.payload !== undefined && !object(body.payload)) return invalid('payload must be an object');
+    if (body.input !== undefined && !object(body.input)) return invalid('input must be an object');
+    if (body.payload !== undefined && body.input !== undefined && canonicalizeJson(body.payload) !== canonicalizeJson(body.input)) {
+      return invalid('Conflicting payload and input fields');
+    }
+    const rawKey = body.idempotencyKey ?? body.idempotency_key;
+    if (
+      body.idempotencyKey !== undefined &&
+      body.idempotency_key !== undefined &&
+      body.idempotencyKey !== body.idempotency_key
+    ) {
+      return invalid('Conflicting idempotencyKey and idempotency_key fields');
+    }
+    if (rawKey !== undefined && (typeof rawKey !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawKey))) {
+      return invalid('Invalid idempotencyKey');
+    }
+    const payload: ObjectValue = (body.payload as ObjectValue | undefined) ?? (body.input as ObjectValue | undefined) ?? {};
+    const inspected = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      const row = await client.query<{ id: string; status: string; active_version_id: string | null; definition_json: ObjectValue | null }>(
+        `SELECT f.id, f.status, f.active_version_id, v.definition_json
+         FROM fl_flows f
+         LEFT JOIN fl_flow_versions v ON v.org_id=f.org_id AND v.flow_id=f.id AND v.id=f.active_version_id
+         WHERE f.slug=$1`,
+        [slug],
+      );
+      return row.rows[0] ?? null;
+    }, { readOnly: true });
+    if (!inspected) return c.json({ ok: false, error: 'not_found' }, 404);
+    if (inspected.status !== 'active' || !inspected.active_version_id || !inspected.definition_json) {
+      return c.json({ ok: false, error: 'flow_not_active' }, 409);
+    }
+    const trigger = object(inspected.definition_json.trigger) ? inspected.definition_json.trigger : null;
+    const triggerType = trigger && typeof trigger.type === 'string' ? trigger.type : 'unknown';
+    if (triggerType !== 'manual') {
+      return c.json({ ok: false, error: 'trigger_not_manual', trigger_type: triggerType }, 422);
+    }
+    const keySuffix = typeof rawKey === 'string' ? rawKey : randomUUID();
+    const workflowId = `${identity.orgId}:${slug}:manual:${keySuffix}`;
+    const triggerEventId = `manual:${keySuffix}`;
+    const event: ObjectValue = {
+      ...payload,
+      trigger: 'manual',
+      actor: { subject: identity.actorId, orgRole: identity.orgRole ?? 'unknown' },
+    };
+    const outcome = await wave4.startFlowRun({
+      orgId: identity.orgId,
+      flowSlug: slug,
+      workflowId,
+      triggerEventId,
+      event,
+      expectedTriggerKind: 'manual',
+    });
+    if (outcome.kind === 'quota_exceeded') return quotaExceededResponse(outcome.error);
+    if (outcome.kind === 'inactive') return c.json({ ok: false, error: 'flow_not_active' }, 409);
+    if (outcome.kind === 'reentry_blocked') {
+      return c.json({ ok: false, error: 'reentry_blocked', entity_key: outcome.entityKey }, 409);
+    }
+    if (outcome.kind === 'filtered') return c.json({ ok: true, filtered: true }, 202);
+    if (outcome.kind === 'start_failed') {
+      return c.json({ ok: false, error: 'workflow_start_failed', detail: outcome.error }, 503);
+    }
+    if (outcome.kind === 'start_uncertain') {
+      return c.json({ ok: false, error: 'workflow_start_uncertain', workflow_id: outcome.workflowId, run_record_id: outcome.runRecordId }, 504);
+    }
+    if (outcome.kind === 'duplicate') {
+      const existing = await withOrgTx(
+        deps.pool,
+        identity.orgId,
+        client => client.query<{ id: string; run_id: string; status: string }>('SELECT id, run_id, status FROM fl_runs WHERE workflow_id=$1', [outcome.workflowId]),
+        { readOnly: true },
+      );
+      const row = existing.rows[0];
+      return c.json(
+        {
+          ok: true,
+          deduplicated: true,
+          id: row?.id ?? null,
+          run_record_id: row?.id ?? null,
+          run_id: row?.run_id ?? null,
+          workflow_id: outcome.workflowId,
+          flow_slug: slug,
+          status: row?.status ?? 'running',
+        },
+        200,
+      );
+    }
+    if (outcome.kind !== 'started') {
+      return c.json({ ok: false, error: 'workflow_start_failed' }, 503);
+    }
+    await withOrgTx(deps.pool, identity.orgId, client =>
+      recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: 'flow.run_started',
+        resourceType: 'run',
+        resourceId: outcome.runRecordId,
+        summary: `Started manual run for flow ${slug}`,
+        metadata: { flow_slug: slug, workflow_id: outcome.workflowId, run_id: outcome.runId, trigger: 'manual' },
+      }),
+    );
+    notifyRunUpdate(identity.orgId, outcome.runRecordId, { enqueue: true });
+    return c.json(
+      {
+        ok: true,
+        id: outcome.runRecordId,
+        run_record_id: outcome.runRecordId,
+        run_id: outcome.runId,
+        workflow_id: outcome.workflowId,
+        flow_slug: slug,
+        status: 'running',
+      },
+      201,
+    );
+  });
+  app.patch('/v1/flows/:slug', async (c) => {
+    const identity = c.get('identity');
+    if (!canAuthor(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const body = await jsonBody(c.req.raw);
+    if (!object(body)) return invalid('Invalid update payload');
+    const allowedPatchKeys = new Set(['status', 'title', 'description']);
+    const keys = Object.keys(body);
+    if (keys.length === 0 || keys.some(key => !allowedPatchKeys.has(key))) {
+      return invalid('Invalid flow update fields');
+    }
+    const secretsResponse = rawSecretFindings(body);
+    if (secretsResponse) return secretsResponse;
+    const requestedStatus = body.status;
+    if (
+      requestedStatus !== undefined &&
+      requestedStatus !== 'inactive' &&
+      requestedStatus !== 'paused' &&
+      requestedStatus !== 'active' &&
+      requestedStatus !== 'archived'
+    ) {
+      return c.json({ ok: false, error: 'invalid_status' }, 400);
+    }
+    const normalizedStatus: 'inactive' | 'active' | 'archived' | undefined =
+      requestedStatus === 'paused' ? 'inactive' : requestedStatus;
+    if (normalizedStatus === 'archived' && !canAdminWrite(identity)) {
+      return c.json({ ok: false, error: 'forbidden' }, 403);
+    }
+    const requestedTitle = body.title;
+    if (requestedTitle !== undefined && (!nonempty(requestedTitle) || requestedTitle.length > 200)) {
+      return invalid('Invalid title');
+    }
+    const hasDescription = Object.hasOwn(body, 'description');
+    const requestedDescription = body.description;
+    if (hasDescription && requestedDescription !== null && (typeof requestedDescription !== 'string' || requestedDescription.length > 2000)) {
+      return invalid('Invalid description');
+    }
+    const outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+      const flowRes = await client.query<FlowRow>(
+        'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+        [slug],
+      );
+      const flow = flowRes.rows[0];
+      if (!flow) return { kind: 'not_found' as const };
+      const nextStatus = normalizedStatus ?? flow.status;
+      if (flow.status === 'archived' && nextStatus !== 'archived') {
+        return { kind: 'flow_archived' as const };
+      }
+      let activeVersionDefinition: ObjectValue | undefined;
+      if (normalizedStatus === 'active') {
+        if (flow.active_version_id) {
+          const versionRes = await client.query<{ definition_json: ObjectValue }>(
+            'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 AND id=$2',
+            [flow.id, flow.active_version_id],
+          );
+          activeVersionDefinition = versionRes.rows[0]?.definition_json;
+          if (activeVersionDefinition) {
+            const subflowPool = await resolveSubflowSnapshotsBatch(client, [activeVersionDefinition]);
+            const blockers = findUnresolvedMigrationBlockers(
+              activeVersionDefinition,
+              selectSubflowsForDefinition(activeVersionDefinition, subflowPool),
+            );
+            if (blockers.blockers.length > 0) {
+              return { kind: 'unresolved_migration_blockers' as const, blockers };
+            }
+          }
+        } else {
+          const draftVersionRes = await client.query<{ definition_json: ObjectValue }>(
+            'SELECT definition_json FROM fl_flow_versions WHERE flow_id=$1 ORDER BY version_num DESC LIMIT 1',
+            [flow.id],
+          );
+          const draftDefinition = draftVersionRes.rows[0]?.definition_json;
+          if (draftDefinition) {
+            const subflowPool = await resolveSubflowSnapshotsBatch(client, [draftDefinition]);
+            const blockers = findUnresolvedMigrationBlockers(
+              draftDefinition,
+              selectSubflowsForDefinition(draftDefinition, subflowPool),
+            );
+            if (blockers.blockers.length > 0) {
+              return { kind: 'unresolved_migration_blockers' as const, blockers };
+            }
+          }
+          return { kind: 'no_published_version' as const };
+        }
+      }
+      const nextTitle = typeof requestedTitle === 'string' ? requestedTitle.trim() : flow.title;
+      const nextDescription = hasDescription ? (requestedDescription as string | null) : flow.description;
+      await client.query(
+        `UPDATE fl_flows
+         SET status=$2, title=$3, description=$4,
+             error_flow_id = CASE WHEN $2='archived' THEN NULL ELSE error_flow_id END,
+             updated_at=now()
+         WHERE id=$1`,
+        [flow.id, nextStatus, nextTitle, nextDescription],
+      );
+      let targetScheduleIds: string[] = [];
+      if (normalizedStatus === 'inactive' || normalizedStatus === 'archived') {
+        const activeSchedules = await client.query<{ schedule_id: string }>(
+          'SELECT DISTINCT schedule_id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND schedule_id IS NOT NULL AND enabled=TRUE',
+          [flow.id],
+        );
+        const scheduleOps: ScheduleSyncPlan = {
+          toSync: [],
+          toDelete: activeSchedules.rows.map(row => ({ scheduleId: row.schedule_id, ownerFlowId: flow.id })),
+        };
+        if (normalizedStatus === 'inactive') {
+          await client.query(
+            'UPDATE fl_trigger_subscriptions SET enabled=FALSE, updated_at=now() WHERE flow_id=$1 AND enabled=TRUE',
+            [flow.id],
+          );
+        } else {
+          await client.query(
+            'UPDATE fl_trigger_subscriptions SET enabled=FALSE, subscription_token_hash=NULL, updated_at=now() WHERE flow_id=$1 AND (enabled=TRUE OR subscription_token_hash IS NOT NULL)',
+            [flow.id],
+          );
+          await client.query('DELETE FROM fl_pinned_data WHERE flow_id=$1', [flow.id]);
+          await client.query('UPDATE fl_flows SET error_flow_id=NULL, updated_at=now() WHERE error_flow_id=$1', [flow.id]);
+        }
+        await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+        const explicitScheduleIds = new Set(scheduleOps.toDelete.map(del => del.scheduleId));
+        targetScheduleIds = [
+          ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+        ];
+      } else if (normalizedStatus === 'active' && flow.active_version_id) {
+        const definition = activeVersionDefinition;
+        if (definition) {
+          const triggerKind = object(definition.trigger) && typeof definition.trigger.type === 'string'
+            ? definition.trigger.type
+            : null;
+          const existingEnabled = await client.query<{ id: string }>(
+            'SELECT id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND flow_version_id=$2 AND schedule_id IS NULL AND enabled=TRUE LIMIT 1',
+            [flow.id, flow.active_version_id],
+          );
+          if (existingEnabled.rows.length === 0) {
+            const disabledSub = triggerKind
+              ? await client.query<{ id: string }>(
+                  `SELECT id
+                   FROM fl_trigger_subscriptions
+                   WHERE flow_id=$1 AND flow_version_id=$2 AND trigger_kind=$3 AND schedule_id IS NULL AND enabled=FALSE
+                   ORDER BY (subscription_token_hash IS NOT NULL) DESC, updated_at DESC, id DESC
+                   LIMIT 1 FOR UPDATE`,
+                  [flow.id, flow.active_version_id, triggerKind],
+                )
+              : { rows: [] as Array<{ id: string }> };
+            if (disabledSub.rows[0]) {
+              await client.query(
+                'UPDATE fl_trigger_subscriptions SET enabled=TRUE, updated_at=now() WHERE id=$1',
+                [disabledSub.rows[0].id],
+              );
+            } else {
+              await syncSubscription(client, identity.orgId, flow.id, flow.active_version_id, definition);
+            }
+          }
+          const current = await currentResources(client);
+          const regularScheduleOps = await syncSchedules(
+            client,
+            identity.orgId,
+            (current.schedules ?? []).filter(schedule => schedule.flowSlug === flow.slug),
+            flow.id,
+            { actionVersion: effectiveScheduleActionVersion, markStrict: strictHttpActivation },
+          );
+          const pollScheduleOps = await syncPollSchedules(client, identity.orgId, flow.id, {
+            actionVersion: effectivePollActionVersion,
+            markStrict: strictHttpActivation,
+          });
+          const scheduleOps = mergeSchedulePlans(regularScheduleOps, pollScheduleOps);
+          await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+          const explicitScheduleIds = new Set([
+            ...scheduleOps.toSync.map(req => req.scheduleId),
+            ...scheduleOps.toDelete.map(del => del.scheduleId),
+          ]);
+          targetScheduleIds = [
+            ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+          ];
+        }
+      }
+      const auditAction =
+        normalizedStatus === 'inactive'
+          ? 'flow.paused'
+          : normalizedStatus === 'active'
+            ? 'flow.resumed'
+            : normalizedStatus === 'archived'
+              ? 'flow.archived'
+              : 'flow.updated';
+      await recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'editor',
+        action: auditAction,
+        resourceType: 'flow',
+        resourceId: flow.slug,
+        summary: `Updated flow ${flow.slug} (${flow.status} -> ${nextStatus})`,
+        metadata: { flow_id: flow.id, previous_status: flow.status, status: nextStatus },
+      });
+      return {
+        kind: 'ok' as const,
+        flow: {
+          id: flow.id,
+          slug: flow.slug,
+          title: nextTitle,
+          description: nextDescription,
+          status: nextStatus,
+          active_version_id: flow.active_version_id,
+        },
+        targetScheduleIds,
+      };
+    });
+    if (outcome.kind === 'not_found') return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.kind === 'flow_archived') return c.json({ ok: false, error: 'flow_archived' }, 409);
+    if (outcome.kind === 'no_published_version') return c.json({ ok: false, error: 'no_published_version' }, 409);
+    if (outcome.kind === 'unresolved_migration_blockers') {
+      return c.json(unresolvedMigrationBlockersResponse(outcome.blockers), 422);
+    }
+    if (outcome.targetScheduleIds.length > 0) {
+      await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
+    }
+    const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'editor' };
+    let vendorWebhooksOut: readonly VendorWebhookStatusView[] | undefined;
+    let vendorReconcile: string | undefined;
+    if (normalizedStatus === 'inactive' || normalizedStatus === 'archived') {
+      const cleanup = await vendorWebhooks.cleanup(identity.orgId, slug, actor).then(
+        res => (res.kind === 'in_progress' ? { webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'in_progress' } : { webhooks: res.webhooks }),
+        () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' }),
+      );
+      if (cleanup.webhooks.length > 0) vendorWebhooksOut = cleanup.webhooks;
+      if ('reconcile' in cleanup && cleanup.reconcile) vendorReconcile = cleanup.reconcile;
+    } else if (normalizedStatus === 'active') {
+      const report = await vendorWebhooks.reconcile(identity.orgId, slug, actor).then(
+        res => vendorWebhookReport(res),
+        () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' as const }),
+      );
+      if (report.webhooks.length > 0) vendorWebhooksOut = report.webhooks;
+      if (report.reconcile !== undefined) vendorReconcile = report.reconcile;
+    }
+    return c.json({
+      ok: true,
+      ...outcome.flow,
+      ...(vendorWebhooksOut !== undefined ? { vendor_webhooks: vendorWebhooksOut } : {}),
+      ...(vendorReconcile !== undefined ? { vendor_webhook_reconcile: vendorReconcile } : {}),
+    });
+  });
+  app.delete('/v1/flows/:slug', async (c) => {
+    const identity = c.get('identity');
+    if (!canAdminWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const limited = rateLimit('trigger', identity.orgId);
+    if (limited) return limited;
+    const slug = c.req.param('slug');
+    if (!slugPattern.test(slug)) return invalid('Invalid flow slug');
+    const outcome = await withOrgTx(deps.pool, identity.orgId, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('flows-config:' || $1, 0))", [identity.orgId]);
+      const flowRes = await client.query<FlowRow>(
+        'SELECT id,slug,title,description,status,active_version_id FROM fl_flows WHERE slug=$1 FOR UPDATE',
+        [slug],
+      );
+      const flow = flowRes.rows[0];
+      if (!flow) return null;
+      const activeSchedules = await client.query<{ schedule_id: string }>(
+        'SELECT DISTINCT schedule_id FROM fl_trigger_subscriptions WHERE flow_id=$1 AND schedule_id IS NOT NULL AND enabled=TRUE',
+        [flow.id],
+      );
+      const scheduleOps: ScheduleSyncPlan = {
+        toSync: [],
+        toDelete: activeSchedules.rows.map(row => ({ scheduleId: row.schedule_id, ownerFlowId: flow.id })),
+      };
+      const deletedSubs = await client.query('DELETE FROM fl_trigger_subscriptions WHERE flow_id=$1', [flow.id]);
+      await client.query('DELETE FROM fl_pinned_data WHERE flow_id=$1', [flow.id]);
+      await client.query('UPDATE fl_flows SET error_flow_id=NULL, updated_at=now() WHERE error_flow_id=$1', [flow.id]);
+      await client.query(
+        "UPDATE fl_flows SET status='archived', error_flow_id=NULL, updated_at=now() WHERE id=$1",
+        [flow.id],
+      );
+      await enqueueScheduleOutbox(client, identity.orgId, scheduleOps);
+      const explicitScheduleIds = new Set(scheduleOps.toDelete.map(del => del.scheduleId));
+      const targetScheduleIds = [
+        ...(await collectOwnedOutboxScheduleIds(client, new Set([flow.id]), new Set([flow.slug]), explicitScheduleIds)),
+      ];
+      await recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'admin',
+        action: 'flow.deleted',
+        resourceType: 'flow',
+        resourceId: flow.slug,
+        summary: `Archived and deactivated flow ${flow.slug}`,
+        metadata: {
+          flow_id: flow.id,
+          previous_status: flow.status,
+          deleted_subscriptions: deletedSubs.rowCount ?? 0,
+          removed_schedules: scheduleOps.toDelete.length,
+        },
+      });
+      return {
+        id: flow.id,
+        slug: flow.slug,
+        deletedSubscriptions: deletedSubs.rowCount ?? 0,
+        targetScheduleIds,
+      };
+    });
+    if (!outcome) return c.json({ ok: false, error: 'not_found' }, 404);
+    if (outcome.targetScheduleIds.length > 0) {
+      await drainScheduleOutbox(identity.orgId, new Set(outcome.targetScheduleIds));
+    }
+    const actor = { actorId: identity.actorId, actorRole: identity.orgRole ?? 'admin' };
+    const cleanup = await vendorWebhooks.cleanup(identity.orgId, slug, actor).then(
+      res => (res.kind === 'in_progress' ? { webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'in_progress' } : { webhooks: res.webhooks }),
+      () => ({ webhooks: [] as readonly VendorWebhookStatusView[], reconcile: 'failed' }),
+    );
+    return c.json({
+      ok: true,
+      id: outcome.id,
+      slug: outcome.slug,
+      status: 'archived',
+      deleted: true,
+      deleted_subscriptions: outcome.deletedSubscriptions,
+      ...(cleanup.webhooks.length > 0 ? { vendor_webhooks: cleanup.webhooks } : {}),
+      ...('reconcile' in cleanup && cleanup.reconcile ? { vendor_webhook_reconcile: cleanup.reconcile } : {}),
+    });
   });
   app.get('/v1/flows/:slug/observed-schemas', async (c) => {
     const slug = c.req.param('slug');
@@ -7517,7 +9042,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!resolvedSim.ok) return resolvedSim.errorResponse;
     const simSubflowCheck = validateExternalSubflows(resolvedSim.legacyPatternsValidator, simSubflows);
     if (!simSubflowCheck.ok) return c.json({ ok: false, findings: simSubflowCheck.findings }, 422);
-    return c.json(await simulateFlowDryRun(data.definition, { validator: resolvedSim.validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
+    const simulationCodeEvaluator = deps.codeEvaluator ?? createApiBoundedCodeEvaluator();
+    const simulationResult = await runSimulationWithCodeEvaluator(
+      data.definition,
+      {
+        validator: resolvedSim.validator,
+        strictKernelExpr: true,
+        pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) },
+        ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}),
+      },
+      simulationCodeEvaluator,
+    );
+    return c.json(enrichSimulationResponse(simulationResult, data.definition));
   });
   app.post('/v1/flows/:slug/test-step', async (c) => {
     const identity = c.get('identity');
@@ -8225,6 +9761,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         : {};
       if (candidate) {
         const def = candidate.definition_json;
+        const earlyBlockers = findUnresolvedMigrationBlockers(def, pubSubflows);
+        if (earlyBlockers.blockers.length > 0) {
+          return c.json(unresolvedMigrationBlockersResponse(earlyBlockers), 422);
+        }
         const earlyAccountCheck = await withOrgTx(deps.pool, identity.orgId, async (earlyClient) => {
           return findPublishAccountFindings(earlyClient, def, pubSubflows);
         });
@@ -8317,6 +9857,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         assertCapturedGenerationsCurrent(resolvedPub.capturedGenerations);
         const secrets = scanRawSecrets(version.definition_json);
         if (secrets.length) return { findings: { ok: false, findings: secrets.map((finding) => ({ ...finding, severity: 'error', rule: 'R10_NO_RAW_SECRETS' })) } };
+        const blockers = findUnresolvedMigrationBlockers(version.definition_json, pubSubflows);
+        if (blockers.blockers.length > 0) {
+          return { findings: unresolvedMigrationBlockersResponse(blockers) };
+        }
         const findings = publishValidator.validateFlow(version.definition_json);
         if (!findings.ok) return { findings };
         const accountFindings = await findPublishAccountFindings(client, version.definition_json, pubSubflows);
@@ -8610,6 +10154,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let preloadedChangedScheduleSlugs = initialPreload.changedScheduleTargetSlugs;
     let result:
       | (ReturnType<typeof planApply> & { warnings?: Array<{ rule: string; path: string; message: string }> })
+      | (UnresolvedMigrationBlockersResponse & { conflict: false; code: 'VALIDATION_ERROR' })
       | { ok: false; conflict: false; code: 'VALIDATION_ERROR'; error: string; findings: Array<{ rule: string; severity: 'error'; path: string; message: string }> }
       | { ok: false; conflict: true; code: 'CONFIG_TARGET_FLOW_CHANGED'; error: string }
       | { retryDiscovery: true }
@@ -8632,6 +10177,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       );
       const requiredBaseDefs: unknown[] = [...desiredFlows, ...explicitReferencedDefs];
       const requiredSubflows = await loadExternalSubflowsForDefinitions(identity.orgId, requiredBaseDefs);
+      const desiredBlockers = findUnresolvedMigrationBlockersInConfigFlows(
+        desiredFlows,
+        flow => selectSubflowsForDefinition(flow, requiredSubflows),
+      );
+      if (desiredBlockers.blockers.length > 0) {
+        return c.json(
+          {
+            ...unresolvedMigrationBlockersResponse(desiredBlockers),
+            conflict: false,
+            code: 'VALIDATION_ERROR',
+          },
+          422,
+        );
+      }
       const defRequiresV2InBatch = (def: unknown): boolean => {
         if (!object(def)) return false;
         const ownSubflows = selectSubflowsForDefinition(def, requiredSubflows);
@@ -8990,6 +10549,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const effectiveSubflowPool = effectiveFlows.length > 0
           ? await resolveSubflowSnapshotsBatch(client, effectiveFlows)
           : {};
+        const effectiveTargetFlows = effectiveFlows.filter(
+          flow => typeof flow.slug === 'string' && (desiredFlowSlugSet.has(flow.slug) || reconcileFlowSlugs.includes(flow.slug)),
+        );
+        const txBlockers = findUnresolvedMigrationBlockersInConfigFlows(
+          effectiveTargetFlows,
+          flow => selectSubflowsForDefinition(flow, effectiveSubflowPool),
+        );
+        if (txBlockers.blockers.length > 0) {
+          return {
+            ...unresolvedMigrationBlockersResponse(txBlockers),
+            conflict: false as const,
+            code: 'VALIDATION_ERROR' as const,
+          };
+        }
         for (const flow of effectiveFlows) {
           const flowSlug = typeof flow.slug === 'string' ? flow.slug : '';
           const isSkippedPoll = flowSlug ? skipLegacyUpgradePollScheduleIds.has(`${POLL_SCHEDULE_PREFIX}${flowSlug}`) : false;
@@ -9187,7 +10760,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId');
     const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     const updated = await withOrgTx(deps.pool, orgId, async client => {
@@ -9220,7 +10793,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId');
     const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     const updated = await withOrgTx(deps.pool, orgId, async client => {
@@ -10110,7 +11683,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (
       !isTenantOrgId(orgId) ||
       orgHeader !== orgId ||
-      !verifyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, orgId, { nowSec: deps.nowSec?.() })
+      !verifyAnyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), orgId)
     ) {
       return unauthorized();
     }
@@ -10150,7 +11723,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (
       !isTenantOrgId(orgId) ||
       orgHeader !== orgId ||
-      !verifyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, orgId, { nowSec: deps.nowSec?.() })
+      !verifyAnyInternalOrgSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), orgId)
     ) {
       return unauthorized();
     }
@@ -10901,6 +12474,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
 
   app.post('/v1/ingress/webhooks/:token', async (c) => {
+    const preLimited = rateLimit('webhook_preauth', preAuthClientKey(c));
+    if (preLimited) return preLimited;
     const raw = Buffer.from(await c.req.arrayBuffer()); const tokenHash = sha256Hex(c.req.param('token'));
     const lookup = await lookupSubscriptionByTokenHash(deps.pool, tokenHash); if (!lookup) return unauthorized();
     const flow = await withOrgTx(deps.pool, lookup.org_id, async client => {
@@ -10978,6 +12553,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           provider: verified.provider,
           eventType: effectiveEventType,
           ...(verified.deliveryId ? { deliveryId: verified.deliveryId } : {}),
+          ...(verified.shopDomain ? { shopDomain: verified.shopDomain } : {}),
+          ...(verified.apiVersion ? { apiVersion: verified.apiVersion } : {}),
+          ...(verified.triggeredAt ? { triggeredAt: verified.triggeredAt } : {}),
           verified: verified.verified,
           receivedAt: new Date(nowSec * 1000).toISOString(),
           payload: normalizedPayload,
@@ -11564,7 +13142,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!ingress || !isTenantOrgId(ingress.orgId) || !verifyWebhookSignature(rawBody, c.req.header('x-archway-signature'), ingress.webhookSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     const limited = rateLimit('connections', ingress.orgId); if (limited) return limited;
     let event: unknown;
-    try { event = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
+    try { event = parseJsonPreservingUnsafeIds(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(event) || (typeof event.event_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(event.event_id)) || !nonempty(event.event_name) || scanRawSecrets(event).length) return invalid('Invalid event');
     const eventId = event.event_id;
     const eventName = event.event_name;
@@ -11587,7 +13165,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
 
   app.get('/v1/runs', async (c) => {
-    const flow = c.req.query('flow');
+    const flowParam = c.req.query('flow');
+    const flowSlugParam = c.req.query('flowSlug');
+    if (flowParam !== undefined && flowSlugParam !== undefined && flowParam !== flowSlugParam) {
+      return invalid('Conflicting flow and flowSlug query parameters');
+    }
+    const flow = flowParam ?? flowSlugParam;
     // One status, or several with commas between them.
     const statuses = c.req.query('status')?.split(',');
     if (statuses?.some(status => !ALLOWED_RUN_STATUSES.has(status))) return invalid('Invalid status');
@@ -11680,6 +13263,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE run_record_id=$1
            ),
@@ -11690,14 +13274,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              FROM sized
            )
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  has_output, output_bytes,
+                  has_output, output_bytes, output_simulated,
                   CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                   CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [run.id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        return { run: sanitizeSseRun(run), steps: stepsRes.rows };
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.id));
+        const steps: ObjectValue[] = stepsRes.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
+          return { ...row, simulated };
+        });
+        const hasSimulatedSteps = simulatedStepIds.size > 0 || steps.some(row => row.simulated === true);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), steps };
       });
 
     const loadStepMetadata = async (runRecordId: string) =>
@@ -11709,14 +13300,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const metaRes = await client.query<ObjectValue>(
           `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
                   (output_json IS NOT NULL) AS has_output,
+                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt`,
           [runRecordId],
         );
-        return { run: sanitizeSseRun(run), meta: metaRes.rows };
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
+        const meta: ObjectValue[] = metaRes.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true };
+        });
+        const hasSimulatedSteps = simulatedStepIds.size > 0 || meta.some(row => row.simulated === true);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), meta };
       });
 
-    const loadChangedStepsByIds = async (stepIds: readonly string[]) =>
+    const loadChangedStepsByIds = async (stepIds: readonly string[], runRecordId: string) =>
       withOrgTx(deps.pool, identity.orgId, async client => {
         const res = await client.query<ObjectValue>(
           `WITH sized AS (
@@ -11724,6 +13322,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE id = ANY($1::text[])
            ),
@@ -11734,14 +13333,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              FROM sized
            )
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  has_output, output_bytes,
+                  has_output, output_bytes, output_simulated,
                   CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                   CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [stepIds, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        return res.rows;
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
+        return res.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json) };
+        });
       });
 
     const seqBeforeSnapshot = runUpdateSeq;
@@ -11775,11 +13378,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         row.output_sha256 ?? null,
         row.output_blob_ref ?? null,
         Boolean(row.has_output),
+        row.simulated === true,
       ]);
     const stepOutputKey = (row: ObjectValue) =>
       JSON.stringify([row.output_sha256 ?? null, Boolean(row.has_output)]);
     const runDigest = (row: ObjectValue) =>
-      JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null]);
+      JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null, row.has_simulated_steps === true]);
 
     let closed = false;
     let pendingWake = false;
@@ -11970,7 +13574,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
           if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
             const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
-            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id));
+            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id), runRecordId);
             let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
             for (const fullRow of fullRows) {
               if (closed || signal.aborted) break;
@@ -15572,9 +17176,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.on(['GET', 'PUT', 'DELETE'], '/internal/state/:orgId/:namespace/:key', async (c) => {
     const raw = Buffer.from(await c.req.arrayBuffer());
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {
@@ -15601,7 +17205,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.post('/internal/dedupe/:orgId/:scope/:key', async (c) => {
     const raw = Buffer.from(await c.req.arrayBuffer()); const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
-    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     if (c.req.param('scope') === AGENT_CALLBACK_DEDUPE_SCOPE) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(c.req.param('scope')) || c.req.param('scope').length > 128 || !nonempty(c.req.param('key')) || c.req.param('key').length > 128) return invalid('Invalid dedupe key');
     let body: unknown; try { body = JSON.parse(raw.toString('utf8')); } catch { return invalid('Invalid JSON'); }
@@ -15625,7 +17229,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   });
   app.post('/internal/runs/register', async (c) => {
     const rawBody = Buffer.from(await c.req.arrayBuffer());
-    if (!verifyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!verifyAnyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(body)) return invalid('Invalid run registration');
@@ -15720,7 +17324,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   app.on('POST', ['/internal/runs/:runId/steps', '/internal/runs/:runId/steps/batch'], async (c) => {
     const batch = c.req.path.endsWith('/batch');
     const rawBody = Buffer.from(await c.req.arrayBuffer());
-    if (!verifyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'), deps.internalAuthSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
+    if (!verifyAnyInternalSignature(c.req.method, c.req.path, rawBody, c.req.header('x-archway-internal-signature'))) return unauthorized();
     let body: unknown;
     try { body = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(body)) return invalid('Invalid step');
@@ -15732,14 +17336,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!Array.isArray(steps) || steps.length === 0 || steps.length > 64 || !steps.every(object)) return invalid('Invalid steps');
     const allowedRunStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
     const allowedStepStatuses = new Set([...allowedRunStatuses, 'skipped']);
-    const records: { body: ObjectValue; nodeId: string; attempt: number }[] = [];
+    const records: { body: ObjectValue; nodeId: string; attempt: number; simulated: boolean }[] = [];
     for (const step of steps) {
       if ((step.org_id !== undefined && step.org_id !== orgId) || (step.run_id !== undefined && step.run_id !== body.run_id)) return unauthorized();
       if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStepStatuses.has(step.status)) return invalid('Invalid step');
       if (step.run_status !== undefined && (typeof step.run_status !== 'string' || !allowedRunStatuses.has(step.run_status))) return invalid('Invalid run_status');
       const attempt = step.attempt ?? 1;
       if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
-      records.push({ body: step, nodeId: step.node_id, attempt });
+      if (step.simulated !== undefined && typeof step.simulated !== 'boolean') return invalid('Invalid simulated');
+      const simulated = step.simulated === true || (step.simulated !== false && isSimulatedStepOutput(step.output_json));
+      records.push({ body: step, nodeId: step.node_id, attempt, simulated });
     }
     const result = await withCallbackCommitTx(orgId, async (client) => {
       const run = await lookupRun(client, c.req.param('runId'));
@@ -15881,6 +17487,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
       };
+      const simulatedStepIdsToPersist: string[] = [];
       const hasMixedApprovalTransitions =
         records.some(r => r.body.status === 'waiting_approval') &&
         records.some(r => r.body.status !== 'waiting_approval' && r.body.run_status === 'waiting_approval');
@@ -15947,9 +17554,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
         let bulkEnteredStepApproval = false;
-        for (const { body: record, nodeId, attempt } of records) {
+        for (const { body: record, nodeId, attempt, simulated } of records) {
           const hit = appliedByKey.get(`${nodeId}\0${attempt}`);
           if (!hit) continue;
+          if (simulated) simulatedStepIdsToPersist.push(hit.id);
           if (record.status === 'waiting_approval' && hit.prev_status !== 'waiting_approval') {
             await stampApprovalEnteredInTx(hit.id);
             bulkEnteredStepApproval = true;
@@ -15964,7 +17572,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await applyRunTransition(record, nodeId);
         }
       } else {
-        for (const { body: record, nodeId, attempt } of records) {
+        for (const { body: record, nodeId, attempt, simulated } of records) {
           const step = await client.query<ObjectValue>(
             `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
@@ -15982,10 +17590,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           );
           if (!step.rows[0]) {
             if (batch) continue;
-            const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
-            return { terminal: true as const, step: existing.rows[0] };
+            const existing = await client.query<ObjectValue>('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
+            const existingRow = existing.rows[0];
+            const simIds = existingRow && typeof existingRow.id === 'string'
+              ? await loadSimulatedStepIdsInTx(client, String(runRow.id))
+              : null;
+            return {
+              terminal: true as const,
+              step: existingRow,
+              stepSimulated: Boolean(existingRow && typeof existingRow.id === 'string' && simIds?.has(existingRow.id)),
+            };
           }
           savedStep = step.rows[0];
+          if (simulated && typeof step.rows[0].id === 'string') {
+            simulatedStepIdsToPersist.push(step.rows[0].id);
+          }
           const enteredStepApproval =
             record.status === 'waiting_approval' &&
             step.rows[0].prev_status !== 'waiting_approval' &&
@@ -16000,6 +17619,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           if (enteredStepApproval && records.length > 1) {
             await flushBatchApprovalEnqueueInTx();
           }
+        }
+      }
+      if (simulatedStepIdsToPersist.length > 0) {
+        await persistSimulatedStepIdsInTx(client, orgId, String(runRow.id), simulatedStepIdsToPersist);
+      }
+      let savedStepSimulated = false;
+      if (!batch && savedStep) {
+        const savedId = typeof savedStep.id === 'string' ? savedStep.id : '';
+        if (savedId && simulatedStepIdsToPersist.includes(savedId)) {
+          savedStepSimulated = true;
+        } else if (savedId && savedStep.is_new === false) {
+          const simIds = await loadSimulatedStepIdsInTx(client, String(runRow.id));
+          savedStepSimulated = simIds.has(savedId);
         }
       }
       if (newStepsCount > 0) {
@@ -16077,9 +17709,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const enq = await safeEnqueueAgentCallbacksInTx(client, orgId, [String(runRow.id)], callbackNowSec());
         if (enq > 0) queueDrainOnCommit(client, orgId);
       }
-      return { terminal: false as const, runRecordId: String(runRow.id), step: savedStep, errorLaunch };
+      return { terminal: false as const, runRecordId: String(runRow.id), step: savedStep, stepSimulated: savedStepSimulated, errorLaunch };
     });
-    if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step ? normalizeStepRow(result.step) : result.step }, 409);
+    if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step ? normalizeStepRow(result.step, result.stepSimulated) : result.step }, 409);
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
     notifyRunUpdate(orgId, result.runRecordId);
     if (result.errorLaunch) {
@@ -16107,7 +17739,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
     }
-    return batch ? c.json({ ok: true }) : c.json(result.step ? normalizeStepRow(result.step) : result.step);
+    return batch ? c.json({ ok: true }) : c.json(result.step ? normalizeStepRow(result.step, result.stepSimulated) : result.step);
   });
   return app;
 }

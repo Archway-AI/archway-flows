@@ -1,4 +1,6 @@
+import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import type { PoolClient } from 'pg';
 import { withOrgTx } from '@archwayai/flows-db';
 import { auditFlowAccountRequirements, isPublicHttpsUrl, isValidConnectSecretKey, scanRawSecrets, type ConnectBindingDescriptor } from '@archwayai/flows-config';
@@ -15,9 +17,18 @@ type BindingStatus = ConnectBindingDescriptor['status'];
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const BINDING_INPUT_KEYS = new Set(['url', 'authKind', 'credentialRef', 'displayName', 'enabled']);
+const VENDOR_CREDENTIAL_ENV_REF_RE = /^env:ARCHWAY_FLOWS_VENDOR_[A-Z0-9_]{1,64}$/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', 'host.docker.internal']);
+const SINGLE_LABEL_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const FORBIDDEN_LOCAL_HOSTS = new Set(['metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data']);
 const MAX_BINDINGS_PER_ORG = 50;
 const PROBE_TIMEOUT_MS = 5_000;
 const MAX_ERROR_CHARS = 200;
+
+export interface ConnectBindingValidationOptions {
+  readonly allowLoopbackConnectBindings?: boolean;
+  readonly allowEnvVendorSecrets?: boolean;
+}
 
 export interface StoredConnectBinding {
   readonly url: string;
@@ -35,21 +46,63 @@ export type BindingInputResult =
   | { readonly ok: true; readonly value: Pick<StoredConnectBinding, 'url' | 'authKind' | 'credentialRef' | 'displayName' | 'enabled'> }
   | { readonly ok: false; readonly error: string };
 
-export function validateConnectBindingUrl(value: unknown): value is string {
-  if (!isPublicHttpsUrl(value)) return false;
-  return parseAndValidateCallbackUrl(value).ok;
+function isAllowedLoopbackOrServiceUrl(value: unknown): { ok: true; url: URL; hostname: string } | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(value)) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '' || url.hash !== '') return null;
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+  const bare = host.replace(/^\[|\]$/g, '');
+  if (!bare || FORBIDDEN_LOCAL_HOSTS.has(bare)) return null;
+  if (isIP(bare) !== 0) {
+    if (bare !== '127.0.0.1' && bare !== '::1') return null;
+    return { ok: true, url, hostname: bare };
+  }
+  if (LOOPBACK_HOSTS.has(bare) || (!bare.includes('.') && SINGLE_LABEL_HOST_RE.test(bare))) {
+    return { ok: true, url, hostname: bare };
+  }
+  return null;
 }
 
-export function parseConnectBindingInput(profileSlug: string, body: unknown): BindingInputResult {
+export function validateConnectBindingUrl(value: unknown, options: ConnectBindingValidationOptions = {}): value is string {
+  if (isPublicHttpsUrl(value) && parseAndValidateCallbackUrl(value).ok) return true;
+  if (options.allowLoopbackConnectBindings === true) {
+    return isAllowedLoopbackOrServiceUrl(value) !== null;
+  }
+  return false;
+}
+
+function isAllowedBindingCredentialRef(
+  profileSlug: string,
+  credentialRef: unknown,
+  options: ConnectBindingValidationOptions = {},
+): credentialRef is string {
+  if (typeof credentialRef !== 'string') return false;
+  const connectPrefix = `connect:${profileSlug}/`;
+  if (credentialRef.startsWith(connectPrefix) && isValidConnectSecretKey(credentialRef.slice(connectPrefix.length))) {
+    return true;
+  }
+  return options.allowEnvVendorSecrets === true && VENDOR_CREDENTIAL_ENV_REF_RE.test(credentialRef);
+}
+
+export function parseConnectBindingInput(
+  profileSlug: string,
+  body: unknown,
+  options: ConnectBindingValidationOptions = {},
+): BindingInputResult {
   if (!isObject(body) || Object.keys(body).some(key => !BINDING_INPUT_KEYS.has(key))) return { ok: false, error: 'invalid_binding' };
   if (scanRawSecrets(body).length > 0) return { ok: false, error: 'raw_secrets_forbidden' };
-  if (!validateConnectBindingUrl(body.url)) return { ok: false, error: 'invalid_binding_url' };
+  if (!validateConnectBindingUrl(body.url, options)) return { ok: false, error: 'invalid_binding_url' };
   const authKind = CONNECT_AUTH_KINDS.find(kind => kind === body.authKind);
   if (!authKind) return { ok: false, error: 'invalid_auth_kind' };
   const credentialRef = body.credentialRef;
   if (credentialRef !== undefined) {
-    const prefix = `connect:${profileSlug}/`;
-    if (typeof credentialRef !== 'string' || !credentialRef.startsWith(prefix) || !isValidConnectSecretKey(credentialRef.slice(prefix.length))) {
+    if (!isAllowedBindingCredentialRef(profileSlug, credentialRef, options)) {
       return { ok: false, error: 'invalid_credential_ref' };
     }
   } else if (authKind === 'header_ref') {
@@ -165,9 +218,11 @@ export interface ConnectProbeResult {
 }
 
 function statusForHttp(status: number): ConnectProbeResult {
+  if ((status >= 200 && status < 300) || status === 405) return { status: 'connected' };
   if (status === 401 || status === 403) return { status: 'unauthorized', error: `http_${status}` };
-  if (status >= 500) return { status: 'degraded', error: `http_${status}` };
-  return { status: 'connected' };
+  if (status === 404 || status === 410) return { status: 'unreachable', error: `http_${status}` };
+  if (status >= 400) return { status: 'degraded', error: `http_${status}` };
+  return { status: 'unreachable', error: `http_${status}` };
 }
 
 function pinnedHttpsStatus(url: URL, hostname: string, address: { address: string; family: 4 | 6 }, signal: AbortSignal): Promise<number> {
@@ -177,7 +232,7 @@ function pinnedHttpsStatus(url: URL, hostname: string, address: { address: strin
         protocol: 'https:',
         hostname,
         servername: hostname,
-        port: 443,
+        port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: 'GET',
         headers: { accept: 'application/json', 'user-agent': 'archway-flows-connect-probe' },
@@ -197,12 +252,41 @@ function pinnedHttpsStatus(url: URL, hostname: string, address: { address: strin
   });
 }
 
+function localHttpStatus(url: URL, signal: AbortSignal): Promise<number> {
+  const requester = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const req = requester(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname.replace(/^\[|\]$/g, ''),
+        port: url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers: { accept: 'application/json', 'user-agent': 'archway-flows-connect-probe' },
+        signal,
+      },
+      (res) => {
+        res.destroy();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 export async function probeConnectBindingHealth(
   rawUrl: string,
-  options: { readonly dnsLookup?: CallbackDnsLookup; readonly fetchImpl?: typeof fetch; readonly timeoutMs?: number } = {},
+  options: {
+    readonly dnsLookup?: CallbackDnsLookup;
+    readonly fetchImpl?: typeof fetch;
+    readonly timeoutMs?: number;
+    readonly allowLoopbackConnectBindings?: boolean;
+  } = {},
 ): Promise<ConnectProbeResult> {
-  const parsed = validateConnectBindingUrl(rawUrl) ? parseAndValidateCallbackUrl(rawUrl) : null;
-  if (!parsed || !parsed.ok) return { status: 'unreachable', error: 'binding_url_forbidden' };
+  const isPublic = isPublicHttpsUrl(rawUrl) ? parseAndValidateCallbackUrl(rawUrl) : null;
+  const local = !isPublic?.ok && options.allowLoopbackConnectBindings === true ? isAllowedLoopbackOrServiceUrl(rawUrl) : null;
+  if ((!isPublic || !isPublic.ok) && !local) return { status: 'unreachable', error: 'binding_url_forbidden' };
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
   const deadline = new AbortController();
   const expired = new Promise<never>((_resolve, reject) => {
@@ -211,6 +295,14 @@ export async function probeConnectBindingHealth(
   expired.catch(() => undefined);
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
   try {
+    if (local) {
+      const status = options.fetchImpl
+        ? options.fetchImpl(local.url, { method: 'GET', redirect: 'error', headers: { accept: 'application/json' }, signal: deadline.signal }).then(response => response.status)
+        : localHttpStatus(local.url, deadline.signal);
+      return statusForHttp(await Promise.race([status, expired]));
+    }
+    const parsed = isPublic!;
+    if (!parsed.ok) return { status: 'unreachable', error: 'binding_url_forbidden' };
     let addresses: Array<{ address: string; family: 4 | 6 }>;
     try {
       addresses = await Promise.race([resolveAndAssertPublicAddresses(parsed.hostname, options.dnsLookup, timeoutMs), expired]);
@@ -270,7 +362,10 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
     if (limited) return limited;
     const profileSlug = c.req.param('profileSlug');
     if (!CONNECT_PROFILE_SLUG_RE.test(profileSlug)) return c.json({ ok: false, error: 'invalid_profile_slug' }, 400);
-    const parsed = parseConnectBindingInput(profileSlug, await readJsonObject(c.req.raw));
+    const parsed = parseConnectBindingInput(profileSlug, await readJsonObject(c.req.raw), {
+      ...(ctx.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
+      ...(ctx.allowEnvVendorSecrets === true ? { allowEnvVendorSecrets: true } : {}),
+    });
     if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, parsed.error === 'raw_secrets_forbidden' ? 422 : 400);
     const outcome = await withOrgTx(ctx.pool, identity.orgId, async (client) => {
       const existing = await client.query<{ key: string; value_json: unknown }>(
@@ -354,6 +449,7 @@ export function registerWave4ConnectBindingRoutes(ctx: Wave4Context): void {
       probe = await probeConnectBindingHealth(binding.url, {
         ...(ctx.dnsLookup ? { dnsLookup: ctx.dnsLookup } : {}),
         ...(ctx.probeFetch ? { fetchImpl: ctx.probeFetch } : {}),
+        ...(ctx.allowLoopbackConnectBindings === true ? { allowLoopbackConnectBindings: true } : {}),
       });
     }
     const latencyMs = Date.now() - startedMs;

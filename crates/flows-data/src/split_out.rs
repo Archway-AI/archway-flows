@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     DataError,
-    error::{lookup, validate_data_keys},
+    error::{lookup, validate_data_key, validate_data_keys},
     validate_path_segments,
 };
 
@@ -58,6 +58,10 @@ pub struct SplitOutSpec {
     #[serde(default)]
     pub include_parent_fields: Vec<String>,
     pub max_items: Option<usize>,
+    #[serde(default)]
+    pub ignore_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_prefix: Option<String>,
 }
 
 /// Parent paths are relative to the input and project to their leaf names.
@@ -67,10 +71,25 @@ pub fn split_out(input: &Value, spec: &SplitOutSpec) -> Result<Vec<Value>, DataE
         return Err(DataError::ItemLimitExceeded);
     }
     validate_path_segments(&spec.path)?;
-    let items = lookup(input, &spec.path)
-        .ok_or(DataError::MissingPath)?
-        .as_array()
-        .ok_or(DataError::NotAnArray)?;
+    let prefix = spec.parent_prefix.as_deref().unwrap_or("");
+    if !prefix.is_empty() {
+        validate_data_key(prefix)?;
+    }
+    let items = match lookup(input, &spec.path) {
+        None | Some(Value::Null) if spec.ignore_missing => {
+            for path in &spec.include_parent_fields {
+                validate_path_segments(path)?;
+                let leaf = path
+                    .rsplit_once('.')
+                    .map_or(path.as_str(), |(_, name)| name);
+                let key = format!("{prefix}{leaf}");
+                validate_data_key(&key)?;
+            }
+            return Ok(Vec::new());
+        }
+        None => return Err(DataError::MissingPath),
+        Some(value) => value.as_array().ok_or(DataError::NotAnArray)?,
+    };
     if items.len() > cap {
         return Err(DataError::ItemLimitExceeded);
     }
@@ -78,20 +97,27 @@ pub fn split_out(input: &Value, spec: &SplitOutSpec) -> Result<Vec<Value>, DataE
     let mut parent_bytes = JSON_OBJECT_BRACES_BYTES;
     for path in &spec.include_parent_fields {
         validate_path_segments(path)?;
-        let name = path
+        let leaf = path
             .rsplit_once('.')
             .map_or(path.as_str(), |(_, name)| name);
+        let key = if prefix.is_empty() {
+            leaf.to_owned()
+        } else {
+            let prefixed = format!("{prefix}{leaf}");
+            validate_data_key(&prefixed)?;
+            prefixed
+        };
         let value = lookup(input, path).ok_or(DataError::MissingPath)?;
-        if parent.contains_key(name) {
+        if parent.contains_key(&key) {
             return Err(DataError::DuplicateKey);
         }
         validate_data_keys(value, 1)?;
         parent_bytes +=
-            usize::from(!parent.is_empty()) + serialized_len(name)? + 1 + serialized_len(value)?;
+            usize::from(!parent.is_empty()) + serialized_len(&key)? + 1 + serialized_len(value)?;
         if parent_bytes.saturating_mul(items.len().max(1)) > MAX_SPLIT_OUT_BYTES {
             return Err(DataError::ByteLimitExceeded);
         }
-        parent.insert(name.to_owned(), value.clone());
+        parent.insert(key, value.clone());
     }
 
     let mut bytes = JSON_ARRAY_BRACKETS_BYTES + items.len().saturating_sub(1);

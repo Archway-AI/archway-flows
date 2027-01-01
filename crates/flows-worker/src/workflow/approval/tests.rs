@@ -840,3 +840,109 @@ fn an_oversized_resolved_warrant_rejects_without_consuming_the_approval() {
     assert_eq!(ledger.len(), 1);
     assert!(run.consumed_approvals.contains("review"));
 }
+
+#[test]
+fn decision_deserializes_both_rejected_and_declined() {
+    for raw in ["rejected", "declined"] {
+        let signal: LedgerDecisionSignal = serde_json::from_value(json!({
+            "actionId": "local_act_0123456789abcdef",
+            "decision": raw,
+            "warrant": null,
+            "approver": null,
+            "receiptId": null,
+            "reason": "no"
+        }))
+        .unwrap();
+        assert!(matches!(signal.decision, Decision::Rejected), "{raw}");
+    }
+}
+
+#[test]
+fn to_warrant_embeds_claims_only_for_standalone_local_actions() {
+    let secret = crate::ledger::derive_standalone_approval_secret("test-secret");
+    let digest = "a".repeat(64);
+    for (action_id, expect_claims) in [
+        ("local_act_0123456789abcdef", true),
+        ("act_0123456789abcdef", false),
+    ] {
+        let claims = WarrantClaims {
+            warrant_id: "local_war_0123456789abcdef".into(),
+            action_id: action_id.into(),
+            org_id: "org_01".into(),
+            agent_id: crate::ledger::STANDALONE_WARRANT_AGENT_ID.into(),
+            action: "orders.refund".into(),
+            payload_sha256: digest.clone(),
+            issued_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: "2026-01-01T00:15:00Z".into(),
+        };
+        let token = crate::ledger::sign_warrant(&claims, &secret).unwrap();
+        let reference = warrant_reference(Value::String(token));
+        let approved = normalize(
+            reference,
+            "org_01",
+            action_id,
+            &digest,
+            Binding::default(),
+            "standard",
+        )
+        .unwrap();
+        let warrant = approved.to_warrant();
+        assert_eq!(warrant.claims.is_some(), expect_claims, "{action_id}");
+        let wire = serde_json::to_value(&warrant).unwrap();
+        assert_eq!(wire.get("claims").is_some(), expect_claims, "{action_id}");
+    }
+}
+
+#[test]
+fn standalone_child_approval_attempt_and_payload_preserve_per_item_metadata() {
+    assert_eq!(child_approval_attempt("wf:loop:batch:0", Some(0)), 1);
+    assert_eq!(child_approval_attempt("wf:loop:batch:1", Some(1)), 2);
+    let nested_a = child_approval_attempt("wf:outer:batch:0:0:inner:batch:0", Some(0));
+    let nested_b = child_approval_attempt("wf:outer:batch:1:1:inner:batch:0", Some(0));
+    assert!(nested_a > 100_000 && nested_b > 100_000);
+    assert_ne!(nested_a, nested_b);
+
+    let spec = json!({
+        "action": "shopify.fulfillment_order.hold",
+        "target": "gid://shopify/Order/1:gid://shopify/FulfillmentOrder/95001",
+        "amountCents": 125000,
+        "currency": "USD",
+        "input": {
+            "order_id": "gid://shopify/Order/1",
+            "fulfillment_order_id": "gid://shopify/FulfillmentOrder/95001",
+            "governedTool": "shopify_hold_fulfillment_order",
+            "governedArgs": {
+                "fulfillment_order_id": "gid://shopify/FulfillmentOrder/95001",
+                "reason": "HIGH_RISK_OF_FRAUD"
+            }
+        }
+    });
+    let action = ActionState {
+        status: "pending_approval".into(),
+        action_id: "local_act_0123456789abcdef".into(),
+        payload_sha256: "b".repeat(64),
+        warrant: None,
+        approval_url: String::new(),
+        receipt_id: None,
+    };
+    let pending = build_standalone_child_pending_payload(
+        "approve_hold",
+        "wf:loop:batch:0",
+        Some(0),
+        &spec,
+        &action,
+    );
+    assert_eq!(pending["actionId"], "local_act_0123456789abcdef");
+    assert_eq!(pending["nodeId"], "approve_hold");
+    assert_eq!(pending["childWorkflowId"], "wf:loop:batch:0");
+    assert_eq!(pending["loopIndex"], 0);
+    assert_eq!(pending["governedTool"], "shopify_hold_fulfillment_order");
+    assert_eq!(
+        pending["governedArgs"]["fulfillment_order_id"],
+        "gid://shopify/FulfillmentOrder/95001"
+    );
+    assert_eq!(
+        pending["target"],
+        "gid://shopify/Order/1:gid://shopify/FulfillmentOrder/95001"
+    );
+}

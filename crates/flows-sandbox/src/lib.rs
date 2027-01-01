@@ -31,10 +31,11 @@ mod transform;
 mod validation;
 
 pub use cache::{CacheStats, CompiledModuleCache, DEFAULT_CACHE_CAPACITY};
-pub use error::SandboxError;
+pub use error::{MAX_DIAGNOSTIC_CHARS, SandboxError, SandboxFailure, sanitize_diagnostic};
 pub use js::{JsLanguage, JsSource};
 #[doc(hidden)]
 pub mod js_protocol {
+    pub use crate::error::{SandboxFailure, sanitize_diagnostic};
     pub use crate::js::{
         MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_READY, PHASE_RESPONSE, PROTOCOL_MAGIC,
         RunnerMode, RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes,

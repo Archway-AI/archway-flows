@@ -907,14 +907,21 @@ async fn connect_tools(
         .list_tools(&org_id, &req.connect_profile_slug)
         .await
     {
-        Ok(discovery) => Ok(Json(json!({
-            "ok": true,
-            "liveAvailable": true,
-            "profile": req.connect_profile_slug,
-            "tools": discovery.tools,
-            "skippedCount": discovery.skipped_count,
-            "truncated": discovery.truncated,
-        }))),
+        Ok(discovery) => {
+            let mut payload = json!({
+                "ok": true,
+                "liveAvailable": true,
+                "profile": req.connect_profile_slug,
+                "tools": discovery.tools,
+                "skippedCount": discovery.skipped_count,
+                "truncated": discovery.truncated,
+                "demoMode": discovery.demo_mode,
+            });
+            if let Some(runtime_mode) = discovery.runtime_mode {
+                payload["runtimeMode"] = Value::String(runtime_mode);
+            }
+            Ok(Json(payload))
+        }
         Err(ConnectError::ProfileUnconfigured) => Ok(Json(json!({
             "ok": true,
             "liveAvailable": false,
@@ -923,6 +930,7 @@ async fn connect_tools(
             "tools": [],
             "skippedCount": 0,
             "truncated": false,
+            "demoMode": false,
         }))),
         Err(ConnectError::InvalidArgs) => Err(StatusCode::BAD_REQUEST),
         Err(ConnectError::Timeout) => Err(StatusCode::GATEWAY_TIMEOUT),
@@ -1054,10 +1062,7 @@ async fn run(
     ready: oneshot::Sender<(SocketAddr, Client)>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
-    if config.bridge_secret.is_empty()
-        || config.internal_secret.is_empty()
-        || config.ledger_token.is_empty()
-    {
+    if config.bridge_secret.is_empty() || config.internal_secret.is_empty() {
         return Err("missing worker authentication settings".into());
     }
     let connect_resolver = match config.connect_resolver {
@@ -1096,7 +1101,11 @@ async fn run(
     let connection =
         Connection::connect(ConnectionOptions::new(Url::parse(&address)?).build()).await?;
     let client = Client::new(connection, ClientOptions::new(config.namespace).build())?;
-    let ledger_client = ActionLedgerClient::new(&config.ledger_url, &config.ledger_token)?;
+    let ledger_client =
+        ActionLedgerClient::from_optional(&config.ledger_url, &config.ledger_token)?;
+    if ledger_client.is_some() {
+        services.standalone_approval_secret = None;
+    }
     let control_plane_client =
         ControlPlaneClient::new(&config.control_plane_url, &config.internal_secret)?;
     let activities_v1 = FlowActivities::new(
@@ -1392,6 +1401,33 @@ mod tests {
         Ok(())
     }
 
+    async fn signed_post_json(
+        bridge: &Bridge,
+        path: &str,
+        body: Value,
+    ) -> Result<(StatusCode, Value), Error> {
+        let bytes = serde_json::to_vec(&body)?;
+        let signature = crate::control_plane::sign_internal_request(
+            &bridge.secret,
+            "POST",
+            path,
+            &bytes,
+            unix_secs_now(),
+        );
+        let request = Request::post(path)
+            .header("x-archway-internal-signature", signature)
+            .body(Body::from(bytes))?;
+        let response = router(bridge.clone()).oneshot(request).await?;
+        let status = response.status();
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let json = if body_bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body_bytes)?
+        };
+        Ok((status, json))
+    }
+
     async fn signed_post(bridge: &Bridge, path: &str, body: Value) -> Result<StatusCode, Error> {
         let bytes = serde_json::to_vec(&body)?;
         let signature = crate::control_plane::sign_internal_request(
@@ -1405,6 +1441,89 @@ mod tests {
             .header("x-archway-internal-signature", signature)
             .body(Body::from(bytes))?;
         Ok(router(bridge.clone()).oneshot(request).await?.status())
+    }
+
+    #[tokio::test]
+    async fn connect_tools_bridge_propagates_demo_mode_and_runtime_mode() -> Result<(), Error> {
+        let mock = crate::connect::tests::MockConnect::start("shop", "primary", "dev").await;
+        let resolver = Arc::new(
+            ConnectEndpointResolver::new()
+                .with_loopback_endpoints(true)
+                .with_binding("shop", "primary", mock.endpoint.clone()),
+        );
+        let mut bridge = stub_bridge().await?;
+        bridge.connect_resolver = resolver.clone();
+        bridge.connect = ConnectClient::with_shared_resolver(resolver);
+
+        // 1. Demo MCP tools/list metadata propagates demoMode: true and runtimeMode: "demo".
+        mock.set_list_meta(Some(json!({
+            "mode": "demo",
+            "demoMode": true,
+            "simulated": true
+        })));
+        let (status, demo_body) = signed_post_json(
+            &bridge,
+            "/connect/tools",
+            json!({"orgId": "shop", "connectProfileSlug": "primary"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(demo_body["ok"], json!(true));
+        assert_eq!(demo_body["liveAvailable"], json!(true));
+        assert_eq!(demo_body["profile"], json!("primary"));
+        assert_eq!(demo_body["demoMode"], json!(true));
+        assert_eq!(demo_body["runtimeMode"], json!("demo"));
+        assert_eq!(demo_body["tools"].as_array().map(Vec::len), Some(1));
+
+        // 2. Live MCP tools/list metadata propagates demoMode: false and runtimeMode: "live".
+        mock.set_list_meta(Some(json!({
+            "mode": "live",
+            "demoMode": false
+        })));
+        let (status, live_body) = signed_post_json(
+            &bridge,
+            "/connect/tools",
+            json!({"orgId": "shop", "connectProfileSlug": "primary"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(live_body["ok"], json!(true));
+        assert_eq!(live_body["liveAvailable"], json!(true));
+        assert_eq!(live_body["demoMode"], json!(false));
+        assert_eq!(live_body["runtimeMode"], json!("live"));
+
+        // 3. Unspecified MCP tools/list omits runtimeMode and sets demoMode: false.
+        mock.set_list_meta(None);
+        let (status, unspecified_body) = signed_post_json(
+            &bridge,
+            "/connect/tools",
+            json!({"orgId": "shop", "connectProfileSlug": "primary"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unspecified_body["ok"], json!(true));
+        assert_eq!(unspecified_body["liveAvailable"], json!(true));
+        assert_eq!(unspecified_body["demoMode"], json!(false));
+        assert!(unspecified_body.get("runtimeMode").is_none());
+
+        // 4. Unconfigured profile keeps liveAvailable: false, demoMode: false, and omits runtimeMode.
+        let (status, unconfigured_body) = signed_post_json(
+            &bridge,
+            "/connect/tools",
+            json!({"orgId": "shop", "connectProfileSlug": "unconfigured"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unconfigured_body["ok"], json!(true));
+        assert_eq!(unconfigured_body["liveAvailable"], json!(false));
+        assert_eq!(
+            unconfigured_body["reason"],
+            json!("connect_profile_unconfigured")
+        );
+        assert_eq!(unconfigured_body["demoMode"], json!(false));
+        assert!(unconfigured_body.get("runtimeMode").is_none());
+
+        Ok(())
     }
 
     #[tokio::test]

@@ -925,7 +925,26 @@ fn llm_is_limited_to_agent_nodes_without_ambiguous_overrides() {
     accepted(&with_node(node));
     let mut config = llm();
     config["maxTokens"] = json!(1024);
-    rejected(&with_node(agent_loop(config)), "INVALID_LLM_CONFIG");
+    rejected(&with_node(agent_loop(config.clone())), "INVALID_LLM_CONFIG");
+
+    // llm.maxTokens satisfies agent_loop when top-level maxTokens is omitted.
+    let mut node_without_top_tokens = agent_loop(config);
+    node_without_top_tokens
+        .as_object_mut()
+        .unwrap()
+        .remove("maxTokens");
+    accepted(&with_node(node_without_top_tokens));
+
+    // env:<NAME> credentialRef is allowed on llm configs for standalone/dev deployments.
+    let mut env_llm = llm();
+    env_llm["credentialRef"] = json!("env:OPENAI_API_KEY");
+    accepted(&with_node(agent_loop(env_llm)));
+    let mut bad_env = llm();
+    bad_env["credentialRef"] = json!("env:123_BAD");
+    rejected(&with_node(agent_loop(bad_env)), "INVALID_LLM_CONFIG");
+
+    // Error trigger type is valid in the IR.
+    accepted(&with_trigger(json!({"id": "start", "type": "error"})));
 }
 
 #[test]
@@ -986,5 +1005,191 @@ fn legacy_patterns_option_preserves_stored_flows_and_strict_names_field_and_anch
             legacy_opts,
         );
         assert!(legacy_report.valid, "{:?}", legacy_report.errors);
+    }
+}
+
+#[test]
+fn agent_loop_llm_max_tokens_enforces_runtime_bounds() {
+    let loop_with_llm_tokens = |tokens: Value| {
+        let mut config = llm();
+        config["maxTokens"] = tokens;
+        let mut node = agent_loop(config);
+        node.as_object_mut().unwrap().remove("maxTokens");
+        with_node(node)
+    };
+
+    for invalid in [json!(100), json!(511), json!(128_001)] {
+        let flow = loop_with_llm_tokens(invalid);
+        rejected(&flow, "INVALID_AGENT_LOOP");
+        rejected(&flow, "INVALID_LLM_CONFIG");
+    }
+    for valid in [json!(512), json!(1024), json!(128_000)] {
+        accepted(&loop_with_llm_tokens(valid));
+    }
+
+    let mut agent_llm = llm();
+    agent_llm["maxTokens"] = json!(100);
+    accepted(&with_node(json!({
+        "id": "a",
+        "type": "agent",
+        "allowedTools": ["t"],
+        "maxSteps": 2,
+        "timeoutMs": 1000,
+        "outputSchema": {"type": "object"},
+        "llm": agent_llm,
+    })));
+}
+
+#[test]
+fn standalone_llm_node_validates_nested_and_flat_forms_without_allowed_tools() {
+    // Nested llm: {...} form with zero allowedTools
+    accepted(&with_node(json!({
+        "id": "summarize",
+        "type": "llm",
+        "instructions": "Summarize the order",
+        "input": {"order": {"$expr": "trigger.payload"}},
+        "sideEffects": "none",
+        "outputSchema": {"type": "object", "properties": {"summary": {"type": "string"}}, "additionalProperties": false},
+        "timeoutMs": 30000,
+        "llm": {
+            "provider": "openai",
+            "model": "gpt-5",
+            "credentialRef": "env:OPENAI_API_KEY",
+            "maxTokens": 100,
+            "temperature": 0.3,
+            "maxCostUsd": 0.5
+        }
+    })));
+
+    // Concise flat top-level form with connect: credentialRef and system alias
+    accepted(&with_node(json!({
+        "id": "classify",
+        "type": "llm",
+        "instructions": {"$expr": "trigger.payload.prompt"},
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-6",
+        "credentialRef": "connect:shop_a/anthropic_key",
+        "system": "Be concise.",
+        "maxTokens": 1,
+        "temperature": 2.0,
+        "maxCostUsd": 50.0
+    })));
+
+    // Optional credentialRef (provider env default) works in both flat and nested forms
+    accepted(&with_node(json!({
+        "id": "default_cred_flat",
+        "type": "llm",
+        "instructions": "Hello",
+        "provider": "openai",
+        "model": "gpt-5"
+    })));
+    accepted(&with_node(json!({
+        "id": "default_cred_nested",
+        "type": "llm",
+        "instructions": "Hello",
+        "llm": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6"
+        }
+    })));
+
+    // Gateway provider requires endpointUrl or baseUrl (never both); pinned providers forbid baseUrl too
+    accepted(&with_node(json!({
+        "id": "gw",
+        "type": "llm",
+        "instructions": "Hello",
+        "provider": "gateway",
+        "model": "vendor/model:1",
+        "credentialRef": "env:GW_KEY",
+        "endpointUrl": "https://gateway.example.com/v1"
+    })));
+    accepted(&with_node(json!({
+        "id": "gw_base",
+        "type": "llm",
+        "instructions": "Hello",
+        "provider": "gateway",
+        "model": "vendor/model:1",
+        "baseUrl": "https://gateway.example.com/v1"
+    })));
+    rejected(
+        &with_node(json!({
+            "id": "gw_both",
+            "type": "llm",
+            "instructions": "Hello",
+            "provider": "gateway",
+            "model": "vendor/model:1",
+            "endpointUrl": "https://gateway.example.com/v1",
+            "baseUrl": "https://gateway.example.com/v2"
+        })),
+        "INVALID_LLM_CONFIG",
+    );
+    rejected(
+        &with_node(json!({
+            "id": "pinned_base",
+            "type": "llm",
+            "instructions": "Hello",
+            "provider": "openai",
+            "model": "gpt-5",
+            "baseUrl": "https://gateway.example.com/v1"
+        })),
+        "INVALID_LLM_CONFIG",
+    );
+    rejected(
+        &with_node(json!({
+            "id": "gw_bad",
+            "type": "llm",
+            "instructions": "Hello",
+            "provider": "gateway",
+            "model": "vendor/model:1",
+            "credentialRef": "env:GW_KEY"
+        })),
+        "INVALID_LLM_CONFIG",
+    );
+
+    // Rejects sideEffects != "none"
+    for bad_effect in ["idempotent", "non_idempotent"] {
+        rejected(
+            &with_node(json!({
+                "id": "bad_eff",
+                "type": "llm",
+                "instructions": "Hi",
+                "sideEffects": bad_effect,
+                "provider": "openai",
+                "model": "gpt-5",
+                "credentialRef": "env:OPENAI_API_KEY"
+            })),
+            "INVALID_SIDE_EFFECTS",
+        );
+    }
+
+    // Rejects allowedTools and mutationPolicy (pure generation only)
+    for extra_key in [
+        ("allowedTools", json!(["orders.read"])),
+        ("mutationPolicy", json!("read_only")),
+        ("warrantRef", json!({"$expr": "steps.a.output.warrant"})),
+    ] {
+        let mut node = json!({
+            "id": "bad_tool",
+            "type": "llm",
+            "instructions": "Hi",
+            "provider": "openai",
+            "model": "gpt-5",
+            "credentialRef": "env:OPENAI_API_KEY"
+        });
+        node[extra_key.0] = extra_key.1;
+        rejected(&with_node(node), "INVALID_LLM_CONFIG");
+    }
+
+    // Rejects missing/empty instructions, out-of-range maxTokens/temperature, mixed nested+flat, dual system/systemPrompt
+    for bad in [
+        json!({"id":"a","type":"llm","instructions":"   ","provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY"}),
+        json!({"id":"a","type":"llm","instructions":"Hi","provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY","maxTokens":0}),
+        json!({"id":"a","type":"llm","instructions":"Hi","provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY","maxTokens":128001}),
+        json!({"id":"a","type":"llm","instructions":"Hi","provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY","temperature":2.1}),
+        json!({"id":"a","type":"llm","instructions":"Hi","provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY","system":"a","systemPrompt":"b"}),
+        json!({"id":"a","type":"llm","instructions":"Hi","provider":"openai","llm":{"provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY"}}),
+        json!({"id":"a","type":"llm","instructions":"Hi","maxTokens":10,"llm":{"provider":"openai","model":"gpt-5","credentialRef":"env:OPENAI_API_KEY","maxTokens":20}}),
+    ] {
+        rejected(&with_node(bad), "INVALID_LLM_CONFIG");
     }
 }

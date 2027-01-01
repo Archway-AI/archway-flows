@@ -9,6 +9,10 @@
 
 Archway Flows is an Apache-2.0 durable automation engine for commerce, operations, and AI agents. It runs pinned-version workflows on Temporal (MIT) with a Rust worker (`temporalio-sdk`, `wasmi`, QuickJS-NG, and `rmcp`) and enforces tenant isolation in PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`). Standalone authoring and simulation work out of the box, and optional Archway Connect and Action Ledger add vaulted credentials and governed approvals.
 
+![Archway Flows Studio visual workflow canvas](docs/assets/flows-studio.png)
+
+*Flows Studio displays the `subscriptions-dunning-recovery` starter template in standalone mode. The graph connects a trigger, a 1-day wait, a branch check, and an Action Ledger approval beside a zero-write dry-run trace.*
+
 ## Architecture
 
 ```mermaid

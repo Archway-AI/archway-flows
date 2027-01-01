@@ -381,6 +381,13 @@ impl ShapeOperation {
         Ok(Value::Array(output))
     }
 
+    pub(crate) fn compute_legacy(self) -> Result<Value, DataError> {
+        match self {
+            Self::Aggregate { input, spec } => flows_data::aggregate_legacy(&items(input)?, &spec),
+            other => other.compute(),
+        }
+    }
+
     pub(crate) fn compute(self) -> Result<Value, DataError> {
         match self {
             Self::Transform { input, ctx, spec } => {

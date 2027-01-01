@@ -48,7 +48,7 @@ jobs:
           cargo build --locked -p flows-js-runner --bin flows-js-runner
           cargo test --workspace --exclude flows-worker
           (umask 077 && cargo test --locked -p flows-data --lib)
-          cargo test -p flows-worker --lib --bins --test ledger_conformance
+          cargo test -p flows-worker --lib --bins --test ledger_conformance --test replay_origin_main_compat
       - name: Run cargo-deny license, advisory, and source audit
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -166,19 +166,61 @@ jobs:
           FLOWS_REQUIRE_WASM: "1"
           FLOWS_TEST_BOOTSTRAP: "1"
         run: pnpm -r --workspace-concurrency=1 test
-      - name: Run all 15 CLI starter dry-runs and Phase 2 soak script
+      - name: Run commerce-mcp typecheck and tests (when present)
         run: |
-          for flow in \
-            examples/extensions/commerce-unfulfilled-order-followup.flow.json \
-            examples/extensions/subscriptions-dunning-escalation.flow.json \
-            examples/extensions/reviews-sla-escalation.flow.json \
-            examples/templates/*.flow.json; do
-            node packages/cli/dist/index.js test "$flow" --dry-run | node -e '
+          if [ -d packages/commerce-mcp ]; then pnpm --filter @archwayai/flows-commerce-mcp run typecheck && pnpm --filter @archwayai/flows-commerce-mcp test; fi
+      - name: Run all CLI example dry-runs (strict when supported) and Phase 2 soak script
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cli_help="$(node packages/cli/dist/index.js test --help 2>&1 || true)"
+          strict_mode=0
+          cli_flags=(--dry-run)
+          if [[ "$cli_help" == *"--strict"* ]]; then
+            strict_mode=1
+            cli_flags+=(--strict)
+          fi
+          flows=(
+            examples/*.flow.json
+            examples/extensions/*.flow.json
+            examples/templates/*.flow.json
+            examples/standalone/*.flow.json
+          )
+          count=0
+          for flow in ${flows[@]+"${flows[@]}"}; do
+            node packages/cli/dist/index.js test "$flow" "${cli_flags[@]}" | STRICT_MODE="$strict_mode" node -e '
               const fs = require("node:fs");
+              const flow = process.argv[1];
               const r = JSON.parse(fs.readFileSync(0, "utf8"));
-              if (r.ok !== true || r.dryRun !== true || r.executedExternalWrites !== 0) process.exit(1);
-            '
+              const strict = process.env.STRICT_MODE === "1";
+              const baseOk = r.ok === true && r.dryRun === true && r.executedExternalWrites === 0;
+              const strictOk = !strict || (
+                r.liveProviderVerified === false &&
+                (r.simulatedDecisionPathVerified === undefined || r.simulatedDecisionPathVerified === true)
+              );
+              if (!baseOk || !strictOk) {
+                console.error(`Dry-run assertion failed for ${flow}:`, JSON.stringify({
+                  ok: r.ok,
+                  dryRun: r.dryRun,
+                  executedExternalWrites: r.executedExternalWrites,
+                  liveProviderVerified: r.liveProviderVerified,
+                  simulatedDecisionPathVerified: r.simulatedDecisionPathVerified,
+                }));
+                process.exit(1);
+              }
+            ' "$flow"
+            count=$((count + 1))
           done
+          min_expected=22
+          if [ -d examples/standalone ]; then
+            min_expected=32
+          fi
+          echo "Passed ${count} CLI example dry-runs (strict=${strict_mode}, min_expected=${min_expected})"
+          if [ "$count" -lt "$min_expected" ]; then
+            echo "Expected at least ${min_expected} CLI example dry-runs, ran ${count}" >&2
+            exit 1
+          fi
           node scripts/soak-phase2.mjs
       - name: Live Flows Studio Next.js SSR smoke check
         run: |
@@ -256,8 +298,11 @@ jobs:
           cargo test -p flows-worker --test wave1_3_worker -- --nocapture
           cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
           cargo test -p flows-worker --test wave5_3_triggers -- --nocapture
+          cargo test -p flows-worker --test standalone_approval_e2e -- --nocapture
+          cargo test -p flows-worker --test merchant_workflows_e2e -- --nocapture
           cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
+          if [ -f scripts/e2e-standalone-stack.mjs ]; then FLOWS_REQUIRE_PHASE4=1 FLOWS_WORKER_BIN=target/debug/flows-worker node scripts/e2e-standalone-stack.mjs; fi
 
   standalone:
     name: Self-hosted draft and simulation

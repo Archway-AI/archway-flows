@@ -101,7 +101,7 @@ assert.equal(scanRawSecrets(consoleManifest).length, 0);
 
 // 2. Verify agent-pack manifest digests, byte lengths, file completeness, and config validity
 const packManifest = JSON.parse(fs.readFileSync("agent-pack/archway.manifest.json", "utf8"));
-assert.equal(packManifest.schema, "archway.agent_pack.v1");
+assert.equal(packManifest.schema, "archway.agent-pack.v1");
 assert.equal(packManifest.config_schema, "archway.flows.config.v1");
 const actualFiles = [];
 const walk = (dir, prefix = "") => {

@@ -97,7 +97,7 @@ const PINNED_ORIGINS: Record<Exclude<LlmGatewayProvider, 'gateway'>, string> = {
   openrouter: 'https://openrouter.ai',
 };
 
-const ANTHROPIC_API_VERSION = '2026-10-21';
+const ANTHROPIC_API_VERSION = '2023-06-01';
 const API_KEY_RE = /^[\x21-\x7e]{8,512}$/;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const GEMINI_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -936,6 +936,8 @@ function isGatewayProvider(value: string): value is LlmGatewayProvider {
   return PROVIDER_NAMES.has(value);
 }
 
+const REQUIRED_ENV_SETTINGS: ReadonlySet<string> = new Set(['PROVIDER', 'MODEL', 'API_KEY']);
+
 export function resolveLlmGatewayConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): LlmGatewayConfig | null {
@@ -946,7 +948,12 @@ export function resolveLlmGatewayConfigFromEnv(
   if ([...settings.values()].every(value => value === '')) return null;
   for (const [setting, value] of settings) {
     if (!ENV_SETTINGS.has(setting)) throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is not a recognized setting`);
-    if (value === '') throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is set but blank`);
+    if (value === '') {
+      if (REQUIRED_ENV_SETTINGS.has(setting)) {
+        throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is set but blank`);
+      }
+      settings.delete(setting);
+    }
   }
   const required = (setting: string): string => {
     const value = settings.get(setting);

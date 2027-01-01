@@ -138,6 +138,79 @@ export function definitionRequiresV2Bridge(
   return false;
 }
 
+export interface DiscoveryRuntimeModeMetadata {
+  readonly demoMode?: boolean;
+  readonly runtimeMode?: 'demo' | 'live' | string;
+}
+
+function normalizeNonEmptyModeString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function extractDiscoveryRuntimeMode(envelope: Record<string, unknown>): DiscoveryRuntimeModeMetadata {
+  const rawMeta = envelope._meta;
+  const meta =
+    rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
+      ? (rawMeta as Record<string, unknown>)
+      : undefined;
+
+  const booleanMarkers = [
+    envelope.demoMode,
+    envelope.demo_mode,
+    meta?.demoMode,
+    meta?.demo_mode,
+    meta?.simulated,
+  ].filter((value): value is boolean => typeof value === 'boolean');
+
+  const stringModes = [
+    normalizeNonEmptyModeString(envelope.runtimeMode),
+    normalizeNonEmptyModeString(envelope.runtime_mode),
+    normalizeNonEmptyModeString(meta?.runtimeMode),
+    normalizeNonEmptyModeString(meta?.runtime_mode),
+    normalizeNonEmptyModeString(meta?.mode),
+  ].filter((value): value is string => value !== undefined);
+
+  const anyBooleanDemoTrue = booleanMarkers.some(flag => flag === true);
+  const anyBooleanDemoFalse = booleanMarkers.some(flag => flag === false);
+  const anyStringDemo = stringModes.some(mode => {
+    const lower = mode.toLowerCase();
+    return lower === 'demo' || lower === 'simulated';
+  });
+  const anyStringLive = stringModes.some(mode => mode.toLowerCase() === 'live');
+  const firstStringMode = stringModes[0];
+
+  if (anyBooleanDemoTrue || anyStringDemo) {
+    const lowerFirst = firstStringMode?.toLowerCase();
+    const runtimeMode =
+      firstStringMode && lowerFirst !== 'live' && lowerFirst !== 'demo' && lowerFirst !== 'simulated'
+        ? firstStringMode
+        : 'demo';
+    return { demoMode: true, runtimeMode };
+  }
+
+  if (anyStringLive) {
+    const runtimeMode =
+      firstStringMode && firstStringMode.toLowerCase() !== 'live'
+        ? firstStringMode
+        : 'live';
+    return { demoMode: false, runtimeMode };
+  }
+
+  if (anyBooleanDemoFalse) {
+    return firstStringMode !== undefined
+      ? { demoMode: false, runtimeMode: firstStringMode }
+      : { demoMode: false };
+  }
+
+  if (firstStringMode !== undefined) {
+    return { runtimeMode: firstStringMode };
+  }
+
+  return {};
+}
+
 export class HttpWorkflowStarter implements WorkflowStarter {
   constructor(private readonly options: HttpWorkflowStarterOptions) {}
 
@@ -310,12 +383,15 @@ export class HttpWorkflowStarter implements WorkflowStarter {
     ) {
       throw new Error('Invalid Connect discovery response');
     }
+    const mode = extractDiscoveryRuntimeMode(envelope);
     return {
       liveAvailable: envelope.liveAvailable,
       tools: envelope.tools as ConnectToolsDiscoveryResult['tools'],
       skippedCount: typeof envelope.skippedCount === 'number' ? envelope.skippedCount : 0,
       truncated: envelope.truncated === true,
       ...(typeof envelope.reason === 'string' ? { reason: envelope.reason } : {}),
+      ...(mode.demoMode !== undefined ? { demoMode: mode.demoMode } : {}),
+      ...(mode.runtimeMode !== undefined ? { runtimeMode: mode.runtimeMode } : {}),
     };
   }
 }

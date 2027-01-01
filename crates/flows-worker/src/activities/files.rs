@@ -10,10 +10,12 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use temporalio_sdk::activities::ActivityError;
 
+use crate::shadow::ShadowContext;
+
 use super::{
     FlowActivities,
     data::data_error,
-    failure,
+    failure, failure_with_message,
     formats::{
         CsvGenerateOptions, CsvHeaders, CsvParseOptions, FormatError, PdfLimits, XmlLimits,
         ZipLimits, csv_generate, csv_parse, pdf_extract_text, xlsx_parse, xml_parse,
@@ -339,9 +341,19 @@ impl FlowActivities {
         self.externalize(&input.org_id, value).await
     }
 
+    #[cfg(test)]
     pub(super) async fn transform_file(
         &self,
         input: FileTransformInput,
+    ) -> Result<Value, ActivityError> {
+        self.transform_file_with_context(input, ShadowContext::default())
+            .await
+    }
+
+    pub(super) async fn transform_file_with_context(
+        &self,
+        input: FileTransformInput,
+        shadow_ctx: ShadowContext,
     ) -> Result<Value, ActivityError> {
         flows_data::validate_org_id(&input.org_id).map_err(data_error)?;
         if !matches!(input.output_mode.as_deref(), None | Some("json" | "blob")) {
@@ -361,7 +373,7 @@ impl FlowActivities {
             "xlsx_parse" => self.xlsx_parse_op(&input, &limits).await,
             "pdf_extract_text" => self.pdf_op(&input, &limits).await,
             "blob_fetch" => self.blob_fetch_op(&input, &limits).await,
-            "blob_put" => self.blob_put_op(&input, &limits).await,
+            "blob_put" => self.blob_put_op(&input, &limits, shadow_ctx).await,
             _ => Err(invalid()),
         }
     }
@@ -505,7 +517,7 @@ impl FlowActivities {
             .insert("accept".into(), HeaderValueSpec::Literal("*/*".into()));
         let client = self
             .outbound
-            .client(limits.input, REMOTE_TIMEOUT)
+            .client_with_redirects(limits.input, REMOTE_TIMEOUT, 5)
             .map_err(http_error)?;
         let response = client
             .execute(&input.org_id, request)
@@ -536,6 +548,7 @@ impl FlowActivities {
         &self,
         input: &FileTransformInput,
         limits: &Limits,
+        shadow_ctx: ShadowContext,
     ) -> Result<Value, ActivityError> {
         let url = input.url.clone().ok_or_else(invalid)?;
         let key = input
@@ -555,8 +568,39 @@ impl FlowActivities {
         }
         let digest = hex::encode(Sha256::digest(&payload.bytes));
         let size = payload.bytes.len();
+        let headers = self.remote_headers(input)?;
+        if let Some(sink) = &self.shadow_sink {
+            let flow_slug = shadow_ctx.flow_slug.as_deref().unwrap_or("unknown");
+            let run_id = shadow_ctx.run_id.as_deref().unwrap_or("unknown");
+            let step_id = shadow_ctx.step_id.as_deref().unwrap_or("blob_put");
+            let shadow_out = sink
+                .sink_http_mutation(
+                    &input.org_id,
+                    flow_slug,
+                    run_id,
+                    step_id,
+                    &url,
+                    "PUT",
+                    json!({
+                        "bytes": size,
+                        "sha256": digest,
+                        "contentType": content_type,
+                        "idempotencyKey": key,
+                    }),
+                )
+                .await
+                .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
+            return Ok(json!({
+                "status": shadow_out.get("status").and_then(Value::as_u64).unwrap_or(200),
+                "bytes": size,
+                "sha256": digest,
+                "idempotencyKey": key,
+                "shadow": true,
+                "receiptId": shadow_out.get("receiptId").cloned().unwrap_or(Value::Null),
+            }));
+        }
         let mut request = HttpRequest::new(Method::PUT, url);
-        request.headers = self.remote_headers(input)?;
+        request.headers = headers;
         request.headers.insert(
             "content-type".into(),
             HeaderValueSpec::Literal(content_type),
@@ -629,7 +673,7 @@ mod tests {
     use crate::activities::{
         formats::crc32,
         outbound_testkit::{
-            Mock, Reply, Seen, expect_code, flow_activities, mock, strict_activities,
+            API_KEY, Mock, Reply, Seen, expect_code, flow_activities, mock, strict_activities,
         },
     };
     use axum::http::StatusCode;
@@ -1091,8 +1135,37 @@ mod tests {
         let a = flow_activities(&[hop.addr, target.addr], None);
         let mut follow = input("blob_fetch", None, json!({}));
         follow.url = Some(hop.url("/start"));
-        expect_code(run(&a, follow).await, "TOO_MANY_REDIRECTS", true);
-        assert!(target.requests().is_empty());
+        let fetched = run(&a, follow).await.unwrap();
+        let (reference, _) = blob_ref_from_value("org", &fetched).unwrap();
+        let bytes = a.blob_store.get("org", &reference).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"secret");
+        assert_eq!(target.requests().len(), 1);
+
+        let ssrf_redirect: Reply = Arc::new(|_: &Seen| {
+            (
+                StatusCode::FOUND,
+                vec![("location", "http://169.254.169.254/latest/meta-data".into())],
+                Vec::new(),
+            )
+        });
+        let ssrf_hop = mock(ssrf_redirect).await;
+        let a_ssrf = flow_activities(&[ssrf_hop.addr], None);
+        let mut blocked_hop = input("blob_fetch", None, json!({}));
+        blocked_hop.url = Some(ssrf_hop.url("/start"));
+        expect_code(run(&a_ssrf, blocked_hop).await, "SSRF_BLOCKED", true);
+
+        let loop_reply: Reply = Arc::new(|_: &Seen| {
+            (
+                StatusCode::FOUND,
+                vec![("location", "/loop".into())],
+                Vec::new(),
+            )
+        });
+        let loop_srv = mock(loop_reply).await;
+        let a_loop = flow_activities(&[loop_srv.addr], None);
+        let mut too_many = input("blob_fetch", None, json!({}));
+        too_many.url = Some(loop_srv.url("/loop"));
+        expect_code(run(&a_loop, too_many).await, "TOO_MANY_REDIRECTS", true);
 
         for (status, code, permanent) in [
             (404, "FILE_REMOTE_REJECTED", true),
@@ -1111,6 +1184,62 @@ mod tests {
             fetch.url = Some(server.url("/x"));
             expect_code(run(&a, fetch).await, code, permanent);
         }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_strips_authorization_on_cross_origin_redirect() {
+        let target = mock(bytes_reply(
+            "application/octet-stream",
+            b"redirected-payload".to_vec(),
+        ))
+        .await;
+        let target_url = format!("http://cdn.example:{}/asset.bin", target.addr.port());
+        let redirect: Reply = Arc::new(move |_: &Seen| {
+            (
+                StatusCode::FOUND,
+                vec![("location", target_url.clone())],
+                Vec::new(),
+            )
+        });
+        let origin = mock(redirect).await;
+        let a = flow_activities(&[origin.addr, target.addr], None);
+
+        let mut fetch = input("blob_fetch", None, json!({}));
+        fetch.url = Some(format!(
+            "http://origin.example:{}/download",
+            origin.addr.port()
+        ));
+        fetch.credential_ref = Some("connect:primary/download".into());
+
+        let fetched = run(&a, fetch).await.unwrap();
+        let (reference, _) = blob_ref_from_value("org", &fetched).unwrap();
+        let bytes = a.blob_store.get("org", &reference).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"redirected-payload");
+
+        let origin_requests = origin.requests();
+        assert_eq!(origin_requests.len(), 1);
+        assert_eq!(
+            origin_requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("Bearer {API_KEY}")).as_deref()
+        );
+
+        let target_requests = target.requests();
+        assert_eq!(target_requests.len(), 1);
+        assert!(target_requests[0].headers.get("authorization").is_none());
+        assert_eq!(
+            target_requests[0]
+                .headers
+                .get("accept")
+                .and_then(|value| value.to_str().ok()),
+            Some("*/*")
+        );
+        for value in target_requests[0].headers.values() {
+            assert!(!value.to_str().unwrap_or_default().contains(API_KEY));
+        }
+        assert!(!fetched.to_string().contains(API_KEY));
     }
 
     async fn put_target() -> (Mock, FlowActivities) {
@@ -1205,5 +1334,23 @@ mod tests {
         let mut capped = oversized;
         capped.max_input_bytes = Some(1024);
         expect_code(run(&a, capped).await, "FILE_LIMIT_EXCEEDED", true);
+    }
+
+    #[tokio::test]
+    async fn blob_put_is_intercepted_in_shadow_mode_with_zero_outbound_puts() {
+        let target = mock(bytes_reply("application/json", b"{\"ok\":true}".to_vec())).await;
+        let mut a = flow_activities(&[target.addr], None);
+        a.shadow_sink = Some(crate::shadow::ShadowSink::new(None).unwrap());
+        let mut put = input("blob_put", Some(json!("hello world")), json!({}));
+        put.url = Some(target.url("/upload"));
+        put.idempotency_key = Some("put-shadow-key-01".into());
+        let out = run(&a, put).await.unwrap();
+        assert_eq!(out["shadow"], json!(true));
+        assert_eq!(out["bytes"], json!(11));
+        assert_eq!(out["idempotencyKey"], json!("put-shadow-key-01"));
+        assert!(
+            target.requests().is_empty(),
+            "shadow mode must perform zero live outbound PUT requests"
+        );
     }
 }

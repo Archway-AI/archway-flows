@@ -73,14 +73,14 @@ test('server.js resolves the provider from process.env and hands it to createApp
     '      return {',
     "        format: 'module',",
     '        shortCircuit: true,',
-    '        source: `export function createPool() { return { async end() {} }; } export async function assertNonPrivilegedRuntimeRole() {} export async function assertEncKvWebhookSecretRefSupported() {}`,',
+    '        source: `export function createPool() { return { async end() {} }; } export async function assertPostgresVersionSupported() { return { serverVersionNum: 180000, serverVersion: "18.0" }; } export async function assertNonPrivilegedRuntimeRole() {} export async function assertEncKvWebhookSecretRefSupported() {}`,',
     '      };',
     '    }',
     "    if (url === 'stub://api-index') {",
     '      return {',
     "        format: 'module',",
     '        shortCircuit: true,',
-    '        source: `import * as real from ${JSON.stringify(realIndexUrl)}; export * from ${JSON.stringify(realIndexUrl)}; export function createApp(opts) { globalThis.__TEST_SERVER_CAPTURE__.createAppCalls.push({ hasCopilotKey: Object.prototype.hasOwnProperty.call(opts, "copilotProvider"), copilotType: typeof opts.copilotProvider }); return { fetch: async () => new Response("ok") }; }`,',
+    '        source: `import * as real from ${JSON.stringify(realIndexUrl)}; export * from ${JSON.stringify(realIndexUrl)}; export function createApp(opts) { globalThis.__TEST_SERVER_CAPTURE__.createAppCalls.push({ hasCopilotKey: Object.prototype.hasOwnProperty.call(opts, "copilotProvider"), copilotType: typeof opts.copilotProvider, hasIngressRateLimiter: Object.prototype.hasOwnProperty.call(opts, "ingressRateLimiter"), rateLimiterClasses: opts.rateLimiters ? Object.keys(opts.rateLimiters).sort() : [] }); return { fetch: async () => new Response("ok") }; }`,',
     '      };',
     '    }',
     '    return next(url, context);',
@@ -101,10 +101,17 @@ test('server.js resolves the provider from process.env and hands it to createApp
   assert.equal(configuredRes.status, 0, configuredRes.stderr);
   assert.equal(configuredRes.stderr.includes(SERVE_MARKER), true, 'expected serve stub marker on configured startup');
   const configuredOut = JSON.parse(configuredRes.stdout) as {
-    createAppCalls: Array<{ hasCopilotKey: boolean; copilotType: string }>;
+    createAppCalls: Array<{ hasCopilotKey: boolean; copilotType: string; hasIngressRateLimiter: boolean; rateLimiterClasses: string[] }>;
     serveCalls: Array<{ port: number; hostname: string }>;
   };
-  assert.deepEqual(configuredOut.createAppCalls, [{ hasCopilotKey: true, copilotType: 'function' }]);
+  assert.deepEqual(configuredOut.createAppCalls, [
+    {
+      hasCopilotKey: true,
+      copilotType: 'function',
+      hasIngressRateLimiter: false,
+      rateLimiterClasses: ['blobs', 'connections', 'ledger', 'mcp', 'test_step', 'webhook'],
+    },
+  ]);
   assert.deepEqual(configuredOut.serveCalls, [{ port: 3999, hostname: '127.0.0.1' }]);
 
   // 2. Unset LLM gateway -> server.js omits copilotProvider so deterministic Copilot runs and starts HTTP server
@@ -112,10 +119,17 @@ test('server.js resolves the provider from process.env and hands it to createApp
   assert.equal(unsetRes.status, 0, unsetRes.stderr);
   assert.equal(unsetRes.stderr.includes(SERVE_MARKER), true, 'expected serve stub marker on unset startup');
   const unsetOut = JSON.parse(unsetRes.stdout) as {
-    createAppCalls: Array<{ hasCopilotKey: boolean; copilotType: string }>;
+    createAppCalls: Array<{ hasCopilotKey: boolean; copilotType: string; hasIngressRateLimiter: boolean; rateLimiterClasses: string[] }>;
     serveCalls: Array<{ port: number; hostname: string }>;
   };
-  assert.deepEqual(unsetOut.createAppCalls, [{ hasCopilotKey: false, copilotType: 'undefined' }]);
+  assert.deepEqual(unsetOut.createAppCalls, [
+    {
+      hasCopilotKey: false,
+      copilotType: 'undefined',
+      hasIngressRateLimiter: false,
+      rateLimiterClasses: ['blobs', 'connections', 'ledger', 'mcp', 'test_step', 'webhook'],
+    },
+  ]);
   assert.deepEqual(unsetOut.serveCalls, [{ port: 3999, hostname: '127.0.0.1' }]);
 
   // 3. Partial/invalid LLM gateway config -> server.js fails closed before starting HTTP server
