@@ -35,7 +35,7 @@ export class Wave5bApiError extends Error {
 export function safeErrorMessage(status: number): string {
   if (status === 401 || status === 403) return 'You are not authorized to perform this action.';
   if (status === 404) return 'That item could not be found.';
-  if (status === 409) return 'That change conflicts with the current state. Refresh and try again.';
+  if (status === 409) return 'That change conflicts with the current state. Review the change and try again.';
   if (status === 422 || status === 400) return 'The request was not accepted. Check your input and try again.';
   if (status === 408) return 'The request timed out. Please try again.';
   if (status === 429) return 'Too many requests. Please wait a moment and try again.';

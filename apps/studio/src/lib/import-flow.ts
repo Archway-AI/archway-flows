@@ -1,6 +1,7 @@
 import {
   applyN8nCredentialMappings,
   auditFlowAccountRequirements,
+  getWebhookProvider,
   importN8nWorkflow,
   importShopifyFlow,
   isValidSecretRef,
@@ -96,6 +97,12 @@ export interface MigrationAssessment {
   readonly stepDiffs: readonly MigrationStepDiff[];
 }
 
+export interface ImportTurnedOffStep {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly reviewReason?: string;
+}
+
 export interface StudioFlowImportSuccessOrBlocked {
   readonly kind: 'flow';
   readonly source: 'n8n' | 'shopify';
@@ -111,6 +118,7 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly warnings: readonly StudioImportIssue[];
   readonly liquidTranslations: readonly LiquidTranslationPreviewRow[];
   readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
+  readonly turnedOffSteps: readonly ImportTurnedOffStep[];
   readonly credentialMappings: readonly N8nCredentialMapping[];
   readonly graph: ImportGraphPreview | null;
   readonly migrationAssessment: MigrationAssessment;
@@ -132,6 +140,7 @@ export interface ImportPlaceholderWarning {
 }
 
 export interface ImportGraphNode {
+  readonly stepLabel: string | null;
   readonly id: string;
   readonly label: string;
   readonly type: string;
@@ -356,6 +365,7 @@ function blockedFlowPreview(
     warnings: [],
     liquidTranslations: [],
     placeholderWarnings: [],
+    turnedOffSteps: [],
     credentialMappings: [],
     graph: null,
     migrationAssessment: {
@@ -809,6 +819,7 @@ function finalizeFlowImport(
         readonly code: string;
         readonly message: string;
         readonly nodeId?: string;
+        readonly stepId?: string;
         readonly nodeName?: string;
         readonly suggestedConnectTool?: string;
       }[];
@@ -868,6 +879,7 @@ function finalizeFlowImport(
   }
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
   const placeholders = withoutRawSecrets(collectPlaceholderWarnings(result.definition, result.report.warnings), []);
+  const turnedOffSteps = withoutRawSecrets(collectTurnedOffSteps(result.definition, result.report.warnings), []);
   const clonedDefinition = ok ? (structuredClone(result.definition) as Record<string, unknown>) : null;
   if (clonedDefinition && placeholders.length > 0) {
     stampMigrationPlaceholders(clonedDefinition, new Map(placeholders.map(item => [item.nodeId, item])));
@@ -885,6 +897,15 @@ function finalizeFlowImport(
     sourceHints,
   });
 
+  const missingToolSteps = new Set<string>();
+  if (ok && source === 'shopify') {
+    for (const warning of result.report.warnings) {
+      if (warning.code === 'SHOPIFY_CONNECT_TOOL_PIN_REQUIRED' && warning.stepId) {
+        missingToolSteps.add(warning.stepId);
+      }
+    }
+  }
+
   return {
     kind: 'flow',
     source,
@@ -892,16 +913,17 @@ function finalizeFlowImport(
     sourceName: result.report.sourceName,
     definition: clonedDefinition ? (clonedDefinition as unknown as StudioFlow) : null,
     nodeCount: nodes.length,
-    mappedNodes: result.report.mappedNodes,
-    fallbackNodes: result.report.fallbackNodes,
+    mappedNodes: result.report.mappedNodes - missingToolSteps.size,
+    fallbackNodes: result.report.fallbackNodes + missingToolSteps.size,
     translatedExpressions: result.report.translatedExpressions,
     strippedCredentials: result.report.strippedCredentials,
     errors,
     warnings,
     liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
     placeholderWarnings: placeholders,
+    turnedOffSteps,
     credentialMappings: safeCredentialMappings,
-    graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set(placeholders.map(item => item.nodeId))), null) : null,
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set([...placeholders, ...turnedOffSteps].map(item => item.nodeId))), null) : null,
     migrationAssessment,
   };
 }
@@ -1015,6 +1037,23 @@ function collectPlaceholderWarnings(
   });
 }
 
+function collectTurnedOffSteps(
+  definition: Record<string, unknown>,
+  warnings: readonly { readonly code: string; readonly nodeId?: string }[],
+): ImportTurnedOffStep[] {
+  const turnedOff = new Set(
+    warnings.flatMap(warning => (warning.code === 'N8N_DISABLED_NODE' && warning.nodeId ? [warning.nodeId] : [])),
+  );
+  const rawNodes = Array.isArray(definition.nodes) ? definition.nodes : [];
+  return collectAllNodes(rawNodes).flatMap(node => {
+    if (typeof node.id !== 'string' || !turnedOff.delete(node.id) || isMigrationPlaceholderNode(node)) return [];
+    const reviewReason = isManualReviewRequired(node)
+      ? withoutRawSecrets(extractManualReviewReasons(node, 'node').join(' '), 'Review this migrated step before publishing.')
+      : undefined;
+    return [{ nodeId: node.id, title: stepTitle(node), ...(reviewReason ? { reviewReason } : {}) }];
+  });
+}
+
 const JARGON_RE = /\bnoops?\b|\bnodes?\b|\bmapped\b|secretRef|\$[A-Za-z_]+|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\bconnect:[a-z]|\bcredentials?\b|\bJSON\b|\bYAML\b|\bAST\b|\bschema\b|\bpayload\b/i;
 
 export function plainImportText(message: string, fallback: string): string {
@@ -1025,6 +1064,7 @@ export function plainImportText(message: string, fallback: string): string {
 const PLAIN_ISSUES: Readonly<Record<string, string>> = {
   N8N_CREDENTIALS_STRIPPED: 'Saved sign-in details were left out. Choose an account before running this step.',
   N8N_HTTP_AUTH_MAPPED: 'This web request needs a sign-in from Connected accounts. Choose one before publishing.',
+  N8N_DISABLED_NODE: 'A step was turned off in the file. It stays as a placeholder.',
   N8N_UNSUPPORTED_NODE: 'This step became a placeholder and blocks publishing until you replace or remove it.',
   N8N_SAAS_DESCRIPTOR_REQUIRED: 'This step needs a matching app tool before it can be brought in. Connect the app or replace the step.',
   SHOPIFY_ACTION_UNSUPPORTED: 'This step became a placeholder and blocks publishing until you replace or remove it.',
@@ -1216,9 +1256,17 @@ export function buildImportGraphPreview(
   const place = (id: string, raw: Record<string, unknown>, role: ImportGraphNode['role'], column: number) => {
     const row = rowsByColumn.get(column) ?? 0;
     rowsByColumn.set(column, row + 1);
+    const label = graphLabel(raw, id);
+    const provider = role === 'trigger' && raw.type === 'webhook' && typeof raw.provider === 'string'
+      ? getWebhookProvider(raw.provider)
+      : undefined;
+    const stepLabel = typeof raw.title === 'string' && raw.title.trim()
+      ? label
+      : provider ? `${provider.name} trigger` : null;
     nodes.push({
       id,
-      label: graphLabel(raw, id),
+      label,
+      stepLabel,
       type: typeof raw.type === 'string' ? raw.type : '',
       role,
       column,

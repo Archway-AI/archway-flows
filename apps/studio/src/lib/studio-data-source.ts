@@ -15,16 +15,25 @@ export function getStudioDataSource(apiEnabled: boolean, fetcher?: typeof fetch)
 export function createStudioSession(
   apiEnabled: boolean,
   { orgId, replayScope }: Pick<ServerFrameContext, 'orgId' | 'replayScope'>,
-  onContextChanged: () => void,
+  onContextChanged: (changed: boolean) => void,
 ) {
+  let activeConflict: symbol | undefined;
   const scopedFetch: typeof fetch | undefined = orgId && replayScope ? async (input, init) => {
     const headers = new Headers(init?.headers);
     headers.set('X-Archway-Expected-Org-Id', orgId);
     headers.set('X-Archway-Expected-Scope', replayScope);
+    const conflictAtStart = activeConflict;
     const response = await globalThis.fetch(input, { ...init, headers });
     if (response.status === 409) {
       const conflict = await response.clone().json().catch(() => null);
-      if (conflict?.error === 'org_context_changed') onContextChanged();
+      if (conflict?.error === 'org_context_changed') {
+        activeConflict = Symbol();
+        onContextChanged(true);
+      }
+    } else if (response.ok && activeConflict && conflictAtStart === activeConflict) {
+      // An older response cannot confirm a return after a later switch.
+      activeConflict = undefined;
+      onContextChanged(false);
     }
     return response;
   } : undefined;

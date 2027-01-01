@@ -133,6 +133,30 @@ test('live apply stops when the plan fails', async () => {
   assert.equal(JSON.parse(captured.out()).code, 'VALIDATION_ERROR');
 });
 
+test('the pre-order demo previews an approval and note without contacting a service', async () => {
+  const trigger = fileURLToPath(new URL('../../../examples/triggers/pre-order.json', import.meta.url));
+  const result = capture();
+  result.io.fetch = async () => { throw new Error('The demo must stay offline'); };
+  assert.equal(await runCli(['test', example, '--dry-run', '--trigger', trigger], result.io), 0);
+  const trace = JSON.parse(result.out());
+  assert.equal(trace.finalStatus, 'succeeded');
+  assert.equal(trace.executedReadOnlyHooks, 0);
+  assert.equal(trace.executedExternalWrites, 0);
+  assert.equal(trace.steps.length, 4);
+  const [branch, lookup, approval, note] = trace.steps;
+  assert.equal(branch.output.result, true);
+  assert.equal(lookup.output.args.orderId, 'demo-1042');
+  assert.equal(approval.output.decision, 'approved');
+  assert.equal(note.output.args.note, 'Approved manual hold for order demo-1042');
+  assert.equal(note.skippedWrite, true);
+
+  const empty = capture();
+  assert.equal(await runCli(['test', example, '--dry-run'], empty.io), 0);
+  const skipped = JSON.parse(empty.out());
+  assert.equal(skipped.steps.length, 1);
+  assert.equal(skipped.steps[0].output.result, false);
+});
+
 test('test command simulates estate flows, accepts trigger input, and rejects invalid flows', async () => {
   for (const name of ['commerce-unfulfilled-order-followup', 'reviews-sla-escalation', 'subscriptions-dunning-escalation']) {
     const path = fileURLToPath(new URL(`../../../examples/extensions/${name}.flow.json`, import.meta.url));

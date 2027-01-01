@@ -45,7 +45,7 @@ export function studioSearch(source: StudioDataSource, create: boolean, visit: (
     const [automations, history, catalog] = await Promise.allSettled([
       lists.flows(), lists.runs(), lists.extensions(),
     ]);
-    const flows = automations.status === 'fulfilled' ? automations.value : [];
+    const flows = automations.status === 'fulfilled' ? automations.value.filter(flow => flow.slug) : [];
     const runs = history.status === 'fulfilled' ? history.value.slice(0, 50) : [];
     const names = new Map(flows.map(flow => [flow.slug, flow.title]));
     const matches = (value?: string) => value?.toLowerCase().includes(term);
@@ -67,8 +67,11 @@ export function studioSearch(source: StudioDataSource, create: boolean, visit: (
     }
     const failure = [automations, history, catalog].find(reply => reply.status === 'rejected');
     if (failure && !rows.length) throw failure.reason;
-    if (rows.length) rows.push(result('Runs', 'Run search covers the 50 newest runs.', '/runs',
-      failure ? 'Some results could not load.' : undefined, 'Open runs'));
+    if (rows.length) {
+      const label = history.status === 'rejected' ? 'Recent runs could not load.' : 'Run search covers the 50 newest runs.';
+      const otherFailure = automations.status === 'rejected' || catalog.status === 'rejected';
+      rows.push(result('Runs', label, '/runs', otherFailure ? 'Some results could not load.' : undefined, 'Open runs'));
+    }
     return rows;
   };
 }

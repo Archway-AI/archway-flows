@@ -93,6 +93,29 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
     expect(consolePageGate(new URL('/?org_id=org_a&org_id=org_b', page), 'org_a')?.status).toBe(400);
   });
 
+  it('keeps the requested run, organization and store on a temporary outage without restarting sign-in', async () => {
+    const config = makeConfig();
+    const page = new URL('https://flows.archwayai.com/runs?org_id=org_a&store_id=s1&run=24&q=example');
+    const entry = consolePageGate(page)!;
+    const start = startConsoleSignIn(new Request(entry.headers.get('location')!), config);
+    const state = new URL(start.headers.get('location')!).searchParams.get('state')!;
+    const callback = new URL(config.redirectUri);
+    callback.search = new URLSearchParams({ state, code: 'synthetic' }).toString();
+    const result = await completeConsoleSignInCallback(
+      new Request(callback, { headers: { cookie: start.headers.get('set-cookie')!.split(';')[0]! } }),
+      config,
+      { fetchImpl: async () => new Response('{}', { status: 503 }) },
+    );
+    const retry = new URL(result.headers.get('location')!, page);
+    expect(retry.pathname).toBe('/sign-in');
+    expect(consolePageGate(retry)).toBeUndefined();
+    expect(retry.searchParams.get('retryOrg')).toBe('org_a');
+    expect(retry.searchParams.get('retryStore')).toBe('s1');
+    const back = new URL(retry.searchParams.get('returnTo')!, page);
+    expect(back.pathname).toBe('/runs');
+    expect(Object.fromEntries(back.searchParams)).toEqual({ run: '24', org_id: 'org_a', store_id: 's1', flows_reauth: '1' });
+  });
+
   it('rejects cross-origin JWKS URL at config load time', () => {
     process.env.ARCHWAY_CONSOLE_URL = 'https://console.archwayai.com';
     process.env.ARCHWAY_CONSOLE_CLIENT_ID = 'client_1';
@@ -199,6 +222,16 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
       throw new Error(`Unexpected fetch URL: ${url}`);
     };
 
+    const unavailable = await completeConsoleSignInCallback(
+      new Request(`https://flows.archwayai.com/api/auth/callback?code=code_123&state=${encodeURIComponent(state)}`, {
+        headers: { cookie: pendingPair },
+      }),
+      config,
+      { fetchImpl: async () => new Response('{}', { status: 503 }), nowMs: () => nowMs },
+    );
+    expect(unavailable.status).toBe(302);
+    expect(unavailable.headers.get('location')).toBe('/sign-in?error=console_unavailable&returnTo=%2Fruns&retryOrg=org_fieldwork');
+
     // Missing token_type fails RFC 6749 §5.1 validation
     const missingTokenTypeFetch: typeof fetch = async () =>
       new Response(JSON.stringify({ access_token: issuedJwt }), {
@@ -213,7 +246,7 @@ describe('Console PKCE OAuth sign-in, sealed session cookies, and frame loader',
       { fetchImpl: missingTokenTypeFetch, nowMs: () => nowMs },
     );
     expect(missingTypeRes.status).toBe(302);
-    expect(missingTypeRes.headers.get('location')).toBe('/sign-in?error=token_exchange_failed');
+    expect(missingTypeRes.headers.get('location')).toBe('/sign-in?error=token_exchange_failed&returnTo=%2Fruns&retryOrg=org_fieldwork');
 
     const other = startConsoleSignIn(
       new Request('https://flows.archwayai.com/api/auth/sign-in?org_id=org_other'),

@@ -22,6 +22,19 @@ describe('one automation in the list', () => {
     expect(cells({})[3]).toBe('—');
   });
 
+  it('shows unaddressed automations without linking back to the list', () => {
+    const html = renderToStaticMarkup(<AutomationTable rows={[
+      { slug: '', title: 'Lost', status: 'draft' },
+      { slug: '', title: 'Other', status: 'draft' },
+      { slug: 'good', title: 'Good', status: 'active' },
+    ]} />);
+    expect(html).toContain('Lost');
+    expect(html).toContain('Other');
+    expect(html.match(/<a\s/g)).toHaveLength(1);
+    expect(html).toContain('Link unavailable');
+    expect(html).toContain('href="/flows/good"');
+  });
+
   it('keeps the meaning of a table for a screen reader', () => {
     const html = renderToStaticMarkup(<AutomationTable rows={[{ slug: 'held', title: 'Hold', status: 'active' }]} />);
     for (const [tag, count] of [['table', 1], ['thead', 1], ['tbody', 1], ['tr', 2], ['th', 4], ['td', 4]] as const) {
@@ -106,5 +119,42 @@ describe('an imported file', () => {
       connections: {},
     });
     expect(said(text)).toMatch(/^Paid orders from n8n \d+ steps? brought over/);
+  });
+});
+
+describe('Shopify file summary', () => {
+  const tags = { action: 'add_order_tags', properties: { tags: ['vip', 'review'] } };
+  // The Studio's bundled tools hold none for the customer lookup, so the importer leaves it as a placeholder.
+  const lookup = { action: 'get_customer_data' };
+
+  function summary(trigger: string, action: object = tags) {
+    const preview = readImport(JSON.stringify({
+      name: 'Order tags',
+      steps: [
+        { id: 'start', type: 'TRIGGER', trigger, next: 'tag' },
+        { id: 'tag', type: 'ACTION', ...action },
+      ],
+    }), '')!;
+    return renderToStaticMarkup(<ImportSummary preview={preview} />);
+  }
+
+  it('counts one original step needing setup for an action left without a tool', () => {
+    const html = summary('shopify/orders/create', lookup);
+    expect(html).toContain('1 step brought over');
+    expect(html).toContain('1 unresolved migration placeholder blocks publishing until replaced or removed');
+  });
+
+  it('does not claim to have brought over steps in a blocked file', () => {
+    const html = summary('mystery');
+    expect(html).toContain('this from being saved');
+    expect(html).not.toContain('brought over');
+    expect(html).not.toContain('to check after import');
+  });
+
+  it('keeps the placeholder warning on a blocked file', () => {
+    const html = summary('mystery', lookup);
+    expect(html).toContain('this from being saved');
+    expect(html).toContain('1 unresolved migration placeholder blocks publishing until replaced or removed');
+    expect(html).not.toContain('brought over');
   });
 });

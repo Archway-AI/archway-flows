@@ -94,6 +94,7 @@ const MESSAGE_BY_CODE = new Map([
 ]);
 function errorMessage(status: number, body: unknown): string {
   if (!object(body)) return status >= 500 ? NO_ANSWER : `The server refused this request (${status}).`;
+  if (status === 409 && body.error === 'org_context_changed') return 'Switch back to try again.';
   const said = String(body.message ?? body.error ?? body.code ?? REQUEST_REFUSED);
   return MESSAGE_BY_CODE.get(said) ?? said;
 }
@@ -780,8 +781,9 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
               : undefined;
         const trigger = apiTrigger(row.trigger);
         const lastRun = apiLastRun(row.last_run);
+        const slug = str(row.slug);
         return {
-          slug: String(row.slug ?? ''),
+          slug: slug?.trim() ? slug : '',
           title: String(row.title ?? ''),
           ...(str(row.description) ? { description: String(row.description) } : {}),
           status: String(row.status ?? 'draft'),
@@ -791,12 +793,20 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         };
       });
     },
-    async listFlows() {
-      const [{ resources }, summaryRes] = await Promise.all([client.exportConfig(), client.listFlows()]);
+    async listFlows(summaries) {
+      const [{ resources }, rows] = await Promise.all([
+        client.exportConfig(),
+        summaries ?? client.listFlows().then(result => result.flows),
+      ]);
       const items = new Map(resources.flows.map(f => [f.slug, f]));
-      for (const row of summaryRes.flows) {
+      const unavailable: string[] = [];
+      for (const row of rows) {
         const slug = str(row.slug);
-        if (!slug || items.has(slug) || sessionDrafts.has(slug)) continue;
+        if (!slug?.trim()) {
+          unavailable.push(str(row.title)?.trim() || 'Untitled automation');
+          continue;
+        }
+        if (items.has(slug) || sessionDrafts.has(slug)) continue;
         try {
           const record = await client.getFlow(slug);
           if (object(record.definition)) {
@@ -806,7 +816,16 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
           } else {
             items.set(slug, unsavedFlowDraft(record, slug));
           }
-        } catch {}
+        } catch {
+          unavailable.push(str(row.title)?.trim() || slug);
+        }
+      }
+      // Trigger labels can be partial. An import plan needs the entire workspace.
+      if (!summaries && unavailable.length) {
+        const count = unavailable.length;
+        const names = unavailable.slice(0, 3).map(title => title.length > 60 ? title.slice(0, 59) + '…' : title);
+        const more = count > names.length ? ` and ${count - names.length} more` : '';
+        throw new Error(`Could not load ${count} ${count === 1 ? 'automation' : 'automations'}. ${names.join(', ')}${more}. If this continues, ask an administrator to check these automations before importing.`);
       }
       sessionDrafts.forEach((v, k) => items.set(k, v));
       return [...items.values()];

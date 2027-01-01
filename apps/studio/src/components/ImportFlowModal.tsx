@@ -34,6 +34,7 @@ import {
   type ImportAccountStep,
   type ImportGraphPreview,
   type ImportPlaceholderWarning,
+  type ImportTurnedOffStep,
   type ImportReachSummary,
   type LiquidTranslationPreviewRow,
   type MigrationAssessment,
@@ -76,6 +77,7 @@ function stepList(steps: readonly ImportAccountStep[]): string {
 
 function AccountRow({
   row,
+  placeholderIds,
   baseId,
   index,
   accountsState,
@@ -84,6 +86,7 @@ function AccountRow({
   onChooseAccount,
 }: {
   row: ImportAccountRow;
+  placeholderIds: ReadonlySet<string>;
   baseId: string;
   index: number;
   accountsState: ConnectedAccountsState;
@@ -93,6 +96,7 @@ function AccountRow({
 }) {
   const selectId = `${baseId}-account-${index}`;
   const { need } = row;
+  const placeholders = need.steps.filter(step => placeholderIds.has(step.nodeId));
   const options = row.fits.length > 0 ? row.fits : row.others;
   const chosenAccountObj = accountsState.phase === 'ok' && row.chosen !== ''
     ? accountsState.accounts.find(a => a.profileSlug === row.chosen)
@@ -117,6 +121,13 @@ function AccountRow({
         <span>{need.serviceLabel}</span>
         <span className="studio-sr-only">{`Used by ${stepList(need.steps)}`}</span>
       </div>
+      {placeholders.length > 0 && (
+        <p className="studio-muted [overflow-wrap:anywhere]">
+          {placeholders.length === 1
+            ? `“${stepList(placeholders)}” is a placeholder. Choosing an account won’t make it run. Replace or remove it before publishing.`
+            : `${stepList(placeholders)} are placeholders. Choosing an account won’t make them run. Replace or remove them before publishing.`}
+        </p>
+      )}
       {accountsState.phase === 'ok' && (
         <label className="studio-field" data-unassigned={!row.chosen} htmlFor={selectId}>
           <span className="studio-sr-only">
@@ -231,6 +242,7 @@ function CredentialFields({ developerRows, onDeveloperChange, disabled }: {
 export function CredentialMappingChecklist({
   rows,
   otherNeeds = [],
+  placeholderWarnings = [],
   developerRows,
   accountsState,
   connectionsHref = '/settings',
@@ -243,6 +255,7 @@ export function CredentialMappingChecklist({
 }: {
   rows: readonly ImportAccountRow[];
   otherNeeds?: readonly ImportAccountNeed[];
+  placeholderWarnings?: readonly ImportPlaceholderWarning[];
   developerRows: readonly CredentialMappingRowState[];
   accountsState: ConnectedAccountsState;
   connectionsHref?: string;
@@ -254,6 +267,7 @@ export function CredentialMappingChecklist({
   onCheckAgain?: () => void;
 }) {
   const baseId = useId();
+  const placeholderIds = new Set(placeholderWarnings.map(warning => warning.nodeId));
   const chosenCount = rows.filter(row => row.chosen !== '').length;
   const signInCount = rows.filter(row => row.needsSignIn).length;
   const unusedNeeds = otherNeeds.filter(need => need.kind === 'unused');
@@ -294,6 +308,7 @@ export function CredentialMappingChecklist({
           {rows.map((row, index) => (
             <AccountRow
               key={row.need.key}
+              placeholderIds={placeholderIds}
               row={row}
               baseId={baseId}
               index={index}
@@ -418,11 +433,37 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
         {count === 1
           ? '1 unresolved migration placeholder blocks publishing until you replace or remove it.'
           : `${count} unresolved migration placeholders block publishing until you replace or remove them.`}
+        {' '}Placeholders do nothing.
+        {count > PLACEHOLDERS_SHOWN && ` Showing the first ${PLACEHOLDERS_SHOWN} of ${count} placeholders.`}
       </p>
       <ul className="studio-issue-list">
         {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
           <li key={warning.nodeId}>
             <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step blocks publishing until you replace or remove it.')}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function turnedOffStepText(step: ImportTurnedOffStep, refused: boolean): string {
+  if (refused) return 'This step was turned off in the file. Nothing from this file is saved.';
+  if (!step.reviewReason) return describeImportIssue({ code: 'N8N_DISABLED_NODE', message: '' }, 'warning');
+  return `This step was turned off in the file, but it needs review, so it blocks publishing. ${step.reviewReason} Replace it or remove it before publishing.`;
+}
+
+export function TurnedOffStepList({ steps, refused = false }: { steps: readonly ImportTurnedOffStep[]; refused?: boolean }) {
+  const count = steps.length;
+  const reviewFirst = [...steps.filter(step => step.reviewReason), ...steps.filter(step => !step.reviewReason)];
+  return (
+    <section className="w5c-import-section">
+      <span className="studio-field-label">Turned-off steps</span>
+      {count > PLACEHOLDERS_SHOWN && <p>{`Showing the first ${PLACEHOLDERS_SHOWN} of ${count} turned-off steps.`}</p>}
+      <ul className="studio-issue-list">
+        {reviewFirst.slice(0, PLACEHOLDERS_SHOWN).map(step => (
+          <li key={step.nodeId}>
+            <strong>{step.title}</strong>: {turnedOffStepText(step, refused)}
           </li>
         ))}
       </ul>
@@ -820,6 +861,12 @@ export function ImportFlowModal({
       preview.placeholderWarnings.every(warning =>
         preview.graph!.nodes.some(node => node.id === warning.nodeId && node.role === 'placeholder'),
       ),
+  );
+  const turnedOffCount = preview?.kind === 'flow' ? preview.turnedOffSteps.length : 0;
+  const reviewOffCount = preview?.kind === 'flow' ? preview.turnedOffSteps.filter(step => step.reviewReason).length : 0;
+  const quietOffCount = turnedOffCount - reviewOffCount;
+  const allTurnedOffInTable = Boolean(
+    showsSteps && preview.turnedOffSteps.every(step => preview.graph!.nodes.some(node => node.id === step.nodeId)),
   );
   const notices = importNotices(preview?.warnings ?? [], {
     replacements: Boolean(
@@ -1287,29 +1334,46 @@ export function ImportFlowModal({
                   <div className="studio-import-steps">
                     <DataTable label="Imported steps" rows={[...preview.graph.nodes]} rowId={node => node.id}
                       columns={[
-                        { id: 'name', label: `In ${TAB_LABELS[tab]}`, phone: 'primary', cell: node => <div className="studio-import-step-name">{node.type === 'noop' ? 'No action' : importedStepName(node.type)}
-                          <p className="studio-muted">{node.label === node.type ? stepName(node.label) : node.label}</p></div> },
+                        { id: 'name', label: 'Step', phone: 'primary', cell: node =>
+                          <div className="studio-import-step-name">{node.stepLabel ?? 'Name unavailable'}</div> },
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
-                          node.role === 'placeholder' ? <Badge tone="warn">Blocks publishing</Badge>
+                          preview.turnedOffSteps.some(step => step.nodeId === node.id && !step.reviewReason) ? <Badge tone="idle">Not translated</Badge>
+                            : node.role === 'placeholder' ? <Badge tone="warn">Blocks publishing</Badge>
                             : accountState.rows.some(row => (!row.chosen || row.needsSignIn) && row.need.steps.some(step => step.nodeId === node.id))
                               ? <Badge tone="warn">Needs an account</Badge> : <Badge tone="ok">Brought in</Badge> },
                       ]} />
                     {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
                     {preview.placeholderWarnings.length > 0 ? (
                       <p className="studio-muted import-placeholder-note" role="status">
+                        {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
                         {preview.placeholderWarnings.length === 1
                           ? '1 step stays as an unresolved migration placeholder. Publishing is blocked until you replace or remove it.'
                           : `${preview.placeholderWarnings.length} steps stay as unresolved migration placeholders. Publishing is blocked until you replace or remove them.`}
                       </p>
-                    ) : preview.fallbackNodes > 0 ? (
+                    ) : preview.fallbackNodes > turnedOffCount ? (
                       <p className="studio-muted import-placeholder-note">
-                        {preview.fallbackNodes === 1
+                        {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
+                        {preview.fallbackNodes - turnedOffCount === 1
                           ? 'One step stays as a placeholder. Replace it or remove it before publishing.'
                           : 'Some steps stay as placeholders. Replace or remove them before publishing.'}
                       </p>
                     ) : null}
+                    {reviewOffCount > 0 && (
+                      <p className="studio-muted import-placeholder-note" role="status">
+                        {reviewOffCount === 1
+                          ? 'One turned-off step needs review, so it blocks publishing. Replace it or remove it before publishing.'
+                          : `${reviewOffCount} turned-off steps need review, so they block publishing. Replace or remove them before publishing.`}
+                      </p>
+                    )}
+                    {quietOffCount > 0 && (
+                      <p className="studio-muted import-placeholder-note">
+                        {quietOffCount === 1
+                          ? 'One turned-off step stays as a placeholder that does nothing. It does not block publishing.'
+                          : `${quietOffCount} turned-off steps stay as placeholders that do nothing. They do not block publishing.`}
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -1317,6 +1381,7 @@ export function ImportFlowModal({
                   <CredentialMappingChecklist
                     rows={accountState.rows}
                     otherNeeds={accountState.otherNeeds}
+                    placeholderWarnings={preview.placeholderWarnings}
                     developerRows={[]}
                     accountsState={accountsState}
                     connectionsHref={buildConnectionsHref(connectConsoleUrl)}
@@ -1347,6 +1412,10 @@ export function ImportFlowModal({
 
                 {preview.kind === 'flow' && !allPlaceholdersInTable && preview.placeholderWarnings.length > 0 && (
                   <PlaceholderStepList warnings={preview.placeholderWarnings} />
+                )}
+
+                {preview.kind === 'flow' && (!allTurnedOffInTable || reviewOffCount > 0) && preview.turnedOffSteps.length > 0 && (
+                  <TurnedOffStepList steps={preview.turnedOffSteps} refused={!preview.ok} />
                 )}
 
                 {notices.length > 0 && (

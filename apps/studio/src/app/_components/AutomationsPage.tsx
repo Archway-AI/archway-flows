@@ -50,11 +50,13 @@ export function AutomationTable({
       label="Automations"
       state={loading ? 'loading' : 'ready'}
       rows={rows}
-      rowId={row => row.slug}
+      rowId={row => row.slug ? `flow:${row.slug}` : `missing:${rows.indexOf(row)}`}
       columns={[
         {
           id: 'title', width: hasActions ? '34%' : '40%', label: 'Automation', phone: 'primary',
-          cell: row => <Link className="studio-row-name automation-title" title={duplicates.has(row.title) ? `${row.title} (${row.slug})` : row.title} href={`/flows/${encodeURIComponent(row.slug)}`}>{row.title}{duplicates.has(row.title) && ` (${row.slug})`}</Link>,
+          cell: row => !row.slug
+            ? <span>{row.title} <span className="text-ds-muted">Link unavailable</span></span>
+            : <Link className="studio-row-name automation-title" title={duplicates.has(row.title) ? `${row.title} (${row.slug})` : row.title} href={`/flows/${encodeURIComponent(row.slug)}`}>{row.title}{duplicates.has(row.title) && ` (${row.slug})`}</Link>,
           detail: row => <span className="line-clamp-1 font-normal text-ds-muted" title={row.description}>{row.description}</span>,
         },
         {

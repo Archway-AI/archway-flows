@@ -2,6 +2,8 @@
 
 import { Upload } from 'lucide-react';
 import { createPortal } from 'react-dom';
+import { FlowsApiError } from '../lib/api-client';
+import { useImportWarnings } from './FlowsAppFrame';
 import { SlowRetry } from './SlowRetry';
 import { canonicalizeJson } from '@archwayai/flows-config';
 import { DataTable, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Disclosure, SidePanel } from '@archwayai/ui/ui';
@@ -85,6 +87,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [workspaceFlows, setWorkspaceFlows] = useState<StudioFlow[]>([flow]);
   const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useImportWarnings();
   const [source, setSource] = useState(''); const [error, setError] = useState(''); const [notice, setNotice] = useState('');
   const exported = useMemo(() => exportStudioConfig(flow), [flow]);
   const text = JSON.stringify(exported.envelope, null, 2);
@@ -94,6 +97,10 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     catch (reason) { return { plan: null, error: reason instanceof Error ? reason.message : 'Unable to plan config' }; }
   }, [flow, workspaceFlows, workspaceReady, source]);
   const { plan } = result;
+  const blocked = plan?.ok ? unconfirmed.find(warning => plan.operations.some(operation =>
+    operation.resource === 'flow' && operation.slug === warning.target)) : undefined;
+  const needsReview = Boolean(blocked);
+  const warning = blocked ?? unconfirmed.find(item => item.from === flow.slug || item.target === flow.slug);
   const hasDeletes = !!plan?.ok && plan.operations.some(operation => operation.action === 'delete');
   useEffect(() => {
     setNotice('');
@@ -184,7 +191,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
   }
 
   async function apply() {
-    if (!editable || mutationBusy || !plan?.ok || hasDeletes) return;
+    if (!editable || mutationBusy || !plan?.ok || hasDeletes || needsReview) return;
     if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before applying a GitOps plan.'); return; }
     if ((plan.effective_resources.schedules?.length ?? 0) > 0) { setError('Schedules cannot be applied from this organization.'); return; }
     const lockToken = acquireMutationLock ? acquireMutationLock() : Symbol('gitops');
@@ -192,18 +199,40 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     const candidates = plan.effective_resources.flows as StudioFlow[];
     const changes = new Set(plan.operations.filter(operation => operation.resource === 'flow' && operation.action !== 'delete').map(operation => operation.slug));
     const completed: string[] = [];
+    let saving: string | undefined;
     const startRev = getFlowRevision?.();
     try {
       for (const candidate of candidates) if (changes.has(candidate.slug)) {
-        const saved = await dataSource.saveDraft(candidate); completed.push(saved.slug);
+        saving = candidate.slug;
+        const saved = await dataSource.saveDraft(candidate);
+        saving = undefined;
+        completed.push(saved.slug);
         if (saved.slug === flow.slug) {
           setPendingReload(null);
           onReplaceFlow(saved, startRev, { pinsAuthoritative: false });
         }
       }
-      setWorkspaceFlows(await dataSource.listFlows()); setError(''); setNotice('Plan applied as drafts.'); setImportOpen(false); setSource(''); setVersionRefresh(value => value + 1);
-    } catch (reason) { setError(`${reason instanceof Error ? reason.message : 'Unable to apply plan'}${completed.length ? `. Saved before the error: ${completed.join(', ')}` : ''}`); }
-    finally { releaseMutationLock?.(lockToken); }
+      setError('');
+      setNotice('Plan applied as drafts.');
+      setImportOpen(false);
+      setSource('');
+      setVersionRefresh(value => value + 1);
+    } catch (reason) {
+      const problem = reason instanceof Error ? reason.message : 'Unable to apply plan';
+      const saved = completed.length ? ` Saved before the error: ${completed.join(', ')}.` : '';
+      const refused = reason instanceof FlowsApiError && reason.status >= 400 && reason.status < 500 && reason.status !== 408;
+      if (saving && !refused) {
+        const warning = { from: flow.slug, target: saving };
+        setUnconfirmed(previous => [warning, ...previous.filter(item => item.target !== warning.target)]);
+      }
+      setError(`${problem}${/[.!?]$/.test(problem) ? '' : '.'}${saved}`);
+      setVersionRefresh(value => value + 1);
+    } finally {
+      // A lost response can leave a new draft on the server.
+      setWorkspaceReady(false);
+      setWorkspaceAttempt(value => value + 1);
+      releaseMutationLock?.(lockToken);
+    }
   }
   async function copy() {
     try { await navigator.clipboard.writeText(text); setError(''); setNotice('JSON copied.'); }
@@ -230,7 +259,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
       {importOpen && (
       <div className="flex flex-wrap justify-end gap-2">
         <Button className="import-cancel" disabled={mutationBusy} onClick={() => { fileRead.current++; setImportName(''); setSource(''); setImportOpen(false); }}>Cancel</Button>
-        <Button variant="primary" disabled={!editable || mutationBusy || !plan?.ok || hasDeletes || !plan.operations.length}
+        <Button variant="primary" disabled={!editable || mutationBusy || !plan?.ok || hasDeletes || needsReview || !plan.operations.length}
           onClick={() => void apply()}>Apply to draft</Button>
       </div>
       )}
@@ -251,6 +280,14 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
       <Button disabled={busy || hasUnappliedDrafts} onClick={() => void withVersionLock(() => reloadPublished(pendingReload))}>
         {versionBusy ? 'Reloading…' : 'Reload automation'}
       </Button>
+    </div>}
+    {warning && <div role="alert" className="runs-notice">
+      An import may have saved a draft.{' '}
+      <a className="underline" href={`/flows/${encodeURIComponent(warning.target)}?tab=gitops`} target="_blank" rel="noopener noreferrer">
+        Check version history for {warning.target} in a new tab
+      </a>
+      {needsReview && <p>Applying again could create another draft. Continue only if the change is missing.</p>}
+      <Button onClick={() => setUnconfirmed(previous => previous.filter(item => item !== warning))}>I checked the saved version</Button>
     </div>}
     {workspaceFailure && <div role="alert" className="runs-notice">
       {workspaceFailure}<Button onClick={retryWorkspace}>Try again</Button>

@@ -1,0 +1,11 @@
+{
+  "event_id": "demo-order-created",
+  "identity": { "user_id": "demo-buyer" },
+  "properties": {
+    "order_id": "demo-1042",
+    "total_cents": 62000,
+    "currency": "USD",
+    "is_first_order": false,
+    "line_items": [{ "tags": ["pre-order"] }]
+  }
+}

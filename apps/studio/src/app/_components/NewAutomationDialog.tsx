@@ -163,6 +163,8 @@ export function ImportSummary({ preview, children, fileError }: { fileError?: st
   const report = preview?.kind === 'flow' ? preview : null;
   const notes = report ? [...report.errors, ...report.warnings] : [];
   const detail = preview?.kind === 'error' ? preview.detail : undefined;
+  const reviewOff = report?.turnedOffSteps.filter(step => step.reviewReason).length ?? 0;
+  const quietOff = (report?.turnedOffSteps.length ?? 0) - reviewOff;
   return (
     <>
       {preview?.kind === 'error' && (
@@ -181,23 +183,31 @@ export function ImportSummary({ preview, children, fileError }: { fileError?: st
           <p>
             <strong>{report.sourceName}</strong> from {report.source === 'n8n' ? 'n8n' : 'Shopify Flow'}
           </p>
+          {report.ok ? (
           <ul>
             <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
             {report.placeholderWarnings.length > 0 ? (
               <li>
                 {counted(report.placeholderWarnings.length, 'unresolved migration placeholder blocks', 'unresolved migration placeholders block')} publishing until replaced or removed
               </li>
-            ) : report.fallbackNodes > 0 ? (
-              <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>
+            ) : report.fallbackNodes > report.turnedOffSteps.length ? (
+              <li>{counted(report.fallbackNodes - report.turnedOffSteps.length, 'step needs', 'steps need')} setting up</li>
             ) : null}
+            {reviewOff > 0 && (
+              <li>{counted(reviewOff, 'turned-off step needs review and blocks publishing. Replace it or remove it before publishing.', 'turned-off steps need review and block publishing. Replace or remove them before publishing.')}</li>
+            )}
+            {quietOff > 0 && <li>{counted(quietOff, 'turned-off step stays as a placeholder', 'turned-off steps stay as placeholders')}</li>}
             {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
             {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
             {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
           </ul>
-          {!report.ok && (
+          ) : (
+            <>
+            {report.placeholderWarnings.length > 0 && <p className="studio-auto-problem" role="status">{counted(report.placeholderWarnings.length, 'unresolved migration placeholder blocks', 'unresolved migration placeholders block')} publishing until replaced or removed</p>}
             <p className="studio-auto-problem" role="alert">
               {counted(report.errors.length, 'problem stops', 'problems stop')} this from being saved.
             </p>
+            </>
           )}
         </div>
       )}

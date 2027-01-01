@@ -711,7 +711,7 @@ describe('Wave 5B public layout isolation', () => {
     for (const legacy of ['page.tsx', 'forms', 'chat', 'runs', '_components/StudioShellSwitch.tsx']) expect(existsSync(`${app}${legacy}`), legacy).toBe(false);
   });
 
-  it('reads the session frame only in the Studio layout', async () => {
+  it('keeps the Studio session in its layout without drawing an account around the page', async () => {
     const mockFrame: ServerFrameContext = {
       appName: 'Automations',
       consoleConfigured: false,
@@ -734,7 +734,7 @@ describe('Wave 5B public layout isolation', () => {
     vi.doMock('next/headers', () => ({ cookies, headers }));
     vi.doMock('../server-frame', () => ({ readServerFrameContext }));
     try {
-      const [{ default: RootLayout }, { default: StudioLayout }, { FlowsAppFrame }] = await Promise.all([
+      const [{ default: RootLayout }, { default: StudioLayout }, { StudioSessionBoundary }] = await Promise.all([
         import('../../app/layout'),
         import('../../app/(studio)/layout'),
         import('../../components/FlowsAppFrame'),
@@ -743,12 +743,13 @@ describe('Wave 5B public layout isolation', () => {
       const studioEl = await StudioLayout({ children: 'studio-child' });
       expect(readServerFrameContext).toHaveBeenCalledTimes(1);
       expect(isValidElement(studioEl)).toBe(true);
-      expect(studioEl.type).toBe(FlowsAppFrame);
+      expect(studioEl.type).toBe(StudioSessionBoundary);
       expect((studioEl.props as { initialContext?: unknown }).initialContext).toEqual(mockFrame);
 
       const rootMarkup = renderToStaticMarkup(<RootLayout>{studioEl}</RootLayout>);
       expect(rootMarkup).toContain('data-ds-surface="app"');
       expect(rootMarkup).toContain('studio-child');
+      expect(rootMarkup).not.toContain('aui-frame__person');
     } finally {
       vi.doUnmock('next/font/google');
       vi.doUnmock('next/headers');

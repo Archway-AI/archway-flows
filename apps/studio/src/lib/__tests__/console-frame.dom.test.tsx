@@ -1,5 +1,7 @@
 import { StandaloneWorkspace } from '../../app/_components/StandaloneWorkspace';
 import { TemplatesPage } from '../../app/_components/TemplatesPage';
+import { FlowsApiError } from '../api-client';
+import { exportStudioConfig } from '../gitops';
 import { GitOpsPanel } from '../../components/GitOpsPanel';
 import { SettingsPanel } from '../../app/_components/SettingsPanel';
 import { studioSearch, searchLists } from '../../components/studio-search';
@@ -7,16 +9,17 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CopilotPanel } from '../../components/CopilotPanel';
-import { FlowsAppFrame } from '../../components/FlowsAppFrame';
+import { useStudioDataSource } from '../studio-session';
+import { FlowsAppFrame, StudioSessionBoundary } from '../../components/FlowsAppFrame';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
 import { RunInspector } from '../../components/RunInspector';
 import type { ServerFrameContext } from '../server-frame';
 import type { StudioDataSource, StudioFlow } from '../types';
 
-const query = vi.hoisted(() => ({ value: '' }));
+const query = vi.hoisted(() => ({ value: '', replace: vi.fn() }));
 vi.mock('next/navigation', () => ({
   usePathname: () => '/flows/frame-test-flow',
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => ({ push: vi.fn(), replace: query.replace, refresh: vi.fn() }),
   useSearchParams: () => new URLSearchParams(query.value),
 }));
 
@@ -77,6 +80,33 @@ const FRAME_CONTEXT: ServerFrameContext = {
   consoleState: 'none',
   signedIn: false,
 };
+
+it('shares Studio clients across pages only while the verified scope matches', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  active = { root, host };
+  const first = { ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId: 'a', replayScope: 'first' };
+  let current: StudioDataSource | undefined;
+  function ReadClient() {
+    current = useStudioDataSource(false);
+    return null;
+  }
+  const visit = async (page: string, context: ServerFrameContext) => {
+    current = undefined;
+    await act(() => root.render(
+      <StudioSessionBoundary initialContext={first}>
+        <FlowsAppFrame key={page} initialContext={context}><ReadClient /></FlowsAppFrame>
+      </StudioSessionBoundary>,
+    ));
+    expect(current).toBeDefined();
+    return current;
+  };
+  const initial = await visit('list', first);
+  expect(await visit('editor', first)).toBe(initial);
+  expect(await visit('editor', { ...first, replayScope: 'second' })).not.toBe(initial);
+  expect(await visit('runs', { ...first, orgId: 'b' })).not.toBe(initial);
+});
 
 describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
   it('omits the duplicate panel header and sets data-in-frame when CopilotPanel renders inFrame', async () => {
@@ -236,6 +266,28 @@ it('shows the signed-in organization and bound store while navigating settings',
   }
 });
 
+it('keeps the run search limit when only the app catalog fails', async () => {
+  const source = makeDataSource();
+  source.listExtensions = async () => { throw new Error('Catalog unavailable'); };
+  const rows = await studioSearch(source, false, vi.fn())('General');
+  expect(rows).toContainEqual(expect.objectContaining({ group: 'Pages', label: 'General' }));
+  expect(rows.at(-1)).toMatchObject({
+    label: 'Run search covers the 50 newest runs.', detail: 'Some results could not load.', hint: 'Open runs',
+  });
+});
+
+it('distinguishes a failed run search without matches from an empty result', async () => {
+  const source = makeDataSource();
+  const failure = new Error('Runs unavailable');
+  const runs = vi.spyOn(source, 'listRuns').mockRejectedValueOnce(failure);
+  const search = studioSearch(source, false, vi.fn());
+  expect((await search('')).some(row => row.group === 'Runs')).toBe(false);
+  expect(runs).not.toHaveBeenCalled();
+  const query = 'no-such-automation-or-run';
+  await expect(search(query)).rejects.toBe(failure);
+  await expect(search(query)).resolves.toEqual([]);
+});
+
 it('shares one record lookup between keystrokes and limits creation to editors', async () => {
   const source = makeDataSource();
   const lookup = vi.spyOn(source, 'listFlowSummaries').mockResolvedValue([
@@ -249,9 +301,13 @@ it('shares one record lookup between keystrokes and limits creation to editors',
   expect((await studioSearch(source, true, visit)('')).some(row => row.label === 'New automation')).toBe(true);
   const partial = await search('fr');
   expect(partial.some(row => row.label === SAMPLE_FLOW.title)).toBe(true);
-  expect(partial.at(-1)?.detail).toContain('Some results could not load.');
+  expect(partial.at(-1)).toMatchObject({ label: 'Recent runs could not load.', hint: 'Open runs' });
+  expect(partial.at(-1)?.detail).toBeUndefined();
   expect(partial[0]?.icon).toBeTruthy();
-  await studioSearch(source, false, visit, lists)('fr');
+  partial.at(-1)!.onSelect();
+  expect(visit).toHaveBeenCalledWith('/runs');
+  const recovered = await studioSearch(source, false, visit, lists)('fr');
+  expect(recovered.at(-1)?.label).toBe('Run search covers the 50 newest runs.');
   expect(runs).toHaveBeenCalledTimes(2);
   const rows = await search('frame test');
   rows.find(row => row.label === SAMPLE_FLOW.title)!.onSelect();
@@ -432,6 +488,158 @@ it('keeps version history retryable through a slow read and a refusal', async ()
   }
 });
 
+it('leaves broken automation links out of search', async () => {
+  const source = makeDataSource();
+  source.listFlowSummaries = async () => [
+    { slug: '', title: 'Missing address', status: 'draft' },
+    { slug: 'valid', title: 'Valid address', status: 'draft' },
+  ];
+  const rows = await studioSearch(source, false, vi.fn())('address');
+  expect(rows.filter(row => row.group === 'Automations').map(row => row.label)).toEqual(['Valid address']);
+});
+
+it('blocks import comparison until the workspace loads and allows a manual retry', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  const ds = makeDataSource();
+  const flow: StudioFlow = { ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' } };
+  const unavailable = new Error('Could not load 1 automation.');
+  ds.listFlows = vi.fn().mockRejectedValueOnce(unavailable).mockResolvedValueOnce([flow])
+    .mockRejectedValueOnce(unavailable).mockResolvedValue([flow]);
+  const save = vi.spyOn(ds, 'saveDraft');
+  await act(async () => root.render(<GitOpsPanel flow={flow} dataSource={ds}
+    editable onChange={vi.fn()} onReplaceFlow={vi.fn()} />));
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent === name)!;
+  await act(async () => button('Import a file').click());
+  expect(host.textContent).toContain('Could not load 1 automation.');
+  const input = host.querySelector<HTMLTextAreaElement>('#import-version textarea')!;
+  const { envelope } = exportStudioConfig({ ...flow, title: 'Updated automation' });
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, JSON.stringify(envelope));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(button('Apply to draft').disabled).toBe(true);
+  await act(async () => button('Try again').click());
+  expect(ds.listFlows).toHaveBeenCalledTimes(2);
+  expect(host.textContent).not.toContain(unavailable.message);
+  expect(button('Apply to draft').disabled, host.textContent ?? '').toBe(false);
+  await act(async () => button('Apply to draft').click());
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain('Plan applied as drafts.');
+  expect(host.textContent).toContain(unavailable.message);
+  expect(host.querySelector('#import-version')).toBeNull();
+  await act(async () => button('Try again').click());
+  expect(host.textContent).not.toContain(unavailable.message);
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { target: 'new', status: 0 },
+  { target: 'open', status: 408 },
+  { target: 'published', status: 503 },
+  { target: 'rejected', status: 403 },
+])('protects the $target automation after a save returns $status', async ({ target, status }) => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  const ds = makeDataSource();
+  const flow: StudioFlow = { ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' } };
+  const next = { ...flow, slug: target === 'open' ? flow.slug : 'additional-flow', title: 'Additional automation' };
+  const original = target === 'published' ? [flow, { ...next, title: 'Published title' }] : [flow];
+  ds.listFlows = vi.fn().mockResolvedValueOnce(original).mockResolvedValue(target === 'new' ? [flow, next] : original);
+  const save = vi.spyOn(ds, 'saveDraft').mockRejectedValueOnce(new FlowsApiError(status === 403 ? 'Not allowed' : 'Lost connection', status, null));
+  await act(async () => root.render(<GitOpsPanel flow={flow} dataSource={ds}
+    editable onChange={vi.fn()} onReplaceFlow={vi.fn()} />));
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent === name)!;
+  await act(async () => button('Import a file').click());
+  const input = host.querySelector<HTMLTextAreaElement>('#import-version textarea')!;
+  const { envelope } = exportStudioConfig(next);
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, JSON.stringify(envelope));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(button('Apply to draft').disabled).toBe(false);
+  await act(async () => button('Apply to draft').click());
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(ds.listFlows).toHaveBeenCalledTimes(2);
+  const link = host.querySelector('a[href*="tab=gitops"]');
+  if (target === 'rejected') {
+    expect(host.textContent).toContain('Not allowed');
+    expect(host.textContent).not.toContain('may have');
+    expect(link).toBeNull();
+  } else {
+    expect(link?.getAttribute('href')).toBe('/flows/' + next.slug + '?tab=gitops');
+    expect(link?.getAttribute('target')).toBe('_blank');
+    expect(link?.textContent).toContain(next.slug);
+    expect(button('Apply to draft').disabled).toBe(true);
+    if (target !== 'new') {
+      await act(async () => button('I checked the saved version').click());
+      expect(button('Apply to draft').disabled).toBe(false);
+      expect(save).toHaveBeenCalledTimes(1);
+    }
+  }
+  expect(input.value).toContain('Additional automation');
+});
+
+it('keeps an unconfirmed save across Versions visits only in the same workspace', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  active = { root, host };
+  const flow: StudioFlow = { ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' } };
+  const ds = makeDataSource();
+  ds.listFlows = async () => [flow];
+  const save = vi.spyOn(ds, 'saveDraft').mockRejectedValueOnce(new FlowsApiError('Lost connection', 503, null));
+  const context = { ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId: 'a', replayScope: 'first' };
+  const visit = async (versions: boolean, replayScope = 'first', current = flow) => act(async () => root.render(
+    <StudioSessionBoundary initialContext={context}>
+      <FlowsAppFrame key={versions ? current.slug : 'canvas'} initialContext={{ ...context, replayScope }}>
+        {versions ? <GitOpsPanel flow={current} dataSource={ds} editable onChange={vi.fn()} onReplaceFlow={vi.fn()} /> : <p>Canvas</p>}
+      </FlowsAppFrame>
+    </StudioSessionBoundary>,
+  ));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
+  const click = async (label: string) => act(async () => button(label).click());
+  const paste = async () => {
+    await click('Import a file');
+    const input = host.querySelector<HTMLTextAreaElement>('#import-version textarea')!;
+    expect(input.value).toBe('');
+    const { envelope } = exportStudioConfig({ ...flow, title: 'New title' });
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, JSON.stringify(envelope));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  await visit(true);
+  await paste();
+  await click('Apply to draft');
+  expect(save).toHaveBeenCalledTimes(1);
+  await visit(false);
+  expect(host.textContent).not.toContain('Check version history');
+  await visit(true);
+  expect(host.textContent).toContain('Check version history for ' + flow.slug);
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  await click('Apply to draft');
+  expect(save).toHaveBeenCalledTimes(1);
+  await visit(true, 'first', { ...flow, slug: 'unrelated-automation' });
+  expect(host.textContent).not.toContain('Check version history');
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  expect(host.textContent).toContain('Check version history for ' + flow.slug);
+  await visit(true, 'second');
+  expect(host.textContent).not.toContain('Check version history');
+  await visit(true);
+  await paste();
+  expect(button('Apply to draft').disabled).toBe(true);
+  await click('I checked the saved version');
+  expect(button('Apply to draft').disabled).toBe(false);
+  await visit(false);
+  await visit(true);
+  expect(host.textContent).not.toContain('Check version history');
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
 it('groups available actions under Do before typing', async () => {
   const actions = await studioSearch(makeDataSource(), true, vi.fn())('');
   expect(actions.find(action => action.label === 'New automation')?.group).toBe('Do');
@@ -444,6 +652,7 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   active = { root, host };
   let currentScope = 'person-a';
   const writes: string[] = [];
+  const saved: string[] = [];
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     const scope = headers.get('X-Archway-Expected-Scope');
@@ -451,6 +660,12 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
       return Response.json({ error: 'org_context_changed' }, { status: 409 });
     }
     if (init?.method !== 'GET') writes.push(input);
+    if (init?.method === 'POST' && input.endsWith('/versions')) {
+      expect(headers.get('X-Archway-Expected-Org-Id')).toBe('org_a');
+      expect(scope).toBe('person-a');
+      saved.push(JSON.parse(String(init.body)).definition.nodes[0].title);
+      return Response.json({ id: 'synthetic-version' });
+    }
     if (input.endsWith('/v1/flows/frame-test-flow')) {
       return Response.json({ definition: {
         ...SAMPLE_FLOW, schema: 'archway.flows.definition.v1', tenant: { connectProfileSlug: 'default' },
@@ -459,12 +674,16 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
     }
     return Response.json({ flows: [{ slug: SAMPLE_FLOW.slug }], runs: [], extensions: [], versions: [] });
   });
+  const initial = {
+    ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId: 'org_a', orgRole: 'admin' as const,
+    replayScope: currentScope, consoleUrl: 'https://console.example.test',
+  };
   const render = (orgId: string) => act(async () => root.render(
-    <FlowsAppFrame apiEnabled initialContext={{
-      ...FRAME_CONTEXT, consoleConfigured: true, signedIn: true, orgId, orgRole: 'admin', replayScope: currentScope,
-    }}>
-      <StandaloneWorkspace apiEnabled slug={SAMPLE_FLOW.slug} />
-    </FlowsAppFrame>,
+    <StudioSessionBoundary apiEnabled initialContext={initial}>
+      <FlowsAppFrame apiEnabled initialContext={{ ...initial, orgId, replayScope: currentScope }}>
+        <StandaloneWorkspace apiEnabled slug={SAMPLE_FLOW.slug} />
+      </FlowsAppFrame>
+    </StudioSessionBoundary>,
   ));
   const stepTitle = () => host.querySelector<HTMLInputElement>('.studio-inspector input[placeholder]')!;
   await render('org_a');
@@ -476,9 +695,45 @@ it('keeps stale edits visible for recovery and resets the real editor when the v
   currentScope = 'person-b';
   await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'Save draft')!.click());
   expect(writes).toEqual([]);
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Switch back');
-  expect(host.querySelector('[role="alert"] button')?.textContent).toBe('Reload');
+  expect(host.textContent).toContain('Switch back to try again.');
+  const alert = host.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain('account or organization');
+  expect(alert.textContent).toContain('unsaved changes');
+  const link = alert.querySelector('a')!;
+  expect(link.getAttribute('href')).toBe('https://console.example.test');
+  expect(link.textContent).toContain('Open Console in a new tab');
+  expect(link.target).toBe('_blank');
+  expect(link.rel).toBe('noopener noreferrer');
+  // The active account changed in another tab. A step click must not load
+  // a new server page for that account and discard the original editor.
+  query.replace.mockClear();
+  const originalURL = window.location.href;
+  const originalState = window.history.state;
+  try {
+    for (const id of ['start', 'step_1']) {
+      const step = host.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!;
+      await act(async () => step.click());
+      expect(query.replace).not.toHaveBeenCalled();
+      expect(new URLSearchParams(window.location.search).get('node')).toBe(id);
+      expect(host.textContent).toContain('Switch back to try again.');
+    }
+    expect(writes).toEqual([]);
+  } finally {
+    window.history.replaceState(originalState, '', originalURL);
+  }
+  const reload = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(reload);
+  expect(reload.defaultPrevented).toBe(true);
+  expect(alert.querySelector('button')?.textContent).toBe('Reload');
   expect(stepTitle().value).toBe('Private edit');
+  currentScope = 'person-a';
+  await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'Save draft')!.click());
+  expect(writes).toEqual(['/api/flows/v1/flows/frame-test-flow/versions']);
+  expect(saved).toEqual(['Private edit']);
+  expect(stepTitle().value).toBe('Private edit');
+  expect(host.querySelector('.studio-frame-body > [role="alert"]')).toBeNull();
+
+  currentScope = 'person-b';
   await render('org_b');
   expect(stepTitle().value).toBe('person-b');
   expect(host.textContent).not.toContain('Switch back');

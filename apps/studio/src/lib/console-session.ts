@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import type { FrameApp, FrameAppGroup, FrameAttention, FrameConsole, FrameLinks, FrameOrg, FrameStore } from '@archwayai/ui/frame';
 import { verifyConsoleToken, type ConsoleAuthSuccess } from '@archwayai/flows-extensions/console-auth';
+import { studioRetryPath } from './studio-return';
 
 export const CONSOLE_FRAME_SCHEMA = 'archway.console-frame.v1' as const;
 
@@ -47,6 +48,7 @@ export type ReadConsoleSessionResult =
 
 interface PendingSignInPayload {
   readonly expectedOrgId?: string;
+  readonly requestedStoreId?: string;
   readonly codeVerifier: string;
   readonly returnTo: string;
   readonly expiresAtMs: number;
@@ -405,7 +407,8 @@ export function startConsoleSignIn(
   const nowMs = options.nowMs ?? Date.now;
   const query = new URL(request.url).searchParams;
   const returnTo = sanitizeReturnTo(query.get('returnTo'), names.appOrigin, '/');
-  const storeId = query.get('store_id')?.trim();
+  const store = query.get('store_id')?.trim();
+  const storeId = store && IDENTIFIER_RE.test(store) ? store : undefined;
 
   const existingCookies = parseCookieHeader(request.headers.get('cookie'));
   const setCookies: string[] = [];
@@ -423,6 +426,7 @@ export function startConsoleSignIn(
     codeVerifier,
     returnTo,
     ...(query.get('org_id') ? { expectedOrgId: query.get('org_id')! } : {}),
+    ...(storeId ? { requestedStoreId: storeId } : {}),
     expiresAtMs: nowMs() + PENDING_TTL_SEC * 1000,
   } satisfies PendingSignInPayload);
   setCookies.push(buildCookieHeader(pendingCookieName, pendingValue, names.attributes, PENDING_TTL_SEC));
@@ -436,7 +440,7 @@ export function startConsoleSignIn(
   authorizeUrl.searchParams.set('state', state);
   authorizeUrl.searchParams.set('code_challenge', codeChallenge);
   authorizeUrl.searchParams.set('code_challenge_method', 'S256');
-  if (storeId && IDENTIFIER_RE.test(storeId)) {
+  if (storeId) {
     authorizeUrl.searchParams.set('store_id', storeId);
   }
 
@@ -455,9 +459,11 @@ export async function completeConsoleSignInCallback(
   const nowMs = options.nowMs ?? Date.now;
   const query = new URL(request.url).searchParams;
 
-  const failRedirect = (reason: string, clearCookies: readonly string[] = []) => {
+  const failRedirect = (reason: string, clearCookies: readonly string[] = [], retry?: URLSearchParams) => {
     const headers = securityHeaders(clearCookies);
-    headers.set('Location', `/sign-in?error=${encodeURIComponent(reason)}`);
+    const params = new URLSearchParams({ error: reason });
+    retry?.forEach((value, key) => params.set(key, value));
+    headers.set('Location', '/sign-in?' + params);
     return new Response(null, { status: 302, headers });
   };
 
@@ -499,6 +505,12 @@ export async function completeConsoleSignInCallback(
     return failRedirect('expired_sign_in', [clearPending]);
   }
 
+  const returnTo = sanitizeReturnTo(pending.returnTo, names.appOrigin, '/');
+  const retry = new URLSearchParams({ returnTo: studioRetryPath(new URL(returnTo, names.appOrigin)) });
+  // An org_id on the error page itself would restart sign-in without a click.
+  if (pending.expectedOrgId && IDENTIFIER_RE.test(pending.expectedOrgId)) retry.set('retryOrg', pending.expectedOrgId);
+  if (pending.requestedStoreId) retry.set('retryStore', pending.requestedStoreId);
+
   let tokenResponse: { status: number; body: unknown };
   try {
     tokenResponse = await fetchBoundedJson(
@@ -521,11 +533,11 @@ export async function completeConsoleSignInCallback(
       { fetchImpl: options.fetchImpl, timeoutMs: TOKEN_TIMEOUT_MS, maxBytes: TOKEN_MAX_BYTES },
     );
   } catch {
-    return failRedirect('console_unavailable', [clearPending]);
+    return failRedirect('console_unavailable', [clearPending], retry);
   }
 
   if (tokenResponse.status >= 500) {
-    return failRedirect('console_unavailable', [clearPending]);
+    return failRedirect('console_unavailable', [clearPending], retry);
   }
   const tokenBody =
     tokenResponse.body && typeof tokenResponse.body === 'object'
@@ -539,15 +551,15 @@ export async function completeConsoleSignInCallback(
     typeof tokenType !== 'string' ||
     tokenType.toLowerCase() !== 'bearer'
   ) {
-    return failRedirect('token_exchange_failed', [clearPending]);
+    return failRedirect('token_exchange_failed', [clearPending], retry);
   }
 
   const verified = await verifyConsoleAccessTokenDetailed(accessToken, config, options);
   if (verified.status === 'unavailable') {
-    return failRedirect('console_unavailable', [clearPending]);
+    return failRedirect('console_unavailable', [clearPending], retry);
   }
   if (verified.status !== 'authenticated') {
-    return failRedirect('token_refused', [clearPending]);
+    return failRedirect('token_refused', [clearPending], retry);
   }
 
   if (pending.expectedOrgId && pending.expectedOrgId !== verified.session.auth.orgId) {
@@ -558,11 +570,10 @@ export async function completeConsoleSignInCallback(
     accessToken,
   } satisfies SealedSessionPayload);
   if (Buffer.byteLength(sealedSession, 'utf8') > MAX_SEALED_COOKIE_VALUE_BYTES) {
-    return failRedirect('token_refused', [clearPending]);
+    return failRedirect('token_refused', [clearPending], retry);
   }
 
   const ttlSec = Math.max(1, Math.floor((verified.session.auth.expiresAtMs - nowMs()) / 1000));
-  const returnTo = sanitizeReturnTo(pending.returnTo, names.appOrigin, '/');
   const headers = securityHeaders([
     clearPending,
     buildCookieHeader(names.sessionCookie, sealedSession, names.attributes, ttlSec),

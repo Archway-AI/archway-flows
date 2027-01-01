@@ -5549,16 +5549,16 @@ button.studio-inline-link {
   .studio-workspace:has(.studio-json-editor) .studio-editor-bar { padding-inline: 1.75rem; min-height: 56px; }
 }
 .studio-import-review .studio-filters .studio-field { min-width: 0; flex: 1 1 12rem; }
-.aui-lone:has([aria-label="Sign in"]) header {
+.aui-lone:has(.studio-entry) header {
   justify-content: center;
   margin-top: auto;
   padding-bottom: 0;
 }
-.aui-lone:has([aria-label="Sign in"]) main { margin-top: 0; }
-.aui-lone:has([aria-label="Sign in"]) header svg {
+.aui-lone:has(.studio-entry) main { margin-top: 0; }
+.aui-lone:has(.studio-entry) header svg {
   padding: .375rem;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: 2.5rem;
+  height: 2.5rem;
   color: var(--ds-card);
   background: var(--ds-foreground);
   border-radius: var(--ds-radius-md);

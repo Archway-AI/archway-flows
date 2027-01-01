@@ -17,6 +17,25 @@ Archway Flows is an Apache-2.0 self-hostable commerce automation engine backed b
 
 *An imported Shopify `.flow` export running in Flows Studio. Every run pins an immutable `flow_version_id` snapshot on Temporal, and after the 48-hour durable wait the importer automatically inserts an explicit `refresh_entity` (`shopify_get_order`) step to fetch live order state before downstream conditions run.*
 
+## Simulate your first order review
+
+Try the [order review workflow](examples/commerce-order-review.flow.json) from the repository root with Node.js 24+ and pnpm 10+. The demo runs locally without Docker, API keys or an Archway account.
+
+```sh
+pnpm --filter '@archwayai/flows-cli...' install --frozen-lockfile --ignore-scripts
+pnpm demo:order-review
+```
+
+The [sample order](examples/triggers/pre-order.json) contains a pre-order item. Follow the four steps in the JSON trace. The order matches the review rule. The simulator previews the lookup, assumes approval and shows the note it would write for `demo-1042`. Look for `"finalStatus": "succeeded"` and `"executedExternalWrites": 0`.
+
+To see the other path, run the CLI without a trigger payload. The branch returns `false` and the simulation ends after one step.
+
+```sh
+node packages/cli/dist/index.js test examples/commerce-order-review.flow.json --dry-run
+```
+
+For the full editor and worker, follow the [self-host quickstart](#self-hosted-quickstart-one-command).
+
 ## Try it locally (zero Docker)
 
 Import a Shopify Flow workflow and an n8n workflow, validate them, and run a deterministic zero-write dry-run locally without starting Postgres, Temporal, or Docker.

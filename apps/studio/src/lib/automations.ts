@@ -16,7 +16,8 @@ export async function loadAutomations(source: StudioDataSource): Promise<StudioF
   // A server that says when an automation last ran also says what starts it.
   if (summaries.every(summary => summary.trigger || summary.lastRun !== undefined)) return summaries;
   // Without the definitions the list is still worth showing.
-  const flows = await source.listFlows().catch(() => []);
+  const missing = summaries.filter(summary => !summary.trigger);
+  const flows = await source.listFlows(missing).catch(() => []);
   const definitions = new Map(flows.map(flow => [flow.slug, flow]));
   return summaries.map(summary => {
     const flow = definitions.get(summary.slug);
@@ -133,4 +134,12 @@ export function startsWhen(trigger: StudioTriggerSummary): { words: string; app?
       : { words: 'When another system sends data' };
   }
   return { words: OTHER_STARTS[trigger.type] ?? 'Starts another way' };
+}
+
+/** Only labels the start filter can display belong in a return link. */
+export function isStartFilter(value: string): boolean {
+  return Object.values(EVENTS).some(([, words]) => words === value)
+    || Object.values(OTHER_STARTS).includes(value)
+    || ['webhook', 'connections_event', 'unknown'].some(type => startsWhen({ type }).words === value)
+    || WEBHOOK_PROVIDERS.some(({ id }) => startsWhen({ type: 'webhook', provider: id }).words === value);
 }

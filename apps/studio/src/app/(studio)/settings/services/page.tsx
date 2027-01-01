@@ -1,3 +1,4 @@
+import { FlowsAppFrame } from '../../../../components/FlowsAppFrame';
 import { ConsoleSignInGate } from '../../../_components/ConsoleSignInGate';
 import { SettingsPanel } from '../../../_components/SettingsPanel';
 import { readStudioRuntimeConfig } from '../../../../lib/runtime-config';
@@ -12,10 +13,12 @@ export default async function ServicesPage() {
   }
   const runtime = readStudioRuntimeConfig();
   return (
-    <SettingsPanel services
-      apiEnabled={runtime.apiEnabled}
-      actionLedgerUrl={runtime.actionLedgerUrl}
-      connectConsoleUrl={runtime.connectConsoleUrl}
-    />
+    <FlowsAppFrame initialContext={frame} apiEnabled={runtime.apiEnabled}>
+      <SettingsPanel services
+        apiEnabled={runtime.apiEnabled}
+        actionLedgerUrl={runtime.actionLedgerUrl}
+        connectConsoleUrl={runtime.connectConsoleUrl}
+      />
+    </FlowsAppFrame>
   );
 }

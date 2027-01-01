@@ -478,7 +478,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
   const titles = useMemo(() => {
-    const map = new Map(automations.state === 'ready' ? automations.data.map(item => [item.slug, item.title]) : []);
+    const map = new Map(automations.state === 'ready' ? automations.data.filter(item => item.slug).map(item => [item.slug, item.title]) : []);
     for (const run of [...(list?.newest ?? []), ...(matchedBySearch ?? []), ...serverReconciliationRuns]) {
       if (run.flowSlug && !map.has(run.flowSlug)) map.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
     }

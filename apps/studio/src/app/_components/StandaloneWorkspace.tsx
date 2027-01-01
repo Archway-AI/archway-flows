@@ -70,9 +70,9 @@ export function StandaloneWorkspace({
     (query: Partial<StudioQueryState>) => {
       const next = applyQueryChange(searchRef.current, query);
       searchRef.current = next.toString();
-      router.replace(`${pathname}${next.size ? `?${next}` : ''}`, { scroll: false });
+      window.history.replaceState(null, '', `${pathname}${next.size ? `?${next}` : ''}`);
     },
-    [pathname, router],
+    [pathname],
   );
 
   const name = stepName(slug);
