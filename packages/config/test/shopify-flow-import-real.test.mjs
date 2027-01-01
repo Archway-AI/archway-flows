@@ -8,6 +8,7 @@ import {
   evaluateKernelExpr,
   importShopifyFlow,
   scanRawSecrets,
+  sha256Hex,
   simulateFlowDryRun,
   validateFlowDefinition,
 } from '../dist/index.js';
@@ -1221,4 +1222,427 @@ test('authoritative refreshed resource contract blocks post-wait order/customer 
   assert.equal(unrefreshedCustomerTemplate.ok, false);
   assert.ok(warningCodes(unrefreshedCustomerTemplate).includes('SHOPIFY_POST_WAIT_UNREFRESHED_FIELD'));
   assert.equal(JSON.stringify(unrefreshedCustomerTemplate.definition).includes('phone'), false);
+});
+
+const ALL_REAL_FIXTURES = [
+  '01-vip-order-tag-and-slack.flow',
+  '02-wait-48h-unfulfilled-alert.flow',
+  '03-run-code-risk-scoring.flow',
+  '04-for-each-line-items-liquid.flow',
+  '05-liquid-control-tags-invoice-digest.flow',
+  '06-send-admin-api-request-and-queries.flow',
+  '07-draft-order-and-core-admin-actions.flow',
+  '08-high-risk-http-webhook-auth.flow',
+  '09-customer-wait-refresh-and-metafield.flow',
+  '10-product-inventory-low-hide-and-notify.flow',
+];
+
+function buildCanonicalShopify26Descriptors() {
+  const str = maxLength => ({ type: 'string', minLength: 1, maxLength });
+  const int = (minimum = 0) => ({ type: 'integer', minimum });
+  const bool = () => ({ type: 'boolean' });
+  const arr = (items, maxItems = 100) => ({ type: 'array', items, maxItems });
+  const strictObj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+
+  const makeTop25StyleDescriptor = (name, sideEffects, inputSchema) => ({
+    name,
+    sideEffects,
+    annotations: {
+      readOnlyHint: sideEffects === 'none',
+      idempotentHint: sideEffects !== 'non_idempotent',
+      destructiveHint: sideEffects === 'non_idempotent',
+    },
+    inputSchema,
+    schemaHash: `sha256:${sha256Hex(JSON.stringify({ name, sideEffects, inputSchema }))}`,
+  });
+
+  // 18 existing Shopify Admin tools (matching PR #91 top25.ts strict closed schemas)
+  const existing18Shopify = [
+    makeTop25StyleDescriptor('shopify_get_order', 'none', strictObj({ order_id: str(64) }, ['order_id'])),
+    makeTop25StyleDescriptor('shopify_list_orders', 'none', strictObj({ cursor: str(256), limit: int(1), status: str(32) }, [])),
+    makeTop25StyleDescriptor('shopify_add_order_tag', 'idempotent', strictObj({ order_id: str(64), tag: str(64) }, ['order_id', 'tag'])),
+    makeTop25StyleDescriptor('shopify_remove_order_tags', 'idempotent', strictObj({ order_id: str(64), tags: arr(str(64), 50) }, ['order_id', 'tags'])),
+    makeTop25StyleDescriptor('shopify_update_order_note', 'idempotent', strictObj({ order_id: str(64), note: str(4000) }, ['order_id', 'note'])),
+    makeTop25StyleDescriptor('shopify_hold_fulfillment_order', 'non_idempotent', strictObj({ fulfillment_order_id: str(128), reason: str(64), reason_notes: str(1000) }, ['fulfillment_order_id', 'reason'])),
+    makeTop25StyleDescriptor('shopify_release_fulfillment_order_hold', 'idempotent', strictObj({ fulfillment_order_id: str(128) }, ['fulfillment_order_id'])),
+    makeTop25StyleDescriptor('shopify_cancel_order', 'non_idempotent', strictObj({ order_id: str(64), reason: str(64), restock: bool(), notify_customer: bool() }, ['order_id'])),
+    makeTop25StyleDescriptor(
+      'shopify_create_draft_order',
+      'non_idempotent',
+      strictObj(
+        {
+          email: str(254),
+          customer_id: str(128),
+          note: str(4000),
+          tags: arr(str(64), 50),
+          line_items: arr(
+            {
+              type: 'object',
+              properties: {
+                variant_id: str(128),
+                title: str(256),
+                quantity: int(1),
+                original_unit_price: { type: ['string', 'number'] },
+                sku: str(128),
+                taxable: bool(),
+                requires_shipping: bool(),
+              },
+              additionalProperties: true,
+            },
+            250,
+          ),
+          shipping_address: {
+            type: 'object',
+            properties: {
+              first_name: str(128),
+              last_name: str(128),
+              company: str(256),
+              address1: str(256),
+              address2: str(256),
+              city: str(128),
+              province: str(128),
+              province_code: str(32),
+              country: str(128),
+              country_code: str(8),
+              zip: str(32),
+              phone: str(64),
+            },
+            additionalProperties: true,
+          },
+          applied_discount: {
+            type: 'object',
+            properties: {
+              title: str(128),
+              description: str(512),
+              value: { type: ['number', 'string'] },
+              value_type: str(32),
+            },
+            additionalProperties: true,
+          },
+          custom_attributes: arr(strictObj({ key: str(128), value: { type: 'string', maxLength: 2000 } }, ['key', 'value']), 100),
+        },
+        [],
+      ),
+    ),
+    makeTop25StyleDescriptor('shopify_send_order_invoice', 'non_idempotent', strictObj({ order_id: str(64), to: str(254), subject: str(200), message: str(4000) }, ['order_id'])),
+    makeTop25StyleDescriptor('shopify_get_customer', 'none', strictObj({ customer_id: str(128) }, ['customer_id'])),
+    makeTop25StyleDescriptor('shopify_add_customer_tags', 'idempotent', strictObj({ customer_id: str(128), tags: arr(str(64), 50) }, ['customer_id', 'tags'])),
+    makeTop25StyleDescriptor('shopify_remove_customer_tags', 'idempotent', strictObj({ customer_id: str(128), tags: arr(str(64), 50) }, ['customer_id', 'tags'])),
+    makeTop25StyleDescriptor('shopify_get_product', 'none', strictObj({ product_id: str(128) }, ['product_id'])),
+    makeTop25StyleDescriptor('shopify_add_product_tags', 'idempotent', strictObj({ product_id: str(128), tags: arr(str(64), 50) }, ['product_id', 'tags'])),
+    makeTop25StyleDescriptor('shopify_remove_product_tags', 'idempotent', strictObj({ product_id: str(128), tags: arr(str(64), 50) }, ['product_id', 'tags'])),
+    makeTop25StyleDescriptor('shopify_set_metafield', 'idempotent', strictObj({ owner_id: str(128), owner_type: str(64), namespace: str(64), key: str(64), type: str(64), value: str(8000) }, ['owner_id', 'namespace', 'key', 'type', 'value'])),
+    makeTop25StyleDescriptor('shopify_graphql_request', 'non_idempotent', strictObj({ query: str(16000), variables: { type: 'object', additionalProperties: true } }, ['query'])),
+  ];
+
+  // 8 new Shopify Admin tools (being added on PR #91)
+  const new8Shopify = [
+    makeTop25StyleDescriptor('shopify_get_order_data', 'none', strictObj({ query: str(2000), limit: int(1), sort_by: str(64), reverse: bool() }, [])),
+    makeTop25StyleDescriptor('shopify_capture_payment', 'non_idempotent', strictObj({ order_id: str(64), amount: str(32), currency: str(8) }, ['order_id'])),
+    makeTop25StyleDescriptor('shopify_add_order_line_item', 'non_idempotent', strictObj({ order_id: str(64), variant_id: str(128), quantity: int(1), allow_duplicates: bool() }, ['order_id', 'variant_id', 'quantity'])),
+    makeTop25StyleDescriptor('shopify_archive_order', 'idempotent', strictObj({ order_id: str(64) }, ['order_id'])),
+    makeTop25StyleDescriptor('shopify_get_product_data', 'none', strictObj({ query: str(2000), limit: int(1), sort_by: str(64), reverse: bool() }, [])),
+    makeTop25StyleDescriptor('shopify_get_inventory_data', 'none', strictObj({ query: str(2000), limit: int(1), sort_by: str(64), reverse: bool() }, [])),
+    makeTop25StyleDescriptor('shopify_hide_product', 'idempotent', strictObj({ product_id: str(128), publication_id: str(128) }, ['product_id'])),
+    makeTop25StyleDescriptor('shopify_publish_product', 'idempotent', strictObj({ product_id: str(128), publication_id: str(128) }, ['product_id'])),
+  ];
+
+  // Non-Shopify companion connectors from TOP25_CONNECTOR_PACK
+  const companions = [
+    makeTop25StyleDescriptor('slack_post_message', 'non_idempotent', strictObj({ channel: str(64), text: str(4000), thread_ts: str(64) }, ['channel', 'text'])),
+    makeTop25StyleDescriptor('resend_send_email', 'non_idempotent', strictObj({ to: str(254), from: str(254), subject: str(200), text: str(8000) }, ['to', 'from', 'subject', 'text'])),
+    makeTop25StyleDescriptor('google_sheets_append_row', 'non_idempotent', strictObj({ spreadsheet_id: str(128), range: str(128), values: arr(str(512), 50) }, ['spreadsheet_id', 'range', 'values'])),
+  ];
+
+  return {
+    existing18Shopify,
+    new8Shopify,
+    companions,
+    all26Shopify: [...existing18Shopify, ...new8Shopify],
+    allWithCompanions: [...existing18Shopify, ...new8Shopify, ...companions],
+    only18WithCompanions: [...existing18Shopify, ...companions],
+  };
+}
+
+function toValidatorSchemasByProfile(descriptors, profileSlug = 'default') {
+  return new Map([
+    [
+      profileSlug,
+      new Map(
+        descriptors.map(desc => [
+          desc.name,
+          {
+            name: desc.name,
+            schemaHash: desc.schemaHash,
+            inputSchema: desc.inputSchema ?? {},
+            readOnly: desc.readOnly ?? desc.sideEffects === 'none',
+            idempotent: desc.idempotent ?? desc.sideEffects !== 'non_idempotent',
+            nonIdempotent: desc.nonIdempotent ?? desc.sideEffects === 'non_idempotent',
+          },
+        ]),
+      ),
+    ],
+  ]);
+}
+
+test('all 10/10 real Shopify Flow fixtures import with ZERO blocked imports, migrationStatus complete, and TS + WASM parity when all 26 Shopify Admin descriptors are supplied', async () => {
+  const { all26Shopify, allWithCompanions, only18WithCompanions } = buildCanonicalShopify26Descriptors();
+  assert.equal(all26Shopify.length, 26);
+
+  // First confirm that with only the 18 existing Shopify descriptors, exactly fixtures 06, 07, and 10
+  // are blocked/placeholder-bearing because of the 8 missing Shopify descriptors.
+  const incompleteWith18Only = [];
+  for (const name of ALL_REAL_FIXTURES) {
+    const res18 = importShopifyFlow(loadFixture(name), { toolDescriptors: only18WithCompanions });
+    if (res18.report.migrationStatus !== 'complete' || res18.report.migrationAssessment.activationBlocked) {
+      incompleteWith18Only.push(name);
+      assert.ok(res18.report.unresolvedPlaceholderIds.length >= 1, `${name} should report unresolved placeholders`);
+      assert.equal(res18.report.migrationAssessment.activationBlocked, true, `${name} should block activation`);
+    }
+  }
+  assert.deepEqual(incompleteWith18Only, [
+    '06-send-admin-api-request-and-queries.flow',
+    '07-draft-order-and-core-admin-actions.flow',
+    '10-product-inventory-low-hide-and-notify.flow',
+  ]);
+
+  // Now supply all 26 Shopify Admin descriptors (+ Slack/Resend/Sheets) and assert ALL 10/10 import cleanly!
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+  for (const name of ALL_REAL_FIXTURES) {
+    const result = importShopifyFlow(loadFixture(name), { toolDescriptors: allWithCompanions });
+    assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.report.validation.findings)}`);
+    assert.equal(result.report.migrationStatus, 'complete', `${name}: expected complete migrationStatus`);
+    assert.deepEqual(result.report.unresolvedPlaceholderIds, [], `${name}: expected zero unresolved placeholders`);
+    assert.deepEqual(result.report.manualReviewNodeIds, [], `${name}: expected zero manual review nodes`);
+
+    const assessment = result.report.migrationAssessment;
+    assert.equal(assessment.status, 'ready', `${name}: expected ready assessment`);
+    assert.equal(assessment.activationBlocked, false, `${name}: expected activationBlocked=false`);
+    assert.equal(assessment.unresolvedPlaceholderCount, 0, `${name}`);
+    assert.equal(assessment.manualReviewCount, 0, `${name}`);
+    assert.equal(assessment.totalSteps, result.report.totalSourceNodes, `${name}`);
+    assert.equal(assessment.translatedSteps, assessment.totalSteps, `${name}`);
+    assert.ok(assessment.stepDiffs.length > 0, `${name}`);
+    assert.ok(
+      assessment.stepDiffs.every(diff => diff.status === 'translated'),
+      `${name}: ${JSON.stringify(assessment.stepDiffs)}`,
+    );
+    assert.ok(assessment.accountsRequired.includes('shopify'), `${name}: ${JSON.stringify(assessment.accountsRequired)}`);
+
+    assert.deepEqual(scanRawSecrets(result.definition), [], `${name}: secret scan`);
+    const ts = validateFlowDefinition(result.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(
+      ts.findings.filter(f => f.severity === 'error'),
+      [],
+      `${name} TS validation: ${JSON.stringify(ts.findings)}`,
+    );
+    const wasm = await wasmValidateFlow(result.definition);
+    assert.equal(wasm.valid, true, `${name} WASM validation: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], `${name} WASM errors`);
+  }
+
+  // Verify exact canonical field names and integer coercion for all 8 new Shopify Admin tools on fixtures 06, 07, 10.
+  const f06 = importShopifyFlow(loadFixture('06-send-admin-api-request-and-queries.flow'), { toolDescriptors: allWithCompanions });
+  const getOrderData = f06.definition.nodes.find(n => n.type === 'query' && n.tool === 'shopify_get_order_data');
+  assert.ok(getOrderData);
+  assert.deepEqual(getOrderData.args, {
+    query: 'fulfillment_status:unshipped status:open',
+    limit: 50,
+    sort_by: 'CREATED_AT',
+    reverse: true,
+  });
+
+  // Also verify schema-aware `first` adaptation when a descriptor declares `first` instead of `limit`.
+  const firstSchema = {
+    type: 'object',
+    properties: {
+      query: { type: 'string', minLength: 1, maxLength: 2000 },
+      first: { type: 'integer', minimum: 1 },
+      sort_by: { type: 'string', minLength: 1, maxLength: 64 },
+      reverse: { type: 'boolean' },
+    },
+    required: [],
+    additionalProperties: false,
+  };
+  const withFirstDescriptors = allWithCompanions.map(desc =>
+    desc.name === 'shopify_get_order_data'
+      ? {
+          ...desc,
+          inputSchema: firstSchema,
+          schemaHash: `sha256:${sha256Hex(JSON.stringify({ name: desc.name, firstSchema }))}`,
+        }
+      : desc,
+  );
+  const f06First = importShopifyFlow(loadFixture('06-send-admin-api-request-and-queries.flow'), { toolDescriptors: withFirstDescriptors });
+  assert.equal(f06First.ok, true, JSON.stringify(f06First.report.validation.findings));
+  const getOrderDataFirst = f06First.definition.nodes.find(n => n.type === 'query' && n.tool === 'shopify_get_order_data');
+  assert.equal(getOrderDataFirst.args.first, 50);
+  assert.equal(getOrderDataFirst.args.limit, undefined);
+
+  const f07 = importShopifyFlow(loadFixture('07-draft-order-and-core-admin-actions.flow'), { toolDescriptors: allWithCompanions });
+  const capture = f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_capture_payment');
+  const addLine = f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_add_order_line_item');
+  const archive = f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_archive_order');
+  assert.deepEqual(capture.args, {
+    order_id: { $expr: 'str(trigger.payload.id)' },
+    amount: { $expr: 'str(trigger.payload.total_price)' },
+    currency: { $expr: 'str(trigger.payload.currency)' },
+  });
+  assert.deepEqual(addLine.args, {
+    order_id: { $expr: 'str(trigger.payload.id)' },
+    variant_id: 'gid://shopify/ProductVariant/9002',
+    quantity: 1,
+    allow_duplicates: false,
+  });
+  assert.deepEqual(archive.args, { order_id: { $expr: 'str(trigger.payload.id)' } });
+
+  const f10 = importShopifyFlow(loadFixture('10-product-inventory-low-hide-and-notify.flow'), { toolDescriptors: allWithCompanions });
+  const getProductData = f10.definition.nodes.find(n => n.type === 'query' && n.tool === 'shopify_get_product_data');
+  const getInventoryData = f10.definition.nodes.find(n => n.type === 'query' && n.tool === 'shopify_get_inventory_data');
+  const hideProduct = f10.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_hide_product');
+  const publishProduct = f10.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_publish_product');
+  assert.deepEqual(getProductData.args, { query: 'status:active', limit: 10 });
+  assert.deepEqual(getInventoryData.args, { query: 'sku:SKU-100' });
+  assert.deepEqual(hideProduct.args, { product_id: 'gid://shopify/Product/777', publication_id: 'gid://shopify/Publication/1' });
+  assert.deepEqual(publishProduct.args, { product_id: 'gid://shopify/Product/778', publication_id: 'gid://shopify/Publication/1' });
+});
+
+test('unsupported Shopify action stamps migrationPlaceholder metadata, sets migrationStatus partial and activationBlocked true, and passes TS + Rust WASM validation as a draft', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  const unsupportedActionFlow = {
+    __metadata: { version: 0.1, name: 'VIP Order Tag Plus Unsupported Loyalty Action' },
+    root: {
+      steps: [
+        {
+          step_id: 'u1',
+          task_id: 'shopify::admin::order_created',
+          task_type: 'TRIGGER',
+          name: 'Order created',
+          config_field_values: [],
+        },
+        {
+          step_id: 'u2',
+          task_id: 'shopify::admin::add_order_tags',
+          task_type: 'ACTION',
+          name: 'Tag VIP order',
+          config_field_values: [{ config_field_id: 'tags', value: '["VIP"]' }],
+        },
+        {
+          step_id: 'u3',
+          task_id: 'acme_loyalty::award_tier_points',
+          task_type: 'ACTION',
+          name: 'Award Acme loyalty points',
+          config_field_values: [{ config_field_id: 'points', value: '500' }],
+        },
+      ],
+      links: [
+        { from_step_id: 'u1', from_port_id: 'output', to_step_id: 'u2', to_port_id: 'input' },
+        { from_step_id: 'u2', from_port_id: 'output', to_step_id: 'u3', to_port_id: 'input' },
+      ],
+    },
+  };
+
+  const result = importShopifyFlow(unsupportedActionFlow, { toolDescriptors: allWithCompanions });
+  assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
+  assert.equal(result.report.migrationStatus, 'partial');
+  assert.deepEqual(result.report.unresolvedPlaceholderIds, ['u3']);
+  assert.deepEqual(result.report.manualReviewNodeIds, []);
+
+  const assessment = result.report.migrationAssessment;
+  assert.equal(assessment.status, 'blocked');
+  assert.equal(assessment.activationBlocked, true);
+  assert.equal(assessment.totalSteps, 3);
+  assert.equal(assessment.translatedSteps, 2);
+  assert.equal(assessment.unresolvedPlaceholderCount, 1);
+  assert.equal(assessment.manualReviewCount, 0);
+  assert.ok(assessment.accountsRequired.includes('shopify'));
+
+  const placeholderDiff = assessment.stepDiffs.find(diff => diff.sourceStepId === 'u3');
+  assert.ok(placeholderDiff);
+  assert.equal(placeholderDiff.status, 'placeholder');
+  assert.equal(placeholderDiff.targetNodeId, 'u3');
+  assert.equal(placeholderDiff.targetNodeType, 'noop');
+  assert.equal(placeholderDiff.sourceNodeType, 'acme_loyalty::award_tier_points');
+  assert.equal(placeholderDiff.suggestedConnectTool, 'acme_loyalty_award_tier_points');
+  assert.equal(typeof placeholderDiff.reason, 'string');
+  assert.ok(placeholderDiff.reason.length > 0);
+
+  const placeholder = result.definition.nodes.find(n => n.id === 'u3');
+  assert.ok(placeholder);
+  assert.equal(placeholder.type, 'noop');
+  assert.equal(placeholder.migrationPlaceholder, true);
+  assert.equal(typeof placeholder.placeholderReason, 'string');
+  assert.ok(placeholder.placeholderReason.length > 0);
+  assert.equal(placeholder.sourceNodeType, 'acme_loyalty::award_tier_points');
+  assert.equal(placeholder.config.migrationPlaceholder, true);
+  assert.equal(placeholder.config.placeholderReason, placeholder.placeholderReason);
+  assert.equal(placeholder.config.sourceNodeType, 'acme_loyalty::award_tier_points');
+  assert.equal(placeholder.config.suggestedConnectTool, 'acme_loyalty_award_tier_points');
+
+  // Must pass BOTH strict TypeScript validation AND Rust WASM validateFlow cleanly as a draft!
+  assert.deepEqual(scanRawSecrets(result.definition), []);
+  const ts = validateFlowDefinition(result.definition, { strict: true, toolSchemasByProfile });
+  assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], JSON.stringify(ts.findings));
+  const wasm = await wasmValidateFlow(result.definition);
+  assert.equal(wasm.valid, true, JSON.stringify(wasm.errors));
+  assert.deepEqual(wasm.errors, []);
+
+  // Nested unsupported action inside a for_each body is also detected in unresolvedPlaceholderIds and blocks activation while passing WASM validation.
+  const nestedUnsupportedFlow = {
+    __metadata: { version: 0.1, name: 'Loop With Unsupported Action' },
+    root: {
+      steps: [
+        { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+        {
+          step_id: 'l1',
+          task_id: 'shopify::flow::for_each',
+          task_type: 'LOOP',
+          name: 'Each line item',
+          config_field_values: [
+            { config_field_id: 'list_field', value: 'order.lineItems' },
+            { config_field_id: 'item_name', value: 'item' },
+          ],
+        },
+        {
+          step_id: 'bad_inner',
+          task_id: 'partner_wms::reserve_bin',
+          task_type: 'ACTION',
+          name: 'Reserve WMS bin',
+          config_field_values: [],
+        },
+      ],
+      links: [
+        { from_step_id: 't1', from_port_id: 'output', to_step_id: 'l1', to_port_id: 'input' },
+        { from_step_id: 'l1', from_port_id: 'do', to_step_id: 'bad_inner', to_port_id: 'input' },
+      ],
+    },
+  };
+  const nested = importShopifyFlow(nestedUnsupportedFlow, { toolDescriptors: allWithCompanions });
+  assert.equal(nested.ok, true, JSON.stringify(nested.report.validation.findings));
+  assert.equal(nested.report.migrationStatus, 'partial');
+  assert.deepEqual(nested.report.unresolvedPlaceholderIds, ['bad_inner']);
+  assert.equal(nested.report.migrationAssessment.activationBlocked, true);
+  const loopNode = nested.definition.nodes.find(n => n.type === 'for_each');
+  const innerPlaceholder = loopNode.body.nodes.find(n => n.id === 'bad_inner');
+  assert.equal(innerPlaceholder.migrationPlaceholder, true);
+  assert.equal(innerPlaceholder.sourceNodeType, 'partner_wms::reserve_bin');
+  assert.equal(innerPlaceholder.config.migrationPlaceholder, true);
+  const nestedWasm = await wasmValidateFlow(nested.definition);
+  assert.equal(nestedWasm.valid, true, JSON.stringify(nestedWasm.errors));
+
+  // Manual-review-only case: Admin API HTTP fallback (shopify_get_order_data present, shopify_graphql_request absent)
+  // sets migrationStatus 'partial', migrationAssessment.status 'needs_review', activationBlocked false.
+  const withoutGraphql = allWithCompanions.filter(d => d.name !== 'shopify_graphql_request');
+  const httpFallback = importShopifyFlow(loadFixture('06-send-admin-api-request-and-queries.flow'), { toolDescriptors: withoutGraphql });
+  assert.equal(httpFallback.ok, true, JSON.stringify(httpFallback.report.validation.findings));
+  assert.equal(httpFallback.report.migrationStatus, 'partial');
+  assert.deepEqual(httpFallback.report.unresolvedPlaceholderIds, []);
+  assert.equal(httpFallback.report.manualReviewNodeIds.length, 1);
+  assert.equal(httpFallback.report.migrationAssessment.status, 'needs_review');
+  assert.equal(httpFallback.report.migrationAssessment.activationBlocked, false);
+  assert.equal(httpFallback.report.migrationAssessment.manualReviewCount, 1);
+  const fallbackWasm = await wasmValidateFlow(httpFallback.definition);
+  assert.equal(fallbackWasm.valid, true, JSON.stringify(fallbackWasm.errors));
 });
