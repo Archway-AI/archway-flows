@@ -10,7 +10,11 @@
   },
   "trigger": {
     "id": "on_recharge_charge_failed",
-    "type": "webhook"
+    "type": "webhook",
+    "provider": "recharge",
+    "eventTypes": [
+      "charge/failed"
+    ]
   },
   "nodes": [
     {
@@ -493,9 +497,11 @@
   ],
   "pinData": {
     "on_recharge_charge_failed": {
-      "deliveryId": "del_rc_801",
-      "receivedAt": "2026-01-01T14:00:00.000Z",
+      "provider": "recharge",
       "eventType": "charge/failed",
+      "deliveryId": "del_rc_801",
+      "verified": true,
+      "receivedAt": "2026-01-01T14:00:00.000Z",
       "payload": {
         "charge": {
           "id": "rc_chg_801",

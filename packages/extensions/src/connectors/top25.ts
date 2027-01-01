@@ -2964,6 +2964,8 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       trigger: {
         id: 'on_loop_return_webhook',
         type: 'webhook',
+        provider: 'loop_returns',
+        eventTypes: ['return.created', 'return.updated'],
       },
       nodes: [
         {
@@ -3108,10 +3110,15 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       ],
       pinData: {
         on_loop_return_webhook: {
+          provider: 'loop_returns',
+          eventType: 'return.created',
           deliveryId: 'del_loop_1001',
+          verified: true,
           receivedAt: '2026-01-01T13:00:00.000Z',
           payload: {
             id: 'lr_1001',
+            trigger: 'return.created',
+            topic: 'return',
             customer: 'returner@merchant.test',
             customer_detail: {
               email: 'returner@merchant.test',
@@ -3145,6 +3152,8 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       trigger: {
         id: 'on_recharge_charge_failed',
         type: 'webhook',
+        provider: 'recharge',
+        eventTypes: ['charge/failed'],
       },
       nodes: [
         {
@@ -3438,9 +3447,11 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
       ],
       pinData: {
         on_recharge_charge_failed: {
-          deliveryId: 'del_rc_801',
-          receivedAt: '2026-01-01T14:00:00.000Z',
+          provider: 'recharge',
           eventType: 'charge/failed',
+          deliveryId: 'del_rc_801',
+          verified: true,
+          receivedAt: '2026-01-01T14:00:00.000Z',
           payload: {
             charge: {
               id: 'rc_chg_801',

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
@@ -8,6 +9,7 @@ import {
   type ToolSchemaPinDescriptor,
 } from '@archwayai/flows-config';
 import { STANDALONE_SHOPIFY_RECIPE_CATALOG, collectScopedFlowNodes } from '@archwayai/flows-extensions';
+import { resolveTriggerWebhookProvider, verifyProviderWebhook } from '../../../apps/api/dist/webhook-providers.js';
 import { validateFlow, validateFlowWithSchemas } from '../../kernel-wasm/dist/index.js';
 import { buildCommerceToolRegistry } from '../dist/index.js';
 
@@ -1033,4 +1035,257 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
     (vipBothNullEmailRun.steps.find(s => s.nodeId === 'tag_vip_missing_email_review')!.output as { args: Record<string, unknown> }).args,
     { order_id: 'gid://shopify/Order/6112', tag: 'vip-klaviyo-email-missing-review' },
   );
+});
+
+test('shipped Loop Returns and Recharge standalone recipes declare native webhook providers and verify authenticated webhooks end-to-end', async () => {
+  const nowSec = 1_800_000_000;
+  const canonicalUrl = 'https://flows.example.test/v1/ingress/webhooks/flw_tok_standalone_native';
+  const loopSecret = 'whsec_loop_returns_standalone_secret_0123456789';
+  const rechargeSecret = 'recharge_standalone_client_secret_0123456789abcdef';
+
+  const loopDef = loadStandaloneFlow('shopify-loop-return-triage.flow.json');
+  const rechargeDef = loadStandaloneFlow('shopify-recharge-failed-charge-recovery.flow.json');
+
+  // 1. Both shipped recipes validate strictly and resolve their native webhook provider + eventTypes
+  assert.deepEqual(validateFlowDefinition(loopDef, { strict: true }).findings, []);
+  assert.deepEqual(validateFlowDefinition(rechargeDef, { strict: true }).findings, []);
+
+  const loopProvider = resolveTriggerWebhookProvider(loopDef);
+  assert.deepEqual(loopProvider, {
+    explicit: true,
+    provider: 'loop_returns',
+    eventTypes: ['return.created', 'return.updated'],
+  });
+
+  const rechargeProvider = resolveTriggerWebhookProvider(rechargeDef);
+  assert.deepEqual(rechargeProvider, {
+    explicit: true,
+    provider: 'recharge',
+    eventTypes: ['charge/failed'],
+  });
+
+  // 2. Loop Returns: canonical base64 HMAC-SHA256 X-Loop-Signature -> verified event -> dry-run execution
+  const loopRawCreated = Buffer.from(
+    '{"id":9007199254740993,"trigger":"return.created","topic":"return","customer":"returner@merchant.test","customer_detail":{"email":"returner@merchant.test"},"order_id":3838173,"provider_order_id":"9007199254740995"}',
+    'utf8',
+  );
+  const loopSigB64 = createHmac('sha256', loopSecret).update(loopRawCreated).digest('base64');
+  const loopVerified = verifyProviderWebhook({
+    provider: loopProvider.provider,
+    rawBody: loopRawCreated,
+    headers: new Headers({
+      'X-Loop-Signature': loopSigB64,
+      'X-Loop-Delivery-Id': 'del_loop_e2e_1',
+    }),
+    secret: loopSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(loopVerified.ok, true);
+  assert.equal(loopVerified.ok && loopVerified.kind, 'event');
+  if (!loopVerified.ok || loopVerified.kind !== 'event') throw new Error('expected verified Loop event');
+  assert.equal(loopVerified.provider, 'loop_returns');
+  assert.equal(loopVerified.eventType, 'return.created');
+  assert.equal(loopVerified.verified, true);
+  assert.ok(loopProvider.eventTypes!.includes(loopVerified.eventType));
+  assert.equal(loopVerified.payload.id, '9007199254740993');
+
+  const loopEnvelope = {
+    provider: loopVerified.provider,
+    eventType: loopVerified.eventType,
+    deliveryId: loopVerified.deliveryId,
+    verified: loopVerified.verified,
+    receivedAt: new Date(nowSec * 1000).toISOString(),
+    payload: loopVerified.payload,
+  };
+  const loopSim = await simulateFlowDryRun(stripPins(loopDef), {
+    strictKernelExpr: true,
+    triggerPayload: loopEnvelope,
+    onReadOnlyTool: (node, args) => {
+      assert.equal(node.tool, 'loop_returns_get_return');
+      assert.deepEqual(args, { return_id: '9007199254740993' });
+      return {
+        return_id: '9007199254740993',
+        order_id: '9007199254740995',
+        provider_order_id: '9007199254740995',
+        loop_order_id: '3838173',
+        refund_cents: 14900,
+        state: 'open',
+      };
+    },
+  });
+  assert.equal(loopSim.ok, true, JSON.stringify(loopSim));
+  assert.equal(loopSim.finalStatus, 'succeeded');
+  assert.deepEqual(
+    (loopSim.steps.find(s => s.nodeId === 'tag_shopify_order')!.output as { args: Record<string, unknown> }).args,
+    { order_id: '9007199254740995', tag: 'loop-return-triage' },
+  );
+  assert.equal(
+    (loopSim.steps.find(s => s.nodeId === 'open_return_ticket')!.output as { args: Record<string, unknown> }).args.customer_email,
+    'returner@merchant.test',
+  );
+
+  // Loop return.updated also matches recipe eventTypes, while hex-encoded / tampered Loop signatures fail closed 401
+  const loopRawUpdated = Buffer.from(
+    '{"id":9007199254740993,"trigger":"return.updated","topic":"return","customer":"returner@merchant.test","provider_order_id":"9007199254740995"}',
+    'utf8',
+  );
+  const loopUpdatedVerified = verifyProviderWebhook({
+    provider: loopProvider.provider,
+    rawBody: loopRawUpdated,
+    headers: new Headers({
+      'X-Loop-Signature': createHmac('sha256', loopSecret).update(loopRawUpdated).digest('base64'),
+    }),
+    secret: loopSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(loopUpdatedVerified.ok && loopUpdatedVerified.kind === 'event', true);
+  if (loopUpdatedVerified.ok && loopUpdatedVerified.kind === 'event') {
+    assert.equal(loopUpdatedVerified.eventType, 'return.updated');
+    assert.ok(loopProvider.eventTypes!.includes(loopUpdatedVerified.eventType));
+  }
+
+  const loopWrongEncoding = verifyProviderWebhook({
+    provider: loopProvider.provider,
+    rawBody: loopRawCreated,
+    headers: new Headers({
+      'X-Loop-Signature': createHmac('sha256', loopSecret).update(loopRawCreated).digest('hex'),
+    }),
+    secret: loopSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(loopWrongEncoding.ok, false);
+  if (!loopWrongEncoding.ok) assert.equal(loopWrongEncoding.status, 401);
+
+  // 3. Recharge V2: X-Recharge-Webhook-Signature + X-Recharge-Webhook-Timestamp (HMAC-SHA256 over "<ts>.<rawBody>")
+  const rechargeRaw = Buffer.from(
+    '{"topic":"charge/failed","charge":{"id":9007199254740993,"status":"error","customer":{"email":"subscriber@merchant.test"},"line_items":[{"purchase_item_type":"subscription","purchase_item_id":9007199254740995}]}}',
+    'utf8',
+  );
+  const rechargeV2Mac = createHmac('sha256', rechargeSecret)
+    .update(Buffer.concat([Buffer.from(`${nowSec}.`, 'utf8'), rechargeRaw]))
+    .digest('hex');
+  const rechargeV2 = verifyProviderWebhook({
+    provider: rechargeProvider.provider,
+    rawBody: rechargeRaw,
+    headers: new Headers({
+      'X-Recharge-Webhook-Signature': `t=${nowSec},v1=${rechargeV2Mac}`,
+      'X-Recharge-Webhook-Timestamp': String(nowSec),
+      'X-Recharge-Topic': 'charge/failed',
+      'X-Recharge-Delivery-Id': 'del_rc_v2_e2e_1',
+    }),
+    secret: rechargeSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(rechargeV2.ok, true);
+  assert.equal(rechargeV2.ok && rechargeV2.kind, 'event');
+  if (!rechargeV2.ok || rechargeV2.kind !== 'event') throw new Error('expected verified Recharge V2 event');
+  assert.equal(rechargeV2.provider, 'recharge');
+  assert.equal(rechargeV2.eventType, 'charge/failed');
+  assert.equal(rechargeV2.verified, true);
+  assert.ok(rechargeProvider.eventTypes!.includes(rechargeV2.eventType));
+
+  const rechargeV2Sim = await simulateFlowDryRun(stripPins(rechargeDef), {
+    strictKernelExpr: true,
+    triggerPayload: {
+      provider: rechargeV2.provider,
+      eventType: rechargeV2.eventType,
+      deliveryId: rechargeV2.deliveryId,
+      verified: rechargeV2.verified,
+      receivedAt: new Date(nowSec * 1000).toISOString(),
+      payload: rechargeV2.payload,
+    },
+    onReadOnlyTool: (node, args) => {
+      assert.equal(node.tool, 'recharge_get_subscription');
+      assert.deepEqual(args, { subscription_id: '9007199254740995' });
+      return {
+        subscription_id: '9007199254740995',
+        status: 'active',
+        next_charge_at: '2026-02-01T00:00:00Z',
+      };
+    },
+  });
+  assert.equal(rechargeV2Sim.ok, true, JSON.stringify(rechargeV2Sim));
+  assert.equal(rechargeV2Sim.finalStatus, 'succeeded');
+  assert.deepEqual(
+    (rechargeV2Sim.steps.find(s => s.nodeId === 'track_dunning_klaviyo')!.output as { args: Record<string, unknown> }).args,
+    {
+      profile_id: 'subscriber@merchant.test',
+      metric_name: 'Subscription Charge Failed',
+      event_id: 'recharge-failed-charge:9007199254740993',
+    },
+  );
+  assert.equal(
+    (rechargeV2Sim.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
+    'subscriber@merchant.test',
+  );
+
+  // 4. Recharge legacy: X-Recharge-Hmac-Sha256 = SHA-256(secret + rawBody) -> verified & dry-runs cleanly
+  const rechargeLegacySig = createHash('sha256')
+    .update(Buffer.from(rechargeSecret, 'utf8'))
+    .update(rechargeRaw)
+    .digest('hex');
+  const rechargeLegacy = verifyProviderWebhook({
+    provider: rechargeProvider.provider,
+    rawBody: rechargeRaw,
+    headers: new Headers({
+      'X-Recharge-Hmac-Sha256': rechargeLegacySig,
+      'X-Recharge-Topic': 'charge/failed',
+    }),
+    secret: rechargeSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(rechargeLegacy.ok, true);
+  assert.equal(rechargeLegacy.ok && rechargeLegacy.kind, 'event');
+  if (!rechargeLegacy.ok || rechargeLegacy.kind !== 'event') throw new Error('expected verified Recharge legacy event');
+  assert.equal(rechargeLegacy.provider, 'recharge');
+  assert.equal(rechargeLegacy.eventType, 'charge/failed');
+  assert.equal(rechargeLegacy.verified, true);
+  assert.ok(rechargeProvider.eventTypes!.includes(rechargeLegacy.eventType));
+
+  const rechargeLegacySim = await simulateFlowDryRun(stripPins(rechargeDef), {
+    strictKernelExpr: true,
+    triggerPayload: {
+      provider: rechargeLegacy.provider,
+      eventType: rechargeLegacy.eventType,
+      verified: rechargeLegacy.verified,
+      receivedAt: new Date(nowSec * 1000).toISOString(),
+      payload: rechargeLegacy.payload,
+    },
+    onReadOnlyTool: (node, args) => {
+      assert.equal(node.tool, 'recharge_get_subscription');
+      assert.deepEqual(args, { subscription_id: '9007199254740995' });
+      return {
+        subscription_id: '9007199254740995',
+        status: 'active',
+        next_charge_at: '2026-02-01T00:00:00Z',
+      };
+    },
+  });
+  assert.equal(rechargeLegacySim.ok, true, JSON.stringify(rechargeLegacySim));
+  assert.equal(rechargeLegacySim.finalStatus, 'succeeded');
+  assert.equal(
+    (rechargeLegacySim.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
+    'subscriber@merchant.test',
+  );
+
+  // 5. Recharge legacy MUST reject old wrong plain HMAC-SHA256(secret, rawBody) fail-closed 401
+  const wrongPlainHmac = createHmac('sha256', rechargeSecret).update(rechargeRaw).digest('hex');
+  const rechargeWrongLegacy = verifyProviderWebhook({
+    provider: rechargeProvider.provider,
+    rawBody: rechargeRaw,
+    headers: new Headers({
+      'X-Recharge-Hmac-Sha256': wrongPlainHmac,
+      'X-Recharge-Topic': 'charge/failed',
+    }),
+    secret: rechargeSecret,
+    canonicalUrl,
+    nowSec,
+  });
+  assert.equal(rechargeWrongLegacy.ok, false);
+  if (!rechargeWrongLegacy.ok) assert.equal(rechargeWrongLegacy.status, 401);
 });

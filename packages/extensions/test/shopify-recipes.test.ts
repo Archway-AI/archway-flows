@@ -61,25 +61,23 @@ test('core Shopify recipes require no Slack workspace, contain no vault refs, an
   ]);
 });
 
-test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes on Shopify webhooks, and pass unpinned API envelope simulations', async () => {
+test('standalone Shopify webhook recipes expose all 10 workflows with native provider triggers and eventTypes, and pass unpinned API envelope simulations', async () => {
   assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 10);
   assert.equal(listStandaloneShopifyRecipes().length, 10);
   assert.equal(getStandaloneShopifyRecipe('unknown'), undefined);
 
-  const expectedShopifyEventTypes: Record<string, string[]> = {
-    'shopify-webhook-vip-order-tag': ['orders/paid'],
-    'shopify-webhook-high-value-hold-slack': ['orders/create'],
-    'shopify-webhook-customer-vip-klaviyo': ['orders/paid'],
-    'shopify-webhook-order-cancel-triage': ['orders/cancelled'],
-    'shopify-webhook-48h-unfulfilled-alert': ['orders/create'],
-    'shopify-webhook-low-inventory-restock': ['inventory_levels/update'],
-    'shopify-webhook-high-risk-approval-capture': ['orders/create'],
-    'shopify-vip-order-thank-you-email': ['orders/paid'],
+  const expectedWebhookTriggers: Record<string, { readonly provider: string; readonly eventTypes: string[] }> = {
+    'shopify-webhook-vip-order-tag': { provider: 'shopify', eventTypes: ['orders/paid'] },
+    'shopify-webhook-high-value-hold-slack': { provider: 'shopify', eventTypes: ['orders/create'] },
+    'shopify-webhook-customer-vip-klaviyo': { provider: 'shopify', eventTypes: ['orders/paid'] },
+    'shopify-webhook-order-cancel-triage': { provider: 'shopify', eventTypes: ['orders/cancelled'] },
+    'shopify-webhook-48h-unfulfilled-alert': { provider: 'shopify', eventTypes: ['orders/create'] },
+    'shopify-webhook-low-inventory-restock': { provider: 'shopify', eventTypes: ['inventory_levels/update'] },
+    'shopify-webhook-high-risk-approval-capture': { provider: 'shopify', eventTypes: ['orders/create'] },
+    'shopify-loop-return-triage': { provider: 'loop_returns', eventTypes: ['return.created', 'return.updated'] },
+    'shopify-recharge-failed-charge-recovery': { provider: 'recharge', eventTypes: ['charge/failed'] },
+    'shopify-vip-order-thank-you-email': { provider: 'shopify', eventTypes: ['orders/paid'] },
   };
-  const genericWebhookSlugs = new Set([
-    'shopify-loop-return-triage',
-    'shopify-recharge-failed-charge-recovery',
-  ]);
 
   for (const recipe of STANDALONE_SHOPIFY_RECIPE_CATALOG) {
     const def = recipe.buildDefinition({ connectProfileSlug: 'acme-shop' });
@@ -90,12 +88,12 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     const trig = def.trigger as Record<string, unknown>;
     assert.equal(trig.type, 'webhook', recipe.slug);
     assert.equal('event' in trig, false, `${recipe.slug} must use eventTypes, not legacy event`);
-    if (genericWebhookSlugs.has(recipe.slug)) {
-      assert.equal(trig.provider, undefined, `${recipe.slug} uses generic third-party webhook trigger`);
-    } else {
+    const expectedTrigger = expectedWebhookTriggers[recipe.slug];
+    assert.ok(expectedTrigger, `missing expected webhook trigger metadata for ${recipe.slug}`);
+    assert.equal(trig.provider, expectedTrigger.provider, recipe.slug);
+    assert.deepEqual(trig.eventTypes, expectedTrigger.eventTypes, recipe.slug);
+    if (expectedTrigger.provider === 'shopify') {
       assert.doesNotMatch(serialized, /trigger\.(?:total_price|properties\b|customer\b|email\b|order_id\b|cancel_reason\b)/, `${recipe.slug} must read from trigger.payload.*`);
-      assert.equal(trig.provider, 'shopify', recipe.slug);
-      assert.deepEqual(trig.eventTypes, expectedShopifyEventTypes[recipe.slug], recipe.slug);
     }
 
     assert.deepEqual(scanRawSecrets(def), [], recipe.slug);
@@ -613,6 +611,41 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     '9007199254740993',
   );
 
+  const loopNativeEnvelope = await simulateFlowDryRun(loopRecipe, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      provider: 'loop_returns',
+      eventType: 'return.created',
+      deliveryId: 'del_loop_native_1',
+      verified: true,
+      receivedAt: '2026-01-01T00:00:00.000Z',
+      payload: {
+        id: '9007199254740993',
+        trigger: 'return.created',
+        topic: 'return',
+        customer: 'native-loop@example.test',
+        customer_detail: { email: 'native-loop@example.test' },
+        order_id: 3838173,
+        provider_order_id: '9007199254740995',
+      },
+    },
+    onReadOnlyTool: (_node, args) => {
+      assert.deepEqual(args, { return_id: '9007199254740993' });
+      return {
+        return_id: '9007199254740993',
+        order_id: '9007199254740995',
+        provider_order_id: '9007199254740995',
+        loop_order_id: '3838173',
+        state: 'open',
+      };
+    },
+  });
+  assert.equal(loopNativeEnvelope.ok, true, JSON.stringify(loopNativeEnvelope));
+  assert.equal(
+    (loopNativeEnvelope.steps.find(s => s.nodeId === 'open_return_ticket')!.output as { args: Record<string, unknown> }).args.customer_email,
+    'native-loop@example.test',
+  );
+
   const rechargeRecipe = stripPins(getStandaloneShopifyRecipe('shopify-recharge-failed-charge-recovery')!.buildDefinition());
   const rechargeOfficial = await simulateFlowDryRun(rechargeRecipe, {
     strictKernelExpr: true,
@@ -633,6 +666,35 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
   assert.equal(
     (rechargeOfficial.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
     'audit@example.test',
+  );
+
+  const rechargeNativeEnvelope = await simulateFlowDryRun(rechargeRecipe, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      provider: 'recharge',
+      eventType: 'charge/failed',
+      deliveryId: 'del_rc_native_1',
+      verified: true,
+      receivedAt: '2026-01-01T00:00:00.000Z',
+      payload: {
+        topic: 'charge/failed',
+        charge: {
+          id: '9007199254740993',
+          status: 'error',
+          customer: { email: 'native-rc@example.test' },
+          line_items: [{ purchase_item_type: 'subscription', purchase_item_id: '9007199254740995' }],
+        },
+      },
+    },
+    onReadOnlyTool: (_node, args) => {
+      assert.deepEqual(args, { subscription_id: '9007199254740995' });
+      return { subscription_id: '9007199254740995', status: 'active' };
+    },
+  });
+  assert.equal(rechargeNativeEnvelope.ok, true, JSON.stringify(rechargeNativeEnvelope));
+  assert.equal(
+    (rechargeNativeEnvelope.steps.find(s => s.nodeId === 'send_recovery_email')!.output as { args: Record<string, unknown> }).args.to,
+    'native-rc@example.test',
   );
 
   const rechargeSuccess = await simulateFlowDryRun(rechargeRecipe, {

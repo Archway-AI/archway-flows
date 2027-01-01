@@ -17,18 +17,22 @@ Every file in this directory mirrors `STANDALONE_SHOPIFY_RECIPE_CATALOG` (`@arch
 | 5 | `shopify-webhook-48h-unfulfilled-alert.flow.json` | Shopify `orders/create` (+ 48h `wait` + `refresh_entity`) | Multi-provider | Shopify, Slack | `read_orders`, `write_orders` | `archway-flows test examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json` |
 | 6 | `shopify-webhook-low-inventory-restock.flow.json` | Shopify `inventory_levels/update` | Multi-provider | Shopify, Slack | `read_inventory`, `read_locations` | `archway-flows test examples/standalone/shopify-webhook-low-inventory-restock.flow.json` |
 | 7 | `shopify-webhook-high-risk-approval-capture.flow.json` | Shopify `orders/create` (+ governed `approval`) | Shopify-only | Shopify | `read_orders`, `write_orders` | `archway-flows test examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json` |
-| 8 | `shopify-loop-return-triage.flow.json` | Webhook (Loop Returns official Return payload; raw or wrapped) | Multi-provider | Loop Returns, Shopify, Gorgias | `write_orders` | `archway-flows test examples/standalone/shopify-loop-return-triage.flow.json` |
-| 9 | `shopify-recharge-failed-charge-recovery.flow.json` | Webhook (Recharge `2021-11` failed charge; raw or wrapped) | Multi-provider | Recharge, Klaviyo, Resend | None | `archway-flows test examples/standalone/shopify-recharge-failed-charge-recovery.flow.json` |
+| 8 | `shopify-loop-return-triage.flow.json` | Loop Returns `return.created`, `return.updated` | Multi-provider | Loop Returns, Shopify, Gorgias | `write_orders` | `archway-flows test examples/standalone/shopify-loop-return-triage.flow.json` |
+| 9 | `shopify-recharge-failed-charge-recovery.flow.json` | Recharge `charge/failed` | Multi-provider | Recharge, Klaviyo, Resend | None | `archway-flows test examples/standalone/shopify-recharge-failed-charge-recovery.flow.json` |
 | 10 | `shopify-vip-order-thank-you-email.flow.json` | Shopify `orders/paid` | Multi-provider | Shopify, Resend | `read_orders`, `read_customers`, `write_customers` | `archway-flows test examples/standalone/shopify-vip-order-thank-you-email.flow.json` |
 
 ## Webhook Ingress & Merchant Configuration Notes
 
-- **Signed webhook ingress for Loop Returns (`#8`) and Recharge (`#9`):** Shopify recipes (`#1`–`#7`, `#10`) use `provider: "shopify"` with Shopify's native `X-Shopify-Hmac-Sha256` verification. Generic third-party webhook recipes (`#8` Loop Returns and `#9` Recharge) do **not** terminate provider-specific webhook signatures inside the workflow definition — authenticate ingress with a token-bound `env:ARCHWAY_FLOWS_WH_*` secret reference (matching `^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$` in `apps/api/src/server.ts`) and verify `X-Archway-Signature` (`HMAC-SHA256` formatted `t=<unix>,v1=<hex>` over `"<ts>.<body>"`), or run a verified upstream relay that validates Loop/Recharge signatures before forwarding the raw or wrapped JSON payload. Mint and bind each signed webhook token via CLI:
+- **Native signed webhook ingress for all 10 recipes (`Shopify`, `Loop Returns`, and `Recharge`):** Every shipped standalone recipe declares a native webhook provider and `eventTypes` filter out of the box. Archway Flows ingress verifies each provider's native signature directly against a token-bound `env:ARCHWAY_FLOWS_WH_*` secret reference (matching `^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$` in `apps/api/src/server.ts`) with fail-closed `401` enforcement. No generic `X-Archway-Signature` wrapper or upstream verification relay is required:
+  - **Shopify (`#1`–`#7`, `#10`):** `provider: "shopify"` verifies `X-Shopify-Hmac-Sha256` (canonical base64 HMAC-SHA256 over the raw request body).
+  - **Loop Returns (`#8`):** `provider: "loop_returns"` (`eventTypes: ["return.created", "return.updated"]`) verifies `X-Loop-Signature` (canonical base64 HMAC-SHA256 over the raw request body using your Loop Admin webhook signing secret).
+  - **Recharge (`#9`):** `provider: "recharge"` (`eventTypes: ["charge/failed"]`) verifies Recharge V2 webhooks via `X-Recharge-Webhook-Signature` (`t=<unix>,v1=<hex>`, HMAC-SHA256 over `"<ts>.<rawBody>"`) + `X-Recharge-Webhook-Timestamp` (5-minute replay window), and also accepts legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)` hex, not plain HMAC-SHA256 over the raw body) when V2 headers are absent.
+  Mint and bind each provider webhook token via CLI:
   ```sh
-  export ARCHWAY_FLOWS_WH_LOOP_RETURNS='<high-entropy-signing-secret>'
+  export ARCHWAY_FLOWS_WH_LOOP_RETURNS='<loop-webhook-signing-secret>'
   archway-flows mint-token shopify-loop-return-triage --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_LOOP_RETURNS
 
-  export ARCHWAY_FLOWS_WH_RECHARGE='<high-entropy-signing-secret>'
+  export ARCHWAY_FLOWS_WH_RECHARGE='<recharge-webhook-or-client-secret>'
   archway-flows mint-token shopify-recharge-failed-charge-recovery --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_RECHARGE
   ```
 - **Configurable merchant placeholders:** Before activating any workflow in production, replace the starter placeholder values to match your store:

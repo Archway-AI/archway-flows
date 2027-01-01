@@ -196,7 +196,12 @@ interface FlowNodeSpec {
 
 interface FlowDefinitionSpec {
   readonly slug: string;
-  readonly trigger: { readonly id: string; readonly type: string };
+  readonly trigger: {
+    readonly id: string;
+    readonly type: string;
+    readonly provider?: string;
+    readonly eventTypes?: readonly string[];
+  };
   readonly nodes: readonly FlowNodeSpec[];
   readonly edges: readonly { readonly from: string; readonly port: string; readonly to: string }[];
   pinData?: unknown;
@@ -2901,12 +2906,18 @@ test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — p
   assert.equal(h.state.klaviyoEvents.has('dunning:rc_chg_803'), true);
 
   // Workflow-driven E2E: execute real examples/standalone/shopify-recharge-failed-charge-recovery.flow.json (Recharge + Klaviyo + Resend)
+  const rcFlowDef = JSON.parse(STANDALONE_FLOW_JSON['shopify-recharge-failed-charge-recovery.flow.json']!) as FlowDefinitionSpec;
+  assert.equal(rcFlowDef.trigger.provider, 'recharge');
+  assert.deepEqual(rcFlowDef.trigger.eventTypes, ['charge/failed']);
   const rcFlow = await executeStandaloneFlowAgainstMcp(
     'shopify-recharge-failed-charge-recovery.flow.json',
     h.mcp.url,
     {
-      deliveryId: 'del_e2e_wf8_rc_804',
+      provider: 'recharge',
       eventType: 'charge/failed',
+      deliveryId: 'del_e2e_wf8_rc_804',
+      verified: true,
+      receivedAt: '2026-01-01T14:00:00.000Z',
       payload: {
         charge: {
           id: 'rc_chg_804',
@@ -2926,8 +2937,11 @@ test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — p
     'shopify-recharge-failed-charge-recovery.flow.json',
     h.mcp.url,
     {
-      deliveryId: 'del_e2e_wf8_rc_804',
+      provider: 'recharge',
       eventType: 'charge/failed',
+      deliveryId: 'del_e2e_wf8_rc_804',
+      verified: true,
+      receivedAt: '2026-01-01T14:00:00.000Z',
       payload: {
         charge: {
           id: 'rc_chg_804',
@@ -3244,14 +3258,23 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   assert.ok(h.state.orders.get('5001')!.closedAt);
 
   // Workflow-driven E2E: execute real examples/standalone/shopify-loop-return-triage.flow.json
-  // Positive: official wrapped Loop payload with customer_detail.email + provider_order_id 10001 -> tags Shopify order + opens Gorgias triage ticket
+  // Positive: official native Loop envelope with customer_detail.email + provider_order_id 10001 -> tags Shopify order + opens Gorgias triage ticket
+  const loopFlowDef = JSON.parse(STANDALONE_FLOW_JSON['shopify-loop-return-triage.flow.json']!) as FlowDefinitionSpec;
+  assert.equal(loopFlowDef.trigger.provider, 'loop_returns');
+  assert.deepEqual(loopFlowDef.trigger.eventTypes, ['return.created', 'return.updated']);
   const loopTriagePos = await executeStandaloneFlowAgainstMcp(
     'shopify-loop-return-triage.flow.json',
     h.mcp.url,
     {
+      provider: 'loop_returns',
+      eventType: 'return.created',
       deliveryId: 'del_e2e_wf10_lr_1001',
+      verified: true,
+      receivedAt: '2026-01-01T13:00:00.000Z',
       payload: {
         id: 'lr_1001',
+        trigger: 'return.created',
+        topic: 'return',
         customer: 'returner@merchant.test',
         customer_detail: { email: 'returner@merchant.test' },
         order_id: 3838173,
