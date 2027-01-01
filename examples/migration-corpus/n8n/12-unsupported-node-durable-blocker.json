@@ -1,0 +1,73 @@
+{
+  "name": "Unsupported Legacy ERP Sync Blocker",
+  "nodes": [
+    {
+      "id": "u1",
+      "name": "Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "path": "legacy-erp-sync",
+        "httpMethod": "POST"
+      }
+    },
+    {
+      "id": "u2",
+      "name": "Sync Legacy ERP",
+      "type": "n8n-nodes-community.legacyErpOrderPush",
+      "typeVersion": 1,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "warehouseCode": "PDX-01",
+        "mode": "upsert"
+      }
+    },
+    {
+      "id": "u3",
+      "name": "Notify Ops",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "#erp-sync",
+        "text": "={{ \"Synced order \" + $json.name }}"
+      }
+    }
+  ],
+  "connections": {
+    "Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Sync Legacy ERP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Legacy ERP": {
+      "main": [
+        [
+          {
+            "node": "Notify Ops",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

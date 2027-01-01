@@ -24,6 +24,7 @@ This matrix is generated directly from structured exports in `@archwayai/flows-e
 | Catalog-only providers (OpenAPI pack / Archway Connect) | 13 |
 | Tools classified `Cataloged` | 28 |
 | Total curated catalog tools | 88 |
+| Public migration compatibility corpus | 12/12 verified (8 Shopify `.flow`, 4 n8n `.json`) |
 | Live Shopify Partners dev-store verification | Pending live sandbox verification — verified against controlled HTTP/GraphQL mocks |
 
 ## Status Legend
@@ -61,22 +62,41 @@ Operation-level deduplication and retry semantics span three distinct layers acr
 | **In-process coalescing + bounded TTL cache** | Concurrent identical `Idempotency-Key` requests coalesce via `inFlightByKey` into **one** upstream HTTP call; completed responses cache for 1 hour (up to 2,000 entries per handler instance), and failed in-flight entries evict in `finally` so retries proceed cleanly. | `slack_post_message` (in-flight coalescing + 1h TTL cache keyed by `orgId + profileSlug + idempotencyKey`); `hubspot_log_note` (1h TTL cache keyed by `orgId + profileSlug + external_id`). | Process-local memory only; does not persist across sidecar restarts or multiple unsharded replicas. |
 | **Temporal single-attempt policy (`max_attempts = 1`)** | `crates/flows-worker` enforces `RetryPolicy::maximum_attempts(1)` on every `non_idempotent` step, warrant-governed `connect_tool`, and `agent` with `allowGovernedWrites: true`. Read-only (`sideEffects: "none"`) and naturally idempotent (`sideEffects: "idempotent"`) actions default to 3 attempts with exponential backoff. | All `non_idempotent` actions (`shopify_capture_payment`, `shopify_hold_fulfillment_order`, `shopify_cancel_order`, `shopify_create_draft_order`, `shopify_send_order_invoice`, `shopify_add_order_line_item`, `shopify_graphql_request`, `gorgias_create_ticket`, `gorgias_add_internal_note`, `zendesk_create_ticket`, `google_sheets_append_row`, `loop_returns_approve_return`, `slack_post_message`, `stripe_create_refund`, `resend_send_email`). | Prevents automatic duplicate charges, holds, tickets, or rows on ambiguous network errors; operators recover explicitly via approval/replay. |
 
+## Migration Corpus (12/12 Verified)
+
+The public migration compatibility corpus in [`examples/migration-corpus/`](../examples/migration-corpus/README.md) ships 12 real-world anonymized exports (8 Shopify Flow `.flow` and 4 n8n `.json`: 9 clean strict dry-run fixtures and 3 fail-closed review blocker fixtures). CI runs `FLOWS_REQUIRE_WASM=1 node scripts/verify-migration-corpus.mjs` to verify TypeScript and Rust WASM validation parity, zero raw secrets, lossless 64-bit ID preservation, auto-inserted post-wait refresh steps, and zero-write CLI strict dry-runs.
+
+| Fixture ID | Source | Category | Expected Status | Blockers | Strict Dry-Run |
+| --- | --- | --- | --- | ---: | --- |
+| `shopify-01-vip-order-tag-and-slack` | `shopify-flow` | vip-tagging | `complete` | 0 | Verified (0 writes) |
+| `shopify-02-high-value-hold-wait-refresh` | `shopify-flow` | wait-and-refresh | `complete` | 0 | Verified (0 writes) |
+| `shopify-03-payment-capture-shop-money-blocker` | `shopify-flow` | payment-blocker | `partial` | 1 | Fail-closed blocker |
+| `shopify-04-low-stock-inventory-alert` | `shopify-flow` | inventory-alert | `complete` | 0 | Verified (0 writes) |
+| `shopify-05-fraud-risk-escalation` | `shopify-flow` | fraud-escalation | `partial` | 1 | Fail-closed blocker |
+| `shopify-06-cancelled-order-ticket` | `shopify-flow` | cancelled-order | `complete` | 0 | Verified (0 writes) |
+| `shopify-07-binary-digest-prefixed` | `shopify-flow` | binary-prefix-64bit | `complete` | 0 | Verified (0 writes) |
+| `shopify-08-liquid-control-tags-64bit-ids` | `shopify-flow` | liquid-and-64bit | `complete` | 0 | Verified (0 writes) |
+| `n8n-09-order-slack-klaviyo` | `n8n` | order-slack-klaviyo | `complete` | 0 | Verified (0 writes) |
+| `n8n-10-explicit-foreach-batch-loop` | `n8n` | foreach-batch-loop | `complete` | 0 | Verified (0 writes) |
+| `n8n-11-js-code-node-transform` | `n8n` | js-code-transform | `complete` | 0 | Verified (0 writes) |
+| `n8n-12-unsupported-node-durable-blocker` | `n8n` | unsupported-node-blocker | `partial` | 1 | Fail-closed blocker |
+
 ## Built-In Executable Providers (12 Providers, 60 Tools)
 
-| Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status |
-| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| Shopify | `shopify` | commerce | `oauth2` | Yes | 26 | 13 | 13 | **Workflow tested** |
-| Stripe | `stripe` | payments | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** |
-| Slack | `slack` | messaging | `oauth2` | Yes | 2 | 1 | 1 | **Workflow tested** |
-| Gorgias | `gorgias` | support | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** |
-| Zendesk | `zendesk` | support | `oauth2` | Yes | 5 | 0 | 5 | **Contract tested** |
-| Klaviyo | `klaviyo` | marketing | `api_key` | No | 3 | 3 | 0 | **Workflow tested** |
-| Resend | `resend` | messaging | `api_key` | No | 2 | 1 | 1 | **Workflow tested** |
-| HubSpot | `hubspot` | crm | `oauth2` | Yes | 6 | 0 | 6 | **Contract tested** |
-| Google Sheets | `google_sheets` | data | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** |
-| ShipStation | `shipstation` | operations | `api_key` | Yes | 2 | 2 | 0 | **Workflow tested** |
-| Recharge | `recharge` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** |
-| Loop Returns | `loop_returns` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** |
+| Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status | Live Store Qualified |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| Shopify | `shopify` | commerce | `oauth2` | Yes | 26 | 13 | 13 | **Workflow tested** | Pending dev-store run (use `scripts/qualify-live-shopify.mjs`) |
+| Stripe | `stripe` | payments | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** | Pending live sandbox run |
+| Slack | `slack` | messaging | `oauth2` | Yes | 2 | 1 | 1 | **Workflow tested** | Pending live sandbox run |
+| Gorgias | `gorgias` | support | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** | Pending live sandbox run |
+| Zendesk | `zendesk` | support | `oauth2` | Yes | 5 | 0 | 5 | **Contract tested** | Pending live sandbox run |
+| Klaviyo | `klaviyo` | marketing | `api_key` | No | 3 | 3 | 0 | **Workflow tested** | Pending live sandbox run |
+| Resend | `resend` | messaging | `api_key` | No | 2 | 1 | 1 | **Workflow tested** | Pending live sandbox run |
+| HubSpot | `hubspot` | crm | `oauth2` | Yes | 6 | 0 | 6 | **Contract tested** | Pending live sandbox run |
+| Google Sheets | `google_sheets` | data | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| ShipStation | `shipstation` | operations | `api_key` | Yes | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
+| Recharge | `recharge` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
+| Loop Returns | `loop_returns` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
 
 ## Cataloged Providers (13 Providers, 28 Tools)
 

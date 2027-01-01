@@ -1,0 +1,47 @@
+90b332148c155b6141503cda965845c19561f6713ff7defb4e6ff40b1d0339c0
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Liquid Control Tags and 64-Bit Order Digest"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "88888888-8888-4888-8888-888888888801",
+        "task_id": "shopify::admin::order_paid",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order paid",
+        "config_field_values": []
+      },
+      {
+        "step_id": "88888888-8888-4888-8888-888888888802",
+        "task_id": "shopify::admin::add_order_tags",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Tag 64-bit paid order",
+        "config_field_values": [
+          { "config_field_id": "order_id", "value": 820982911946154501 },
+          { "config_field_id": "tags", "value": "[\"paid-digest\"]" }
+        ]
+      },
+      {
+        "step_id": "88888888-8888-4888-8888-888888888803",
+        "task_id": "shopify::admin::send_internal_email",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Send Liquid fulfillment digest",
+        "config_field_values": [
+          { "config_field_id": "from", "value": "ops@example.com" },
+          { "config_field_id": "to", "value": "fulfillment@example.com" },
+          { "config_field_id": "subject", "value": "Paid {{ order.name }} ({{ order.lineItems.size }} items, first={{ order.lineItems.first.sku }})" },
+          { "config_field_id": "body", "value": "{%- assign qty_total = 0 -%}{%- capture summary -%}{%- for item in order.lineItems -%}{%- assign qty_total = qty_total | plus: item.quantity -%}{{ forloop.index }}. {{ item.title | strip_html | truncate: 30 }} x{{ item.quantity }} {{ item.originalUnitPriceSet.shopMoney.amount | money_with_currency: order.currencyCode }}{% unless forloop.last %}; {% endunless %}{%- endfor -%}{%- endcapture -%}{% if qty_total >= 3 %}BULK{% elsif qty_total == 2 %}PAIR{% else %}SINGLE{% endif %}: {{ summary }} | SKUs={{ order.lineItems | map: 'sku' | uniq | sort | join: ',' }} | Total={{ order.totalPriceSet.shopMoney.amount | money_without_currency }}" }
+        ]
+      }
+    ],
+    "links": [
+      { "from_step_id": "88888888-8888-4888-8888-888888888801", "from_port_id": "output", "to_step_id": "88888888-8888-4888-8888-888888888802", "to_port_id": "input" },
+      { "from_step_id": "88888888-8888-4888-8888-888888888802", "from_port_id": "output", "to_step_id": "88888888-8888-4888-8888-888888888803", "to_port_id": "input" }
+    ]
+  }
+}

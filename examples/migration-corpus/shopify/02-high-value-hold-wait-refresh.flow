@@ -1,0 +1,132 @@
+999e796d6ab1527826f391d02ea90b1dc6d63102beb0dac672f2daa524b2137c
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "High Value Hold Wait and Post-Wait Refresh"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "22222222-2222-4222-8222-222222222201",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222202",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "High value order >= $500",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"field\":\"order.totalPriceSet.shopMoney.amount\",\"operator\":\"GREATER_THAN_OR_EQUAL\",\"value\":\"500\"}"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222203",
+        "task_id": "shopify::flow::wait",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Wait 48 hours for review",
+        "config_field_values": [
+          {
+            "config_field_id": "duration",
+            "value": "48"
+          },
+          {
+            "config_field_id": "unit",
+            "value": "HOURS"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222204",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Still unfulfilled after wait",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"lhs\":{\"type\":\"variable\",\"value\":\"order.displayFulfillmentStatus\"},\"operator\":\"EQUAL_TO\",\"rhs\":{\"type\":\"literal\",\"value\":\"UNFULFILLED\"}}"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222205",
+        "task_id": "shopify::admin::hold_fulfillment_order",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Hold fulfillment order",
+        "config_field_values": [
+          {
+            "config_field_id": "fulfillment_order_id",
+            "value": "gid://shopify/FulfillmentOrder/55001"
+          },
+          {
+            "config_field_id": "reason",
+            "value": "HIGH_RISK_OF_FRAUD"
+          },
+          {
+            "config_field_id": "reasonNotes",
+            "value": "Held after 48h SLA check for order {{ order.name }}"
+          }
+        ]
+      },
+      {
+        "step_id": "22222222-2222-4222-8222-222222222206",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Alert fulfillment ops",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#fulfillment-holds"
+          },
+          {
+            "config_field_id": "message",
+            "value": "Order {{ order.name }} still {{ order.displayFulfillmentStatus }} after 48h - fulfillment held"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222201",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222202",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222202",
+        "from_port_id": "then",
+        "to_step_id": "22222222-2222-4222-8222-222222222203",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222203",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222204",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222204",
+        "from_port_id": "then",
+        "to_step_id": "22222222-2222-4222-8222-222222222205",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "22222222-2222-4222-8222-222222222205",
+        "from_port_id": "output",
+        "to_step_id": "22222222-2222-4222-8222-222222222206",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

@@ -17,6 +17,8 @@ export const CHECKED_DOC_FILES = [
 export const OPTIONAL_DOC_FILES = [
   'packages/commerce-mcp/README.md',
   'examples/standalone/README.md',
+  'docs/PRODUCTION-READINESS.md',
+  'docs/CONNECTOR-AUTHORING.md',
 ];
 
 const GLOBAL_FORBIDDEN_RULES = [
@@ -544,12 +546,52 @@ export function checkDocDrift(root = ROOT) {
   }
 
   // Executable CLI and root script checks (work both standalone on origin/main and merged with PR #91)
+  // Optional docs/PRODUCTION-READINESS.md invariants (guarded when present)
+  const prodReadiness = docs.get('docs/PRODUCTION-READINESS.md');
+  if (prodReadiness !== undefined) {
+    if (!/Developer\s+preview/i.test(prodReadiness)) {
+      errors.push('[prod-readiness-developer-preview] docs/PRODUCTION-READINESS.md: must retain honest Developer preview framing.');
+    }
+    for (const [id, needle] of [
+      ['prod-readiness-backup-drill', 'deploy/single-host/backup.test.sh'],
+      ['prod-readiness-soak', 'scripts/soak-phase2.mjs'],
+      ['prod-readiness-replay', 'replay_origin_main_compat'],
+      ['prod-readiness-qualify-shopify', 'scripts/qualify-live-shopify.mjs'],
+    ]) {
+      if (!prodReadiness.includes(needle)) {
+        errors.push(`[${id}] docs/PRODUCTION-READINESS.md: must document "${needle}".`);
+      }
+    }
+  }
+
+  // README links to migration corpus, durable recovery demo, qualification harness, scaffold SDK, and production readiness doc
+  if (readme && existsSync(path.join(root, 'examples/migration-corpus/manifest.json'))) {
+    for (const needle of [
+      'demo:durable-recovery',
+      'examples/migration-corpus/',
+      'scripts/qualify-live-shopify.mjs',
+      'scripts/scaffold-connector.mjs',
+      'docs/PRODUCTION-READINESS.md',
+    ]) {
+      if (!readme.includes(needle)) {
+        errors.push(`[readme-oss-corpus-sdk-links] README.md: must reference "${needle}".`);
+      }
+    }
+  }
+
+  // Executable CLI and root script checks (work both standalone on origin/main and merged with PR #91)
   const rootPkgPath = path.join(root, 'package.json');
   if (existsSync(rootPkgPath)) {
     try {
       const pkg = JSON.parse(readFileSync(rootPkgPath, 'utf8'));
       if (pkg?.scripts?.flows !== 'node packages/cli/dist/index.js') {
         errors.push('[root-flows-script] package.json: must define scripts.flows = "node packages/cli/dist/index.js".');
+      }
+      if (
+        existsSync(path.join(root, 'scripts/demo-durable-recovery.mjs')) &&
+        pkg?.scripts?.['demo:durable-recovery'] !== 'node scripts/demo-durable-recovery.mjs'
+      ) {
+        errors.push('[root-demo-durable-recovery-script] package.json: must define scripts["demo:durable-recovery"] = "node scripts/demo-durable-recovery.mjs".');
       }
     } catch (err) {
       errors.push(`[root-flows-script] package.json: failed to parse (${err instanceof Error ? err.message : String(err)}).`);

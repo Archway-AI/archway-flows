@@ -222,6 +222,10 @@ jobs:
             exit 1
           fi
           node scripts/soak-phase2.mjs
+      - name: Verify public Shopify Flow and n8n migration compatibility corpus
+        env:
+          FLOWS_REQUIRE_WASM: "1"
+        run: node scripts/verify-migration-corpus.mjs
       - name: Live Flows Studio Next.js SSR smoke check
         run: |
           tmp_dir=$(mktemp -d)

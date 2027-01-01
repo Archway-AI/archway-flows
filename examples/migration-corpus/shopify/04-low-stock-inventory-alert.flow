@@ -1,0 +1,82 @@
+4b3a50dcd17414e54b39a2b9c6b5a434ee446394b2a6aea8ada74460f0ac4468
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Low Stock Inventory Alert"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "44444444-4444-4444-8444-444444444401",
+        "task_id": "shopify::admin::product_variant_inventory_quantity_changed",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Product variant inventory quantity changed",
+        "config_field_values": []
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444402",
+        "task_id": "shopify::flow::condition",
+        "task_type": "CONDITION",
+        "task_version": "0.1",
+        "name": "Available inventory <= 5",
+        "config_field_values": [
+          {
+            "config_field_id": "condition",
+            "value": "{\"field\":\"inventoryLevel.available\",\"operator\":\"LESS_THAN_OR_EQUAL\",\"value\":\"5\"}"
+          }
+        ]
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444403",
+        "task_id": "shopify::admin::get_inventory_data",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Query warehouse inventory",
+        "config_field_values": [
+          {
+            "config_field_id": "query",
+            "value": "inventory_item_id:{{ inventoryLevel.inventoryItemId }}"
+          }
+        ]
+      },
+      {
+        "step_id": "44444444-4444-4444-8444-444444444404",
+        "task_id": "slack::send_slack_message",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Notify merchandising",
+        "config_field_values": [
+          {
+            "config_field_id": "channel",
+            "value": "#inventory-alerts"
+          },
+          {
+            "config_field_id": "message",
+            "value": "Low stock item {{ inventoryLevel.inventoryItemId }}: {{ inventoryLevel.available }} units remaining"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444401",
+        "from_port_id": "output",
+        "to_step_id": "44444444-4444-4444-8444-444444444402",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444402",
+        "from_port_id": "then",
+        "to_step_id": "44444444-4444-4444-8444-444444444403",
+        "to_port_id": "input"
+      },
+      {
+        "from_step_id": "44444444-4444-4444-8444-444444444403",
+        "from_port_id": "output",
+        "to_step_id": "44444444-4444-4444-8444-444444444404",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

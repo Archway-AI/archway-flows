@@ -134,6 +134,34 @@ Confirm `"openapi"` appears in `configuredProviders` and your prefixed tools (`s
 
 Contribute a native TypeScript connector when a provider uses GraphQL, multi-step job polling, non-standard authentication, or needs normalized commerce outputs in the bundled Top-25 connector pack.
 
+### Quick start: 1-command connector scaffold
+
+Generate a starter descriptor, fail-closed connector handler, and offline behavioral contract test suite with one command:
+
+```sh
+node scripts/scaffold-connector.mjs \
+  --provider shipbob \
+  --display-name "ShipBob" \
+  --out ./tmp/shipbob-connector \
+  --base-url https://api.shipbob.com/1.0 \
+  --auth api_key \
+  --category operations
+```
+
+The command writes three files into `--out`:
+
+- `<slug>.descriptor.mjs`: Closed-schema tool definitions (`additionalProperties: false`), all four MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and deterministic `connect-tool-digest/v1` `schemaHash` pins compatible with `packages/extensions/src/connectors/top25.ts`.
+- `<slug>.connector.mjs`: Bounded HTTP client (`redirect: 'error'`, request timeout, response byte limit), safe path-segment validation (`encodeSafePathSegment` and `assertUrlWithinBase`), fail-closed `PROVIDER_UNCONFIGURED` (503) checks, and fail-closed resource-ID verification that rejects mismatched upstream IDs.
+- `<slug>.test.mjs`: Loopback `node:http` behavioral contract test suite verifying positive read and write calls, `Idempotency-Key` forwarding, path-traversal blocking with zero HTTP calls, upstream error and redirect refusal with zero secret leakage, resource-ID mismatch rejection, and unconfigured provider refusal.
+
+Run the generated contract suite directly with Node:
+
+```sh
+node --test ./tmp/shipbob-connector/shipbob.test.mjs
+```
+
+Verify the scaffold generator itself from the repository root with `node --test scripts/scaffold-connector.test.mjs`. When ready to bundle the connector into `@archwayai/flows-commerce-mcp` and `TOP25_CONNECTOR_PACK`, wire the descriptor and handler using Steps 1 through 6 below.
+
 ### Step 1: Declare tool descriptors and `computeToolDigest()` pins in `top25.ts`
 
 Edit `packages/extensions/src/connectors/top25.ts` and add a `connector(...)` entry to `RAW_CONNECTOR_PACK`.
