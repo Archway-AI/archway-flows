@@ -1172,8 +1172,8 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
       let skippedWrite = false; let port = 'out';
       const args = (budget?: OutputByteBudget) => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
-      const readOnly = node.type === 'query' || node.type === 'refresh_entity' || node.type === 'llm';
-      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'llm', 'cli'].includes(node.type);
+      const readOnly = node.type === 'query' || node.type === 'refresh_entity';
+      const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
       const fileTransform = node.type === 'file_transform';
       const declaredRunMode = resolveRunMode(node as { runMode?: NodeRunMode });
       const runMode: NodeRunMode = declaredRunMode === 'draft' && (node.type === 'branch' || node.type === 'switch') ? 'live' : declaredRunMode;
