@@ -226,6 +226,13 @@ jobs:
         env:
           FLOWS_REQUIRE_WASM: "1"
         run: node scripts/verify-migration-corpus.mjs
+      - name: Verify connector scaffolder, durable recovery demo, qualification plan, matrix parity, and doc drift
+        run: |
+          node --test scripts/scaffold-connector.test.mjs scripts/demo-durable-recovery.test.mjs scripts/qualify-live-shopify.test.mjs
+          node scripts/demo-durable-recovery.mjs --offline
+          node scripts/qualify-live-shopify.mjs --plan
+          node scripts/generate-compatibility-matrix.mjs --check
+          node scripts/check-doc-drift.mjs
       - name: Live Flows Studio Next.js SSR smoke check
         run: |
           tmp_dir=$(mktemp -d)
@@ -238,16 +245,30 @@ jobs:
             sleep 0.25
           done
           node - "$studio_port" <<'JS'
+            const fs = require("node:fs");
             const base = `http://127.0.0.1:${process.argv[2]}`;
             (async () => {
               const health = await fetch(`${base}/api/health`);
               if (health.status !== 200 || (await health.json()).ok !== true) throw new Error("health failed");
-              for (const route of ["/", "/runs", "/extensions", "/flows/commerce-high-value-order-hold"]) {
+              for (const route of ["/", "/runs", "/extensions", "/playground", "/flows/commerce-high-value-order-hold"]) {
                 const res = await fetch(`${base}${route}`);
                 const html = await res.text();
                 if (res.status !== 200 || !html.includes("<html")) throw new Error(`route ${route} failed`);
                 if (res.headers.get("x-content-type-options") !== "nosniff") throw new Error(`missing nosniff on ${route}`);
               }
+              const sample = fs.readFileSync("examples/migration-corpus/shopify/06-cancelled-order-ticket.flow", "utf8");
+              const evalRes = await fetch(`${base}/api/playground/evaluate`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ format: "shopify_flow", source: sample }),
+              });
+              const evalBody = await evalRes.json();
+              const wasmValid = evalBody.validation?.wasm?.available === true && evalBody.validation?.wasm?.valid === true;
+              if (evalRes.status !== 200 || evalBody.ok !== true || !wasmValid || evalBody.executedExternalWrites !== 0 || evalBody.liveProviderVerified !== false) {
+                throw new Error(`POST /api/playground/evaluate failed: ${JSON.stringify({ status: evalRes.status, ok: evalBody.ok, wasm: evalBody.validation?.wasm, executedExternalWrites: evalBody.executedExternalWrites, liveProviderVerified: evalBody.liveProviderVerified })}`);
+              }
+              if (evalRes.headers.get("cache-control") !== "no-store") throw new Error("missing Cache-Control: no-store on /api/playground/evaluate");
+              if (evalRes.headers.get("x-content-type-options") !== "nosniff") throw new Error("missing nosniff on /api/playground/evaluate");
             })().catch(err => { console.error(err); process.exit(1); });
           JS
 

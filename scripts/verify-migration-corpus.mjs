@@ -10,9 +10,14 @@
  *   lossless 64-bit ID preservation, and structural expectations.
  * - Runs the compiled CLI (`--dry-run --strict`) on every clean fixture and asserts
  *   simulatedDecisionPathVerified === true, liveProviderVerified === false, and 0 external writes.
+ *
+ * Options:
+ *   --json               Print the measured verification report JSON to stdout.
+ *   --json-out <path>    Write the measured verification report JSON (including commitSha)
+ *                        to <path> for consumption by scripts/generate-compatibility-matrix.mjs.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -24,6 +29,18 @@ const CONFIG_DIST = path.join(ROOT, 'packages', 'config', 'dist', 'index.js');
 const EXTENSIONS_DIST = path.join(ROOT, 'packages', 'extensions', 'dist', 'index.js');
 const WASM_DIST = path.join(ROOT, 'packages', 'kernel-wasm', 'dist', 'index.js');
 const CLI_DIST = path.join(ROOT, 'packages', 'cli', 'dist', 'index.js');
+
+function resolveGitCommitSha() {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
 
 function buildPinnedDescriptors(exportTop25ConnectTools) {
   const tools = exportTop25ConnectTools();
@@ -125,6 +142,9 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
           id: fixture.id,
           source: fixture.source,
           file: fixture.file,
+          expectDryRunStrict: Boolean(fixture.expectDryRunStrict),
+          dryRunOutcome: 'failed',
+          dryRun: 'FAIL',
           passed: false,
           errors: [`Fixture file not found: ${fixture.file}`],
         });
@@ -237,6 +257,7 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
       }
 
       let dryRunStatus = 'skipped (blocker fixture)';
+      let dryRunOutcome = 'expected_activation_blocker';
       if (fixture.expectDryRunStrict) {
         const flowFile = path.join(tmpRoot, `${fixture.id}.flow.json`);
         const cliArgs = [CLI_DIST, 'test', flowFile, '--dry-run', '--strict'];
@@ -278,28 +299,34 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
               })}`,
             );
             dryRunStatus = 'FAIL';
+            dryRunOutcome = 'failed';
           } else {
             dryRunStatus = 'PASS (0 writes)';
+            dryRunOutcome = 'passed_zero_writes';
           }
         } catch (err) {
           const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr) : '';
           const stdout = err && typeof err === 'object' && 'stdout' in err ? String(err.stdout) : '';
           errors.push(`CLI --strict dry-run exited non-zero: ${(stderr || stdout || String(err)).trim().slice(0, 400)}`);
           dryRunStatus = 'FAIL';
+          dryRunOutcome = 'failed';
         }
       }
 
+      const passed = errors.length === 0;
       results.push({
         id: fixture.id,
         source: fixture.source,
         file: fixture.file,
+        expectDryRunStrict: Boolean(fixture.expectDryRunStrict),
         migrationStatus: report.migrationStatus ?? 'unknown',
         blockers: blockers.length,
         postWaitRefresh: hasPostWaitRefresh,
         wasmValidated: wasmValid,
         secrets: defSecrets.length,
         dryRun: dryRunStatus,
-        passed: errors.length === 0,
+        dryRunOutcome: passed ? dryRunOutcome : 'failed',
+        passed,
         errors,
       });
     }
@@ -308,24 +335,66 @@ export async function verifyMigrationCorpus({ requireWasm = process.env.FLOWS_RE
   }
 
   const passedCount = results.filter((r) => r.passed).length;
+  const strictDryRunExpected = results.filter((r) => r.expectDryRunStrict).length;
+  const strictDryRunPassed = results.filter(
+    (r) => r.expectDryRunStrict && r.passed && r.dryRunOutcome === 'passed_zero_writes',
+  ).length;
+  const expectedActivationBlockers = results.filter((r) => !r.expectDryRunStrict).length;
+  const expectedActivationBlockersPassed = results.filter(
+    (r) => !r.expectDryRunStrict && r.passed && r.dryRunOutcome === 'expected_activation_blocker',
+  ).length;
+
   return {
     schema: 'archway.flows.migration-corpus-report.v1',
+    generatedAt: new Date().toISOString(),
+    commitSha: resolveGitCommitSha(),
     wasmVerified: wasmMod !== null,
+    totalFixtures: results.length,
     total: results.length,
     passed: passedCount,
     failed: results.length - passedCount,
+    strictDryRunExpected,
+    strictDryRunPassed,
+    expectedActivationBlockers,
+    expectedActivationBlockersPassed,
     results,
   };
 }
 
+function parseCliArgs(argv) {
+  let jsonOutput = false;
+  let jsonOutPath = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--json') {
+      jsonOutput = true;
+    } else if (arg === '--json-out') {
+      jsonOutPath = argv[++i];
+      if (!jsonOutPath) {
+        throw new Error('--json-out requires an output file path');
+      }
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return { jsonOutput, jsonOutPath };
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const jsonOutput = process.argv.includes('--json');
+  const { jsonOutput, jsonOutPath } = parseCliArgs(process.argv.slice(2));
   const report = await verifyMigrationCorpus();
+  if (jsonOutPath) {
+    const resolvedOut = path.resolve(jsonOutPath);
+    mkdirSync(path.dirname(resolvedOut), { recursive: true });
+    writeFileSync(resolvedOut, JSON.stringify(report, null, 2) + '\n', 'utf8');
+  }
   if (jsonOutput) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`Archway Flows Migration Corpus Verification (WASM=${report.wasmVerified ? 'enabled' : 'skipped'})`);
+    console.log(
+      `Archway Flows Migration Corpus Verification (commit=${report.commitSha.slice(0, 12)}, WASM=${report.wasmVerified ? 'enabled' : 'skipped'})`,
+    );
     console.log('');
     const header = [
       'Fixture ID'.padEnd(44),
@@ -353,7 +422,9 @@ if (isMain) {
       }
     }
     console.log('');
-    console.log(`CORPUS_PASS=${report.passed}/${report.total}`);
+    console.log(
+      `CORPUS_PASS=${report.passed}/${report.totalFixtures} STRICT_DRY_RUN=${report.strictDryRunPassed}/${report.strictDryRunExpected} EXPECTED_BLOCKERS=${report.expectedActivationBlockersPassed}/${report.expectedActivationBlockers}`,
+    );
   }
   if (report.failed > 0) {
     process.exit(1);

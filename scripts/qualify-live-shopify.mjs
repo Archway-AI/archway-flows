@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 /**
- * Turnkey Live Shopify Dev-Store Qualification Harness (Gate A).
+ * Turnkey Live Shopify Dev-Store Qualification Harness (Gate A prerequisite).
  *
  * Modes:
- *   --plan                  Print the reproducible 5-step Gate A qualification test
+ *   --plan                  Print the reproducible 6-step Gate A qualification test
  *                           matrix and redacted JSON qualification receipt schema.
  *   --check-env             Validate SHOPIFY_SHOP_DOMAIN and 2026 OAuth credentials
  *                           (or sealed --vault <path> with COMMERCE_MCP_MASTER_KEY)
  *                           without printing any secrets. Exits 1 when incomplete.
- *   --confirm-dev-store     Execute live read-only qualification against the confirmed
+ *   --confirm-dev-store     Execute live read-only prerequisite checks against the confirmed
  *                           Shopify Partners development store:
  *                           1. Boot ephemeral commerce-mcp in strict live mode
- *                           2. Discover 26 pinned Shopify Admin 2026-10 tools via tools/list
- *                           3. Mint 2026 OAuth client_credentials token and run
- *                              shopify_list_orders (limit=5)
- *                           4. Run shopify_get_order on the first returned order (or --order-id)
- *                           5. Verify zero raw secrets in receipt and write --out <path>
+ *                           2. Verify exact 26-tool Shopify Admin 2026-10 discovery & pins
+ *                           3. Authenticate (oauth_client_credentials or static_admin_token)
+ *                              and run shopify_list_orders (limit=5)
+ *                           4. Run shopify_get_order on the first returned order (or --order-id),
+ *                              marking empty stores as skipped_empty_store (never ok: true)
+ *                           5. Record requestedApiVersion vs effectiveApiVersion,
+ *                              providerEndpointKind, redacted shopDomainHash by default
+ *                              (--include-raw-shop to opt in), and write --out <path>
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
@@ -24,6 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG_DIST = path.join(ROOT, 'packages', 'config', 'dist', 'index.js');
+const EXTENSIONS_DIST = path.join(ROOT, 'packages', 'extensions', 'dist', 'index.js');
 const COMMERCE_MCP_DIST = path.join(ROOT, 'packages', 'commerce-mcp', 'dist', 'index.js');
 const DEFAULT_API_VERSION = '2026-10';
 const MYSHOPIFY_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/i;
@@ -42,10 +46,16 @@ export const GATE_A_QUALIFICATION_PLAN = {
     {
       step: 1,
       id: 'paid-order-spend-tiers',
-      title: 'Paid order spend tiers (<$200, $200-$500, >$500)',
+      title: 'Paid order spend tiers (<$200.00, $200.00-$499.99, >=$500.00)',
       workflow: 'examples/standalone/shopify-webhook-vip-order-tag.flow.json',
+      boundaryCases: [
+        { amount: '$199.99', minorUnits: 19999, expectedTag: 'spend-standard' },
+        { amount: '$200.00', minorUnits: 20000, expectedTag: 'spend-gold' },
+        { amount: '$499.99', minorUnits: 49999, expectedTag: 'spend-gold' },
+        { amount: '$500.00', minorUnits: 50000, expectedTag: 'spend-platinum' },
+      ],
       expectedOutcome:
-        'Three test paid orders receive spend-standard (<$200), spend-gold ($200-$500), and spend-platinum (>$500) tags in Shopify Admin with verified X-Shopify-Hmac-Sha256 ingress.',
+        'Test paid orders verify exact spend-tier boundaries in Shopify Admin with verified X-Shopify-Hmac-Sha256 ingress: $199.99 -> spend-standard (< $200.00), $200.00 -> spend-gold (>= $200.00), $499.99 -> spend-gold (< $500.00), and $500.00 -> spend-platinum (>= $500.00, gte 50000 minor units).',
     },
     {
       step: 2,
@@ -61,7 +71,7 @@ export const GATE_A_QUALIFICATION_PLAN = {
       title: 'High-value fulfillment hold approval and decline',
       workflow: 'examples/standalone/shopify-webhook-high-value-hold-slack.flow.json',
       expectedOutcome:
-        'Approved >$500 order applies a fulfillment hold using a built-in HMAC-signed standalone approval warrant; declined >$500 order exits cleanly with zero fulfillment hold mutations.',
+        'Approved >= $500.00 order applies a fulfillment hold using a built-in HMAC-signed standalone approval warrant; declined >= $500.00 order exits cleanly with zero fulfillment hold mutations.',
     },
     {
       step: 4,
@@ -79,27 +89,101 @@ export const GATE_A_QUALIFICATION_PLAN = {
       expectedOutcome:
         'Stopping and restarting flows-worker mid-wait resumes the pinned flow_version_id snapshot, automatically refreshes an expired 24-hour Dev Dashboard OAuth token on 401/refresh window, and executes post-wait shopify_get_order before alerting.',
     },
+    {
+      step: 6,
+      id: 'payment-settlement-uncertainty-reconciliation-queue',
+      title: 'Payment settlement uncertainty & Reconciliation Queue',
+      workflow: 'examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json',
+      expectedOutcome:
+        'When a capture response has an unexpected amount or currency, shopify_capture_payment returns status: "reconciliation_required" without retrying a second capture and surfaces immediately in the Flows Studio /runs Reconciliation Queue without manually opening the run.',
+    },
   ],
   receiptSchema: {
     schema: 'archway.flows.live-shopify-qualification-receipt.v1',
     fields: {
       qualifiedAt: 'ISO-8601 UTC timestamp',
-      shopDomain: 'Normalized <store>.myshopify.com dev-store hostname',
-      shopDomainHash: 'sha256:... digest of shopDomain for redacted sharing',
-      apiVersion: 'Shopify Admin GraphQL API version (2026-10)',
-      authMode: '"oauth_client_credentials" | "static_access_token"',
+      qualificationScope: '"connectivity_and_read_only_prerequisite"',
+      gateAComplete: 'false (requires manual completion of all 6 Gate A scenarios)',
+      prerequisiteReadCoverage: '"full" | "partial_empty_store"',
+      providerEndpointKind: '"official_shopify_domain" | "custom_endpoint_override"',
+      shopDomainHash: 'sha256:... digest of shopDomain (raw shopDomain omitted by default; pass --include-raw-shop to include)',
+      shopDomainRedacted: 'boolean (true by default)',
+      requestedApiVersion: 'Requested Shopify Admin GraphQL API version (2026-10)',
+      effectiveApiVersion: 'Observed upstream X-Shopify-API-Version response header or "unobserved"',
+      authMode: '"oauth_client_credentials" | "static_admin_token"',
       vaultUsed: 'boolean (true when loaded from encrypted AES-256-GCM vault)',
       confirmedDevStore: 'true (required fail-closed opt-in)',
       checks: {
-        toolsDiscovery: '{ ok, mode, demoMode, shopifyToolCount, connectorDigest }',
-        oauthAndListOrders: '{ ok, orderCount, sampleOrderIdHash }',
-        getOrderRead: '{ ok, skipped, fulfillmentStatus, financialStatus, tagCount, currency }',
+        auth: '{ status: "passed" | "failed", authMode, oauthTokenEndpointVerified }',
+        toolsDiscovery:
+          '{ status: "passed" | "failed", mode, demoMode, shopifyToolCount, expectedToolNames, verifiedExactToolSet, verifiedExactPins, connectorDigest }',
+        listOrdersRead: '{ status: "passed" | "failed", orderCount, sampleOrderIdHash }',
+        orderReadCheck:
+          '{ status: "passed" | "skipped_empty_store" | "failed", orderIdHash?, fulfillmentStatus?, financialStatus?, tagCount?, currency?, reason? }',
       },
       secretsRedacted: 'true (verified via scanRawSecrets === [])',
-      manualGateASteps: '5-step checklist status template for operator completion',
+      manualGateASteps: '6-step checklist status template for operator completion (all pending_operator_run)',
     },
   },
 };
+
+export function classifyProviderEndpoint(shopDomain, apiBaseUrl) {
+  return nonEmpty(apiBaseUrl) ? 'custom_endpoint_override' : 'official_shopify_domain';
+}
+
+export function verifyShopifyToolDiscovery(toolsList, expectedShopifyTools) {
+  if (toolsList?._meta?.mode !== 'live' || toolsList?._meta?.demoMode !== false) {
+    throw new Error(
+      `Expected commerce-mcp live mode without demo fallback, got ${JSON.stringify(toolsList?._meta)}`,
+    );
+  }
+  const expectedNames = expectedShopifyTools.map((t) => t.name).sort();
+  const expectedPins = new Map(expectedShopifyTools.map((t) => [t.name, t.schemaHash]));
+
+  const discoveredTools = Array.isArray(toolsList?.tools) ? toolsList.tools : [];
+  const discoveredNames = discoveredTools
+    .map((t) => (typeof t?.name === 'string' ? t.name : ''))
+    .filter(Boolean)
+    .sort();
+
+  const missingTools = expectedNames.filter((name) => !discoveredNames.includes(name));
+  const unexpectedTools = discoveredNames.filter((name) => !expectedPins.has(name));
+  if (
+    missingTools.length > 0 ||
+    unexpectedTools.length > 0 ||
+    discoveredTools.length !== expectedNames.length
+  ) {
+    throw new Error(
+      `Shopify MCP tool set mismatch: expected ${expectedNames.length} tools, discovered ${discoveredTools.length}` +
+        (missingTools.length ? `, missing=[${missingTools.join(', ')}]` : '') +
+        (unexpectedTools.length ? `, unexpected=[${unexpectedTools.join(', ')}]` : ''),
+    );
+  }
+
+  const pinMismatches = [];
+  for (const tool of discoveredTools) {
+    const expectedHash = expectedPins.get(tool.name);
+    const actualHash = tool?._meta?.digest;
+    const actualAlgo = tool?._meta?.digestAlgorithm;
+    if (actualAlgo !== 'connect-tool-digest/v1' || actualHash !== expectedHash) {
+      pinMismatches.push(`${tool.name} (expected ${expectedHash}, got ${actualHash ?? 'missing'} / ${actualAlgo ?? 'missing'})`);
+    }
+  }
+  if (pinMismatches.length > 0) {
+    throw new Error(`Shopify MCP tool descriptor pin mismatch: ${pinMismatches.join('; ')}`);
+  }
+
+  return {
+    status: 'passed',
+    mode: toolsList._meta.mode,
+    demoMode: toolsList._meta.demoMode,
+    shopifyToolCount: discoveredTools.length,
+    expectedToolNames: expectedNames,
+    verifiedExactToolSet: true,
+    verifiedExactPins: true,
+    connectorDigest: toolsList._meta.connectorDigest,
+  };
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -107,6 +191,7 @@ function parseArgs(argv) {
     plan: false,
     checkEnv: false,
     confirmDevStore: false,
+    includeRawShop: false,
     json: false,
     vaultPath: undefined,
     outPath: undefined,
@@ -118,6 +203,7 @@ function parseArgs(argv) {
     else if (arg === '--plan') opts.plan = true;
     else if (arg === '--check-env') opts.checkEnv = true;
     else if (arg === '--confirm-dev-store') opts.confirmDevStore = true;
+    else if (arg === '--include-raw-shop') opts.includeRawShop = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--vault') {
       opts.vaultPath = argv[++i];
@@ -153,17 +239,19 @@ function sha256Short(value) {
 async function loadModules() {
   for (const [label, target] of [
     ['@archwayai/flows-config', CONFIG_DIST],
+    ['@archwayai/flows-extensions', EXTENSIONS_DIST],
     ['@archwayai/flows-commerce-mcp', COMMERCE_MCP_DIST],
   ]) {
     if (!existsSync(target)) {
       throw new Error(`Missing built artifact (${label}): ${path.relative(ROOT, target)}. Run: pnpm -r build`);
     }
   }
-  const [configMod, mcpMod] = await Promise.all([
+  const [configMod, extensionsMod, mcpMod] = await Promise.all([
     import(pathToFileURL(CONFIG_DIST).href),
+    import(pathToFileURL(EXTENSIONS_DIST).href),
     import(pathToFileURL(COMMERCE_MCP_DIST).href),
   ]);
-  return { configMod, mcpMod };
+  return { configMod, extensionsMod, mcpMod };
 }
 
 export async function inspectShopifyEnv({ env = process.env, vaultPath } = {}) {
@@ -221,7 +309,7 @@ export async function inspectShopifyEnv({ env = process.env, vaultPath } = {}) {
     if (!clientSecret) missing.push('SHOPIFY_CLIENT_SECRET');
   } else if (!hasOAuth && accessToken) {
     warnings.push(
-      'Using static SHOPIFY_ACCESS_TOKEN instead of 2026 Dev Dashboard OAuth Client Credentials (SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET).',
+      'Using static_admin_token (SHOPIFY_ACCESS_TOKEN) instead of 2026 Dev Dashboard oauth_client_credentials (SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET).',
     );
   }
 
@@ -237,17 +325,23 @@ export async function inspectShopifyEnv({ env = process.env, vaultPath } = {}) {
       if (parsed.protocol !== 'https:' && !isLoopback) {
         errors.push('SHOPIFY_API_BASE_URL must use https:// (plain http:// is allowed only for 127.0.0.1/localhost).');
       }
+      warnings.push(
+        'SHOPIFY_API_BASE_URL override is active (providerEndpointKind=custom_endpoint_override); custom endpoints do not constitute genuine Shopify upstream qualification.',
+      );
     }
   }
 
-  const authMode = hasOAuth ? 'oauth_client_credentials' : accessToken ? 'static_access_token' : 'none';
+  const authMode = hasOAuth ? 'oauth_client_credentials' : accessToken ? 'static_admin_token' : 'none';
+  const providerEndpointKind = classifyProviderEndpoint(shopDomain, apiBaseUrl);
   const ok = missing.length === 0 && errors.length === 0;
 
   return {
     ok,
     shopDomain: shopDomain ?? null,
     apiVersion,
+    requestedApiVersion: apiVersion,
     authMode,
+    providerEndpointKind,
     vaultUsed,
     hasClientId: Boolean(clientId),
     hasClientSecret: Boolean(clientSecret),
@@ -293,6 +387,7 @@ export async function runLiveShopifyQualification({
   env = process.env,
   vaultPath,
   confirmDevStore = false,
+  includeRawShop = false,
   orderId,
   outPath,
 } = {}) {
@@ -308,7 +403,31 @@ export async function runLiveShopifyQualification({
     throw new Error(`Shopify environment check failed (fail-closed). ${details} See docs/SHOPIFY-QUICKSTART.md.`);
   }
 
-  const { configMod, mcpMod } = await loadModules();
+  const { configMod, extensionsMod, mcpMod } = await loadModules();
+  const shopifyConnector = extensionsMod.TOP25_CONNECTOR_PACK.find((c) => c.slug === 'shopify');
+  if (!shopifyConnector || !Array.isArray(shopifyConnector.tools) || shopifyConnector.tools.length === 0) {
+    throw new Error('Could not resolve expected Shopify tools from TOP25_CONNECTOR_PACK.');
+  }
+
+  const observedApiVersions = new Set();
+  let oauthTokenEndpointVerified = false;
+  const observingFetch = async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const response = await fetch(input, init);
+    if (urlStr.includes('/admin/oauth/access_token') && response.ok) {
+      oauthTokenEndpointVerified = true;
+    }
+    if (urlStr.includes('/graphql.json')) {
+      const headerVersion =
+        nonEmpty(response.headers.get('x-shopify-api-version')) ??
+        nonEmpty(response.headers.get('shopify-api-version'));
+      if (headerVersion) {
+        observedApiVersions.add(headerVersion);
+      }
+    }
+    return response;
+  };
+
   const ephemeralToken = randomBytes(24).toString('hex');
   const handle = mcpMod.createCommerceMcpServer({
     host: '127.0.0.1',
@@ -323,6 +442,7 @@ export async function runLiveShopifyQualification({
     openApiPacks: [],
     openApiAuth: {},
     credentials: [],
+    fetchImpl: observingFetch,
   });
 
   await new Promise((resolve, reject) => {
@@ -337,19 +457,11 @@ export async function runLiveShopifyQualification({
     }
     const baseUrl = `http://127.0.0.1:${address.port}`;
 
-    // 1. Discover live Shopify tools
+    // 1. Discover live Shopify tools and verify exact tool set + descriptor pin parity
     const toolsList = await rpcCall(baseUrl, ephemeralToken, 'tools/list', {});
-    const tools = Array.isArray(toolsList?.tools) ? toolsList.tools : [];
-    const shopifyTools = tools.filter((t) => typeof t.name === 'string' && t.name.startsWith('shopify_'));
-    const allHaveDigest = shopifyTools.every((t) => typeof t?._meta?.digest === 'string' && t._meta.digest.startsWith('sha256:'));
-    if (toolsList?._meta?.mode !== 'live' || toolsList?._meta?.demoMode !== false) {
-      throw new Error(`Expected commerce-mcp live mode without demo fallback, got ${JSON.stringify(toolsList?._meta)}`);
-    }
-    if (shopifyTools.length !== 26 || !allHaveDigest) {
-      throw new Error(`Expected 26 pinned Shopify tools, discovered ${shopifyTools.length}`);
-    }
+    const toolsDiscovery = verifyShopifyToolDiscovery(toolsList, shopifyConnector.tools);
 
-    // 2. Execute read-only shopify_list_orders (triggers 2026 OAuth client_credentials mint)
+    // 2. Execute read-only shopify_list_orders (exercises oauth_client_credentials or static_admin_token)
     const listCall = await rpcCall(baseUrl, ephemeralToken, 'tools/call', {
       name: 'shopify_list_orders',
       arguments: { limit: 5 },
@@ -358,14 +470,17 @@ export async function runLiveShopifyQualification({
       const errText = listCall?.content?.[0]?.text ?? 'Unknown shopify_list_orders error';
       throw new Error(`shopify_list_orders failed: ${errText}`);
     }
+    if (check.authMode === 'oauth_client_credentials' && !oauthTokenEndpointVerified) {
+      throw new Error('Expected oauth_client_credentials flow to verify /admin/oauth/access_token.');
+    }
+
     const listStructured = listCall?.structuredContent ?? {};
     const orders = Array.isArray(listStructured.orders) ? listStructured.orders : [];
     const sampleOrderId = orderId ?? (typeof orders[0]?.order_id === 'string' ? orders[0].order_id : undefined);
 
     // 3. Execute read-only shopify_get_order if an order exists or --order-id was provided
-    let getOrderCheck = {
-      ok: true,
-      skipped: true,
+    let orderReadCheck = {
+      status: 'skipped_empty_store',
       reason: 'No orders found on dev store yet; create one test order or pass --order-id <gid>.',
     };
     if (sampleOrderId) {
@@ -378,9 +493,8 @@ export async function runLiveShopifyQualification({
         throw new Error(`shopify_get_order failed: ${errText}`);
       }
       const orderData = getCall?.structuredContent ?? {};
-      getOrderCheck = {
-        ok: true,
-        skipped: false,
+      orderReadCheck = {
+        status: 'passed',
         orderIdHash: sha256Short(String(orderData.order_id ?? sampleOrderId)),
         fulfillmentStatus: String(orderData.display_fulfillment_status ?? orderData.fulfillment_status ?? 'unknown'),
         financialStatus: String(orderData.display_financial_status ?? orderData.financial_status ?? 'unknown'),
@@ -389,31 +503,40 @@ export async function runLiveShopifyQualification({
       };
     }
 
+    const observedList = [...observedApiVersions];
+    const effectiveApiVersion =
+      observedList.length === 0 ? 'unobserved' : observedList.length === 1 ? observedList[0] : observedList.join(',');
+
     const receipt = {
       schema: 'archway.flows.live-shopify-qualification-receipt.v1',
       ok: true,
       qualifiedAt: new Date().toISOString(),
-      shopDomain: check.shopDomain,
+      qualificationScope: 'connectivity_and_read_only_prerequisite',
+      gateAComplete: false,
+      prerequisiteReadCoverage: orderReadCheck.status === 'passed' ? 'full' : 'partial_empty_store',
+      providerEndpointKind: check.providerEndpointKind,
+      ...(includeRawShop ? { shopDomain: check.shopDomain } : {}),
       shopDomainHash: sha256Short(check.shopDomain),
-      apiVersion: check.apiVersion,
+      shopDomainRedacted: !includeRawShop,
+      requestedApiVersion: check.requestedApiVersion,
+      effectiveApiVersion,
       authMode: check.authMode,
       vaultUsed: check.vaultUsed,
       confirmedDevStore: true,
       externalWritesExecuted: 0,
       checks: {
-        toolsDiscovery: {
-          ok: true,
-          mode: toolsList._meta.mode,
-          demoMode: toolsList._meta.demoMode,
-          shopifyToolCount: shopifyTools.length,
-          connectorDigest: toolsList._meta.connectorDigest,
+        auth: {
+          status: 'passed',
+          authMode: check.authMode,
+          oauthTokenEndpointVerified,
         },
-        oauthAndListOrders: {
-          ok: true,
+        toolsDiscovery,
+        listOrdersRead: {
+          status: 'passed',
           orderCount: orders.length,
           sampleOrderIdHash: sampleOrderId ? sha256Short(sampleOrderId) : null,
         },
-        getOrderRead: getOrderCheck,
+        orderReadCheck,
       },
       secretsRedacted: true,
       manualGateASteps: GATE_A_QUALIFICATION_PLAN.steps.map((s) => ({
@@ -423,6 +546,10 @@ export async function runLiveShopifyQualification({
         status: 'pending_operator_run',
       })),
     };
+
+    if (!includeRawShop && JSON.stringify(receipt).includes(check.shopDomain)) {
+      throw new Error('Refusing to emit redacted receipt: raw shopDomain appeared in serialized output.');
+    }
 
     const secretFindings = configMod.scanRawSecrets(receipt);
     if (secretFindings.length > 0) {
@@ -439,19 +566,20 @@ export async function runLiveShopifyQualification({
 }
 
 function printHelp() {
-  console.log(`Turnkey Live Shopify Dev-Store Qualification Harness (Gate A)
+  console.log(`Turnkey Live Shopify Dev-Store Qualification Harness (Gate A Prerequisite)
 
 Usage:
   node scripts/qualify-live-shopify.mjs --plan [--json]
   node scripts/qualify-live-shopify.mjs --check-env [--vault <path>] [--json]
-  node scripts/qualify-live-shopify.mjs --confirm-dev-store [--vault <path>] [--order-id <id>] [--out <receipt.json>]
+  node scripts/qualify-live-shopify.mjs --confirm-dev-store [--vault <path>] [--order-id <id>] [--include-raw-shop] [--out <receipt.json>]
 
 Options:
-  --plan                  Print the 5-step Gate A qualification matrix and receipt schema
+  --plan                  Print the 6-step Gate A qualification matrix and receipt schema
   --check-env             Validate SHOPIFY_SHOP_DOMAIN and 2026 OAuth config (zero secrets printed)
   --vault <path>          Decrypt credentials from an AES-256-GCM vault (uses COMMERCE_MCP_MASTER_KEY)
-  --confirm-dev-store     Required fail-closed opt-in to run live read-only OAuth + GraphQL checks
+  --confirm-dev-store     Required fail-closed opt-in to run live read-only connectivity checks
   --order-id <id>         Specific Shopify order ID/GID to verify with shopify_get_order
+  --include-raw-shop      Opt in to include raw shopDomain in receipt (default emits shopDomainHash only)
   --out <path>            Write the redacted JSON qualification receipt to disk (mode 0600)
   --json                  Emit machine-readable JSON output
   -h, --help              Show this help message
@@ -474,7 +602,7 @@ if (isMain) {
         console.log(`${GATE_A_QUALIFICATION_PLAN.gate} (Shopify Admin ${GATE_A_QUALIFICATION_PLAN.apiVersion})`);
         console.log(`Quickstart guide: ${GATE_A_QUALIFICATION_PLAN.quickstartDoc}`);
         console.log('');
-        console.log('5-Step Reproducible Qualification Matrix:');
+        console.log('6-Step Reproducible Qualification Matrix:');
         for (const s of GATE_A_QUALIFICATION_PLAN.steps) {
           console.log(`  ${s.step}. [${s.id}] ${s.title}`);
           console.log(`     Workflow: ${s.workflow}`);
@@ -497,7 +625,8 @@ if (isMain) {
         console.log(`Shopify Dev-Store Env Check: ${sanitized.ok ? 'READY' : 'INCOMPLETE (fail-closed)'}`);
         console.log(`  SHOPIFY_SHOP_DOMAIN: ${sanitized.shopDomain ?? '(missing)'}`);
         console.log(`  Auth mode:           ${sanitized.authMode}`);
-        console.log(`  API version:         ${sanitized.apiVersion}`);
+        console.log(`  Endpoint kind:       ${sanitized.providerEndpointKind}`);
+        console.log(`  API version:         ${sanitized.requestedApiVersion}`);
         console.log(`  Encrypted vault:     ${sanitized.vaultUsed ? 'loaded' : 'not used'}`);
         for (const warning of sanitized.warnings) {
           console.log(`  Warning: ${warning}`);
@@ -523,6 +652,7 @@ if (isMain) {
     const receipt = await runLiveShopifyQualification({
       vaultPath: opts.vaultPath,
       confirmDevStore: opts.confirmDevStore,
+      includeRawShop: opts.includeRawShop,
       orderId: opts.orderId,
       outPath: opts.outPath,
     });

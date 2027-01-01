@@ -9,9 +9,9 @@
  *
  * Usage:
  *   node scripts/scaffold-connector.mjs --provider <slug> --display-name "<Name>" --out <dir>
- *     [--base-url <https-url>] [--auth api_key|oauth2] [--category commerce|...]
+ *     [--base-url <https-url>] [--auth api_key|oauth2] [--category commerce|...] [--force]
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -76,7 +76,7 @@ function validateOptions(raw) {
     throw new Error(`Invalid --base-url "${baseUrlRaw}". Protocol must be https://.`);
   }
   const baseUrl = baseUrlRaw.replace(/\/+$/, '');
-  return { provider, displayName, outDir: path.resolve(outDir), authKind, category, baseUrl };
+  return { provider, displayName, outDir: path.resolve(outDir), authKind, category, baseUrl, force: Boolean(raw.force) };
 }
 
 function renderDescriptorFile({ provider, displayName, authKind, category }) {
@@ -745,11 +745,20 @@ test('${provider} fails closed with PROVIDER_UNCONFIGURED (503) when unconfigure
 
 export function scaffoldConnector(rawOptions) {
   const opts = validateOptions(rawOptions);
-  mkdirSync(opts.outDir, { recursive: true });
 
   const descriptorPath = path.join(opts.outDir, `${opts.provider}.descriptor.mjs`);
   const connectorPath = path.join(opts.outDir, `${opts.provider}.connector.mjs`);
   const testPath = path.join(opts.outDir, `${opts.provider}.test.mjs`);
+  const targetPaths = [descriptorPath, connectorPath, testPath];
+
+  const existingFiles = targetPaths.filter((filePath) => existsSync(filePath));
+  if (existingFiles.length > 0 && !opts.force) {
+    throw new Error(
+      `Refusing to overwrite existing scaffold file(s): ${existingFiles.join(', ')}. Re-run with --force to overwrite.`,
+    );
+  }
+
+  mkdirSync(opts.outDir, { recursive: true });
 
   writeFileSync(descriptorPath, renderDescriptorFile(opts), 'utf8');
   writeFileSync(connectorPath, renderConnectorFile(opts), 'utf8');
@@ -777,6 +786,7 @@ function parseCliArgs(argv) {
     else if (arg === '--base-url') parsed.baseUrl = argv[++i];
     else if (arg === '--auth') parsed.authKind = argv[++i];
     else if (arg === '--category') parsed.category = argv[++i];
+    else if (arg === '--force') parsed.force = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return parsed;
@@ -795,6 +805,7 @@ Options:
   --base-url <https-url>  Optional HTTPS API base URL
   --auth <kind>           Auth kind: api_key (default) or oauth2
   --category <category>   Connector category (default: commerce)
+  --force                 Overwrite existing target files (default refuses overwrite fail-closed)
   -h, --help              Show this help message
 `);
 }
