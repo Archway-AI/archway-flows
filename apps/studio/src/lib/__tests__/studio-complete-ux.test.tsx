@@ -2,15 +2,25 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ReactFlowProvider, type Node, type NodeProps } from '@xyflow/react';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { DELETE, GET, PATCH, POST, PUT } from '../../app/api/flows/[...path]/route';
 import { SettingsPanel } from '../../app/_components/SettingsPanel';
+import { CheckPanel } from '../../components/CheckPanel';
 import { CopilotPanel } from '../../components/CopilotPanel';
 import { classifyFlowStep, describeFlowStep, FlowNodeCard } from '../../components/FlowNodeCard';
+import { PlaceholderStepList } from '../../components/ImportFlowModal';
 import { buildHostedTriggerUrl } from '../../components/TriggerEndpointShare';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { flowState, isPausedFlowStatus, matchesFlowStatus, normalizeFlowStatusFilter } from '../automations';
 import { DEFAULT_STUDIO_MANIFESTS } from '../capabilities';
-import { buildShopifyImportToolDescriptors, previewStudioImport } from '../import-flow';
+import { buildCheckReport, publishBlocked } from '../check-findings';
+import {
+  buildImportToolDescriptors,
+  buildShopifyImportToolDescriptors,
+  findMigrationPlaceholderNodes,
+  isMigrationPlaceholderNode,
+  previewStudioImport,
+} from '../import-flow';
 import { blankAutomation } from '../new-automation';
 import { TRIGGER_CHOICES } from '../../app/_components/NewAutomationDialog';
 import {
@@ -26,8 +36,27 @@ import { shouldShowRunMode } from '../run-mode';
 import { readStudioRuntimeConfig } from '../runtime-config';
 import { createStandaloneDataSource } from '../standalone-catalog';
 import { computeUpstreamPaths } from '../upstream-schema';
+import { validateStudioFlow } from '../validation';
 import { buildPreviewContext } from '../wasm-preview';
 import type { StudioFlow } from '../types';
+
+const flowsConfigSpies = vi.hoisted(() => ({
+  importN8nWorkflowCalls: [] as Array<{ rawWorkflow: unknown; options: Record<string, unknown> | undefined }>,
+}));
+
+vi.mock('@archwayai/flows-config', async importOriginal => {
+  const actual = await importOriginal<typeof import('@archwayai/flows-config')>();
+  return {
+    ...actual,
+    importN8nWorkflow: (rawWorkflow: unknown, options?: Parameters<typeof actual.importN8nWorkflow>[1]) => {
+      flowsConfigSpies.importN8nWorkflowCalls.push({
+        rawWorkflow,
+        options: options as Record<string, unknown> | undefined,
+      });
+      return actual.importN8nWorkflow(rawWorkflow, options);
+    },
+  };
+});
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -53,6 +82,7 @@ const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> =
 for (const key of ENV_KEYS) savedEnv[key] = envMap[key];
 
 afterEach(() => {
+  flowsConfigSpies.importN8nWorkflowCalls.length = 0;
   vi.restoreAllMocks();
   for (const key of ENV_KEYS) {
     if (savedEnv[key] === undefined) delete envMap[key];
@@ -648,5 +678,233 @@ describe('Extension picker options, Shopify import descriptors, palette, Setting
       />,
     );
     expect(html).toContain('Describe the automation');
+  });
+
+  it('passes combined bundled and live toolDescriptors into importN8nWorkflow on Studio n8n imports', () => {
+    const bundledMap = buildImportToolDescriptors();
+    expect(Object.keys(bundledMap).length).toBeGreaterThan(20);
+    expect(bundledMap.slack_post_message?.name).toBe('slack_post_message');
+    expect(bundledMap.slack_post_message?.schemaHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(bundledMap.shopify_add_order_tag?.name).toBe('shopify_add_order_tag');
+    expect(bundledMap.stripe_create_refund?.nonIdempotent).toBe(true);
+
+    const n8nExport = JSON.stringify({
+      name: 'Order Alert',
+      nodes: [
+        { id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+        {
+          id: '2',
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          typeVersion: 2,
+          position: [260, 0],
+          parameters: { resource: 'message', operation: 'post', channel: '#ops', text: 'Order placed' },
+        },
+      ],
+      connections: { Start: { main: [[{ node: 'Notify Slack', type: 'main', index: 0 }]] } },
+    });
+
+    const bundledPreview = previewStudioImport({
+      tab: 'n8n',
+      rawText: n8nExport,
+      slug: 'order-alert',
+    });
+    expect(bundledPreview.kind).toBe('flow');
+    expect(bundledPreview.ok).toBe(true);
+    expect(flowsConfigSpies.importN8nWorkflowCalls).toHaveLength(1);
+
+    const firstOptions = flowsConfigSpies.importN8nWorkflowCalls[0]!.options;
+    expect(firstOptions?.slug).toBe('order-alert');
+    const passedBundled = firstOptions?.toolDescriptors as Record<string, ToolSchemaPinDescriptor> | undefined;
+    expect(passedBundled).toBeDefined();
+    expect(Array.isArray(passedBundled)).toBe(false);
+    expect(Object.hasOwn(passedBundled!, 'slack_post_message')).toBe(true);
+    expect(Object.hasOwn(passedBundled!, 'shopify_get_order')).toBe(true);
+    expect(Object.hasOwn(passedBundled!, 'resend_send_email')).toBe(true);
+    expect(passedBundled!.slack_post_message!.schemaHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(passedBundled!.slack_post_message!.inputSchema).toBeTypeOf('object');
+
+    const liveOverrideHash = `sha256:${'f'.repeat(64)}`;
+    const liveCustomHash = `sha256:${'1'.repeat(64)}`;
+    const livePreview = previewStudioImport({
+      tab: 'n8n',
+      rawText: n8nExport,
+      toolDescriptors: [
+        {
+          name: 'slack_post_message',
+          description: 'Live Slack post override',
+          schemaHash: liveOverrideHash,
+          inputSchema: { type: 'object', properties: { channel: { type: 'string' }, text: { type: 'string' } }, required: ['channel', 'text'] },
+          annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+        },
+        {
+          name: 'acme_sync_erp',
+          description: 'Live custom ERP sync',
+          schemaHash: liveCustomHash,
+          inputSchema: { type: 'object', properties: { orderId: { type: 'string' } } },
+          annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+        },
+        {
+          name: '__proto__',
+          description: 'Should be ignored',
+          inputSchema: { type: 'object', properties: {} },
+        },
+      ],
+    });
+    expect(livePreview.kind).toBe('flow');
+    expect(livePreview.ok).toBe(true);
+    expect(flowsConfigSpies.importN8nWorkflowCalls).toHaveLength(2);
+
+    const passedMerged = flowsConfigSpies.importN8nWorkflowCalls[1]!.options?.toolDescriptors as
+      | Record<string, ToolSchemaPinDescriptor>
+      | undefined;
+    expect(passedMerged).toBeDefined();
+    expect(passedMerged!.slack_post_message?.schemaHash).toBe(liveOverrideHash);
+    expect(passedMerged!.acme_sync_erp?.schemaHash).toBe(liveCustomHash);
+    expect(passedMerged!.acme_sync_erp?.readOnly).toBe(true);
+    expect(Object.hasOwn(passedMerged!, 'shopify_add_order_tag')).toBe(true);
+    expect(Object.hasOwn(passedMerged!, '__proto__')).toBe(false);
+  });
+
+  it('surfaces unresolved migrationPlaceholder and placeholder nodes as blocking activation across Studio checks, UI, and publish', async () => {
+    expect(isMigrationPlaceholderNode({ id: 'a', type: 'noop', config: { migrationPlaceholder: true } })).toBe(true);
+    expect(isMigrationPlaceholderNode({ id: 'b', type: 'noop', config: { placeholder: true } })).toBe(true);
+    expect(isMigrationPlaceholderNode({ id: 'c', type: 'noop', migrationPlaceholder: true })).toBe(true);
+    expect(isMigrationPlaceholderNode({ id: 'd', type: 'noop', placeholder: true })).toBe(true);
+    expect(isMigrationPlaceholderNode({ id: 'done', type: 'noop', title: 'Done' })).toBe(false);
+
+    const flowWithPlaceholders: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'unfinished-migration',
+      title: 'Unfinished migration',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'notify_legacy',
+          type: 'noop',
+          title: 'Notify Legacy CRM',
+          config: { migrationPlaceholder: true, suggestedConnectTool: 'hubspot_upsert_contact' },
+        },
+        {
+          id: 'each_item',
+          type: 'for_each',
+          title: 'Each item',
+          items: { $expr: 'trigger.items' },
+          body: {
+            nodes: [
+              { id: 'inner_stub', type: 'noop', title: 'Inner legacy step', placeholder: true },
+            ],
+            edges: [],
+          },
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'notify_legacy' },
+        { from: 'notify_legacy', port: 'out', to: 'each_item' },
+      ],
+    };
+
+    const located = findMigrationPlaceholderNodes(flowWithPlaceholders);
+    expect(located.map(item => ({ nodeId: item.nodeId, ownerId: item.ownerId, path: item.path }))).toEqual([
+      { nodeId: 'notify_legacy', ownerId: 'notify_legacy', path: '$.nodes.0' },
+      { nodeId: 'inner_stub', ownerId: 'each_item', path: '$.nodes.1.body.nodes.0' },
+    ]);
+
+    const validation = validateStudioFlow(flowWithPlaceholders);
+    expect(validation.ok).toBe(false);
+    const placeholderFindings = validation.findings.filter(f => f.rule === 'MIGRATION_PLACEHOLDER_UNRESOLVED');
+    expect(placeholderFindings).toHaveLength(2);
+    expect(placeholderFindings[0]?.severity).toBe('error');
+    expect(placeholderFindings[0]?.message).toContain('hubspot_upsert_contact');
+    expect(validation.findingsByNode.get('notify_legacy')?.some(f => f.rule === 'MIGRATION_PLACEHOLDER_UNRESOLVED')).toBe(true);
+    expect(validation.findingsByNode.get('each_item')?.some(f => f.rule === 'MIGRATION_PLACEHOLDER_UNRESOLVED')).toBe(true);
+
+    const checkReport = buildCheckReport({ flow: flowWithPlaceholders, validation });
+    expect(publishBlocked(checkReport)).toBe(true);
+    const mustFixPlaceholders = checkReport.mustFix.filter(f => f.code === 'MIGRATION_PLACEHOLDER_UNRESOLVED');
+    expect(mustFixPlaceholders).toHaveLength(2);
+    expect(mustFixPlaceholders.map(f => ({ nodeId: f.nodeId, innerNodeId: f.innerNodeId }))).toEqual([
+      { nodeId: 'notify_legacy', innerNodeId: undefined },
+      { nodeId: 'each_item', innerNodeId: 'inner_stub' },
+    ]);
+
+    // Even when Check receives a raw validation result without MIGRATION_PLACEHOLDER_UNRESOLVED, it still blocks publish.
+    const rawReport = buildCheckReport({
+      flow: flowWithPlaceholders,
+      validation: { ok: true, errorCount: 0, warningCount: 0, findings: [], findingsByNode: new Map(), globalFindings: [] },
+    });
+    expect(publishBlocked(rawReport)).toBe(true);
+    expect(rawReport.mustFix.filter(f => f.code === 'MIGRATION_PLACEHOLDER_UNRESOLVED')).toHaveLength(2);
+
+    const checkHtml = renderToStaticMarkup(
+      <CheckPanel
+        report={checkReport}
+        stepName={id => (id === 'notify_legacy' ? 'Notify Legacy CRM' : id === 'each_item' ? 'Each item' : 'Inner legacy step')}
+        onShowStep={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(checkHtml).toContain('aria-label="Must fix"');
+    expect(checkHtml).toContain('unresolved migration placeholder');
+    expect(checkHtml).toContain('Inner legacy step in Each item');
+
+    // Terminal migration placeholder renders as an action step rather than a Done marker.
+    const placeholderNode = flowWithPlaceholders.nodes[0]!;
+    expect(classifyFlowStep('node', placeholderNode, true)).toEqual({
+      shape: 'action',
+      subtitle: 'Migration placeholder',
+    });
+    expect(describeFlowStep('node', placeholderNode, true)).toEqual({
+      title: 'Notify Legacy CRM',
+      subtitle: 'Migration placeholder',
+    });
+
+    // End-to-end: unsupported n8n node imports as a draft marked migrationPlaceholder: true and blocks publishing until resolved.
+    const imported = previewStudioImport({
+      tab: 'n8n',
+      rawText: JSON.stringify({
+        name: 'Legacy Sync',
+        nodes: [
+          { id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+          { id: '2', name: 'Custom Legacy Step', type: 'n8n-nodes-base.unknownLegacyTool', typeVersion: 1, position: [280, 0], parameters: {} },
+        ],
+        connections: { Start: { main: [[{ node: 'Custom Legacy Step', type: 'main', index: 0 }]] } },
+      }),
+      slug: 'legacy-sync',
+    });
+    expect(imported.kind).toBe('flow');
+    if (imported.kind !== 'flow' || !imported.ok || !imported.definition) {
+      throw new Error('Expected importable draft with migration placeholder');
+    }
+    expect(imported.placeholderWarnings).toHaveLength(1);
+    expect(imported.graph?.nodes.find(n => n.label === 'Custom Legacy Step')?.role).toBe('placeholder');
+    expect(findMigrationPlaceholderNodes(imported.definition)).toHaveLength(1);
+
+    const placeholderListHtml = renderToStaticMarkup(<PlaceholderStepList warnings={imported.placeholderWarnings} />);
+    expect(placeholderListHtml).toContain('blocks publishing');
+    expect(placeholderListHtml).toContain('Custom Legacy Step');
+
+    const importedValidation = validateStudioFlow(imported.definition);
+    const importedCheck = buildCheckReport({ flow: imported.definition, validation: importedValidation });
+    expect(publishBlocked(importedCheck)).toBe(true);
+    expect(importedCheck.mustFix.some(f => f.code === 'MIGRATION_PLACEHOLDER_UNRESOLVED')).toBe(true);
+
+    const ds = createStandaloneDataSource();
+    await ds.createNewFlow!(imported.definition);
+    await expect(ds.publishFlow(imported.definition.slug)).rejects.toThrow(/unresolved migration placeholder/i);
+
+    // Resolving (removing/replacing) the placeholder unblocks Check and publish.
+    const resolvedFlow: StudioFlow = {
+      ...imported.definition,
+      nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+      edges: [{ from: imported.definition.trigger.id, port: 'out', to: 'done' }],
+    };
+    const resolvedValidation = validateStudioFlow(resolvedFlow);
+    const resolvedCheck = buildCheckReport({ flow: resolvedFlow, validation: resolvedValidation });
+    expect(resolvedValidation.ok).toBe(true);
+    expect(publishBlocked(resolvedCheck)).toBe(false);
+    await ds.saveDraft(resolvedFlow);
+    await expect(ds.publishFlow(resolvedFlow.slug)).resolves.toBeUndefined();
   });
 });

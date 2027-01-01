@@ -101,6 +101,7 @@ import type {
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
 import { DEFAULT_STUDIO_MANIFESTS } from '../lib/capabilities';
+import { findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { prepareAuditDraft } from '../lib/audit-draft';
 import { createBackGuard, type BackGuard } from '../lib/back-guard';
 import { friendlyStepText } from '../lib/friendly-text';
@@ -1566,6 +1567,15 @@ export function FlowsStudioWorkspace({
     }
     if (jsonDirty) {
       setErrorMessage(JSON_BLOCK_MESSAGE);
+      return;
+    }
+    const unresolvedPlaceholders = findMigrationPlaceholderNodes(latestFlowRef.current);
+    if (unresolvedPlaceholders.length > 0) {
+      setErrorMessage(
+        unresolvedPlaceholders.length === 1
+          ? `Replace or remove the unresolved migration placeholder "${unresolvedPlaceholders[0]!.title}" before publishing.`
+          : `Replace or remove ${unresolvedPlaceholders.length} unresolved migration placeholders before publishing.`,
+      );
       return;
     }
     const lockToken = acquireMutationLock('publish');

@@ -3,6 +3,7 @@ import { TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplat
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
+import { findMigrationPlaceholderNodes } from './migration-placeholders';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
 
@@ -103,6 +104,11 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (missing.length) {
         const names = missing.map(step => `${step.appName} · ${step.name}`).join(', ');
         throw new Error(`Replace unavailable steps before publishing this draft: ${names}.`);
+      }
+      const placeholders = findMigrationPlaceholderNodes(definition);
+      if (placeholders.length > 0) {
+        const names = placeholders.map(step => step.title).join(', ');
+        throw new Error(`Replace or remove unresolved migration placeholders before publishing: ${names}.`);
       }
       const validation = validateFlowDefinition(definition, { strict: true, toolSchemas: buildStudioToolSchemas() });
       if (!validation.ok) throw new Error(`Cannot publish invalid automation: ${validation.findings.map(f => f.message).join('; ')}`);

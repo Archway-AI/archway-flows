@@ -4,6 +4,7 @@ import { isStepDisabled } from '../components/FlowNodeCard';
 import { canSkipStep, MARKED_OFF_WARNING, ROUTING_ADVICE, findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { ExtensionManifest, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
+import { findMigrationPlaceholderNodes } from './migration-placeholders';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 import type { OverlapsResult, ServerAuditResult } from './insights-api';
 import { friendlyStepText } from './friendly-text';
@@ -105,6 +106,9 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   }
   if (rule === 'OPTIONAL_STEP_UNAVAILABLE') {
     return 'Replace this step with an available step, or connect a provider that supports it before publishing.';
+  }
+  if (rule === 'MIGRATION_PLACEHOLDER_UNRESOLVED') {
+    return 'Replace this unresolved migration placeholder with a supported step, or remove it before publishing.';
   }
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
@@ -468,6 +472,33 @@ function controlFindings(flow: StudioFlow): CheckFinding[] {
   return findings;
 }
 
+function migrationPlaceholderFindings(flow: StudioFlow, existing: readonly CheckFinding[]): CheckFinding[] {
+  const covered = new Set(
+    existing
+      .filter(finding => finding.code === 'MIGRATION_PLACEHOLDER_UNRESOLVED')
+      .map(finding => `${finding.nodeId ?? ''}\u0000${finding.innerNodeId ?? ''}`),
+  );
+  const findings: CheckFinding[] = [];
+  for (const entry of findMigrationPlaceholderNodes(flow)) {
+    const innerNodeId = entry.nodeId !== entry.ownerId ? entry.nodeId : undefined;
+    const key = `${entry.ownerId}\u0000${innerNodeId ?? ''}`;
+    if (covered.has(key)) continue;
+    covered.add(key);
+    findings.push({
+      id: `placeholder:${entry.ownerId}:${entry.nodeId}:${entry.path}`,
+      section: 'must-fix',
+      code: 'MIGRATION_PLACEHOLDER_UNRESOLVED',
+      nodeId: entry.ownerId,
+      ...(innerNodeId ? { innerNodeId } : {}),
+      message: entry.suggestedConnectTool
+        ? `"${entry.title}" is an unresolved migration placeholder and blocks publishing. Replace it with "${entry.suggestedConnectTool}" or remove it.`
+        : `"${entry.title}" is an unresolved migration placeholder and blocks publishing. Replace it with a supported step or remove it.`,
+      suggestion: 'Replace this unresolved migration placeholder with a supported step, or remove it before publishing.',
+    });
+  }
+  return findings;
+}
+
 export function buildCheckReport(input: CheckInput): CheckReport {
   const auditList = input.audit && input.audit !== 'unavailable' ? input.audit.findings : [];
   const sameStart = fromOverlaps(input.overlaps ?? [], input.flow.slug);
@@ -496,6 +527,7 @@ export function buildCheckReport(input: CheckInput): CheckReport {
     ...controlFindings(input.flow),
     ...pending,
     ...local,
+    ...migrationPlaceholderFindings(input.flow, local),
     ...rawSecretFindings(input.rawSecretPaths ?? []),
     ...flowWarnings,
     ...(state === 'ready' ? declinedPaths(input.flow) : []),

@@ -11,6 +11,7 @@ import { isPausedFlowStatus } from '../lib/automations';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import { diffStudioFlowVersions } from '../lib/version-diff';
+import { findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { mutateServerThenReload } from '../lib/test-path';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
@@ -135,11 +136,20 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     }
   }
 
-  async function rollback({ id, version }: StudioFlowVersion, confirm: HTMLButtonElement) {
+  async function rollback({ id, version, definition }: StudioFlowVersion, confirm: HTMLButtonElement) {
     if (!editable || !canPublish || busy) return;
     setNotice('');
     setError('');
     if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before rolling back.'); return; }
+    const placeholders = findMigrationPlaceholderNodes(definition);
+    if (placeholders.length > 0) {
+      setError(
+        placeholders.length === 1
+          ? `Cannot publish version ${version}: replace or remove the unresolved migration placeholder "${placeholders[0]!.title}" first.`
+          : `Cannot publish version ${version}: replace or remove ${placeholders.length} unresolved migration placeholders first.`,
+      );
+      return;
+    }
     const request = { startRev: getFlowRevision?.(), generation: generation.current };
     await withVersionLock(async () => {
       try {

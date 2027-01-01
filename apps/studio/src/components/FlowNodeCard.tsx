@@ -36,6 +36,7 @@ import {
 import { appName } from '../lib/app-names';
 import { startsWhen } from '../lib/automations';
 import { STEP_ICON_SIZE } from '../lib/graph';
+import { isMigrationPlaceholderNode } from '../lib/migration-placeholders';
 import { formatDiffKindLabel, type RunStepDiffKind } from '../lib/run-diff';
 import type { NodePathState } from '../lib/test-path';
 import { StepWordLines } from './StepWords';
@@ -248,6 +249,9 @@ export function classifyFlowStep(
   if (nodeType === 'stop_and_error') {
     return { shape: 'end', subtitle: '', isExitEnd: true };
   }
+  if (isMigrationPlaceholderNode(def)) {
+    return { shape: 'action', subtitle: 'Migration placeholder' };
+  }
   if (nodeType === 'noop' && isTerminal) {
     return { shape: 'end', subtitle: '', isExitEnd: false };
   }
@@ -454,6 +458,7 @@ function buildFallbackTitle(kind: string, def: Record<string, unknown>, visual: 
     return field ? `Route by ${field.replace(/ cents$/, '').toLowerCase()}` : 'Choose a path';
   }
   if (RULE_TITLES[nodeType]) return RULE_TITLES[nodeType]!;
+  if (isMigrationPlaceholderNode(def)) return 'Migration placeholder';
   if (visual.shape === 'end') return visual.isExitEnd ? 'Exit' : 'Done';
   const toolName = typeof def.tool === 'string' ? def.tool : typeof def.flowSlug === 'string' ? def.flowSlug : '';
   if (toolName) {

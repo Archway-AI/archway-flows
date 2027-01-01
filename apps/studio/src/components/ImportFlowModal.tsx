@@ -414,13 +414,13 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
       </span>
       <p>
         {count === 1
-          ? '1 step could not be brought over and was left empty. Replace it before publishing.'
-          : `${count} steps could not be brought over and were left empty. Replace them before publishing.`}
+          ? '1 unresolved migration placeholder blocks publishing until you replace or remove it.'
+          : `${count} unresolved migration placeholders block publishing until you replace or remove them.`}
       </p>
       <ul className="studio-issue-list">
         {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
           <li key={warning.nodeId}>
-            <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step needs a replacement before publishing.')}
+            <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step blocks publishing until you replace or remove it.')}
           </li>
         ))}
       </ul>
@@ -704,8 +704,18 @@ export function ImportFlowModal({
   );
 
   const showsSteps = preview?.kind === 'flow' && preview.ok && preview.graph && !preview.graph.truncated;
+  const allPlaceholdersInTable = Boolean(
+    showsSteps &&
+      preview.placeholderWarnings.every(warning =>
+        preview.graph!.nodes.some(node => node.id === warning.nodeId && node.role === 'placeholder'),
+      ),
+  );
   const notices = importNotices(preview?.warnings ?? [], {
-    replacements: Boolean(showsSteps && preview.fallbackNodes > 0),
+    replacements: Boolean(
+      preview?.kind === 'flow' &&
+        allPlaceholdersInTable &&
+        (preview.placeholderWarnings.length > 0 || preview.fallbackNodes > 0),
+    ),
     accounts: Boolean(showsSteps && preview.credentialMappings.length && accountState.triggerSignInExcluded && accountState.rows.length),
   });
   const reach = useMemo(
@@ -1158,15 +1168,24 @@ export function ImportFlowModal({
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
-                          node.role === 'placeholder' ? <Badge tone="idle">Not translated</Badge>
+                          node.role === 'placeholder' ? <Badge tone="warn">Blocks publishing</Badge>
                             : accountState.rows.some(row => (!row.chosen || row.needsSignIn) && row.need.steps.some(step => step.nodeId === node.id))
                               ? <Badge tone="warn">Needs an account</Badge> : <Badge tone="ok">Brought in</Badge> },
                       ]} />
                     {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
-                    {preview.fallbackNodes > 0 && <p className="studio-muted import-placeholder-note">
-                      {preview.fallbackNodes === 1 ? 'One step stays as a placeholder. Replace it or remove it before publishing.' :
-                        'Some steps stay as placeholders. Replace or remove them before publishing.'}
-                    </p>}
+                    {preview.placeholderWarnings.length > 0 ? (
+                      <p className="studio-muted import-placeholder-note" role="status">
+                        {preview.placeholderWarnings.length === 1
+                          ? '1 step stays as an unresolved migration placeholder. Publishing is blocked until you replace or remove it.'
+                          : `${preview.placeholderWarnings.length} steps stay as unresolved migration placeholders. Publishing is blocked until you replace or remove them.`}
+                      </p>
+                    ) : preview.fallbackNodes > 0 ? (
+                      <p className="studio-muted import-placeholder-note">
+                        {preview.fallbackNodes === 1
+                          ? 'One step stays as a placeholder. Replace it or remove it before publishing.'
+                          : 'Some steps stay as placeholders. Replace or remove them before publishing.'}
+                      </p>
+                    ) : null}
                   </div>
                 )}
 
@@ -1202,7 +1221,7 @@ export function ImportFlowModal({
                   <LiquidTranslationTable rows={preview.liquidTranslations} />
                 )}
 
-                {preview.kind === 'flow' && !showsSteps && preview.placeholderWarnings.length > 0 && (
+                {preview.kind === 'flow' && !allPlaceholdersInTable && preview.placeholderWarnings.length > 0 && (
                   <PlaceholderStepList warnings={preview.placeholderWarnings} />
                 )}
 
