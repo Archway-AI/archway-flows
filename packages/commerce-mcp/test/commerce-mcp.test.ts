@@ -167,7 +167,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
 test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify API and satisfy outputSchema', async (t) => {
   const shopifyStub = await startStubHttpServer(req => {
     assert.equal(req.method, 'POST');
-    assert.equal(req.url, '/admin/api/2025-10/graphql.json');
+    assert.equal(req.url, '/admin/api/2026-10/graphql.json');
     assert.equal(req.headers['x-shopify-access-token'], 'shpat_stub_token');
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
     const q = body.query;

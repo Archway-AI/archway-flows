@@ -12,7 +12,7 @@ const DEFAULT_PORT = 4105;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES = 1024 * 1024;
-const DEFAULT_SHOPIFY_API_VERSION = '2025-10';
+const DEFAULT_SHOPIFY_API_VERSION = '2026-10';
 const DEFAULT_KLAVIYO_REVISION = '2024-10-15';
 
 function nonEmpty(value: string | undefined): string | undefined {
