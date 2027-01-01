@@ -1304,6 +1304,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_agent_executor_refuses_redirect_to_metadata_endpoint() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        async fn spawn_redirect_server(
+            status_line: &'static str,
+            location: String,
+        ) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let contacted = Arc::new(AtomicBool::new(false));
+            let contacted_flag = contacted.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    contacted_flag.store(true, Ordering::SeqCst);
+                    read_http_request(&mut stream).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (base, contacted, handle)
+        }
+
+        let make_request = || -> AgentRunRequest {
+            serde_json::from_value(json!({
+                "orgId": "org",
+                "connectProfileSlug": "primary",
+                "instructions": "test redirect",
+                "allowedTools": ["read"],
+                "maxSteps": 1,
+                "timeoutMs": 5_000,
+                "outputSchema": {"type": "object"}
+            }))
+            .unwrap()
+        };
+
+        // 1. 302 redirect targeting cloud metadata IP is never followed.
+        let (meta_base, meta_redirect_hit, meta_server) = spawn_redirect_server(
+            "302 Found",
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+        )
+        .await;
+        let meta_agent =
+            HttpAgentExecutor::new_with_private_http(&meta_base, "test", true).unwrap();
+        let err = meta_agent.run(make_request()).await.err().unwrap();
+        assert_eq!(err, AgentExecError::Rejected);
+        assert!(!err.is_retryable());
+        assert!(meta_redirect_hit.load(Ordering::SeqCst));
+        meta_server.abort();
+
+        // 2. 302 and 307 redirects targeting a live local listener never contact the target.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_contacted = Arc::new(AtomicBool::new(false));
+        let target_flag = target_contacted.clone();
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_flag.store(true, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"ok\":true,\"output\":{}}",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let target_url = format!("http://{target_addr}/latest/meta-data/");
+        for status_line in ["302 Found", "307 Temporary Redirect"] {
+            let (redirect_base, redirect_hit, redirect_server) =
+                spawn_redirect_server(status_line, target_url.clone()).await;
+            let agent =
+                HttpAgentExecutor::new_with_private_http(&redirect_base, "test", true).unwrap();
+            let err = agent.run(make_request()).await.err().unwrap();
+            assert_eq!(err, AgentExecError::Rejected, "{status_line}");
+            assert!(!err.is_retryable(), "{status_line}");
+            assert!(redirect_hit.load(Ordering::SeqCst), "{status_line}");
+            redirect_server.abort();
+        }
+
+        tokio::task::yield_now().await;
+        assert!(
+            !target_contacted.load(Ordering::SeqCst),
+            "redirect target listener must never be contacted"
+        );
+        target_server.abort();
+    }
+
+    #[tokio::test]
     async fn http_agent_bounds_chunked_json_and_clamps_the_signed_request() {
         use axum::{Json, Router, body::Body, routing::post};
         use std::convert::Infallible;

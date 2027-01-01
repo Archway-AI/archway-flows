@@ -129,7 +129,7 @@
           "binary_checksum": "",
           "deployment": null,
           "deployment_version": null,
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "metering_metadata": {},
           "scheduled_event_id": 2,
           "sdk_metadata": {

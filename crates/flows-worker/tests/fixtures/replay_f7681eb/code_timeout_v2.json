@@ -129,7 +129,7 @@
           "binary_checksum": "",
           "deployment": null,
           "deployment_version": null,
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "metering_metadata": {},
           "scheduled_event_id": 2,
           "sdk_metadata": {
@@ -764,7 +764,7 @@
         "ActivityTaskStartedEventAttributes": {
           "attempt": 1,
           "build_id_redirect_counter": 0,
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "last_failure": null,
           "request_id": "3b117bf6-b167-4fb6-9a1a-8823ebc1ac5a",
           "scheduled_event_id": 20,
@@ -787,7 +787,7 @@
     {
       "attributes": {
         "ActivityTaskCompletedEventAttributes": {
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "result": {
             "payloads": [
               {
@@ -821,7 +821,7 @@
           "start_to_close_timeout": "10.000000000s",
           "task_queue": {
             "kind": 2,
-            "name": "84986@mac-mini.local-e065df38c04a4e939cdb3d045bac6eb0",
+            "name": "flows-worker@replay-fixture-e065df38c04a4e939cdb3d045bac6eb0",
             "normal_name": "wave-1-1"
           }
         }
@@ -842,7 +842,7 @@
         "WorkflowTaskStartedEventAttributes": {
           "build_id_redirect_counter": 0,
           "history_size_bytes": 6856,
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "request_id": "13ae718d-d686-47b7-8ed7-37a3dd2ac677",
           "scheduled_event_id": 23,
           "session_info": null,
@@ -871,7 +871,7 @@
           "binary_checksum": "",
           "deployment": null,
           "deployment_version": null,
-          "identity": "84986@mac-mini.local",
+          "identity": "flows-worker@replay-fixture",
           "metering_metadata": {},
           "scheduled_event_id": 23,
           "sdk_metadata": {},
