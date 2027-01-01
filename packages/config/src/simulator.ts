@@ -1287,6 +1287,36 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         },
       };
     };
+    const synthesizeSchemaPreview = (schema: unknown, depth = 0): unknown => {
+      if (depth > 8 || !isRecord(schema)) return '[dry-run]';
+      if (Object.hasOwn(schema, 'const')) return schema.const;
+      if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
+      const rawType = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+      switch (rawType) {
+        case 'object': {
+          const out: RecordValue = {};
+          const props = isRecord(schema.properties) ? schema.properties : {};
+          for (const [propKey, propSchema] of Object.entries(props)) {
+            if (forbidden.has(propKey)) continue;
+            out[propKey] = synthesizeSchemaPreview(propSchema, depth + 1);
+          }
+          return out;
+        }
+        case 'array':
+          return [];
+        case 'string':
+          return '[dry-run]';
+        case 'integer':
+        case 'number':
+          return typeof schema.minimum === 'number' && Number.isFinite(schema.minimum) ? schema.minimum : 0;
+        case 'boolean':
+          return false;
+        case 'null':
+          return null;
+        default:
+          return '[dry-run]';
+      }
+    };
     const executeSingleNode = async (
       node: Node,
       localNodes: Map<string, Node>,
@@ -1298,6 +1328,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
       const fileTransform = node.type === 'file_transform';
+      const llmNode = node.type === 'llm';
       const declaredRunMode = resolveRunMode(node as { runMode?: NodeRunMode });
       const runMode: NodeRunMode = declaredRunMode === 'draft' && (node.type === 'branch' || node.type === 'switch') ? 'live' : declaredRunMode;
       if (runMode !== 'live') {
@@ -1314,7 +1345,52 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         return { port: 'out', output, usedPin: hasPin, skippedWrite, paused: runMode === 'manual' };
       }
-      if (fileTransform) {
+      if (llmNode) {
+        skippedWrite = false;
+        if (!hasPin) {
+          const llmBudget = createStepBudget(node.id);
+          const llmObj = isRecord(node.llm) ? node.llm : null;
+          const provider = typeof (llmObj?.provider ?? node.provider) === 'string'
+            ? String(llmObj?.provider ?? node.provider)
+            : 'openai';
+          const model = typeof (llmObj?.model ?? node.model) === 'string'
+            ? String(llmObj?.model ?? node.model)
+            : 'unknown';
+          const resolvedInstructions = resolveVal(node.instructions, context, llmBudget);
+          if (strictKernelExpr && (typeof resolvedInstructions !== 'string' || !resolvedInstructions.trim())) {
+            throw new Error('INVALID_ARGS');
+          }
+          const instructionsText = typeof resolvedInstructions === 'string'
+            ? resolvedInstructions
+            : canonicalizeJson(resolvedInstructions ?? '');
+          const rawSystem = llmObj?.systemPrompt ?? llmObj?.system ?? node.systemPrompt ?? node.system;
+          const resolvedSystem = rawSystem !== undefined ? resolveVal(rawSystem, context, llmBudget) : undefined;
+          if (strictKernelExpr && resolvedSystem !== undefined && typeof resolvedSystem !== 'string') {
+            throw new Error('INVALID_ARGS');
+          }
+          const resolvedInput = node.input !== undefined ? resolveVal(node.input, context, llmBudget) : undefined;
+          const schema = node.outputSchema ?? llmObj?.responseSchema;
+          const snippet = instructionsText.replace(/\s+/g, ' ').trim().slice(0, 120);
+          const previewText = `[dry-run llm preview] ${provider}/${model}: ${snippet}`;
+          const previewOutput = schema !== undefined ? synthesizeSchemaPreview(schema) : previewText;
+          syntheticDryRunStepIds.add(node.id);
+          output = {
+            dryRun: true,
+            simulated: true,
+            nodeId: node.id,
+            provider,
+            model,
+            instructions: instructionsText,
+            ...(resolvedSystem !== undefined ? { system: resolvedSystem } : {}),
+            ...(node.input !== undefined ? { input: resolvedInput } : {}),
+            text: previewText,
+            output: previewOutput,
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          };
+        } else {
+          syntheticDryRunStepIds.delete(node.id);
+        }
+      } else if (fileTransform) {
         const operation = node.operation as FileTransformOperation;
         skippedWrite = isBlobPutSpec(node);
         if (skippedWrite) validateExternalIdempotency(node);

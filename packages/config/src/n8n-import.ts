@@ -3,11 +3,18 @@ import { canonicalizeJson } from './canonical-json.js';
 import { isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import {
   isValidFiveFieldCron,
+  LLM_NODE_LIMITS,
   validateFlowDefinition,
   type FlowValidationFinding,
   type FlowValidationResult,
   type ToolSchemaPinDescriptor,
 } from './validator.js';
+import {
+  isPublicHttpsUrl,
+  isValidLlmModelName,
+  LLM_MAX_TOKENS,
+  type LlmProviderKind,
+} from './wave4-contracts.js';
 import type { WebhookProviderId } from './webhook-providers.js';
 
 type RecordValue = Record<string, unknown>;
@@ -353,8 +360,36 @@ function classifyItemListsOperation(params: RecordValue): string {
   }
 }
 
+type SingleShotLlmKind = 'openai' | 'anthropic' | 'gemini' | 'chainllm';
+
+function classifySingleShotLlmKind(lower: string, params: RecordValue): SingleShotLlmKind | null {
+  if (lower === '@n8n/n8n-nodes-langchain.chainllm') return 'chainllm';
+  const resource = typeof params.resource === 'string' ? params.resource.trim().toLowerCase() : '';
+  const operation = typeof params.operation === 'string' ? params.operation.trim().toLowerCase() : '';
+  if (lower === 'n8n-nodes-base.openai' || lower === '@n8n/n8n-nodes-langchain.openai') {
+    const okResource = resource === '' || resource === 'text' || resource === 'chat' || resource === 'message' || resource === 'response';
+    const okOperation = operation === '' || operation === 'message' || operation === 'complete' || operation === 'chat' || operation === 'response' || operation === 'create';
+    return okResource && okOperation ? 'openai' : null;
+  }
+  if (lower === 'n8n-nodes-base.anthropic' || lower === '@n8n/n8n-nodes-langchain.anthropic') {
+    const okResource = resource === '' || resource === 'text' || resource === 'message';
+    const okOperation = operation === '' || operation === 'message' || operation === 'complete' || operation === 'create';
+    return okResource && okOperation ? 'anthropic' : null;
+  }
+  if (lower === '@n8n/n8n-nodes-langchain.googlegemini') {
+    const okResource = resource === '' || resource === 'text' || resource === 'message';
+    const okOperation = operation === '' || operation === 'message' || operation === 'complete' || operation === 'create';
+    return okResource && okOperation ? 'gemini' : null;
+  }
+  return null;
+}
+
 function classifyActionNodeType(rawType: string, params?: RecordValue): string {
-  switch (rawType.toLowerCase()) {
+  const lower = rawType.toLowerCase();
+  if (classifySingleShotLlmKind(lower, params ?? {}) !== null) {
+    return 'llm';
+  }
+  switch (lower) {
     case 'n8n-nodes-base.if':
       return 'branch';
     case 'n8n-nodes-base.switch':
@@ -1041,6 +1076,7 @@ const CREDENTIAL_SERVICES: ReadonlyArray<readonly [typePrefix: string, profile: 
   ['postgres', 'postgres', 'connection_url'],
   ['openai', 'openai', 'api_key'],
   ['anthropic', 'anthropic', 'api_key'],
+  ['openrouter', 'openrouter', 'api_key'],
 ];
 const HTTP_CREDENTIAL_KEYS: Readonly<Record<string, string>> = {
   httpBearerAuth: 'http_bearer',
@@ -3175,7 +3211,10 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       mappedType = waitPlan.kind;
     }
     nodeTypeById.set(id, mappedType);
-    if (lower === '@n8n/n8n-nodes-langchain.agent' && planAgentOutputSchema(aiSubNodesByAgent.get(node.name)?.parsers ?? []).schema) {
+    if (
+      (lower === '@n8n/n8n-nodes-langchain.agent' || lower === '@n8n/n8n-nodes-langchain.chainllm') &&
+      planAgentOutputSchema(aiSubNodesByAgent.get(node.name)?.parsers ?? []).schema
+    ) {
       structuredAgentIds.add(id);
     }
     if (lower === 'n8n-nodes-base.httprequest' && mappedType === 'http_request' && isFullResponseHttp(node.parameters)) fullResponseHttpIds.add(id);
@@ -6329,6 +6368,383 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           message: `LangChain Agent "${rawNode.name}" imported with a bounded default outputSchema; configure it in Studio.`,
         });
       }
+    } else if (classifySingleShotLlmKind(lower, params) !== null) {
+      mappedNodes += 1;
+      const llmKind = classifySingleShotLlmKind(lower, params)!;
+      const sub = aiSubNodesByAgent.get(rawNode.name) ?? { tools: [], parsers: [], models: [] };
+      const nodeOptions = isRecord(params.options) ? params.options : {};
+
+      const normalizeModelString = (raw: unknown, prov: LlmProviderKind): string | null => {
+        const unwrapped = unwrapResourceLocator(raw);
+        if (typeof unwrapped !== 'string') return null;
+        const trimmed = unwrapped.trim();
+        if (!trimmed) return null;
+        if (prov === 'gemini' && trimmed.startsWith('models/')) return trimmed.slice('models/'.length);
+        return trimmed;
+      };
+
+      const readMaxTokens = (opts: RecordValue, container: RecordValue): number | null =>
+        boundedNumber(
+          opts.maxTokens ?? opts.maxTokensToSample ?? opts.max_tokens ?? opts.maxCompletionTokens ?? opts.maxOutputTokens ?? container.maxTokens,
+          1,
+          LLM_MAX_TOKENS,
+        );
+      const readTemperature = (opts: RecordValue, container: RecordValue): number | null =>
+        boundedNumber(opts.temperature ?? container.temperature, 0, 2);
+
+      let provider: LlmProviderKind = llmKind === 'anthropic' ? 'anthropic' : llmKind === 'gemini' ? 'gemini' : 'openai';
+      let defaultModel = provider === 'anthropic' ? 'claude-sonnet-4-20250514' : provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini';
+      let rawModel: unknown = params.modelId ?? params.model ?? params.modelName ?? nodeOptions.model;
+      let endpointUrl: string | undefined;
+      let temperature = readTemperature(nodeOptions, params);
+      let maxTokens = readMaxTokens(nodeOptions, params);
+      let defaultedModel = false;
+      let invalidEndpointUrl: string | null = null;
+      let secretInLlmConfig = false;
+
+      if (llmKind === 'chainllm') {
+        const modelNode = sub.models[0];
+        if (!modelNode) {
+          defaultedModel = true;
+          rawModel = undefined;
+        } else {
+          const mLower = modelNode.type.toLowerCase();
+          const mParams = modelNode.parameters;
+          const mOpts = isRecord(mParams.options) ? mParams.options : {};
+          if (mLower === '@n8n/n8n-nodes-langchain.lmchatopenai' || mLower === '@n8n/n8n-nodes-langchain.lmopenai') {
+            provider = 'openai';
+            defaultModel = 'gpt-4o-mini';
+            rawModel = mParams.model ?? mParams.modelId ?? mOpts.model;
+            const rawBase = typeof mOpts.baseURL === 'string' && mOpts.baseURL.trim()
+              ? mOpts.baseURL.trim()
+              : typeof mOpts.baseUrl === 'string' && mOpts.baseUrl.trim()
+                ? mOpts.baseUrl.trim()
+                : '';
+            if (rawBase) {
+              if (contentHoldsRawSecret(rawBase)) {
+                secretInLlmConfig = true;
+              } else {
+                let isOpenAiHost = false;
+                try {
+                  isOpenAiHost = new URL(rawBase).hostname.toLowerCase() === 'api.openai.com';
+                } catch {
+                  isOpenAiHost = false;
+                }
+                if (!isOpenAiHost) {
+                  if (isPublicHttpsUrl(rawBase)) {
+                    provider = 'gateway';
+                    endpointUrl = rawBase;
+                  } else {
+                    invalidEndpointUrl = safeLabel(rawBase);
+                  }
+                }
+              }
+            }
+          } else if (mLower === '@n8n/n8n-nodes-langchain.lmchatanthropic' || mLower === '@n8n/n8n-nodes-langchain.lmanthropic') {
+            provider = 'anthropic';
+            defaultModel = 'claude-sonnet-4-20250514';
+            rawModel = mParams.model ?? mParams.modelId ?? mOpts.model;
+          } else if (
+            mLower === '@n8n/n8n-nodes-langchain.lmchatgooglegemini' ||
+            mLower === '@n8n/n8n-nodes-langchain.lmchatgooglevertex' ||
+            mLower === '@n8n/n8n-nodes-langchain.lmchatgooglepalm'
+          ) {
+            provider = 'gemini';
+            defaultModel = 'gemini-2.5-flash';
+            rawModel = mParams.modelName ?? mParams.model ?? mParams.modelId ?? mOpts.model;
+          } else if (mLower === '@n8n/n8n-nodes-langchain.lmchatopenrouter') {
+            provider = 'openrouter';
+            defaultModel = 'openai/gpt-4o-mini';
+            rawModel = mParams.model ?? mParams.modelId ?? mOpts.model;
+          } else {
+            defaultedModel = true;
+            rawModel = mParams.model ?? mParams.modelId ?? mParams.modelName ?? mOpts.model;
+          }
+          temperature = readTemperature(mOpts, mParams) ?? temperature;
+          maxTokens = readMaxTokens(mOpts, mParams) ?? maxTokens;
+        }
+      }
+
+      const candidateModel = normalizeModelString(rawModel, provider);
+      if (candidateModel !== null && contentHoldsRawSecret(candidateModel)) {
+        secretInLlmConfig = true;
+      }
+      if (secretInLlmConfig) {
+        strippedCredentials += 1;
+        pushImportError(
+          'N8N_LLM_SECRET_IN_CONFIG',
+          `$.nodes.${nodeId}`,
+          `LLM node "${rawNode.name}" contains a raw credential in its model or base URL configuration; it was replaced with a noop placeholder and disconnected. Store credentials in Archway Connect.`,
+          rawNode.name,
+          nodeId,
+        );
+        mappedNodes -= 1;
+        fallbackNodes += 1;
+        severedNodeIds.add(nodeId);
+        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        continue;
+      }
+      if (invalidEndpointUrl !== null) {
+        pushImportError(
+          'N8N_LLM_ENDPOINT_UNSUPPORTED',
+          `$.nodes.${nodeId}.endpointUrl`,
+          `LLM node "${rawNode.name}" specifies a non-public or non-HTTPS base URL ("${invalidEndpointUrl}"); configure a public HTTPS gateway endpointUrl in Studio.`,
+          rawNode.name,
+          nodeId,
+        );
+        mappedNodes -= 1;
+        fallbackNodes += 1;
+        severedNodeIds.add(nodeId);
+        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        continue;
+      }
+      let model = defaultModel;
+      if (candidateModel !== null) {
+        if (isValidLlmModelName(candidateModel)) {
+          model = candidateModel;
+        } else {
+          warnings.push({
+            nodeName: rawNode.name,
+            nodeId,
+            code: 'N8N_LLM_MODEL_REVIEW',
+            message: `LLM node "${rawNode.name}" model "${safeLabel(candidateModel)}" is dynamic or unsupported; defaulted to "${defaultModel}" — configure the model in Studio.`,
+          });
+        }
+      } else if (defaultedModel) {
+        warnings.push({
+          nodeName: rawNode.name,
+          nodeId,
+          code: 'N8N_LLM_MODEL_REVIEW',
+          message: `LLM node "${rawNode.name}" had no recognized language model sub-node; defaulted to ${provider}/${defaultModel} — verify provider and model in Studio.`,
+        });
+      }
+
+      const systemParts: string[] = [];
+      const userParts: string[] = [];
+      const pushIfText = (bucket: string[], raw: unknown, prefix = ''): void => {
+        if (typeof raw !== 'string') return;
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+        bucket.push(prefix && !trimmed.startsWith('=') ? `${prefix}${trimmed}` : trimmed);
+      };
+
+      pushIfText(systemParts, nodeOptions.system ?? nodeOptions.systemMessage ?? params.system ?? params.systemMessage);
+
+      const collectMessageEntries = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const entry of list) {
+          if (!isRecord(entry)) continue;
+          const rawRole = typeof entry.role === 'string'
+            ? entry.role.toLowerCase()
+            : typeof entry.type === 'string'
+              ? entry.type.toLowerCase()
+              : 'user';
+          const content = entry.content ?? entry.message ?? entry.text;
+          if (rawRole === 'system' || rawRole.includes('system')) {
+            pushIfText(systemParts, content);
+          } else if (rawRole === 'assistant' || rawRole.includes('ai')) {
+            pushIfText(userParts, content, 'Assistant: ');
+          } else {
+            pushIfText(userParts, content);
+          }
+        }
+      };
+
+      if (isRecord(params.messages)) {
+        collectMessageEntries(params.messages.values);
+        collectMessageEntries(params.messages.messageValues);
+      }
+      if (isRecord(params.prompt)) {
+        collectMessageEntries(params.prompt.messages);
+      } else {
+        pushIfText(userParts, params.prompt);
+      }
+      if (isRecord(params.responses)) {
+        collectMessageEntries(params.responses.values);
+      }
+      pushIfText(userParts, params.text);
+      pushIfText(userParts, params.input);
+
+      const compileLlmTextParts = (
+        parts: readonly string[],
+        maxChars: number,
+      ):
+        | { readonly ok: true; readonly value: string | RecordValue }
+        | { readonly ok: false; readonly reason: 'secret' | 'too_long' | 'unsupported' } => {
+        for (const part of parts) {
+          if (!part.startsWith('=') && contentHoldsRawSecret(part)) {
+            return { ok: false, reason: 'secret' };
+          }
+        }
+        if (parts.every(part => !part.startsWith('='))) {
+          const joined = parts.join('\n\n');
+          if (contentHoldsRawSecret(joined)) return { ok: false, reason: 'secret' };
+          if ([...joined].length > maxChars) return { ok: false, reason: 'too_long' };
+          return { ok: true, value: joined };
+        }
+        const segments: Array<{ readonly kind: 'expr'; readonly expr: string } | { readonly kind: 'lit'; readonly lit: string }> = [];
+        for (const part of parts) {
+          if (part.startsWith('=')) {
+            const translated = translateExpressionValue(part, nodeId);
+            if (valueHoldsRawSecret(translated)) return { ok: false, reason: 'secret' };
+            if (isRecord(translated) && typeof translated.$expr === 'string') {
+              segments.push({ kind: 'expr', expr: translated.$expr });
+            } else {
+              return { ok: false, reason: 'unsupported' };
+            }
+          } else {
+            segments.push({ kind: 'lit', lit: part });
+          }
+        }
+        if (segments.length === 1) {
+          const only = segments[0]!;
+          if (only.kind === 'expr') return { ok: true, value: { $expr: only.expr } };
+          if ([...only.lit].length > maxChars) return { ok: false, reason: 'too_long' };
+          return { ok: true, value: only.lit };
+        }
+        const concatArgs: string[] = [];
+        for (let idx = 0; idx < segments.length; idx++) {
+          if (idx > 0) concatArgs.push(kernelStringLiteral('\n\n'));
+          const seg = segments[idx]!;
+          concatArgs.push(seg.kind === 'expr' ? seg.expr : kernelStringLiteral(seg.lit));
+        }
+        const combinedExpr = `concat(${concatArgs.join(', ')})`;
+        try {
+          parseKernelExpr(combinedExpr);
+        } catch {
+          return { ok: false, reason: 'unsupported' };
+        }
+        return { ok: true, value: { $expr: combinedExpr } };
+      };
+
+      let systemValue: string | RecordValue | undefined;
+      if (systemParts.length > 0) {
+        const compiledSystem = compileLlmTextParts(systemParts, LLM_NODE_LIMITS.maxSystemChars);
+        if (!compiledSystem.ok) {
+          if (compiledSystem.reason === 'secret') {
+            strippedCredentials += 1;
+            pushImportError(
+              'N8N_LLM_SECRET_IN_INSTRUCTIONS',
+              `$.nodes.${nodeId}.system`,
+              `LLM node "${rawNode.name}" system prompt contains a raw credential; it was replaced with a noop placeholder and disconnected. Remove the secret and store it in Archway Connect.`,
+              rawNode.name,
+              nodeId,
+            );
+          } else if (compiledSystem.reason === 'too_long') {
+            pushImportError(
+              'N8N_LLM_INSTRUCTIONS_TOO_LONG',
+              `$.nodes.${nodeId}.system`,
+              `LLM node "${rawNode.name}" system prompt exceeds ${LLM_NODE_LIMITS.maxSystemChars} characters; it was replaced with a noop placeholder and disconnected.`,
+              rawNode.name,
+              nodeId,
+            );
+          } else {
+            pushImportError(
+              'N8N_LLM_PROMPT_UNSUPPORTED',
+              `$.nodes.${nodeId}.system`,
+              `LLM node "${rawNode.name}" uses a dynamic system prompt that could not be translated; it was replaced with a noop placeholder and disconnected.`,
+              rawNode.name,
+              nodeId,
+            );
+          }
+          mappedNodes -= 1;
+          fallbackNodes += 1;
+          severedNodeIds.add(nodeId);
+          convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+          continue;
+        }
+        systemValue = compiledSystem.value;
+      }
+
+      let instructionsValue: string | RecordValue;
+      let dynamicInput: RecordValue | undefined;
+      if (userParts.length > 0) {
+        const compiledPrompt = compileLlmTextParts(userParts, LLM_NODE_LIMITS.maxInstructionChars);
+        if (!compiledPrompt.ok) {
+          if (compiledPrompt.reason === 'secret') {
+            strippedCredentials += 1;
+            pushImportError(
+              'N8N_LLM_SECRET_IN_INSTRUCTIONS',
+              `$.nodes.${nodeId}.instructions`,
+              `LLM node "${rawNode.name}" prompt contains a raw credential; it was replaced with a noop placeholder and disconnected. Remove the secret and store it in Archway Connect.`,
+              rawNode.name,
+              nodeId,
+            );
+          } else if (compiledPrompt.reason === 'too_long') {
+            pushImportError(
+              'N8N_LLM_INSTRUCTIONS_TOO_LONG',
+              `$.nodes.${nodeId}.instructions`,
+              `LLM node "${rawNode.name}" prompt exceeds ${LLM_NODE_LIMITS.maxInstructionChars} characters; it was replaced with a noop placeholder and disconnected.`,
+              rawNode.name,
+              nodeId,
+            );
+          } else {
+            pushImportError(
+              'N8N_LLM_PROMPT_UNSUPPORTED',
+              `$.nodes.${nodeId}.instructions`,
+              `LLM node "${rawNode.name}" prompt expression could not be translated; it was replaced with a noop placeholder and disconnected.`,
+              rawNode.name,
+              nodeId,
+            );
+          }
+          mappedNodes -= 1;
+          fallbackNodes += 1;
+          severedNodeIds.add(nodeId);
+          convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+          continue;
+        }
+        instructionsValue = compiledPrompt.value;
+      } else {
+        const sourceId = resolveDataSourceId((incomingFrom.get(nodeId) ?? [])[0]);
+        const autoPath = trigger.type === 'chat' && sourceId === triggerId ? 'chatInput' : '';
+        const autoExpr = resolveSourceExpr(sourceId, autoPath, undefined, nodeId);
+        if (autoExpr !== null) {
+          dynamicInput = { $expr: autoExpr };
+        }
+        instructionsValue = 'Respond to the provided input.';
+      }
+
+      const schemaPlan = llmKind === 'chainllm' ? planAgentOutputSchema(sub.parsers) : { schema: null, unsupported: false };
+      const parsedSchema = schemaPlan.schema;
+      if (schemaPlan.unsupported) {
+        pushImportError(
+          'N8N_LLM_OUTPUT_SCHEMA_UNSUPPORTED',
+          `$.nodes.${nodeId}.outputSchema`,
+          `LLM node "${rawNode.name}" output parser schema is not valid JSON or uses unsupported keywords; rewrite it with plain types, properties and required.`,
+          rawNode.name,
+          nodeId,
+        );
+      }
+      if (schemaPlan.invalid === true || schemaPlan.patternUnsafe === true || schemaPlan.keyUnsupported === true || schemaPlan.tooLarge === true) {
+        pushImportError(
+          'N8N_LLM_OUTPUT_SCHEMA_UNSUPPORTED',
+          `$.nodes.${nodeId}.outputSchema`,
+          `LLM node "${rawNode.name}" output parser schema is incompatible with Archway Flows schema constraints; it was replaced with a noop placeholder and disconnected.`,
+          rawNode.name,
+          nodeId,
+        );
+        mappedNodes -= 1;
+        fallbackNodes += 1;
+        severedNodeIds.add(nodeId);
+        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        continue;
+      }
+
+      converted = {
+        id: nodeId,
+        type: 'llm',
+        title: rawNode.name,
+        provider,
+        model,
+        ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+        instructions: instructionsValue,
+        ...(systemValue !== undefined ? { system: systemValue } : {}),
+        ...(dynamicInput !== undefined ? { input: dynamicInput } : {}),
+        ...(temperature === null ? {} : { temperature }),
+        ...(maxTokens === null ? {} : { maxTokens: Math.floor(maxTokens) }),
+        ...(parsedSchema ? { outputSchema: parsedSchema } : {}),
+        sideEffects: 'none',
+      };
     } else {
       const saasSpec = resolveSaasSpec(lower, params);
       const descriptor = saasSpec ? resolveToolDescriptor(options.toolDescriptors, saasSpec.tool) : undefined;

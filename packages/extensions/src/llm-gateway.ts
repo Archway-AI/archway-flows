@@ -762,6 +762,7 @@ const NODE_SHAPES: Readonly<Record<string, string>> = {
   stop_and_error: '{message} fails the run, so use it only on a branch for bad data; no ports',
   respond_to_webhook: '{status,body} port out',
   code: '{language:"javascript",sideEffects:"none",code,input} port out',
+  llm: '{provider,model,instructions,system?,input?,outputSchema?,maxTokens?,temperature?,sideEffects:"none"} single-shot LLM call without tools; port out',
 };
 
 const COPILOT_NODE_TYPES = [...COPILOT_CATALOG_NODE_TYPES, 'approval', ...COPILOT_PURE_NODE_TYPES];

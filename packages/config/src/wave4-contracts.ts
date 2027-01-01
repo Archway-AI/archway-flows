@@ -249,11 +249,11 @@ function httpsUrl(value: unknown): boolean {
   return question === -1 || queryValid(tail.slice(question + 1));
 }
 
-function modelName(value: unknown): boolean {
+export function isValidLlmModelName(value: unknown): value is string {
   return typeof value === 'string' && MODEL_NAME.test(value) && scanRawSecrets(value).length === 0;
 }
 
-function connectCredentialRef(value: unknown, connectProfileSlug: string): boolean {
+export function isValidConnectCredentialRef(value: unknown, connectProfileSlug: string): boolean {
   if (typeof value !== 'string' || !value.startsWith('connect:')) return false;
   const rest = value.slice('connect:'.length);
   const slash = rest.indexOf('/');
@@ -263,7 +263,7 @@ function connectCredentialRef(value: unknown, connectProfileSlug: string): boole
     && isValidConnectSecretKey(rest.slice(slash + 1)) && scanRawSecrets(value).length === 0;
 }
 
-function envCredentialRef(value: unknown): boolean {
+export function isValidEnvCredentialRef(value: unknown): boolean {
   if (typeof value !== 'string' || !value.startsWith('env:')) return false;
   const name = value.slice('env:'.length);
   return ENV_CREDENTIAL_NAME.test(name) && scanRawSecrets(value).length === 0;
@@ -318,7 +318,7 @@ function depthBounded(value: unknown, depth: number): boolean {
   return Object.values(value).every(child => depthBounded(child, depth + 1));
 }
 
-function responseSchemaValid(schema: unknown, options: SchemaPatternOptions = {}): boolean {
+export function isValidLlmResponseSchema(schema: unknown, options: SchemaPatternOptions = {}): boolean {
   return depthBounded(schema, 0)
     && new TextEncoder().encode(JSON.stringify(schema)).byteLength <= MAX_SCHEMA_BYTES
     && validFormInputSchema(schema, 0, options);
@@ -345,15 +345,15 @@ function llmConfigFields(
   const bad: string[] = [];
   if (Object.keys(value).some(key => !(LLM_KEYS as readonly string[]).includes(key))) bad.push('');
   if (typeof value.provider !== 'string' || !(LLM_PROVIDERS as readonly string[]).includes(value.provider)) bad.push('provider');
-  if (!modelName(value.model)) bad.push('model');
-  if (!connectCredentialRef(value.credentialRef, connectProfileSlug) && !envCredentialRef(value.credentialRef)) bad.push('credentialRef');
+  if (!isValidLlmModelName(value.model)) bad.push('model');
+  if (!isValidConnectCredentialRef(value.credentialRef, connectProfileSlug) && !isValidEnvCredentialRef(value.credentialRef)) bad.push('credentialRef');
   const endpointOk = value.provider === 'gateway' ? httpsUrl(value.endpointUrl) : value.endpointUrl === undefined;
   if (!endpointOk) bad.push('endpointUrl');
   if (value.systemPrompt !== undefined && (typeof value.systemPrompt !== 'string' || charCount(value.systemPrompt) > 16_000)) bad.push('systemPrompt');
   if (value.maxTokens !== undefined && !intIn(value.maxTokens, 1, LLM_MAX_TOKENS)) bad.push('maxTokens');
   if (value.maxCostUsd !== undefined && !finiteIn(value.maxCostUsd, 0, LLM_MAX_COST_USD, true)) bad.push('maxCostUsd');
   if (value.temperature !== undefined && !finiteIn(value.temperature, 0, 2, false)) bad.push('temperature');
-  if (value.responseSchema !== undefined && !responseSchemaValid(value.responseSchema, options)) bad.push('responseSchema');
+  if (value.responseSchema !== undefined && !isValidLlmResponseSchema(value.responseSchema, options)) bad.push('responseSchema');
   return bad;
 }
 
@@ -445,7 +445,7 @@ function checkFileTransform(node: Obj, path: string, connectProfileSlug: string,
   }
   if (node.credentialRef !== undefined) {
     if (!remote) reject('credentialRef', 'credentialRef is only valid for blob_fetch and blob_put.');
-    else if (!connectCredentialRef(node.credentialRef, connectProfileSlug)) {
+    else if (!isValidConnectCredentialRef(node.credentialRef, connectProfileSlug)) {
       reject('credentialRef', 'credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw credential.');
     }
   }
@@ -471,8 +471,9 @@ function checkLlm(
 ): void {
   if (!Object.hasOwn(node, 'llm')) return;
   const llm = node.llm;
+  if (node.type === 'llm') return;
   if (node.type !== 'agent' && node.type !== 'agent_loop') {
-    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent and agent_loop nodes.');
+    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent, agent_loop, and llm nodes.');
     return;
   }
   if (!isObj(llm)) {
