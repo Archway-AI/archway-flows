@@ -83,11 +83,23 @@ fn default_provider_credential_ref(provider: &str) -> Option<&'static str> {
     }
 }
 
-fn normalize_standalone_llm_object(map: &Config) -> StepResult<LlmSpec> {
+fn render_standalone_system_prompt(raw: &Value, data: &Value) -> StepResult<String> {
+    let rendered = template(raw, data)?;
+    let text = rendered
+        .as_str()
+        .filter(|s| s.chars().count() <= 16_000)
+        .ok_or(INVALID)?;
+    Ok(text.to_owned())
+}
+
+fn normalize_standalone_llm_object(map: &Config, data: &Value) -> StepResult<LlmSpec> {
     if map.contains_key("system") && map.contains_key("systemPrompt") {
         return Err(INVALID);
     }
     if map.contains_key("baseUrl") && map.contains_key("endpointUrl") {
+        return Err(INVALID);
+    }
+    if map.contains_key("outputSchema") && map.contains_key("responseSchema") {
         return Err(INVALID);
     }
     let mut normalized = serde_json::Map::new();
@@ -96,7 +108,6 @@ fn normalize_standalone_llm_object(map: &Config) -> StepResult<LlmSpec> {
         "model",
         "credentialRef",
         "endpointUrl",
-        "systemPrompt",
         "maxTokens",
         "maxCostUsd",
         "temperature",
@@ -106,10 +117,9 @@ fn normalize_standalone_llm_object(map: &Config) -> StepResult<LlmSpec> {
             normalized.insert(key.to_owned(), val.clone());
         }
     }
-    if !normalized.contains_key("systemPrompt")
-        && let Some(sys) = map.get("system")
-    {
-        normalized.insert("systemPrompt".to_owned(), sys.clone());
+    if let Some(raw_sys) = map.get("systemPrompt").or_else(|| map.get("system")) {
+        let text = render_standalone_system_prompt(raw_sys, data)?;
+        normalized.insert("systemPrompt".to_owned(), Value::String(text));
     }
     if !normalized.contains_key("endpointUrl")
         && let Some(base_url) = map.get("baseUrl")
@@ -134,6 +144,7 @@ fn extract_llm_spec(
     config: &Config,
     max_tokens_field: &str,
     standalone_llm: bool,
+    data: &Value,
 ) -> StepResult<LlmSpec> {
     if standalone_llm
         && ((config.contains_key("system") && config.contains_key("systemPrompt"))
@@ -175,7 +186,7 @@ fn extract_llm_spec(
             }) {
                 return Err(INVALID);
             }
-            normalize_standalone_llm_object(map)?
+            normalize_standalone_llm_object(map, data)?
         } else {
             serde_json::from_value(raw_llm.clone()).map_err(|_| INVALID)?
         };
@@ -192,14 +203,15 @@ fn extract_llm_spec(
             if llm.max_cost_usd.is_none() {
                 llm.max_cost_usd = config.get("maxCostUsd").and_then(Value::as_f64);
             }
+            if config.contains_key("outputSchema")
+                && (config.contains_key("responseSchema") || llm.response_schema.is_some())
+            {
+                return Err(INVALID);
+            }
             if llm.system_prompt.is_none()
                 && let Some(raw_sys) = config.get("systemPrompt").or_else(|| config.get("system"))
             {
-                let text = raw_sys
-                    .as_str()
-                    .filter(|s| s.chars().count() <= 16_000)
-                    .ok_or(INVALID)?;
-                llm.system_prompt = Some(text.to_owned());
+                llm.system_prompt = Some(render_standalone_system_prompt(raw_sys, data)?);
             }
             if llm.response_schema.is_none() {
                 llm.response_schema = config.get("responseSchema").cloned();
@@ -210,7 +222,7 @@ fn extract_llm_spec(
     if !standalone_llm {
         return Err(INVALID);
     }
-    normalize_standalone_llm_object(config)
+    normalize_standalone_llm_object(config, data)
 }
 
 impl<W: State> Execution<'_, W> {
@@ -234,7 +246,7 @@ impl<W: State> Execution<'_, W> {
         {
             return Err(UNSUPPORTED);
         }
-        let llm = extract_llm_spec(config, max_tokens_field, standalone_llm)?;
+        let llm = extract_llm_spec(config, max_tokens_field, standalone_llm, data)?;
         let instructions = template(config.get("instructions").ok_or(INVALID)?, data)?;
         let instructions = instructions
             .as_str()
@@ -310,7 +322,8 @@ mod tests {
         assert!(s.standalone_llm);
         assert_eq!(s.timeout_ms, 15_000);
         assert!(s.output_schema.is_some());
-        let spec = extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm).unwrap();
+        let spec =
+            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).unwrap();
         assert_eq!(spec.provider, LlmProvider::Openai);
         assert_eq!(spec.model, "gpt-5");
         assert_eq!(spec.credential_ref, "env:OPENAI_API_KEY");
@@ -334,7 +347,8 @@ mod tests {
         .unwrap();
         let s = shape(&flat).unwrap();
         assert!(s.standalone_llm);
-        let spec = extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm).unwrap();
+        let spec =
+            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).unwrap();
         assert_eq!(spec.provider, LlmProvider::Anthropic);
         assert_eq!(spec.model, "claude-sonnet-4-6");
         assert_eq!(spec.credential_ref, "connect:store-primary/anthropic_key");
@@ -354,7 +368,8 @@ mod tests {
         }))
         .unwrap();
         let s = shape(&gateway_default).unwrap();
-        let spec = extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm).unwrap();
+        let spec =
+            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).unwrap();
         assert_eq!(spec.provider, LlmProvider::Gateway);
         assert_eq!(spec.credential_ref, "env:LLM_GATEWAY_API_KEY");
         assert_eq!(
@@ -379,7 +394,7 @@ mod tests {
         .unwrap();
         let s = shape(&mixed).unwrap();
         assert_eq!(
-            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm).err(),
+            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).err(),
             Some(INVALID)
         );
 
@@ -396,7 +411,7 @@ mod tests {
         .unwrap();
         let s = shape(&dual_sys).unwrap();
         assert_eq!(
-            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm).err(),
+            extract_llm_spec(s.config, s.max_tokens_field, s.standalone_llm, &json!({})).err(),
             Some(INVALID)
         );
     }

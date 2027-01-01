@@ -1714,12 +1714,26 @@
           "$ref": "#/$defs/publicHttpsUrl"
         },
         "system": {
-          "type": "string",
-          "maxLength": 16000
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "$ref": "#/$defs/expr"
+            }
+          ]
         },
         "systemPrompt": {
-          "type": "string",
-          "maxLength": 16000
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "$ref": "#/$defs/expr"
+            }
+          ]
         },
         "maxTokens": {
           "type": "integer",
@@ -1951,12 +1965,26 @@
           "$ref": "#/$defs/publicHttpsUrl"
         },
         "system": {
-          "type": "string",
-          "maxLength": 16000
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "$ref": "#/$defs/expr"
+            }
+          ]
         },
         "systemPrompt": {
-          "type": "string",
-          "maxLength": 16000
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "$ref": "#/$defs/expr"
+            }
+          ]
         },
         "maxTokens": {
           "type": "integer",

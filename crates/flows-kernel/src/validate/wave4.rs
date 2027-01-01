@@ -632,6 +632,18 @@ fn llm_instruction_valid(value: &Value) -> bool {
     }
 }
 
+fn standalone_system_valid(val: &Value) -> bool {
+    if let Some(s) = val.as_str() {
+        return s.chars().count() <= 16_000;
+    }
+    val.as_object().is_some_and(|m| {
+        m.len() == 1
+            && m.get("$expr")
+                .and_then(Value::as_str)
+                .is_some_and(|expr| !expr.trim().is_empty())
+    })
+}
+
 fn check_standalone_llm_node(
     node: &Value,
     base: &str,
@@ -704,6 +716,14 @@ fn check_standalone_llm_node(
             "Set baseUrl or endpointUrl, never both.",
         );
     }
+    if obj.contains_key("outputSchema") && obj.contains_key("responseSchema") {
+        report.error(
+            "INVALID_LLM_CONFIG",
+            &format!("{base}.outputSchema"),
+            id,
+            "Set outputSchema or responseSchema, never both.",
+        );
+    }
 
     if let Some(llm) = obj.get("llm") {
         let path = format!("{base}.llm");
@@ -748,6 +768,12 @@ fn check_standalone_llm_node(
             !normalized.contains_key("systemPrompt") && normalized.contains_key("system");
         if used_nested_system && let Some(val) = normalized.remove("system") {
             normalized.insert("systemPrompt".to_owned(), val);
+        }
+        if normalized
+            .get("systemPrompt")
+            .is_some_and(|v| v.is_object() && standalone_system_valid(v))
+        {
+            normalized.remove("systemPrompt");
         }
         for field in llm_fields_invalid(
             &normalized,
@@ -800,6 +826,7 @@ fn check_standalone_llm_node(
             ("temperature", "temperature"),
             ("maxCostUsd", "maxCostUsd"),
             ("responseSchema", "responseSchema"),
+            ("outputSchema", "responseSchema"),
             ("systemPrompt", "systemPrompt"),
             ("system", "systemPrompt"),
         ] {
@@ -819,14 +846,14 @@ fn check_standalone_llm_node(
                     "maxTokens" => int_in(val, 1, LLM_MAX_TOKENS),
                     "temperature" => finite_in(val, 0.0, 2.0, false),
                     "maxCostUsd" => finite_in(val, 0.0, LLM_MAX_COST_USD, true),
-                    "system" | "systemPrompt" => {
-                        val.as_str().is_some_and(|s| s.chars().count() <= 16_000)
+                    "system" | "systemPrompt" => standalone_system_valid(val),
+                    "responseSchema" | "outputSchema" => {
+                        response_schema_valid(val, allow_legacy_patterns)
                     }
-                    "responseSchema" => response_schema_valid(val, allow_legacy_patterns),
                     _ => true,
                 };
                 if !ok {
-                    let message = if top_field == "responseSchema"
+                    let message = if matches!(top_field, "responseSchema" | "outputSchema")
                         && let Some(issue) =
                             super::find_schema_pattern_issue(val, 0, "", allow_legacy_patterns)
                     {
@@ -855,6 +882,12 @@ fn check_standalone_llm_node(
     let used_system_alias = !obj.contains_key("systemPrompt") && obj.contains_key("system");
     if used_system_alias && let Some(val) = obj.get("system") {
         synthetic.insert("systemPrompt".to_owned(), val.clone());
+    }
+    if synthetic
+        .get("systemPrompt")
+        .is_some_and(|v| v.is_object() && standalone_system_valid(v))
+    {
+        synthetic.remove("systemPrompt");
     }
     let used_base_url_alias = !obj.contains_key("endpointUrl") && obj.contains_key("baseUrl");
     if used_base_url_alias && let Some(val) = obj.get("baseUrl") {
