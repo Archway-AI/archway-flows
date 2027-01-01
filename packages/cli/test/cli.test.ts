@@ -1810,7 +1810,14 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
   const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-doc-drift-'));
   try {
     await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
-    await writeFile(join(syntheticRoot, 'README.md'), 'Archway Flows ships 52 executable tools (Shopify 18).\n');
+    await writeFile(
+      join(syntheticRoot, 'README.md'),
+      [
+        'Archway Flows ships 52 executable tools (Shopify 18).',
+        'Supports native HMAC-SHA256 verification for Shopify `X-Shopify-Hmac-Sha256`, Loop Returns `X-Loop-Signature`, and Recharge `X-Recharge-Hmac-Sha256`.',
+        'Supports 161 active ISO-4217 currencies.',
+      ].join('\n') + '\n',
+    );
     await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-N8N.md'), '52 executable tools across 12 commerce providers.\n');
     await writeFile(join(syntheticRoot, 'docs/MIGRATING-FROM-SHOPIFY-FLOW.md'), 'Shopify 18 tools.\n');
     await writeFile(join(syntheticRoot, 'docs/ESTATE-COMPATIBILITY.md'), 'A real approval requires a functioning Ledger.\n');
@@ -1835,6 +1842,8 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[stale-shopify-count-18\]/);
     assert.match(badRun.stderr, /\[stale-ledger-required\]/);
     assert.match(badRun.stderr, /\[ambiguous-webhook-secret-env\]/);
+    assert.match(badRun.stderr, /\[stale-recharge-legacy-hmac\]/);
+    assert.match(badRun.stderr, /\[stale-iso4217-count-161\]/);
     assert.match(badRun.stderr, /\[quickstart-estate-template\]/);
     assert.match(badRun.stderr, /\[quickstart-write-publications\]/);
     assert.match(badRun.stderr, /\[broken-filter-exec-cli\]/);
@@ -1843,9 +1852,16 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[readme-rust-wasm-prereq\]/);
     assert.match(badRun.stderr, /\[readme-simulated-decision-path\]/);
     assert.match(badRun.stderr, /\[readme-token-bound-webhook\]/);
+    assert.match(badRun.stderr, /\[readme-recharge-v2-webhook\]/);
+    assert.match(badRun.stderr, /\[readme-iso4217-166\]/);
+    assert.match(badRun.stderr, /\[readme-e2e-mock-framing\]/);
     assert.match(badRun.stderr, /\[quickstart-rust-wasm-prereq\]/);
     assert.match(badRun.stderr, /\[quickstart-simulated-decision-path\]/);
     assert.match(badRun.stderr, /\[quickstart-token-bound-webhook\]/);
+    assert.match(badRun.stderr, /\[quickstart-recharge-v2-webhook\]/);
+    assert.match(badRun.stderr, /\[quickstart-loop-recharge-native-triggers\]/);
+    assert.match(badRun.stderr, /\[quickstart-iso4217-166\]/);
+    assert.match(badRun.stderr, /\[quickstart-e2e-mock-framing\]/);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
@@ -1908,6 +1924,88 @@ test('scripts/check-doc-drift.mjs catches stale Klaviyo revision 2024-10-15 in p
       { cwd: pkgRoot, encoding: 'utf8' },
     );
     assert.equal(currentRun.status, 0, `Expected pass with 2026-07-15 revision: ${currentRun.stderr}`);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+test('scripts/check-doc-drift.mjs guards Recharge V2 vs legacy X-Recharge-Hmac-Sha256 and canonical 166 ISO-4217 counts across core and optional docs', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-recharge-iso-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    for (const relPath of [
+      'README.md',
+      'docs/MIGRATING-FROM-N8N.md',
+      'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+      'docs/ESTATE-COMPATIBILITY.md',
+      'docs/SHOPIFY-QUICKSTART.md',
+      'package.json',
+    ]) {
+      await writeFile(join(syntheticRoot, relPath), await readFile(join(repoRoot, relPath), 'utf8'));
+    }
+
+    const runCheck = () =>
+      spawnSync(process.execPath, ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot], {
+        cwd: pkgRoot,
+        encoding: 'utf8',
+      });
+
+    // Optional files absent -> passes cleanly (PR #87 standalone).
+    const absentRun = runCheck();
+    assert.equal(absentRun.status, 0, `Expected pass when optional docs absent: ${absentRun.stderr}`);
+
+    // Optional files present with accurate Recharge V2 + legacy wording (both V2-first and legacy-first) and 166 ISO-4217 codes -> passes cleanly (merged main).
+    await mkdir(join(syntheticRoot, 'packages/commerce-mcp'), { recursive: true });
+    await mkdir(join(syntheticRoot, 'examples/standalone'), { recursive: true });
+    const mcpReadmePath = join(syntheticRoot, 'packages/commerce-mcp/README.md');
+    const standaloneReadmePath = join(syntheticRoot, 'examples/standalone/README.md');
+
+    await writeFile(
+      mcpReadmePath,
+      [
+        '# commerce-mcp',
+        'Klaviyo API revision: `2026-07-15`.',
+        'Currency minor-unit precision covers the canonical 166 active ISO-4217 Table A.1 decimal codes (excluding retired codes like BGN, ANG, HRK, SLL, ZWL).',
+        'Latency target: 161 ms median on port 161.',
+      ].join('\n') + '\n',
+    );
+    await writeFile(
+      standaloneReadmePath,
+      [
+        '# Standalone Workflows',
+        'Recharge supports V2 `X-Recharge-Webhook-Signature: t=<epoch>,v1=<hex>` + `X-Recharge-Webhook-Timestamp` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`) and legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`).',
+        'Alternatively, legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`) is verified alongside V2 `X-Recharge-Webhook-Signature` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`).',
+        'Supports Recharge (`X-Recharge-Webhook-Signature` V2 and `X-Recharge-Hmac-Sha256` legacy `SHA-256(clientSecret + rawBody)`) and Shopify (`X-Shopify-Hmac-Sha256`, HMAC-SHA256 over raw body).',
+      ].join('\n') + '\n',
+    );
+    const accurateMergedRun = runCheck();
+    assert.equal(accurateMergedRun.status, 0, `Expected accurate merged docs to pass: ${accurateMergedRun.stderr}`);
+
+    // Stale Recharge claims in optional examples/standalone/README.md must fail closed.
+    const staleRechargeCases = [
+      'Recharge failed-charge recovery uses `X-Recharge-Hmac-Sha256` HMAC-SHA256 verification.\n',
+      'Supports native HMAC-SHA256 webhooks for Shopify (`X-Shopify-Hmac-Sha256`),\nLoop Returns (`X-Loop-Signature`), and Recharge (`X-Recharge-Hmac-Sha256`).\n',
+      'Recharge supports V2 `X-Recharge-Webhook-Signature` (`HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`) and legacy `X-Recharge-Hmac-Sha256` (`HMAC-SHA256(clientSecret, rawBody)`).\n',
+      'Recharge webhooks verify HMAC-SHA256 over the raw body.\n',
+    ];
+    for (const staleText of staleRechargeCases) {
+      await writeFile(standaloneReadmePath, `# Standalone Workflows\n\n${staleText}`);
+      const staleRechargeRun = runCheck();
+      assert.notEqual(staleRechargeRun.status, 0, `Expected failure for stale Recharge claim: ${staleText}`);
+      assert.match(staleRechargeRun.stderr, /\[stale-recharge-legacy-hmac\]/, staleText);
+    }
+
+    // Restore accurate standalone README and verify stale 161 ISO-4217 count in optional packages/commerce-mcp/README.md fails closed.
+    await writeFile(standaloneReadmePath, '# Standalone Workflows\n');
+    await writeFile(
+      mcpReadmePath,
+      '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\nSupports all 161 active ISO-4217 currencies.\n',
+    );
+    const staleIsoRun = runCheck();
+    assert.notEqual(staleIsoRun.status, 0, 'Expected failure for stale 161 active ISO-4217 count');
+    assert.match(staleIsoRun.stderr, /\[stale-iso4217-count-161\]/);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
