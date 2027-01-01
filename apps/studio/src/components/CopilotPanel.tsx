@@ -279,6 +279,11 @@ export function CopilotPanel({
           <p>{draft.summary}</p>
           <div className="studio-assistant-card">
           <h3 className="flex justify-between">Draft ready <span className="font-normal"><span className="inline-block size-1.5 rounded-full bg-ds-success" /> Checked</span></h3>
+          <p className="studio-muted" data-draft-mode={draft.mode}>
+            {draft.mode === 'llm'
+              ? 'Generated with your configured LLM.'
+              : 'Generated offline from built-in templates (no LLM configured).'}
+          </p>
           <p>{draft.diff.addedNodes.length} {draft.diff.addedNodes.length === 1 ? 'step' : 'steps'} added, {draft.diff.removedNodes.length} removed{draft.diff.modifiedNodes.length > 0 && `, ${draft.diff.modifiedNodes.length} changed`}</p>
           {(draft.diff.addedEdges > 0 || draft.diff.removedEdges > 0) && (
             <p>Paths change · {draft.diff.addedEdges} added, {draft.diff.removedEdges} removed</p>
@@ -300,6 +305,7 @@ export function CopilotPanel({
             <p className="studio-simulation-note">A test run changed nothing outside Archway.</p>}
           </div>
           <Disclosure summary="For developers">
+          <p>Generation mode · {draft.mode}</p>
           <p>Validation · {draftState.verifiedEngine}</p>
           <div className="studio-meta-block">
             <span className="studio-field-label">Canvas diff</span>

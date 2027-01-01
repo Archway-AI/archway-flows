@@ -22,11 +22,13 @@ function OpeningTitle({ name }: { name: string }) {
 export function StandaloneWorkspace({
   slug,
   apiEnabled = false,
+  apiPublicUrl,
   actionLedgerUrl,
   connectConsoleUrl,
 }: {
   slug: string;
   apiEnabled?: boolean;
+  apiPublicUrl?: string;
   actionLedgerUrl?: string;
   connectConsoleUrl?: string;
 }) {
@@ -115,6 +117,8 @@ export function StandaloneWorkspace({
     <FlowsStudioWorkspace
       initialFlow={flow}
       dataSource={dataSource}
+      apiEnabled={apiEnabled}
+      apiPublicUrl={apiPublicUrl}
       actionLedgerUrl={actionLedgerUrl}
       connectConsoleUrl={connectConsoleUrl}
       initialQuery={{

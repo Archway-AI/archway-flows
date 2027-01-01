@@ -7,8 +7,17 @@ import {
   scanRawSecrets,
   type N8nCredentialMapping,
   type N8nCredentialOverride,
+  type N8nImportOptions,
   type ShopifyFlowImportResult,
+  type ShopifyToolDescriptorPin,
+  type ToolSchemaPinDescriptor,
 } from '@archwayai/flows-config';
+import {
+  ExtensionRegistry,
+  computeToolDigest,
+  exportTop25ConnectTools,
+  type PinnedConnectToolDescriptor,
+} from '@archwayai/flows-extensions';
 import {
   generateConnectPackFromOpenApi,
   type OpenApiAuthKind,
@@ -16,12 +25,32 @@ import {
   type OpenApiGenerationReport,
 } from '@archwayai/flows-extensions/openapi-pack';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
+import { DEFAULT_STUDIO_MANIFESTS } from './capabilities';
 import { validateStudioUiMetadata } from './graph';
+import {
+  clearManualReviewAtPath,
+  extractManualReviewReasons,
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+  isManualReviewRequired,
+  isMigrationPlaceholderNode,
+  suggestedMigrationConnectTool,
+} from './migration-placeholders';
 import { stepName } from './run-words';
 import { isSlugConflictError } from './overview';
 import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioDataSource, StudioFlow, StudioNode } from './types';
 import type { ConnectedAccount } from './wave5c-api';
+
+export {
+  clearManualReviewAtPath,
+  extractManualReviewReasons,
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+  isManualReviewRequired,
+  isMigrationPlaceholderNode,
+  suggestedMigrationConnectTool,
+};
 
 ensureBrowserBuffer();
 
@@ -43,6 +72,30 @@ export interface OpenApiToolPreviewItem {
   readonly schemaHash: string;
 }
 
+export type MigrationStepStatus = 'translated' | 'placeholder' | 'manual_review';
+
+export interface MigrationStepDiff {
+  readonly sourceName: string;
+  readonly sourceType: string;
+  readonly translatedId: string;
+  readonly translatedType: string;
+  readonly status: MigrationStepStatus;
+  readonly note?: string;
+}
+
+export type MigrationAssessmentStatus = 'ready' | 'needs_review' | 'blocked';
+
+export interface MigrationAssessment {
+  readonly totalSteps: number;
+  readonly translatedSteps: number;
+  readonly unresolvedPlaceholderCount: number;
+  readonly manualReviewCount: number;
+  readonly accountsRequiredCount: number;
+  readonly activationBlocked: boolean;
+  readonly status: MigrationAssessmentStatus;
+  readonly stepDiffs: readonly MigrationStepDiff[];
+}
+
 export interface StudioFlowImportSuccessOrBlocked {
   readonly kind: 'flow';
   readonly source: 'n8n' | 'shopify';
@@ -60,6 +113,7 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
   readonly credentialMappings: readonly N8nCredentialMapping[];
   readonly graph: ImportGraphPreview | null;
+  readonly migrationAssessment: MigrationAssessment;
 }
 
 export interface LiquidTranslationPreviewRow {
@@ -74,6 +128,7 @@ export interface ImportPlaceholderWarning {
   readonly nodeId: string;
   readonly title: string;
   readonly message: string;
+  readonly suggestedConnectTool?: string;
 }
 
 export interface ImportGraphNode {
@@ -156,6 +211,122 @@ export interface PreviewStudioImportInput {
   readonly slug?: string;
   readonly prefix?: string;
   readonly authKind?: OpenApiAuthKind;
+  readonly toolDescriptors?: readonly PinnedConnectToolDescriptor[];
+}
+
+const SHA256_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const FORBIDDEN_TOOL_NAMES = new Set(['__proto__', 'prototype', 'constructor']);
+const SAFE_TOOL_NAME_RE = /^[a-z][a-z0-9_.:-]{0,127}$/i;
+
+type N8nImportOptionsWithToolDescriptors = N8nImportOptions & {
+  readonly toolDescriptors?: Readonly<Record<string, ToolSchemaPinDescriptor>>;
+};
+
+let cachedBundledToolPins: Readonly<Record<string, ToolSchemaPinDescriptor>> | null = null;
+
+function normalizeToolInputSchema(raw: unknown): Record<string, unknown> {
+  if (raw === true) return {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return { type: 'object', properties: {}, additionalProperties: false };
+}
+
+function toImportToolPin(tool: PinnedConnectToolDescriptor): ToolSchemaPinDescriptor {
+  const schemaHash =
+    typeof tool.schemaHash === 'string' && SHA256_HASH_RE.test(tool.schemaHash)
+      ? tool.schemaHash
+      : computeToolDigest(tool);
+  const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
+  const destructive = tool.annotations?.destructiveHint === true;
+  const idempotent = !destructive && (tool.annotations?.idempotentHint === true || readOnly);
+  const nonIdempotent = destructive || !idempotent;
+  const outputSchema =
+    tool.outputSchema && typeof tool.outputSchema === 'object' && !Array.isArray(tool.outputSchema)
+      ? (tool.outputSchema as Record<string, unknown>)
+      : undefined;
+  return {
+    name: tool.name,
+    schemaHash,
+    inputSchema: normalizeToolInputSchema(tool.inputSchema),
+    ...(outputSchema ? { outputSchema } : {}),
+    readOnly,
+    idempotent,
+    nonIdempotent,
+  };
+}
+
+function getBundledImportToolDescriptors(): Readonly<Record<string, ToolSchemaPinDescriptor>> {
+  if (!cachedBundledToolPins) {
+    const byName = new Map<string, ToolSchemaPinDescriptor>();
+    for (const tool of exportTop25ConnectTools()) {
+      if (!tool.name || FORBIDDEN_TOOL_NAMES.has(tool.name)) continue;
+      const readOnly = tool.sideEffects === 'none';
+      const idempotent = tool.sideEffects === 'idempotent' || readOnly;
+      const outputSchema =
+        tool.outputSchema && typeof tool.outputSchema === 'object' && !Array.isArray(tool.outputSchema)
+          ? (tool.outputSchema as Record<string, unknown>)
+          : undefined;
+      byName.set(tool.name, {
+        name: tool.name,
+        schemaHash: tool.schemaHash,
+        inputSchema: normalizeToolInputSchema(tool.inputSchema),
+        ...(outputSchema ? { outputSchema } : {}),
+        readOnly,
+        idempotent,
+        nonIdempotent: tool.sideEffects === 'non_idempotent',
+      });
+    }
+    const registry = new ExtensionRegistry();
+    for (const manifest of DEFAULT_STUDIO_MANIFESTS) {
+      registry.register(manifest);
+    }
+    for (const descriptor of Object.values(registry.exportConnectToolDescriptors())) {
+      if (!descriptor.name || FORBIDDEN_TOOL_NAMES.has(descriptor.name) || byName.has(descriptor.name)) continue;
+      const readOnly = descriptor.sideEffects === 'none';
+      const idempotent = descriptor.sideEffects === 'idempotent' || readOnly;
+      const outputSchema =
+        descriptor.outputSchema && typeof descriptor.outputSchema === 'object' && !Array.isArray(descriptor.outputSchema)
+          ? (descriptor.outputSchema as Record<string, unknown>)
+          : undefined;
+      byName.set(descriptor.name, {
+        name: descriptor.name,
+        schemaHash: descriptor.schemaHash,
+        inputSchema: normalizeToolInputSchema(descriptor.inputSchema),
+        ...(outputSchema ? { outputSchema } : {}),
+        readOnly,
+        idempotent,
+        nonIdempotent: descriptor.sideEffects === 'non_idempotent',
+      });
+    }
+    cachedBundledToolPins = Object.fromEntries(byName);
+  }
+  return cachedBundledToolPins;
+}
+
+export function buildImportToolDescriptors(
+  discoveredTools?: readonly PinnedConnectToolDescriptor[],
+): Record<string, ToolSchemaPinDescriptor> {
+  const bundled = getBundledImportToolDescriptors();
+  if (!discoveredTools || discoveredTools.length === 0) {
+    return { ...bundled };
+  }
+  const merged = new Map<string, ToolSchemaPinDescriptor>(Object.entries(bundled));
+  for (const tool of discoveredTools) {
+    if (!tool?.name || FORBIDDEN_TOOL_NAMES.has(tool.name)) continue;
+    try {
+      merged.set(tool.name, toImportToolPin(tool));
+    } catch {
+      continue;
+    }
+  }
+  return Object.fromEntries(merged);
+}
+
+export function buildShopifyImportToolDescriptors(
+  discoveredTools?: readonly PinnedConnectToolDescriptor[],
+): ShopifyToolDescriptorPin[] {
+  return Object.values(buildImportToolDescriptors(discoveredTools));
 }
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,62}$/;
@@ -187,6 +358,16 @@ function blockedFlowPreview(
     placeholderWarnings: [],
     credentialMappings: [],
     graph: null,
+    migrationAssessment: {
+      totalSteps: 0,
+      translatedSteps: 0,
+      unresolvedPlaceholderCount: 0,
+      manualReviewCount: 0,
+      accountsRequiredCount: 0,
+      activationBlocked: true,
+      status: 'blocked',
+      stepDiffs: [],
+    },
   };
 }
 
@@ -209,6 +390,410 @@ function blockedOpenApiPreview(code: string, message: string): StudioOpenApiImpo
   };
 }
 
+interface SourceStepHint {
+  readonly sourceName: string;
+  readonly sourceType: string;
+}
+
+const NON_ADAPTATION_WARNING_CODES = new Set([
+  'N8N_CREDENTIALS_STRIPPED',
+]);
+
+function normalizeHintKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function addSourceHint(map: Map<string, SourceStepHint>, keys: readonly string[], hint: SourceStepHint): void {
+  if (scanRawSecrets(hint).length > 0) return;
+  for (const rawKey of keys) {
+    const trimmed = rawKey.trim();
+    if (!trimmed) continue;
+    if (!map.has(trimmed)) map.set(trimmed, hint);
+    const normalized = normalizeHintKey(trimmed);
+    if (normalized && !map.has(normalized)) map.set(normalized, hint);
+  }
+}
+
+function extractN8nSourceHints(parsed: unknown): ReadonlyMap<string, SourceStepHint> {
+  const hints = new Map<string, SourceStepHint>();
+  if (!isRecordValue(parsed) || !Array.isArray(parsed.nodes)) return hints;
+  for (const rawNode of parsed.nodes) {
+    if (!isRecordValue(rawNode)) continue;
+    const sourceType = typeof rawNode.type === 'string' ? rawNode.type.trim() : '';
+    if (sourceType.toLowerCase().includes('stickynote')) continue;
+    const sourceName =
+      typeof rawNode.name === 'string' && rawNode.name.trim()
+        ? rawNode.name.trim()
+        : typeof rawNode.id === 'string'
+          ? rawNode.id.trim()
+          : '';
+    if (!sourceName && !sourceType) continue;
+    const id = typeof rawNode.id === 'string' ? rawNode.id : '';
+    addSourceHint(hints, [id, sourceName], {
+      sourceName: sourceName || sourceType,
+      sourceType: sourceType || 'n8n:step',
+    });
+  }
+  return hints;
+}
+
+function extractShopifySourceHints(rawText: string): ReadonlyMap<string, SourceStepHint> {
+  const hints = new Map<string, SourceStepHint>();
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return hints;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return hints;
+  }
+  if (!isRecordValue(parsed)) return hints;
+  const rawSteps = Array.isArray(parsed.steps)
+    ? parsed.steps
+    : Array.isArray(parsed.nodes)
+      ? parsed.nodes
+      : [];
+  const visit = (list: readonly unknown[], depth: number): void => {
+    if (depth > 8) return;
+    for (const rawStep of list) {
+      if (!isRecordValue(rawStep)) continue;
+      const id = typeof rawStep.id === 'string' ? rawStep.id : '';
+      const rawTitle =
+        typeof rawStep.title === 'string' && rawStep.title.trim()
+          ? rawStep.title.trim()
+          : typeof rawStep.name === 'string' && rawStep.name.trim()
+            ? rawStep.name.trim()
+            : '';
+      const actionOrTrigger =
+        typeof rawStep.action === 'string' && rawStep.action.trim()
+          ? rawStep.action.trim()
+          : typeof rawStep.trigger === 'string' && rawStep.trigger.trim()
+            ? rawStep.trigger.trim()
+            : typeof rawStep.type === 'string' && rawStep.type.trim()
+              ? rawStep.type.trim()
+              : 'shopify:step';
+      addSourceHint(hints, [id, rawTitle, actionOrTrigger], {
+        sourceName: rawTitle || stepName(actionOrTrigger) || id || 'Step',
+        sourceType: actionOrTrigger,
+      });
+      if (Array.isArray(rawStep.then)) visit(rawStep.then, depth + 1);
+      if (Array.isArray(rawStep.else)) visit(rawStep.else, depth + 1);
+      if (Array.isArray(rawStep.body)) visit(rawStep.body, depth + 1);
+      if (Array.isArray(rawStep.steps)) visit(rawStep.steps, depth + 1);
+    }
+  };
+  visit(rawSteps, 0);
+  return hints;
+}
+
+function countDefinitionAccountNeeds(definition: Record<string, unknown> | null): number {
+  if (!definition) return 0;
+  const providers = new Set<string>();
+  const recordToolProvider = (toolName: string) => {
+    const trimmed = toolName.trim();
+    if (!trimmed) return;
+    const prefix = trimmed.split(/[._:-]/)[0]?.toLowerCase() ?? '';
+    if (prefix) providers.add(`tool:${prefix}`);
+  };
+  const walkSecretRefs = (value: unknown, depth: number): void => {
+    if (depth > 20 || !value || typeof value !== 'object') return;
+    if (!Array.isArray(value) && typeof (value as Record<string, unknown>).$secretRef === 'string') {
+      const ref = (value as Record<string, unknown>).$secretRef as string;
+      const connectMatch = /^connect:([^/]+)\//.exec(ref);
+      if (connectMatch?.[1]) providers.add(`connect:${connectMatch[1]}`);
+      else providers.add(`secret:${ref.split(':')[0] ?? 'vault'}`);
+    }
+    for (const child of Object.values(value)) walkSecretRefs(child, depth + 1);
+  };
+  if (isRecordValue(definition.trigger)) {
+    const trigger = definition.trigger;
+    if (isRecordValue(trigger.source) && trigger.source.kind === 'connect_tool' && typeof trigger.source.tool === 'string') {
+      recordToolProvider(trigger.source.tool);
+    }
+    walkSecretRefs(trigger, 0);
+  }
+  const nodes = Array.isArray(definition.nodes) ? collectAllNodes(definition.nodes) : [];
+  for (const node of nodes) {
+    if (isMigrationPlaceholderNode(node)) continue;
+    if ((node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity') && typeof node.tool === 'string') {
+      recordToolProvider(node.tool);
+    }
+    if (Array.isArray(node.allowedTools)) {
+      for (const tool of node.allowedTools) {
+        if (typeof tool === 'string') recordToolProvider(tool);
+      }
+    }
+    const { body: _b, definition: _d, nodes: _n, branches: _br, ...own } = node;
+    walkSecretRefs(own, 0);
+  }
+  return providers.size;
+}
+
+function normalizeSuppliedStepDiff(raw: unknown): MigrationStepDiff | null {
+  if (!isRecordValue(raw) || scanRawSecrets(raw).length > 0) return null;
+  const status = raw.status;
+  if (status !== 'translated' && status !== 'placeholder' && status !== 'manual_review') return null;
+  const sourceName = typeof raw.sourceName === 'string' && raw.sourceName.trim() ? raw.sourceName.trim() : '';
+  const sourceType = typeof raw.sourceType === 'string' && raw.sourceType.trim() ? raw.sourceType.trim() : '';
+  const translatedId = typeof raw.translatedId === 'string' && raw.translatedId.trim() ? raw.translatedId.trim() : '';
+  const translatedType = typeof raw.translatedType === 'string' && raw.translatedType.trim() ? raw.translatedType.trim() : '';
+  if (!sourceName || !translatedId || !translatedType) return null;
+  const note = typeof raw.note === 'string' && raw.note.trim() ? raw.note.trim() : undefined;
+  return {
+    sourceName,
+    sourceType: sourceType || translatedType,
+    translatedId,
+    translatedType,
+    status,
+    ...(note ? { note } : {}),
+  };
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+export interface ComputeMigrationAssessmentInput {
+  readonly source: 'n8n' | 'shopify';
+  readonly ok: boolean;
+  readonly definition: Record<string, unknown> | null;
+  readonly report: {
+    readonly mappedNodes: number;
+    readonly fallbackNodes: number;
+    readonly warnings: readonly {
+      readonly code: string;
+      readonly message: string;
+      readonly nodeId?: string;
+      readonly nodeName?: string;
+      readonly suggestedConnectTool?: string;
+    }[];
+    readonly migrationAssessment?: unknown;
+  };
+  readonly placeholderWarnings?: readonly ImportPlaceholderWarning[];
+  readonly credentialMappings?: readonly N8nCredentialMapping[];
+  readonly sourceHints?: ReadonlyMap<string, SourceStepHint>;
+}
+
+export function computeMigrationAssessment(input: ComputeMigrationAssessmentInput): MigrationAssessment {
+  const placeholderWarnings = input.placeholderWarnings ?? [];
+  const credentialMappings = input.credentialMappings ?? [];
+  const placeholderById = new Map(placeholderWarnings.map(item => [item.nodeId, item]));
+  const warningsByNodeId = new Map<string, typeof input.report.warnings[number][]>();
+  for (const warning of input.report.warnings) {
+    if (!warning.nodeId) continue;
+    const list = warningsByNodeId.get(warning.nodeId) ?? [];
+    list.push(warning);
+    warningsByNodeId.set(warning.nodeId, list);
+  }
+  const credByNodeId = new Map<string, N8nCredentialMapping>();
+  for (const mapping of credentialMappings) {
+    if (mapping.targetFlowNodeId && !credByNodeId.has(mapping.targetFlowNodeId)) {
+      credByNodeId.set(mapping.targetFlowNodeId, mapping);
+    }
+  }
+
+  const trigger = input.definition && isRecordValue(input.definition.trigger) ? input.definition.trigger : null;
+  const triggerId = trigger && typeof trigger.id === 'string' ? trigger.id : undefined;
+  const nodeTypes = importNodeTypes(input.definition);
+  const unbroughtNodeIds = new Set(
+    groupImportAccountNeeds(credentialMappings, triggerId, nodeTypes)
+      .filter(need => need.kind === 'unbrought')
+      .flatMap(need => need.steps.map(step => step.nodeId)),
+  );
+
+  const orderedNodes: Array<{ readonly node: Record<string, unknown>; readonly isTrigger: boolean }> = [];
+  if (trigger && typeof trigger.id === 'string') {
+    orderedNodes.push({ node: trigger, isTrigger: true });
+  }
+  if (input.definition && Array.isArray(input.definition.nodes)) {
+    const seen = new Set<string>(triggerId ? [triggerId] : []);
+    for (const node of collectAllNodes(input.definition.nodes)) {
+      if (typeof node.id !== 'string' || seen.has(node.id)) continue;
+      seen.add(node.id);
+      orderedNodes.push({ node, isTrigger: false });
+    }
+  }
+
+  const lookupHint = (node: Record<string, unknown>, nodeId: string): SourceStepHint | undefined => {
+    const hints = input.sourceHints;
+    if (!hints || hints.size === 0) return undefined;
+    const rawTitle = typeof node.title === 'string' ? node.title.trim() : '';
+    const candidates = [nodeId, rawTitle, normalizeHintKey(nodeId), normalizeHintKey(rawTitle)].filter(Boolean);
+    for (const key of candidates) {
+      const hit = hints.get(key);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const computedDiffs: MigrationStepDiff[] = orderedNodes.map(({ node, isTrigger }) => {
+    const nodeId = String(node.id);
+    const rawType = typeof node.type === 'string' && node.type.trim() ? node.type.trim() : 'unknown';
+    const translatedType =
+      rawType === 'connect_tool' && typeof node.tool === 'string' && node.tool.trim()
+        ? `connect_tool:${node.tool.trim()}`
+        : rawType;
+    const hint = lookupHint(node, nodeId);
+    const cred = credByNodeId.get(nodeId);
+    const nodeWarnings = warningsByNodeId.get(nodeId) ?? [];
+    const warningNodeName = nodeWarnings.find(w => typeof w.nodeName === 'string' && w.nodeName.trim())?.nodeName?.trim();
+    const rawTitle = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : '';
+    const sourceName = withoutRawSecrets(
+      hint?.sourceName || cred?.n8nNodeName || warningNodeName || rawTitle || stepName(nodeId),
+      stepName(nodeId),
+    );
+    const defaultSourceType = `${input.source === 'n8n' ? 'n8n' : 'shopify'}:${isTrigger ? 'trigger' : rawType}`;
+    const sourceType = withoutRawSecrets(
+      hint?.sourceType || cred?.n8nNodeType || defaultSourceType,
+      defaultSourceType,
+    );
+
+    const placeholder = placeholderById.get(nodeId);
+    const isPlaceholder = Boolean(placeholder) || isMigrationPlaceholderNode(node);
+    const hasExplicitManualReview = isManualReviewRequired(node);
+    const adaptationWarnings = nodeWarnings.filter(
+      warning => !PLACEHOLDER_WARNING_CODES.has(warning.code) && !NON_ADAPTATION_WARNING_CODES.has(warning.code),
+    );
+    const needsAdaptation =
+      !isPlaceholder &&
+      (hasExplicitManualReview || adaptationWarnings.length > 0 || unbroughtNodeIds.has(nodeId));
+
+    const status: MigrationStepStatus = isPlaceholder
+      ? 'placeholder'
+      : needsAdaptation
+        ? 'manual_review'
+        : 'translated';
+
+    let note: string | undefined;
+    if (status === 'placeholder') {
+      const suggested = placeholder?.suggestedConnectTool ?? suggestedMigrationConnectTool(node);
+      note = suggested
+        ? `Unresolved placeholder — replace with ${suggested} or remove before publishing.`
+        : placeholder?.message || PLACEHOLDER_DEFAULT_MESSAGE;
+    } else if (status === 'manual_review') {
+      if (hasExplicitManualReview) {
+        const reviewReasons = extractManualReviewReasons(node, isTrigger ? 'trigger' : 'node');
+        note = withoutRawSecrets(reviewReasons.join(' '), 'Review this migrated step before publishing.');
+      } else {
+        const firstWarning = adaptationWarnings[0];
+        note = firstWarning
+          ? describeImportIssue({ code: firstWarning.code, message: firstWarning.message }, 'warning')
+          : 'Review sign-in and step settings before publishing.';
+      }
+    } else if (rawType === 'connect_tool' && typeof node.tool === 'string' && node.tool.trim()) {
+      note = withoutRawSecrets(`Mapped to ${node.tool.trim()}`, undefined);
+    }
+
+    return {
+      sourceName,
+      sourceType,
+      translatedId: nodeId,
+      translatedType,
+      status,
+      ...(note ? { note } : {}),
+    };
+  });
+
+  const computedPlaceholders =
+    computedDiffs.length > 0
+      ? computedDiffs.filter(item => item.status === 'placeholder').length
+      : placeholderWarnings.length;
+  const computedManualReview = computedDiffs.filter(item => item.status === 'manual_review').length;
+  const computedTotal =
+    computedDiffs.length > 0
+      ? computedDiffs.length
+      : Math.max(0, input.report.mappedNodes + input.report.fallbackNodes);
+  const computedTranslated =
+    computedDiffs.length > 0
+      ? computedDiffs.filter(item => item.status === 'translated').length
+      : Math.max(0, input.report.mappedNodes);
+  const requiredAccountGroups = groupImportAccountNeeds(credentialMappings, triggerId, nodeTypes).filter(
+    need => need.required && need.kind !== 'unused',
+  ).length;
+  const computedAccounts =
+    credentialMappings.length > 0
+      ? requiredAccountGroups
+      : countDefinitionAccountNeeds(input.definition);
+
+  const rawSupplied =
+    isRecordValue(input.report.migrationAssessment) && scanRawSecrets(input.report.migrationAssessment).length === 0
+      ? input.report.migrationAssessment
+      : null;
+
+  const suppliedDiffs =
+    rawSupplied && Array.isArray(rawSupplied.stepDiffs)
+      ? rawSupplied.stepDiffs
+          .map(normalizeSuppliedStepDiff)
+          .filter((item): item is MigrationStepDiff => item !== null)
+      : [];
+  const stepDiffs = suppliedDiffs.length > 0 ? suppliedDiffs : computedDiffs;
+  const explicitManualReviewCount = input.definition ? findManualReviewItems(input.definition).length : 0;
+  const unresolvedPlaceholderCount = Math.max(
+    nonNegativeInt(rawSupplied?.unresolvedPlaceholderCount) ?? computedPlaceholders,
+    computedPlaceholders,
+  );
+  const manualReviewCount = Math.max(
+    nonNegativeInt(rawSupplied?.manualReviewCount) ?? computedManualReview,
+    explicitManualReviewCount,
+  );
+  const totalSteps = nonNegativeInt(rawSupplied?.totalSteps) ?? computedTotal;
+  const translatedSteps = nonNegativeInt(rawSupplied?.translatedSteps) ?? computedTranslated;
+  const accountsRequiredCount = nonNegativeInt(rawSupplied?.accountsRequiredCount) ?? computedAccounts;
+  const activationBlocked = Boolean(
+    !input.ok ||
+      unresolvedPlaceholderCount > 0 ||
+      explicitManualReviewCount > 0 ||
+      rawSupplied?.activationBlocked === true ||
+      rawSupplied?.status === 'blocked',
+  );
+  const status: MigrationAssessmentStatus = activationBlocked
+    ? 'blocked'
+    : rawSupplied?.status === 'needs_review' ||
+        manualReviewCount > 0 ||
+        accountsRequiredCount > 0 ||
+        input.report.warnings.length > 0
+      ? 'needs_review'
+      : rawSupplied?.status === 'ready'
+        ? 'ready'
+        : 'ready';
+
+  return {
+    totalSteps,
+    translatedSteps,
+    unresolvedPlaceholderCount,
+    manualReviewCount,
+    accountsRequiredCount,
+    activationBlocked,
+    status,
+    stepDiffs,
+  };
+}
+
+export function formatMigrationAssessmentSummary(
+  assessment: MigrationAssessment,
+  options?: { readonly accountsNeeded?: number },
+): string {
+  const accountsNeeded = options?.accountsNeeded ?? assessment.accountsRequiredCount;
+  const parts: string[] = [
+    `${assessment.translatedSteps} of ${assessment.totalSteps} ${assessment.totalSteps === 1 ? 'step' : 'steps'} translated`,
+  ];
+  if (accountsNeeded > 0) {
+    parts.push(`${accountsNeeded} ${accountsNeeded === 1 ? 'account' : 'accounts'} needed`);
+  }
+  if (assessment.manualReviewCount > 0) {
+    parts.push(
+      `${assessment.manualReviewCount} ${assessment.manualReviewCount === 1 ? 'step requires' : 'steps require'} adaptation`,
+    );
+  }
+  if (assessment.activationBlocked) {
+    parts.push('Activation blocked until unresolved steps are fixed.');
+  }
+  return parts.join(' · ');
+}
+
 function finalizeFlowImport(
   source: 'n8n' | 'shopify',
   result: {
@@ -220,15 +805,23 @@ function finalizeFlowImport(
       readonly fallbackNodes: number;
       readonly translatedExpressions: number;
       readonly strippedCredentials: number;
-      readonly warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[];
+      readonly warnings: readonly {
+        readonly code: string;
+        readonly message: string;
+        readonly nodeId?: string;
+        readonly nodeName?: string;
+        readonly suggestedConnectTool?: string;
+      }[];
       readonly validation: {
         readonly ok: boolean;
         readonly findings: readonly { readonly severity: string; readonly rule: string; readonly message: string }[];
       };
+      readonly migrationAssessment?: unknown;
     };
     readonly liquidTranslations?: ShopifyFlowImportResult['liquidTranslations'];
     readonly credentialMappings?: readonly N8nCredentialMapping[];
   },
+  sourceHints?: ReadonlyMap<string, SourceStepHint>,
 ): StudioFlowImportSuccessOrBlocked {
   const errors: StudioImportIssue[] = [];
   const warnings: StudioImportIssue[] = result.report.warnings.map(warning => ({
@@ -274,14 +867,30 @@ function finalizeFlowImport(
     });
   }
   const nodes = Array.isArray(result.definition.nodes) ? result.definition.nodes : [];
-  const placeholders = collectPlaceholderWarnings(result.definition, result.report.warnings);
+  const placeholders = withoutRawSecrets(collectPlaceholderWarnings(result.definition, result.report.warnings), []);
+  const clonedDefinition = ok ? (structuredClone(result.definition) as Record<string, unknown>) : null;
+  if (clonedDefinition && placeholders.length > 0) {
+    stampMigrationPlaceholders(clonedDefinition, new Map(placeholders.map(item => [item.nodeId, item])));
+  }
+  const safeCredentialMappings = withoutRawSecrets(result.credentialMappings ?? [], []);
+  const assessmentDefinition =
+    clonedDefinition ?? (secretFindings.length === 0 ? result.definition : null);
+  const migrationAssessment = computeMigrationAssessment({
+    source,
+    ok,
+    definition: assessmentDefinition,
+    report: result.report,
+    placeholderWarnings: placeholders,
+    credentialMappings: safeCredentialMappings,
+    sourceHints,
+  });
 
   return {
     kind: 'flow',
     source,
     ok,
     sourceName: result.report.sourceName,
-    definition: ok ? (structuredClone(result.definition) as unknown as StudioFlow) : null,
+    definition: clonedDefinition ? (clonedDefinition as unknown as StudioFlow) : null,
     nodeCount: nodes.length,
     mappedNodes: result.report.mappedNodes,
     fallbackNodes: result.report.fallbackNodes,
@@ -290,13 +899,19 @@ function finalizeFlowImport(
     errors,
     warnings,
     liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
-    placeholderWarnings: withoutRawSecrets(placeholders, []),
-    credentialMappings: withoutRawSecrets(result.credentialMappings ?? [], []),
-    graph: ok ? withoutRawSecrets(buildImportGraphPreview(result.definition, new Set(placeholders.map(item => item.nodeId))), null) : null,
+    placeholderWarnings: placeholders,
+    credentialMappings: safeCredentialMappings,
+    graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set(placeholders.map(item => item.nodeId))), null) : null,
+    migrationAssessment,
   };
 }
 
-const PLACEHOLDER_DEFAULT_MESSAGE = 'This step could not be brought over and was left empty. Replace it before publishing.';
+const PLACEHOLDER_DEFAULT_MESSAGE = 'This step could not be brought over and blocks publishing until you replace or remove it.';
+const PLACEHOLDER_WARNING_CODES = new Set([
+  'N8N_UNSUPPORTED_NODE',
+  'N8N_SAAS_DESCRIPTOR_REQUIRED',
+  'SHOPIFY_ACTION_UNSUPPORTED',
+]);
 const GRAPH_LABEL_CHARS = 18;
 const CONNECT_PROFILE_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const CONNECT_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
@@ -328,22 +943,75 @@ function toLiquidPreviewRow(
   });
 }
 
-function isMigrationPlaceholder(node: Record<string, unknown>): boolean {
-  return node.type === 'noop' && isRecordValue(node.config) && node.config.migrationPlaceholder === true;
+function stampMigrationPlaceholders(
+  definition: Record<string, unknown>,
+  placeholderByNodeId: ReadonlyMap<string, ImportPlaceholderWarning>,
+): void {
+  if (placeholderByNodeId.size === 0) return;
+  const visit = (list: unknown, depth: number): void => {
+    if (depth > 8 || !Array.isArray(list)) return;
+    for (const entry of list) {
+      if (!isRecordValue(entry)) continue;
+      if (typeof entry.id === 'string') {
+        const warning = placeholderByNodeId.get(entry.id);
+        if (warning && entry.type === 'noop' && !isMigrationPlaceholderNode(entry)) {
+          const existingConfig = isRecordValue(entry.config) ? entry.config : {};
+          const safeSuggested =
+            warning.suggestedConnectTool && SAFE_TOOL_NAME_RE.test(warning.suggestedConnectTool)
+              ? warning.suggestedConnectTool
+              : undefined;
+          entry.config = {
+            ...existingConfig,
+            migrationPlaceholder: true,
+            ...(safeSuggested && !existingConfig.suggestedConnectTool
+              ? { suggestedConnectTool: safeSuggested }
+              : {}),
+          };
+        }
+      }
+      if (Array.isArray(entry.body)) visit(entry.body, depth + 1);
+      else if (isRecordValue(entry.body) && Array.isArray(entry.body.nodes)) visit(entry.body.nodes, depth + 1);
+      if (isRecordValue(entry.definition) && Array.isArray(entry.definition.nodes)) visit(entry.definition.nodes, depth + 1);
+      if (Array.isArray(entry.nodes)) visit(entry.nodes, depth + 1);
+      if (Array.isArray(entry.branches)) {
+        for (const branch of entry.branches) {
+          if (Array.isArray(branch)) visit(branch, depth + 1);
+          else if (isRecordValue(branch) && Array.isArray(branch.nodes)) visit(branch.nodes, depth + 1);
+        }
+      }
+    }
+  };
+  visit(definition.nodes, 0);
 }
 
 function collectPlaceholderWarnings(
   definition: Record<string, unknown>,
-  warnings: readonly { readonly code: string; readonly message: string; readonly nodeId?: string }[],
+  warnings: readonly {
+    readonly code: string;
+    readonly message: string;
+    readonly nodeId?: string;
+    readonly suggestedConnectTool?: string;
+  }[],
 ): ImportPlaceholderWarning[] {
-  const nodes = Array.isArray(definition.nodes) ? definition.nodes : [];
-  return nodes.flatMap(node => {
-    if (!isRecordValue(node) || typeof node.id !== 'string' || node.type !== 'noop') return [];
-    const unsupported = warnings.find(warning => warning.nodeId === node.id && warning.code === 'N8N_UNSUPPORTED_NODE');
-    if (!unsupported && !isMigrationPlaceholder(node)) return [];
+  const rawNodes = Array.isArray(definition.nodes) ? definition.nodes : [];
+  const seen = new Set<string>();
+  return collectAllNodes(rawNodes).flatMap(node => {
+    if (typeof node.id !== 'string' || seen.has(node.id)) return [];
+    const unsupported = warnings.find(warning => warning.nodeId === node.id && PLACEHOLDER_WARNING_CODES.has(warning.code));
+    const isMarked = isMigrationPlaceholderNode(node);
+    if (!isMarked && !(node.type === 'noop' && unsupported)) return [];
+    seen.add(node.id);
     const title = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : stepName(node.id);
     const reason = unsupported ?? warnings.find(warning => warning.nodeId === node.id);
-    return [{ nodeId: node.id, title, message: reason ? plainImportText(reason.message, PLACEHOLDER_DEFAULT_MESSAGE) : PLACEHOLDER_DEFAULT_MESSAGE }];
+    const suggested = suggestedMigrationConnectTool(node) ?? reason?.suggestedConnectTool;
+    return [
+      {
+        nodeId: node.id,
+        title,
+        message: reason ? plainImportText(reason.message, PLACEHOLDER_DEFAULT_MESSAGE) : PLACEHOLDER_DEFAULT_MESSAGE,
+        ...(suggested ? { suggestedConnectTool: suggested } : {}),
+      },
+    ];
   });
 }
 
@@ -357,7 +1025,11 @@ export function plainImportText(message: string, fallback: string): string {
 const PLAIN_ISSUES: Readonly<Record<string, string>> = {
   N8N_CREDENTIALS_STRIPPED: 'Saved sign-in details were left out. Choose an account before running this step.',
   N8N_HTTP_AUTH_MAPPED: 'This web request needs a sign-in from Connected accounts. Choose one before publishing.',
-  N8N_UNSUPPORTED_NODE: 'This step became a placeholder. Replace it or remove it before publishing.',
+  N8N_UNSUPPORTED_NODE: 'This step became a placeholder and blocks publishing until you replace or remove it.',
+  N8N_SAAS_DESCRIPTOR_REQUIRED: 'This step needs a matching app tool before it can be brought in. Connect the app or replace the step.',
+  SHOPIFY_ACTION_UNSUPPORTED: 'This step became a placeholder and blocks publishing until you replace or remove it.',
+  MIGRATION_PLACEHOLDER_UNRESOLVED: 'This unresolved migration placeholder blocks publishing until you replace or remove it.',
+  MIGRATION_REVIEW_REQUIRED: 'This migrated step requires manual review and blocks publishing until you inspect its reasons and mark it reviewed.',
   N8N_SECRET_REDACTED: 'Content that could not be checked or might contain a password or key was replaced. Review the imported text.',
   N8N_TRIGGER_FALLBACK: 'The original start was replaced by a webhook. Review how this automation starts.',
   IMPORT_FILE_TOO_LARGE: 'This file is larger than 1 MB, which is too big to bring in.',
@@ -375,7 +1047,7 @@ const PLAIN_ISSUES: Readonly<Record<string, string>> = {
 
 export function importNotices(warnings: readonly StudioImportIssue[], shown: { replacements: boolean; accounts: boolean }) {
   return warnings.filter(issue =>
-    !(shown.replacements && issue.code === 'N8N_UNSUPPORTED_NODE') &&
+    !(shown.replacements && (issue.code === 'N8N_UNSUPPORTED_NODE' || issue.code === 'SHOPIFY_ACTION_UNSUPPORTED')) &&
     !(shown.accounts && issue.code === 'N8N_CREDENTIALS_STRIPPED'));
 }
 
@@ -407,17 +1079,28 @@ function isArchwayHost(host: string): boolean {
   return ARCHWAY_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`));
 }
 
-function collectAllNodes(nodes: unknown[]): Record<string, unknown>[] {
+function collectAllNodes(nodes: unknown[], depth = 0): Record<string, unknown>[] {
+  if (depth > 8) return [];
   const result: Record<string, unknown>[] = [];
   for (const node of nodes) {
     if (!isRecordValue(node)) continue;
     result.push(node);
-    if (
-      node.type === 'for_each' &&
-      isRecordValue(node.body) &&
-      Array.isArray(node.body.nodes)
-    ) {
-      result.push(...collectAllNodes(node.body.nodes));
+    if (Array.isArray(node.body)) {
+      result.push(...collectAllNodes(node.body, depth + 1));
+    } else if (isRecordValue(node.body) && Array.isArray(node.body.nodes)) {
+      result.push(...collectAllNodes(node.body.nodes, depth + 1));
+    }
+    if (isRecordValue(node.definition) && Array.isArray(node.definition.nodes)) {
+      result.push(...collectAllNodes(node.definition.nodes, depth + 1));
+    }
+    if (Array.isArray(node.nodes)) {
+      result.push(...collectAllNodes(node.nodes, depth + 1));
+    }
+    if (Array.isArray(node.branches)) {
+      for (const branch of node.branches) {
+        if (Array.isArray(branch)) result.push(...collectAllNodes(branch, depth + 1));
+        else if (isRecordValue(branch) && Array.isArray(branch.nodes)) result.push(...collectAllNodes(branch.nodes, depth + 1));
+      }
     }
   }
   return result;
@@ -547,7 +1230,7 @@ export function buildImportGraphPreview(
   place(triggerId, trigger, 'trigger', 0);
   for (const id of placedSteps) {
     const raw = steps.get(id)!;
-    place(id, raw, placeholders?.has(id) || isMigrationPlaceholder(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
+    place(id, raw, placeholders?.has(id) || isMigrationPlaceholderNode(raw) ? 'placeholder' : 'step', layer.get(id) ?? trailingColumn);
   }
 
   const byId = new Map(nodes.map(node => [node.id, node]));
@@ -1208,8 +1891,13 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
       );
     }
     try {
-      const result = importN8nWorkflow(parsed, { ...(slug ? { slug } : {}) });
-      return finalizeFlowImport('n8n', result);
+      const toolDescriptors = buildImportToolDescriptors(input.toolDescriptors);
+      const n8nOptions: N8nImportOptionsWithToolDescriptors = {
+        ...(slug ? { slug } : {}),
+        toolDescriptors,
+      };
+      const result = importN8nWorkflow(parsed, n8nOptions);
+      return finalizeFlowImport('n8n', result, extractN8nSourceHints(parsed));
     } catch (reason) {
       return blockedFlowPreview(
         'n8n',
@@ -1221,8 +1909,12 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
 
   if (input.tab === 'shopify') {
     try {
-      const result = importShopifyFlow(rawBytes ?? rawText, { ...(slug ? { slug } : {}) });
-      return finalizeFlowImport('shopify', result);
+      const toolDescriptors = buildShopifyImportToolDescriptors(input.toolDescriptors);
+      const result = importShopifyFlow(rawBytes ?? rawText, {
+        ...(slug ? { slug } : {}),
+        toolDescriptors,
+      });
+      return finalizeFlowImport('shopify', result, extractShopifySourceHints(rawText));
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : 'Unable to parse Shopify Flow export.';
       if (/forbidden key/i.test(message)) {

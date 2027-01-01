@@ -18,6 +18,7 @@ export default async function Page({ params }: { params: Promise<{ slug: string 
       <StandaloneWorkspace
         slug={slug}
         apiEnabled={runtime.apiEnabled}
+        apiPublicUrl={runtime.apiPublicUrl}
         actionLedgerUrl={runtime.actionLedgerUrl}
         connectConsoleUrl={runtime.connectConsoleUrl}
       />

@@ -2,14 +2,17 @@
 
 import { displayField, displayValue, testFields } from '../lib/display-values';
 
-import { Disclosure, Button } from '@archwayai/ui/ui';
+import { Badge, Disclosure, Button } from '@archwayai/ui/ui';
 import { AlertCircle, Check, ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  classifyDryRunStepProvenance,
   externalEffectMessage,
   externalEffectOf,
   flattenResultRows,
+  formatDryRunProvenanceSummary,
   loopPassLabel,
+  summarizeDryRunProvenance,
   truncationNotice,
   resolveSelectedEntryIndex,
   stepDurationLabel,
@@ -159,8 +162,13 @@ export function ResultView({ value, timing, skippedWrite = false, raw = true }: 
 function testOutcome(step: StudioRunStep) {
   if (step.status !== 'succeeded') return stepStateWord(step.status);
   if (step.usedPinData) return 'Pinned data';
-  if (step.skippedWrite) return 'Would run';
   const output = step.output;
+  if (output && typeof output === 'object' && !Array.isArray(output)) {
+    const rec = output as Record<string, unknown>;
+    if (rec.skipped === true || rec.runMode === 'draft') return 'Draft';
+    if (step.paused || rec.paused === true || rec.pendingApproval === true) return 'Paused in test';
+  }
+  if (step.skippedWrite) return 'Would run';
   if (output && typeof output === 'object') {
     if (step.type === 'branch' && 'result' in output && typeof output.result === 'boolean') return output.result ? 'Yes' : 'No';
     if (step.type === 'approval' && 'decision' in output) {
@@ -217,6 +225,9 @@ export function TestResultsPanel({
   const steps = run && !stale ? run.steps ?? [] : [];
   const activeIndex = resolveSelectedEntryIndex(steps, selectedNodeId, selectedIndex, stepOwner);
   const effect = run && !stale ? externalEffectOf(run) : null;
+  const provenanceSummary = run && !stale && (steps.length > 0 || notReached.length > 0)
+    ? formatDryRunProvenanceSummary(summarizeDryRunProvenance(steps, notReached.length))
+    : '';
   const pinKey = `${run?.id ?? ''}:${activeIndex ?? ''}`;
 
   const visiblePinState = pinState?.key === pinKey ? pinState : null;
@@ -239,6 +250,11 @@ export function TestResultsPanel({
       {run && !busy && !stale && <p className="studio-muted" role="status">
         {run.status !== 'succeeded' || run.executedExternalWrites !== 0 ? 'Test finished: ' + run.status.replaceAll('_', ' ') + '.' : null}
         {run.executedExternalWrites === 0 && ' Nothing outside Archway was changed.'}</p>}
+      {run && !busy && !stale && provenanceSummary && (
+        <p className="studio-provenance-summary studio-muted" aria-label="Dry-run step provenance summary">
+          {provenanceSummary}
+        </p>
+      )}
       {run && !stale && effect && (
         <p className="studio-test-warning" role="alert">
           <AlertCircle size={14} aria-hidden="true" />
@@ -276,6 +292,13 @@ export function TestResultsPanel({
           )}
           {steps.map((step, index) => {
             const selected = index === activeIndex;
+            const showProvenance = step.status !== 'failed' && step.status !== 'cancelled';
+            const provenance = showProvenance ? classifyDryRunStepProvenance(step) : null;
+            const outcome = testOutcome(step);
+            const statusClass =
+              step.status === 'succeeded' && provenance && provenance.kind !== 'executed'
+                ? `provenance-${provenance.kind}`
+                : step.status;
 
             return (
               <li key={`${step.nodeId}-${step.attempt ?? 1}-${index}`} className={selected ? 'is-selected' : undefined}>
@@ -283,6 +306,7 @@ export function TestResultsPanel({
                   type="button"
                   className="studio-test-step"
                   aria-pressed={selected}
+                  data-provenance={provenance?.kind}
                   onClick={() => onSelectStep(step.nodeId, index)}
                 >
                   {stepIcon?.(step.nodeId)}
@@ -290,16 +314,30 @@ export function TestResultsPanel({
                   {loopPassLabel(steps, index, stepOwner) && (
                     <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
                   )}
-                  <span className={`studio-node-status is-${step.status}`}>{testOutcome(step)}</span>
+                  {provenance && (
+                    <Badge
+                      tone={provenance.tone}
+                      className={`studio-provenance-badge is-${provenance.kind}`}
+                      title={provenance.description}
+                    >
+                      {provenance.label}
+                    </Badge>
+                  )}
+                  {(!provenance || outcome !== provenance.label) && (
+                    <span className={`studio-node-status is-${statusClass}`}>{outcome}</span>
+                  )}
                 </button>
               </li>
             );
           })}
           {notReached.map(nodeId => (
             <li key={nodeId}>
-              <button type="button" className="studio-test-step" onClick={() => onSelectStep(nodeId, -1)}>
+              <button type="button" className="studio-test-step" data-provenance="skipped" onClick={() => onSelectStep(nodeId, -1)}>
                 {stepIcon?.(nodeId)}
                 <span className="studio-test-step-name">{stepName(nodeId)}</span>
+                <Badge tone="idle" className="studio-provenance-badge is-skipped" title="Step was not reached along the dry-run path.">
+                  Skipped
+                </Badge>
                 <span className="studio-node-status is-not-reached">Not reached</span>
               </button>
             </li>
@@ -309,8 +347,18 @@ export function TestResultsPanel({
       {steps.map((step, index) => {
         if (index !== activeIndex) return null;
         const canPin = editable && Boolean(onPinOutput) && step.output !== undefined && step.output !== null;
+        const showProvenance = step.status !== 'failed' && step.status !== 'cancelled';
+        const provenance = showProvenance ? classifyDryRunStepProvenance(step) : null;
         return <div key={index} className="studio-test-step-detail">
           <h3>{stepName(step.nodeId)}</h3>
+                    {provenance && (
+                      <p className="studio-test-provenance-detail" data-provenance={provenance.kind}>
+                        <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
+                          {provenance.label}
+                        </Badge>
+                        <span className="studio-muted">{provenance.description}</span>
+                      </p>
+                    )}
                     {step.error && (
                       <p className="studio-test-error" role="alert">
                         <AlertCircle size={14} aria-hidden="true" />

@@ -26,6 +26,7 @@ export interface CodeNodeEditorProps {
   previewInput?: unknown;
   runner?: CodePreviewRunner | null;
   label?: string;
+  disabled?: boolean;
 }
 
 const PREVIEW_LOG_LABEL = 'Preview log (not available in production runner)';
@@ -114,6 +115,7 @@ export function CodeNodeEditor({
   previewInput = {},
   runner,
   label = 'Code',
+  disabled = false,
 }: CodeNodeEditorProps) {
   const baseId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -126,6 +128,7 @@ export function CodeNodeEditor({
   const visible = useMemo<InputSuggestion[]>(() => filterInputSuggestions(suggestions, query).slice(0, 60), [suggestions, query]);
 
   const insertSuggestion = (suggestion: InputSuggestion) => {
+    if (disabled) return;
     const area = textareaRef.current;
     const start = area ? area.selectionStart : value.length;
     const end = area ? area.selectionEnd : value.length;
@@ -160,6 +163,7 @@ export function CodeNodeEditor({
               type="button"
               role="radio"
               aria-checked={language === option.id}
+              disabled={disabled}
               className={`studio-button${language === option.id ? ' is-active' : ''}`}
               onClick={() => onLanguageChange(option.id)}
             >
@@ -182,6 +186,7 @@ export function CodeNodeEditor({
           ref={textareaRef}
           className={`w5c-code-input mono${highlighted ? '' : ' is-plain'}`}
           aria-labelledby={`${baseId}-label`}
+          disabled={disabled}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
@@ -210,7 +215,7 @@ export function CodeNodeEditor({
             <ul className="w5c-code-suggestions">
               {visible.map(item => (
                 <li key={item.insertText}>
-                  <button type="button" className="w5c-code-suggestion" onClick={() => insertSuggestion(item)}>
+                  <button type="button" className="w5c-code-suggestion" disabled={disabled} onClick={() => insertSuggestion(item)}>
                     <code className="mono">{item.insertText}</code>
                     <span className="studio-muted">
                       {item.type ?? item.source}
