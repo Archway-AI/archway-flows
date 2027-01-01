@@ -168,4 +168,4 @@ pnpm --filter @archwayai/flows-cli exec archway-flows validate commerce-unfulfil
 pnpm --filter @archwayai/flows-cli exec archway-flows test commerce-unfulfilled-48h-alert.flow.json --dry-run
 ```
 
-See the 4 standalone OSS Shopify recipes in `examples/standalone/` (starting with `examples/standalone/shopify-webhook-vip-order-tag.flow.json` and `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json`) and all 18 paired estate starter templates in `examples/templates/` for commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.
+See all 10 standalone OSS merchant workflows in `examples/standalone/` (starting with `examples/standalone/shopify-webhook-vip-order-tag.flow.json` and `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json`) and all 18 paired estate starter templates in `examples/templates/` for commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.

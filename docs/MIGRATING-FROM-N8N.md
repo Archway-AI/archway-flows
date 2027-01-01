@@ -135,4 +135,4 @@ Instead of silently dropping incompatible n8n constructs or forwarding mismatche
 6. Capture sample trigger payloads in `pinData` and run `archway-flows test <file> --dry-run` until every branch matches expected outputs with zero external writes and zero unreviewed `inconclusive` branches.
 7. Verify against a development store or provider sandbox (**Live provider-verified**), then deploy with `archway-flows plan` and `archway-flows apply --live`, monitoring `GET /v1/usage` and `GET /v1/audit/export`.
 
-See the 4 standalone OSS Shopify recipes in `examples/standalone/` and all 18 paired estate starter templates in `examples/templates/` for commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.
+See all 10 standalone OSS merchant workflows in `examples/standalone/` and all 18 paired estate starter templates in `examples/templates/` for commerce, subscriptions, reviews, campaigns, convert, crm, helpdesk, and operations patterns.

@@ -512,11 +512,13 @@ curl -fsS -X POST "http://127.0.0.1:4101/v1/runs/<run-id>/human-input" \
 
 ## Next Steps
 
-- Explore all 4 standalone OSS Shopify recipes in `examples/standalone/`:
+- Explore all 10 standalone OSS merchant workflows in `examples/standalone/` (see `examples/standalone/README.md` for required providers and scopes):
   - `examples/standalone/shopify-webhook-vip-order-tag.flow.json` (1-store VIP spend-tier order tagging)
-  - `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json` (approval-gated fulfillment hold + Slack alert)
-  - `examples/standalone/shopify-webhook-customer-vip-klaviyo.flow.json` (VIP customer tagging + Klaviyo + Slack)
-  - `examples/standalone/shopify-webhook-order-cancel-triage.flow.json` (cancelled order Gorgias ticket + Slack alert)
+  - `examples/standalone/shopify-webhook-high-value-hold-slack.flow.json` (approval-gated multi-location fulfillment hold + Slack alert)
+  - `examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json` (48h durable wait + post-wait `refresh_entity` + Slack alert + metafield)
+  - `examples/standalone/shopify-webhook-low-inventory-restock.flow.json` (paginated multi-location low-inventory alert)
+  - `examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json` (approval-gated payment capture, Shopify only)
+  - Plus 5 ecosystem workflows (Klaviyo VIP sync, Gorgias cancel triage, Loop Returns linked-order triage, Recharge failed-charge recovery, and Resend VIP thank-you email)
 - Deploying alongside Archway Connect and estate modules? Review the 18 paired Archway Estate templates in `examples/templates/` and [Standalone and paired deployments](ESTATE-COMPATIBILITY.md).
 - Read [Migrating from Shopify Flow](MIGRATING-FROM-SHOPIFY-FLOW.md) for the complete 27 exact vs 6 derived trigger mapping, Liquid filter, loop, and action reference.
 - Set up automated backups and rehearse disaster recovery using the [Backup and Restore Runbook](BACKUP-AND-RESTORE.md).
