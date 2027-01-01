@@ -871,21 +871,21 @@ describe('POST /api/playground/evaluate route boundary & proxy exclusion', () =>
     exact512KiB.set(jsonBytes, binaryHeader.byteLength);
     exact512KiB.fill(0x20, binaryHeader.byteLength + jsonBytes.byteLength);
 
-    // Build a quote-heavy trigger JSON of ~128,010 bytes whose outer JSON escaping expands well past the old 862,891-byte cap.
+    // Build a quote-heavy trigger JSON of exactly 128,010 bytes whose outer JSON escaping expands well past the old 862,891-byte cap.
     const baseTriggerObj = {
-      deliveryId: 'deliv-boundary-512k-128k',
+      deliveryId: 'deliv-boundary-512k-128k-1',
       receivedAt: '2026-12-27T14:00:00.000Z',
       payload: {
         id: 9007199254740993,
         name: '#5001',
         total_price: '349.50',
         currency: 'USD',
-        items: Array.from({ length: 31_950 }, () => 'a'),
+        items: Array.from({ length: 31_957 }, () => 'a'),
       },
     };
     const triggerJson = JSON.stringify(baseTriggerObj);
     const triggerBytes = Buffer.byteLength(triggerJson, 'utf8');
-    expect(triggerBytes).toBeGreaterThanOrEqual(127_500);
+    expect(triggerBytes).toBe(128_010);
     expect(triggerBytes).toBeLessThanOrEqual(MAX_PLAYGROUND_TRIGGER_BYTES);
 
     const combinedBody = JSON.stringify({
@@ -946,6 +946,55 @@ describe('POST /api/playground/evaluate route boundary & proxy exclusion', () =>
     );
     expect(overTriggerRes.status).toBe(413);
     expect(((await overTriggerRes.json()) as Record<string, unknown>).errorCode).toBe('PAYLOAD_TOO_LARGE');
+  });
+
+  it('accepts an exact 524,288-byte escape-heavy textual workflow whose JSON-serialized HTTP body exceeds the old 993,963-byte cap while failing closed at 524,289 decoded text bytes (P2-08 residual)', async () => {
+    const sample = getPlaygroundSample('shopify-vip-order-tag')!;
+    const baseSourceBytes = Buffer.byteLength(sample.source, 'utf8');
+    const padLength = MAX_PLAYGROUND_DECODED_SOURCE_BYTES - baseSourceBytes;
+    expect(padLength).toBeGreaterThan(0);
+
+    // Valid trailing JSON newline whitespace: 1 byte decoded, 2 bytes ("\n") inside outer JSON request body.
+    const exact512KiBText = sample.source + '\n'.repeat(padLength);
+    expect(Buffer.byteLength(exact512KiBText, 'utf8')).toBe(MAX_PLAYGROUND_DECODED_SOURCE_BYTES);
+
+    const serializedBody = JSON.stringify({
+      format: 'auto',
+      source: exact512KiBText,
+      triggerInputJson: sample.triggerInputJson,
+    });
+    const serializedHttpBytes = Buffer.byteLength(serializedBody, 'utf8');
+    expect(serializedHttpBytes).toBeGreaterThan(993_963);
+    expect(serializedHttpBytes).toBeLessThanOrEqual(MAX_PLAYGROUND_HTTP_BODY_BYTES);
+
+    const okRes = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: serializedBody,
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as Record<string, unknown>;
+    expect(okJson.ok).toBe(true);
+    expect(okJson.executedExternalWrites).toBe(0);
+
+    // 524,289 decoded text bytes (512 KiB + 1) -> fails closed with HTTP 413 PAYLOAD_TOO_LARGE
+    const overTextSource = exact512KiBText + '\n';
+    expect(Buffer.byteLength(overTextSource, 'utf8')).toBe(MAX_PLAYGROUND_DECODED_SOURCE_BYTES + 1);
+    const overTextRes = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'auto',
+          source: overTextSource,
+          triggerInputJson: sample.triggerInputJson,
+        }),
+      }),
+    );
+    expect(overTextRes.status).toBe(413);
+    expect(((await overTextRes.json()) as Record<string, unknown>).errorCode).toBe('PAYLOAD_TOO_LARGE');
   });
 
   it('exports effective simulated pinData in definitionJson and round-trips through the real built CLI binary with matching outcomes (P2-09)', async () => {
@@ -1177,6 +1226,197 @@ describe('POST /api/playground/evaluate route boundary & proxy exclusion', () =>
       expect(codeCliJson.ok).toBe(true);
       expect(codeCliJson.executedExternalWrites).toBe(0);
       expect(codeCliJson.simulatedDecisionPathVerified).toBe(true);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('emits --trigger ./trigger.json whenever custom trigger differs from embedded trigger pin and reproduces the exact skipped-lookup branch through the real compiled CLI (P2-14-04 / P2-09)', async () => {
+    const repoRoot = path.resolve(process.cwd(), '../..');
+    const cliDist = path.join(repoRoot, 'packages', 'cli', 'dist', 'index.js');
+    const workDir = mkdtempSync(path.join(tmpdir(), 'archway-pg-cli-trigger-parity-'));
+
+    try {
+      // Astra v14 counterexample: n8n high-value conditional workflow (threshold 250) with HTTP lookup on true branch and zero code nodes.
+      const conditionalLookupFlow = JSON.stringify({
+        name: 'High Value Conditional Lookup',
+        nodes: [
+          {
+            id: 't1',
+            name: 'Shopify Order Created',
+            type: 'n8n-nodes-base.shopifyTrigger',
+            typeVersion: 1,
+            parameters: { topic: 'orders/create' },
+          },
+          {
+            id: 'c1',
+            name: 'Check High Value',
+            type: 'n8n-nodes-base.if',
+            typeVersion: 2,
+            parameters: {
+              conditions: {
+                combinator: 'and',
+                conditions: [
+                  {
+                    leftValue: '={{ $json.total_price }}',
+                    rightValue: 250,
+                    operator: { type: 'number', operation: 'gte' },
+                  },
+                ],
+              },
+            },
+          },
+          {
+            id: 'h1',
+            name: 'Fetch Order Details',
+            type: 'n8n-nodes-base.httpRequest',
+            typeVersion: 4,
+            parameters: {
+              method: 'GET',
+              url: 'https://ops.store.example/orders/lookup',
+            },
+          },
+          {
+            id: 's1',
+            name: 'Notify Ops Slack',
+            type: 'n8n-nodes-base.slack',
+            typeVersion: 2,
+            parameters: {
+              channelId: '#ops-orders',
+              text: 'VIP order checked',
+            },
+          },
+        ],
+        connections: {
+          'Shopify Order Created': {
+            main: [[{ node: 'Check High Value', type: 'main', index: 0 }]],
+          },
+          'Check High Value': {
+            main: [[{ node: 'Fetch Order Details', type: 'main', index: 0 }], []],
+          },
+          'Fetch Order Details': {
+            main: [[{ node: 'Notify Ops Slack', type: 'main', index: 0 }]],
+          },
+        },
+      });
+
+      const embeddedTriggerPin = {
+        deliveryId: 'deliv-embedded-340',
+        receivedAt: '2026-12-27T14:15:00.000Z',
+        payload: { id: '9007199254740996', name: '#3400', total_price: 340 },
+      };
+      const customLowValueTrigger = {
+        deliveryId: 'deliv-custom-5',
+        receivedAt: '2026-12-27T14:16:00.000Z',
+        payload: { id: '9007199254740997', name: '#500', total_price: 5 },
+      };
+
+      const discover = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: conditionalLookupFlow,
+        triggerInputJson: JSON.stringify(customLowValueTrigger),
+      });
+      expect(discover.body.ok).toBe(true);
+      if (!discover.body.ok) return;
+      const triggerId = (discover.body.definition.trigger as { id?: string } | undefined)?.id;
+      const lookupId = discover.body.graph.nodes.find(n => n.type === 'http_request')?.id;
+      expect(triggerId).toBeTruthy();
+      expect(lookupId).toBeTruthy();
+
+      const pinnedLookupOutput = { order_id: '9007199254740996', tier: 'vip' };
+
+      // 1. Custom trigger (order total 5 < 250) differs from embedded trigger pin (order total 340 >= 250).
+      //    Lookup is skipped in playground -> zero pinWarnings -> cliCommand MUST STILL include --trigger ./trigger.json!
+      const evalOutcome = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: conditionalLookupFlow,
+        triggerInputJson: JSON.stringify(customLowValueTrigger),
+        pinData: {
+          [triggerId!]: embeddedTriggerPin,
+          [lookupId!]: pinnedLookupOutput,
+        },
+        ignorePins: false,
+      });
+      expect(evalOutcome.body.ok).toBe(true);
+      if (!evalOutcome.body.ok) return;
+      expect(evalOutcome.body.codeExecutionDisabled).toBe(false);
+      expect(evalOutcome.body.simulatedDecisionPathVerified).toBe(true);
+      expect(evalOutcome.body.simulation.pinWarnings).toEqual([]);
+      const pgLookupStep = evalOutcome.body.simulation.steps.find(s => s.nodeId === lookupId);
+      expect(pgLookupStep?.status).toBe('unreached');
+      expect(pgLookupStep?.provenance).toBe('skipped');
+      expect(evalOutcome.body.cliCommand).toContain('--trigger ./trigger.json');
+      expect(evalOutcome.body.cliCommand).toBe(
+        `node packages/cli/dist/index.js test ${evalOutcome.body.exportFilename} --trigger ./trigger.json --dry-run --strict`,
+      );
+
+      // Write exported flow + trigger to tmpdir and execute the real compiled CLI with the exact generated flags.
+      const flowPath = path.join(workDir, evalOutcome.body.exportFilename);
+      const triggerPath = path.join(workDir, evalOutcome.body.exportTriggerFilename!);
+      writeFileSync(flowPath, evalOutcome.body.definitionJson, 'utf8');
+      writeFileSync(triggerPath, evalOutcome.body.triggerFixtureJson!, 'utf8');
+
+      const generatedArgs = evalOutcome.body.cliCommand
+        .replace(/^node packages\/cli\/dist\/index\.js\s+/, '')
+        .split(/\s+/);
+      const cliRun = spawnSync(process.execPath, [cliDist, ...generatedArgs], {
+        cwd: workDir,
+        encoding: 'utf8',
+      });
+      expect(cliRun.status, cliRun.stderr || cliRun.stdout).toBe(0);
+      const cliJson = JSON.parse(cliRun.stdout) as {
+        ok: boolean;
+        executedExternalWrites: number;
+        liveProviderVerified: boolean;
+        simulatedDecisionPathVerified: boolean;
+        pinWarnings?: string[];
+        steps: Array<{ nodeId: string; usedPinData?: boolean }>;
+      };
+      expect(cliJson.ok).toBe(true);
+      expect(cliJson.executedExternalWrites).toBe(0);
+      expect(cliJson.liveProviderVerified).toBe(false);
+      expect(cliJson.simulatedDecisionPathVerified).toBe(true);
+      expect(cliJson.pinWarnings).toBeUndefined();
+      // Identical branch outcome: HTTP lookup is skipped in CLI too!
+      expect(cliJson.steps.some(s => s.nodeId === lookupId)).toBe(false);
+
+      // Control proof: omitting --trigger on the same exported flow takes the embedded 340 branch and executes lookupId!
+      const withoutTriggerCli = spawnSync(
+        process.execPath,
+        [cliDist, 'test', evalOutcome.body.exportFilename, '--dry-run', '--strict'],
+        { cwd: workDir, encoding: 'utf8' },
+      );
+      expect(withoutTriggerCli.status, withoutTriggerCli.stderr || withoutTriggerCli.stdout).toBe(0);
+      const withoutTriggerJson = JSON.parse(withoutTriggerCli.stdout) as {
+        steps: Array<{ nodeId: string; usedPinData?: boolean }>;
+      };
+      expect(withoutTriggerJson.steps.find(s => s.nodeId === lookupId)?.usedPinData).toBe(true);
+
+      // 2. When submitted trigger IS deep-equal to embedded trigger pin (even with reversed key order),
+      //    --trigger ./trigger.json is safely omitted and the real CLI reproduces the exact pinned lookup branch.
+      const reorderedMatchingTrigger = {
+        payload: { total_price: 340, name: '#3400', id: '9007199254740996' },
+        receivedAt: '2026-12-27T14:15:00.000Z',
+        deliveryId: 'deliv-embedded-340',
+      };
+      const equalTriggerOutcome = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: conditionalLookupFlow,
+        triggerInputJson: JSON.stringify(reorderedMatchingTrigger),
+        pinData: {
+          [triggerId!]: embeddedTriggerPin,
+          [lookupId!]: pinnedLookupOutput,
+        },
+        ignorePins: false,
+      });
+      expect(equalTriggerOutcome.body.ok).toBe(true);
+      if (!equalTriggerOutcome.body.ok) return;
+      expect(equalTriggerOutcome.body.cliCommand).toBe(
+        `node packages/cli/dist/index.js test ${equalTriggerOutcome.body.exportFilename} --dry-run --strict`,
+      );
+      expect(
+        equalTriggerOutcome.body.simulation.steps.find(s => s.nodeId === lookupId)?.usedPinData,
+      ).toBe(true);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

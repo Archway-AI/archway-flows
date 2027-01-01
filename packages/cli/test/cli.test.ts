@@ -2375,6 +2375,79 @@ test('test --input preserves 64-bit integer IDs, warns on shadowed pinData, and 
   assert.equal(triggerOnlyBody.steps.find(s => s.nodeId === 'get_order')?.usedPinData, false);
   assert.ok(triggerOnlyBody.steps.some(s => s.nodeId === 'tag_platinum'));
 
+  // 5b. Custom --trigger canonically equal to pinData[trigger.id] (different key order) emits 0 pinWarnings and exits 0 under --strict.
+  const matchingTriggerPath = join(workDir, 'matching-trigger.json');
+  await writeFile(
+    matchingTriggerPath,
+    JSON.stringify({
+      payload: { total_price: '610.00', id: '820982911946154500' },
+      eventType: 'orders/paid',
+      provider: 'shopify',
+    }),
+  );
+  const matchingTriggerRun = capture();
+  assert.equal(
+    await runCli(['test', flowPath, '--trigger', matchingTriggerPath, '--dry-run', '--strict'], matchingTriggerRun.io),
+    0,
+  );
+  const matchingTriggerBody = JSON.parse(matchingTriggerRun.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    pinWarnings?: string[];
+  };
+  assert.equal(matchingTriggerBody.ok, true);
+  assert.equal(matchingTriggerBody.simulatedDecisionPathVerified, true);
+  assert.equal(matchingTriggerBody.pinWarnings, undefined);
+
+  // 5c. Custom --trigger that skips a statically pinned branch emits 0 pinWarnings and exits 0 under --strict (aligned with simulator.ts).
+  const conditionalPinnedFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'conditional-pinned-branch',
+    title: 'Conditional pinned lookup branch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      on_order: { payload: { total_price: 340 } },
+      fetch_details: { tier: 'vip' },
+    },
+    trigger: { id: 'on_order', type: 'webhook', provider: 'shopify', topic: 'orders/create' },
+    nodes: [
+      {
+        id: 'is_high_value',
+        type: 'branch',
+        condition: { op: 'gte', path: 'trigger.payload.total_price', value: 250 },
+      },
+      {
+        id: 'fetch_details',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://ops.store.example/orders/lookup',
+      },
+    ],
+    edges: [
+      { from: 'on_order', port: 'out', to: 'is_high_value' },
+      { from: 'is_high_value', port: 'true', to: 'fetch_details' },
+    ],
+  };
+  const condFlowPath = join(workDir, 'conditional-pinned.flow.json');
+  const lowTriggerPath = join(workDir, 'low-trigger.json');
+  await writeFile(condFlowPath, JSON.stringify(conditionalPinnedFlow));
+  await writeFile(lowTriggerPath, JSON.stringify({ payload: { total_price: 5 } }));
+  const skippedBranchRun = capture();
+  assert.equal(
+    await runCli(['test', condFlowPath, '--trigger', lowTriggerPath, '--dry-run', '--strict'], skippedBranchRun.io),
+    0,
+  );
+  const skippedBranchBody = JSON.parse(skippedBranchRun.out()) as {
+    ok: boolean;
+    simulatedDecisionPathVerified: boolean;
+    pinWarnings?: string[];
+    steps: Array<{ nodeId: string }>;
+  };
+  assert.equal(skippedBranchBody.ok, true);
+  assert.equal(skippedBranchBody.simulatedDecisionPathVerified, true);
+  assert.equal(skippedBranchBody.pinWarnings, undefined);
+  assert.equal(skippedBranchBody.steps.some(s => s.nodeId === 'fetch_details'), false);
+
   // 6. Reject combining --trigger with --input and reject test-only flags on other commands.
   for (const [argv, pattern] of [
     [['test', flowPath, '--trigger', customInputPath, '--input', customInputRaw], /--trigger cannot be combined with --input/],

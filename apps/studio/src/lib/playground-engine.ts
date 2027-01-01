@@ -79,6 +79,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+export function deepStableEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === 0 && b === 0) return true;
+  if (depth > 64) return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepStableEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA)
+    .filter(key => recA[key] !== undefined)
+    .sort();
+  const keysB = Object.keys(recB)
+    .filter(key => recB[key] !== undefined)
+    .sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i]!;
+    if (key !== keysB[i]) return false;
+    if (!deepStableEqual(recA[key], recB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
 function normalizeSchemaObj(raw: unknown): Record<string, unknown> {
   if (raw === true) return {};
   if (isRecord(raw)) return raw;
@@ -745,15 +776,14 @@ export async function evaluatePlaygroundWorkflow(
       ? effectiveDefinition.trigger.id
       : undefined;
   const effectivePins = isRecord(effectiveDefinition.pinData) ? effectiveDefinition.pinData : undefined;
-  const hasEmbeddedTriggerAndStepPins =
+  const embeddedTriggerMatchesSubmitted =
     request.ignorePins !== true &&
     effectiveTriggerId !== undefined &&
     effectivePins !== undefined &&
     Object.hasOwn(effectivePins, effectiveTriggerId) &&
-    Object.keys(effectivePins).some(id => id !== effectiveTriggerId) &&
-    simulation.pinWarnings.length === 0;
+    deepStableEqual(core.triggerPayload, effectivePins[effectiveTriggerId]);
   const cliParts = [`node packages/cli/dist/index.js test ${exportFilename}`];
-  if (exportTriggerFilename && !hasEmbeddedTriggerAndStepPins) {
+  if (exportTriggerFilename && !embeddedTriggerMatchesSubmitted) {
     cliParts.push(`--trigger ./${exportTriggerFilename}`);
   }
   if (request.ignorePins === true) {

@@ -4,7 +4,7 @@ import type { PreActivationSummary } from './merchant-config-checklist';
 export const MAX_PLAYGROUND_DECODED_SOURCE_BYTES = 512 * 1024;
 export const MAX_PLAYGROUND_TRIGGER_BYTES = 128 * 1024;
 export const MAX_PLAYGROUND_HTTP_BODY_BYTES =
-  Math.ceil((MAX_PLAYGROUND_DECODED_SOURCE_BYTES * 4) / 3) +
+  MAX_PLAYGROUND_DECODED_SOURCE_BYTES * 2 +
   MAX_PLAYGROUND_TRIGGER_BYTES * 2 +
   32 * 1024;
 /** Backward-compatible alias for the 512 KiB decoded workflow source limit. */

@@ -323,4 +323,87 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent).toContain('Automatic post-wait refresh inserted');
     expect(host.textContent).toContain('0 external writes performed');
   });
+
+  it('preserves File B as "Not yet submitted." and discards stale File A results when File B is staged while File A is still in flight (P2-14-05)', async () => {
+    const releaseGates: Array<() => void> = [];
+    const fetchSpy = installLivePlaygroundFetch({
+      defer: () =>
+        new Promise<void>(resolve => {
+          releaseGates.push(resolve);
+        }),
+    });
+
+    const host = await mountPlayground(null);
+    const sampleA = getPlaygroundSample('shopify-vip-order-tag')!;
+    const sampleB = getPlaygroundSample('shopify-high-value-hold-wait')!;
+    const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    async function stageFile(filename: string, contents: string) {
+      const file = new File([contents], filename, { type: 'application/octet-stream' });
+      Object.defineProperty(fileInput, 'files', {
+        configurable: true,
+        value: [file],
+      });
+      await act(async () => {
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
+
+    // 1. Stage File A and click Import & Simulate with its fetch held in flight.
+    await stageFile(sampleA.filename, sampleA.source);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-staged-file="true"]')?.getAttribute('data-submission-state')).toBe(
+      'staged',
+    );
+
+    const submitBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
+    expect(submitBtn).toBeDefined();
+    await click(submitBtn, false);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(releaseGates.length).toBe(1);
+    expect(host.querySelector('[data-staged-file="true"]')?.getAttribute('data-submission-state')).toBe(
+      'submitting',
+    );
+
+    // 2. While File A is STILL in flight, stage File B.
+    await stageFile(sampleB.filename, sampleB.source);
+    const stagedB = host.querySelector('[data-staged-file="true"]');
+    expect(stagedB).not.toBeNull();
+    expect(stagedB?.getAttribute('data-submission-state')).toBe('staged');
+    expect(stagedB?.textContent).toContain(sampleB.filename);
+    expect(stagedB?.textContent).toContain('Not yet submitted.');
+
+    // 3. Resolve File A's deferred promise -> File B MUST STILL say "Not yet submitted." and stale File A result MUST be discarded!
+    releaseGates[0]!();
+    await flushPendingFetches();
+
+    const afterStaleResolve = host.querySelector('[data-staged-file="true"]');
+    expect(afterStaleResolve).not.toBeNull();
+    expect(afterStaleResolve?.getAttribute('data-submission-state')).toBe('staged');
+    expect(afterStaleResolve?.textContent).toContain(sampleB.filename);
+    expect(afterStaleResolve?.textContent).toContain('Not yet submitted.');
+    expect(afterStaleResolve?.textContent).not.toContain('Submitted to /api/playground/evaluate');
+    expect(host.textContent).not.toContain('VIP Order Tagging & Slack Alert');
+
+    // 4. Explicitly clicking Import & Simulate now submits File B and updates File B to submitted.
+    const submitFileBBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
+    expect(submitFileBBtn).toBeDefined();
+    expect(submitFileBBtn?.disabled).toBe(false);
+    await click(submitFileBBtn, false);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(releaseGates.length).toBe(2);
+    releaseGates[1]!();
+    await flushPendingFetches();
+
+    const submittedB = host.querySelector('[data-staged-file="true"]');
+    expect(submittedB?.getAttribute('data-submission-state')).toBe('submitted');
+    expect(submittedB?.textContent).toContain(sampleB.filename);
+    expect(host.textContent).toContain('High-Value Order Hold + 60m Wait');
+  });
 });

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,13 +24,46 @@ function escapeCell(value) {
 }
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const VALID_COMMIT_SOURCES = new Set(['git_head', 'explicit_override']);
 const VALID_DRY_RUN_OUTCOMES = new Set([
   'passed_zero_writes',
   'expected_activation_blocker',
   'failed',
 ]);
 
-export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel = 'corpus report') {
+export function resolveGitHeadSha(root = ROOT) {
+  try {
+    const gitSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .trim()
+      .toLowerCase();
+    if (COMMIT_SHA_RE.test(gitSha)) {
+      return gitSha;
+    }
+  } catch {
+    // Not inside a git checkout.
+  }
+  return null;
+}
+
+export function computeManifestSha256FromBytes(rawBytes) {
+  return createHash('sha256').update(rawBytes).digest('hex');
+}
+
+const DEFAULT_MANIFEST_SHA256 = existsSync(CORPUS_MANIFEST_PATH)
+  ? computeManifestSha256FromBytes(readFileSync(CORPUS_MANIFEST_PATH))
+  : null;
+
+export function validateMeasuredCorpusReport(
+  report,
+  corpusFixtures,
+  sourceLabel = 'corpus report',
+  options = {},
+) {
   if (!report || typeof report !== 'object' || Array.isArray(report)) {
     throw new Error(`Invalid corpus verification report at ${sourceLabel}: expected JSON object.`);
   }
@@ -42,8 +77,62 @@ export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel
       `Invalid commitSha in ${sourceLabel}: expected 40-character lowercase hex SHA, got "${String(report.commitSha)}".`,
     );
   }
-  if (typeof report.wasmVerified !== 'boolean') {
-    throw new Error(`Invalid wasmVerified flag in ${sourceLabel}: expected boolean.`);
+  if (typeof report.commitSource !== 'string' || !VALID_COMMIT_SOURCES.has(report.commitSource)) {
+    throw new Error(
+      `Invalid commitSource in ${sourceLabel}: expected "git_head" or "explicit_override", got "${String(report.commitSource)}".`,
+    );
+  }
+
+  const hasExpectedCommit = options.expectedCommit !== undefined && options.expectedCommit !== null;
+  if (hasExpectedCommit) {
+    const normalizedExpectedCommit = String(options.expectedCommit).trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(normalizedExpectedCommit)) {
+      throw new Error(
+        `Invalid --expected-commit SHA "${options.expectedCommit}": expected a 40-character hexadecimal git commit SHA.`,
+      );
+    }
+    if (report.commitSha !== normalizedExpectedCommit) {
+      throw new Error(
+        `Commit SHA mismatch in ${sourceLabel}: report commitSha "${report.commitSha}" does not match --expected-commit "${normalizedExpectedCommit}".`,
+      );
+    }
+  } else {
+    if (report.commitSource !== 'git_head') {
+      throw new Error(
+        `Unbound commitSource "${report.commitSource}" in ${sourceLabel}: pass --expected-commit <sha> to accept a non-git_head corpus report.`,
+      );
+    }
+    const gitHeadSha =
+      options.gitHeadSha !== undefined
+        ? options.gitHeadSha
+        : resolveGitHeadSha(options.root ?? ROOT);
+    if (gitHeadSha !== null && report.commitSha !== gitHeadSha) {
+      throw new Error(
+        `Commit SHA mismatch in ${sourceLabel}: report commitSha "${report.commitSha}" does not match Git HEAD "${gitHeadSha}".`,
+      );
+    }
+  }
+
+  if (typeof report.manifestSha256 !== 'string' || !SHA256_HEX_RE.test(report.manifestSha256)) {
+    throw new Error(
+      `Invalid manifestSha256 in ${sourceLabel}: expected 64-character lowercase hex SHA-256, got "${String(report.manifestSha256)}".`,
+    );
+  }
+  const expectedManifestSha256 =
+    options.manifestSha256 !== undefined
+      ? options.manifestSha256
+      : DEFAULT_MANIFEST_SHA256;
+  if (expectedManifestSha256 !== null && report.manifestSha256 !== expectedManifestSha256) {
+    throw new Error(
+      `Manifest SHA-256 mismatch in ${sourceLabel}: report manifestSha256 "${report.manifestSha256}" does not match current manifest "${expectedManifestSha256}".`,
+    );
+  }
+
+  if (report.wasmRequired !== true) {
+    throw new Error(`Invalid wasmRequired flag in ${sourceLabel}: expected true.`);
+  }
+  if (report.wasmVerified !== true) {
+    throw new Error(`Invalid wasmVerified flag in ${sourceLabel}: expected true.`);
   }
   if (!Array.isArray(report.results)) {
     throw new Error(`Invalid results array in ${sourceLabel}.`);
@@ -80,6 +169,39 @@ export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel
         `Fixture "${row.id}" in ${sourceLabel} has invalid dryRunOutcome "${String(row.dryRunOutcome)}".`,
       );
     }
+    if (typeof row.migrationStatus !== 'string' || !row.migrationStatus.trim()) {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} is missing migrationStatus.`);
+    }
+    if (!Number.isInteger(row.blockers) || row.blockers < 0) {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has invalid blockers count "${String(row.blockers)}".`);
+    }
+    if (typeof row.wasmValidated !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean wasmValidated value.`);
+    }
+    if (typeof row.secretsClean !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean secretsClean value.`);
+    }
+    if (row.secrets !== undefined) {
+      if (!Number.isInteger(row.secrets) || row.secrets < 0) {
+        throw new Error(`Fixture "${row.id}" in ${sourceLabel} has invalid secrets count "${String(row.secrets)}".`);
+      }
+      if ((row.secrets === 0) !== row.secretsClean) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} has inconsistent secrets=${row.secrets} and secretsClean=${row.secretsClean}.`,
+        );
+      }
+    }
+    if (typeof row.strictDryRunExecuted !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean strictDryRunExecuted value.`);
+    }
+    if (typeof row.strictDryRunPassed !== 'boolean') {
+      throw new Error(`Fixture "${row.id}" in ${sourceLabel} has non-boolean strictDryRunPassed value.`);
+    }
+    if (row.strictDryRunPassed && !row.strictDryRunExecuted) {
+      throw new Error(
+        `Fixture "${row.id}" in ${sourceLabel} claims strictDryRunPassed=true with strictDryRunExecuted=false.`,
+      );
+    }
 
     const manifestExpectStrict = Boolean(manifestFixture.expectDryRunStrict);
     if (row.expectDryRunStrict !== manifestExpectStrict) {
@@ -93,13 +215,58 @@ export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel
           `Fixture "${row.id}" in ${sourceLabel} is marked passed=true but contains ${row.errors.length} error(s).`,
         );
       }
-      const expectedOutcome = manifestExpectStrict
-        ? 'passed_zero_writes'
-        : 'expected_activation_blocker';
-      if (row.dryRunOutcome !== expectedOutcome) {
+      if (row.wasmValidated !== true) {
         throw new Error(
-          `Fixture "${row.id}" in ${sourceLabel} has dryRunOutcome="${row.dryRunOutcome}", expected "${expectedOutcome}" for manifest expectation expectDryRunStrict=${manifestExpectStrict}.`,
+          `Fixture "${row.id}" in ${sourceLabel} is marked passed=true but wasmValidated=${row.wasmValidated}.`,
         );
+      }
+      if (row.secretsClean !== true) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} is marked passed=true but secretsClean=${row.secretsClean}.`,
+        );
+      }
+      if (row.migrationStatus !== manifestFixture.expectedMigrationStatus) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} has migrationStatus="${row.migrationStatus}", expected "${manifestFixture.expectedMigrationStatus}" from manifest.`,
+        );
+      }
+      if (row.blockers !== manifestFixture.expectedBlockerCount) {
+        throw new Error(
+          `Fixture "${row.id}" in ${sourceLabel} has blockers=${row.blockers}, expected ${manifestFixture.expectedBlockerCount} from manifest.`,
+        );
+      }
+      if (manifestExpectStrict) {
+        if (row.dryRunOutcome !== 'passed_zero_writes') {
+          throw new Error(
+            `Fixture "${row.id}" in ${sourceLabel} has dryRunOutcome="${row.dryRunOutcome}", expected "passed_zero_writes" for manifest expectation expectDryRunStrict=true.`,
+          );
+        }
+        if (row.blockers !== 0) {
+          throw new Error(
+            `Strict fixture "${row.id}" in ${sourceLabel} must have blockers=0, got ${row.blockers}.`,
+          );
+        }
+        if (row.strictDryRunExecuted !== true || row.strictDryRunPassed !== true) {
+          throw new Error(
+            `Strict fixture "${row.id}" in ${sourceLabel} must have strictDryRunExecuted=true and strictDryRunPassed=true, got executed=${row.strictDryRunExecuted}, passed=${row.strictDryRunPassed}.`,
+          );
+        }
+      } else {
+        if (row.dryRunOutcome !== 'expected_activation_blocker') {
+          throw new Error(
+            `Fixture "${row.id}" in ${sourceLabel} has dryRunOutcome="${row.dryRunOutcome}", expected "expected_activation_blocker" for manifest expectation expectDryRunStrict=false.`,
+          );
+        }
+        if (row.blockers < 1) {
+          throw new Error(
+            `Blocker fixture "${row.id}" in ${sourceLabel} must have blockers>=1, got ${row.blockers}.`,
+          );
+        }
+        if (row.strictDryRunExecuted !== false || row.strictDryRunPassed !== false) {
+          throw new Error(
+            `Blocker fixture "${row.id}" in ${sourceLabel} must have strictDryRunExecuted=false and strictDryRunPassed=false, got executed=${row.strictDryRunExecuted}, passed=${row.strictDryRunPassed}.`,
+          );
+        }
       }
     } else if (row.dryRunOutcome !== 'failed') {
       throw new Error(
@@ -147,16 +314,16 @@ export function validateMeasuredCorpusReport(report, corpusFixtures, sourceLabel
   return { report, byId };
 }
 
-function loadMeasuredCorpusReport(reportPath, corpusFixtures) {
+function loadMeasuredCorpusReport(reportPath, corpusFixtures, options = {}) {
   const resolved = path.resolve(reportPath);
   if (!existsSync(resolved)) {
     throw new Error(`Corpus report not found: ${resolved}`);
   }
   const report = JSON.parse(readFileSync(resolved, 'utf8'));
-  return validateMeasuredCorpusReport(report, corpusFixtures, resolved);
+  return validateMeasuredCorpusReport(report, corpusFixtures, resolved, options);
 }
 
-export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
+export async function generateCompatibilityMatrix({ corpusReportPath, expectedCommit } = {}) {
   if (!existsSync(EXTENSIONS_DIST) || !existsSync(COMMERCE_MCP_DIST)) {
     throw new Error(
       'Built artifacts missing. Run: pnpm --filter @archwayai/flows-extensions --filter @archwayai/flows-commerce-mcp build',
@@ -285,8 +452,14 @@ export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
   const corpusStrictDryRunCount = corpusFixtures.filter(f => Boolean(f.expectDryRunStrict)).length;
   const corpusBlockerCount = corpusFixtures.filter(f => !f.expectDryRunStrict).length;
 
+  const liveManifestSha256 = existsSync(CORPUS_MANIFEST_PATH)
+    ? computeManifestSha256FromBytes(readFileSync(CORPUS_MANIFEST_PATH))
+    : null;
   const measuredCorpus = corpusReportPath
-    ? loadMeasuredCorpusReport(corpusReportPath, corpusFixtures)
+    ? loadMeasuredCorpusReport(corpusReportPath, corpusFixtures, {
+        ...(expectedCommit !== undefined ? { expectedCommit } : {}),
+        manifestSha256: liveManifestSha256,
+      })
     : null;
   const measuredShortSha = measuredCorpus ? measuredCorpus.report.commitSha.slice(0, 12) : null;
 
@@ -492,6 +665,7 @@ export async function generateCompatibilityMatrix({ corpusReportPath } = {}) {
 function parseCliArgs(argv) {
   let checkOnly = false;
   let corpusReportPath;
+  let expectedCommit;
   let outPath;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -502,6 +676,11 @@ function parseCliArgs(argv) {
       if (!corpusReportPath) {
         throw new Error('--corpus-report requires a JSON report path');
       }
+    } else if (arg === '--expected-commit') {
+      expectedCommit = argv[++i];
+      if (!expectedCommit) {
+        throw new Error('--expected-commit requires a 40-character hexadecimal git commit SHA');
+      }
     } else if (arg === '--out') {
       outPath = argv[++i];
       if (!outPath) {
@@ -511,14 +690,14 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
-  return { checkOnly, corpusReportPath, outPath };
+  return { checkOnly, corpusReportPath, expectedCommit, outPath };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { checkOnly, corpusReportPath, outPath } = parseCliArgs(process.argv.slice(2));
+  const { checkOnly, corpusReportPath, expectedCommit, outPath } = parseCliArgs(process.argv.slice(2));
   const targetPath = outPath ? path.resolve(outPath) : OUTPUT_PATH;
-  const { markdown, summary } = await generateCompatibilityMatrix({ corpusReportPath });
+  const { markdown, summary } = await generateCompatibilityMatrix({ corpusReportPath, expectedCommit });
   if (checkOnly) {
     if (!existsSync(targetPath)) {
       console.error(`FAIL: ${path.relative(ROOT, targetPath)} does not exist. Run: node scripts/generate-compatibility-matrix.mjs`);
