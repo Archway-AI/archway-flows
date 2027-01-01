@@ -268,6 +268,20 @@ export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<stri
         { status: response.status },
       );
 
+      assertMatchingRechargeResourceId(
+        rawSubId,
+        containers.flatMap(container => {
+          const nestedSub = isObject(container.subscription) ? container.subscription : undefined;
+          return [
+            container.subscription_id,
+            ...(nestedSub ? [nestedSub.id, nestedSub.subscription_id] : []),
+          ];
+        }),
+        'subscription_id',
+        'recharge_skip_charge',
+        { status: response.status },
+      );
+
       const rawStatus =
         nonEmptyStr(chargeObj?.status) ??
         nonEmptyStr(chargeObj?.state) ??

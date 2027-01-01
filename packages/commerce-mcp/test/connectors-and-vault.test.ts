@@ -1551,7 +1551,7 @@ test('recharge_skip_charge fails closed with UPSTREAM_ERROR on empty, refused, m
   }
 });
 
-test('Astra 6.3 v9 P1-2: recharge_get_subscription and recharge_skip_charge reject mismatched id/subscription_id/charge_id with UPSTREAM_ERROR', async (t) => {
+test('recharge_get_subscription and recharge_skip_charge reject mismatched id/subscription_id/charge_id with UPSTREAM_ERROR', async (t) => {
   const { fetchImpl } = makeMockFetch(call => {
     const parsed = new URL(call.url);
     if (call.method === 'GET' && parsed.pathname === '/subscriptions/rc_sub_801') {
@@ -1569,24 +1569,47 @@ test('Astra 6.3 v9 P1-2: recharge_get_subscription and recharge_skip_charge reje
     if (call.method === 'POST' && parsed.pathname === '/charges/42/skip') {
       return { status: 200, body: { charge_id: 999, status: 'skipped' } };
     }
+    if (call.method === 'POST' && parsed.pathname === '/charges/42_top_sub_mismatch/skip') {
+      return { status: 200, body: { charge_id: '42_top_sub_mismatch', subscription_id: 999, status: 'skipped' } };
+    }
+    if (call.method === 'POST' && parsed.pathname === '/charges/42_nested_sub_mismatch/skip') {
+      return { status: 200, body: { charge: { id: '42_nested_sub_mismatch', subscription_id: 999, status: 'skipped' } } };
+    }
+    if (call.method === 'POST' && parsed.pathname === '/charges/42_conflicting_sub/skip') {
+      return {
+        status: 200,
+        body: {
+          subscription_id: 801,
+          charge: { id: '42_conflicting_sub', subscription_id: 999, status: 'skipped' },
+        },
+      };
+    }
+    if (call.method === 'POST' && parsed.pathname === '/charges/42_matching_sub/skip') {
+      return {
+        status: 200,
+        body: {
+          subscription_id: 801,
+          charge: { id: '42_matching_sub', subscription_id: 801, status: 'skipped' },
+        },
+      };
+    }
     throw new Error(`unexpected Recharge request: ${call.method} ${call.url}`);
   });
 
-  const token = 'astra-v9-p1-2-recharge-id-token-0123456789';
+  const token = 'recharge-id-mismatch-validation-token-0123456789';
   const cfg = loadCommerceMcpConfigFromEnv({
     HOST: '127.0.0.1',
     PORT: '0',
     COMMERCE_MCP_TOKEN: token,
-    RECHARGE_API_TOKEN: 'rc_v9_p12_test',
+    RECHARGE_API_TOKEN: 'rc_id_mismatch_test',
   });
   const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
   t.after(() => started.close());
 
-  // Astra v9 case 1: Requested Recharge subscription rc_sub_801 -> returned 999 (and subscription_id / top-level / missing id) -> throws UPSTREAM_ERROR
   for (const subId of ['rc_sub_801', '801_sub_id_mismatch', '801_top_id_mismatch', '801_missing_id']) {
     const res = await mcpRpc(started.url, token, {
       jsonrpc: '2.0',
-      id: `v9-p12-sub-${subId}`,
+      id: `sub-mismatch-${subId}`,
       method: 'tools/call',
       params: { name: 'recharge_get_subscription', arguments: { subscription_id: subId } },
     });
@@ -1596,17 +1619,27 @@ test('Astra 6.3 v9 P1-2: recharge_get_subscription and recharge_skip_charge reje
     assert.equal(err.provider, 'recharge', subId);
   }
 
-  // Astra v9 case 4: Requested Recharge charge 42 -> returned { charge_id: 999, status: "skipped" } -> throws UPSTREAM_ERROR
-  const skipRes = await mcpRpc(started.url, token, {
+  for (const chargeId of ['42', '42_top_sub_mismatch', '42_nested_sub_mismatch', '42_conflicting_sub']) {
+    const skipRes = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `charge-mismatch-${chargeId}`,
+      method: 'tools/call',
+      params: { name: 'recharge_skip_charge', arguments: { charge_id: chargeId, subscription_id: '801' } },
+    });
+    assert.equal(skipRes.json.result.isError, true, chargeId);
+    const skipErr = JSON.parse(skipRes.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(skipErr.code, 'UPSTREAM_ERROR', chargeId);
+    assert.equal(skipErr.provider, 'recharge', chargeId);
+  }
+
+  const okRes = await mcpRpc(started.url, token, {
     jsonrpc: '2.0',
-    id: 'v9-p12-charge-42',
+    id: 'charge-match-42',
     method: 'tools/call',
-    params: { name: 'recharge_skip_charge', arguments: { charge_id: '42', subscription_id: 'rc_sub_801' } },
+    params: { name: 'recharge_skip_charge', arguments: { charge_id: '42_matching_sub', subscription_id: '801' } },
   });
-  assert.equal(skipRes.json.result.isError, true);
-  const skipErr = JSON.parse(skipRes.json.result.content[0].text) as { code: string; provider: string };
-  assert.equal(skipErr.code, 'UPSTREAM_ERROR');
-  assert.equal(skipErr.provider, 'recharge');
+  assert.notEqual(okRes.json.result.isError, true);
+  assert.deepEqual(okRes.json.result.structuredContent, { charge_id: '42_matching_sub', skipped: true });
 });
 
 test('gorgias_create_ticket sends messages[0].sender.email and fails closed with UPSTREAM_ERROR when response omits ticket id', async (t) => {
