@@ -8,7 +8,7 @@ import {
   SHOPIFY_TRIGGER_MAPPINGS,
   evaluateKernelExpr,
   importShopifyFlow,
-  parseJsonPreservingUnsafeIds,
+  parseShopifyFlowJsonPreservingUnsafeIds as parseJsonPreservingUnsafeIds,
   scanRawSecrets,
   sha256Hex,
   simulateFlowDryRun,

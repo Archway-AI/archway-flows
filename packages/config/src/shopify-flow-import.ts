@@ -927,7 +927,7 @@ function quoteUnsafeJsonIntegers(text: string): string | null {
   return chunks.join('');
 }
 
-export function parseJsonPreservingUnsafeIds(text: string): unknown {
+export function parseShopifyFlowJsonPreservingUnsafeIds(text: string): unknown {
   const rewritten = quoteUnsafeJsonIntegers(text);
   if (rewritten === null) {
     return JSON.parse(text);
@@ -938,7 +938,7 @@ export function parseJsonPreservingUnsafeIds(text: string): unknown {
 
 function parseAfterPrefix(rest: string): unknown {
   try {
-    return parseJsonPreservingUnsafeIds(rest);
+    return parseShopifyFlowJsonPreservingUnsafeIds(rest);
   } catch {
     throw new Error('Shopify Flow document is not valid JSON.');
   }
@@ -946,7 +946,7 @@ function parseAfterPrefix(rest: string): unknown {
 
 function parseTextBody(text: string): unknown {
   try {
-    return parseJsonPreservingUnsafeIds(text);
+    return parseShopifyFlowJsonPreservingUnsafeIds(text);
   } catch {
     let brace = text.indexOf('{');
     while (brace > 0) {
@@ -1532,7 +1532,7 @@ function decodeConfigFieldValue(key: string, value: unknown): unknown {
   if (trimmed.length === 0) return value;
   if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
     try {
-      const parsed: unknown = parseJsonPreservingUnsafeIds(trimmed);
+      const parsed: unknown = parseShopifyFlowJsonPreservingUnsafeIds(trimmed);
       if (Array.isArray(parsed) || isRecord(parsed)) {
         assertSafeTree(parsed, 0);
         return parsed;
@@ -4902,7 +4902,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         let parsed: unknown;
         let parsedOk = false;
         try {
-          parsed = parseJsonPreservingUnsafeIds(sentinelized);
+          parsed = parseShopifyFlowJsonPreservingUnsafeIds(sentinelized);
           parsedOk = true;
         } catch {
           parsedOk = false;
@@ -5003,7 +5003,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     ].find(v => v !== undefined);
     if (typeof source === 'string' && /^[\[{]/.test(source.trim())) {
       try {
-        const parsed: unknown = parseJsonPreservingUnsafeIds(source.trim());
+        const parsed: unknown = parseShopifyFlowJsonPreservingUnsafeIds(source.trim());
         assertSafeTree(parsed, 0);
         source = parsed;
       } catch {
