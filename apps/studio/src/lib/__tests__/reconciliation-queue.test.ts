@@ -1442,4 +1442,175 @@ describe('buildReconciliationQueue', () => {
       }
     }, 30_000);
   });
+
+  describe('Astra v15 discovery envelope validation & legacy fallback bounds', () => {
+    it('P2-14-02 / P2-15-02: FlowsApiClient.listReconciliationRuns rejects malformed HTTP 200 envelopes instead of returning empty healthy discovery', async () => {
+      const malformedCases: Array<{ readonly label: string; readonly response: () => Response }> = [
+        {
+          label: 'HTML bad gateway on HTTP 200',
+          response: () =>
+            new Response('<html>bad gateway</html>', {
+              status: 200,
+              headers: { 'Content-Type': 'text/html' },
+            }),
+        },
+        {
+          label: 'empty JSON object {}',
+          response: () =>
+            new Response(JSON.stringify({}), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        },
+        {
+          label: 'has_more: true with next_cursor: null',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: true,
+                next_cursor: null,
+                scan_truncated: false,
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            ),
+        },
+        {
+          label: 'has_more: true with empty next_cursor string',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: true,
+                next_cursor: '   ',
+                scan_truncated: false,
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            ),
+        },
+        {
+          label: 'missing scan_truncated boolean',
+          response: () =>
+            new Response(
+              JSON.stringify({
+                runs: [],
+                has_more: false,
+                next_cursor: null,
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            ),
+        },
+        {
+          label: 'JSON array instead of envelope object',
+          response: () =>
+            new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        },
+        {
+          label: 'JSON null instead of envelope object',
+          response: () =>
+            new Response('null', {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        },
+      ];
+
+      for (const testCase of malformedCases) {
+        const client = new FlowsApiClient({
+          baseUrl: '/api/flows',
+          fetch: vi.fn(async () => testCase.response()),
+        });
+        await expect(client.listReconciliationRuns(), testCase.label).rejects.toThrow();
+
+        const ds = createApiDataSource(
+          new FlowsApiClient({
+            baseUrl: '/api/flows',
+            fetch: vi.fn(async () => testCase.response()),
+          }),
+        );
+        await expect(ds.listReconciliationRunsPage!(), testCase.label).rejects.toThrow();
+      }
+
+      // Valid envelope parses cleanly
+      const validClient = new FlowsApiClient({
+        baseUrl: '/api/flows',
+        fetch: vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              runs: [],
+              include_resolved: false,
+              priority: 'financial',
+              has_more: false,
+              scan_truncated: false,
+              next_cursor: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      });
+      await expect(validClient.listReconciliationRuns()).resolves.toEqual({
+        runs: [],
+        include_resolved: false,
+        priority: 'financial',
+        has_more: false,
+        scan_truncated: false,
+        next_cursor: null,
+      });
+    });
+
+    it('P1-14-01 Residual A (client fallback): legacy resolution on shared approve_hold alias suppresses NEITHER of 2 independent approvals', () => {
+      const queue = buildReconciliationQueue({
+        runs: [
+          {
+            id: 'run_local_legacy_multi_app',
+            flowSlug: 'shopify-webhook-high-value-hold-slack',
+            flowTitle: 'Shopify High-Value Hold',
+            status: 'succeeded',
+            reconciliationResolution: {
+              resolvedAt: '2027-01-15T12:00:00.000Z',
+              resolvedBy: 'legacy_op',
+              note: 'Legacy v1 ack',
+              stepId: 'approve_hold',
+              category: 'approval_attention',
+            },
+            steps: [
+              {
+                id: 's1',
+                nodeId: 'approve_hold',
+                type: 'approval',
+                attempt: 1,
+                status: 'succeeded',
+                actionId: 'act_local_1',
+                output: { decision: 'expired', actionId: 'act_local_1' },
+              },
+              {
+                id: 's2',
+                nodeId: 'approve_hold',
+                type: 'approval',
+                attempt: 2,
+                status: 'succeeded',
+                actionId: 'act_local_2',
+                output: { decision: 'rejected', actionId: 'act_local_2' },
+              },
+            ],
+          },
+        ],
+      });
+      expect(queue.isHealthy).toBe(false);
+      expect(queue.items).toHaveLength(2);
+      expect(queue.items.map(i => i.ledgerActionId).sort()).toEqual(['act_local_1', 'act_local_2']);
+    });
+  });
 });

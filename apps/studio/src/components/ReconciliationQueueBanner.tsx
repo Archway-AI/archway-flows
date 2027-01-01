@@ -19,6 +19,7 @@ export interface ReconciliationQueueBannerProps {
   readonly onInspectItem?: (item: ReconciliationItem) => void;
   readonly buildInspectHref?: (item: ReconciliationItem) => string | null;
   readonly onResolveItem?: (item: ReconciliationItem, note?: string) => Promise<boolean | void> | boolean | void;
+  readonly resolvingItemId?: string | null;
   readonly resolvingItemKey?: string | null;
   readonly resolvingRunId?: string | null;
   readonly onRetryDiscovery?: () => void;
@@ -47,6 +48,7 @@ export function ReconciliationQueueBanner({
   onInspectItem,
   buildInspectHref,
   onResolveItem,
+  resolvingItemId,
   resolvingItemKey,
   resolvingRunId,
   onRetryDiscovery,
@@ -54,7 +56,7 @@ export function ReconciliationQueueBanner({
   loadingMore = false,
 }: ReconciliationQueueBannerProps) {
   const [expanded, setExpanded] = useState(false);
-  const [notesByItemKey, setNotesByItemKey] = useState<Readonly<Record<string, string>>>({});
+  const [notesByItemId, setNotesByItemId] = useState<Readonly<Record<string, string>>>({});
 
   if (queue.isHealthy) return null;
 
@@ -280,17 +282,20 @@ export function ReconciliationQueueBanner({
         <ul className="studio-reconciliation-list" aria-label="Prioritized reconciliation items">
           {visibleItems.map(item => {
             const href = buildInspectHref ? buildInspectHref(item) : null;
-            const itemKey = item.issueKey ?? item.id;
+            const itemId = item.id;
+            const activeBusyId = resolvingItemId ?? resolvingItemKey ?? null;
             const isItemBusy =
-              (resolvingItemKey !== undefined && resolvingItemKey !== null
-                ? resolvingItemKey === itemKey
-                : resolvingRunId === item.runId);
+              activeBusyId !== null
+                ? activeBusyId === itemId
+                : resolvingRunId === item.runId;
             return (
               <li
                 key={item.id}
                 className="studio-reconciliation-item"
                 data-reconciliation-item={item.category}
+                data-reconciliation-item-id={item.id}
                 data-reconciliation-issue-key={item.issueKey}
+                data-reconciliation-ledger-action={item.ledgerActionId}
                 data-severity={item.severity}
               >
                 <div className="studio-reconciliation-item-body">
@@ -312,35 +317,38 @@ export function ReconciliationQueueBanner({
                     <div
                       className="studio-reconciliation-resolve"
                       data-reconciliation-resolve={item.runId}
+                      data-reconciliation-resolve-item={item.id}
                       data-reconciliation-resolve-issue={item.issueKey}
                     >
                       <input
                         type="text"
                         className="studio-input studio-reconciliation-note-input"
+                        data-reconciliation-note-input={item.id}
                         aria-label={`Reconciliation note for ${item.title}`}
                         placeholder="Optional operator note"
                         disabled={isItemBusy}
-                        value={notesByItemKey[itemKey] ?? ''}
+                        value={notesByItemId[itemId] ?? ''}
                         onChange={event => {
                           const value = event.target.value;
-                          setNotesByItemKey(prev => ({ ...prev, [itemKey]: value }));
+                          setNotesByItemId(prev => ({ ...prev, [itemId]: value }));
                         }}
                       />
                       <button
                         type="button"
                         className="studio-button studio-reconciliation-resolve-btn"
                         data-reconciliation-resolve-btn={item.runId}
+                        data-reconciliation-resolve-item-btn={item.id}
                         data-reconciliation-resolve-issue-btn={item.issueKey}
                         disabled={isItemBusy}
                         onClick={() => {
-                          const noteText = (notesByItemKey[itemKey] ?? '').trim();
+                          const noteText = (notesByItemId[itemId] ?? '').trim();
                           void Promise.resolve(onResolveItem(item, noteText || undefined))
                             .then(outcome => {
                               if (outcome === false) return;
-                              setNotesByItemKey(prev => {
-                                if (!(itemKey in prev)) return prev;
+                              setNotesByItemId(prev => {
+                                if (!(itemId in prev)) return prev;
                                 const next = { ...prev };
-                                delete next[itemKey];
+                                delete next[itemId];
                                 return next;
                               });
                             })
@@ -356,6 +364,8 @@ export function ReconciliationQueueBanner({
                     <button
                       type="button"
                       className="studio-button studio-reconciliation-focus"
+                      data-reconciliation-focus-item={item.id}
+                      data-reconciliation-focus-action={item.ledgerActionId}
                       onClick={() => onInspectItem(item)}
                     >
                       Review run

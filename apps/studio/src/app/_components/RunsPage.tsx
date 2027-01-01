@@ -49,6 +49,127 @@ import { ResourceView, useResource, useUrlFilters } from './resource';
 ensureBrowserBuffer();
 
 const EVERY_AUTOMATION = '*';
+
+interface SelectedReviewTarget {
+  readonly runId: string;
+  readonly ledgerActionId?: string;
+  readonly focusStepId?: string;
+  readonly stepRecordId?: string;
+}
+
+interface PendingApprovalOption {
+  readonly actionId: string;
+  readonly nodeId: string | null;
+  readonly stepRecordId: string | null;
+  readonly targetLabel: string | null;
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function firstStringField(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  }
+  return null;
+}
+
+function extractApprovalTargetLabel(step: StudioRunStep | undefined): string | null {
+  if (!step) return null;
+  const inputObj = asPlainObject(step.input);
+  const outputObj = asPlainObject(step.output);
+  const containers = [inputObj, outputObj];
+  let fulfillmentOrderId: string | null = null;
+  let orderNumber: string | null = null;
+  let targetRef: string | null = null;
+  let orderId: string | null = null;
+  for (const container of containers) {
+    if (!fulfillmentOrderId) {
+      fulfillmentOrderId = firstStringField(container, ['fulfillment_order_id', 'fulfillmentOrderId']);
+    }
+    if (!orderNumber) {
+      orderNumber = firstStringField(container, ['order_number', 'orderNumber']);
+    }
+    if (!targetRef) {
+      targetRef = firstStringField(container, ['target', 'target_id', 'targetId', 'subject', 'summary']);
+    }
+    if (!orderId) {
+      orderId = firstStringField(container, ['order_id', 'orderId']);
+    }
+  }
+  if (fulfillmentOrderId) {
+    const foLabel = `Fulfillment order ${fulfillmentOrderId}`;
+    return orderNumber ? `Order ${orderNumber.replace(/^#/, '#')} · ${foLabel}` : foLabel;
+  }
+  if (targetRef) return targetRef;
+  if (orderNumber) return `Order ${orderNumber.replace(/^#/, '#')}`;
+  if (orderId) return `Order ${orderId}`;
+  return null;
+}
+
+function collectPendingApprovals(
+  run: StudioRun,
+  rows: readonly StudioRunStep[] = [],
+): readonly PendingApprovalOption[] {
+  const byActionId = new Map<string, PendingApprovalOption>();
+
+  for (const step of rows) {
+    if (step.status !== 'waiting_approval' || !step.actionId) continue;
+    byActionId.set(step.actionId, {
+      actionId: step.actionId,
+      nodeId: step.nodeId || null,
+      stepRecordId: step.id ?? null,
+      targetLabel: extractApprovalTargetLabel(step),
+    });
+  }
+
+  const summaryItems = run.reconciliationSummary?.items ?? run.reconciliation_summary?.items ?? [];
+  for (const item of summaryItems) {
+    if (
+      item.category !== 'approval_attention' ||
+      item.detailKind !== 'waiting_approval' ||
+      item.resolved ||
+      !item.ledgerActionId
+    ) {
+      continue;
+    }
+    const existing = byActionId.get(item.ledgerActionId);
+    if (!existing) {
+      byActionId.set(item.ledgerActionId, {
+        actionId: item.ledgerActionId,
+        nodeId: item.nodeId ?? (item.stepId && item.stepId !== '__run__' ? item.stepId : null),
+        stepRecordId: item.stepRecordId ?? null,
+        targetLabel: null,
+      });
+    } else if (!existing.stepRecordId && item.stepRecordId) {
+      byActionId.set(item.ledgerActionId, {
+        ...existing,
+        stepRecordId: item.stepRecordId,
+      });
+    }
+  }
+
+  if (byActionId.size === 0 && run.pendingActionId) {
+    byActionId.set(run.pendingActionId, {
+      actionId: run.pendingActionId,
+      nodeId: null,
+      stepRecordId: null,
+      targetLabel: null,
+    });
+  }
+
+  return [...byActionId.values()];
+}
+
 interface Again {
   readonly run: StudioRun;
   readonly nodeId: string;
@@ -152,11 +273,13 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [last, setLast] = useState<RunList>();
   if (resource.state === 'ready' && resource.data !== last) setLast(resource.data);
   const [chosen, setChosen] = useState<string>();
+  const [selectedReviewTarget, setSelectedReviewTarget] = useState<SelectedReviewTarget | null>(null);
   // Another link opens its own run, whatever was opened or hidden before.
   const [followed, setFollowed] = useState(wanted);
   if (followed !== wanted) {
     setFollowed(wanted);
     setChosen(undefined);
+    setSelectedReviewTarget(null);
   }
   const [again, setAgain] = useState<Again>();
   const [busy, setBusy] = useState(false);
@@ -164,7 +287,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
   const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
-  const [resolvingItemKey, setResolvingItemKey] = useState<string | null>(null);
+  const [resolvingItemId, setResolvingItemId] = useState<string | null>(null);
   const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
   const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
@@ -438,9 +561,8 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
     item: ReconciliationItem,
     note?: string,
   ): Promise<boolean> {
-    if (!dataSource.resolveReconciliation || resolvingItemKey) return false;
-    const itemKey = item.issueKey ?? item.id;
-    setResolvingItemKey(itemKey);
+    if (!dataSource.resolveReconciliation || resolvingItemId) return false;
+    setResolvingItemId(item.id);
     setProblem('');
     try {
       const targetStepId = item.stepId ?? item.focusStepId;
@@ -457,61 +579,90 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       setNotice(reason instanceof Error ? reason.message : 'Unable to mark run reconciled.');
       return false;
     } finally {
-      setResolvingItemKey(null);
+      setResolvingItemId(null);
     }
   }
 
   const featured = shown?.find(run => run.id === openId && runState(run).filter === 'failed');
   const remaining = shown?.filter(run => run !== featured) ?? [];
-  const renderRun = (run: StudioRun) => (
-    <RunRow
-      key={run.id}
-      run={run}
-      loadedSteps={loadedStepsByRunId.get(run.id)}
-      title={run.flowTitle ?? titles.get(run.flowSlug) ?? readableName(run.flowSlug)}
-      now={now}
-      open={openId === run.id}
-      linked={Boolean(wanted) && run.id === (opened?.id ?? wanted)}
-      onToggle={() => {
-          if (openId !== run.id && runState(run).filter === 'failed') setParam({ run: run.id, status: 'failed' });
-          setChosen(openId === run.id ? '' : run.id);
-        }}
-      actionLedgerUrl={actionLedgerUrl}
-      approvalBusy={approvalBusyRunId === run.id}
-      onApprovalDecision={
-        mayRunAgain && dataSource.submitApproval && run.pendingActionId
-          ? (targetRun, decision) => {
-              const actionId = targetRun.pendingActionId;
-              if (!actionId) return;
-              if (decision === 'declined') {
-                setDeclineReason('');
-                setDeclineTarget({ run: targetRun, actionId });
-              } else {
-                void decideApproval(targetRun, actionId, 'approved');
-              }
-            }
-          : undefined
-      }
-    >
-      {showSubject => <RunDetail
-        showSubject={showSubject}
+  const renderRun = (run: StudioRun) => {
+    const runTarget =
+      selectedReviewTarget && selectedReviewTarget.runId === run.id ? selectedReviewTarget : null;
+    const loadedStepsForRun = loadedStepsByRunId.get(run.id);
+    const pendingApprovalsForRow = collectPendingApprovals(run, loadedStepsForRun);
+    const effectiveRowActionId =
+      runTarget?.ledgerActionId ??
+      (pendingApprovalsForRow.length === 1
+        ? pendingApprovalsForRow[0]!.actionId
+        : pendingApprovalsForRow.length === 0
+          ? run.pendingActionId
+          : undefined);
+    const hasMultiplePendingApprovals = pendingApprovalsForRow.length > 1;
+    return (
+      <RunRow
+        key={run.id}
         run={run}
-        dataSource={dataSource}
+        loadedSteps={loadedStepsForRun}
+        title={run.flowTitle ?? titles.get(run.flowSlug) ?? readableName(run.flowSlug)}
+        now={now}
+        open={openId === run.id}
+        linked={Boolean(wanted) && run.id === (opened?.id ?? wanted)}
+        onToggle={() => {
+            if (openId !== run.id && runState(run).filter === 'failed') setParam({ run: run.id, status: 'failed' });
+            const nextId = openId === run.id ? '' : run.id;
+            setChosen(nextId);
+            if (!nextId || selectedReviewTarget?.runId !== nextId) {
+              setSelectedReviewTarget(null);
+            }
+          }}
         actionLedgerUrl={actionLedgerUrl}
-        mayRunAgain={mayRunAgain}
-        onStepsLoaded={handleRunStepsLoaded}
-        onApprovalDecided={decision => {
-          setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
-          refreshAll();
-        }}
-        onRunAgain={(nodeId, from, snapshot) => {
-          opener.current = from;
-          if (notice !== UNCERTAIN_REPLAY) setNotice('');
-          ask({ run, nodeId, snapshot });
-        }}
-      />}
-    </RunRow>
-  );
+        approvalBusy={approvalBusyRunId === run.id}
+        selectedActionId={effectiveRowActionId}
+        pendingApprovalCount={pendingApprovalsForRow.length}
+        onApprovalDecision={
+          mayRunAgain && dataSource.submitApproval && !hasMultiplePendingApprovals && effectiveRowActionId
+            ? (targetRun, targetActionId, decision) => {
+                if (!targetActionId) return;
+                if (decision === 'declined') {
+                  setDeclineReason('');
+                  setDeclineTarget({ run: targetRun, actionId: targetActionId });
+                } else {
+                  void decideApproval(targetRun, targetActionId, 'approved');
+                }
+              }
+            : undefined
+        }
+      >
+        {showSubject => <RunDetail
+          showSubject={showSubject}
+          run={run}
+          dataSource={dataSource}
+          actionLedgerUrl={actionLedgerUrl}
+          mayRunAgain={mayRunAgain}
+          selectedLedgerActionId={runTarget?.ledgerActionId}
+          selectedFocusStepId={runTarget?.focusStepId}
+          selectedStepRecordId={runTarget?.stepRecordId}
+          onSelectActionId={actionId => {
+            setSelectedReviewTarget(prev => ({
+              runId: run.id,
+              ledgerActionId: actionId,
+              ...(prev && prev.runId === run.id && prev.focusStepId ? { focusStepId: prev.focusStepId } : {}),
+            }));
+          }}
+          onStepsLoaded={handleRunStepsLoaded}
+          onApprovalDecided={decision => {
+            setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+            refreshAll();
+          }}
+          onRunAgain={(nodeId, from, snapshot) => {
+            opener.current = from;
+            if (notice !== UNCERTAIN_REPLAY) setNotice('');
+            ask({ run, nodeId, snapshot });
+          }}
+        />}
+      </RunRow>
+    );
+  };
 
   return (
     <div className="studio-page studio-runs">
@@ -555,7 +706,15 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
           queue={reconciliationQueue}
           activeCategory={activeQueueCategory}
           onSelectCategory={setQueueCategory}
-          onInspectItem={item => setChosen(item.runId)}
+          onInspectItem={item => {
+            setChosen(item.runId);
+            setSelectedReviewTarget({
+              runId: item.runId,
+              ...(item.ledgerActionId ? { ledgerActionId: item.ledgerActionId } : {}),
+              ...(item.focusStepId ? { focusStepId: item.focusStepId } : {}),
+              ...(item.stepRecordId ? { stepRecordId: item.stepRecordId } : {}),
+            });
+          }}
           buildInspectHref={item =>
             item.flowSlug
               ? `/flows/${encodeURIComponent(item.flowSlug)}?tab=runs&run=${encodeURIComponent(item.runId)}${item.focusStepId ? `&node=${encodeURIComponent(item.focusStepId)}` : ''}`
@@ -566,7 +725,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
               ? (item, note) => resolveReconciliationItem(item, note)
               : undefined
           }
-          resolvingItemKey={resolvingItemKey}
+          resolvingItemId={resolvingItemId}
           onRetryDiscovery={
             supportsServerDiscovery
               ? () => {
@@ -695,6 +854,8 @@ export function RunRow({
   onToggle,
   actionLedgerUrl,
   approvalBusy = false,
+  selectedActionId,
+  pendingApprovalCount = 0,
   onApprovalDecision,
   children,
 }: {
@@ -708,7 +869,9 @@ export function RunRow({
   onToggle: () => void;
   actionLedgerUrl?: string;
   approvalBusy?: boolean;
-  onApprovalDecision?: (run: StudioRun, decision: 'approved' | 'declined') => void;
+  selectedActionId?: string;
+  pendingApprovalCount?: number;
+  onApprovalDecision?: (run: StudioRun, actionId: string, decision: 'approved' | 'declined') => void;
   children: ReactNode | ((showSubject: (order?: string) => void) => ReactNode);
 }) {
   const [subject, setSubject] = useState<string>();
@@ -726,7 +889,8 @@ export function RunRow({
       : runUnknownProvenance
         ? 'unknown'
         : undefined;
-  const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, run.pendingActionId);
+  const rowActionId = selectedActionId ?? (pendingApprovalCount <= 1 ? run.pendingActionId : undefined);
+  const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, rowActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
   const howLong = run.durationMs !== undefined ? durationText(run.durationMs) : openFor > 0 ? `${durationText(openFor)} so far` : '';
@@ -799,13 +963,13 @@ export function RunRow({
           )}
         </div>
         <div className="runs-next">
-          {state.filter === 'waiting_approval' && onApprovalDecision && run.pendingActionId && (
+          {state.filter === 'waiting_approval' && onApprovalDecision && rowActionId && pendingApprovalCount <= 1 && (
             <>
               <button
                 type="button"
                 className="studio-button runs-action"
                 disabled={approvalBusy}
-                onClick={() => onApprovalDecision(run, 'approved')}
+                onClick={() => onApprovalDecision(run, rowActionId, 'approved')}
               >
                 Approve<span className="studio-sr-only">: {which}</span>
               </button>
@@ -813,11 +977,14 @@ export function RunRow({
                 type="button"
                 className="studio-button runs-action"
                 disabled={approvalBusy}
-                onClick={() => onApprovalDecision(run, 'declined')}
+                onClick={() => onApprovalDecision(run, rowActionId, 'declined')}
               >
                 Decline<span className="studio-sr-only">: {which}</span>
               </button>
             </>
+          )}
+          {state.filter === 'waiting_approval' && pendingApprovalCount > 1 && !open && (
+            <Badge tone="warn">{pendingApprovalCount} approvals waiting</Badge>
           )}
           {review && (
             <LedgerLink href={review} icon={false}>
@@ -848,6 +1015,10 @@ function RunDetail({
   dataSource,
   actionLedgerUrl,
   mayRunAgain,
+  selectedLedgerActionId,
+  selectedFocusStepId,
+  selectedStepRecordId,
+  onSelectActionId,
   onStepsLoaded,
   onApprovalDecided,
   onRunAgain,
@@ -856,6 +1027,10 @@ function RunDetail({
   dataSource: StudioDataSource;
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
+  selectedLedgerActionId?: string;
+  selectedFocusStepId?: string;
+  selectedStepRecordId?: string;
+  onSelectActionId?: (actionId: string) => void;
   showSubject: (order?: string) => void;
   onStepsLoaded?: (runId: string, steps: readonly StudioRunStep[]) => void;
   onApprovalDecided?: (decision: 'approved' | 'declined') => void;
@@ -865,6 +1040,13 @@ function RunDetail({
   const stepName = snapshot.name;
 
   const [resource, retry] = useResource(useCallback(() => dataSource.getRunSteps(run.id), [dataSource, run.id]));
+  const currentPropKey = `${run.id}:${selectedLedgerActionId ?? ''}:${selectedStepRecordId ?? ''}`;
+  const [selectionState, setSelectionState] = useState<{
+    readonly propKey: string;
+    readonly actionId: string | undefined;
+  }>({ propKey: currentPropKey, actionId: undefined });
+  const manualActionId =
+    selectionState.propKey === currentPropKey ? selectionState.actionId : undefined;
   useEffect(() => {
     showSubject(resource.state === 'ready' ? recordedOrder(resource.data) : undefined);
     if (resource.state === 'ready') onStepsLoaded?.(run.id, resource.data);
@@ -877,11 +1059,56 @@ function RunDetail({
     <>
     <ResourceView failure="Step details could not load." value={resource} retry={retry}>
       {rows => {
-        const steps: StudioRunStep[] = [...new Map(rows.map(step => [step.nodeId, step])).values()];
+        const steps: StudioRunStep[] = [
+          ...new Map(
+            rows.map(step => [
+              step.actionId ? `${step.nodeId}::${step.actionId}` : step.nodeId,
+              step,
+            ]),
+          ).values(),
+        ];
         const stoppedAt = state.filter === 'failed' ? steps.findLastIndex(step => step.status === 'failed' || step.status === 'timed_out') : -1;
         const stopped = steps[stoppedAt];
 
-        const actionId = run.pendingActionId ?? stopped?.actionId ?? steps.findLast(step => step.actionId)?.actionId;
+        const pendingApprovals = collectPendingApprovals(run, rows);
+        const propMatchedActionId =
+          selectedLedgerActionId ??
+          (selectedStepRecordId
+            ? pendingApprovals.find(opt => opt.stepRecordId === selectedStepRecordId)?.actionId
+            : undefined);
+        const desiredActionId = manualActionId ?? propMatchedActionId;
+        const activePendingApproval =
+          (desiredActionId
+            ? pendingApprovals.find(opt => opt.actionId === desiredActionId) ?? {
+                actionId: desiredActionId,
+                nodeId: selectedFocusStepId ?? null,
+                stepRecordId: selectedStepRecordId ?? null,
+                targetLabel: extractApprovalTargetLabel(
+                  rows.find(
+                    step =>
+                      step.actionId === desiredActionId ||
+                      (selectedStepRecordId !== undefined && step.id === selectedStepRecordId),
+                  ),
+                ),
+              }
+            : undefined) ??
+          pendingApprovals.find(opt => opt.actionId === run.pendingActionId) ??
+          pendingApprovals[0];
+
+        const actionId =
+          activePendingApproval?.actionId ??
+          run.pendingActionId ??
+          stopped?.actionId ??
+          steps.findLast(step => step.actionId)?.actionId;
+        const activeApprovalStepLabel = activePendingApproval?.nodeId
+          ? stepName(activePendingApproval.nodeId)
+          : selectedFocusStepId
+            ? stepName(selectedFocusStepId)
+            : null;
+        const activeApprovalTargetLabel = activePendingApproval
+          ? [activeApprovalStepLabel, activePendingApproval.targetLabel].filter(Boolean).join(' · ') ||
+            activePendingApproval.actionId
+          : undefined;
         const action = ledgerHref(actionLedgerUrl, actionId);
         const code = run.errorSummary ?? stopped?.error;
         const input = (
@@ -964,12 +1191,57 @@ function RunDetail({
                 </Button>
               )}
               {inlineApproval && actionId && (
-                <InlineApprovalControls
-                  runId={run.id}
-                  actionId={actionId}
-                  dataSource={dataSource}
-                  onDecided={decision => onApprovalDecided?.(decision)}
-                />
+                <div
+                  className="runs-approval-targeting"
+                  data-selected-approval-action={actionId}
+                >
+                  {pendingApprovals.length > 1 && (
+                    <div
+                      className="studio-toolbar-group"
+                      role="group"
+                      aria-label="Pending approvals"
+                      data-approval-picker="true"
+                    >
+                      {pendingApprovals.map(opt => {
+                        const isSelected = opt.actionId === actionId;
+                        const optStepLabel = opt.nodeId ? stepName(opt.nodeId) : 'Approval';
+                        const optLabel = opt.targetLabel
+                          ? `${optStepLabel} · ${opt.targetLabel}`
+                          : optStepLabel;
+                        return (
+                          <button
+                            key={opt.actionId}
+                            type="button"
+                            className={`studio-button${isSelected ? ' is-active' : ''}`}
+                            aria-pressed={isSelected}
+                            data-approval-option={opt.actionId}
+                            onClick={() => {
+                              setSelectionState({ propKey: currentPropKey, actionId: opt.actionId });
+                              onSelectActionId?.(opt.actionId);
+                            }}
+                          >
+                            <span>{optLabel}</span>{' '}
+                            <code className="mono">{opt.actionId}</code>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {(pendingApprovals.length > 1 || Boolean(selectedLedgerActionId)) && (
+                    <p className="studio-muted" data-approval-target-summary="true">
+                      Targeted approval: <strong>{activeApprovalTargetLabel ?? actionId}</strong>{' '}
+                      <code className="mono">({actionId})</code>
+                    </p>
+                  )}
+                  <InlineApprovalControls
+                    key={actionId}
+                    runId={run.id}
+                    actionId={actionId}
+                    targetLabel={activeApprovalTargetLabel}
+                    dataSource={dataSource}
+                    onDecided={decision => onApprovalDecided?.(decision)}
+                  />
+                </div>
               )}
               {action && <LedgerLink href={action}>Open in Action Ledger</LedgerLink>}
             </div>
@@ -1010,12 +1282,29 @@ function RunDetail({
                     node,
                     versionNumber: snapshot.version?.version,
                   });
+                  const stepKey = step.id ?? (step.actionId ? `${step.nodeId}:${step.actionId}` : step.nodeId);
+                  const isFocusedStep = Boolean(
+                    (selectedStepRecordId && step.id === selectedStepRecordId) ||
+                      (actionId && step.actionId === actionId && step.status === 'waiting_approval'),
+                  );
+                  const stepTargetLabel =
+                    step.status === 'waiting_approval' ? extractApprovalTargetLabel(step) : null;
                   return (
-                    <li key={step.nodeId} data-status={step.status} data-provenance={stepProvenanceAttr}>
+                    <li
+                      key={stepKey}
+                      data-status={step.status}
+                      data-provenance={stepProvenanceAttr}
+                      data-focused-step={isFocusedStep ? 'true' : undefined}
+                      data-step-action-id={step.actionId}
+                    >
                       <span>{index + 1}</span>
                       {stopped && (node ? <span className="studio-small-icon"><StepIcon visual={classifyFlowStep(trigger ? 'trigger' : 'node', node, false)} nodeType={node.type} /></span> : <Clock size={16} />)}
                       <div>
-                        <span>{typeof node?.title === 'string' ? node.title : stepName(step.nodeId)}</span>
+                        <span>
+                          {typeof node?.title === 'string' ? node.title : stepName(step.nodeId)}
+                          {stepTargetLabel ? ` · ${stepTargetLabel}` : ''}
+                          {pendingApprovals.length > 1 && step.actionId ? ` (${step.actionId})` : ''}
+                        </span>
                         <span className="runs-step-result">
                           {dryRunProvenance ? (
                             <Badge
@@ -1125,7 +1414,7 @@ function RunDetail({
               </Disclosure>
             )}
             {steps.some(step => step.output !== undefined) && <Disclosure summary="Output">
-              {steps.filter(step => step.output !== undefined).map(step => <div key={step.nodeId}>
+              {steps.filter(step => step.output !== undefined).map(step => <div key={step.id ?? (step.actionId ? `${step.nodeId}:${step.actionId}` : step.nodeId)}>
                 <span>{stepName(step.nodeId)}</span><ResultView value={step.output} raw={false} />
               </div>)}
             </Disclosure>}

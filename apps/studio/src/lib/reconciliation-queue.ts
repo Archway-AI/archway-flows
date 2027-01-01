@@ -47,6 +47,7 @@ export interface ReconciliationItem {
   readonly stepRecordId?: string;
   readonly ledgerActionId?: string;
   readonly evidenceDigest?: string;
+  readonly detailKind?: string;
   readonly resolved?: boolean;
   readonly resolution?: StudioRunReconciliationItemResolution | null;
   readonly startedAt?: string;
@@ -472,6 +473,7 @@ interface DetectedAttentionMatch {
   readonly ledgerActionId?: string;
   readonly issueKey?: string;
   readonly evidenceDigest?: string;
+  readonly detailKind?: string;
   readonly resolved?: boolean;
   readonly resolution?: StudioRunReconciliationItemResolution | null;
 }
@@ -541,6 +543,7 @@ function detectApprovalAttentions(
         focusStepId: step.nodeId,
         ...(step.id ? { stepRecordId: step.id } : {}),
         ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        detailKind: 'waiting_approval',
         reason: `Paused at ${stepName(step.nodeId)}${actionSuffix} waiting for human approval.`,
         recoveryNextStep:
           'Review the approval request details and approve or decline it in Studio or Action Ledger before it expires.',
@@ -552,6 +555,7 @@ function detectApprovalAttentions(
         focusStepId: step.nodeId,
         ...(step.id ? { stepRecordId: step.id } : {}),
         ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        detailKind: 'expired_approval',
         reason: `Approval at ${stepName(step.nodeId)}${actionSuffix} expired without a decision.`,
         recoveryNextStep:
           'Verify the current order state in your commerce admin, then re-run or complete the action manually if still needed.',
@@ -563,6 +567,7 @@ function detectApprovalAttentions(
         focusStepId: step.nodeId,
         ...(step.id ? { stepRecordId: step.id } : {}),
         ...(effectiveActionId ? { ledgerActionId: effectiveActionId } : {}),
+        detailKind: 'declined_approval',
         reason: `Approval at ${stepName(step.nodeId)}${actionSuffix} was declined.`,
         recoveryNextStep:
           'Confirm that declined-path follow-up actions completed and review whether manual merchant intervention is needed.',
@@ -577,6 +582,7 @@ function detectApprovalAttentions(
     matches.push({
       ...(focusStepId ? { focusStepId, stepId: focusStepId } : run.pendingActionId ? { stepId: run.pendingActionId } : {}),
       ...(run.pendingActionId ? { ledgerActionId: run.pendingActionId } : {}),
+      detailKind: 'waiting_approval',
       reason: focusStepId
         ? `Paused at ${stepName(focusStepId)} waiting for human approval.`
         : 'Paused waiting for human approval before executing a governed action.',
@@ -853,7 +859,7 @@ function describePersistedIssueItem(
   const stepLabel = focusStepId ? stepName(focusStepId) : undefined;
   const base: Pick<
     DetectedAttentionMatch,
-    'issueKey' | 'stepId' | 'focusStepId' | 'stepRecordId' | 'ledgerActionId' | 'evidenceDigest' | 'resolved' | 'resolution'
+    'issueKey' | 'stepId' | 'focusStepId' | 'stepRecordId' | 'ledgerActionId' | 'evidenceDigest' | 'detailKind' | 'resolved' | 'resolution'
   > = {
     issueKey: issue.issueKey,
     stepId: issue.stepId,
@@ -861,6 +867,7 @@ function describePersistedIssueItem(
     ...(issue.stepRecordId ? { stepRecordId: issue.stepRecordId } : {}),
     ...(issue.ledgerActionId ? { ledgerActionId: issue.ledgerActionId } : {}),
     evidenceDigest: issue.evidenceDigest,
+    ...(issue.detailKind ? { detailKind: issue.detailKind } : {}),
     resolved: issue.resolved,
     resolution: issue.resolution,
   };
@@ -1028,6 +1035,7 @@ export function buildReconciliationQueue(
         ...(match.stepRecordId ? { stepRecordId: match.stepRecordId } : {}),
         ...(match.ledgerActionId ? { ledgerActionId: match.ledgerActionId } : {}),
         ...(match.evidenceDigest ? { evidenceDigest: match.evidenceDigest } : {}),
+        ...(match.detailKind ? { detailKind: match.detailKind } : {}),
         ...(match.resolved !== undefined ? { resolved: match.resolved } : {}),
         ...(match.resolution !== undefined ? { resolution: match.resolution } : {}),
         ...(run.startedAt ? { startedAt: run.startedAt } : {}),
@@ -1065,47 +1073,62 @@ export function buildReconciliationQueue(
         continue;
       }
 
-      const isSuppressedByLegacyResolution = (
-        category: ReconciliationCategory,
-        match: DetectedAttentionMatch | null,
-      ): boolean => {
-        if (!match || input.includeResolved === true || !legacyResolution) return false;
-        if (!legacyResolution.category) return false;
-        if (legacyResolution.category !== category) return false;
+      const localCandidates: Array<{
+        readonly category: ReconciliationCategory;
+        readonly match: DetectedAttentionMatch;
+      }> = [];
+      const pushLocal = (category: ReconciliationCategory, match: DetectedAttentionMatch | null) => {
+        if (match) localCandidates.push({ category, match });
+      };
+
+      pushLocal('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
+      pushLocal('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
+      pushLocal('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
+      for (const approvalMatch of detectApprovalAttentions(run, steps, summary)) {
+        pushLocal('approval_attention', approvalMatch);
+      }
+      const routedMatch = detectRoutedNotificationFailure(run, steps, definition, summary);
+      pushLocal('routed_notification_failure', routedMatch);
+      const failedMatch = detectFailedRun(run, steps);
+      pushLocal('failed_run', failedMatch);
+      pushLocal(
+        'unknown_provenance_run',
+        detectUnknownProvenanceRun(run, steps, definition, Boolean(routedMatch || failedMatch)),
+      );
+      pushLocal('simulated_demo_run', detectSimulatedDemoRun(run, steps, definition));
+
+      const legacyMatchesCandidate = (entry: {
+        readonly category: ReconciliationCategory;
+        readonly match: DetectedAttentionMatch;
+      }): boolean => {
+        if (!legacyResolution || !legacyResolution.category) return false;
+        if (legacyResolution.category !== entry.category) return false;
         if (!legacyResolution.stepId) return true;
         const candidateStepIds = [
-          match.stepId,
-          match.focusStepId,
-          match.stepRecordId,
-          match.ledgerActionId,
+          entry.match.stepId,
+          entry.match.focusStepId,
+          entry.match.stepRecordId,
+          entry.match.ledgerActionId,
         ].filter((v): v is string => typeof v === 'string' && v.length > 0);
         if (candidateStepIds.length === 0) return true;
         return candidateStepIds.includes(legacyResolution.stepId);
       };
 
-      const addIfUnresolved = (
-        category: ReconciliationCategory,
-        match: DetectedAttentionMatch | null,
-      ) => {
-        if (!match || isSuppressedByLegacyResolution(category, match)) return;
-        addItem(category, match);
-      };
+      // A digest-less legacy resolution can only suppress when it uniquely matches a single local item.
+      const legacyMatchedIndices =
+        input.includeResolved === true || !legacyResolution
+          ? []
+          : localCandidates
+              .map((entry, idx) => (legacyMatchesCandidate(entry) ? idx : -1))
+              .filter(idx => idx >= 0);
+      const uniquelySuppressedIdx =
+        legacyMatchedIndices.length === 1 ? legacyMatchedIndices[0]! : -1;
 
-      addIfUnresolved('capture_reconciliation', detectCaptureReconciliation(run, steps, summary));
-      addIfUnresolved('truncated_fulfillment', detectTruncatedFulfillment(run, steps, summary));
-      addIfUnresolved('mixed_provenance_run', detectMixedProvenanceRun(run, steps, definition));
-      for (const approvalMatch of detectApprovalAttentions(run, steps, summary)) {
-        addIfUnresolved('approval_attention', approvalMatch);
+      for (let idx = 0; idx < localCandidates.length; idx += 1) {
+        if (idx === uniquelySuppressedIdx) continue;
+        const entry = localCandidates[idx]!;
+        addItem(entry.category, entry.match);
       }
-      const routedMatch = detectRoutedNotificationFailure(run, steps, definition, summary);
-      addIfUnresolved('routed_notification_failure', routedMatch);
-      const failedMatch = detectFailedRun(run, steps);
-      addIfUnresolved('failed_run', failedMatch);
-      addIfUnresolved(
-        'unknown_provenance_run',
-        detectUnknownProvenanceRun(run, steps, definition, Boolean(routedMatch || failedMatch)),
-      );
-      addIfUnresolved('simulated_demo_run', detectSimulatedDemoRun(run, steps, definition));
     }
   }
 

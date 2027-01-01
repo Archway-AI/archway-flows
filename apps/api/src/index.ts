@@ -530,6 +530,8 @@ export interface ApiDependencies {
   readonly sseMaxDurationMs?: number;
   readonly sseMaxStreamsPerOrg?: number;
   readonly sseMaxTotalStreams?: number;
+  readonly reconciliationScanBatchSize?: number;
+  readonly reconciliationScanMaxBatches?: number;
   readonly strictHttpActivation?: boolean;
   readonly strictHttpCutoverIso?: string;
   readonly publicBaseUrl?: string;
@@ -3024,7 +3026,8 @@ function decodeReconciliationCursor(
   if (!object(parsed)) return null;
   if (parsed.v !== 1) return null;
   if (parsed.p !== expectedPriority) return null;
-  if (typeof parsed.r !== 'number' || !Number.isInteger(parsed.r) || parsed.r < 0 || parsed.r > 10) return null;
+  const maxRank = expectedPriority === 'financial' ? 1 : 0;
+  if (typeof parsed.r !== 'number' || !Number.isInteger(parsed.r) || parsed.r < 0 || parsed.r > maxRank) return null;
   if (typeof parsed.t !== 'string' || !isValidRfc3339(parsed.t)) return null;
   if (typeof parsed.id !== 'string' || parsed.id.length === 0 || parsed.id.length > 128) return null;
   return {
@@ -3225,6 +3228,49 @@ function computeIssueEvidenceDigest(payload: Record<string, unknown>): string {
   return sha256Hex(canonicalizeJson(payload)).slice(0, 16);
 }
 
+function parseTimestampMicros(value: unknown): bigint | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? BigInt(ms) * 1000n : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match =
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/i.exec(trimmed);
+  if (match) {
+    const [, datePart, timePart, fracPart, tzPart] = match;
+    const normalizedTz =
+      tzPart!.length === 5 && !tzPart!.includes(':')
+        ? `${tzPart!.slice(0, 3)}:${tzPart!.slice(3)}`
+        : tzPart!.toUpperCase();
+    const baseMs = Date.parse(`${datePart}T${timePart}${normalizedTz}`);
+    if (!Number.isFinite(baseMs)) return null;
+    const microsText = (fracPart ?? '').slice(0, 6).padEnd(6, '0');
+    return BigInt(baseMs) * 1000n + BigInt(microsText);
+  }
+  const parsedMs = Date.parse(trimmed);
+  return Number.isFinite(parsedMs) ? BigInt(parsedMs) * 1000n : null;
+}
+
+function readObservedTimestamp(record: ObjectValue | null | undefined): unknown {
+  if (!record) return null;
+  return record.finished_at ?? record.started_at ?? record.updated_at ?? null;
+}
+
+function stepMatchesLegacyStepId(step: ObjectValue, requestedStepId: string): boolean {
+  const stepId = typeof step.id === 'string' && step.id.length > 0 ? step.id : null;
+  const nodeId = typeof step.node_id === 'string' && step.node_id.length > 0 ? step.node_id : null;
+  const ledgerActionId = nonEmptyTrimmed(step.ledger_action_id);
+  const outActionId = nonEmptyTrimmed(step.out_action_id);
+  return (
+    nodeId === requestedStepId ||
+    stepId === requestedStepId ||
+    ledgerActionId === requestedStepId ||
+    outActionId === requestedStepId
+  );
+}
+
 function issueMatchesRequestedStepId(item: RunReconciliationIssueItem, requestedStepId: string): boolean {
   return (
     item.step_id === requestedStepId ||
@@ -3331,6 +3377,15 @@ interface SummarizeRunContext {
   readonly errorSummary?: string | null;
   readonly awaitingApproval?: boolean;
   readonly pendingActionId?: string | null;
+  readonly startedAt?: string | null;
+  readonly finishedAt?: string | null;
+  readonly updatedAt?: string | null;
+}
+
+interface DraftReconciliationIssue {
+  readonly item: Omit<RunReconciliationIssueItem, 'resolved' | 'resolution'>;
+  readonly occurredAt: unknown;
+  readonly isProvenanceSummary?: boolean;
 }
 
 export function summarizeRunReconciliation(
@@ -3356,52 +3411,121 @@ export function summarizeRunReconciliation(
         : null;
   const awaitingApproval = runCtx.awaitingApproval === true;
   const pendingActionId = nonEmptyTrimmed(runCtx.pendingActionId ?? fact.pending_action_id);
+  const runObservedAt =
+    runCtx.finishedAt ??
+    fact.run_finished_at ??
+    fact.finished_at ??
+    runCtx.startedAt ??
+    fact.run_started_at ??
+    fact.started_at ??
+    runCtx.updatedAt ??
+    fact.run_updated_at ??
+    fact.updated_at ??
+    null;
 
-  const attachResolution = (
-    draft: Omit<RunReconciliationIssueItem, 'resolved' | 'resolution'>,
-  ): RunReconciliationIssueItem => {
-    const exact = parsedResolutions.byIssueKey.get(draft.issue_key);
-    if (exact) {
-      return {
-        ...draft,
-        resolved: true,
-        resolution: {
-          resolved_at: exact.resolved_at,
-          resolved_by: exact.resolved_by,
-          note: exact.note,
-        },
-      };
-    }
+  const finalizeDraftItems = (drafts: readonly DraftReconciliationIssue[]): RunReconciliationIssueItem[] => {
+    const finalized: RunReconciliationIssueItem[] = drafts.map(({ item }) => {
+      const exact = parsedResolutions.byIssueKey.get(item.issue_key);
+      if (exact) {
+        return {
+          ...item,
+          resolved: true,
+          resolution: {
+            resolved_at: exact.resolved_at,
+            resolved_by: exact.resolved_by,
+            note: exact.note,
+          },
+        };
+      }
+      return { ...item, resolved: false, resolution: null };
+    });
+
+    // Digest-less legacy v1 records NEVER match multiple issues or suppress newer/un-timestamped attempts.
     const legacy = parsedResolutions.legacyScoped;
-    if (
-      legacy &&
-      legacy.category === draft.category &&
-      legacy.step_id !== null &&
-      issueMatchesRequestedStepId({ ...draft, resolved: false, resolution: null }, legacy.step_id)
-    ) {
-      return {
-        ...draft,
-        resolved: true,
-        resolution: {
-          resolved_at: legacy.resolved_at,
-          resolved_by: legacy.resolved_by,
-          note: legacy.note,
-        },
-      };
+    if (legacy && legacy.step_id !== null) {
+      const legacyResolvedMicros = parseTimestampMicros(legacy.resolved_at);
+      if (legacyResolvedMicros !== null) {
+        const matchingIndices: number[] = [];
+        for (let idx = 0; idx < finalized.length; idx += 1) {
+          const item = finalized[idx]!;
+          if (
+            item.category === legacy.category &&
+            issueMatchesRequestedStepId(item, legacy.step_id)
+          ) {
+            matchingIndices.push(idx);
+          }
+        }
+        if (matchingIndices.length === 1) {
+          const targetIdx = matchingIndices[0]!;
+          const targetItem = finalized[targetIdx]!;
+          const targetDraft = drafts[targetIdx]!;
+          const targetMicros = parseTimestampMicros(targetDraft.occurredAt);
+          let historyAllowsBinding = !targetItem.resolved && targetMicros !== null && targetMicros <= legacyResolvedMicros;
+          if (historyAllowsBinding && rawSteps !== null) {
+            if (targetDraft.isProvenanceSummary) {
+              historyAllowsBinding =
+                rawSteps.length > 0 &&
+                rawSteps.every(step => {
+                  const ts = parseTimestampMicros(readObservedTimestamp(step));
+                  return ts !== null && ts <= legacyResolvedMicros;
+                });
+            } else if (legacy.step_id !== '__run__') {
+              const aliasSteps = rawSteps.filter(step => stepMatchesLegacyStepId(step, legacy.step_id!));
+              if (aliasSteps.length > 1) {
+                historyAllowsBinding = false;
+              } else {
+                for (const step of aliasSteps) {
+                  const ts = parseTimestampMicros(readObservedTimestamp(step));
+                  if (ts === null || ts > legacyResolvedMicros) {
+                    historyAllowsBinding = false;
+                    break;
+                  }
+                }
+              }
+              if (historyAllowsBinding && targetItem.node_id !== null) {
+                const nodeSteps = rawSteps.filter(step => step.node_id === targetItem.node_id);
+                if (nodeSteps.length > 1 && legacy.step_id === targetItem.node_id) {
+                  historyAllowsBinding = false;
+                } else {
+                  for (const step of nodeSteps) {
+                    const ts = parseTimestampMicros(readObservedTimestamp(step));
+                    if (ts === null || ts > legacyResolvedMicros) {
+                      historyAllowsBinding = false;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (historyAllowsBinding) {
+            finalized[targetIdx] = {
+              ...targetItem,
+              resolved: true,
+              resolution: {
+                resolved_at: legacy.resolved_at,
+                resolved_by: legacy.resolved_by,
+                note: legacy.note,
+              },
+            };
+          }
+        }
+      }
     }
-    return { ...draft, resolved: false, resolution: null };
+
+    return finalized;
   };
 
   if (rawSteps === null) {
-    const fallbackItems: RunReconciliationIssueItem[] = [];
+    const fallbackDrafts: DraftReconciliationIssue[] = [];
     if (runStatus === 'failed' || runStatus === 'timed_out' || runStatus === 'start_failed') {
       const digest = computeIssueEvidenceDigest({
         category: 'failed_run',
         status: runStatus,
         error_summary: runErrorSummary,
       });
-      fallbackItems.push(
-        attachResolution({
+      fallbackDrafts.push({
+        item: {
           issue_key: `failed_run:__run__:${digest}`,
           category: 'failed_run',
           step_id: '__run__',
@@ -3414,8 +3538,9 @@ export function summarizeRunReconciliation(
           receipt_id: null,
           tool_name: null,
           error_summary: runErrorSummary,
-        }),
-      );
+        },
+        occurredAt: runObservedAt,
+      });
     }
     if (runStatus === 'waiting_approval' || awaitingApproval) {
       const stepId = pendingActionId ?? '__run__';
@@ -3425,8 +3550,8 @@ export function summarizeRunReconciliation(
         ledger_action_id: pendingActionId,
         status: 'waiting_approval',
       });
-      fallbackItems.push(
-        attachResolution({
+      fallbackDrafts.push({
+        item: {
           issue_key: `approval_attention:${stepId}:${digest}`,
           category: 'approval_attention',
           step_id: stepId,
@@ -3439,9 +3564,11 @@ export function summarizeRunReconciliation(
           receipt_id: null,
           tool_name: null,
           error_summary: null,
-        }),
-      );
+        },
+        occurredAt: runObservedAt,
+      });
     }
+    const fallbackItems = finalizeDraftItems(fallbackDrafts);
     const unresolvedItems = fallbackItems.filter(item => !item.resolved);
     const resolvedItems = fallbackItems.filter(item => item.resolved);
     const isFullyResolved = fallbackItems.length > 0 && unresolvedItems.length === 0;
@@ -3701,7 +3828,7 @@ export function summarizeRunReconciliation(
   let firstRoutedErrorStepId: string | null = null;
   let firstRoutedErrorToolName: string | null = null;
 
-  const items: RunReconciliationIssueItem[] = [];
+  const draftItems: DraftReconciliationIssue[] = [];
   const manualReviewCandidates: Array<{
     readonly nodeId: string;
     readonly step: ObjectValue;
@@ -3761,8 +3888,8 @@ export function summarizeRunReconciliation(
         receipt_id: outReceiptId,
         error_summary: errorSummary,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `capture_reconciliation:${instanceStepId}:${digest}`,
           category: 'capture_reconciliation',
           step_id: instanceStepId,
@@ -3775,8 +3902,9 @@ export function summarizeRunReconciliation(
           receipt_id: outReceiptId,
           tool_name: defNode?.tool ?? outToolName,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     }
 
     const isFulfillmentNode =
@@ -3799,8 +3927,8 @@ export function summarizeRunReconciliation(
         status,
         error_summary: errorSummary,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `truncated_fulfillment:${instanceStepId}:${digest}`,
           category: 'truncated_fulfillment',
           step_id: instanceStepId,
@@ -3813,8 +3941,9 @@ export function summarizeRunReconciliation(
           receipt_id: outReceiptId,
           tool_name: defNode?.tool ?? outToolName,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     }
 
     if (step.out_manual_review_routing === true || step.out_manual_review_tag === true) {
@@ -3851,8 +3980,8 @@ export function summarizeRunReconciliation(
         status,
         error_summary: errorSummary,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `truncated_fulfillment:${instanceStepId}:${digest}`,
           category: 'truncated_fulfillment',
           step_id: instanceStepId,
@@ -3865,8 +3994,9 @@ export function summarizeRunReconciliation(
           receipt_id: null,
           tool_name: defNode?.tool ?? outToolName,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     }
   }
 
@@ -3882,8 +4012,8 @@ export function summarizeRunReconciliation(
       detail_kind: 'payment_capture_error_summary',
       error_summary: runErrorSummary,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `capture_reconciliation:__run__:${digest}`,
         category: 'capture_reconciliation',
         step_id: '__run__',
@@ -3896,8 +4026,9 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: runErrorSummary,
-      }),
-    );
+      },
+      occurredAt: runObservedAt,
+    });
   }
   if (
     truncatedFulfillmentCount === 0 &&
@@ -3914,8 +4045,8 @@ export function summarizeRunReconciliation(
       detail_kind: detailKind,
       error_summary: runErrorSummary,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `truncated_fulfillment:__run__:${digest}`,
         category: 'truncated_fulfillment',
         step_id: '__run__',
@@ -3928,8 +4059,9 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: runErrorSummary,
-      }),
-    );
+      },
+      occurredAt: runObservedAt,
+    });
   }
 
   // 3. Multi-item independent approval aggregation (P1-14-02).
@@ -3971,8 +4103,8 @@ export function summarizeRunReconciliation(
         status,
         decision: outDecision || null,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `approval_attention:${instanceStepId}:${digest}`,
           category: 'approval_attention',
           step_id: instanceStepId,
@@ -3985,8 +4117,9 @@ export function summarizeRunReconciliation(
           receipt_id: outReceiptId,
           tool_name: null,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     } else if (status === 'expired' || outDecision === 'expired') {
       expiredApprovalCount += 1;
       if (firstExpiredApprovalStepId === null) {
@@ -4004,8 +4137,8 @@ export function summarizeRunReconciliation(
         receipt_id: outReceiptId,
         error_summary: errorSummary,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `approval_attention:${instanceStepId}:${digest}`,
           category: 'approval_attention',
           step_id: instanceStepId,
@@ -4018,8 +4151,9 @@ export function summarizeRunReconciliation(
           receipt_id: outReceiptId,
           tool_name: null,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     } else if (outDecision === 'rejected' || outDecision === 'declined') {
       declinedApprovalCount += 1;
       if (firstDeclinedApprovalStepId === null) {
@@ -4037,8 +4171,8 @@ export function summarizeRunReconciliation(
         receipt_id: outReceiptId,
         error_summary: errorSummary,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `approval_attention:${instanceStepId}:${digest}`,
           category: 'approval_attention',
           step_id: instanceStepId,
@@ -4051,8 +4185,9 @@ export function summarizeRunReconciliation(
           receipt_id: outReceiptId,
           tool_name: null,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     }
   }
 
@@ -4079,8 +4214,8 @@ export function summarizeRunReconciliation(
         attempt,
         status: typeof firstDeclinedFallbackTagStep.status === 'string' ? firstDeclinedFallbackTagStep.status : '',
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `approval_attention:${fallbackNodeId}:${digest}`,
           category: 'approval_attention',
           step_id: fallbackNodeId,
@@ -4093,8 +4228,9 @@ export function summarizeRunReconciliation(
           receipt_id: null,
           tool_name: null,
           error_summary: null,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(firstDeclinedFallbackTagStep),
+      });
     }
   }
 
@@ -4106,8 +4242,8 @@ export function summarizeRunReconciliation(
       ledger_action_id: pendingActionId,
       status: 'waiting_approval',
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `approval_attention:${stepId}:${digest}`,
         category: 'approval_attention',
         step_id: stepId,
@@ -4120,8 +4256,9 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: null,
-      }),
-    );
+      },
+      occurredAt: runObservedAt,
+    });
   }
 
   // 4. Graph-validated onError routed failures and terminal failed runs.
@@ -4177,8 +4314,8 @@ export function summarizeRunReconciliation(
         error_summary: errorSummary,
         routed_to: explicitRoutedTo ?? reachedErrorTarget ?? null,
       });
-      items.push(
-        attachResolution({
+      draftItems.push({
+        item: {
           issue_key: `routed_notification_failure:${instanceStepId}:${digest}`,
           category: 'routed_notification_failure',
           step_id: instanceStepId,
@@ -4191,8 +4328,9 @@ export function summarizeRunReconciliation(
           receipt_id: null,
           tool_name: toolName,
           error_summary: errorSummary,
-        }),
-      );
+        },
+        occurredAt: readObservedTimestamp(step),
+      });
     }
   }
 
@@ -4217,8 +4355,8 @@ export function summarizeRunReconciliation(
       attempt: failedAttempt,
       error_summary: failedError,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `failed_run:${stepId}:${digest}`,
         category: 'failed_run',
         step_id: stepId,
@@ -4231,11 +4369,26 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: failedNodeId ? nodesById.get(failedNodeId)?.tool ?? null : null,
         error_summary: failedError,
-      }),
-    );
+      },
+      occurredAt: failedStep ? readObservedTimestamp(failedStep) : runObservedAt,
+    });
   }
 
   // 5. Provenance attention items (mixed, unknown, simulated demo).
+  const latestStepObservedAt = (() => {
+    let maxMicros: bigint | null = null;
+    let maxRaw: unknown = null;
+    for (const step of rawSteps) {
+      const rawTs = readObservedTimestamp(step);
+      const parsed = parseTimestampMicros(rawTs);
+      if (parsed === null) return null;
+      if (maxMicros === null || parsed > maxMicros) {
+        maxMicros = parsed;
+        maxRaw = rawTs;
+      }
+    }
+    return maxRaw;
+  })();
   const hasSimulatedSignal =
     simulatedStepCount > 0 || hasUnmatchedSimulatedKey || fact.has_simulated_steps === true;
   const hasNonSupersededUnattested = unattestedEvidenceSteps.some(entry => {
@@ -4268,8 +4421,8 @@ export function summarizeRunReconciliation(
       live: liveEvidenceSteps,
       unmatched_sim: hasUnmatchedSimulatedKey,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `mixed_provenance_run:${stepId}:${digest}`,
         category: 'mixed_provenance_run',
         step_id: stepId,
@@ -4282,8 +4435,10 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: null,
-      }),
-    );
+      },
+      occurredAt: latestStepObservedAt,
+      isProvenanceSummary: true,
+    });
   } else if (
     provenanceMode === 'unknown' &&
     (hasSimulatedSignal || (hasNonSupersededUnattested && routedErrorCount === 0 && !isFailedRun))
@@ -4302,8 +4457,8 @@ export function summarizeRunReconciliation(
       simulated: simulatedEvidenceSteps,
       unmatched_sim: hasUnmatchedSimulatedKey,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `unknown_provenance_run:${stepId}:${digest}`,
         category: 'unknown_provenance_run',
         step_id: stepId,
@@ -4316,8 +4471,10 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: null,
-      }),
-    );
+      },
+      occurredAt: latestStepObservedAt,
+      isProvenanceSummary: true,
+    });
   } else if (provenanceMode === 'fully_simulated') {
     const firstSimNode =
       typeof simulatedEvidenceSteps[0]?.node_id === 'string' && simulatedEvidenceSteps[0].node_id.length > 0
@@ -4331,8 +4488,8 @@ export function summarizeRunReconciliation(
       provenance_mode: provenanceMode,
       simulated: simulatedEvidenceSteps,
     });
-    items.push(
-      attachResolution({
+    draftItems.push({
+      item: {
         issue_key: `simulated_demo_run:${stepId}:${digest}`,
         category: 'simulated_demo_run',
         step_id: stepId,
@@ -4345,9 +4502,13 @@ export function summarizeRunReconciliation(
         receipt_id: null,
         tool_name: null,
         error_summary: null,
-      }),
-    );
+      },
+      occurredAt: latestStepObservedAt,
+      isProvenanceSummary: true,
+    });
   }
+
+  const items = finalizeDraftItems(draftItems);
 
   const unresolvedItems = items.filter(item => !item.resolved);
   const resolvedItems = items.filter(item => item.resolved);
@@ -4404,6 +4565,16 @@ export function summarizeRunReconciliation(
       resolution_note: topResolution?.note ?? null,
     },
   };
+}
+
+export function runHasActiveFinancialIssue(run: ObjectValue): boolean {
+  const summary = object(run.reconciliation_summary)
+    ? (run.reconciliation_summary as unknown as RunReconciliationSummary)
+    : null;
+  if (summary && Array.isArray(summary.unresolved_items)) {
+    return summary.unresolved_items.some(item => item.category === 'capture_reconciliation');
+  }
+  return false;
 }
 
 export function runHasReconciliationAttention(
@@ -7245,6 +7416,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   const queryRunReconciliationFactsInTx = (client: PoolClient, runIds: readonly string[]) =>
     client.query<ObjectValue>(
       `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')},
+              to_char(r.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS run_started_at,
+              to_char(r.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS run_finished_at,
               v.definition_json AS flow_definition_json,
               EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
               (SELECT s.ledger_action_id FROM fl_run_steps s
@@ -7266,6 +7439,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     'node_id', s.node_id,
                     'attempt', s.attempt,
                     'status', s.status,
+                    'started_at', to_char(s.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                    'finished_at', to_char(s.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
                     'error_summary', s.error_summary,
                     'ledger_action_id', s.ledger_action_id,
                     'ledger_receipt_id', s.ledger_receipt_id,
@@ -7404,6 +7579,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         errorSummary: typeof run.error_summary === 'string' ? run.error_summary : null,
         awaitingApproval: waits,
         pendingActionId: waits && typeof fact.pending_action_id === 'string' ? fact.pending_action_id : null,
+        startedAt:
+          run.started_at instanceof Date
+            ? run.started_at.toISOString()
+            : typeof run.started_at === 'string'
+              ? run.started_at
+              : null,
+        finishedAt:
+          run.finished_at instanceof Date
+            ? run.finished_at.toISOString()
+            : typeof run.finished_at === 'string'
+              ? run.finished_at
+              : null,
       });
       return {
         ...run,
@@ -7438,8 +7625,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
   }> => {
     const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     const collected: ObjectValue[] = [];
-    const batchSize = Math.min(Math.max(filter.limit * 2, 100), 250);
-    let cursorRank: number | null = filter.cursor?.r ?? null;
+    const batchSize =
+      typeof deps.reconciliationScanBatchSize === 'number' &&
+      Number.isInteger(deps.reconciliationScanBatchSize) &&
+      deps.reconciliationScanBatchSize > 0
+        ? deps.reconciliationScanBatchSize
+        : Math.min(Math.max(filter.limit * 2, 100), 250);
+    const maxBatches =
+      typeof deps.reconciliationScanMaxBatches === 'number' &&
+      Number.isInteger(deps.reconciliationScanMaxBatches) &&
+      deps.reconciliationScanMaxBatches > 0
+        ? deps.reconciliationScanMaxBatches
+        : 10;
+    const maxPhase = filter.priority === 'financial' ? 1 : 0;
+    let phase = filter.cursor ? filter.cursor.r : 0;
     let cursorStartedAt: string | null = filter.cursor?.t ?? null;
     let cursorId: string | null = filter.cursor?.id ?? null;
     let lastReturnedCursor: ReconciliationCursor | null = null;
@@ -7447,9 +7646,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let hasMore = false;
     let scanTruncated = false;
     let exhausted = false;
-    const maxBatches = 10;
+    let batchesUsed = 0;
 
-    for (let batch = 0; batch < maxBatches; batch += 1) {
+    while (batchesUsed < maxBatches) {
+      const financialOnly = filter.priority === 'financial' && phase === 0;
       const result = await withOrgTx(deps.pool, orgId, client =>
         client.query<ObjectValue>(
           `WITH masked AS (
@@ -7470,29 +7670,26 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            ),
            candidates AS (
              SELECT masked.*,
-                    to_char(masked.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_started_at,
-                    CASE
-                      WHEN $11::text = 'financial' AND (
-                        (
-                          masked.error_summary IS NOT NULL AND (
-                            masked.error_summary LIKE '%reconciliation_required%'
-                            OR masked.error_summary LIKE '%payment-capture-pending-reconciliation%'
-                          )
-                        )
-                        OR EXISTS (
-                          SELECT 1 FROM fl_run_steps s
-                          WHERE s.org_id = masked.org_id AND s.run_record_id = masked.id
-                            AND ${paymentReconciliationStepSql('s')}
-                        )
-                      ) THEN 0
-                      WHEN $11::text = 'financial' THEN 1
-                      ELSE 0
-                    END AS priority_rank
+                    to_char(masked.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_started_at
              FROM masked
              WHERE ($2::text[] IS NULL OR CASE
                  WHEN effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')}) THEN 'waiting_approval'
                  ELSE effective_status
                END = ANY($2::text[]))
+               AND (
+                 NOT $10::boolean
+                 OR (
+                   masked.error_summary IS NOT NULL AND (
+                     masked.error_summary LIKE '%reconciliation_required%'
+                     OR masked.error_summary LIKE '%payment-capture-pending-reconciliation%'
+                   )
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM fl_run_steps s
+                   WHERE s.org_id = masked.org_id AND s.run_record_id = masked.id
+                     AND ${paymentReconciliationStepSql('s')}
+                 )
+               )
                AND (
                  effective_status IN ('failed', 'timed_out', 'start_failed', 'waiting_approval')
                  OR (effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')}))
@@ -7562,11 +7759,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            )
            SELECT * FROM candidates
            WHERE (
-             $9::timestamptz IS NULL
-             OR priority_rank > $8::integer
-             OR (priority_rank = $8::integer AND (started_at, id) < ($9::timestamptz, $10::text))
+             $8::timestamptz IS NULL
+             OR (started_at, id) < ($8::timestamptz, $9::text)
            )
-           ORDER BY priority_rank ASC, started_at DESC, id DESC
+           ORDER BY started_at DESC, id DESC
            LIMIT $5`,
           [
             filter.flowSlug ?? null,
@@ -7576,23 +7772,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             batchSize,
             [...TERMINAL_RUN_STATUSES],
             SIMULATED_STEPS_NAMESPACE,
-            cursorRank,
             cursorStartedAt,
             cursorId,
-            filter.priority,
+            financialOnly,
           ],
         ),
       );
 
       if (result.rows.length === 0) {
+        if (phase < maxPhase) {
+          phase += 1;
+          cursorStartedAt = null;
+          cursorId = null;
+          continue;
+        }
         exhausted = true;
         break;
       }
 
+      batchesUsed += 1;
+
       const rowCursors: ReconciliationCursor[] = result.rows.map(row => ({
         v: 1,
         p: filter.priority,
-        r: typeof row.priority_rank === 'number' ? row.priority_rank : Number(row.priority_rank ?? 0),
+        r: phase,
         t:
           typeof row.cursor_started_at === 'string'
             ? row.cursor_started_at
@@ -7607,7 +7810,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const {
           sync_validation_marker: _m,
           effective_status: _e,
-          priority_rank: _pr,
           cursor_started_at: _cs,
           ...clean
         } = masked;
@@ -7619,13 +7821,24 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       for (let i = 0; i < described.length; i += 1) {
         const run = described[i]!;
         const rowCursor = rowCursors[i]!;
-        lastScannedCursor = rowCursor;
-        if (!runHasReconciliationAttention(run, { includeResolved: filter.includeResolved })) {
+        const hasAttention = runHasReconciliationAttention(run, {
+          includeResolved: filter.includeResolved,
+        });
+        const matchesPhase =
+          hasAttention &&
+          (filter.priority !== 'financial'
+            ? true
+            : phase === 0
+              ? runHasActiveFinancialIssue(run)
+              : !runHasActiveFinancialIssue(run));
+        if (!matchesPhase) {
+          lastScannedCursor = rowCursor;
           continue;
         }
         if (collected.length < filter.limit) {
           collected.push(run);
           lastReturnedCursor = rowCursor;
+          lastScannedCursor = rowCursor;
         } else {
           hasMore = true;
           foundOverflowMatch = true;
@@ -7635,6 +7848,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
       if (foundOverflowMatch) break;
       if (result.rows.length < batchSize) {
+        if (phase < maxPhase) {
+          phase += 1;
+          cursorStartedAt = null;
+          cursorId = null;
+          continue;
+        }
         exhausted = true;
         break;
       }
@@ -7642,7 +7861,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         exhausted = true;
         break;
       }
-      cursorRank = lastScannedCursor.r;
       cursorStartedAt = lastScannedCursor.t;
       cursorId = lastScannedCursor.id;
     }
@@ -7653,9 +7871,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     }
 
     const nextCursorPayload = hasMore
-      ? scanTruncated
-        ? lastScannedCursor
-        : lastReturnedCursor ?? lastScannedCursor
+      ? lastScannedCursor ?? lastReturnedCursor
       : null;
 
     return {
@@ -15360,19 +15576,48 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (note !== null && (note.length > 1000 || scanRawSecrets(note).length > 0)) {
       return invalid('Invalid note');
     }
+    const rawIssueKey = body.issueKey ?? body.issue_key;
+    if (rawIssueKey !== undefined && rawIssueKey !== null && typeof rawIssueKey !== 'string') {
+      return invalid('Invalid issue_key');
+    }
+    const issueKey =
+      typeof rawIssueKey === 'string' && rawIssueKey.trim().length > 0 ? rawIssueKey.trim() : null;
+    if (
+      issueKey !== null &&
+      (issueKey.length > 256 || !/^[a-z0-9_]+:[A-Za-z0-9_.:-]+:[0-9a-f]{8,64}$/.test(issueKey))
+    ) {
+      return invalid('Invalid issue_key');
+    }
+
     const rawCategory = body.category;
-    if (typeof rawCategory !== 'string' || !ALLOWED_RECONCILIATION_CATEGORIES.has(rawCategory.trim() as ReconciliationIssueCategory)) {
+    let category: ReconciliationIssueCategory | null = null;
+    if (rawCategory !== undefined && rawCategory !== null) {
+      if (
+        typeof rawCategory !== 'string' ||
+        !ALLOWED_RECONCILIATION_CATEGORIES.has(rawCategory.trim() as ReconciliationIssueCategory)
+      ) {
+        return invalid('Invalid or missing category');
+      }
+      category = rawCategory.trim() as ReconciliationIssueCategory;
+    } else if (issueKey === null) {
       return invalid('Invalid or missing category');
     }
-    const category = rawCategory.trim() as ReconciliationIssueCategory;
+
     const rawStepId = body.stepId ?? body.step_id;
-    if (typeof rawStepId !== 'string') {
+    let stepId: string | null = null;
+    if (rawStepId !== undefined && rawStepId !== null) {
+      if (typeof rawStepId !== 'string') {
+        return invalid('Invalid or missing stepId');
+      }
+      const trimmedStepId = rawStepId.trim();
+      if (!trimmedStepId || trimmedStepId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(trimmedStepId)) {
+        return invalid('Invalid or missing stepId');
+      }
+      stepId = trimmedStepId;
+    } else if (issueKey === null) {
       return invalid('Invalid or missing stepId');
     }
-    const stepId = rawStepId.trim();
-    if (!stepId || stepId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(stepId)) {
-      return invalid('Invalid or missing stepId');
-    }
+
     const rawEvidenceDigest = body.evidenceDigest ?? body.evidence_digest;
     if (rawEvidenceDigest !== undefined && rawEvidenceDigest !== null && typeof rawEvidenceDigest !== 'string') {
       return invalid('Invalid evidence_digest');
@@ -15418,30 +15663,36 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         errorSummary: typeof maskedRun.error_summary === 'string' ? maskedRun.error_summary : null,
         awaitingApproval: waits,
         pendingActionId: waits && typeof fact.pending_action_id === 'string' ? fact.pending_action_id : null,
+        startedAt:
+          maskedRun.started_at instanceof Date
+            ? maskedRun.started_at.toISOString()
+            : typeof maskedRun.started_at === 'string'
+              ? maskedRun.started_at
+              : null,
+        finishedAt:
+          maskedRun.finished_at instanceof Date
+            ? maskedRun.finished_at.toISOString()
+            : typeof maskedRun.finished_at === 'string'
+              ? maskedRun.finished_at
+              : null,
       });
 
-      const matching = summary.items.filter(
-        item =>
-          item.category === category &&
-          issueMatchesRequestedStepId(item, stepId) &&
-          (evidenceDigest === null || item.evidence_digest === evidenceDigest),
-      );
+      // Match across the ENTIRE set of current issues (both resolved and unresolved) so a bare retry
+      // never silently resolves a sibling issue sharing the same (category, step_id) alias.
+      const matchingAll = summary.items.filter(item => {
+        if (issueKey !== null && item.issue_key !== issueKey) return false;
+        if (category !== null && item.category !== category) return false;
+        if (stepId !== null && !issueMatchesRequestedStepId(item, stepId)) return false;
+        if (evidenceDigest !== null && item.evidence_digest !== evidenceDigest) return false;
+        return true;
+      });
 
-      if (matching.length === 0) return { kind: 'issue_not_found' };
-
-      const unresolvedMatches = matching.filter(item => !item.resolved);
-      const resolvedMatches = matching.filter(item => item.resolved);
-
-      let targetItem: RunReconciliationIssueItem;
-      if (unresolvedMatches.length > 1) {
-        return { kind: 'ambiguous', count: unresolvedMatches.length };
-      } else if (unresolvedMatches.length === 1) {
-        targetItem = unresolvedMatches[0]!;
-      } else if (resolvedMatches.length === 1) {
-        targetItem = resolvedMatches[0]!;
-      } else {
-        return { kind: 'ambiguous', count: resolvedMatches.length };
+      if (matchingAll.length === 0) return { kind: 'issue_not_found' };
+      if (matchingAll.length > 1) {
+        return { kind: 'ambiguous', count: matchingAll.length };
       }
+
+      const targetItem = matchingAll[0]!;
 
       const existingParsed = parseReconciliationResolutions(fact.reconciliation_resolution_json);
       const existingEntry = existingParsed.byIssueKey.get(targetItem.issue_key);
@@ -15452,6 +15703,23 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           alreadyResolved: true,
           item: targetItem,
           entry: existingEntry,
+        };
+      }
+      if (targetItem.resolved && targetItem.resolution) {
+        return {
+          kind: 'resolved',
+          runRecordId,
+          alreadyResolved: true,
+          item: targetItem,
+          entry: {
+            issue_key: targetItem.issue_key,
+            category: targetItem.category,
+            step_id: targetItem.step_id,
+            evidence_digest: targetItem.evidence_digest,
+            resolved_at: targetItem.resolution.resolved_at,
+            resolved_by: targetItem.resolution.resolved_by,
+            note: targetItem.resolution.note,
+          },
         };
       }
 
@@ -15530,8 +15798,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       return c.json(
         {
           ok: false,
-          error: 'ambiguous_reconciliation_item',
-          message: `Matched ${outcome.count} reconciliation issues for category and step_id; provide evidence_digest or exact step_id.`,
+          code: 'AMBIGUOUS_RECONCILIATION_ISSUE',
+          error: 'AMBIGUOUS_RECONCILIATION_ISSUE',
+          message: `Matched ${outcome.count} reconciliation issues for category and step_id; provide evidence_digest or issue_key.`,
         },
         409,
       );
