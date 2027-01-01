@@ -25,13 +25,27 @@ const PASSTHROUGH_NODE_TYPES = new Set(['branch', 'switch', 'wait', 'noop']);
 const ARRAY_BODY_NODE_TYPES = new Set(['limit', 'sort', 'dedupe', 'aggregate', 'compare_datasets']);
 const ARRAY_OUTPUT_NODE_TYPES = new Set(['http_request', 'split_out', 'sort', 'limit', 'dedupe', 'code']);
 
+export type N8nToolDescriptor = ToolSchemaPinDescriptor & {
+  readonly sideEffects?: 'none' | 'idempotent' | 'non_idempotent';
+  readonly annotations?: {
+    readonly readOnlyHint?: boolean;
+    readonly idempotentHint?: boolean;
+    readonly destructiveHint?: boolean;
+  };
+};
+
+export type N8nMigrationStatus = 'complete' | 'partial' | 'blocked';
+
 export interface N8nImportOptions {
   readonly slug?: string;
   readonly title?: string;
   readonly connectProfileSlug?: string;
   readonly timezone?: string;
   readonly now?: number;
-  readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor> | Readonly<Record<string, ToolSchemaPinDescriptor>>;
+  readonly toolDescriptors?:
+    | ReadonlyMap<string, N8nToolDescriptor>
+    | Readonly<Record<string, N8nToolDescriptor>>
+    | ReadonlyArray<N8nToolDescriptor>;
   readonly strictUnmappedSaas?: boolean;
 }
 
@@ -54,6 +68,9 @@ export interface N8nImportReport {
   readonly droppedCycles: number;
   readonly warnings: readonly N8nImportWarning[];
   readonly validation: FlowValidationResult;
+  readonly migrationStatus: N8nMigrationStatus;
+  readonly unresolvedPlaceholderIds: readonly string[];
+  readonly manualReviewNodeIds: readonly string[];
 }
 
 export interface N8nImportResult {
@@ -1001,6 +1018,75 @@ function safeLabel(text: string): string {
   return holdsRawSecret(text) ? REDACTED : text;
 }
 
+function buildMigrationPlaceholderNode(
+  id: string,
+  title: unknown,
+  sourceNodeType: string,
+  placeholderReason: string,
+  extraConfig?: RecordValue,
+): RecordValue {
+  const safeType = safeLabel(sourceNodeType).slice(0, 160);
+  const safeReason = safeLabel(placeholderReason).slice(0, 512);
+  const config: RecordValue = {
+    migrationPlaceholder: true,
+    placeholderReason: safeReason,
+    sourceNodeType: safeType,
+    ...(extraConfig ?? {}),
+  };
+  return {
+    id,
+    type: 'noop',
+    title,
+    migrationPlaceholder: true,
+    placeholderReason: safeReason,
+    sourceNodeType: safeType,
+    config,
+  };
+}
+
+function isMigrationPlaceholderNode(node: RecordValue): boolean {
+  return (
+    node.type === 'noop' &&
+    (node.migrationPlaceholder === true || (isRecord(node.config) && node.config.migrationPlaceholder === true))
+  );
+}
+
+function detectUnsupportedN8nCodeHelpers(rawJs: string): string[] {
+  const found: string[] = [];
+  let matchedSpecificInput = false;
+  if (/\$input\s*\.\s*all\s*\(/.test(rawJs)) {
+    found.push('$input.all()');
+    matchedSpecificInput = true;
+  }
+  if (/\$input\s*\.\s*first\s*\(/.test(rawJs)) {
+    found.push('$input.first()');
+    matchedSpecificInput = true;
+  }
+  if (/\$input\s*\.\s*last\s*\(/.test(rawJs)) {
+    found.push('$input.last()');
+    matchedSpecificInput = true;
+  }
+  if (/\$input\s*\.\s*item\b/.test(rawJs)) {
+    found.push('$input.item');
+    matchedSpecificInput = true;
+  }
+  if (!matchedSpecificInput && /\$input\b/.test(rawJs)) {
+    found.push('$input');
+  }
+  if (/\$items\b/.test(rawJs)) {
+    found.push('$items');
+  }
+  if (/\$node\s*\[/.test(rawJs)) {
+    found.push('$node[...]');
+  } else if (/\$node\b/.test(rawJs)) {
+    found.push('$node');
+  }
+  if (/(?<![A-Za-z0-9_$])\$\s*\(\s*['"`]/.test(rawJs)) {
+    found.push("$('...')");
+  }
+  return found;
+}
+
 function sweepRawSecrets<T>(root: T): { readonly value: T; readonly redactions: number } {
   let redactions = 0;
   const redact = (replacement: string): string => {
@@ -1761,10 +1847,11 @@ function unwrapResourceLocator(value: unknown): unknown {
 function resolveToolDescriptor(
   descriptors: N8nImportOptions['toolDescriptors'],
   toolName: string,
-): ToolSchemaPinDescriptor | undefined {
+): N8nToolDescriptor | undefined {
   if (!descriptors) return undefined;
   if (descriptors instanceof Map) return descriptors.get(toolName);
-  return Object.hasOwn(descriptors, toolName) ? (descriptors as Record<string, ToolSchemaPinDescriptor>)[toolName] : undefined;
+  if (Array.isArray(descriptors)) return descriptors.find(entry => entry && entry.name === toolName);
+  return Object.hasOwn(descriptors, toolName) ? (descriptors as Record<string, N8nToolDescriptor>)[toolName] : undefined;
 }
 
 type PlannedSort =
@@ -3173,6 +3260,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const switchPlansById = new Map<string, SwitchPlan>();
   const waitPlansById = new Map<string, WaitPlan>();
   const nodeTypeById = new Map<string, string>();
+  const rawTypeById = new Map<string, string>();
   const fullResponseHttpIds = new Set<string>();
   const aggregatePlansById = new Map<string, PlannedAggregate>();
   const scalarAggregateOutputKeys = new Map<string, Set<string>>();
@@ -3181,6 +3269,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   for (const node of actionRawNodes) {
     const id = flowIdFor(node);
     nameToId.set(node.name, id);
+    rawTypeById.set(id, node.type);
     if (node.disabled === true) {
       nodeTypeById.set(id, 'noop');
       continue;
@@ -4504,6 +4593,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const convertedNodes: RecordValue[] = [];
   const rejectedLoopIds = new Set<string>();
   const severedNodeIds = new Set<string>();
+  const manualReviewNodeIds = new Set<string>();
+  const sourceSplitOutNodeIds = new Set<string>();
+  const perItemCodeNodeIds = new Set<string>();
   const upstreamItemBound = (sourceId: string): number => {
     const seen = new Set<string>();
     let cursor = sourceId;
@@ -4554,7 +4646,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'if_condition_unsupported');
       } else {
         converted = { id: nodeId, type: 'branch', title: rawNode.name, condition: filter };
       }
@@ -4573,7 +4665,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'switch_rule_malformed');
       } else if (plan.structured) {
         const allMatching = switchOptions.allMatchingOutputs === true;
         const conditionTracker = { invalid: false };
@@ -4632,7 +4724,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           mappedNodes -= 1;
           fallbackNodes += 1;
           severedNodeIds.add(nodeId);
-          converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+          converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'switch_mode_or_condition_unsupported');
         } else {
           converted = { id: nodeId, type: 'switch', title: rawNode.name, cases };
         }
@@ -4647,7 +4739,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'switch_expression_unsupported');
       } else {
         pushImportError(
           'N8N_SWITCH_UNSUPPORTED',
@@ -4659,7 +4751,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'switch_rules_missing');
       }
     } else if (lower === 'n8n-nodes-base.set') {
       mappedNodes += 1;
@@ -4821,35 +4913,43 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'python_code_unsupported');
       } else {
         mappedNodes += 1;
+        if (params.mode === 'runOnceForEachItem') {
+          perItemCodeNodeIds.add(nodeId);
+        }
         const rawJs =
           typeof params.jsCode === 'string'
             ? params.jsCode
             : typeof params.functionCode === 'string'
               ? params.functionCode
               : 'return input;';
-        const hasN8nHelpers = /\$input|\$items|\$node|\$json/.test(rawJs);
         const codeHoldsSecret = contentHoldsRawSecret(rawJs);
+        const unsupportedHelpers = codeHoldsSecret ? [] : detectUnsupportedN8nCodeHelpers(rawJs);
         const safeCode =
           codeHoldsSecret
             ? 'export default function run(input) {\n  return input;\n}'
             : `export default function run(input) {\n  const $json = input;\n  ${rawJs.trim()}\n}`;
+        let manualReviewReason: string | undefined;
         if (codeHoldsSecret) {
           strippedCredentials += 1;
+          manualReviewNodeIds.add(nodeId);
+          manualReviewReason = 'Code node contained a raw secret literal and was reset to a safe stub; review before activation.';
           warnings.push({
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_CODE_SECRET_REDACTED',
             message: `Code node "${rawNode.name}" contained a raw secret literal and was reset to a safe stub.`,
           });
-        } else if (hasN8nHelpers) {
+        } else if (unsupportedHelpers.length > 0) {
+          manualReviewNodeIds.add(nodeId);
+          manualReviewReason = `Code node uses n8n runtime helper(s) (${unsupportedHelpers.join(', ')}) unavailable in QuickJS; adapt to run(input) before activation.`;
           warnings.push({
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_CODE_ADAPT_HELPERS',
-            message: `Code node "${rawNode.name}" references n8n helpers ($input/$items/$node); adapt to run(input) signature.`,
+            message: `Code node "${rawNode.name}" references n8n helper(s) (${unsupportedHelpers.join(', ')}) that do not exist in the Archway Flows QuickJS sandbox; manual review is required to adapt the script to run(input) before activation.`,
           });
         }
         converted = {
@@ -4859,6 +4959,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           language: 'javascript',
           code: safeCode,
           input: { $expr: resolveDataSourceBase(nodeId) },
+          ...(manualReviewReason !== undefined
+            ? { manualReviewRequired: true, manualReviewReason }
+            : {}),
         };
       }
     } else if (lower === 'n8n-nodes-base.httprequest') {
@@ -5451,7 +5554,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         exprHelpers.delete(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'http_request_unsupported');
       } else {
         if (!isReadOnly && !promotedIdempotencyKey && !skipPayloadDigest) {
           warnings.push({
@@ -5493,6 +5596,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       (lower === 'n8n-nodes-base.itemlists' && classifyItemListsOperation(params) === 'split_out')
     ) {
       mappedNodes += 1;
+      sourceSplitOutNodeIds.add(nodeId);
       const field = typeof params.fieldToSplitOut === 'string' && toSafePathSegments(params.fieldToSplitOut)
         ? toSafePathSegments(params.fieldToSplitOut)!
         : 'items';
@@ -5540,7 +5644,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, sortPlan.reason);
       }
     } else if (
       lower === 'n8n-nodes-base.limit' ||
@@ -5578,7 +5682,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           code: 'N8N_AGGREGATE_UNSUPPORTED',
           message: `Node "${rawNode.name}" (${plan.reason}) converted to noop placeholder; implement with aggregate or code node in Studio.`,
         });
-        converted = { id: nodeId, type: 'noop', title: rawNode.name };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, plan.reason);
       }
     } else if (
       lower === 'n8n-nodes-base.removeduplicates' ||
@@ -5606,17 +5710,18 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, dedupePlan.reason);
       }
     } else if (lower === 'n8n-nodes-base.itemlists') {
       fallbackNodes += 1;
+      const opLabel = safeLabel(String(params.operation ?? 'unknown'));
       warnings.push({
         nodeName: rawNode.name,
         nodeId,
         code: 'N8N_ITEMLISTS_OPERATION_UNSUPPORTED',
-        message: `Item Lists node "${rawNode.name}" operation "${safeLabel(String(params.operation ?? 'unknown'))}" has no direct Flows mapping and was converted to a noop placeholder.`,
+        message: `Item Lists node "${rawNode.name}" operation "${opLabel}" has no direct Flows mapping and was converted to a noop placeholder.`,
       });
-      converted = { id: nodeId, type: 'noop', title: rawNode.name };
+      converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, `itemlists_operation_unsupported:${opLabel}`);
     } else if (lower === 'n8n-nodes-base.comparedatasets') {
       const cmpPlan = planCompareDatasetsNode(params);
       if (cmpPlan.supported) {
@@ -5644,7 +5749,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, cmpPlan.reason);
       }
     } else if (lower === 'n8n-nodes-base.merge') {
       const mergePlan = planMergeNode(params);
@@ -5667,7 +5772,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, mergePlan.reason);
       }
     } else if (lower === 'n8n-nodes-base.wait') {
       mappedNodes += 1;
@@ -5685,7 +5790,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, invalidWaitParams);
       } else if (waitPlan.kind === 'hold_until' && !limitedWaitSource(params).limited) {
         pushImportError(
           'N8N_WAIT_TIMEOUT_REQUIRED',
@@ -5697,7 +5802,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'wait_timeout_required');
       } else if (unsupportedTimeout !== null) {
         pushImportError(
           'N8N_WAIT_TIMEOUT_UNSUPPORTED',
@@ -5709,7 +5814,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, unsupportedTimeout);
       } else if (waitPlan.kind === 'hold_until' && requestedHoldTimeoutSec(params) > MAX_HOLD_TIMEOUT_SEC) {
         pushImportError(
           'N8N_WAIT_TIMEOUT_EXCEEDS_MAX',
@@ -5721,7 +5826,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'wait_timeout_exceeds_max');
       } else if (waitPlan.kind === 'hold_until' && loopOfNode.has(nodeId)) {
         pushImportError(
           'N8N_LOOP_HOLD_WAIT_UNSUPPORTED',
@@ -5733,7 +5838,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'loop_hold_wait_unsupported');
       } else if (waitPlan.kind === 'hold_until') {
         const eventName = `n8n_${waitPlan.resume}_resume_${nodeId}`.slice(0, 120);
         converted = {
@@ -5797,7 +5902,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'wait_duration_exceeds_max');
       } else {
         converted = { id: nodeId, type: 'wait', title: rawNode.name, durationSec: mapWaitSeconds(params) };
       }
@@ -5823,7 +5928,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         rejectedLoopIds.add(nodeId);
         fallbackNodes += 1;
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'split_in_batches_options_unsupported'));
         continue;
       }
       let bodyUnsupported = false;
@@ -5910,7 +6015,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           code: 'N8N_SPLIT_IN_BATCHES_REPLACED',
           message: `Split In Batches "${rawNode.name}" could not be converted safely and was replaced with a noop placeholder; its loop body and completion branch were not imported.`,
         });
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'split_in_batches_unsupported'));
         continue;
       }
       const loopSourceId = resolveDataSourceId((incomingFrom.get(nodeId) ?? [])[0]);
@@ -5927,7 +6032,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         rejectedLoopIds.add(nodeId);
         fallbackNodes += 1;
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'split_in_batches_source_not_array'));
         continue;
       }
       const loopBatchSize = effectiveBatchSize;
@@ -5942,7 +6047,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         rejectedLoopIds.add(nodeId);
         fallbackNodes += 1;
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'split_in_batches_batch_size_too_small'));
         continue;
       }
       mappedNodes += 1;
@@ -6094,7 +6199,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       if (respUnsupported) {
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+        converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'respond_to_webhook_unsupported');
       } else {
         mappedNodes += 1;
         converted = {
@@ -6188,7 +6293,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_instructions_too_long'));
         continue;
       }
       if (contentHoldsRawSecret(joined)) {
@@ -6203,7 +6308,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_secret_in_instructions'));
         continue;
       }
       let instructions: string | RecordValue = joined || 'Analyze the incoming payload and return a structured summary.';
@@ -6220,7 +6325,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           );
           mappedNodes -= 1;
           fallbackNodes += 1;
-          convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+          convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_instructions_unsupported'));
           continue;
         }
         instructions = promptText
@@ -6278,7 +6383,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_schema_invalid'));
         continue;
       }
       if (schemaPlan.patternUnsafe === true) {
@@ -6292,7 +6397,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_schema_pattern_unsafe'));
         continue;
       }
       if (schemaPlan.keyUnsupported === true) {
@@ -6306,7 +6411,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_schema_key_unsupported'));
         continue;
       }
       if (schemaPlan.tooLarge === true) {
@@ -6320,7 +6425,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_schema_too_large'));
         continue;
       }
       if (mappedTools.length === 0) {
@@ -6333,7 +6438,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         );
         mappedNodes -= 1;
         fallbackNodes += 1;
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'agent_no_usable_tools'));
         continue;
       }
       const maxSteps = boundedNumber(agentOptions.maxIterations, 1, 20);
@@ -6481,7 +6586,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'llm_secret_in_config'));
         continue;
       }
       if (invalidEndpointUrl !== null) {
@@ -6495,7 +6600,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'llm_endpoint_unsupported'));
         continue;
       }
       let model = defaultModel;
@@ -6650,7 +6755,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           mappedNodes -= 1;
           fallbackNodes += 1;
           severedNodeIds.add(nodeId);
-          convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+          convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, `llm_system_${compiledSystem.reason}`));
           continue;
         }
         systemValue = compiledSystem.value;
@@ -6690,7 +6795,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           mappedNodes -= 1;
           fallbackNodes += 1;
           severedNodeIds.add(nodeId);
-          convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+          convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, `llm_prompt_${compiledPrompt.reason}`));
           continue;
         }
         instructionsValue = compiledPrompt.value;
@@ -6726,7 +6831,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         mappedNodes -= 1;
         fallbackNodes += 1;
         severedNodeIds.add(nodeId);
-        convertedNodes.push({ id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } });
+        convertedNodes.push(buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'llm_output_schema_unsupported'));
         continue;
       }
 
@@ -6767,9 +6872,16 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           mappedArgs[argKey] = translatedArg;
         }
         const sideEffects: 'none' | 'idempotent' | 'non_idempotent' =
-          descriptor.readOnly === true
+          descriptor.readOnly === true ||
+          (descriptor.readOnly === undefined &&
+            (descriptor.sideEffects === 'none' || descriptor.annotations?.readOnlyHint === true))
             ? 'none'
-            : descriptor.idempotent === true && descriptor.nonIdempotent !== true
+            : (descriptor.idempotent === true ||
+                  (descriptor.idempotent === undefined &&
+                    (descriptor.sideEffects === 'idempotent' ||
+                      (descriptor.sideEffects === undefined && descriptor.annotations?.idempotentHint === true)))) &&
+                descriptor.nonIdempotent !== true &&
+                descriptor.sideEffects !== 'non_idempotent'
               ? 'idempotent'
               : 'non_idempotent';
         if (sideEffects === 'non_idempotent' && loopDepthOf(nodeId) >= 2) {
@@ -6782,7 +6894,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
           );
           fallbackNodes += 1;
           severedNodeIds.add(nodeId);
-          converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true } };
+          converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'nested_loop_write_unsupported');
         } else {
           mappedNodes += 1;
           const identityRef = skipPayloadDigest
@@ -6810,6 +6922,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       } else {
         fallbackNodes += 1;
         const suggested = saasSpec?.tool ?? own(SAAS_CONNECT_SUGGESTIONS, lower);
+        const placeholderReason = suggested
+          ? `Missing Connect tool descriptor for "${suggested}"; pass toolDescriptors or replace with Connect tool "${suggested}".`
+          : `Unsupported n8n node type "${rawNode.type}" has no direct Archway Flows mapping.`;
         if (options.strictUnmappedSaas === true && suggested) {
           pushImportError(
             'N8N_SAAS_DESCRIPTOR_REQUIRED',
@@ -6819,18 +6934,26 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             nodeId,
           );
           severedNodeIds.add(nodeId);
-          converted = { id: nodeId, type: 'noop', title: rawNode.name, config: { migrationPlaceholder: true, suggestedConnectTool: suggested } };
+          converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, placeholderReason, {
+            suggestedConnectTool: suggested,
+          });
         } else {
           warnings.push({
             nodeName: rawNode.name,
             nodeId,
             code: 'N8N_UNSUPPORTED_NODE',
             message: suggested
-              ? `Node "${rawNode.name}" (${rawNode.type}) converted to noop placeholder. Replace with Connect tool "${suggested}".`
-              : `Node "${rawNode.name}" (${rawNode.type}) has no direct mapping and was converted to a noop placeholder.`,
+              ? `Node "${rawNode.name}" (${rawNode.type}) converted to migration placeholder. Replace with Connect tool "${suggested}".`
+              : `Node "${rawNode.name}" (${rawNode.type}) has no direct mapping and was converted to a migration placeholder.`,
             ...(suggested ? { suggestedConnectTool: suggested } : {}),
           });
-          converted = { id: nodeId, type: 'noop', title: rawNode.name };
+          converted = buildMigrationPlaceholderNode(
+            nodeId,
+            rawNode.name,
+            rawNode.type,
+            placeholderReason,
+            suggested ? { suggestedConnectTool: suggested } : undefined,
+          );
         }
       }
     }
@@ -6873,7 +6996,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     mappedNodes -= 1;
     fallbackNodes += 1;
     severedNodeIds.add(consumerId);
-    convertedNodes[index] = { id: consumerId, type: 'noop', title: convertedNodes[index]!.title, config: { migrationPlaceholder: true } };
+    convertedNodes[index] = buildMigrationPlaceholderNode(
+      consumerId,
+      convertedNodes[index]!.title,
+      rawTypeById.get(consumerId) ?? String(convertedNodes[index]!.type ?? 'unknown'),
+      'split_in_batches_done_unsupported',
+    );
   }
 
   {
@@ -6979,7 +7107,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       fallbackNodes += 1;
       severedNodeIds.add(nodeId);
       const index = convertedNodes.indexOf(node);
-      convertedNodes[index] = { id: nodeId, type: 'noop', title: node.title, config: { migrationPlaceholder: true } };
+      convertedNodes[index] = buildMigrationPlaceholderNode(
+        nodeId,
+        node.title,
+        rawTypeById.get(nodeId) ?? String(node.type ?? 'unknown'),
+        'wait_exceeds_idempotency_window',
+      );
     }
   }
 
@@ -7013,6 +7146,57 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   };
 
   if (rejectedLoopIds.size > 0 || severedNodeIds.size > 0) pruneUnreachable();
+
+  if (sourceSplitOutNodeIds.size > 0) {
+    const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));
+    const arrayPassthroughTypes = new Set(['limit', 'sort', 'dedupe']);
+    const arrayConsumingTypes = new Set(['for_each', 'aggregate', 'compare_datasets', 'split_out']);
+    const flaggedFanoutPairs = new Set<string>();
+    for (const splitId of sourceSplitOutNodeIds) {
+      const splitNode = convertedById.get(splitId);
+      if (!splitNode || splitNode.type !== 'split_out') continue;
+      const splitScope = loopOfNode.get(splitId);
+      const splitTitle = String(splitNode.title ?? splitId);
+      const visited = new Set<string>([splitId]);
+      const queue: string[] = [splitId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const edge of edges) {
+          if (edge.from !== current) continue;
+          const targetId = edge.to;
+          if (visited.has(targetId)) continue;
+          visited.add(targetId);
+          if (rejectedLoopIds.has(targetId)) continue;
+          const targetNode = convertedById.get(targetId);
+          if (!targetNode) continue;
+          if (loopOfNode.get(targetId) !== splitScope) continue;
+          const targetType = String(targetNode.type);
+          if (arrayConsumingTypes.has(targetType)) continue;
+          if (arrayPassthroughTypes.has(targetType)) {
+            queue.push(targetId);
+            continue;
+          }
+          if (targetType === 'code' && !perItemCodeNodeIds.has(targetId)) continue;
+          if (targetType === 'noop' && !isMigrationPlaceholderNode(targetNode)) continue;
+          const pairKey = `${splitId}->${targetId}`;
+          if (flaggedFanoutPairs.has(pairKey)) continue;
+          flaggedFanoutPairs.add(pairKey);
+          manualReviewNodeIds.add(targetId);
+          const targetTitle = String(targetNode.title ?? targetId);
+          targetNode.manualReviewRequired = true;
+          if (typeof targetNode.manualReviewReason !== 'string') {
+            targetNode.manualReviewReason = `Split Out "${splitTitle}" feeds "${targetTitle}" directly without a for_each loop; wrap in a for_each node over steps.${splitId}.output before activation.`;
+          }
+          warnings.push({
+            nodeName: targetTitle,
+            nodeId: targetId,
+            code: 'N8N_SPLIT_OUT_IMPLICIT_FANOUT',
+            message: `Split Out "${splitTitle}" feeds "${targetTitle}" directly without a for_each loop; n8n fans out per item implicitly whereas Archway Flows passes steps.${splitId}.output explicitly as an array. Wrap "${targetTitle}" in a for_each node over steps.${splitId}.output before activation.`,
+          });
+        }
+      }
+    }
+  }
 
   if (convertedNodes.length === 0) {
     const doneId = toSafeNodeId('done', usedIds);
@@ -7362,7 +7546,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     rejectedLoopIds.add(loopId);
     mappedNodes -= 1;
     fallbackNodes += 1;
-    convertedNodes[convertedNodes.indexOf(loopNode)] = { id: loopId, type: 'noop', title: loopNode.title };
+    convertedNodes[convertedNodes.indexOf(loopNode)] = buildMigrationPlaceholderNode(
+      loopId,
+      loopNode.title,
+      rawTypeById.get(loopId) ?? 'n8n-nodes-base.splitInBatches',
+      'split_in_batches_body_too_large',
+    );
   }
   if (rejectedLoopIds.size > rejectedBeforeSizing) pruneUnreachable();
 
@@ -7452,6 +7641,18 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     findings: [...baseValidation.findings, ...importErrorFindings],
   };
 
+  const finalNodesList = Array.isArray(definition.nodes) ? (definition.nodes as RecordValue[]) : [];
+  const unresolvedPlaceholderIds = finalNodesList
+    .filter(node => isRecord(node) && isMigrationPlaceholderNode(node))
+    .map(node => String(node.id));
+  const liveNodeIds = new Set(finalNodesList.filter(isRecord).map(node => String(node.id)));
+  const finalManualReviewNodeIds = [...manualReviewNodeIds].filter(id => liveNodeIds.has(id));
+  const migrationStatus: N8nMigrationStatus = !validation.ok
+    ? 'blocked'
+    : unresolvedPlaceholderIds.length > 0 || finalManualReviewNodeIds.length > 0
+      ? 'partial'
+      : 'complete';
+
   const outcome = sweepRawSecrets({
     report: {
       sourceName,
@@ -7464,6 +7665,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       droppedCycles,
       warnings,
       validation,
+      migrationStatus,
+      unresolvedPlaceholderIds,
+      manualReviewNodeIds: finalManualReviewNodeIds,
     },
     credentialMappings,
   }).value;

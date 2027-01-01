@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   evaluateFilter,
+  importN8nWorkflow,
   scanRawSecrets,
   simulateFlowDryRun,
   validateFlowDefinition,
@@ -169,4 +170,91 @@ test('all Top-25 starter templates validate strictly, align with flow-definition
   const holdNode = shipstation.definition.nodes.find(n => n.id === 'wait_warehouse_ack') as { filter?: unknown };
   assert.equal(evaluateFilter(holdNode.filter, { status: 'acknowledged' }), true);
   assert.equal(evaluateFilter(holdNode.filter, { status: 'escalated' }), false);
+});
+
+test('n8n Manual -> Shopify Get Order -> Slack Post Message imports cleanly with TOP25_CONNECTOR_PACK descriptors and flags placeholders without them', async () => {
+  const workflow = {
+    name: 'Shopify Order Alert',
+    nodes: [
+      { name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Get Order',
+        type: 'n8n-nodes-base.shopify',
+        parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.orderId }}' },
+      },
+      {
+        name: 'Post Slack',
+        type: 'n8n-nodes-base.slack',
+        parameters: {
+          resource: 'message',
+          operation: 'post',
+          channel: '#ops',
+          text: '=Order {{ $json.order_number }}',
+        },
+      },
+    ],
+    connections: {
+      'Manual Trigger': { main: [[{ node: 'Get Order', type: 'main', index: 0 }]] },
+      'Get Order': { main: [[{ node: 'Post Slack', type: 'main', index: 0 }]] },
+    },
+  };
+
+  const exportedTools = exportTop25ConnectTools();
+  const toolSchemas = new Map(
+    exportedTools.map(tool => [
+      tool.name,
+      {
+        name: tool.name,
+        schemaHash: tool.schemaHash,
+        inputSchema: tool.inputSchema as Record<string, unknown>,
+        readOnly: tool.sideEffects === 'none',
+        idempotent: tool.sideEffects === 'idempotent',
+        nonIdempotent: tool.sideEffects === 'non_idempotent',
+      },
+    ]),
+  );
+
+  const withDescriptors = importN8nWorkflow(workflow, { toolDescriptors: exportedTools });
+  assert.equal(withDescriptors.ok, true, JSON.stringify(withDescriptors.report.validation.findings));
+  assert.equal(withDescriptors.report.migrationStatus, 'complete');
+  assert.deepEqual(withDescriptors.report.unresolvedPlaceholderIds, []);
+  assert.deepEqual(withDescriptors.report.manualReviewNodeIds, []);
+
+  const nodes = withDescriptors.definition.nodes as Array<Record<string, unknown>>;
+  const connectTools = nodes.filter(node => node.type === 'connect_tool');
+  assert.equal(connectTools.length, 2);
+  assert.equal(connectTools[0]!.tool, 'shopify_get_order');
+  assert.equal(connectTools[0]!.sideEffects, 'none');
+  assert.equal(connectTools[1]!.tool, 'slack_post_message');
+  assert.equal(connectTools[1]!.sideEffects, 'non_idempotent');
+
+  const schemaValidation = validateFlowDefinition(withDescriptors.definition, {
+    strict: true,
+    toolSchemas,
+  });
+  assert.deepEqual(
+    schemaValidation.findings.filter(f => f.severity === 'error'),
+    [],
+    JSON.stringify(schemaValidation.findings),
+  );
+  const wasmWith = await validateFlow(withDescriptors.definition);
+  assert.deepEqual(wasmWith.errors, [], JSON.stringify(wasmWith.errors));
+  assert.equal(wasmWith.valid, true);
+
+  const withoutDescriptors = importN8nWorkflow(workflow);
+  assert.equal(withoutDescriptors.ok, true, JSON.stringify(withoutDescriptors.report.validation.findings));
+  assert.equal(withoutDescriptors.report.migrationStatus, 'partial');
+  assert.deepEqual(withoutDescriptors.report.unresolvedPlaceholderIds, ['get_order', 'post_slack']);
+  assert.deepEqual(withoutDescriptors.report.manualReviewNodeIds, []);
+  const placeholderNodes = withoutDescriptors.definition.nodes as Array<Record<string, unknown>>;
+  for (const id of ['get_order', 'post_slack']) {
+    const node = placeholderNodes.find(candidate => candidate.id === id);
+    assert.ok(node, `expected placeholder node ${id}`);
+    assert.equal(node.type, 'noop');
+    assert.equal(node.migrationPlaceholder, true);
+    assert.equal((node.config as Record<string, unknown> | undefined)?.migrationPlaceholder, true);
+  }
+  const wasmWithout = await validateFlow(withoutDescriptors.definition);
+  assert.deepEqual(wasmWithout.errors, [], JSON.stringify(wasmWithout.errors));
+  assert.equal(wasmWithout.valid, true);
 });

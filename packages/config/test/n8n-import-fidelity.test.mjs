@@ -1044,3 +1044,224 @@ test('SAAS_NODE_SPECS emits top25 snake_case tool arguments compatible with addi
   assert.deepEqual(byId.get('sheets_append').args, { spreadsheet_id: 'sheet_900', range: 'Audit!A:C', values: ['ord_100', '1500'] });
   assert.deepEqual(byId.get('sheets_read').args, { spreadsheet_id: 'sheet_900', range: 'Audit!A1:C10' });
 });
+
+test('Manual -> Shopify Get Order -> Slack Post Message imports cleanly with descriptors and stamps explicit migration placeholders without them', async () => {
+  const workflow = {
+    name: 'Shopify Order Alert',
+    nodes: [
+      manual,
+      {
+        name: 'Get Order',
+        type: 'n8n-nodes-base.shopify',
+        parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.orderId }}' },
+      },
+      {
+        name: 'Post Slack',
+        type: 'n8n-nodes-base.slack',
+        parameters: {
+          resource: 'message',
+          operation: 'post',
+          channel: '#ops',
+          text: '=Order {{ $json.order_number }}',
+        },
+      },
+    ],
+    connections: {
+      Start: main(['Get Order']),
+      'Get Order': main(['Post Slack']),
+    },
+  };
+
+  const hash = `sha256:${'c'.repeat(64)}`;
+  const top25Descriptors = [
+    {
+      name: 'shopify_get_order',
+      schemaHash: hash,
+      sideEffects: 'none',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: { order_id: { type: 'string', minLength: 1 } },
+        required: ['order_id'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'slack_post_message',
+      schemaHash: hash,
+      sideEffects: 'non_idempotent',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1 },
+          thread_ts: { type: 'string', minLength: 1 },
+        },
+        required: ['channel', 'text'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const complete = importN8nWorkflow(workflow, { toolDescriptors: top25Descriptors });
+  await assertStrictAndWasmParity(complete);
+  const completeTools = complete.definition.nodes.filter(n => n.type === 'connect_tool');
+  assert.equal(completeTools.length, 2);
+  assert.equal(completeTools[0].id, 'get_order');
+  assert.equal(completeTools[0].tool, 'shopify_get_order');
+  assert.equal(completeTools[0].sideEffects, 'none');
+  assert.equal(completeTools[1].id, 'post_slack');
+  assert.equal(completeTools[1].tool, 'slack_post_message');
+  assert.equal(completeTools[1].sideEffects, 'non_idempotent');
+  assert.ok(completeTools[1].idempotencyKey?.$expr);
+  assert.equal(complete.report.migrationStatus, 'complete');
+  assert.deepEqual(complete.report.unresolvedPlaceholderIds, []);
+  assert.deepEqual(complete.report.manualReviewNodeIds, []);
+
+  const withoutDescriptors = importN8nWorkflow(workflow);
+  await assertStrictAndWasmParity(withoutDescriptors);
+  assert.equal(withoutDescriptors.report.migrationStatus, 'partial');
+  assert.deepEqual(withoutDescriptors.report.unresolvedPlaceholderIds, ['get_order', 'post_slack']);
+  assert.deepEqual(withoutDescriptors.report.manualReviewNodeIds, []);
+
+  const getOrderPlaceholder = withoutDescriptors.definition.nodes.find(n => n.id === 'get_order');
+  const postSlackPlaceholder = withoutDescriptors.definition.nodes.find(n => n.id === 'post_slack');
+  for (const [node, expectedType, expectedTool] of [
+    [getOrderPlaceholder, 'n8n-nodes-base.shopify', 'shopify_get_order'],
+    [postSlackPlaceholder, 'n8n-nodes-base.slack', 'slack_post_message'],
+  ]) {
+    assert.equal(node.type, 'noop');
+    assert.equal(node.migrationPlaceholder, true);
+    assert.equal(node.sourceNodeType, expectedType);
+    assert.equal(typeof node.placeholderReason, 'string');
+    assert.ok(node.placeholderReason.length > 0);
+    assert.equal(node.config?.migrationPlaceholder, true);
+    assert.equal(node.config?.sourceNodeType, expectedType);
+    assert.equal(node.config?.suggestedConnectTool, expectedTool);
+  }
+
+  const strictBlocked = importN8nWorkflow(workflow, { strictUnmappedSaas: true });
+  assert.equal(strictBlocked.ok, false);
+  assert.equal(strictBlocked.report.migrationStatus, 'blocked');
+  assert.deepEqual(strictBlocked.report.unresolvedPlaceholderIds, ['get_order']);
+
+  const genuineNoop = importN8nWorkflow({
+    name: 'Genuine NoOp',
+    nodes: [manual, noop('Pass Through')],
+    connections: { Start: main(['Pass Through']) },
+  });
+  await assertStrictAndWasmParity(genuineNoop);
+  assert.equal(genuineNoop.report.migrationStatus, 'complete');
+  assert.deepEqual(genuineNoop.report.unresolvedPlaceholderIds, []);
+  assert.equal(genuineNoop.definition.nodes[0].migrationPlaceholder, undefined);
+});
+
+test('Code node with unsupported n8n helpers and unlooped Split Out -> HTTP Request surface explicit manualReviewNodeIds and warnings', async () => {
+  const helperCases = [
+    ['$input.all()', 'return $input.all().map(i => i.json);'],
+    ['$input.first()', 'return $input.first().json;'],
+    ['$input.last()', 'return $input.last().json;'],
+    ['$input.item', 'return $input.item.json;'],
+    ['$node[...]', 'return $node["Start"].json;'],
+    ["$('...')", "return $('Start').item.json;"],
+  ];
+
+  for (const [label, jsCode] of helperCases) {
+    const res = importN8nWorkflow({
+      name: `Code Helper ${label}`,
+      nodes: [manual, { name: 'Transform Items', type: 'n8n-nodes-base.code', parameters: { jsCode } }],
+      connections: { Start: main(['Transform Items']) },
+    });
+    await assertStrictAndWasmParity(res);
+    assert.equal(res.report.migrationStatus, 'partial', label);
+    assert.deepEqual(res.report.unresolvedPlaceholderIds, [], label);
+    assert.deepEqual(res.report.manualReviewNodeIds, ['transform_items'], label);
+    const codeNode = res.definition.nodes.find(n => n.id === 'transform_items');
+    assert.equal(codeNode.type, 'code', label);
+    assert.equal(codeNode.manualReviewRequired, true, label);
+    assert.equal(typeof codeNode.manualReviewReason, 'string', label);
+    const warning = res.report.warnings.find(w => w.code === 'N8N_CODE_ADAPT_HELPERS' && w.nodeId === 'transform_items');
+    assert.ok(warning, `expected N8N_CODE_ADAPT_HELPERS for ${label}`);
+    assert.ok(warning.message.includes(label), `expected warning to mention ${label}, got: ${warning.message}`);
+  }
+
+  const cleanCode = importN8nWorkflow({
+    name: 'Clean Code',
+    nodes: [manual, { name: 'Compute Total', type: 'n8n-nodes-base.code', parameters: { jsCode: 'return { total: $json.subtotal + $json.tax };' } }],
+    connections: { Start: main(['Compute Total']) },
+  });
+  await assertStrictAndWasmParity(cleanCode);
+  assert.equal(cleanCode.report.migrationStatus, 'complete');
+  assert.deepEqual(cleanCode.report.manualReviewNodeIds, []);
+  assert.equal(cleanCode.definition.nodes.find(n => n.id === 'compute_total')?.manualReviewRequired, undefined);
+
+  const splitOutHttp = importN8nWorkflow({
+    name: 'Unlooped Split Out HTTP',
+    nodes: [
+      manual,
+      { name: 'Split Orders', type: 'n8n-nodes-base.splitOut', parameters: { fieldToSplitOut: 'orders' } },
+      {
+        name: 'Sync Order',
+        type: 'n8n-nodes-base.httpRequest',
+        parameters: { method: 'POST', url: 'https://api.example.com/sync', sendBody: true, jsonBody: '={{ $json }}' },
+      },
+    ],
+    connections: {
+      Start: main(['Split Orders']),
+      'Split Orders': main(['Sync Order']),
+    },
+  });
+  await assertStrictAndWasmParity(splitOutHttp);
+  assert.equal(splitOutHttp.report.migrationStatus, 'partial');
+  assert.deepEqual(splitOutHttp.report.unresolvedPlaceholderIds, []);
+  assert.deepEqual(splitOutHttp.report.manualReviewNodeIds, ['sync_order']);
+  const syncNode = splitOutHttp.definition.nodes.find(n => n.id === 'sync_order');
+  assert.equal(syncNode.manualReviewRequired, true);
+  const fanoutWarning = splitOutHttp.report.warnings.find(
+    w => w.code === 'N8N_SPLIT_OUT_IMPLICIT_FANOUT' && w.nodeId === 'sync_order',
+  );
+  assert.ok(fanoutWarning, 'expected N8N_SPLIT_OUT_IMPLICIT_FANOUT warning');
+  assert.match(fanoutWarning.message, /steps\.split_orders\.output/);
+  assert.match(fanoutWarning.message, /for_each/);
+
+  const itemListsHttp = importN8nWorkflow({
+    name: 'Unlooped ItemLists Split HTTP',
+    nodes: [
+      manual,
+      { name: 'Split Lines', type: 'n8n-nodes-base.itemLists', parameters: { operation: 'splitOutItems', fieldToSplitOut: 'lines' } },
+      { name: 'Cap Lines', type: 'n8n-nodes-base.limit', parameters: { maxItems: 50 } },
+      { name: 'Send Line', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'GET', url: 'https://api.example.com/check' } },
+    ],
+    connections: {
+      Start: main(['Split Lines']),
+      'Split Lines': main(['Cap Lines']),
+      'Cap Lines': main(['Send Line']),
+    },
+  });
+  await assertStrictAndWasmParity(itemListsHttp);
+  assert.equal(itemListsHttp.report.migrationStatus, 'partial');
+  assert.deepEqual(itemListsHttp.report.manualReviewNodeIds, ['send_line']);
+  assert.ok(itemListsHttp.report.warnings.some(w => w.code === 'N8N_SPLIT_OUT_IMPLICIT_FANOUT' && w.nodeId === 'send_line'));
+
+  const loopedSplitOut = importN8nWorkflow({
+    name: 'Looped Split Out HTTP',
+    nodes: [
+      { name: 'Start', type: 'n8n-nodes-base.webhook', parameters: {} },
+      { name: 'Split Orders', type: 'n8n-nodes-base.splitOut', parameters: { fieldToSplitOut: 'orders' } },
+      { name: 'Batch', type: 'n8n-nodes-base.splitInBatches', typeVersion: 3, parameters: { batchSize: 4 } },
+      { name: 'Sync Order', type: 'n8n-nodes-base.httpRequest', parameters: { method: 'POST', url: 'https://api.example.com/sync', sendBody: true, jsonBody: '={{ $json }}' } },
+      noop('Done'),
+    ],
+    connections: {
+      Start: main(['Split Orders']),
+      'Split Orders': main(['Batch']),
+      Batch: main(['Done'], ['Sync Order']),
+      'Sync Order': main(['Batch']),
+    },
+  });
+  await assertStrictAndWasmParity(loopedSplitOut);
+  assert.equal(loopedSplitOut.report.migrationStatus, 'complete');
+  assert.deepEqual(loopedSplitOut.report.manualReviewNodeIds, []);
+  assert.equal(loopedSplitOut.report.warnings.some(w => w.code === 'N8N_SPLIT_OUT_IMPLICIT_FANOUT'), false);
+});
