@@ -280,7 +280,7 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
     .map(s => (s.output as { args: Record<string, unknown> }).args.fulfillment_order_id);
   assert.deepEqual(heldFromDelayed, ['222']);
 
-  // 2d. Still unrouted / non-holdable after 60s recheck must escalate to Slack (#ops-orders) instead of silently exiting via noop
+  // 2d. Still unrouted / non-holdable after 60s recheck must tag Shopify FIRST (high-value-routing-manual-review) then escalate to Slack (#ops-orders)
   for (const nonHoldableFos of [[], [{ id: '111', status: 'closed' }, { id: '333', status: 'on_hold' }]]) {
     const unroutedRun = await simulateFlowDryRun(holdSlack, {
       strictKernelExpr: true,
@@ -299,8 +299,11 @@ test('standalone Shopify webhook recipes expose all 10 workflows, use eventTypes
       'refresh_order_routing',
       'count_refreshed_holdable_fulfillment_orders',
       'has_refreshed_fulfillment_order',
+      'tag_unrouted_high_value_review',
       'alert_unrouted_high_value_order',
     ]);
+    const tagArgs = (unroutedRun.steps.at(-2)!.output as { args: Record<string, unknown> }).args;
+    assert.deepEqual(tagArgs, { order_id: '101', tag: 'high-value-routing-manual-review' });
     const alertArgs = (unroutedRun.steps.at(-1)!.output as { args: Record<string, unknown> }).args;
     assert.equal(alertArgs.channel, '#ops-orders');
     assert.match(String(alertArgs.text), /#101/);

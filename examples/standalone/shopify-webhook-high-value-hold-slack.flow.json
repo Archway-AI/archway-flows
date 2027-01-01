@@ -115,6 +115,19 @@
       }
     },
     {
+      "id": "tag_unrouted_high_value_review",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.refresh_order_routing.output.order_id"
+        },
+        "tag": "high-value-routing-manual-review"
+      }
+    },
+    {
       "id": "alert_unrouted_high_value_order",
       "type": "connect_tool",
       "tool": "slack_post_message",
@@ -126,7 +139,7 @@
       "args": {
         "channel": "#ops-orders",
         "text": {
-          "$expr": "concat(\"Manual review required: high-value Shopify order \", steps.refresh_order_routing.output.order_number, \" ($\", steps.refresh_order_routing.output.total_price, \" \", steps.refresh_order_routing.output.currency, \") still has 0 holdable fulfillment orders after recheck.\")"
+          "$expr": "concat(\"Manual review required: high-value Shopify order \", steps.refresh_order_routing.output.order_number, \" ($\", steps.refresh_order_routing.output.total_price, \" \", steps.refresh_order_routing.output.currency, \") still has 0 holdable fulfillment orders after recheck (tagged high-value-routing-manual-review).\")"
         }
       }
     },
@@ -330,6 +343,11 @@
     {
       "from": "has_refreshed_fulfillment_order",
       "port": "false",
+      "to": "tag_unrouted_high_value_review"
+    },
+    {
+      "from": "tag_unrouted_high_value_review",
+      "port": "out",
       "to": "alert_unrouted_high_value_order"
     },
     {

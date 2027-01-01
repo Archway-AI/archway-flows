@@ -3523,7 +3523,10 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
     | 'split_auths_amount_fallback'
     | 'twenty_without_count'
     | 'count_exceeds_returned'
-    | 'page_limit_250'
+    | 'count_less_than_returned'
+    | 'precision_at_least'
+    | 'page_limit_250_unverified'
+    | 'page_limit_250_exact'
     | 'complete_25_exact';
   let scenario: Scenario = 'split_auths_unsettled';
   let orderCaptureCalls = 0;
@@ -3660,7 +3663,49 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
         },
       };
     }
-    if (scenario === 'page_limit_250') {
+    if (scenario === 'count_less_than_returned') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 1, precision: 'EXACT' },
+              transactions: [makeAuthTx(8801, '60.00', true), makeFillerTx(9150)],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'precision_at_least') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 2, precision: 'AT_LEAST' },
+              transactions: [makeAuthTx(8801, '60.00', true), makeFillerTx(9151)],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'page_limit_250_unverified') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 250, precision: 'AT_LEAST' },
+              transactions: [
+                makeAuthTx(8801, '60.00', true),
+                ...Array.from({ length: 249 }, (_, idx) => makeFillerTx(9200 + idx)),
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'page_limit_250_exact') {
       return {
         body: {
           data: {
@@ -3778,17 +3823,79 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
   assert.equal(JSON.parse(truncatedCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
   assert.equal(orderCaptureCalls, 0);
 
-  // 4. Page ceiling (250 transactions) fails closed with CAPTURE_INCOMPLETE_HISTORY and 0 mutations
-  scenario = 'page_limit_250';
+  // 4a. Contradictory transactionsCount (count: 1, EXACT with 2 returned) fails closed with CAPTURE_INCOMPLETE_HISTORY
+  scenario = 'count_less_than_returned';
+  const contradictoryOrder = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-contradictory-count',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(contradictoryOrder.json.result.structuredContent.authorization_transaction_id, null);
+  assert.equal(contradictoryOrder.json.result.structuredContent.capturable_amount, null);
+
+  const contradictoryCap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-contradictory-count',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010' } },
+  });
+  assert.equal(contradictoryCap.json.result.isError, true);
+  assert.equal(JSON.parse(contradictoryCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 4b. Lower-bound-only precision (count: 2, AT_LEAST) always fails closed with CAPTURE_INCOMPLETE_HISTORY
+  scenario = 'precision_at_least';
+  const atLeastOrder = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-at-least',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(atLeastOrder.json.result.structuredContent.authorization_transaction_id, null);
+  assert.equal(atLeastOrder.json.result.structuredContent.capturable_amount, null);
+
+  const atLeastCap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-at-least',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010' } },
+  });
+  assert.equal(atLeastCap.json.result.isError, true);
+  assert.equal(JSON.parse(atLeastCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 4c. Page ceiling (250 transactions) with AT_LEAST fails closed with CAPTURE_INCOMPLETE_HISTORY and 0 mutations
+  scenario = 'page_limit_250_unverified';
   const ceilingCap = await mcpRpc(started.url, token, {
     jsonrpc: '2.0',
-    id: 'cap-250-ceiling',
+    id: 'cap-250-ceiling-unverified',
     method: 'tools/call',
     params: { name: 'shopify_capture_payment', arguments: { order_id: '6010' } },
   });
   assert.equal(ceilingCap.json.result.isError, true);
   assert.equal(JSON.parse(ceilingCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
   assert.equal(orderCaptureCalls, 0);
+
+  // 4d. Exact 250-transaction history (count === 250, EXACT with 250 returned) is accepted cleanly
+  scenario = 'page_limit_250_exact';
+  const exact250Order = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-250-exact',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(exact250Order.json.result.structuredContent.authorization_transaction_id, '8801');
+  assert.equal(exact250Order.json.result.structuredContent.capturable_amount, '60.00');
+
+  const exact250Cap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-250-exact',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010', amount: '60.00', currency: 'EUR' } },
+  });
+  assert.equal(exact250Cap.json.result.isError, false, JSON.stringify(exact250Cap.json.result));
+  assert.equal(orderCaptureCalls, 1);
 
   // 5. Complete 25-transaction history (count === 25, EXACT) succeeds cleanly, as does €30 on Auth 1
   scenario = 'complete_25_exact';
@@ -3808,7 +3915,7 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
     params: { name: 'shopify_capture_payment', arguments: { order_id: '6010', amount: '60.00', currency: 'EUR' } },
   });
   assert.equal(completeCap.json.result.isError, false, JSON.stringify(completeCap.json.result));
-  assert.equal(orderCaptureCalls, 1);
+  assert.equal(orderCaptureCalls, 2);
 
   scenario = 'split_auths_unsettled';
   const exactAuth1 = await mcpRpc(started.url, token, {
@@ -3822,7 +3929,7 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
   });
   assert.equal(exactAuth1.json.result.isError, false, JSON.stringify(exactAuth1.json.result));
   assert.equal(exactAuth1.json.result.structuredContent.amount, '30.00');
-  assert.equal(orderCaptureCalls, 2);
+  assert.equal(orderCaptureCalls, 3);
 });
 
 test('shopify_capture_payment rejects excess currency decimal precision without silent rounding and zero-pads exact amounts', async (t) => {
@@ -4330,4 +4437,27 @@ test('shopify_capture_payment fails closed when parent totalUnsettledSet is null
   });
   assert.equal(demoValidKwd.json.result.isError, false, JSON.stringify(demoValidKwd.json.result));
   assert.equal(demoValidKwd.json.result.structuredContent.amount, '499.999');
+
+  // (e) Unknown/bogus ISO-4217 currency codes ("ZZZ", "XXX", "FOO") throw INVALID_ARGUMENTS in BOTH live and demo modes
+  const sentBeforeBadCurrency = sentCaptures.length;
+  for (const [label, targetUrl] of [['live', liveStarted.url], ['demo', demoStarted.url]] as const) {
+    for (const badCurrencyArgs of [
+      { order_id: '6033', amount: '10.00', currency: 'ZZZ' },
+      { order_id: '6033', currency: 'ZZZ' },
+      { order_id: '6033', amount: '10.00', currency: 'XXX' },
+      { order_id: '6033', amount: '10.00', currency: 'FOO' },
+    ]) {
+      const res = await mcpRpc(targetUrl, token, {
+        jsonrpc: '2.0',
+        id: `${label}-bad-currency-${badCurrencyArgs.currency}-${String(badCurrencyArgs.amount ?? 'none')}`,
+        method: 'tools/call',
+        params: { name: 'shopify_capture_payment', arguments: badCurrencyArgs },
+      });
+      assert.equal(res.json.result.isError, true, `${label} ${JSON.stringify(badCurrencyArgs)}`);
+      const err = JSON.parse(res.json.result.content[0].text) as { code: string; message: string };
+      assert.equal(err.code, 'INVALID_ARGUMENTS', `${label} ${JSON.stringify(badCurrencyArgs)}`);
+      assert.match(err.message, /ISO-4217/i);
+    }
+  }
+  assert.equal(sentCaptures.length, sentBeforeBadCurrency);
 });

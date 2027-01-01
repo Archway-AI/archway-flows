@@ -62,6 +62,40 @@
       "to": "notify_sla"
     }
   ],
-  "pinData": {},
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_moderation_sla_4821",
+      "properties": {
+        "alert_id": "alert_123",
+        "review_id": "review_123",
+        "product_id": "product_123",
+        "store_id": "store_123",
+        "moderation_status": "pending",
+        "sla_tier": "urgent",
+        "age_hours": 72,
+        "reason_code": "pending_review",
+        "created_at": "2026-01-01T00:00:00Z",
+        "sla_due_at": "2026-01-04T00:00:00Z"
+      }
+    },
+    "fetch_pending_alerts": {
+      "overdue_count": 2,
+      "pending_count": 5,
+      "alerts": [
+        {
+          "alert_id": "alert_123",
+          "review_id": "review_123",
+          "product_id": "product_123",
+          "store_id": "store_123",
+          "moderation_status": "pending",
+          "sla_tier": "urgent",
+          "age_hours": 72,
+          "reason_code": "pending_review",
+          "created_at": "2026-01-01T00:00:00Z",
+          "sla_due_at": "2026-01-04T00:00:00Z"
+        }
+      ]
+    }
+  },
   "ui": {}
 }

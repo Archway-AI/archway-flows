@@ -152,11 +152,11 @@
       "target": {
         "$expr": "steps.get_order.output.order_id"
       },
-      "amountCents": {
-        "$expr": "steps.get_order.output.total_cents"
+      "subject": {
+        "$expr": "concat(\"Capture \", steps.get_order.output.capturable_amount, \" \", steps.get_order.output.capturable_currency, \" for Shopify order \", steps.get_order.output.order_number)"
       },
       "currency": {
-        "$expr": "steps.get_order.output.currency"
+        "$expr": "steps.get_order.output.capturable_currency"
       },
       "expiresInSec": 3600,
       "input": {
@@ -168,6 +168,12 @@
         },
         "authorization_transaction_id": {
           "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
+        "amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
         },
         "capturable_amount": {
           "$expr": "steps.get_order.output.capturable_amount"
@@ -181,13 +187,13 @@
         "presentment_currency": {
           "$expr": "steps.get_order.output.presentment_currency"
         },
-        "total_price": {
+        "shop_total_price": {
           "$expr": "steps.get_order.output.total_price"
         },
-        "total_cents": {
+        "shop_total_cents": {
           "$expr": "steps.get_order.output.total_cents"
         },
-        "currency": {
+        "shop_currency": {
           "$expr": "steps.get_order.output.currency"
         },
         "risk_level": {

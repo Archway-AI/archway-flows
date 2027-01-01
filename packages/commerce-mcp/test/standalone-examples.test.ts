@@ -294,7 +294,14 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   // - Ambiguous multiple-authorization order (authorization_transaction_id: null) stops before approval without capturing
   const highRiskCap = stripPins(loadStandaloneFlow('shopify-webhook-high-risk-approval-capture.flow.json'));
 
-  // 7a. Unpinned capture_payment verifies warrant governedArgs binding with EUR 550.00 presentment money (never USD 610.00)
+  // 7a. Unpinned capture_payment verifies warrant governedArgs AND approval presentation bind EUR 550.00 presentment money (never USD 610.00)
+  let capturedApprovalInput: Record<string, unknown> | undefined;
+  const approveCaptureNode = (highRiskCap.nodes as Array<Record<string, unknown>>).find(n => n.id === 'approve_capture')!;
+  assert.deepEqual(approveCaptureNode.currency, { $expr: 'steps.get_order.output.capturable_currency' });
+  assert.equal(approveCaptureNode.amountCents, undefined);
+  assert.equal(typeof (approveCaptureNode.subject as { $expr?: string })?.$expr, 'string');
+  assert.match((approveCaptureNode.subject as { $expr: string }).$expr, /capturable_amount.*capturable_currency/);
+
   const capMultiCurrencyArgsRun = await simulateFlowDryRun(highRiskCap, {
     strictKernelExpr: true,
     triggerPayload: makeShopifyEnvelope('orders/create', {
@@ -314,8 +321,22 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
       financial_status: 'authorized',
       tags: ['high-risk'],
     }),
+    onApprovalDryRun: (_node, input) => {
+      capturedApprovalInput = input as Record<string, unknown>;
+      return {
+        decision: 'approved',
+        warrant: { actionId: 'dry_run_action_approve_capture', warrantId: 'dry_run_warrant_approve_capture' },
+        dryRun: true,
+      };
+    },
   });
   assert.equal(capMultiCurrencyArgsRun.ok, true, JSON.stringify(capMultiCurrencyArgsRun));
+  assert.equal(capturedApprovalInput?.amount, '550.00');
+  assert.equal(capturedApprovalInput?.currency, 'EUR');
+  assert.equal(capturedApprovalInput?.capturable_amount, '550.00');
+  assert.equal(capturedApprovalInput?.capturable_currency, 'EUR');
+  assert.equal(capturedApprovalInput?.shop_total_price, '610.00');
+  assert.equal(capturedApprovalInput?.shop_currency, 'USD');
   const captureStepArgs = (
     capMultiCurrencyArgsRun.steps.find(s => s.nodeId === 'capture_payment')!.output as { args: Record<string, unknown> }
   ).args;
@@ -841,7 +862,7 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
     ['995055'],
   );
 
-  // (b) Initial [] and refreshed [] still zero holdable FOs -> escalates to #ops-orders via alert_unrouted_high_value_order
+  // (b) Initial [] and refreshed [] still zero holdable FOs -> tags Shopify FIRST (high-value-routing-manual-review) then escalates to #ops-orders via alert_unrouted_high_value_order
   const stillUnroutedRun = await simulateFlowDryRun(holdSlack, {
     strictKernelExpr: true,
     triggerPayload: makeShopifyEnvelope('orders/create', {
@@ -860,6 +881,13 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'wait_for_fulfillment_routing'), true);
   assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'refresh_order_routing'), true);
   assert.equal(stillUnroutedRun.steps.some(s => s.nodeId === 'hold_fulfillment'), false);
+  const tagIdx = stillUnroutedRun.steps.findIndex(s => s.nodeId === 'tag_unrouted_high_value_review');
+  const alertIdx = stillUnroutedRun.steps.findIndex(s => s.nodeId === 'alert_unrouted_high_value_order');
+  assert.ok(tagIdx >= 0 && alertIdx === tagIdx + 1, 'Shopify tag must run immediately before Slack alert');
+  assert.deepEqual(
+    (stillUnroutedRun.steps[tagIdx]!.output as { args: Record<string, unknown> }).args,
+    { order_id: '5056', tag: 'high-value-routing-manual-review' },
+  );
   assert.equal(stillUnroutedRun.steps.at(-1)!.nodeId, 'alert_unrouted_high_value_order');
   const unroutedAlertArgs = (stillUnroutedRun.steps.at(-1)!.output as { args: Record<string, unknown> }).args;
   assert.equal(unroutedAlertArgs.channel, '#ops-orders');

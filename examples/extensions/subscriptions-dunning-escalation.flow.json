@@ -130,6 +130,28 @@
       "to": "notify_declined"
     }
   ],
-  "pinData": {},
+  "pinData": {
+    "on_event": {
+      "event_id": "evt_billing_attempt_failed_4821",
+      "properties": {
+        "contract_id": "contract_123",
+        "billing_attempt_id": "attempt_123",
+        "attempt_number": 1,
+        "failure_reason_code": "declined",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "status": "active",
+        "selling_plan_id": "plan_123",
+        "occurred_at": "2026-01-01T00:00:00Z"
+      }
+    },
+    "refresh_contract": {
+      "contract_id": "contract_123",
+      "status": "active",
+      "selling_plan_id": "plan_123",
+      "amount_cents": 2500,
+      "currency": "USD"
+    }
+  },
   "ui": {}
 }

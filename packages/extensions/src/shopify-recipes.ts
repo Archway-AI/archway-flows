@@ -181,7 +181,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-webhook-high-value-hold-slack',
     title: 'Hold high-value Shopify orders and notify Slack',
-    summary: 'Checks orders/create webhooks of $500+, fetches holdable fulfillment orders (waiting 60s and rechecking on async routing delay or escalating to Slack if still unrouted), notifies Slack, and gates each hold behind approval.',
+    summary: 'Checks orders/create webhooks of $500+, fetches holdable fulfillment orders (waiting 60s and rechecking on async routing delay or tagging high-value-routing-manual-review in Shopify before escalating to Slack if still unrouted), notifies Slack, and gates each hold behind approval.',
     category: 'orders',
     triggerLabel: 'Shopify orders/create webhook',
     estimatedMinutesSaved: 25,

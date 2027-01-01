@@ -1972,7 +1972,7 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   assert.equal(delayedHoldFlow.executedNodes.includes('alert_unrouted_high_value_order'), false);
   assert.equal(h.state.orders.get('5055')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
 
-  // Workflow-driven E2E (a3): still unrouted after 60s recheck -> escalates to #ops-orders Slack instead of silently exiting via noop
+  // Workflow-driven E2E (a3): still unrouted after 60s recheck -> tags Shopify FIRST (high-value-routing-manual-review) then escalates to #ops-orders Slack
   h.state.orders.set('5056', {
     id: 'gid://shopify/Order/5056',
     name: '#5056',
@@ -2002,10 +2002,50 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   );
   assert.equal(unroutedHoldFlow.ok, true, JSON.stringify(unroutedHoldFlow));
   assert.deepEqual(unroutedHoldFlow.waitedSec, [60]);
+  const tagNodeIdx = unroutedHoldFlow.executedNodes.indexOf('tag_unrouted_high_value_review');
+  const alertNodeIdx = unroutedHoldFlow.executedNodes.indexOf('alert_unrouted_high_value_order');
+  assert.ok(tagNodeIdx >= 0 && alertNodeIdx === tagNodeIdx + 1, 'tag_unrouted_high_value_review must run before alert_unrouted_high_value_order');
+  assert.ok(h.state.orders.get('5056')!.tags.includes('high-value-routing-manual-review'));
   assert.equal(unroutedHoldFlow.executedNodes.at(-1), 'alert_unrouted_high_value_order');
   assert.equal(h.state.slackMessages.length, slackCountBeforeUnrouted + 1);
   assert.equal(h.state.slackMessages.at(-1)!.channel, '#ops-orders');
   assert.match(h.state.slackMessages.at(-1)!.text, /#5056/);
+
+  // Even if Slack is unavailable (503), the high-value unrouted order is ALREADY durably tagged in Shopify Admin
+  h.state.orders.set('5057', {
+    id: 'gid://shopify/Order/5057',
+    name: '#5057',
+    email: 'unrouted-slack-down@merchant.test',
+    amount: '785.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: [],
+  });
+  h.outage.slack = true;
+  try {
+    const slackDownUnrouted = await executeStandaloneFlowAgainstMcp(
+      'shopify-webhook-high-value-hold-slack.flow.json',
+      h.mcp.url,
+      {
+        provider: 'shopify',
+        eventType: 'orders/create',
+        deliveryId: 'del_e2e_wf3_unrouted_5057',
+        verified: true,
+        payload: { id: 5057, admin_graphql_api_id: 'gid://shopify/Order/5057', name: '#5057' },
+      },
+    );
+    assert.equal(slackDownUnrouted.ok, false);
+    assert.ok(slackDownUnrouted.executedNodes.includes('tag_unrouted_high_value_review'));
+    assert.ok(h.state.orders.get('5057')!.tags.includes('high-value-routing-manual-review'));
+  } finally {
+    h.outage.slack = false;
+  }
 
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json
   // First rejected -> tags capture-review-declined with zero capture; then approved -> captures payment + tags payment-captured-approved

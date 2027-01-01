@@ -51,6 +51,33 @@ const ZERO_DECIMAL_CURRENCIES = new Set([
   'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
 ]);
 const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
+const TWO_DECIMAL_CURRENCIES = new Set([
+  'AED', 'AFN', 'ALL', 'AMD', 'ANG', 'AOA', 'ARS', 'AUD', 'AWG', 'AZN',
+  'BAM', 'BBD', 'BDT', 'BGN', 'BMD', 'BND', 'BOB', 'BRL', 'BSD', 'BTN', 'BWP', 'BYN', 'BZD',
+  'CAD', 'CDF', 'CHF', 'CNY', 'COP', 'CRC', 'CUC', 'CUP', 'CVE', 'CZK',
+  'DKK', 'DOP', 'DZD',
+  'EGP', 'ERN', 'ETB', 'EUR',
+  'FJD', 'FKP',
+  'GBP', 'GEL', 'GHS', 'GIP', 'GMD', 'GTQ', 'GYD',
+  'HKD', 'HNL', 'HRK', 'HTG', 'HUF',
+  'IDR', 'ILS', 'INR', 'IRR',
+  'JMD',
+  'KES', 'KGS', 'KHR', 'KPW', 'KYD', 'KZT',
+  'LAK', 'LBP', 'LKR', 'LRD', 'LSL',
+  'MAD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU', 'MUR', 'MVR', 'MWK', 'MXN', 'MYR', 'MZN',
+  'NAD', 'NGN', 'NIO', 'NOK', 'NPR', 'NZD',
+  'PAB', 'PEN', 'PGK', 'PHP', 'PKR', 'PLN',
+  'QAR',
+  'RON', 'RSD', 'RUB',
+  'SAR', 'SBD', 'SCR', 'SDG', 'SEK', 'SGD', 'SHP', 'SLE', 'SLL', 'SOS', 'SRD', 'SSP', 'STN', 'SVC', 'SYP', 'SZL',
+  'THB', 'TJS', 'TMT', 'TOP', 'TRY', 'TTD', 'TWD', 'TZS',
+  'UAH', 'USD', 'UYU', 'UZS',
+  'VED', 'VES',
+  'WST',
+  'XCD', 'XCG',
+  'YER',
+  'ZAR', 'ZMW', 'ZWG', 'ZWL',
+]);
 const HOLDABLE_FULFILLMENT_ORDER_STATUSES = new Set(['open', 'in_progress', 'scheduled']);
 const SHOPIFY_TRANSACTIONS_PAGE_LIMIT = 250;
 const SHOPIFY_TRANSACTIONS_UNVERIFIED_BOUNDARY = 20;
@@ -59,7 +86,12 @@ export function getIsoCurrencyDecimals(currency?: string): number {
   const code = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
   if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
   if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
-  return 2;
+  if (TWO_DECIMAL_CURRENCIES.has(code)) return 2;
+  throw new CommerceMcpError(
+    'INVALID_ARGUMENTS',
+    `shopify currency "${code || '(empty)'}" is not a recognized ISO-4217 3-letter currency code`,
+    { provider: 'shopify' },
+  );
 }
 
 function normalizeDecimalToExactString(raw: unknown, allowNegative = false): string | undefined {
@@ -143,7 +175,7 @@ export function parsePositiveAmountString(
 }
 
 function formatExactMoney(raw: unknown, currency?: string): string {
-  const decimals = getIsoCurrencyDecimals(currency);
+  const decimals = getIsoCurrencyDecimals(currency ?? 'USD');
   const normalized = normalizeDecimalToExactString(raw, true);
   if (normalized) {
     const neg = normalized.startsWith('-');
@@ -237,25 +269,31 @@ function isTransactionHistoryIncomplete(
   order: Record<string, unknown>,
   rawTxs: readonly Record<string, unknown>[],
 ): boolean {
-  if (rawTxs.length >= SHOPIFY_TRANSACTIONS_PAGE_LIMIT) {
-    return true;
-  }
+  const hasCountField = order.transactionsCount !== undefined && order.transactionsCount !== null;
   const rawCountObj = isObject(order.transactionsCount) ? order.transactionsCount : undefined;
   const rawCount = rawCountObj?.count;
   const parsedCount =
-    typeof rawCount === 'number' && Number.isFinite(rawCount)
+    typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0
       ? rawCount
-      : typeof rawCount === 'string' && /^\d+$/.test(rawCount.trim())
+      : typeof rawCount === 'string' && /^\d+$/.test(rawCount.trim()) && Number.isSafeInteger(Number(rawCount.trim()))
         ? Number(rawCount.trim())
         : undefined;
   const precision =
-    typeof rawCountObj?.precision === 'string' ? rawCountObj.precision.trim().toUpperCase() : undefined;
+    typeof rawCountObj?.precision === 'string' && rawCountObj.precision.trim().length > 0
+      ? rawCountObj.precision.trim().toUpperCase()
+      : undefined;
 
-  if (parsedCount !== undefined) {
-    if (parsedCount > rawTxs.length) return true;
-    if (precision === 'AT_LEAST' && parsedCount >= rawTxs.length) return true;
+  if (hasCountField) {
+    if (!rawCountObj || parsedCount === undefined) return true;
+    // AT_LEAST is lower-bound-only (and any non-EXACT precision is unverified for financial preflight)
+    if (precision !== 'EXACT') return true;
+    // Reject both truncated (count > returned) and contradictory (count < returned) metadata
+    if (parsedCount !== rawTxs.length) return true;
+    // Allow exact 250-item histories when Shopify confirms precision === 'EXACT' && count === 250
+    if (rawTxs.length > SHOPIFY_TRANSACTIONS_PAGE_LIMIT) return true;
     return false;
   }
+
   return rawTxs.length >= SHOPIFY_TRANSACTIONS_UNVERIFIED_BOUNDARY;
 }
 
@@ -1502,9 +1540,18 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       let parentTransactionId = typeof args.parent_transaction_id === 'string' && args.parent_transaction_id.trim()
         ? toShopifyGid('OrderTransaction', args.parent_transaction_id)
         : undefined;
-      const explicitCurrency = typeof args.currency === 'string' && args.currency.trim()
-        ? args.currency.trim().toUpperCase()
-        : undefined;
+      const rawCurrency = args.currency;
+      if (rawCurrency !== undefined && rawCurrency !== null && (typeof rawCurrency !== 'string' || !rawCurrency.trim())) {
+        throw new CommerceMcpError(
+          'INVALID_ARGUMENTS',
+          'shopify currency must be a recognized ISO-4217 3-letter currency code',
+          { provider: 'shopify' },
+        );
+      }
+      const explicitCurrency = typeof rawCurrency === 'string' ? rawCurrency.trim().toUpperCase() : undefined;
+      if (explicitCurrency !== undefined) {
+        getIsoCurrencyDecimals(explicitCurrency);
+      }
       const hasExplicitAmount = args.amount !== undefined && args.amount !== null;
       if (hasExplicitAmount) {
         // Fail fast on invalid amounts before querying upstream

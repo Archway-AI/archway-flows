@@ -182,7 +182,14 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
       };
     case 'shopify_capture_payment': {
       const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
-      const currency = strArg(args, 'currency', 'USD').toUpperCase();
+      if (args.currency !== undefined && args.currency !== null && (typeof args.currency !== 'string' || !args.currency.trim())) {
+        throw new CommerceMcpError(
+          'INVALID_ARGUMENTS',
+          'shopify currency must be a recognized ISO-4217 3-letter currency code',
+          { provider: 'shopify' },
+        );
+      }
+      const currency = typeof args.currency === 'string' ? args.currency.trim().toUpperCase() : 'USD';
       const decimals = getIsoCurrencyDecimals(currency);
       const amount = args.amount !== undefined && args.amount !== null
         ? parsePositiveAmountString(args.amount, 'amount', currency)
