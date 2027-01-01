@@ -1848,5 +1848,214 @@ describe('buildReconciliationQueue', () => {
       expect(queue.items).toHaveLength(2);
       expect(queue.items.map(i => i.ledgerActionId).sort()).toEqual(['act_local_1', 'act_local_2']);
     });
+
+    it('P2-16-04 residual: rejects contradictory resolution metadata, unsupported categories, and list-invariant violations while accepting all canonical categories without coercing resolved=false', async () => {
+      const canonicalCategories = [
+        'capture_reconciliation',
+        'truncated_fulfillment',
+        'mixed_provenance_run',
+        'approval_attention',
+        'routed_notification_failure',
+        'unknown_provenance_run',
+        'simulated_demo_run',
+        'failed_run',
+      ] as const;
+
+      const baseItem = {
+        issue_key: 'capture_reconciliation:capture:1111aaaa2222bbbb',
+        category: 'capture_reconciliation',
+        step_id: 'capture',
+        evidence_digest: '1111aaaa2222bbbb',
+      };
+      const validResolution = {
+        resolved_at: '2027-01-01T12:00:00Z',
+        resolved_by: 'operator',
+        note: null,
+      };
+      const wrapSummary = (summary: Record<string, unknown>) =>
+        new Response(
+          JSON.stringify({
+            runs: [
+              {
+                id: 'run_v17_validation',
+                status: 'succeeded',
+                reconciliation_summary: summary,
+              },
+            ],
+            include_resolved: false,
+            priority: 'financial',
+            has_more: false,
+            scan_truncated: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+      const rejectedCases: Array<{ label: string; response: () => Response }> = [
+        {
+          label: 'contradictory resolved=false with non-null resolution in items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: false, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'contradictory resolved=false with non-null resolution in unresolved_items',
+          response: () =>
+            wrapSummary({
+              unresolved_items: [{ ...baseItem, resolved: false, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'contradictory resolved=true with null resolution in items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: true, resolution: null }],
+            }),
+        },
+        {
+          label: 'contradictory resolved=true with omitted resolution in items',
+          response: () =>
+            wrapSummary({
+              items: [{ ...baseItem, resolved: true }],
+            }),
+        },
+        {
+          label: 'unsupported future category in items',
+          response: () =>
+            wrapSummary({
+              items: [
+                {
+                  ...baseItem,
+                  issue_key: 'unknown_future_category:capture:1111aaaa2222bbbb',
+                  category: 'unknown_future_category',
+                  resolved: false,
+                  resolution: null,
+                },
+              ],
+            }),
+        },
+        {
+          label: 'resolved item placed inside unresolved_items',
+          response: () =>
+            wrapSummary({
+              unresolved_items: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'unresolved item placed inside resolved_items',
+          response: () =>
+            wrapSummary({
+              resolved_items: [{ ...baseItem, resolved: false, resolution: null }],
+            }),
+        },
+        {
+          label: 'resolved item placed inside camelCase unresolvedItems',
+          response: () =>
+            wrapSummary({
+              unresolvedItems: [{ ...baseItem, resolved: true, resolution: validResolution }],
+            }),
+        },
+        {
+          label: 'unresolved item placed inside camelCase resolvedItems',
+          response: () =>
+            wrapSummary({
+              resolvedItems: [{ ...baseItem, resolved: false, resolution: null }],
+            }),
+        },
+      ];
+
+      for (const testCase of rejectedCases) {
+        const client = new FlowsApiClient({
+          baseUrl: '/api/flows',
+          fetch: vi.fn(async () => testCase.response()),
+        });
+        await expect(client.listReconciliationRuns(), testCase.label).rejects.toThrow();
+
+        const ds = createApiDataSource(
+          new FlowsApiClient({
+            baseUrl: '/api/flows',
+            fetch: vi.fn(async () => testCase.response()),
+          }),
+        );
+        await expect(ds.listReconciliationRunsPage!(), testCase.label).rejects.toThrow();
+      }
+
+      // Verify apiRun parser never coerces resolved: false into resolved: true when resolution is present
+      const runListDs = createApiDataSource(
+        new FlowsApiClient({
+          baseUrl: '/api/flows',
+          fetch: vi.fn(async () =>
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    id: 'run_no_coerce',
+                    flow_slug: 'high-risk-capture',
+                    status: 'succeeded',
+                    reconciliation_summary: {
+                      items: [{ ...baseItem, resolved: false, resolution: validResolution }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          ),
+        }),
+      );
+      const parsedRuns = await runListDs.listRuns();
+      expect(parsedRuns[0]?.reconciliationSummary?.items?.[0]?.resolved).toBe(false);
+
+      // Verify every canonical API category passes validation cleanly for both unresolved and resolved items
+      const unresolvedAllCategories = canonicalCategories.map((category, idx) => ({
+        issue_key: `${category}:step_${idx}:aaaa0000bbbb000${idx}`,
+        category,
+        step_id: `step_${idx}`,
+        evidence_digest: `aaaa0000bbbb000${idx}`,
+        resolved: false,
+        resolution: null,
+      }));
+      const resolvedAllCategories = canonicalCategories.map((category, idx) => ({
+        issue_key: `${category}:step_r_${idx}:cccc0000dddd000${idx}`,
+        category,
+        step_id: `step_r_${idx}`,
+        evidence_digest: `cccc0000dddd000${idx}`,
+        resolved: true,
+        resolution: validResolution,
+      }));
+      const allCategoriesEnvelope = {
+        runs: [
+          {
+            id: 'run_all_canonical_categories',
+            flow_slug: 'high-risk-capture',
+            status: 'succeeded',
+            reconciliation_summary: {
+              items: [...unresolvedAllCategories, ...resolvedAllCategories],
+              unresolved_items: unresolvedAllCategories,
+              resolved_items: resolvedAllCategories,
+              resolved: false,
+            },
+          },
+        ],
+        include_resolved: true,
+        priority: 'financial' as const,
+        has_more: false,
+        scan_truncated: false,
+        next_cursor: null,
+      };
+      const allCategoriesClient = new FlowsApiClient({
+        baseUrl: '/api/flows',
+        fetch: vi.fn(async () =>
+          new Response(JSON.stringify(allCategoriesEnvelope), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ),
+      });
+      await expect(allCategoriesClient.listReconciliationRuns()).resolves.toEqual(
+        allCategoriesEnvelope,
+      );
+    });
   });
 });

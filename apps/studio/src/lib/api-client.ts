@@ -5,6 +5,7 @@ import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
 import { hasSimulatedOutputMarker } from './run-provenance';
+import { RECONCILIATION_CATEGORY_SPECS } from './reconciliation-queue';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -192,7 +193,7 @@ function apiReconciliationIssueItem(value: unknown): StudioRunReconciliationIssu
     receiptId: nullableStr(value.receipt_id ?? value.receiptId),
     toolName: nullableStr(value.tool_name ?? value.toolName),
     errorSummary: nullableStr(value.error_summary ?? value.errorSummary),
-    resolved: value.resolved === true || resolution !== null,
+    resolved: value.resolved === true,
     resolution,
   };
 }
@@ -377,7 +378,11 @@ export interface ReconciliationRunsEnvelope {
   next_cursor: string | null;
 }
 
-function validateReconciliationIssueItem(item: unknown): void {
+const ALLOWED_RECONCILIATION_CATEGORIES = new Set<string>(
+  RECONCILIATION_CATEGORY_SPECS.map(spec => spec.category),
+);
+
+function validateReconciliationIssueItem(item: unknown, expectedResolved?: boolean): void {
   if (!object(item)) {
     throw new FlowsApiError(
       'Reconciliation discovery response contains an invalid reconciliation issue.',
@@ -396,7 +401,29 @@ function validateReconciliationIssueItem(item: unknown): void {
       null,
     );
   }
-  if (item.resolution !== undefined && item.resolution !== null) {
+  if (!ALLOWED_RECONCILIATION_CATEGORIES.has(category)) {
+    throw new FlowsApiError(
+      `Reconciliation discovery response contains an unsupported reconciliation category (${category}).`,
+      502,
+      null,
+    );
+  }
+  const hasResolution = item.resolution !== undefined && item.resolution !== null;
+  if (item.resolved === false && hasResolution) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains contradictory resolution metadata for an unresolved issue.',
+      502,
+      null,
+    );
+  }
+  if (item.resolved === true && !hasResolution) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains a resolved issue without resolution metadata.',
+      502,
+      null,
+    );
+  }
+  if (hasResolution) {
     if (
       !object(item.resolution) ||
       !nullableStr(item.resolution.resolved_at ?? item.resolution.resolvedAt) ||
@@ -409,9 +436,18 @@ function validateReconciliationIssueItem(item: unknown): void {
       );
     }
   }
+  if (expectedResolved !== undefined && item.resolved !== expectedResolved) {
+    throw new FlowsApiError(
+      expectedResolved
+        ? 'Reconciliation discovery response contains an unresolved issue in resolved_items.'
+        : 'Reconciliation discovery response contains a resolved issue in unresolved_items.',
+      502,
+      null,
+    );
+  }
 }
 
-function validateReconciliationIssueList(list: unknown): void {
+function validateReconciliationIssueList(list: unknown, expectedResolved?: boolean): void {
   if (list === undefined) return;
   if (!Array.isArray(list)) {
     throw new FlowsApiError(
@@ -421,7 +457,7 @@ function validateReconciliationIssueList(list: unknown): void {
     );
   }
   for (const item of list) {
-    validateReconciliationIssueItem(item);
+    validateReconciliationIssueItem(item, expectedResolved);
   }
 }
 
@@ -459,10 +495,10 @@ function validateReconciliationDiscoveryRun(run: unknown): ApiRecord {
     ...(hasCamelSummary ? [run.reconciliationSummary as ApiRecord] : []),
   ]) {
     validateReconciliationIssueList(summary.items);
-    validateReconciliationIssueList(summary.unresolved_items);
-    validateReconciliationIssueList(summary.unresolvedItems);
-    validateReconciliationIssueList(summary.resolved_items);
-    validateReconciliationIssueList(summary.resolvedItems);
+    validateReconciliationIssueList(summary.unresolved_items, false);
+    validateReconciliationIssueList(summary.unresolvedItems, false);
+    validateReconciliationIssueList(summary.resolved_items, true);
+    validateReconciliationIssueList(summary.resolvedItems, true);
   }
   return run;
 }
