@@ -66,6 +66,7 @@ interface CommandHelp {
   readonly usage: string;
   readonly summary: string;
   readonly options: readonly (readonly [string, string])[];
+  readonly notes?: readonly string[];
   readonly examples: readonly string[];
 }
 
@@ -109,6 +110,9 @@ const COMMANDS: readonly CommandHelp[] = [
       ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
       ['--strict', 'Verify the simulated decision path (zero inconclusive branches and zero shadowed pinWarnings; zero live provider writes) and exit 1 when simulatedDecisionPathVerified is false'],
       ['--dry-run', 'Explicitly mark dry-run simulation mode'],
+    ],
+    notes: [
+      'simulatedDecisionPathVerified is the canonical dry-run verification field (businessOutcomeVerified is a deprecated compatibility alias), always emitted alongside liveProviderVerified: false.',
     ],
     examples: [
       'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
@@ -425,6 +429,9 @@ function formatCommandHelp(spec: CommandHelp): string {
     '',
     'Options:',
     ...formatTable([...spec.options, ['-h, --help', 'Show help for this command']]),
+    ...(spec.notes && spec.notes.length > 0
+      ? ['', 'Notes:', ...spec.notes.map(note => `  ${note}`)]
+      : []),
     '',
     'Examples:',
     ...spec.examples.map(example => `  ${example}`),

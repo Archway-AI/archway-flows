@@ -229,6 +229,26 @@ export function checkDocDrift(root = ROOT) {
     }
   }
 
+  // Optional packages/commerce-mcp/README.md Klaviyo revision drift guard
+  // (guarded with existsSync so standalone CI on origin/main still passes when commerce-mcp is absent)
+  const commerceMcpReadmeRel = 'packages/commerce-mcp/README.md';
+  const commerceMcpReadmePath = path.join(root, commerceMcpReadmeRel);
+  if (existsSync(commerceMcpReadmePath)) {
+    const commerceMcpReadme = readFileSync(commerceMcpReadmePath, 'utf8');
+    const staleKlaviyoMatch = /\b2024-10-15\b/.exec(commerceMcpReadme);
+    if (staleKlaviyoMatch) {
+      const line = findLineNumber(commerceMcpReadme, staleKlaviyoMatch.index);
+      errors.push(
+        `[commerce-mcp-stale-klaviyo-revision] ${commerceMcpReadmeRel}:${line}: Stale Klaviyo revision "2024-10-15"; must document Klaviyo revision "2026-07-15".`,
+      );
+    }
+    if (!/\b2026-07-15\b/.test(commerceMcpReadme)) {
+      errors.push(
+        `[commerce-mcp-klaviyo-revision-2026-07-15] ${commerceMcpReadmeRel}: must document Klaviyo revision "2026-07-15".`,
+      );
+    }
+  }
+
   // Executable CLI and root script checks (work both standalone on origin/main and merged with PR #91)
   const rootPkgPath = path.join(root, 'package.json');
   if (existsSync(rootPkgPath)) {

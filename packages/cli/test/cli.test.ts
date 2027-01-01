@@ -1334,6 +1334,8 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
   assert.match(testHelp.out(), /--strict/);
   assert.match(testHelp.out(), /simulated decision path/i);
   assert.match(testHelp.out(), /simulatedDecisionPathVerified/);
+  assert.match(testHelp.out(), /businessOutcomeVerified is a deprecated compatibility alias/i);
+  assert.match(testHelp.out(), /liveProviderVerified: false/);
   assert.match(testHelp.out(), /zero live provider writes/i);
 
   const mintHelp = capture();
@@ -1844,6 +1846,68 @@ test('scripts/check-doc-drift.mjs enforces zero doc drift on repo docs and fails
     assert.match(badRun.stderr, /\[quickstart-rust-wasm-prereq\]/);
     assert.match(badRun.stderr, /\[quickstart-simulated-decision-path\]/);
     assert.match(badRun.stderr, /\[quickstart-token-bound-webhook\]/);
+  } finally {
+    await rm(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+test('scripts/check-doc-drift.mjs catches stale Klaviyo revision 2024-10-15 in packages/commerce-mcp/README.md when present', async () => {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const syntheticRoot = await mkdtemp(join(tmpdir(), 'flows-commerce-mcp-drift-'));
+  try {
+    await mkdir(join(syntheticRoot, 'docs'), { recursive: true });
+    for (const relPath of [
+      'README.md',
+      'docs/MIGRATING-FROM-N8N.md',
+      'docs/MIGRATING-FROM-SHOPIFY-FLOW.md',
+      'docs/ESTATE-COMPATIBILITY.md',
+      'docs/SHOPIFY-QUICKSTART.md',
+      'package.json',
+    ]) {
+      await writeFile(join(syntheticRoot, relPath), await readFile(join(repoRoot, relPath), 'utf8'));
+    }
+
+    // Without packages/commerce-mcp/README.md, check-doc-drift.mjs passes cleanly (guarded for origin/main).
+    const absentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.equal(absentRun.status, 0, `Expected pass when commerce-mcp README absent: ${absentRun.stderr}`);
+
+    // Synthetic stale packages/commerce-mcp/README.md containing 2024-10-15 must fail closed.
+    await mkdir(join(syntheticRoot, 'packages/commerce-mcp'), { recursive: true });
+    const mcpReadmePath = join(syntheticRoot, 'packages/commerce-mcp/README.md');
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2024-10-15`.\n');
+    const staleRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(staleRun.status, 0, 'Expected check-doc-drift.mjs to fail on stale 2024-10-15 Klaviyo revision');
+    assert.match(staleRun.stderr, /\[commerce-mcp-stale-klaviyo-revision\]/);
+    assert.match(staleRun.stderr, /\[commerce-mcp-klaviyo-revision-2026-07-15\]/);
+
+    // Missing 2026-07-15 without 2024-10-15 must also fail.
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2025-01-15`.\n');
+    const missingCurrentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.notEqual(missingCurrentRun.status, 0, 'Expected check-doc-drift.mjs to fail when 2026-07-15 is missing');
+    assert.match(missingCurrentRun.stderr, /\[commerce-mcp-klaviyo-revision-2026-07-15\]/);
+    assert.doesNotMatch(missingCurrentRun.stderr, /\[commerce-mcp-stale-klaviyo-revision\]/);
+
+    // Current revision 2026-07-15 with no stale 2024-10-15 passes cleanly.
+    await writeFile(mcpReadmePath, '# commerce-mcp\n\nKlaviyo API revision: `2026-07-15`.\n');
+    const currentRun = spawnSync(
+      process.execPath,
+      ['../../scripts/check-doc-drift.mjs', '--root', syntheticRoot],
+      { cwd: pkgRoot, encoding: 'utf8' },
+    );
+    assert.equal(currentRun.status, 0, `Expected pass with 2026-07-15 revision: ${currentRun.stderr}`);
   } finally {
     await rm(syntheticRoot, { recursive: true, force: true });
   }
