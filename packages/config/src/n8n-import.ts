@@ -2517,6 +2517,14 @@ const SAAS_NODE_SPECS: Readonly<Record<string, { readonly defaultKey: string; re
           };
         },
       },
+      'customer/get': {
+        tool: 'shopify_get_customer',
+        consumedParams: ['customerId', 'customer_id'],
+        extractArgs: p => {
+          const customerId = unwrapResourceLocator(p.customerId ?? p.customer_id);
+          return { ...(customerId !== undefined ? { customer_id: customerId } : {}) };
+        },
+      },
       'product/get': {
         tool: 'shopify_get_product',
         consumedParams: ['productId', 'product_id'],
@@ -2902,6 +2910,106 @@ function resolveSaasDescriptor(
     }
   }
   return undefined;
+}
+
+const CANONICAL_STRING_ID_ARGS: ReadonlySet<string> = new Set([
+  'order_id',
+  'customer_id',
+  'product_id',
+  'ticket_id',
+  'profile_id',
+  'contact_id',
+  'payment_intent_id',
+  'event_id',
+]);
+
+const CONNECT_TOOL_OUTPUT_FIELD_ALIASES: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  shopify_get_order: {
+    id: ['order_id'],
+    name: ['order_number'],
+    order_number: ['order_number'],
+    total_price: ['total_price'],
+    currency: ['currency'],
+    fulfillment_status: ['fulfillment_status'],
+    financial_status: ['financial_status'],
+    email: ['email', 'customer_email'],
+    note: ['note'],
+    tags: ['tags'],
+  },
+  shopify_get_customer: {
+    id: ['customer_id'],
+  },
+  shopify_get_product: {
+    id: ['product_id'],
+  },
+};
+
+function expectsStringToolParam(descriptor: N8nToolDescriptor, argKey: string): boolean {
+  const inputSchema = isRecord(descriptor.inputSchema) ? descriptor.inputSchema : null;
+  const props = inputSchema && isRecord(inputSchema.properties) ? inputSchema.properties : null;
+  if (props && Object.hasOwn(props, argKey)) {
+    const propSchema = props[argKey];
+    if (!isRecord(propSchema)) return false;
+    if (propSchema.type === 'string') return true;
+    if (Array.isArray(propSchema.type)) {
+      return (
+        propSchema.type.includes('string') &&
+        !propSchema.type.includes('number') &&
+        !propSchema.type.includes('integer')
+      );
+    }
+    return false;
+  }
+  return CANONICAL_STRING_ID_ARGS.has(argKey);
+}
+
+function isPotentiallyNumericFieldPath(segments: readonly string[]): boolean {
+  if (segments.length === 0) return false;
+  if (segments[0] === 'loop' && segments[1] === 'index') return true;
+  const last = segments[segments.length - 1]!;
+  if (last === 'admin_graphql_api_id') return false;
+  return (
+    last === 'id' ||
+    last.endsWith('_id') ||
+    last === 'number' ||
+    last === 'order_number'
+  );
+}
+
+function schemaRejectsOutputPath(schema: RecordValue, dotPath: string): boolean {
+  if (schema.additionalProperties !== false || !isRecord(schema.properties)) return false;
+  let current: unknown = schema;
+  for (const seg of dotPath.split('.')) {
+    if (!isRecord(current)) return true;
+    const typeVal = current.type;
+    const allowsObject =
+      typeVal === undefined ||
+      typeVal === 'object' ||
+      (Array.isArray(typeVal) && typeVal.includes('object'));
+    if (!allowsObject) return true;
+    const props = isRecord(current.properties) ? current.properties : null;
+    if (props && Object.hasOwn(props, seg)) {
+      current = props[seg];
+    } else if (current.additionalProperties === false) {
+      return true;
+    } else if (isRecord(current.additionalProperties)) {
+      current = current.additionalProperties;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+function outputPathGuaranteedString(schema: RecordValue, dotPath: string): boolean {
+  let current: unknown = schema;
+  for (const seg of dotPath.split('.')) {
+    if (!isRecord(current)) return false;
+    const props = isRecord(current.properties) ? current.properties : null;
+    if (!props || !Object.hasOwn(props, seg)) return false;
+    current = props[seg];
+  }
+  return isRecord(current) && current.type === 'string';
 }
 
 type MustacheSegment = { readonly kind: 'text'; readonly text: string } | { readonly kind: 'expr'; readonly code: string };
@@ -3587,7 +3695,11 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const triggerId = triggerRaw ? flowIdFor(triggerRaw) : toSafeNodeId('trigger', usedIds);
 
   const nameToId = new Map<string, string>();
-  if (triggerRaw) nameToId.set(triggerRaw.name, triggerId);
+  const idToName = new Map<string, string>();
+  if (triggerRaw) {
+    nameToId.set(triggerRaw.name, triggerId);
+    idToName.set(triggerId, triggerRaw.name);
+  }
   const actionRawNodes = rawNodes.filter((_, idx) => idx !== triggerIndex);
   const switchPlansById = new Map<string, SwitchPlan>();
   const waitPlansById = new Map<string, WaitPlan>();
@@ -3597,10 +3709,20 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const aggregatePlansById = new Map<string, PlannedAggregate>();
   const scalarAggregateOutputKeys = new Map<string, Set<string>>();
   const structuredAgentIds = new Set<string>();
+  const connectToolMetaById = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly descriptor: N8nToolDescriptor;
+      readonly returnsCollection: boolean;
+      readonly sourceName: string;
+    }
+  >();
 
   for (const node of actionRawNodes) {
     const id = flowIdFor(node);
     nameToId.set(node.name, id);
+    idToName.set(id, node.name);
     rawTypeById.set(id, node.type);
     if (node.disabled === true) {
       nodeTypeById.set(id, 'noop');
@@ -3622,8 +3744,22 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     }
     if (mappedType === 'noop') {
       const saasSpec = resolveSaasSpec(lower, node.parameters);
-      if (saasSpec && resolveSaasDescriptor(options.toolDescriptors, saasSpec)) {
+      const saasDescriptor = saasSpec ? resolveSaasDescriptor(options.toolDescriptors, saasSpec) : undefined;
+      if (saasSpec && saasDescriptor) {
         mappedType = 'connect_tool';
+        const rawOp = typeof node.parameters.operation === 'string' ? node.parameters.operation.trim() : '';
+        const returnsCollection =
+          saasSpec.returnsCollection === true ||
+          rawOp === 'getAll' ||
+          rawOp === 'list' ||
+          saasDescriptor.name.includes('_list_') ||
+          saasDescriptor.name.endsWith('_list');
+        connectToolMetaById.set(id, {
+          toolName: saasDescriptor.name,
+          descriptor: saasDescriptor,
+          returnsCollection,
+          sourceName: node.name,
+        });
       }
     }
     if (mappedType === 'wait') {
@@ -4233,6 +4369,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     readonly path: string;
     readonly root: boolean;
   }
+  const httpExtractOriginalPath = new Map<string, string>();
   const httpExtracts = new Map<string, Map<string, HttpFieldPlan>>();
   const httpWholeExtracts = new Map<string, string>();
   let httpForwardDepth = 0;
@@ -4250,6 +4387,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       if (route === undefined) {
         route = { id: toSafeNodeId(`${httpId}_route`, usedIds), path: fullPath };
         routes.set(fullPath, route);
+        httpExtractOriginalPath.set(route.id, fullPath);
       }
       return `steps.${route.id}.output.v`;
     }
@@ -4272,6 +4410,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     if (field === undefined) {
       field = { id: toSafeNodeId(`${httpId}_f${fields.size}`, usedIds), path: fullPath, root };
       fields.set(fieldKey, field);
+      httpExtractOriginalPath.set(field.id, fullPath);
     }
     return root ? `steps.${field.id}.output` : `steps.${field.id}.output.v`;
   };
@@ -4309,6 +4448,9 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     const targets = (port: string): string => JSON.stringify(edges.filter(edge => edge.from === holdId && edge.port === port).map(edge => edge.to).sort());
     return targets('matched') === targets('timeout');
   };
+
+  const pendingManualReviewReasons = new Map<string, string[]>();
+  const warnedUnknownOutputFields = new Set<string>();
 
   const resolveSourceExpr = (
     sourceId: string,
@@ -4428,6 +4570,56 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         `Node "${consumer}" reads "$json.${safeLabel(combined)}" from agent "${sourceId}", which has no structured output parser; its output is only { summary: string }, so use $json.output or add a structured output parser that declares the field.`,
       );
       return null;
+    }
+    if (nodeTypeById.get(sourceId) === 'connect_tool' && combined) {
+      const toolMeta = connectToolMetaById.get(sourceId);
+      if (toolMeta) {
+        const outputSchema = isRecord(toolMeta.descriptor.outputSchema) ? toolMeta.descriptor.outputSchema : null;
+        const outputProps = outputSchema && isRecord(outputSchema.properties) ? outputSchema.properties : null;
+        const dotIdx = combined.indexOf('.');
+        const rawTopField = dotIdx >= 0 ? combined.slice(0, dotIdx) : combined;
+        const restPath = dotIdx >= 0 ? combined.slice(dotIdx + 1) : '';
+        const toolAliases = own(CONNECT_TOOL_OUTPUT_FIELD_ALIASES, toolMeta.toolName);
+        const aliasCandidates = toolAliases ? own(toolAliases, rawTopField) : undefined;
+        let resolvedTopField = rawTopField;
+        if (aliasCandidates && aliasCandidates.length > 0) {
+          const schemaMatch = outputProps
+            ? aliasCandidates.find(candidate => Object.hasOwn(outputProps, candidate))
+            : undefined;
+          resolvedTopField = schemaMatch ?? aliasCandidates[0]!;
+        }
+        const resolvedCombined = restPath ? `${resolvedTopField}.${restPath}` : resolvedTopField;
+        const full = `steps.${sourceId}.output.${resolvedCombined}`;
+        if (!isValidKernelPath(full)) return null;
+        if (
+          !toolMeta.returnsCollection &&
+          outputSchema !== null &&
+          schemaRejectsOutputPath(outputSchema, resolvedCombined)
+        ) {
+          const targetConsumerId = consumerId ?? sourceId;
+          const warnKey = `${targetConsumerId}\u0000${sourceId}\u0000${resolvedCombined}`;
+          if (!warnedUnknownOutputFields.has(warnKey)) {
+            warnedUnknownOutputFields.add(warnKey);
+            const consumerName = idToName.get(targetConsumerId) ?? targetConsumerId;
+            const available = outputProps ? Object.keys(outputProps).sort().slice(0, 10).join(', ') : '';
+            const reason = `Node "${consumerName}" references "$json.${safeLabel(combined)}" from "${toolMeta.sourceName}" (${toolMeta.toolName}), whose outputSchema does not declare "${safeLabel(resolvedCombined)}"${available ? ` (declared properties: ${available})` : ''}. Update the field reference before activation.`;
+            warnings.push({
+              nodeName: consumerName,
+              nodeId: targetConsumerId,
+              code: 'N8N_UNKNOWN_OUTPUT_FIELD',
+              message: reason,
+            });
+            manualReviewNodeIds.add(targetConsumerId);
+            const existingReasons = pendingManualReviewReasons.get(targetConsumerId);
+            if (existingReasons) {
+              existingReasons.push(reason);
+            } else {
+              pendingManualReviewReasons.set(targetConsumerId, [reason]);
+            }
+          }
+        }
+        return full;
+      }
     }
     const outputRoot = nodeTypeById.get(sourceId) === 'http_request' ? `steps.${sourceId}.output.body` : `steps.${sourceId}.output`;
     const full = combined ? `${outputRoot}.${combined}` : outputRoot;
@@ -7410,6 +7602,82 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         });
       }
       if (saasSpec && descriptor) {
+        const isShopifyWebhookTrigger = trigger.type === 'webhook' && trigger.provider === 'shopify';
+        const coerceConnectToolStringArg = (argKey: string, value: unknown): unknown => {
+          if (!expectsStringToolParam(descriptor, argKey)) return value;
+          if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+          if (!isRecord(value) || typeof value.$expr !== 'string') return value;
+          const expr = value.$expr.trim();
+          let parsed: ReturnType<typeof parseKernelExpr>;
+          try {
+            parsed = parseKernelExpr(expr);
+          } catch {
+            return value;
+          }
+          const root = parsed.root;
+          if (
+            root.kind === 'concat' ||
+            (root.kind === 'unary' && (root.fn === 'str' || root.fn === 'lower' || root.fn === 'upper')) ||
+            (root.kind === 'literal' && typeof root.value === 'string')
+          ) {
+            return value;
+          }
+          let coercedExpr: string | null = null;
+          if (root.kind === 'path') {
+            if (
+              isShopifyWebhookTrigger &&
+              expr === 'trigger.payload.id' &&
+              (descriptor.name.startsWith('shopify_') ||
+                argKey === 'order_id' ||
+                argKey === 'customer_id' ||
+                argKey === 'product_id')
+            ) {
+              coercedExpr = 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))';
+            } else {
+              const originalHttpPath =
+                root.segments[0] === 'steps' && root.segments.length >= 2
+                  ? httpExtractOriginalPath.get(root.segments[1]!)
+                  : undefined;
+              const effectiveSegments = originalHttpPath ? originalHttpPath.split('.') : root.segments;
+              if (isPotentiallyNumericFieldPath(effectiveSegments)) {
+                const isGuaranteedStringStepField =
+                  originalHttpPath === undefined &&
+                  root.segments[0] === 'steps' &&
+                  root.segments[2] === 'output' &&
+                  root.segments.length >= 4 &&
+                  (() => {
+                    const meta = connectToolMetaById.get(root.segments[1]!);
+                    const outSchema = meta && isRecord(meta.descriptor.outputSchema) ? meta.descriptor.outputSchema : null;
+                    return outSchema !== null && outputPathGuaranteedString(outSchema, root.segments.slice(3).join('.'));
+                  })();
+                if (!isGuaranteedStringStepField) {
+                  coercedExpr = `str(${expr})`;
+                }
+              }
+            }
+          } else if (
+            (root.kind === 'literal' && typeof root.value === 'number') ||
+            (root.kind === 'unary' && (root.fn === 'int' || root.fn === 'len')) ||
+            (root.kind === 'call' &&
+              (root.fn === 'add' ||
+                root.fn === 'sub' ||
+                root.fn === 'mul' ||
+                root.fn === 'div' ||
+                root.fn === 'round' ||
+                root.fn === 'parse_float'))
+          ) {
+            coercedExpr = `str(${expr})`;
+          }
+          if (coercedExpr !== null) {
+            try {
+              parseKernelExpr(coercedExpr);
+              return { $expr: coercedExpr };
+            } catch {
+              return value;
+            }
+          }
+          return value;
+        };
         const rawArgs = saasSpec.extractArgs(params);
         const mappedArgs: RecordValue = {};
         for (const [argKey, rawArgVal] of Object.entries(rawArgs)) {
@@ -7425,7 +7693,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
             });
             continue;
           }
-          mappedArgs[argKey] = translatedArg;
+          mappedArgs[argKey] = coerceConnectToolStringArg(argKey, translatedArg);
         }
         const sideEffects: 'none' | 'idempotent' | 'non_idempotent' =
           descriptor.readOnly === true ||
@@ -7750,6 +8018,17 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   };
 
   if (rejectedLoopIds.size > 0 || severedNodeIds.size > 0) pruneUnreachable();
+
+  if (pendingManualReviewReasons.size > 0) {
+    const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));
+    for (const [targetId, reasons] of pendingManualReviewReasons) {
+      const targetNode = convertedById.get(targetId);
+      if (!targetNode || isMigrationPlaceholderNode(targetNode)) continue;
+      for (const reason of reasons) {
+        markManualReview(targetNode, targetId, reason);
+      }
+    }
+  }
 
   if (sourceSplitOutNodeIds.size > 0) {
     const convertedById = new Map<string, RecordValue>(convertedNodes.map(node => [String(node.id), node]));

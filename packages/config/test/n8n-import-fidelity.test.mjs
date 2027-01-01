@@ -7,7 +7,7 @@ import {
   simulateFlowDryRun,
   validateFlowDefinition,
 } from '../dist/index.js';
-import { validateFlow } from '../../kernel-wasm/dist/index.js';
+import { evaluateExpr, validateFlow } from '../../kernel-wasm/dist/index.js';
 
 const main = (...outputs) => ({ main: outputs.map(group => group.map(node => ({ node, type: 'main', index: 0 }))) });
 const manual = { name: 'Start', type: 'n8n-nodes-base.manualTrigger', parameters: {} };
@@ -1982,4 +1982,350 @@ test('P0.2: Shopify trigger topic normalization, unresolved topic flagging, drop
   assert.equal(cleanRes.report.migrationStatus, 'complete');
   assert.equal(cleanRes.report.migrationAssessment.status, 'ready');
   assert.deepEqual(cleanRes.report.manualReviewNodeIds, []);
+});
+
+test('P0-3: Astra Shopify orders/paid -> Get Order ($json.id) -> Slack ("Paid order {{ $json.name }}") coerces dynamic ID to string, maps Shopify output fields, and flags unknown downstream fields', async () => {
+  const hash = `sha256:${'e'.repeat(64)}`;
+  const descriptors = [
+    {
+      name: 'shopify_get_order',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { order_id: { type: 'string', minLength: 1 } },
+        required: ['order_id'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string' },
+          order_number: { type: 'string' },
+          total_price: { type: 'string' },
+          currency: { type: 'string' },
+          fulfillment_status: { type: 'string' },
+          financial_status: { type: 'string' },
+          email: { type: 'string' },
+          note: { type: 'string' },
+          tags: { type: 'string' },
+        },
+        required: ['order_id', 'order_number'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'slack_post_message',
+      schemaHash: hash,
+      sideEffects: 'non_idempotent',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1 },
+          thread_ts: { type: 'string' },
+        },
+        required: ['channel', 'text'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const astraP03Workflow = {
+    name: 'Astra Paid Order Slack Alert',
+    nodes: [
+      {
+        name: 'Shopify Trigger',
+        type: 'n8n-nodes-base.shopifyTrigger',
+        parameters: { topic: 'orders/paid' },
+        credentials: { shopifyApi: { id: '1', name: 'Store' } },
+      },
+      {
+        name: 'Get Order',
+        type: 'n8n-nodes-base.shopify',
+        parameters: {
+          resource: 'order',
+          operation: 'get',
+          orderId: '={{ $json.id }}',
+        },
+        credentials: { shopifyApi: { id: '1', name: 'Store' } },
+      },
+      {
+        name: 'Slack Post Message',
+        type: 'n8n-nodes-base.slack',
+        parameters: {
+          resource: 'message',
+          operation: 'post',
+          channel: '#orders',
+          text: '=Paid order {{ $json.name }}',
+        },
+        credentials: { slackApi: { id: '2', name: 'Ops Slack' } },
+      },
+    ],
+    connections: {
+      'Shopify Trigger': main(['Get Order']),
+      'Get Order': main(['Slack Post Message']),
+    },
+  };
+
+  // (a) Import succeeds with complete / ready and passes TS strict + Rust WASM validation
+  const imported = importN8nWorkflow(astraP03Workflow, { toolDescriptors: descriptors });
+  await assertStrictAndWasmParity(imported);
+  assert.equal(imported.report.migrationStatus, 'complete');
+  assert.equal(imported.report.migrationAssessment.status, 'ready');
+  assert.equal(imported.report.migrationAssessment.activationBlocked, false);
+  assert.deepEqual(imported.report.manualReviewNodeIds, []);
+  assert.equal(imported.report.warnings.some(w => w.code === 'N8N_UNKNOWN_OUTPUT_FIELD'), false);
+
+  const getOrderNode = imported.definition.nodes.find(n => n.tool === 'shopify_get_order');
+  const slackNode = imported.definition.nodes.find(n => n.tool === 'slack_post_message');
+  assert.ok(getOrderNode, 'expected shopify_get_order node');
+  assert.ok(slackNode, 'expected slack_post_message node');
+
+  // (b) Generated order_id $expr evaluates to a JSON string in both TS and Rust WASM kernels
+  const orderIdExpr = getOrderNode.args.order_id?.$expr;
+  assert.equal(typeof orderIdExpr, 'string');
+  assert.equal(orderIdExpr, 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))');
+
+  const numericPayloadCtx = { trigger: { payload: { id: 123456 } } };
+  assert.strictEqual(evaluateKernelExpr(orderIdExpr, numericPayloadCtx), '123456');
+  assert.strictEqual(await evaluateExpr(orderIdExpr, numericPayloadCtx), '123456');
+
+  const gidPayloadCtx = {
+    trigger: {
+      payload: {
+        id: 123456,
+        admin_graphql_api_id: 'gid://shopify/Order/123456',
+      },
+    },
+  };
+  assert.strictEqual(evaluateKernelExpr(orderIdExpr, gidPayloadCtx), 'gid://shopify/Order/123456');
+  assert.strictEqual(await evaluateExpr(orderIdExpr, gidPayloadCtx), 'gid://shopify/Order/123456');
+
+  // (c) Generated Slack text $expr maps $json.name -> steps.<id>.output.order_number and renders "Paid order #123"
+  const slackTextExpr = slackNode.args.text?.$expr;
+  assert.equal(typeof slackTextExpr, 'string');
+  assert.equal(slackTextExpr, `concat('Paid order ', steps.${getOrderNode.id}.output.order_number)`);
+
+  const orderOutputCtx = {
+    steps: {
+      [getOrderNode.id]: {
+        output: {
+          order_id: '123456',
+          order_number: '#123',
+          total_price: '49.99',
+          currency: 'USD',
+          fulfillment_status: 'unfulfilled',
+          financial_status: 'paid',
+          email: 'buyer@example.com',
+          note: 'VIP',
+          tags: 'vip',
+        },
+      },
+    },
+  };
+  assert.strictEqual(evaluateKernelExpr(slackTextExpr, orderOutputCtx), 'Paid order #123');
+  assert.strictEqual(await evaluateExpr(slackTextExpr, orderOutputCtx), 'Paid order #123');
+
+  // (d) Unknown downstream property emits N8N_UNKNOWN_OUTPUT_FIELD and marks partial / needs_review
+  const unknownPropWorkflow = {
+    ...astraP03Workflow,
+    name: 'Astra Unknown Shopify Field',
+    nodes: astraP03Workflow.nodes.map(node =>
+      node.name === 'Slack Post Message'
+        ? { ...node, parameters: { ...node.parameters, text: '=Paid order {{ $json.nonexistent_shopify_prop }}' } }
+        : node,
+    ),
+  };
+  const unknownRes = importN8nWorkflow(unknownPropWorkflow, { toolDescriptors: descriptors });
+  await assertStrictAndWasmParity(unknownRes);
+  const unknownSlackNode = unknownRes.definition.nodes.find(n => n.tool === 'slack_post_message');
+  assert.ok(unknownSlackNode);
+  assert.equal(unknownSlackNode.manualReviewRequired, true);
+  assert.ok(
+    unknownRes.report.warnings.some(
+      w =>
+        w.code === 'N8N_UNKNOWN_OUTPUT_FIELD' &&
+        w.nodeId === unknownSlackNode.id &&
+        w.message.includes('nonexistent_shopify_prop'),
+    ),
+    JSON.stringify(unknownRes.report.warnings),
+  );
+  assert.ok(unknownRes.report.manualReviewNodeIds.includes(unknownSlackNode.id));
+  assert.equal(unknownRes.report.migrationStatus, 'partial');
+  assert.equal(unknownRes.report.migrationAssessment.status, 'needs_review');
+  assert.equal(unknownRes.report.migrationAssessment.activationBlocked, true);
+});
+
+test('P0-3: Shopify customer/product aliases, email->customer_email fallback on closed top25 schema, and generic string-ID coercion', async () => {
+  const hash = `sha256:${'1'.repeat(64)}`;
+  const descriptors = [
+    {
+      name: 'shopify_get_order',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { order_id: { type: 'string', minLength: 1 } },
+        required: ['order_id'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string' },
+          order_number: { type: 'string' },
+          total_cents: { type: 'integer' },
+          currency: { type: 'string' },
+          fulfillment_status: { type: 'string' },
+          customer_email: { type: 'string' },
+        },
+        required: ['order_id', 'order_number'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'shopify_get_customer',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { customer_id: { type: 'string', minLength: 1 } },
+        required: ['customer_id'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { customer_id: { type: 'string' }, email: { type: 'string' } },
+        required: ['customer_id'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'shopify_get_product',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { product_id: { type: 'string', minLength: 1 } },
+        required: ['product_id'],
+        additionalProperties: false,
+      },
+      outputSchema: {
+        type: 'object',
+        properties: { product_id: { type: 'string' }, title: { type: 'string' } },
+        required: ['product_id'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'zendesk_get_ticket',
+      schemaHash: hash,
+      sideEffects: 'none',
+      inputSchema: {
+        type: 'object',
+        properties: { ticket_id: { type: 'string', minLength: 1 } },
+        required: ['ticket_id'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'slack_post_message',
+      schemaHash: hash,
+      sideEffects: 'non_idempotent',
+      inputSchema: {
+        type: 'object',
+        properties: { channel: { type: 'string' }, text: { type: 'string' } },
+        required: ['channel', 'text'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const wf = importN8nWorkflow(
+    {
+      name: 'Shopify Customer Product & Ticket Coercion',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get Order',
+          type: 'n8n-nodes-base.shopify',
+          parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.id }}' },
+        },
+        {
+          name: 'Get Customer',
+          type: 'n8n-nodes-base.shopify',
+          parameters: { resource: 'customer', operation: 'get', customerId: "={{ $('Shopify Trigger').item.json.customer.id }}" },
+        },
+        {
+          name: 'Get Product',
+          type: 'n8n-nodes-base.shopify',
+          parameters: { resource: 'product', operation: 'get', productId: "={{ $('Shopify Trigger').item.json.product_id }}" },
+        },
+        {
+          name: 'Build Ticket Ref',
+          type: 'n8n-nodes-base.set',
+          typeVersion: 3,
+          parameters: {
+            assignments: { assignments: [{ name: 'id', value: 9001, type: 'number' }] },
+          },
+        },
+        {
+          name: 'Get Ticket',
+          type: 'n8n-nodes-base.zendesk',
+          parameters: { resource: 'ticket', operation: 'get', ticketId: '={{ $json.id }}' },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#ops',
+            text: "=Order {{ $('Get Order').item.json.id }} ({{ $('Get Order').item.json.email }}) cust {{ $('Get Customer').item.json.id }} prod {{ $('Get Product').item.json.id }}",
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': main(['Get Order']),
+        'Get Order': main(['Get Customer']),
+        'Get Customer': main(['Get Product']),
+        'Get Product': main(['Build Ticket Ref']),
+        'Build Ticket Ref': main(['Get Ticket']),
+        'Get Ticket': main(['Notify Slack']),
+      },
+    },
+    { toolDescriptors: descriptors },
+  );
+
+  await assertStrictAndWasmParity(wf);
+  assert.equal(wf.report.migrationStatus, 'complete');
+  assert.equal(wf.report.migrationAssessment.status, 'ready');
+  assert.equal(wf.report.warnings.some(w => w.code === 'N8N_UNKNOWN_OUTPUT_FIELD'), false);
+
+  const byId = new Map(wf.definition.nodes.map(n => [n.id, n]));
+  assert.equal(byId.get('get_customer').args.customer_id.$expr, 'str(trigger.payload.customer.id)');
+  assert.strictEqual(await evaluateExpr(byId.get('get_customer').args.customer_id.$expr, { trigger: { payload: { customer: { id: 98765 } } } }), '98765');
+
+  assert.equal(byId.get('get_product').args.product_id.$expr, 'str(trigger.payload.product_id)');
+  assert.strictEqual(await evaluateExpr(byId.get('get_product').args.product_id.$expr, { trigger: { payload: { product_id: 555 } } }), '555');
+
+  assert.equal(byId.get('get_ticket').args.ticket_id.$expr, 'str(steps.build_ticket_ref.output.id)');
+  assert.strictEqual(await evaluateExpr(byId.get('get_ticket').args.ticket_id.$expr, { steps: { build_ticket_ref: { output: { id: 9001 } } } }), '9001');
+
+  const notifyExpr = byId.get('notify_slack').args.text.$expr;
+  assert.ok(notifyExpr.includes('steps.get_order.output.order_id'), notifyExpr);
+  assert.ok(notifyExpr.includes('steps.get_order.output.customer_email'), notifyExpr);
+  assert.ok(notifyExpr.includes('steps.get_customer.output.customer_id'), notifyExpr);
+  assert.ok(notifyExpr.includes('steps.get_product.output.product_id'), notifyExpr);
+  assert.strictEqual(
+    await evaluateExpr(notifyExpr, {
+      steps: {
+        get_order: { output: { order_id: 'ord_1', customer_email: 'vip@example.com' } },
+        get_customer: { output: { customer_id: 'cus_2' } },
+        get_product: { output: { product_id: 'prod_3' } },
+      },
+    }),
+    'Order ord_1 (vip@example.com) cust cus_2 prod prod_3',
+  );
 });
