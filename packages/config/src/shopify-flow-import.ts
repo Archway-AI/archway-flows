@@ -58,7 +58,10 @@ function explicitCombinatorOf(node: Record<string, unknown>): string | undefined
 }
 
 const KEY_EXPR =
-  "coalesce(trigger.deliveryId, trigger.event_id, trigger.webhook_id, trigger.executionId, concat(trigger.receivedAt, ':', coalesce(trigger.payload.id, trigger.id)))";
+  "coalesce(trigger.deliveryId, trigger.event_id, trigger.webhook_id, trigger.executionId, concat(trigger.receivedAt, ':', coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id, trigger.id)))";
+const CANONICAL_PAYLOAD_ID_EXPR = 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))';
+const CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR =
+  'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))';
 const FAMILY_ROOTS: Readonly<Record<string, readonly string[]>> = {
   order: ['order'],
   customer: ['customer'],
@@ -307,8 +310,9 @@ const MUTABLE_PAYLOAD_FIELDS = new Set([
 ]);
 
 const IMMUTABLE_PAYLOAD_PATHS: ReadonlySet<string> = new Set([
-  'id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'event_id', 'shop_domain', 'store_id',
-  'customer.id', 'customer.created_at', 'product.id', 'variant.id', 'fulfillment.id', 'inventory_item.id', 'draft_order.id',
+  'id', 'admin_graphql_api_id', 'order_id', 'customer_id', 'product_id', 'variant_id', 'inventory_item_id', 'name', 'order_number', 'created_at', 'currency', 'event_id', 'shop_domain', 'store_id',
+  'customer.id', 'customer.admin_graphql_api_id', 'customer.created_at', 'product.id', 'product.admin_graphql_api_id', 'variant.id', 'variant.admin_graphql_api_id',
+  'fulfillment.id', 'fulfillment.admin_graphql_api_id', 'inventory_item.id', 'draft_order.id', 'draft_order.admin_graphql_api_id', 'fulfillment_order.id', 'fulfillment_order.admin_graphql_api_id',
 ]);
 
 const IMMUTABLE_LOOP_PATHS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -3207,30 +3211,43 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
 
   const defaultResourceId = (resource: ActionSpec['resource']): string | null => {
     if (resource === 'order') {
-      if (family === 'order') return 'trigger.payload.id';
+      if (family === 'order') return CANONICAL_PAYLOAD_ID_EXPR;
       if (family === 'fulfillment' || family === 'refund' || family === 'draftOrder') return 'trigger.payload.order_id';
       return null;
     }
     if (resource === 'customer') {
-      if (family === 'customer') return 'trigger.payload.id';
-      if (family === 'order' || family === 'draftOrder') return 'trigger.payload.customer.id';
+      if (family === 'customer') return CANONICAL_PAYLOAD_ID_EXPR;
+      if (family === 'order' || family === 'draftOrder') return CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR;
       return null;
     }
-    if (resource === 'product') return family === 'product' ? 'trigger.payload.id' : null;
-    if (resource === 'fulfillment_order') return family === 'fulfillmentOrder' ? 'trigger.payload.id' : null;
+    if (resource === 'product') return family === 'product' ? CANONICAL_PAYLOAD_ID_EXPR : null;
+    if (resource === 'fulfillment_order') return family === 'fulfillmentOrder' ? CANONICAL_PAYLOAD_ID_EXPR : null;
     return null;
   };
 
   const stringifyId = (value: unknown): unknown => {
     if (!isRecord(value) || typeof value.$expr !== 'string') return value;
     const expr = value.$expr;
+    if (expr === 'trigger.payload.id' || expr === 'str(trigger.payload.id)') {
+      return { $expr: CANONICAL_PAYLOAD_ID_EXPR };
+    }
+    if (expr === 'trigger.payload.customer.id' || expr === 'str(trigger.payload.customer.id)') {
+      return { $expr: CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR };
+    }
     if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(expr)) return value;
     const last = expr.split('.').pop()!;
+    if (last === 'admin_graphql_api_id') return value;
     return last === 'id' || last.endsWith('_id') ? { $expr: `str(${expr})` } : value;
   };
 
   const asStringExpr = (value: unknown): unknown =>
-    isRecord(value) && typeof value.$expr === 'string' && !/^(?:concat|str)\(/.test(value.$expr) ? { $expr: `str(${value.$expr})` } : value;
+    isRecord(value) &&
+    typeof value.$expr === 'string' &&
+    !/^(?:concat|str)\(/.test(value.$expr) &&
+    value.$expr !== CANONICAL_PAYLOAD_ID_EXPR &&
+    value.$expr !== CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR
+      ? { $expr: `str(${value.$expr})` }
+      : value;
 
   const metafieldOwnerId = (
     gidType: 'Order' | 'Customer' | 'Product' | 'Shop' | 'Company',
@@ -3245,6 +3262,16 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     }
     if (isRecord(rawId) && typeof rawId.$expr === 'string') {
       const expr = rawId.$expr;
+      if (expr === CANONICAL_PAYLOAD_ID_EXPR) {
+        return {
+          $expr: `coalesce(trigger.payload.admin_graphql_api_id, concat('gid://shopify/${gidType}/', str(trigger.payload.id)))`,
+        };
+      }
+      if (expr === CANONICAL_CUSTOMER_PAYLOAD_ID_EXPR) {
+        return {
+          $expr: `coalesce(trigger.payload.customer.admin_graphql_api_id, concat('gid://shopify/${gidType}/', str(trigger.payload.customer.id)))`,
+        };
+      }
       if (expr.includes('gid://shopify/') || expr.includes('admin_graphql_api_id')) return rawId;
       if (/^(?:str\()?(?:trigger\.payload\.(?:id|order_id|customer\.id)|steps\.[A-Za-z0-9_]+\.output\.id)\)?$/.test(expr)) {
         const strExpr = expr.startsWith('str(') ? expr : `str(${expr})`;
@@ -5568,7 +5595,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     tool: refreshSpec!.tool,
     schemaHash: refreshDesc!.schemaHash,
     sideEffects: 'none',
-    args: { [refreshSpec!.idArg]: { $expr: 'str(trigger.payload.id)' } },
+    args: { [refreshSpec!.idArg]: { $expr: CANONICAL_PAYLOAD_ID_EXPR } },
   });
 
   const convertGuardedStep = (rec: StepRec, convert: (rec: StepRec) => EmittedStep): EmittedStep => {

@@ -132,11 +132,16 @@ test('02: post-wait mutable order check auto-inserts shopify_get_order refresh_e
   assert.equal(waitNode.durationSec, 48 * 3600);
   assert.equal(refreshNode.tool, 'shopify_get_order');
   assert.equal(refreshNode.sideEffects, 'none');
+  assert.deepEqual(refreshNode.args, {
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
+  });
   assert.ok(result.definition.edges.some(e => e.from === waitNode.id && e.to === refreshNode.id));
   assert.ok(JSON.stringify(branchNode.condition).includes(`steps.${refreshNode.id}.output.fulfillment_status`));
   assert.equal(slackNode.sideEffects, 'idempotent');
   assert.equal(metaNode.args.owner_type, undefined);
-  assert.deepEqual(metaNode.args.owner_id, { $expr: "concat('gid://shopify/Order/', str(trigger.payload.id))" });
+  assert.deepEqual(metaNode.args.owner_id, {
+    $expr: "coalesce(trigger.payload.admin_graphql_api_id, concat('gid://shopify/Order/', str(trigger.payload.id)))",
+  });
   assert.equal(metaNode.args.namespace, 'ops');
   assert.equal(metaNode.args.key, 'sla_breach');
 
@@ -327,7 +332,9 @@ test('07: create_draft_order with lineItems/customer/shippingAddress plus captur
   assert.ok(draft && capture && lineItem && archive && shopMeta);
   assert.deepEqual(draft.args.line_items, [{ variant_id: 'gid://shopify/ProductVariant/9001', quantity: 1 }]);
   assert.deepEqual(draft.args.shipping_address, { city: 'Austin', country_code: 'US' });
-  assert.deepEqual(draft.args.customer_id, { $expr: 'str(trigger.payload.customer.id)' });
+  assert.deepEqual(draft.args.customer_id, {
+    $expr: 'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))',
+  });
   assert.equal(draft.args.customer, undefined);
   assert.equal(lineItem.args.allow_duplicates, false);
   assert.equal(shopMeta.args.owner_type, undefined);
@@ -379,12 +386,15 @@ test('09: customer post-wait refresh auto-inserts shopify_get_customer and feeds
   const refreshNode = result.definition.nodes.find(n => n.type === 'refresh_entity');
   assert.ok(refreshNode);
   assert.equal(refreshNode.tool, 'shopify_get_customer');
+  assert.deepEqual(refreshNode.args, {
+    customer_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
+  });
   assert.ok(warningCodes(result).includes('SHOPIFY_POST_WAIT_REFRESH_INSERTED'));
 
   const metafields = result.definition.nodes.filter(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
   assert.deepEqual(metafields.map(n => n.args.owner_type), [undefined, undefined]);
   assert.deepEqual(metafields.map(n => n.args.owner_id), [
-    { $expr: "concat('gid://shopify/Customer/', str(trigger.payload.id))" },
+    { $expr: "coalesce(trigger.payload.admin_graphql_api_id, concat('gid://shopify/Customer/', str(trigger.payload.id)))" },
     'gid://shopify/Company/42',
   ]);
 
@@ -1497,17 +1507,19 @@ test('all 10/10 real Shopify Flow fixtures import with ZERO blocked imports, mig
   const addLine = f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_add_order_line_item');
   const archive = f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_archive_order');
   assert.deepEqual(capture.args, {
-    order_id: { $expr: 'str(trigger.payload.id)' },
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
     amount: { $expr: 'str(trigger.payload.total_price)' },
     currency: { $expr: 'str(trigger.payload.currency)' },
   });
   assert.deepEqual(addLine.args, {
-    order_id: { $expr: 'str(trigger.payload.id)' },
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
     variant_id: 'gid://shopify/ProductVariant/9002',
     quantity: 1,
     allow_duplicates: false,
   });
-  assert.deepEqual(archive.args, { order_id: { $expr: 'str(trigger.payload.id)' } });
+  assert.deepEqual(archive.args, {
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
+  });
 
   const f10 = importShopifyFlow(loadFixture('10-product-inventory-low-hide-and-notify.flow'), { toolDescriptors: allWithCompanions });
   const getProductData = f10.definition.nodes.find(n => n.type === 'query' && n.tool === 'shopify_get_product_data');
@@ -1995,4 +2007,381 @@ test('release_fulfillment_order_hold maps explicit hold_id/hold_ids and upstream
   const wasmUnscoped = await wasmValidateFlow(unscoped.definition);
   assert.equal(wasmUnscoped.valid, true, JSON.stringify(wasmUnscoped.errors));
   assert.deepEqual(wasmUnscoped.errors, []);
+});
+
+test('P0-6: post-wait refresh_entity and Shopify actions prefer admin_graphql_api_id across order, customer, product, fulfillment_order, and nested customer events while preserving explicit GIDs and upstream step IDs', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const fulfillmentRefreshSchema = {
+    type: 'object',
+    properties: { fulfillment_order_id: { type: 'string', minLength: 1, maxLength: 128 } },
+    required: ['fulfillment_order_id'],
+    additionalProperties: false,
+  };
+  const fulfillmentRefreshDesc = {
+    name: 'shopify_get_fulfillment_order',
+    schemaHash: `sha256:${sha256Hex(JSON.stringify({ name: 'shopify_get_fulfillment_order', inputSchema: fulfillmentRefreshSchema }))}`,
+    sideEffects: 'none',
+    readOnly: true,
+    idempotent: true,
+    nonIdempotent: false,
+    inputSchema: fulfillmentRefreshSchema,
+  };
+  const fullDescriptors = [...allWithCompanions, fulfillmentRefreshDesc];
+  const toolSchemasByProfile = toValidatorSchemasByProfile(fullDescriptors);
+  const CANONICAL_TOP = { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' };
+  const CANONICAL_NESTED_CUSTOMER = {
+    $expr: 'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))',
+  };
+
+  // 1. Order event with post-wait refresh, order actions, nested customer actions, governed cancel, explicit GID, and upstream step ID.
+  const orderFlow = importShopifyFlow(
+    {
+      __metadata: { version: 0.1, name: 'Order Canonical GID Coverage' },
+      root: {
+        steps: [
+          { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+          {
+            step_id: 'w1',
+            task_id: 'shopify::flow::wait',
+            task_type: 'WAIT',
+            name: 'Wait 1h',
+            config_field_values: [
+              { config_field_id: 'duration', value: '1' },
+              { config_field_id: 'unit', value: 'HOURS' },
+            ],
+          },
+          {
+            step_id: 'c1',
+            task_id: 'shopify::flow::condition',
+            task_type: 'CONDITION',
+            name: 'Still unfulfilled',
+            config_field_values: [
+              { config_field_id: 'condition', value: JSON.stringify({ field: 'order.displayFulfillmentStatus', operator: 'EQUAL_TO', value: 'UNFULFILLED' }) },
+            ],
+          },
+          {
+            step_id: 'tag_order',
+            task_id: 'shopify::admin::add_order_tags',
+            task_type: 'ACTION',
+            name: 'Tag order',
+            config_field_values: [{ config_field_id: 'tags', value: '["vip"]' }],
+          },
+          {
+            step_id: 'tag_customer',
+            task_id: 'shopify::admin::add_customer_tags',
+            task_type: 'ACTION',
+            name: 'Tag nested customer',
+            config_field_values: [{ config_field_id: 'tags', value: '["repeat"]' }],
+          },
+          {
+            step_id: 'meta_customer',
+            task_id: 'shopify::admin::update_customer_metafield',
+            task_type: 'ACTION',
+            name: 'Set nested customer metafield',
+            config_field_values: [
+              { config_field_id: 'namespace', value: 'loyalty' },
+              { config_field_id: 'key', value: 'status' },
+              { config_field_id: 'value', value: 'vip' },
+            ],
+          },
+          {
+            step_id: 'explicit_gid_tag',
+            task_id: 'shopify::admin::add_order_tags',
+            task_type: 'ACTION',
+            name: 'Tag explicit GID order',
+            config_field_values: [
+              { config_field_id: 'order_id', value: 'gid://shopify/Order/820982911946154599' },
+              { config_field_id: 'tags', value: '["pinned"]' },
+            ],
+          },
+          {
+            step_id: 'lookup_orders',
+            task_id: 'shopify::admin::get_order_data',
+            task_type: 'ACTION',
+            name: 'Query order data',
+            config_field_values: [{ config_field_id: 'query', value: 'status:open' }],
+          },
+          {
+            step_id: 'tag_upstream_order',
+            task_id: 'shopify::admin::add_order_tags',
+            task_type: 'ACTION',
+            name: 'Tag upstream step order',
+            config_field_values: [
+              { config_field_id: 'order_id', value: '{{ get_order_data.firstOrderId }}' },
+              { config_field_id: 'tags', value: '["queried"]' },
+            ],
+          },
+          {
+            step_id: 'cancel_it',
+            task_id: 'shopify::admin::cancel_order',
+            task_type: 'ACTION',
+            name: 'Cancel order',
+            config_field_values: [{ config_field_id: 'reason', value: 'FRAUD' }],
+          },
+        ],
+        links: [
+          { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+          { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+          { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'tag_order', to_port_id: 'input' },
+          { from_step_id: 'tag_order', from_port_id: 'output', to_step_id: 'tag_customer', to_port_id: 'input' },
+          { from_step_id: 'tag_customer', from_port_id: 'output', to_step_id: 'meta_customer', to_port_id: 'input' },
+          { from_step_id: 'meta_customer', from_port_id: 'output', to_step_id: 'explicit_gid_tag', to_port_id: 'input' },
+          { from_step_id: 'explicit_gid_tag', from_port_id: 'output', to_step_id: 'lookup_orders', to_port_id: 'input' },
+          { from_step_id: 'lookup_orders', from_port_id: 'output', to_step_id: 'tag_upstream_order', to_port_id: 'input' },
+          { from_step_id: 'tag_upstream_order', from_port_id: 'output', to_step_id: 'cancel_it', to_port_id: 'input' },
+        ],
+      },
+    },
+    { toolDescriptors: allWithCompanions },
+  );
+  assert.equal(orderFlow.ok, true, JSON.stringify(orderFlow.report.validation.findings));
+  assert.equal(JSON.stringify(orderFlow.definition).includes('string('), false, 'never emit invalid string(...) built-in');
+
+  const orderRefresh = orderFlow.definition.nodes.find(n => n.type === 'refresh_entity');
+  const tagOrder = orderFlow.definition.nodes.find(n => n.id === 'tag_order');
+  const tagCustomer = orderFlow.definition.nodes.find(n => n.id === 'tag_customer');
+  const metaCustomer = orderFlow.definition.nodes.find(n => n.id === 'meta_customer');
+  const explicitGidTag = orderFlow.definition.nodes.find(n => n.id === 'explicit_gid_tag');
+  const tagUpstream = orderFlow.definition.nodes.find(n => n.id === 'tag_upstream_order');
+  const cancelApproval = orderFlow.definition.nodes.find(n => n.type === 'approval');
+  const cancelNode = orderFlow.definition.nodes.find(n => n.id === 'cancel_it');
+
+  assert.deepEqual(orderRefresh.args, { order_id: CANONICAL_TOP });
+  assert.deepEqual(tagOrder.args.order_id, CANONICAL_TOP);
+  assert.deepEqual(tagCustomer.args.customer_id, CANONICAL_NESTED_CUSTOMER);
+  assert.deepEqual(metaCustomer.args.owner_id, {
+    $expr: "coalesce(trigger.payload.customer.admin_graphql_api_id, concat('gid://shopify/Customer/', str(trigger.payload.customer.id)))",
+  });
+  assert.equal(explicitGidTag.args.order_id, 'gid://shopify/Order/820982911946154599');
+  assert.deepEqual(tagUpstream.args.order_id, { $expr: 'steps.lookup_orders.output.firstOrderId' });
+  assert.deepEqual(cancelNode.args.order_id, CANONICAL_TOP);
+  assert.deepEqual(cancelApproval.target, {
+    $expr: "concat('order:', coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id)))",
+  });
+
+  const tsOrder = validateFlowDefinition(orderFlow.definition, { strict: true, toolSchemasByProfile });
+  assert.deepEqual(tsOrder.findings.filter(f => f.severity === 'error'), [], JSON.stringify(tsOrder.findings));
+  const wasmOrder = await wasmValidateFlow(orderFlow.definition);
+  assert.equal(wasmOrder.valid, true, JSON.stringify(wasmOrder.errors));
+  assert.deepEqual(wasmOrder.errors, []);
+
+  // 2. Customer, product, and fulfillment_order triggers all prefer admin_graphql_api_id for refresh_entity and actions.
+  const familyCases = [
+    {
+      name: 'Customer',
+      triggerTask: 'shopify::admin::customer_updated',
+      condField: 'customer.state',
+      condVal: 'ENABLED',
+      actionTask: 'shopify::admin::add_customer_tags',
+      actionFields: [{ config_field_id: 'tags', value: '["vip"]' }],
+      refreshTool: 'shopify_get_customer',
+      idArg: 'customer_id',
+    },
+    {
+      name: 'Product',
+      triggerTask: 'shopify::admin::product_created',
+      condField: 'product.status',
+      condVal: 'ACTIVE',
+      actionTask: 'shopify::admin::add_product_tags',
+      actionFields: [{ config_field_id: 'tags', value: '["featured"]' }],
+      refreshTool: 'shopify_get_product',
+      idArg: 'product_id',
+    },
+    {
+      name: 'FulfillmentOrder',
+      triggerTask: 'shopify::admin::fulfillment_order_updated',
+      condField: 'fulfillmentOrder.status',
+      condVal: 'OPEN',
+      actionTask: 'shopify::admin::hold_fulfillment_order',
+      actionFields: [{ config_field_id: 'reason', value: 'HIGH_RISK_OF_FRAUD' }],
+      refreshTool: 'shopify_get_fulfillment_order',
+      idArg: 'fulfillment_order_id',
+    },
+  ];
+  for (const fc of familyCases) {
+    const imported = importShopifyFlow(
+      {
+        __metadata: { version: 0.1, name: `${fc.name} Canonical GID` },
+        root: {
+          steps: [
+            { step_id: 't1', task_id: fc.triggerTask, task_type: 'TRIGGER', name: `${fc.name} trigger`, config_field_values: [] },
+            {
+              step_id: 'w1',
+              task_id: 'shopify::flow::wait',
+              task_type: 'WAIT',
+              name: 'Wait 1h',
+              config_field_values: [
+                { config_field_id: 'duration', value: '1' },
+                { config_field_id: 'unit', value: 'HOURS' },
+              ],
+            },
+            {
+              step_id: 'c1',
+              task_id: 'shopify::flow::condition',
+              task_type: 'CONDITION',
+              name: 'Check state',
+              config_field_values: [
+                { config_field_id: 'condition', value: JSON.stringify({ field: fc.condField, operator: 'EQUAL_TO', value: fc.condVal }) },
+              ],
+            },
+            { step_id: 'act', task_id: fc.actionTask, task_type: 'ACTION', name: 'Run action', config_field_values: fc.actionFields },
+          ],
+          links: [
+            { from_step_id: 't1', from_port_id: 'output', to_step_id: 'w1', to_port_id: 'input' },
+            { from_step_id: 'w1', from_port_id: 'output', to_step_id: 'c1', to_port_id: 'input' },
+            { from_step_id: 'c1', from_port_id: 'then', to_step_id: 'act', to_port_id: 'input' },
+          ],
+        },
+      },
+      { toolDescriptors: fullDescriptors },
+    );
+    assert.equal(imported.ok, true, `${fc.name}: ${JSON.stringify(imported.report.validation.findings)}`);
+    assert.equal(JSON.stringify(imported.definition).includes('string('), false, fc.name);
+    const refresh = imported.definition.nodes.find(n => n.type === 'refresh_entity');
+    const act = imported.definition.nodes.find(n => n.id === 'act');
+    assert.equal(refresh.tool, fc.refreshTool, fc.name);
+    assert.deepEqual(refresh.args, { [fc.idArg]: CANONICAL_TOP }, fc.name);
+    assert.deepEqual(act.args[fc.idArg], CANONICAL_TOP, fc.name);
+
+    const ts = validateFlowDefinition(imported.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], `${fc.name}: ${JSON.stringify(ts.findings)}`);
+    const wasm = await wasmValidateFlow(imported.definition);
+    assert.equal(wasm.valid, true, `${fc.name}: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], fc.name);
+  }
+});
+
+test('P0-6: dry-run preserves two distinct >53-bit order IDs losslessly via admin_graphql_api_id and falls back to str(id) when absent', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  const gid1 = 'gid://shopify/Order/820982911946154501';
+  const gid2 = 'gid://shopify/Order/820982911946154502';
+  const custGid1 = 'gid://shopify/Customer/820982911946154601';
+  const custGid2 = 'gid://shopify/Customer/820982911946154602';
+
+  // Parse raw JSON with >53-bit numeric IDs to prove IEEE 754 collides .id while admin_graphql_api_id stays lossless.
+  const rawOrder1 = JSON.parse(
+    `{"id":820982911946154501,"admin_graphql_api_id":"${gid1}","name":"#501","currency":"USD","total_price":"199.00","fulfillment_status":null,"tags":"stale","note":"stale","customer":{"id":820982911946154601,"admin_graphql_api_id":"${custGid1}","email":"a@example.com"}}`,
+  );
+  const rawOrder2 = JSON.parse(
+    `{"id":820982911946154502,"admin_graphql_api_id":"${gid2}","name":"#502","currency":"USD","total_price":"299.00","fulfillment_status":null,"tags":"stale","note":"stale","customer":{"id":820982911946154602,"admin_graphql_api_id":"${custGid2}","email":"b@example.com"}}`,
+  );
+  assert.equal(rawOrder1.id, rawOrder2.id, 'IEEE 754 collides >53-bit numeric JSON IDs');
+  assert.equal(rawOrder1.customer.id, rawOrder2.customer.id, 'IEEE 754 collides >53-bit nested customer numeric IDs');
+
+  // A. Fixture 02 (post-wait refresh_entity + shopify_set_metafield): TS + WASM valid, distinct lossless GIDs in dry-run.
+  const f02 = importShopifyFlow(loadFixture('02-wait-48h-unfulfilled-alert.flow'), { toolDescriptors: allWithCompanions });
+  assert.equal(f02.ok, true, JSON.stringify(f02.report.validation.findings));
+  assert.deepEqual(
+    validateFlowDefinition(f02.definition, { strict: true, toolSchemasByProfile }).findings.filter(f => f.severity === 'error'),
+    [],
+  );
+  assert.equal((await wasmValidateFlow(f02.definition)).valid, true);
+
+  const f02Refresh = f02.definition.nodes.find(n => n.type === 'refresh_entity');
+  const f02Meta = f02.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === 'shopify_set_metafield');
+  const seenRefreshIds = [];
+  const runF02 = async payload => {
+    const sim = await simulateFlowDryRun(f02.definition, {
+      strictKernelExpr: true,
+      triggerPayload: { ...EVENT_META, payload },
+      onReadOnlyTool: async (node, resolvedArgs) => {
+        if (node.id === f02Refresh.id) {
+          seenRefreshIds.push(resolvedArgs.order_id);
+          return {
+            order_id: resolvedArgs.order_id,
+            name: payload.name,
+            fulfillment_status: 'unfulfilled',
+            total_price: payload.total_price,
+            tags: ['sla'],
+            note: 'delayed',
+          };
+        }
+        return { ok: true };
+      },
+    });
+    assert.equal(sim.ok, true, sim.error);
+    return sim.steps.find(step => step.nodeId === f02Meta.id);
+  };
+
+  const f02MetaStep1 = await runF02(rawOrder1);
+  const f02MetaStep2 = await runF02(rawOrder2);
+  assert.deepEqual(seenRefreshIds, [gid1, gid2]);
+  assert.equal(f02MetaStep1.output.args.owner_id, gid1);
+  assert.equal(f02MetaStep2.output.args.owner_id, gid2);
+  assert.notEqual(f02MetaStep1.output.args.owner_id, f02MetaStep2.output.args.owner_id);
+
+  // Absent admin_graphql_api_id: string >53-bit id and numeric safe id both coerce cleanly via str(...).
+  seenRefreshIds.length = 0;
+  const stringIdMetaStep1 = await runF02({
+    id: '820982911946154501',
+    name: '#501',
+    total_price: '199.00',
+    fulfillment_status: null,
+  });
+  const stringIdMetaStep2 = await runF02({
+    id: '820982911946154502',
+    name: '#502',
+    total_price: '299.00',
+    fulfillment_status: null,
+  });
+  const numericIdMetaStep = await runF02({
+    id: 7001,
+    name: '#7001',
+    total_price: '99.00',
+    fulfillment_status: null,
+  });
+  assert.deepEqual(seenRefreshIds, ['820982911946154501', '820982911946154502', '7001']);
+  assert.equal(stringIdMetaStep1.output.args.owner_id, gid1);
+  assert.equal(stringIdMetaStep2.output.args.owner_id, gid2);
+  assert.equal(numericIdMetaStep.output.args.owner_id, 'gid://shopify/Order/7001');
+
+  // B. Fixture 07 (create_draft_order nested customer_id + capture_payment + add_order_line_item + archive_order):
+  // dry-runs cleanly with both >53-bit orders and distinct nested customer GIDs + distinct fallback idempotency keys.
+  const f07 = importShopifyFlow(loadFixture('07-draft-order-and-core-admin-actions.flow'), { toolDescriptors: allWithCompanions });
+  assert.equal(f07.ok, true, JSON.stringify(f07.report.validation.findings));
+  assert.deepEqual(
+    validateFlowDefinition(f07.definition, { strict: true, toolSchemasByProfile }).findings.filter(f => f.severity === 'error'),
+    [],
+  );
+  assert.equal((await wasmValidateFlow(f07.definition)).valid, true);
+
+  const byTool07 = tool => f07.definition.nodes.find(n => n.type === 'connect_tool' && n.tool === tool);
+  const draftNode = byTool07('shopify_create_draft_order');
+  const captureNode = byTool07('shopify_capture_payment');
+  const addLineNode = byTool07('shopify_add_order_line_item');
+  const archiveNode = byTool07('shopify_archive_order');
+
+  const sim07Order1 = await simulateFlowDryRun(f07.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { receivedAt: EVENT_META.receivedAt, payload: rawOrder1 },
+  });
+  const sim07Order2 = await simulateFlowDryRun(f07.definition, {
+    strictKernelExpr: true,
+    triggerPayload: { receivedAt: EVENT_META.receivedAt, payload: rawOrder2 },
+  });
+  assert.equal(sim07Order1.ok, true, sim07Order1.error);
+  assert.equal(sim07Order2.ok, true, sim07Order2.error);
+
+  const stepArgs = (sim, nodeId) => sim.steps.find(step => step.nodeId === nodeId)?.output?.args;
+  assert.equal(stepArgs(sim07Order1, draftNode.id).customer_id, custGid1);
+  assert.equal(stepArgs(sim07Order2, draftNode.id).customer_id, custGid2);
+  assert.equal(stepArgs(sim07Order1, captureNode.id).order_id, gid1);
+  assert.equal(stepArgs(sim07Order2, captureNode.id).order_id, gid2);
+  assert.equal(stepArgs(sim07Order1, addLineNode.id).order_id, gid1);
+  assert.equal(stepArgs(sim07Order2, addLineNode.id).order_id, gid2);
+  assert.equal(stepArgs(sim07Order1, archiveNode.id).order_id, gid1);
+  assert.equal(stepArgs(sim07Order2, archiveNode.id).order_id, gid2);
+
+  // Fallback idempotency key (no deliveryId, identical receivedAt) stays distinct across >53-bit orders.
+  const key1 = evaluateKernelExpr(captureNode.idempotencyKey.$expr, {
+    trigger: { receivedAt: EVENT_META.receivedAt, payload: rawOrder1 },
+  });
+  const key2 = evaluateKernelExpr(captureNode.idempotencyKey.$expr, {
+    trigger: { receivedAt: EVENT_META.receivedAt, payload: rawOrder2 },
+  });
+  assert.notEqual(key1, key2);
+  assert.ok(key1.endsWith(`:${gid1}`));
+  assert.ok(key2.endsWith(`:${gid2}`));
 });

@@ -751,7 +751,9 @@ test('nested resources on a trigger keep their root while the trigger own root i
     ),
   );
   const tool = node(result, 'tagit');
-  assert.deepEqual(tool.args.customer_id, { $expr: 'str(trigger.payload.customer.id)' });
+  assert.deepEqual(tool.args.customer_id, {
+    $expr: 'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))',
+  });
   assert.deepEqual(tool.args.tags, [{ $expr: 'str(trigger.payload.customer.id)' }, { $expr: 'str(trigger.payload.name)' }]);
   assert.equal(JSON.stringify(result.definition).includes('"trigger.payload.id"'), false);
   await assertSuccessParity(result);
@@ -763,7 +765,9 @@ test('a flat step id is never read as the resource id', async () => {
     steps: [trigger('orders/create'), { id: 'tag', kind: 'ACTION', action: 'add_order_tags', tags: ['vip'] }],
   });
   assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
-  assert.deepEqual(node(result, 'tag').args.order_id, { $expr: 'str(trigger.payload.id)' });
+  assert.deepEqual(node(result, 'tag').args.order_id, {
+    $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))',
+  });
   const nested = importShopifyFlow(chain(trigger('orders/create'), action('tag', 'add_order_tags', { id: 'gid-1', tags: ['vip'] })));
   assert.equal(node(nested, 'tag').args.order_id, 'gid-1');
 });
@@ -1422,8 +1426,14 @@ test('emitted tools match the curated connector input schemas with zero INVALID_
     ],
   });
   assert.equal(result.ok, true, JSON.stringify(result.report.validation.findings));
-  assert.deepEqual(node(result, 'tags').args, { order_id: { $expr: 'str(trigger.payload.id)' }, tag: 'vip' });
-  assert.deepEqual(node(result, 'tags_tag_2').args, { order_id: { $expr: 'str(trigger.payload.id)' }, tag: 'wholesale' });
+  assert.deepEqual(node(result, 'tags').args, {
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
+    tag: 'vip',
+  });
+  assert.deepEqual(node(result, 'tags_tag_2').args, {
+    order_id: { $expr: 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))' },
+    tag: 'wholesale',
+  });
   assert.deepEqual(Object.keys(node(result, 'row').args).sort(), ['range', 'spreadsheet_id', 'values']);
   assert.deepEqual(Object.keys(node(result, 'mail').args).sort(), ['from', 'subject', 'text', 'to']);
   const live = new Map([['default', descriptorMap(DESCRIPTORS)]]);
@@ -1595,10 +1605,17 @@ test('step level NOT wraps a single leaf condition instead of being overridden b
 
 test('numeric shopify ids are stringified for string typed connect inputs', async () => {
   const result = importShopifyFlow(chain(trigger('orders/create'), action('tags', 'add_order_tags', { tags: ['vip'] })));
-  assert.deepEqual(node(result, 'tags').args.order_id, { $expr: 'str(trigger.payload.id)' });
+  const expectedExpr = 'coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))';
+  assert.deepEqual(node(result, 'tags').args.order_id, { $expr: expectedExpr });
   const sim = await simulateFlowDryRun(result.definition, { strictKernelExpr: true, triggerPayload: { payload: { id: 1001 } } });
   assert.equal(sim.ok, true, sim.error);
-  assert.equal(evaluateKernelExpr('str(trigger.payload.id)', { trigger: { payload: { id: 1001 } } }), '1001');
+  assert.equal(evaluateKernelExpr(expectedExpr, { trigger: { payload: { id: 1001 } } }), '1001');
+  assert.equal(
+    evaluateKernelExpr(expectedExpr, {
+      trigger: { payload: { id: 1001, admin_graphql_api_id: 'gid://shopify/Order/820982911946154501' } },
+    }),
+    'gid://shopify/Order/820982911946154501',
+  );
 });
 
 test('not_equal_to on a missing or unparseable money value fails closed', async () => {
@@ -1826,7 +1843,9 @@ test('cancel_order approval target uses the literal order id', async () => {
     assert.equal(evaluateKernelExpr(expected, {}), 'order:1001');
   }
   const dynamic = importShopifyFlow(chain(trigger('orders/paid'), action('cancel', 'cancel_order', { reason: 'FRAUD' })));
-  assert.deepEqual(node(dynamic, 'cancel_approval').target, { $expr: "concat('order:', str(trigger.payload.id))" });
+  assert.deepEqual(node(dynamic, 'cancel_approval').target, {
+    $expr: "concat('order:', coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id)))",
+  });
 });
 
 test('unknown edge endpoints fail closed instead of promoting downstream steps', () => {
@@ -2806,7 +2825,11 @@ test('draft order creation maps supported top25 fields cleanly and fails closed 
   const supplied = [
     [{ email: 'a@example.com', lineItems: [{ variantId: 'v1', quantity: 2 }] }, 'line_items', [{ variant_id: 'v1', quantity: 2 }]],
     [{ email: 'a@example.com', line_items: [{ title: 'x', quantity: 1 }] }, 'line_items', [{ title: 'x', quantity: 1 }]],
-    [{ email: 'a@example.com', customer: { id: '{{ customer.id }}' } }, 'customer_id', { $expr: 'str(trigger.payload.customer.id)' }],
+    [
+      { email: 'a@example.com', customer: { id: '{{ customer.id }}' } },
+      'customer_id',
+      { $expr: 'coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))' },
+    ],
     [{ email: 'a@example.com', customerId: '12345' }, 'customer_id', '12345'],
     [{ email: 'a@example.com', shippingAddress: { city: 'Austin', countryCode: 'US' } }, 'shipping_address', { city: 'Austin', country_code: 'US' }],
     [{ email: 'a@example.com', appliedDiscount: { value: 10, valueType: 'PERCENTAGE' } }, 'applied_discount', { value: 10, value_type: 'PERCENTAGE' }],
