@@ -759,3 +759,109 @@ async fn standalone_approvals_issue_verify_complete_and_fail_closed_with_configu
         true,
     );
 }
+
+#[tokio::test]
+async fn connect_tools_propagate_simulated_meta_without_mutating_output_or_breaking_replay_json() {
+    let server = MockConnect::start("org_01", "primary", "dev").await;
+    let connect = ConnectClient::new(&server.endpoint.url, &server.endpoint.bearer);
+
+    // 1. Governed tool call with `_meta: { simulated: true, mode: "demo" }` propagates `simulated: true`
+    //    on GovernedResult while leaving schema-pinned `output` untouched.
+    let expected = json!({"order": 42, "refunded": true});
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let ledger = MockLedger::start("org_01", &[], "succeeded").await;
+    let demo_res = execute_governed_tool(&ledger.client, &connect, governed())
+        .await
+        .unwrap();
+    assert!(demo_res.simulated);
+    assert_eq!(demo_res.output, expected);
+    let demo_json = serde_json::to_value(&demo_res).unwrap();
+    assert_eq!(demo_json["simulated"], json!(true));
+    assert_eq!(demo_json["output"], expected);
+
+    // 2. Normal live governed tool call keeps `simulated: false` and omits `"simulated"` on the wire
+    //    for byte-identical Temporal replay compatibility with pre-existing histories.
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected
+    })));
+    let live_ledger = MockLedger::start("org_01", &[], "succeeded").await;
+    let live_res = execute_governed_tool(&live_ledger.client, &connect, governed())
+        .await
+        .unwrap();
+    assert!(!live_res.simulated);
+    assert_eq!(live_res.output, expected);
+    let live_json = serde_json::to_value(&live_res).unwrap();
+    assert!(live_json.get("simulated").is_none());
+
+    // 3. Legacy f7681eb GovernedResult JSON lacking `simulated` deserializes cleanly as `false`.
+    let legacy: GovernedResult = serde_json::from_value(json!({
+        "output": {"order": 42},
+        "action_id": "act_legacy",
+        "receipt_id": "rcpt_legacy"
+    }))
+    .unwrap();
+    assert!(!legacy.simulated);
+    assert_eq!(legacy.output, json!({"order": 42}));
+
+    // 4. Ungoverned Connect tool activity helper propagates `simulated` while preserving `value`.
+    let activities = FlowActivities::new(
+        &WorkerServices::default(),
+        connect,
+        None,
+        ControlPlaneClient::new("http://127.0.0.1:1", "tok").unwrap(),
+    );
+    server.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let demo_tool = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"order": 42}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(flows_kernel::ir::SideEffects::None),
+                flow_slug: Some("demo-flow".into()),
+                run_id: Some("run_1".into()),
+                step_id: Some("step_1".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(demo_tool.simulated);
+    assert_eq!(demo_tool.value, expected);
+
+    server.set_tool_result(None);
+    let live_tool = activities
+        .run_invoke_tool_with_meta(
+            ToolCall {
+                org_id: "org_01".into(),
+                connect_profile_slug: "primary".into(),
+                tool: "echo".into(),
+                schema_hash: MockConnect::pin(),
+                args: json!({"order": 42}),
+                idempotency_key: None,
+                read_only: true,
+                enforce_classification: Some(flows_kernel::ir::SideEffects::None),
+                flow_slug: Some("live-flow".into()),
+                run_id: Some("run_2".into()),
+                step_id: Some("step_2".into()),
+            },
+            ShadowContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!live_tool.simulated);
+    assert_eq!(live_tool.value, json!({"order": 42}));
+}

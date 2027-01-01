@@ -17,7 +17,7 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions},
+    connect::{CallPolicy, ConnectClient, ConnectError, LiveCallOptions, ToolCallOutput},
     control_plane::ControlPlaneClient,
     ledger::{
         ActionDetailResponse, ActionLedgerClient, ActionSnapshot, LedgerError, ReceiptRecord,
@@ -181,11 +181,17 @@ pub struct GovernedCall {
     pub warrant: Warrant,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct GovernedResult {
     pub output: Value,
     pub action_id: String,
     pub receipt_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simulated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,7 +649,13 @@ async fn execute_standalone_governed_tool(
             )
             .await
         {
-            Ok(output) => ("succeeded", Ok(output)),
+            Ok(value) => (
+                "succeeded",
+                Ok(ToolCallOutput {
+                    value,
+                    simulated: true,
+                }),
+            ),
             Err(_) => ("failed", Err(("SHADOW_SINK_ERROR", None))),
         }
     } else {
@@ -673,7 +685,7 @@ async fn execute_standalone_governed_tool(
                     drop(prepared);
                     ("failed", Err((code, None)))
                 }
-                Ok(_) => match prepared.invoke().await {
+                Ok(_) => match prepared.invoke_with_meta().await {
                     Ok(output) => ("succeeded", Ok(output)),
                     Err(error) => ("unknown", Err((error.code(), error.into_detail()))),
                 },
@@ -682,11 +694,24 @@ async fn execute_standalone_governed_tool(
     };
     let receipt_id = standalone_receipt_id(&warrant.org_id, &warrant.action_id, outcome);
     match result {
-        Ok(output) => Ok(GovernedResult {
-            output,
-            action_id: warrant.action_id,
-            receipt_id,
-        }),
+        Ok(output) => {
+            if output.simulated && shadow_sink.is_none() {
+                tracing::warn!(
+                    org_id = %warrant.org_id,
+                    action_id = %warrant.action_id,
+                    receipt_id = %receipt_id,
+                    tool = %call.tool,
+                    simulated = true,
+                    "standalone governed connect tool executed in demo/simulated mode; no external provider mutation occurred"
+                );
+            }
+            Ok(GovernedResult {
+                output: output.value,
+                action_id: warrant.action_id,
+                receipt_id,
+                simulated: output.simulated,
+            })
+        }
         Err((code, detail)) => Err(ApplicationFailure::builder(
             detail.unwrap_or_else(|| code.to_owned()),
         )
@@ -773,7 +798,13 @@ async fn execute_governed_tool_with_shadow(
             )
             .await
         {
-            Ok(output) => ("succeeded", Ok(output)),
+            Ok(value) => (
+                "succeeded",
+                Ok(ToolCallOutput {
+                    value,
+                    simulated: true,
+                }),
+            ),
             Err(_) => ("failed", Err(("SHADOW_SINK_ERROR", None))),
         }
     } else {
@@ -803,7 +834,7 @@ async fn execute_governed_tool_with_shadow(
                     drop(prepared);
                     ("failed", Err((code, None)))
                 }
-                Ok(()) => match prepared.invoke().await {
+                Ok(()) => match prepared.invoke_with_meta().await {
                     Ok(output) => ("succeeded", Ok(output)),
                     Err(error) => ("unknown", Err((error.code(), error.into_detail()))),
                 },
@@ -816,11 +847,24 @@ async fn execute_governed_tool_with_shadow(
         result.as_ref().err().map(|(code, _)| *code),
     );
     match (result, completion.seal(ledger, &[100, 200, 400, 800]).await) {
-        (Ok(output), Ok(sealed)) => Ok(GovernedResult {
-            output,
-            action_id: sealed.action_id,
-            receipt_id: sealed.receipt_id,
-        }),
+        (Ok(output), Ok(sealed)) => {
+            if output.simulated && shadow_sink.is_none() {
+                tracing::warn!(
+                    org_id = %call.org_id,
+                    action_id = %sealed.action_id,
+                    receipt_id = %sealed.receipt_id,
+                    tool = %call.tool,
+                    simulated = true,
+                    "governed connect tool executed in demo/simulated mode; no external provider mutation occurred"
+                );
+            }
+            Ok(GovernedResult {
+                output: output.value,
+                action_id: sealed.action_id,
+                receipt_id: sealed.receipt_id,
+                simulated: output.simulated,
+            })
+        }
         (Err((code, detail)), Ok(sealed)) => Err(ApplicationFailure::builder(
             detail.unwrap_or_else(|| code.to_owned()),
         )
@@ -1300,11 +1344,11 @@ impl FlowActivities {
         })
     }
 
-    async fn run_invoke_tool_with_context(
+    async fn run_invoke_tool_with_meta(
         &self,
         call: ToolCall,
         shadow_ctx: ShadowContext,
-    ) -> Result<Value, ActivityError> {
+    ) -> Result<ToolCallOutput, ActivityError> {
         let _permit = self
             .acquire_connector(
                 &call.org_id,
@@ -1345,7 +1389,11 @@ impl FlowActivities {
                 )
                 .await
                 .map_err(|msg| failure_with_message("SHADOW_SINK_ERROR", msg, false))?;
-            return self.externalize(&call.org_id, output).await;
+            let value = self.externalize(&call.org_id, output).await?;
+            return Ok(ToolCallOutput {
+                value,
+                simulated: true,
+            });
         }
         let policy = CallPolicy {
             require_read_only: self.shadow_sink.is_some()
@@ -1379,12 +1427,54 @@ impl FlowActivities {
                 )
                 .await
         };
-        let output = prepared
+        let tool_output = prepared
             .map_err(connect_error)?
-            .invoke()
+            .invoke_with_meta()
             .await
             .map_err(connect_error)?;
-        self.externalize(&call.org_id, output).await
+        if tool_output.simulated {
+            let flow_slug = call
+                .flow_slug
+                .as_deref()
+                .or(shadow_ctx.flow_slug.as_deref())
+                .unwrap_or("unknown");
+            let run_id = call
+                .run_id
+                .as_deref()
+                .or(shadow_ctx.run_id.as_deref())
+                .unwrap_or("unknown");
+            let step_id = call
+                .step_id
+                .as_deref()
+                .or(shadow_ctx.step_id.as_deref())
+                .unwrap_or(call.tool.as_str());
+            tracing::warn!(
+                org_id = %call.org_id,
+                connect_profile_slug = %call.connect_profile_slug,
+                flow_slug = %flow_slug,
+                run_id = %run_id,
+                step_id = %step_id,
+                tool = %call.tool,
+                read_only = call.read_only,
+                simulated = true,
+                "connect tool activity executed in demo/simulated mode; no external provider mutation occurred"
+            );
+        }
+        let value = self.externalize(&call.org_id, tool_output.value).await?;
+        Ok(ToolCallOutput {
+            value,
+            simulated: tool_output.simulated,
+        })
+    }
+
+    async fn run_invoke_tool_with_context(
+        &self,
+        call: ToolCall,
+        shadow_ctx: ShadowContext,
+    ) -> Result<Value, ActivityError> {
+        self.run_invoke_tool_with_meta(call, shadow_ctx)
+            .await
+            .map(|out| out.value)
     }
 
     #[activity(name = "connect.invoke_tool")]
@@ -2294,6 +2384,7 @@ mod shadow_sink_tests {
         )
         .await
         .unwrap();
+        assert!(gov_res.simulated);
         assert_eq!(gov_res.output["shadow"], true);
         assert_eq!(gov_res.output["simulated"], true);
         assert!(

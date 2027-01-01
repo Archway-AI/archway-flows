@@ -1454,6 +1454,7 @@ fn a_governed_connect_write_on_an_earlier_item_turns_a_later_item_failure_into_a
                 output: json!({"refunded":true}),
                 action_id: "act_item_1".into(),
                 receipt_id: "rcpt_item_1".into(),
+                simulated: false,
             },
             tracked,
         );

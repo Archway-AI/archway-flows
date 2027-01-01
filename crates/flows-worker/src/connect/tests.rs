@@ -201,6 +201,10 @@ impl MockConnect {
     pub fn requests(&self) -> usize {
         self.log.lock().unwrap().requests
     }
+
+    pub fn set_tool_result(&self, result: Option<Value>) {
+        self.log.lock().unwrap().tool_result = result;
+    }
 }
 
 #[tokio::test]
@@ -945,4 +949,172 @@ async fn mcp_tool_error_redacts_raw_secrets_fail_closed() {
             "{label}: {rendered}"
         );
     }
+}
+
+#[test]
+fn extract_tool_output_with_meta_detects_simulated_demo_calls_without_mutating_value() {
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct BufferGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferGuard(self.0.clone())
+        }
+    }
+
+    let run_with_logs = |tool: &str, payload: Value| -> (ToolCallOutput, String) {
+        let buffer = BufferWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let parsed: CallToolResult = serde_json::from_value(payload).unwrap();
+        let out = tracing::subscriber::with_default(subscriber, || {
+            extract_tool_output_with_meta(tool, parsed)
+        })
+        .unwrap();
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (out, logs)
+    };
+
+    // 1. `_meta: { simulated: true, mode: "demo" }` marks `simulated = true` while preserving `value` untouched.
+    let expected = json!({"refundId": "ref_demo_1", "amountCents": 1500});
+    let (demo_structured, demo_logs) = run_with_logs(
+        "shopify.create_refund",
+        json!({
+            "content": [],
+            "structuredContent": expected,
+            "_meta": {"simulated": true, "mode": "demo"}
+        }),
+    );
+    assert!(demo_structured.simulated);
+    assert_eq!(demo_structured.value, expected);
+    assert!(
+        demo_logs.contains(
+            "connect tool executed in demo/simulated mode; no external provider mutation occurred"
+        ),
+        "expected simulated warning log, got: {demo_logs}"
+    );
+    assert!(demo_logs.contains("shopify.create_refund"), "{demo_logs}");
+    assert!(demo_logs.contains("simulated=true"), "{demo_logs}");
+
+    // 2. JSON text content block with `_meta.simulated: true` also sets `simulated = true` and preserves `value`.
+    let (demo_text, text_logs) = run_with_logs(
+        "stripe.issue_refund",
+        json!({
+            "content": [{"type": "text", "text": serde_json::to_string(&expected).unwrap()}],
+            "_meta": {"simulated": true}
+        }),
+    );
+    assert!(demo_text.simulated);
+    assert_eq!(demo_text.value, expected);
+    assert!(text_logs.contains("stripe.issue_refund"), "{text_logs}");
+
+    // 3. `_meta.mode == "demo"` alone also triggers `simulated = true`.
+    let (mode_only, mode_logs) = run_with_logs(
+        "shopify.cancel_order",
+        json!({
+            "content": [],
+            "structuredContent": expected,
+            "_meta": {"mode": "demo"}
+        }),
+    );
+    assert!(mode_only.simulated);
+    assert_eq!(mode_only.value, expected);
+    assert!(mode_logs.contains("shopify.cancel_order"), "{mode_logs}");
+
+    // 4. Normal live CallToolResult without `_meta.simulated` sets `simulated = false` and emits no warning.
+    for (label, payload) in [
+        (
+            "no_meta",
+            json!({
+                "content": [],
+                "structuredContent": expected
+            }),
+        ),
+        (
+            "live_meta",
+            json!({
+                "content": [],
+                "structuredContent": expected,
+                "_meta": {"simulated": false, "mode": "live"}
+            }),
+        ),
+    ] {
+        let (live, live_logs) = run_with_logs("shopify.create_refund", payload);
+        assert!(!live.simulated, "{label}");
+        assert_eq!(live.value, expected, "{label}");
+        assert!(
+            live_logs.is_empty(),
+            "{label}: unexpected warn logs: {live_logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invoke_with_meta_propagates_simulated_flag_over_mcp_wire_without_mutating_value() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // Demo/simulated MCP response over Streamable HTTP JSON-RPC.
+    let expected = json!({"orderId": "ord_42", "status": "refunded"});
+    mock.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected,
+        "_meta": {"simulated": true, "mode": "demo"}
+    })));
+    let demo_out = client
+        .prepare(
+            "org",
+            "primary",
+            "echo",
+            &MockConnect::pin(),
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap()
+        .invoke_with_meta()
+        .await
+        .unwrap();
+    assert!(demo_out.simulated);
+    assert_eq!(demo_out.value, expected);
+
+    // Normal live MCP response without `_meta.simulated`.
+    mock.set_tool_result(Some(json!({
+        "content": [],
+        "structuredContent": expected
+    })));
+    let live_out = client
+        .prepare(
+            "org",
+            "primary",
+            "echo",
+            &MockConnect::pin(),
+            json!({}),
+            None,
+        )
+        .await
+        .unwrap()
+        .invoke_with_meta()
+        .await
+        .unwrap();
+    assert!(!live_out.simulated);
+    assert_eq!(live_out.value, expected);
 }

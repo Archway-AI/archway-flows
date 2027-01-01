@@ -829,6 +829,7 @@ fn a_governed_write_that_commits_then_fails_externalization_keeps_its_completed_
         output: Value::Null,
         action_id: "act_1".into(),
         receipt_id: "rcpt_1".into(),
+        simulated: false,
     };
     let externalization_failed = || surfaced(committed.committed_failure("BYTE_LIMIT_EXCEEDED"));
     for strategy in ["continue", "route"] {

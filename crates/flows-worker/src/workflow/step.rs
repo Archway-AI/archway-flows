@@ -148,6 +148,7 @@ pub(super) struct Step<'a> {
     pub(super) input: Value,
     pub(super) action_id: Option<String>,
     pub(super) receipt_id: Option<String>,
+    pub(super) simulated: bool,
     pub(super) compensations: Compensations,
     pub(super) completed_action_ids: ActionIds,
     pub(super) failure_cause: Option<String>,
@@ -179,6 +180,7 @@ impl<'a> Step<'a> {
             input: Value::Null,
             action_id: None,
             receipt_id: None,
+            simulated: false,
             compensations: Compensations::default(),
             completed_action_ids: ActionIds::default(),
             failure_cause: None,
@@ -214,6 +216,7 @@ impl<'a> Step<'a> {
             self.complete(action_id);
         }
         self.receipt_id = Some(result.receipt_id);
+        self.simulated = result.simulated;
         result.output
     }
 
@@ -360,6 +363,9 @@ impl<'a> Step<'a> {
         if let Some(replay) = &self.run.replay {
             body["replayed"] = Value::Bool(true);
             body["replay_start_node_id"] = json!(replay.start_from_node_id);
+        }
+        if self.simulated {
+            body["simulated"] = Value::Bool(true);
         }
         let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
         if let Some(value) = fields.get_mut("output_json") {

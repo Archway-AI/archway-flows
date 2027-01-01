@@ -68,6 +68,12 @@ pub struct ConnectToolDiscovery {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallOutput {
+    pub value: Value,
+    pub simulated: bool,
+}
+
 #[derive(Debug)]
 pub enum ConnectError {
     ProfileUnconfigured,
@@ -965,9 +971,16 @@ impl Session {
 
 impl PreparedCall {
     pub async fn invoke(self) -> Result<Value, ConnectError> {
+        self.invoke_with_meta().await.map(|out| out.value)
+    }
+
+    pub async fn invoke_with_meta(self) -> Result<ToolCallOutput, ConnectError> {
+        let tool_name = self.params.name.to_string();
         // RunningService::call_tool may send another tools/call for input_required.
         let result = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
-            Ok(Ok(CallToolResponse::Complete(result))) => output(result),
+            Ok(Ok(CallToolResponse::Complete(result))) => {
+                extract_tool_output_with_meta(&tool_name, result)
+            }
             Ok(Err(ServiceError::McpError(err))) => {
                 Err(ConnectError::ToolError(extract_mcp_error(&err)))
             }
@@ -981,19 +994,44 @@ impl PreparedCall {
     }
 }
 
-fn output(result: CallToolResult) -> Result<Value, ConnectError> {
+fn is_simulated_result(result: &CallToolResult) -> bool {
+    let Some(meta) = result.meta.as_ref() else {
+        return false;
+    };
+    if meta.get("simulated").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    meta.get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("demo"))
+}
+
+pub(crate) fn extract_tool_output_with_meta(
+    tool_name: &str,
+    result: CallToolResult,
+) -> Result<ToolCallOutput, ConnectError> {
     if result.is_error == Some(true) {
         return Err(ConnectError::ToolError(extract_call_tool_error(&result)));
     }
-    if let Some(value) = result.structured_content {
-        return Ok(value);
+    let simulated = is_simulated_result(&result);
+    let value = if let Some(value) = result.structured_content {
+        value
+    } else {
+        let text = result
+            .content
+            .iter()
+            .find_map(|block| block.as_text())
+            .ok_or(ConnectError::ToolError(None))?;
+        serde_json::from_str(&text.text).unwrap_or_else(|_| Value::String(text.text.clone()))
+    };
+    if simulated {
+        tracing::warn!(
+            tool = %tool_name,
+            simulated = true,
+            "connect tool executed in demo/simulated mode; no external provider mutation occurred"
+        );
     }
-    let text = result
-        .content
-        .iter()
-        .find_map(|block| block.as_text())
-        .ok_or(ConnectError::ToolError(None))?;
-    Ok(serde_json::from_str(&text.text).unwrap_or_else(|_| Value::String(text.text.clone())))
+    Ok(ToolCallOutput { value, simulated })
 }
 
 fn is_bidi_or_control(c: char) -> bool {
