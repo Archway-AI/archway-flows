@@ -54,7 +54,7 @@ test('first-party registry pins match Rust tool digests, including agent and app
 
 const routes: Record<string, string[]> = {
   'commerce-high-value-order-hold': [
-    'order_created', 'commerce_get_order', 'approval', 'commerce_hold_fulfillment', 'slack_post_message',
+    'order_created', 'commerce_get_order', 'slack_post_message', 'approval', 'commerce_hold_fulfillment',
   ],
   'commerce-inventory-low-restock': ['inventory_low', 'commerce_get_locations', 'branch', 'POST'],
   'commerce-vip-tier-tag': ['order_paid', 'switch', 'commerce_add_order_tag'],
@@ -75,10 +75,10 @@ const routes: Record<string, string[]> = {
     'moderation_flagged_day_3', 'reviews_get_review', 'branch', 'approval', 'reviews_hide_review',
   ],
   'campaigns-deliverability-circuit-breaker': [
-    'deliverability_alert', 'campaigns_get_campaign', 'branch', 'approval', 'campaigns_pause_campaign', 'slack_post_message',
+    'deliverability_alert', 'campaigns_get_campaign', 'branch', 'slack_post_message', 'approval', 'campaigns_pause_campaign',
   ],
   'convert-guardrail-auto-pause': [
-    'guardrail_breached', 'convert_get_experiment', 'branch', 'approval', 'convert_pause_experiment', 'slack_post_message',
+    'guardrail_breached', 'convert_get_experiment', 'branch', 'slack_post_message', 'approval', 'convert_pause_experiment',
   ],
   'helpdesk-vip-ai-triage': [
     'ticket_created', 'helpdesk_get_customer_history', 'agent', 'helpdesk_add_internal_note',

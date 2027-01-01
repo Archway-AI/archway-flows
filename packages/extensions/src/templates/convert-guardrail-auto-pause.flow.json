@@ -95,12 +95,12 @@
       "id": "notify_paused",
       "type": "connect_tool",
       "tool": "slack_post_message",
-      "schemaHash": "sha256:19b69eb8f2dcacbbb2c514640c9404dfd5934d14c1bb8a0ccd962b24f41fe213",
-      "sideEffects": "idempotent",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
       "args": {
         "channel": "#ops-experiments",
         "text": {
-          "$expr": "concat('Paused experiment ', steps.get_experiment.output.experiment_id, ' after guardrail breach approval.')"
+          "$expr": "concat('Guardrail breach on experiment ', steps.get_experiment.output.experiment_id, ' is awaiting pause approval.')"
         }
       },
       "idempotencyKey": {
@@ -140,6 +140,11 @@
     {
       "from": "still_running",
       "port": "true",
+      "to": "notify_paused"
+    },
+    {
+      "from": "notify_paused",
+      "port": "out",
       "to": "approve_pause"
     },
     {
@@ -156,11 +161,6 @@
       "from": "approve_pause",
       "port": "expired",
       "to": "notify_declined"
-    },
-    {
-      "from": "pause_experiment",
-      "port": "out",
-      "to": "notify_paused"
     }
   ],
   "pinData": {

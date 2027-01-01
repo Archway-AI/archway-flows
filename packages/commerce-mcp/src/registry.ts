@@ -16,6 +16,7 @@ import { executeDemoToolFixture } from './demo-fixtures.js';
 import {
   CommerceMcpError,
   type CommerceMcpConfig,
+  type CommerceMcpMode,
   type ProviderName,
   type RegisteredTool,
 } from './types.js';
@@ -38,62 +39,66 @@ const BUILTIN_PROVIDERS: readonly Exclude<ProviderName, 'openapi'>[] = [
 const BUILTIN_SET = new Set<string>(BUILTIN_PROVIDERS);
 
 export interface CommerceToolRegistry {
+  readonly mode: CommerceMcpMode;
   readonly tools: ReadonlyMap<string, RegisteredTool>;
   readonly configuredProviders: readonly ProviderName[];
   listSorted(): readonly RegisteredTool[];
 }
 
 export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceToolRegistry {
+  const mode: CommerceMcpMode = config.mode ?? (config.demoMode ? 'demo' : 'live');
   const configuredProviders: ProviderName[] = [];
   const handlers: Record<string, ToolHandler> = {};
 
-  if (config.providers.shopify) {
-    configuredProviders.push('shopify');
-    Object.assign(handlers, createShopifyHandlers(config.providers.shopify));
-  }
-  if (config.providers.slack) {
-    configuredProviders.push('slack');
-    Object.assign(handlers, createSlackHandlers(config.providers.slack));
-  }
-  if (config.providers.stripe) {
-    configuredProviders.push('stripe');
-    Object.assign(handlers, createStripeHandlers(config.providers.stripe));
-  }
-  if (config.providers.klaviyo) {
-    configuredProviders.push('klaviyo');
-    Object.assign(handlers, createKlaviyoHandlers(config.providers.klaviyo));
-  }
-  if (config.providers.gorgias) {
-    configuredProviders.push('gorgias');
-    Object.assign(handlers, createGorgiasHandlers(config.providers.gorgias));
-  }
-  if (config.providers.zendesk) {
-    configuredProviders.push('zendesk');
-    Object.assign(handlers, createZendeskHandlers(config.providers.zendesk));
-  }
-  if (config.providers.resend) {
-    configuredProviders.push('resend');
-    Object.assign(handlers, createResendHandlers(config.providers.resend));
-  }
-  if (config.providers.hubspot) {
-    configuredProviders.push('hubspot');
-    Object.assign(handlers, createHubSpotHandlers(config.providers.hubspot));
-  }
-  if (config.providers.google_sheets) {
-    configuredProviders.push('google_sheets');
-    Object.assign(handlers, createGoogleSheetsHandlers(config.providers.google_sheets));
-  }
-  if (config.providers.shipstation) {
-    configuredProviders.push('shipstation');
-    Object.assign(handlers, createShipStationHandlers(config.providers.shipstation));
-  }
-  if (config.providers.recharge) {
-    configuredProviders.push('recharge');
-    Object.assign(handlers, createRechargeHandlers(config.providers.recharge));
-  }
-  if (config.providers.loop_returns) {
-    configuredProviders.push('loop_returns');
-    Object.assign(handlers, createLoopReturnsHandlers(config.providers.loop_returns));
+  if (mode === 'live') {
+    if (config.providers.shopify) {
+      configuredProviders.push('shopify');
+      Object.assign(handlers, createShopifyHandlers(config.providers.shopify));
+    }
+    if (config.providers.slack) {
+      configuredProviders.push('slack');
+      Object.assign(handlers, createSlackHandlers(config.providers.slack));
+    }
+    if (config.providers.stripe) {
+      configuredProviders.push('stripe');
+      Object.assign(handlers, createStripeHandlers(config.providers.stripe));
+    }
+    if (config.providers.klaviyo) {
+      configuredProviders.push('klaviyo');
+      Object.assign(handlers, createKlaviyoHandlers(config.providers.klaviyo));
+    }
+    if (config.providers.gorgias) {
+      configuredProviders.push('gorgias');
+      Object.assign(handlers, createGorgiasHandlers(config.providers.gorgias));
+    }
+    if (config.providers.zendesk) {
+      configuredProviders.push('zendesk');
+      Object.assign(handlers, createZendeskHandlers(config.providers.zendesk));
+    }
+    if (config.providers.resend) {
+      configuredProviders.push('resend');
+      Object.assign(handlers, createResendHandlers(config.providers.resend));
+    }
+    if (config.providers.hubspot) {
+      configuredProviders.push('hubspot');
+      Object.assign(handlers, createHubSpotHandlers(config.providers.hubspot));
+    }
+    if (config.providers.google_sheets) {
+      configuredProviders.push('google_sheets');
+      Object.assign(handlers, createGoogleSheetsHandlers(config.providers.google_sheets));
+    }
+    if (config.providers.shipstation) {
+      configuredProviders.push('shipstation');
+      Object.assign(handlers, createShipStationHandlers(config.providers.shipstation));
+    }
+    if (config.providers.recharge) {
+      configuredProviders.push('recharge');
+      Object.assign(handlers, createRechargeHandlers(config.providers.recharge));
+    }
+    if (config.providers.loop_returns) {
+      configuredProviders.push('loop_returns');
+      Object.assign(handlers, createLoopReturnsHandlers(config.providers.loop_returns));
+    }
   }
 
   const tools = new Map<string, RegisteredTool>();
@@ -117,24 +122,29 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
         provider,
         schemaHash: tool.schemaHash,
         async execute(args, ctx) {
+          if (mode === 'demo') {
+            const fixture = executeDemoToolFixture(tool.name, args);
+            if (fixture) return fixture;
+            throw new CommerceMcpError(
+              'PROVIDER_UNCONFIGURED',
+              `Demo fixture is not available for tool "${tool.name}"`,
+              { provider, status: 503 },
+            );
+          }
           if (liveHandler) {
             return liveHandler(args, ctx);
           }
-          if (config.demoMode) {
-            const fixture = executeDemoToolFixture(tool.name, args);
-            if (fixture) return fixture;
-          }
           throw new CommerceMcpError(
-            'PROVIDER_NOT_CONFIGURED',
+            'PROVIDER_UNCONFIGURED',
             `Provider "${provider}" is not configured for tool "${tool.name}"`,
-            { provider },
+            { provider, status: 503 },
           );
         },
       });
     }
   }
 
-  if (config.openApiPacks.length > 0) {
+  if (mode === 'live' && config.openApiPacks.length > 0) {
     configuredProviders.push('openapi');
   }
   for (const pack of config.openApiPacks) {
@@ -143,7 +153,20 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
       if (tools.has(openApiTool.descriptor.name)) {
         throw new Error(`Duplicate MCP tool name from OpenAPI pack "${pack.slug}": ${openApiTool.descriptor.name}`);
       }
-      tools.set(openApiTool.descriptor.name, openApiTool);
+      if (mode === 'demo') {
+        tools.set(openApiTool.descriptor.name, {
+          ...openApiTool,
+          async execute() {
+            throw new CommerceMcpError(
+              'PROVIDER_UNCONFIGURED',
+              `OpenAPI tool "${openApiTool.descriptor.name}" is disabled in pure demo mode`,
+              { provider: 'openapi', status: 503 },
+            );
+          },
+        });
+      } else {
+        tools.set(openApiTool.descriptor.name, openApiTool);
+      }
     }
   }
 
@@ -152,6 +175,7 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
   );
 
   return {
+    mode,
     tools,
     configuredProviders,
     listSorted: () => sorted,

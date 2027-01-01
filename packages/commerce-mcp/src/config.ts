@@ -3,6 +3,7 @@ import { isObject, OPENAPI_PACK_SCHEMA, type OpenApiConnectorPack } from '@archw
 import { loadSidecarCredentials } from './credentials-store.js';
 import type {
   CommerceMcpConfig,
+  CommerceMcpMode,
   CredentialBrokerEntry,
   OpenApiPackAuthConfig,
   ProviderConfigs,
@@ -47,6 +48,24 @@ function parsePositiveInt(value: string | undefined, fallback: number, name: str
     throw new Error(`${name} must be between 1 and ${max}`);
   }
   return parsed;
+}
+
+function parseNonNegativeInt(value: string | undefined, fallback: number, name: string, max: number): number {
+  const raw = nonEmpty(value);
+  if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer`);
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > max) {
+    throw new Error(`${name} must be between 0 and ${max}`);
+  }
+  return parsed;
+}
+
+function parseExplicitMode(value: string | undefined): CommerceMcpMode | undefined {
+  const raw = nonEmpty(value)?.toLowerCase();
+  if (!raw) return undefined;
+  if (raw === 'demo' || raw === 'live') return raw;
+  throw new Error('COMMERCE_MCP_MODE must be "demo" or "live"');
 }
 
 function normalizeHostList(raw: unknown): string[] {
@@ -218,7 +237,8 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
   const host = nonEmpty(resolvedEnv.HOST) ?? DEFAULT_HOST;
   const port = parsePort(resolvedEnv.PORT, DEFAULT_PORT);
   const timeoutMs = parsePositiveInt(resolvedEnv.COMMERCE_MCP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 'COMMERCE_MCP_TIMEOUT_MS', 120_000);
-  const demoMode = parseBoolFlag(resolvedEnv.COMMERCE_MCP_DEMO_MODE);
+  const explicitMode = parseExplicitMode(resolvedEnv.COMMERCE_MCP_MODE);
+  const legacyDemoFlag = parseBoolFlag(resolvedEnv.COMMERCE_MCP_DEMO_MODE);
 
   const shopDomain = nonEmpty(env.SHOPIFY_SHOP_DOMAIN)
     ?? nonEmpty(env.SHOPIFY_STORE_DOMAIN)
@@ -229,12 +249,16 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ?? nonEmpty(resolvedEnv.SHOPIFY_ACCESS_TOKEN)
     ?? nonEmpty(resolvedEnv.SHOPIFY_ADMIN_ACCESS_TOKEN);
   const shopBaseUrl = nonEmpty(resolvedEnv.SHOPIFY_API_BASE_URL);
+  const shopJobPollDelayMs = nonEmpty(resolvedEnv.SHOPIFY_JOB_POLL_DELAY_MS) !== undefined
+    ? parseNonNegativeInt(resolvedEnv.SHOPIFY_JOB_POLL_DELAY_MS, 250, 'SHOPIFY_JOB_POLL_DELAY_MS', 5_000)
+    : undefined;
   const shopify = (shopDomain || shopBaseUrl) && shopToken
     ? {
         shopDomain: shopDomain ?? new URL(shopBaseUrl!).hostname,
         accessToken: shopToken,
         apiVersion: nonEmpty(resolvedEnv.SHOPIFY_API_VERSION) ?? DEFAULT_SHOPIFY_API_VERSION,
         ...(shopBaseUrl ? { baseUrl: shopBaseUrl.replace(/\/+$/, '') } : {}),
+        ...(shopJobPollDelayMs !== undefined ? { jobPollDelayMs: shopJobPollDelayMs } : {}),
       }
     : undefined;
 
@@ -360,10 +384,15 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ? openApiPacksRaw.split(',').map(p => p.trim()).filter(Boolean).map(loadOpenApiPackFile)
     : [];
 
+  const hasAnyLiveProvider = Object.keys(providers).length > 0 || openApiPacks.length > 0;
+  const mode: CommerceMcpMode = explicitMode ?? (legacyDemoFlag && !hasAnyLiveProvider ? 'demo' : 'live');
+  const demoMode = mode === 'demo';
+
   return {
     host,
     port,
     bearerToken,
+    mode,
     demoMode,
     timeoutMs,
     maxResponseBytes: DEFAULT_MAX_RESPONSE_BYTES,

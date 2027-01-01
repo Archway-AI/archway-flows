@@ -15,14 +15,25 @@ function strArrayArg(args: Record<string, unknown>, key: string): string[] {
 export function executeDemoToolFixture(toolName: string, args: Record<string, unknown>): Record<string, unknown> | undefined {
   switch (toolName) {
     case 'shopify_get_order': {
-      const orderId = strArg(args, 'order_id', '5678904821');
+      const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
+      const suffix = orderId.slice(-4) || '4821';
       return {
         order_id: orderId,
-        order_number: `#${orderId.slice(-4)}`,
+        order_number: `#${suffix}`,
         total_cents: 78500,
+        total_price: '785.00',
         currency: 'USD',
         fulfillment_status: 'unfulfilled',
+        display_fulfillment_status: 'UNFULFILLED',
+        financial_status: 'paid',
+        tags: ['vip', 'demo'],
+        note: null,
+        email: 'demo-buyer@example.com',
         customer_email: 'demo-buyer@example.com',
+        customer_id: '88001234',
+        fulfillment_orders: [
+          { id: `9900${suffix}`, status: 'open' },
+        ],
       };
     }
     case 'shopify_list_orders':
@@ -44,8 +55,15 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
     }
     case 'shopify_release_fulfillment_order_hold':
       return { fulfillment_order_id: strArg(args, 'fulfillment_order_id', '99004821'), released: true };
-    case 'shopify_cancel_order':
-      return { order_id: strArg(args, 'order_id', '5678904821'), cancelled: true, status: 'cancelled' };
+    case 'shopify_cancel_order': {
+      const orderId = strArg(args, 'order_id', '5678904821');
+      return {
+        order_id: orderId,
+        cancelled: true,
+        status: 'cancelled',
+        job_id: `gid://shopify/Job/demo_${stableHex(orderId)}`,
+      };
+    }
     case 'shopify_create_draft_order': {
       const suffix = stableHex(strArg(args, 'email', 'demo@example.com'));
       return {
@@ -58,14 +76,18 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
     case 'shopify_send_order_invoice':
       return { order_id: strArg(args, 'order_id', '5678904821'), sent: true };
     case 'shopify_get_customer': {
-      const cid = strArg(args, 'customer_id', '88001234');
+      const cid = strArg(args, 'customer_id', '88001234').replace(/^gid:\/\/shopify\/Customer\//, '');
       return {
         customer_id: cid,
         email: 'vip-demo@example.com',
         first_name: 'Maya',
         last_name: 'Chen',
+        state: 'enabled',
+        tags: ['vip', 'repeat'],
         orders_count: 5,
-        tags: 'vip, repeat',
+        total_spent: '1450.00',
+        currency: 'USD',
+        email_marketing_consent: 'subscribed',
       };
     }
     case 'shopify_add_customer_tags':

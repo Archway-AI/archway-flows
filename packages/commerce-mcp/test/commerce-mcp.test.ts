@@ -91,9 +91,11 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
 
   const healthRes = await fetch(`${started.url}/healthz`);
   assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-archway-commerce-mode'), 'live');
   const health = (await healthRes.json()) as Record<string, unknown>;
   assert.equal(health.ok, true);
   assert.equal(health.service, 'archway-commerce-mcp');
+  assert.equal(health.mode, 'live');
   assert.equal(health.demoMode, false);
   assert.deepEqual(health.configuredProviders, []);
   assert.equal(health.toolCount, 52);
@@ -137,6 +139,10 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
     assert.equal((tool._meta as Record<string, unknown>).digest, expected.schemaHash);
   }
 
+  const slackTool = tools.find(tool => tool.name === 'slack_post_message');
+  assert.ok(slackTool);
+  assert.equal((slackTool.annotations as Record<string, unknown>).idempotentHint, false);
+
   const unconfiguredCall = await mcpRpc(started.url, token, {
     jsonrpc: '2.0',
     id: 3,
@@ -144,9 +150,12 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
     params: { name: 'shopify_get_order', arguments: { order_id: '12345' } },
   });
   assert.equal(unconfiguredCall.status, 200);
+  assert.equal(unconfiguredCall.headers.get('x-archway-commerce-mode'), 'live');
   assert.equal(unconfiguredCall.json.result.isError, true);
-  const errPayload = JSON.parse(unconfiguredCall.json.result.content[0].text) as { code: string };
-  assert.equal(errPayload.code, 'PROVIDER_NOT_CONFIGURED');
+  const errPayload = JSON.parse(unconfiguredCall.json.result.content[0].text) as { code: string; status: number; provider: string };
+  assert.equal(errPayload.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(errPayload.status, 503);
+  assert.equal(errPayload.provider, 'shopify');
 
   const badArgsCall = await mcpRpc(started.url, token, {
     jsonrpc: '2.0',
@@ -179,8 +188,18 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
               id: 'gid://shopify/Order/5001',
               name: '#5001',
               email: 'buyer@example.com',
-              displayFulfillmentStatus: 'UNFULFILLED',
+              note: 'VIP handling',
+              tags: ['vip', 'rush'],
+              displayFulfillmentStatus: 'PARTIALLY_FULFILLED',
+              displayFinancialStatus: 'PAID',
               currentTotalPriceSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+              customer: { id: 'gid://shopify/Customer/801' },
+              fulfillmentOrders: {
+                nodes: [
+                  { id: 'gid://shopify/FulfillmentOrder/6001', status: 'OPEN' },
+                  { id: 'gid://shopify/FulfillmentOrder/6002', status: 'SCHEDULED' },
+                ],
+              },
             },
           },
         },
@@ -275,8 +294,11 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
               email: 'vip@example.com',
               firstName: 'Maya',
               lastName: 'Chen',
+              state: 'ENABLED',
               numberOfOrders: '4',
               tags: ['vip', 'wholesale'],
+              amountSpent: { amount: '1450.00', currencyCode: 'USD' },
+              emailMarketingConsent: { marketingState: 'SUBSCRIBED' },
             },
           },
         },
@@ -346,6 +368,7 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     ['shopify_graphql_request', { query: '{ shop { name } }' }],
   ];
 
+  const outputs = new Map<string, Record<string, unknown>>();
   for (const [name, args] of calls) {
     const res = await mcpRpc(started.url, token, {
       jsonrpc: '2.0',
@@ -358,7 +381,45 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     const out = res.json.result.structuredContent;
     const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
     assert.equal(matchesJsonSchema(out, schema), true, `${name} outputSchema mismatch: ${JSON.stringify(out)}`);
+    outputs.set(name, out);
   }
+  assert.deepEqual(outputs.get('shopify_get_order'), {
+    order_id: '5001',
+    order_number: '#5001',
+    total_cents: 19995,
+    total_price: '199.95',
+    currency: 'USD',
+    fulfillment_status: 'partial',
+    display_fulfillment_status: 'PARTIALLY_FULFILLED',
+    financial_status: 'paid',
+    tags: ['vip', 'rush'],
+    note: 'VIP handling',
+    email: 'buyer@example.com',
+    customer_email: 'buyer@example.com',
+    customer_id: '801',
+    fulfillment_orders: [
+      { id: '6001', status: 'open' },
+      { id: '6002', status: 'scheduled' },
+    ],
+  });
+  assert.deepEqual(outputs.get('shopify_get_customer'), {
+    customer_id: '801',
+    email: 'vip@example.com',
+    first_name: 'Maya',
+    last_name: 'Chen',
+    state: 'enabled',
+    tags: ['vip', 'wholesale'],
+    orders_count: 4,
+    total_spent: '1450.00',
+    currency: 'USD',
+    email_marketing_consent: 'subscribed',
+  });
+  assert.deepEqual(outputs.get('shopify_cancel_order'), {
+    order_id: '5001',
+    cancelled: true,
+    status: 'cancelled',
+    job_id: 'gid://shopify/Job/1',
+  });
   assert.equal(shopifyStub.requests.length, 18);
 });
 
@@ -640,7 +701,7 @@ test('OpenAPI pack runtime loads packs, exposes pinned tools, executes real HTTP
   assert.equal(missingKey.status, 404);
 });
 
-test('explicit COMMERCE_MCP_DEMO_MODE=1 returns outputSchema-valid fixtures for unconfigured providers', async (t) => {
+test('pure demo mode (COMMERCE_MCP_DEMO_MODE=1 with no live credentials) returns outputSchema-valid fixtures with simulated _meta and demo header', async (t) => {
   const token = 'demo-mode-bearer-token-0123456789';
   const cfg = loadCommerceMcpConfigFromEnv({
     HOST: '127.0.0.1',
@@ -648,13 +709,22 @@ test('explicit COMMERCE_MCP_DEMO_MODE=1 returns outputSchema-valid fixtures for 
     COMMERCE_MCP_TOKEN: token,
     COMMERCE_MCP_DEMO_MODE: '1',
   });
+  assert.equal(cfg.mode, 'demo');
+  assert.equal(cfg.demoMode, true);
   const started = await startCommerceMcpServer(cfg);
   t.after(() => started.close());
+
+  const healthRes = await fetch(`${started.url}/healthz`);
+  assert.equal(healthRes.headers.get('x-archway-commerce-mode'), 'demo');
+  const health = (await healthRes.json()) as Record<string, unknown>;
+  assert.equal(health.mode, 'demo');
+  assert.equal(health.demoMode, true);
 
   const demoCalls: Array<[string, Record<string, unknown>]> = [
     ['shopify_get_order', { order_id: '5678904821' }],
     ['shopify_add_order_tag', { order_id: '5678904821', tag: 'vip' }],
     ['shopify_hold_fulfillment_order', { fulfillment_order_id: '99004821', reason: 'OTHER' }],
+    ['shopify_cancel_order', { order_id: '5678904821' }],
     ['shopify_get_customer', { customer_id: '88001234' }],
     ['shopify_get_product', { product_id: '77001001' }],
     ['slack_post_message', { channel: '#ops', text: 'Demo alert' }],
@@ -673,11 +743,304 @@ test('explicit COMMERCE_MCP_DEMO_MODE=1 returns outputSchema-valid fixtures for 
       params: { name, arguments: args },
     });
     assert.equal(res.status, 200, name);
+    assert.equal(res.headers.get('x-archway-commerce-mode'), 'demo', name);
     assert.equal(res.json.result.isError, false, name);
+    assert.deepEqual(res.json.result._meta, { simulated: true, mode: 'demo' }, name);
     const out = res.json.result.structuredContent;
     const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
     assert.equal(matchesJsonSchema(out, schema), true, `${name} demo output invalid: ${JSON.stringify(out)}`);
   }
+});
+
+test('strict demo vs live mode separation: live Shopify credentials with inherited COMMERCE_MCP_DEMO_MODE=1 fail closed for unconfigured Slack', async (t) => {
+  const shopifyStub = await startStubHttpServer(() => ({
+    body: {
+      data: {
+        order: {
+          id: 'gid://shopify/Order/5001',
+          name: '#5001',
+          email: 'live@shop.test',
+          note: null,
+          tags: ['live'],
+          displayFulfillmentStatus: 'UNFULFILLED',
+          displayFinancialStatus: 'PAID',
+          currentTotalPriceSet: { shopMoney: { amount: '785.00', currencyCode: 'USD' } },
+          customer: { id: 'gid://shopify/Customer/501' },
+          fulfillmentOrders: { nodes: [{ id: 'gid://shopify/FulfillmentOrder/9901', status: 'OPEN' }] },
+        },
+      },
+    },
+  }));
+  t.after(() => shopifyStub.close());
+
+  const token = 'mixed-mode-probe-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_DEMO_MODE: '1', // Inherited quickstart default
+    SHOPIFY_SHOP_DOMAIN: 'merchant.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+    // SLACK_BOT_TOKEN intentionally omitted!
+  });
+  assert.equal(cfg.mode, 'live');
+  assert.equal(cfg.demoMode, false);
+
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const healthRes = await fetch(`${started.url}/healthz`);
+  assert.equal(healthRes.headers.get('x-archway-commerce-mode'), 'live');
+  const health = (await healthRes.json()) as Record<string, unknown>;
+  assert.equal(health.mode, 'live');
+  assert.equal(health.demoMode, false);
+  assert.deepEqual(health.configuredProviders, ['shopify']);
+
+  // Live Shopify succeeds against upstream with no simulated metadata
+  const orderRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'live-shopify',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(orderRes.headers.get('x-archway-commerce-mode'), 'live');
+  assert.equal(orderRes.json.result.isError, false);
+  assert.equal(orderRes.json.result._meta, undefined);
+  assert.equal(orderRes.json.result.structuredContent.email, 'live@shop.test');
+  assert.equal(shopifyStub.requests.length, 1);
+
+  // Unconfigured Slack MUST FAIL CLOSED instead of silently returning fake { ok: true }
+  const slackRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'unconfigured-slack',
+    method: 'tools/call',
+    params: { name: 'slack_post_message', arguments: { channel: '#ops', text: 'High-value alert' } },
+  });
+  assert.equal(slackRes.headers.get('x-archway-commerce-mode'), 'live');
+  assert.equal(slackRes.json.result.isError, true);
+  const slackErr = JSON.parse(slackRes.json.result.content[0].text) as { code: string; provider: string; status: number };
+  assert.equal(slackErr.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(slackErr.provider, 'slack');
+  assert.equal(slackErr.status, 503);
+
+  // Explicit COMMERCE_MCP_MODE=demo forces pure demo fixtures for ALL providers (never half-real, half-fake)
+  const forcedDemoCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    COMMERCE_MCP_MODE: 'demo',
+    SHOPIFY_SHOP_DOMAIN: 'merchant.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  assert.equal(forcedDemoCfg.mode, 'demo');
+  const forcedDemo = await startCommerceMcpServer(forcedDemoCfg);
+  t.after(() => forcedDemo.close());
+
+  const demoOrderRes = await mcpRpc(forcedDemo.url, token, {
+    jsonrpc: '2.0',
+    id: 'forced-demo-shopify',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '5001' } },
+  });
+  assert.equal(demoOrderRes.headers.get('x-archway-commerce-mode'), 'demo');
+  assert.equal(demoOrderRes.json.result.isError, false);
+  assert.deepEqual(demoOrderRes.json.result._meta, { simulated: true, mode: 'demo' });
+  assert.equal(demoOrderRes.json.result.structuredContent.email, 'demo-buyer@example.com');
+  assert.equal(shopifyStub.requests.length, 1, 'forced pure demo mode must never hit upstream live Shopify');
+
+  // Invalid COMMERCE_MCP_MODE fails closed
+  assert.throws(
+    () => loadCommerceMcpConfigFromEnv({ COMMERCE_MCP_TOKEN: token, COMMERCE_MCP_MODE: 'hybrid' }),
+    /COMMERCE_MCP_MODE must be "demo" or "live"/,
+  );
+});
+
+test('shopify_cancel_order polls async job and never reports cancelled:true while job.done is false; shopify_graphql_request fails on nested userErrors', async (t) => {
+  let pollCounter = 0;
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('mutation OrderCancel')) {
+      const id = String(body.variables.orderId ?? '');
+      if (id.endsWith('/pending')) {
+        return {
+          body: {
+            data: {
+              orderCancel: {
+                job: { id: 'gid://shopify/Job/pending', done: false },
+                orderCancelUserErrors: [],
+              },
+            },
+          },
+        };
+      }
+      if (id.endsWith('/delayed')) {
+        pollCounter = 0;
+        return {
+          body: {
+            data: {
+              orderCancel: {
+                job: { id: 'gid://shopify/Job/delayed', done: false },
+                orderCancelUserErrors: [],
+              },
+            },
+          },
+        };
+      }
+      return {
+        body: {
+          data: {
+            orderCancel: {
+              job: { id: 'gid://shopify/Job/immediate', done: true },
+              orderCancelUserErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetCancelJob')) {
+      const jobId = String(body.variables.id ?? '');
+      if (jobId.endsWith('/pending')) {
+        return { body: { data: { job: { id: jobId, done: false } } } };
+      }
+      pollCounter += 1;
+      return { body: { data: { job: { id: jobId, done: pollCounter >= 2 } } } };
+    }
+    if (q.includes('mutation BadTagsAdd')) {
+      return {
+        body: {
+          data: {
+            tagsAdd: {
+              node: null,
+              userErrors: [{ field: ['id'], message: 'Order not found' }],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation BadOrderCancel')) {
+      return {
+        body: {
+          data: {
+            orderCancel: {
+              job: null,
+              orderCancelUserErrors: [{ code: 'NOT_FOUND', message: 'Cannot cancel missing order' }],
+            },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        data: {
+          tagsAdd: {
+            node: { id: 'gid://shopify/Order/5001' },
+            userErrors: [],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'optimistic-mutation-test-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+    SHOPIFY_JOB_POLL_DELAY_MS: '0',
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  // 1. Pending async cancel job -> cancelled: false, status: 'cancellation_queued'
+  const beforePending = shopifyStub.requests.length;
+  const pendingRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cancel-pending',
+    method: 'tools/call',
+    params: { name: 'shopify_cancel_order', arguments: { order_id: 'pending', reason: 'CUSTOMER' } },
+  });
+  assert.equal(pendingRes.json.result.isError, false);
+  assert.deepEqual(pendingRes.json.result.structuredContent, {
+    order_id: 'pending',
+    cancelled: false,
+    status: 'cancellation_queued',
+    job_id: 'gid://shopify/Job/pending',
+  });
+  assert.equal(shopifyStub.requests.length - beforePending, 4, 'expected 1 orderCancel + 3 job polls');
+
+  // 2. Async cancel job completing on poll #2 -> cancelled: true, status: 'cancelled'
+  const beforeDelayed = shopifyStub.requests.length;
+  const delayedRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cancel-delayed',
+    method: 'tools/call',
+    params: { name: 'shopify_cancel_order', arguments: { order_id: 'delayed', reason: 'CUSTOMER' } },
+  });
+  assert.equal(delayedRes.json.result.isError, false);
+  assert.deepEqual(delayedRes.json.result.structuredContent, {
+    order_id: 'delayed',
+    cancelled: true,
+    status: 'cancelled',
+    job_id: 'gid://shopify/Job/delayed',
+  });
+  assert.equal(shopifyStub.requests.length - beforeDelayed, 3, 'expected 1 orderCancel + 2 job polls');
+
+  // 3. Immediate done: true -> cancelled: true, status: 'cancelled' with 0 polls
+  const beforeImmediate = shopifyStub.requests.length;
+  const immediateRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cancel-immediate',
+    method: 'tools/call',
+    params: { name: 'shopify_cancel_order', arguments: { order_id: 'immediate', reason: 'CUSTOMER' } },
+  });
+  assert.equal(immediateRes.json.result.isError, false);
+  assert.deepEqual(immediateRes.json.result.structuredContent, {
+    order_id: 'immediate',
+    cancelled: true,
+    status: 'cancelled',
+    job_id: 'gid://shopify/Job/immediate',
+  });
+  assert.equal(shopifyStub.requests.length - beforeImmediate, 1, 'expected 0 extra job polls when already done');
+
+  // 4. shopify_graphql_request with non-empty data.<mutation>.userErrors MUST fail with SHOPIFY_USER_ERRORS
+  const userErrRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gql-user-errors',
+    method: 'tools/call',
+    params: { name: 'shopify_graphql_request', arguments: { query: 'mutation BadTagsAdd { tagsAdd(id: "gid://shopify/Order/0", tags: ["x"]) { node { id } userErrors { field message } } }' } },
+  });
+  assert.equal(userErrRes.json.result.isError, true);
+  const userErrPayload = JSON.parse(userErrRes.json.result.content[0].text) as { code: string; message: string; provider: string };
+  assert.equal(userErrPayload.code, 'SHOPIFY_USER_ERRORS');
+  assert.equal(userErrPayload.provider, 'shopify');
+  assert.match(userErrPayload.message, /Order not found/);
+
+  // 5. shopify_graphql_request with *UserErrors (e.g. orderCancelUserErrors) MUST fail with SHOPIFY_USER_ERRORS
+  const cancelErrRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gql-cancel-user-errors',
+    method: 'tools/call',
+    params: { name: 'shopify_graphql_request', arguments: { query: 'mutation BadOrderCancel { orderCancel(orderId: "gid://shopify/Order/0") { job { id done } orderCancelUserErrors { code message } } }' } },
+  });
+  assert.equal(cancelErrRes.json.result.isError, true);
+  assert.equal(JSON.parse(cancelErrRes.json.result.content[0].text).code, 'SHOPIFY_USER_ERRORS');
+
+  // 6. shopify_graphql_request with empty userErrors: [] still succeeds
+  const cleanGqlRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gql-clean',
+    method: 'tools/call',
+    params: { name: 'shopify_graphql_request', arguments: { query: 'mutation GoodTagsAdd { tagsAdd(id: "gid://shopify/Order/5001", tags: ["ok"]) { node { id } userErrors { field message } } }' } },
+  });
+  assert.equal(cleanGqlRes.json.result.isError, false);
+  assert.equal(cleanGqlRes.json.result.structuredContent.ok, true);
 });
 
 test('OpenAPI runtime rejects dot/percent-encoded/slash path traversal and case-variant auth or protected header overrides', async (t) => {

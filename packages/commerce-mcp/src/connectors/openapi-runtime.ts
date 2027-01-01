@@ -189,9 +189,9 @@ export function registerOpenApiPackTools(
       async execute(args: Record<string, unknown>, ctx: ToolCallContext): Promise<Record<string, unknown>> {
         if (!baseUrl) {
           throw new CommerceMcpError(
-            'PROVIDER_NOT_CONFIGURED',
+            'PROVIDER_UNCONFIGURED',
             `OpenAPI pack "${pack.slug}" tool "${tool.name}" has no baseUrl configured`,
-            { provider: 'openapi' },
+            { provider: 'openapi', status: 503 },
           );
         }
         const url = buildOpenApiUrl(baseUrl, tool, args);

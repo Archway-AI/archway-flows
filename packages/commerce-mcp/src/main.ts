@@ -30,7 +30,8 @@ export async function startCommerceMcpServer(
     level: 'info',
     service: 'archway-commerce-mcp',
     listen: `${config.host}:${actualPort}`,
-    demoMode: config.demoMode,
+    mode: registry.mode,
+    demoMode: registry.mode === 'demo',
     configuredProviders: [...registry.configuredProviders],
     toolCount: registry.tools.size,
   })}\n`);

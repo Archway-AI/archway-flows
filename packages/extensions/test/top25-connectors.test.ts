@@ -75,6 +75,11 @@ test('every Top-25 connector tool has closed schemas, 4-flag annotations, exact 
   assert.ok(seenTools.has('gorgias_create_ticket'));
   const shopify = TOP25_CONNECTOR_PACK.find(c => c.slug === 'shopify')!;
   assert.equal(shopify.tools.length, 18);
+  const slackPost = exported.find(t => t.name === 'slack_post_message')!;
+  assert.equal(slackPost.sideEffects, 'non_idempotent');
+  assert.equal(slackPost.annotations.idempotentHint, false);
+  assert.equal(slackPost.annotations.readOnlyHint, false);
+  assert.equal(slackPost.annotations.destructiveHint, false);
   assert.equal(exported.length, totalTools);
   assert.ok(totalTools >= 70);
   assert.equal(validateJsonSchema({ type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), true);

@@ -446,7 +446,9 @@ test('all 14 new tools fail closed when unconfigured and return deterministic ou
       params: { name, arguments: args },
     });
     assert.equal(res.json.result.isError, true, name);
-    assert.equal(JSON.parse(res.json.result.content[0].text).code, 'PROVIDER_NOT_CONFIGURED', name);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; status: number };
+    assert.equal(err.code, 'PROVIDER_UNCONFIGURED', name);
+    assert.equal(err.status, 503, name);
   }
 
   const demo = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({

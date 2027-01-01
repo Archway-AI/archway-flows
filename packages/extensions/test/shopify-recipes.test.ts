@@ -61,15 +61,30 @@ test('core Shopify recipes require no Slack workspace, contain no vault refs, an
   ]);
 });
 
-test('standalone Shopify webhook recipes handle raw Shopify webhook payloads and normalized payloads cleanly', async () => {
+test('standalone Shopify webhook recipes use eventTypes, read trigger.payload.*, and pass unpinned API envelope simulations', async () => {
   assert.equal(STANDALONE_SHOPIFY_RECIPE_CATALOG.length, 4);
   assert.equal(listStandaloneShopifyRecipes().length, 4);
   assert.equal(getStandaloneShopifyRecipe('unknown'), undefined);
 
+  const expectedEventTypes: Record<string, string[]> = {
+    'shopify-webhook-vip-order-tag': ['orders/paid'],
+    'shopify-webhook-high-value-hold-slack': ['orders/create'],
+    'shopify-webhook-customer-vip-klaviyo': ['orders/paid'],
+    'shopify-webhook-order-cancel-triage': ['orders/cancelled'],
+  };
+
   for (const recipe of STANDALONE_SHOPIFY_RECIPE_CATALOG) {
     const def = recipe.buildDefinition({ connectProfileSlug: 'acme-shop' });
     assert.equal(def.tenant.connectProfileSlug, 'acme-shop');
-    assert.doesNotMatch(JSON.stringify(def), /slack_postMessage|vault:/);
+    const serialized = JSON.stringify(def);
+    assert.doesNotMatch(serialized, /slack_postMessage|vault:|support@example\.com|"unknown"/, recipe.slug);
+    assert.doesNotMatch(serialized, /trigger\.(?:total_price|properties\b|customer\b|email\b|order_id\b|cancel_reason\b)/, `${recipe.slug} must read from trigger.payload.*`);
+    const trig = def.trigger as Record<string, unknown>;
+    assert.equal(trig.type, 'webhook', recipe.slug);
+    assert.equal(trig.provider, 'shopify', recipe.slug);
+    assert.deepEqual(trig.eventTypes, expectedEventTypes[recipe.slug], recipe.slug);
+    assert.equal('event' in trig, false, `${recipe.slug} must use eventTypes, not legacy event`);
+
     assert.deepEqual(scanRawSecrets(def), [], recipe.slug);
     const validation = validateFlowDefinition(def, { strict: true });
     assert.deepEqual(validation.findings, [], recipe.slug);
@@ -88,42 +103,232 @@ test('standalone Shopify webhook recipes handle raw Shopify webhook payloads and
     assert.equal(sim.finalStatus, 'succeeded');
   }
 
-  const vipTag = getStandaloneShopifyRecipe('shopify-webhook-vip-order-tag')!.buildDefinition();
-  const normalizeNode = vipTag.nodes.find(n => n.id === 'normalize_order') as unknown as { code: string };
-  const runNormalize = new Function('input', normalizeNode.code) as (input: { payload: unknown }) => Record<string, unknown>;
-  const rawShopifyPayload = {
-    id: 9912345678,
-    order_number: 5100,
-    total_price: '249.95',
-    currency: 'USD',
-    line_items: [{ sku: 'COAT-1', quantity: 2 }],
+  const stripPins = (def: ReturnType<NonNullable<ReturnType<typeof getStandaloneShopifyRecipe>>['buildDefinition']>) => {
+    const clone = structuredClone(def);
+    delete clone.pinData;
+    return clone;
   };
-  const goldNormalized = runNormalize({ payload: rawShopifyPayload });
-  assert.deepEqual(goldNormalized, {
-    order_id: '9912345678',
-    order_number: '5100',
-    total_cents: 24995,
-    currency: 'USD',
-    item_count: 2,
-  });
-  const rawShopifyGold = await simulateFlowDryRun(vipTag, {
-    strictKernelExpr: true,
-    triggerPayload: rawShopifyPayload,
-    pinData: { normalize_order: goldNormalized },
-  });
-  assert.equal(rawShopifyGold.ok, true);
-  assert.deepEqual(rawShopifyGold.steps.map(s => s.nodeId), ['normalize_order', 'spend_tier', 'tag_gold']);
 
-  const smallPayload = { order_id: 'ord_small', total_cents: 4500, currency: 'USD' };
-  const smallNormalized = runNormalize({ payload: smallPayload });
-  assert.equal(smallNormalized.total_cents, 4500);
-  const normalizedStandard = await simulateFlowDryRun(vipTag, {
-    strictKernelExpr: true,
-    triggerPayload: smallPayload,
-    pinData: { normalize_order: smallNormalized },
+  const makeEnvelope = (eventType: string, payload: Record<string, unknown>) => ({
+    provider: 'shopify',
+    eventType,
+    deliveryId: 'del_1',
+    verified: true,
+    receivedAt: '2026-01-01T00:00:00.000Z',
+    payload,
   });
-  assert.equal(normalizedStandard.ok, true);
-  assert.deepEqual(normalizedStandard.steps.map(s => s.nodeId), ['normalize_order', 'spend_tier', 'tag_standard']);
+
+  const makeOrderOutput = (
+    orderId: string,
+    totalPrice: string,
+    totalCents: number,
+    fulfillmentOrders: Array<{ id: string; status: string }> = [{ id: `9900${orderId}`, status: 'open' }],
+  ) => ({
+    order_id: orderId,
+    order_number: `#${orderId}`,
+    total_cents: totalCents,
+    total_price: totalPrice,
+    currency: 'USD',
+    fulfillment_status: 'unfulfilled',
+    display_fulfillment_status: 'UNFULFILLED',
+    financial_status: 'paid',
+    tags: [],
+    note: null,
+    email: 'vip@shop.test',
+    customer_email: 'vip@shop.test',
+    customer_id: '501',
+    fulfillment_orders: fulfillmentOrders,
+  });
+
+  // 1. shopify-webhook-vip-order-tag (unpinned, exact API envelope)
+  const vipTag = stripPins(getStandaloneShopifyRecipe('shopify-webhook-vip-order-tag')!.buildDefinition());
+  const vipTagQueries: Array<{ tool: string; args: unknown }> = [];
+  const platRun = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      email: 'vip@shop.test',
+      customer: { id: 501, email: 'vip@shop.test', orders_count: 5, total_spent: '2400.00' },
+    }),
+    onReadOnlyTool: (node, args) => {
+      vipTagQueries.push({ tool: String(node.tool), args });
+      return makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500);
+    },
+  });
+  assert.equal(platRun.ok, true, JSON.stringify(platRun));
+  assert.deepEqual(vipTagQueries, [{ tool: 'shopify_get_order', args: { order_id: '101' } }]);
+  assert.deepEqual(platRun.steps.map(s => s.nodeId), ['extract_order', 'has_order_id', 'get_order', 'spend_tier', 'tag_platinum']);
+  assert.deepEqual((platRun.steps.at(-1)!.output as { args: unknown }).args, { order_id: '101', tag: 'spend-platinum' });
+
+  const goldRun = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', { id: 102, name: '#102', total_price: '249.95', currency: 'USD' }),
+    onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '249.95', 24995),
+  });
+  assert.equal(goldRun.ok, true, JSON.stringify(goldRun));
+  assert.deepEqual(goldRun.steps.map(s => s.nodeId), ['extract_order', 'has_order_id', 'get_order', 'spend_tier', 'tag_gold']);
+  assert.deepEqual((goldRun.steps.at(-1)!.output as { args: unknown }).args, { order_id: '102', tag: 'spend-gold' });
+
+  const stdRun = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', { id: 103, name: '#103', total_price: '45.00', currency: 'USD' }),
+    onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '45.00', 4500),
+  });
+  assert.equal(stdRun.ok, true, JSON.stringify(stdRun));
+  assert.deepEqual(stdRun.steps.map(s => s.nodeId), ['extract_order', 'has_order_id', 'get_order', 'spend_tier', 'tag_standard']);
+
+  const missingOrderIdRun = await simulateFlowDryRun(vipTag, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', { total_price: '785.00' }),
+  });
+  assert.equal(missingOrderIdRun.ok, false);
+  assert.equal(missingOrderIdRun.error, 'STOP_AND_ERROR');
+
+  // 2. shopify-webhook-high-value-hold-slack (unpinned, real fulfillment_orders[0].id & empty FO skip)
+  const holdSlack = stripPins(getStandaloneShopifyRecipe('shopify-webhook-high-value-hold-slack')!.buildDefinition());
+  const holdRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/create', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      email: 'vip@shop.test',
+      customer: { id: 501, email: 'vip@shop.test', orders_count: 5, total_spent: '2400.00' },
+    }),
+    onReadOnlyTool: (_node, args) =>
+      makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, [
+        { id: '9900101', status: 'open' },
+        { id: '9900102', status: 'scheduled' },
+      ]),
+  });
+  assert.equal(holdRun.ok, true, JSON.stringify(holdRun));
+  assert.deepEqual(holdRun.steps.map(s => s.nodeId), [
+    'extract_order',
+    'has_order_id',
+    'get_order',
+    'is_high_value',
+    'first_fulfillment_order',
+    'resolve_fulfillment_order_id',
+    'has_fulfillment_order',
+    'notify_slack',
+    'approve_hold',
+    'hold_fulfillment',
+  ]);
+  const holdStepArgs = (holdRun.steps.find(s => s.nodeId === 'hold_fulfillment')!.output as { args: Record<string, unknown> }).args;
+  assert.equal(holdStepArgs.fulfillment_order_id, '9900101');
+  assert.notEqual(holdStepArgs.fulfillment_order_id, '101');
+
+  // Empty fulfillment_orders must skip cleanly instead of falling back to order_id
+  const noFoRun = await simulateFlowDryRun(holdSlack, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/create', { id: 101, name: '#101', total_price: '785.00', currency: 'USD' }),
+    onReadOnlyTool: (_node, args) => makeOrderOutput(String((args as { order_id: string }).order_id), '785.00', 78500, []),
+  });
+  assert.equal(noFoRun.ok, true, JSON.stringify(noFoRun));
+  assert.deepEqual(noFoRun.steps.map(s => s.nodeId), [
+    'extract_order',
+    'has_order_id',
+    'get_order',
+    'is_high_value',
+    'first_fulfillment_order',
+    'resolve_fulfillment_order_id',
+    'has_fulfillment_order',
+    'skip_no_fulfillment_order',
+  ]);
+
+  // 3. shopify-webhook-customer-vip-klaviyo (unpinned, exact API envelope)
+  const vipKlaviyo = stripPins(getStandaloneShopifyRecipe('shopify-webhook-customer-vip-klaviyo')!.buildDefinition());
+  const customerQueries: Array<{ tool: string; args: unknown }> = [];
+  const vipCustRun = await simulateFlowDryRun(vipKlaviyo, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      email: 'vip@shop.test',
+      customer: { id: 501, email: 'vip@shop.test', orders_count: 5, total_spent: '2400.00' },
+    }),
+    onReadOnlyTool: (node, args) => {
+      customerQueries.push({ tool: String(node.tool), args });
+      return {
+        customer_id: String((args as { customer_id: string }).customer_id),
+        email: 'vip@shop.test',
+        first_name: 'Maya',
+        last_name: 'Chen',
+        state: 'enabled',
+        tags: ['repeat'],
+        orders_count: 5,
+        total_spent: '2400.00',
+        currency: 'USD',
+        email_marketing_consent: 'subscribed',
+      };
+    },
+  });
+  assert.equal(vipCustRun.ok, true, JSON.stringify(vipCustRun));
+  assert.deepEqual(customerQueries, [{ tool: 'shopify_get_customer', args: { customer_id: '501' } }]);
+  assert.deepEqual(vipCustRun.steps.map(s => s.nodeId), [
+    'extract_customer',
+    'has_required_ids',
+    'get_customer',
+    'is_repeat_vip',
+    'tag_vip_customer',
+    'track_klaviyo',
+    'notify_vip_slack',
+  ]);
+  assert.deepEqual((vipCustRun.steps.find(s => s.nodeId === 'tag_vip_customer')!.output as { args: unknown }).args, {
+    customer_id: '501',
+    tags: ['vip', 'repeat-buyer'],
+  });
+  assert.deepEqual((vipCustRun.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: unknown }).args, {
+    profile_id: 'vip@shop.test',
+    metric_name: 'VIP Order Placed',
+    event_id: 'vip-order:101',
+  });
+
+  // 4. shopify-webhook-order-cancel-triage (unpinned, exact API envelope & no fake fallback email)
+  const cancelTriage = stripPins(getStandaloneShopifyRecipe('shopify-webhook-order-cancel-triage')!.buildDefinition());
+  const cancelRun = await simulateFlowDryRun(cancelTriage, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/cancelled', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      email: 'vip@shop.test',
+      cancel_reason: 'inventory',
+      customer: { id: 501, email: 'vip@shop.test', orders_count: 5, total_spent: '2400.00' },
+    }),
+  });
+  assert.equal(cancelRun.ok, true, JSON.stringify(cancelRun));
+  assert.deepEqual(cancelRun.steps.map(s => s.nodeId), [
+    'normalize_cancellation',
+    'has_required_fields',
+    'open_gorgias_ticket',
+    'notify_support_slack',
+  ]);
+  const ticketArgs = (cancelRun.steps.find(s => s.nodeId === 'open_gorgias_ticket')!.output as { args: Record<string, unknown> }).args;
+  assert.equal(ticketArgs.customer_email, 'vip@shop.test');
+  assert.equal(ticketArgs.subject, 'Cancelled Shopify order #101');
+  assert.match(String(ticketArgs.body), /Order 101 \(\$785\.00\)/);
+
+  // Missing customer email must fail cleanly instead of substituting support@example.com
+  const cancelMissingEmail = await simulateFlowDryRun(cancelTriage, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/cancelled', {
+      id: 101,
+      name: '#101',
+      total_price: '785.00',
+      currency: 'USD',
+      cancel_reason: 'inventory',
+    }),
+  });
+  assert.equal(cancelMissingEmail.ok, false);
+  assert.equal(cancelMissingEmail.error, 'STOP_AND_ERROR');
 });
 
 test('every recipe builds a strictly valid, secret-free definition that dry-runs cleanly', async () => {

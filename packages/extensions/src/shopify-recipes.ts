@@ -44,11 +44,17 @@ function fromConnectorStarter(starterSlug: string): () => FlowDefinition {
 function shopifyOrderHold(): FlowDefinition {
   const template = fromTemplate('commerce-high-value-order-hold')();
   const positions = template.ui?.positions;
+  const incomingToNotify = template.edges.filter(edge => edge.to === 'notify_hold');
+  const outgoingFromNotify = template.edges.filter(edge => edge.from === 'notify_hold');
+  const bridgedEdges = incomingToNotify.flatMap(inc =>
+    outgoingFromNotify.map(out => ({ from: inc.from, port: inc.port, to: out.to })),
+  );
+  const remainingEdges = template.edges.filter(edge => edge.to !== 'notify_hold' && edge.from !== 'notify_hold');
   return {
     ...template,
     description: 'Ask for approval before holding fulfillment on orders of $500 or more. Tag orders if approval is declined or expires.',
     nodes: template.nodes.filter(node => node.id !== 'notify_hold'),
-    edges: template.edges.filter(edge => edge.to !== 'notify_hold' && edge.from !== 'notify_hold'),
+    edges: [...remainingEdges, ...bridgedEdges],
     ...(positions && typeof positions === 'object' ? {
       ui: { ...template.ui, positions: Object.fromEntries(Object.entries(positions).filter(([id]) => id !== 'notify_hold')) },
     } : {}),
@@ -165,7 +171,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-webhook-vip-order-tag',
     title: 'Tag paid Shopify orders by spend tier',
-    summary: 'Accepts real Shopify orders/paid webhooks or normalized payloads and tags orders platinum ($500+), gold ($200+), or standard via shopify_add_order_tag.',
+    summary: 'Accepts Shopify orders/paid webhooks, fetches the order total via shopify_get_order, and tags orders platinum ($500+), gold ($200+), or standard via shopify_add_order_tag.',
     category: 'orders',
     triggerLabel: 'Shopify orders/paid webhook',
     estimatedMinutesSaved: 15,
@@ -175,7 +181,7 @@ const STANDALONE_RECIPE_SOURCES: readonly RecipeSource[] = [
   {
     slug: 'shopify-webhook-high-value-hold-slack',
     title: 'Hold high-value Shopify orders and notify Slack',
-    summary: 'Checks orders/create webhooks of $500+, fetches the order, gates fulfillment hold behind approval, and posts confirmation to Slack.',
+    summary: 'Checks orders/create webhooks of $500+, fetches the order and its fulfillment orders, notifies Slack, and gates the fulfillment hold behind approval.',
     category: 'orders',
     triggerLabel: 'Shopify orders/create webhook',
     estimatedMinutesSaved: 25,

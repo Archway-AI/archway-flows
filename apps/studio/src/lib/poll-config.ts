@@ -529,12 +529,43 @@ function isAmbiguousRecordArrayCandidate(def: unknown): boolean {
   return def.type === undefined;
 }
 
+function isSingleRecordLookupTool(
+  inSchema: JsonSchema | undefined,
+  outSchema: JsonSchema | undefined,
+): boolean {
+  if (!inSchema || !outSchema || !schemaAllowsType(outSchema, 'object') || isPollableArraySchema(outSchema)) {
+    return false;
+  }
+  const inProps = isObjectRecord(inSchema.properties) ? inSchema.properties : {};
+  const outProps = isObjectRecord(outSchema.properties) ? outSchema.properties : {};
+  const inRequired = Array.isArray(inSchema.required) ? inSchema.required : [];
+  const outRequired = new Set(Array.isArray(outSchema.required) ? outSchema.required : []);
+  const inRequiredSet = new Set(inRequired);
+  const hasCursorIn = CURSOR_INPUT_KEYS.some(
+    k => Object.hasOwn(inProps, k) && !inRequiredSet.has(k) && schemaAllowsType(inProps[k], 'string', true),
+  );
+  const hasCursorOut = CURSOR_OUTPUT_KEYS.some(
+    k => Object.hasOwn(outProps, k) && schemaAllowsScalarKey(outProps[k]),
+  );
+  if (hasCursorIn && hasCursorOut) return false;
+  return inRequired.some(
+    key =>
+      typeof key === 'string' &&
+      (key === 'id' || key.endsWith('_id')) &&
+      outRequired.has(key) &&
+      Object.hasOwn(outProps, key) &&
+      schemaAllowsScalarKey(outProps[key]),
+  );
+}
+
 export function isPollableConnectTool(tool: PinnedConnectToolDescriptor): boolean {
   if (tool.annotations?.readOnlyHint !== true || tool.annotations?.destructiveHint === true) {
     return false;
   }
+  const inSchema = isObjectRecord(tool.inputSchema) ? (tool.inputSchema as JsonSchema) : undefined;
   const outSchema = isObjectRecord(tool.outputSchema) ? (tool.outputSchema as JsonSchema) : undefined;
   if (!outSchema) return false;
+  if (isSingleRecordLookupTool(inSchema, outSchema)) return false;
   if (isPollableArraySchema(outSchema)) return true;
   if (!schemaAllowsType(outSchema, 'object')) return false;
   const outProps = isObjectRecord(outSchema.properties) ? outSchema.properties : {};
@@ -549,7 +580,7 @@ export function inferPollToolConfig(tool: PinnedConnectToolDescriptor): Inferred
 
   let itemsPath: string | undefined;
   let dedupeKeyPath: string | undefined;
-  if (outSchema && hasOpaqueContainerConstraint(outSchema)) {
+  if (isSingleRecordLookupTool(inSchema, outSchema) || (outSchema && hasOpaqueContainerConstraint(outSchema))) {
     itemsPath = undefined;
     dedupeKeyPath = undefined;
   } else if (outSchema && isAutoSelectableArraySchema(outSchema)) {

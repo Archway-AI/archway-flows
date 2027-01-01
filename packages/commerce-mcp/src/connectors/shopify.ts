@@ -142,6 +142,36 @@ function moneyAmountToCents(raw: unknown): number {
   return 0;
 }
 
+function formatDecimalMoney(raw: unknown, fallbackCents: number): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw.toFixed(2);
+  if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) {
+    return Number(raw.trim()).toFixed(2);
+  }
+  return (fallbackCents / 100).toFixed(2);
+}
+
+function normalizeFulfillmentStatus(raw: unknown): string {
+  const upper = String(raw ?? 'UNFULFILLED').trim().toUpperCase() || 'UNFULFILLED';
+  if (upper === 'PARTIALLY_FULFILLED') return 'partial';
+  return upper.toLowerCase();
+}
+
+function normalizeTagsArray(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((v): v is string => typeof v === 'string')
+      .map(v => v.trim())
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(',')
+      .map(v => v.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 function stringList(raw: unknown): string[] {
   if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === 'string');
   return [];
@@ -151,6 +181,64 @@ function normalizeTagsCsv(raw: unknown): string {
   if (typeof raw === 'string') return raw;
   if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === 'string').join(', ');
   return '';
+}
+
+function collectShopifyUserErrors(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (depth > 4 || value === null || typeof value !== 'object') return out;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectShopifyUserErrors(item, depth + 1, out);
+    }
+    return out;
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      (key === 'userErrors' || key.endsWith('UserErrors')) &&
+      Array.isArray(child) &&
+      child.length > 0
+    ) {
+      for (const entry of child) {
+        if (!isObject(entry)) continue;
+        const hasErrorShape =
+          typeof entry.message === 'string' ||
+          entry.field !== undefined ||
+          entry.code !== undefined;
+        if (!hasErrorShape) continue;
+        const message = typeof entry.message === 'string' && entry.message.trim()
+          ? entry.message.trim()
+          : typeof entry.code === 'string' && entry.code.trim()
+            ? entry.code.trim()
+            : 'Shopify mutation rejected';
+        const fieldSuffix = Array.isArray(entry.field) && entry.field.length > 0
+          ? ` (${entry.field.map(String).join('.')})`
+          : typeof entry.field === 'string' && entry.field.trim()
+            ? ` (${entry.field.trim()})`
+            : '';
+        out.push(`${message}${fieldSuffix}`);
+      }
+    } else if (child !== null && typeof child === 'object') {
+      collectShopifyUserErrors(child, depth + 1, out);
+    }
+  }
+  return out;
+}
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal.aborted) {
+    return Promise.reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify job poll aborted', { provider: 'shopify' }));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new CommerceMcpError('UPSTREAM_TIMEOUT', 'shopify job poll aborted', { provider: 'shopify' }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function checkUserErrors(errors: unknown, action: string): void {
@@ -207,8 +295,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         cfg,
         `query GetOrder($id: ID!) {
           order(id: $id) {
-            id name email displayFulfillmentStatus
+            id name email note tags displayFulfillmentStatus displayFinancialStatus
             currentTotalPriceSet { shopMoney { amount currencyCode } }
+            customer { id }
+            fulfillmentOrders(first: 10) { nodes { id status } }
           }
         }`,
         { id: gid },
@@ -222,13 +312,44 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const shopMoney = isObject(order.currentTotalPriceSet) && isObject(order.currentTotalPriceSet.shopMoney)
         ? order.currentTotalPriceSet.shopMoney
         : {};
+      const totalCents = moneyAmountToCents(shopMoney.amount);
+      const totalPrice = formatDecimalMoney(shopMoney.amount, totalCents);
+      const displayFulfillmentStatus = String(order.displayFulfillmentStatus ?? 'UNFULFILLED').trim().toUpperCase() || 'UNFULFILLED';
+      const fulfillmentStatus = normalizeFulfillmentStatus(displayFulfillmentStatus);
+      const financialStatus = String(order.displayFinancialStatus ?? 'PENDING').trim().toLowerCase() || 'pending';
+      const email = typeof order.email === 'string' && order.email.trim() ? order.email.trim() : null;
+      const note = typeof order.note === 'string' && order.note.length > 0 ? order.note : null;
+      const customerId = isObject(order.customer) && typeof order.customer.id === 'string' && order.customer.id.trim()
+        ? stripGid(order.customer.id.trim())
+        : null;
+      const rawFoConn = isObject(order.fulfillmentOrders) ? order.fulfillmentOrders : {};
+      const rawFoNodes = Array.isArray(rawFoConn.nodes)
+        ? rawFoConn.nodes
+        : Array.isArray(rawFoConn.edges)
+          ? rawFoConn.edges.map(edge => (isObject(edge) ? edge.node : null))
+          : [];
+      const fulfillmentOrders = rawFoNodes
+        .filter((node): node is Record<string, unknown> => isObject(node) && typeof node.id === 'string' && node.id.trim().length > 0)
+        .map(node => ({
+          id: stripGid(String(node.id).trim()),
+          status: String(node.status ?? 'OPEN').trim().toLowerCase() || 'open',
+        }));
+
       return {
         order_id: stripGid(String(order.id ?? args.order_id)),
         order_number: String(order.name ?? args.order_id),
-        total_cents: moneyAmountToCents(shopMoney.amount),
+        total_cents: totalCents,
+        total_price: totalPrice,
         currency: String(shopMoney.currencyCode ?? 'USD'),
-        fulfillment_status: String(order.displayFulfillmentStatus ?? 'UNFULFILLED').toLowerCase(),
-        ...(typeof order.email === 'string' && order.email ? { customer_email: order.email } : {}),
+        fulfillment_status: fulfillmentStatus,
+        display_fulfillment_status: displayFulfillmentStatus,
+        financial_status: financialStatus,
+        tags: normalizeTagsArray(order.tags),
+        note,
+        email,
+        ...(email ? { customer_email: email } : {}),
+        customer_id: customerId,
+        fulfillment_orders: fulfillmentOrders,
       };
     },
 
@@ -396,10 +517,34 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const payload = isObject(data.orderCancel) ? data.orderCancel : {};
       checkUserErrors(payload.orderCancelUserErrors, 'shopify_cancel_order');
       const job = isObject(payload.job) ? payload.job : {};
+      const jobId = typeof job.id === 'string' && job.id.trim() ? job.id.trim() : null;
+      let jobDone = job.done === true;
+
+      if (!jobDone && jobId) {
+        const pollDelayMs = cfg.jobPollDelayMs ?? 250;
+        for (let attempt = 0; attempt < 3 && !jobDone; attempt += 1) {
+          await sleepWithSignal(pollDelayMs, ctx.signal);
+          const jobData = await shopifyGraphql(
+            cfg,
+            `query GetCancelJob($id: ID!) {
+              job(id: $id) { id done }
+            }`,
+            { id: jobId },
+            ctx,
+            'shopify_cancel_order_job',
+          );
+          const polledJob = isObject(jobData.job) ? jobData.job : {};
+          if (polledJob.done === true) {
+            jobDone = true;
+          }
+        }
+      }
+
       return {
         order_id: stripGid(orderId),
-        cancelled: true,
-        status: job.done === true ? 'cancelled' : 'cancellation_queued',
+        cancelled: jobDone,
+        status: jobDone ? 'cancelled' : 'cancellation_queued',
+        job_id: jobId,
       };
     },
 
@@ -470,7 +615,11 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const data = await shopifyGraphql(
         cfg,
         `query GetCustomer($id: ID!) {
-          customer(id: $id) { id email firstName lastName numberOfOrders tags }
+          customer(id: $id) {
+            id email firstName lastName state numberOfOrders tags
+            amountSpent { amount currencyCode }
+            emailMarketingConsent { marketingState }
+          }
         }`,
         { id: gid },
         ctx,
@@ -481,14 +630,25 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify customer not found', { provider: 'shopify', status: 404 });
       }
       const ordersCount = Number(customer.numberOfOrders ?? 0);
-      const tags = normalizeTagsCsv(customer.tags);
+      const amountSpent = isObject(customer.amountSpent) ? customer.amountSpent : {};
+      const rawSpentAmount = amountSpent.amount ?? customer.totalSpent ?? '0.00';
+      const totalSpent = formatDecimalMoney(rawSpentAmount, moneyAmountToCents(rawSpentAmount));
+      const currency = String(amountSpent.currencyCode ?? 'USD').trim() || 'USD';
+      const consentObj = isObject(customer.emailMarketingConsent) ? customer.emailMarketingConsent : undefined;
+      const emailMarketingConsent = consentObj && typeof consentObj.marketingState === 'string' && consentObj.marketingState.trim()
+        ? consentObj.marketingState.trim().toLowerCase()
+        : null;
       return {
         customer_id: stripGid(String(customer.id ?? args.customer_id)),
-        ...(typeof customer.email === 'string' && customer.email ? { email: customer.email } : {}),
-        ...(typeof customer.firstName === 'string' && customer.firstName ? { first_name: customer.firstName } : {}),
-        ...(typeof customer.lastName === 'string' && customer.lastName ? { last_name: customer.lastName } : {}),
+        email: typeof customer.email === 'string' && customer.email.trim() ? customer.email.trim() : null,
+        first_name: typeof customer.firstName === 'string' && customer.firstName.trim() ? customer.firstName.trim() : null,
+        last_name: typeof customer.lastName === 'string' && customer.lastName.trim() ? customer.lastName.trim() : null,
+        state: String(customer.state ?? 'ENABLED').trim().toLowerCase() || 'enabled',
+        tags: normalizeTagsArray(customer.tags),
         orders_count: Number.isFinite(ordersCount) ? Math.max(0, Math.trunc(ordersCount)) : 0,
-        ...(tags ? { tags } : {}),
+        total_spent: totalSpent,
+        currency,
+        email_marketing_consent: emailMarketingConsent,
       };
     },
 
@@ -620,6 +780,14 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const query = String(args.query);
       const variables = isObject(args.variables) ? args.variables : {};
       const data = await shopifyGraphql(cfg, query, variables, ctx, 'shopify_graphql_request');
+      const userErrors = collectShopifyUserErrors(data);
+      if (userErrors.length > 0) {
+        throw new CommerceMcpError(
+          'SHOPIFY_USER_ERRORS',
+          `shopify shopify_graphql_request userErrors: ${userErrors.join('; ')}`,
+          { provider: 'shopify' },
+        );
+      }
       return { data, ok: true };
     },
   };

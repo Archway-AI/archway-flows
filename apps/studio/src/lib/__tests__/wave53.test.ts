@@ -153,12 +153,13 @@ describe('Wave 5.3 Studio trigger palette, upstream schema pills, and Top-25 tem
     const validator = new PureTsFlowValidator({ strict: true, toolSchemas });
     const baseTrigger: StudioNode = { id: 'poll_start', type: 'poll', intervalSec: 300 };
 
-    // Every polling-capable connector read-only list tool must generate a strictly valid poll definition
+    // Every polling-capable connector read-only collection tool must generate a strictly valid poll definition
     const pollingTools = allTools.filter(tool => {
       const connector = TOP25_CONNECTOR_PACK.find(c => c.slug === tool.connectorSlug);
       if (!connector?.supportsPolling || !tool.annotations.readOnlyHint) return false;
-      const outProps = (tool.outputSchema as { properties?: Record<string, { type?: string }> }).properties ?? {};
-      return Object.values(outProps).some(prop => prop?.type === 'array');
+      if (/_get_/.test(tool.name)) return false;
+      const outProps = (tool.outputSchema as { properties?: Record<string, { type?: string; items?: { type?: string } }> }).properties ?? {};
+      return Object.values(outProps).some(prop => prop?.type === 'array' && prop.items?.type === 'object');
     });
     expect(pollingTools.length).toBeGreaterThanOrEqual(14);
 

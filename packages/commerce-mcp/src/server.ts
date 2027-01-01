@@ -94,6 +94,8 @@ export interface CommerceMcpServerHandle {
 
 export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpServerHandle {
   const registry = buildCommerceToolRegistry(config);
+  const mode = registry.mode;
+  const modeHeader = { 'x-archway-commerce-mode': mode };
   const fetchImpl = config.fetchImpl ?? fetch;
 
   const server = http.createServer(async (req, res) => {
@@ -109,14 +111,20 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
       const pathname = parsedUrl.pathname;
 
       if (pathname === '/healthz' && req.method === 'GET' && !parsedUrl.search) {
-        sendJson(res, 200, {
-          ok: true,
-          service: SERVER_NAME,
-          version: SERVER_VERSION,
-          demoMode: config.demoMode,
-          configuredProviders: [...registry.configuredProviders],
-          toolCount: registry.tools.size,
-        });
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            service: SERVER_NAME,
+            version: SERVER_VERSION,
+            mode,
+            demoMode: mode === 'demo',
+            configuredProviders: [...registry.configuredProviders],
+            toolCount: registry.tools.size,
+          },
+          modeHeader,
+        );
         return;
       }
 
@@ -246,9 +254,9 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
       const id = payload.id;
       const params = isObject(payload.params) ? payload.params : {};
       const respond = (result: unknown, extraHeaders?: Record<string, string>) =>
-        sendJson(res, 200, { jsonrpc: '2.0', id, result }, extraHeaders);
+        sendJson(res, 200, { jsonrpc: '2.0', id, result }, { ...modeHeader, ...extraHeaders });
       const fail = (code: number, message: string) =>
-        sendJson(res, 200, { jsonrpc: '2.0', id, error: { code, message } });
+        sendJson(res, 200, { jsonrpc: '2.0', id, error: { code, message } }, modeHeader);
 
       if (payload.method === 'initialize') {
         const requestedVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
@@ -341,6 +349,7 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
             content: [{ type: 'text', text: JSON.stringify(output) }],
             structuredContent: output,
             isError: false,
+            ...(mode === 'demo' ? { _meta: { simulated: true, mode: 'demo' } } : {}),
           });
         } catch (error) {
           const mcpErr = error instanceof CommerceMcpError

@@ -15,12 +15,15 @@ export type ProviderName =
   | 'loop_returns'
   | 'openapi';
 
+export type CommerceMcpMode = 'demo' | 'live';
+
 export type CommerceMcpErrorCode =
-  | 'PROVIDER_NOT_CONFIGURED'
+  | 'PROVIDER_UNCONFIGURED'
   | 'INVALID_ARGUMENTS'
   | 'TOOL_NOT_FOUND'
   | 'UPSTREAM_HTTP_ERROR'
   | 'UPSTREAM_GRAPHQL_ERROR'
+  | 'SHOPIFY_USER_ERRORS'
   | 'UPSTREAM_TIMEOUT'
   | 'UPSTREAM_NETWORK_ERROR'
   | 'RESPONSE_TOO_LARGE';
@@ -48,6 +51,7 @@ export interface ShopifyProviderConfig {
   readonly accessToken: string;
   readonly apiVersion: string;
   readonly baseUrl?: string;
+  readonly jobPollDelayMs?: number;
 }
 
 export interface SlackProviderConfig {
@@ -144,6 +148,7 @@ export interface CommerceMcpConfig {
   readonly host: string;
   readonly port: number;
   readonly bearerToken: string;
+  readonly mode: CommerceMcpMode;
   readonly demoMode: boolean;
   readonly timeoutMs: number;
   readonly maxResponseBytes: number;

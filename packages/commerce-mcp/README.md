@@ -28,10 +28,10 @@ Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotati
 | **Loop Returns** | 2 (`loop_returns_get_return`, `loop_returns_approve_return`) | `LOOP_RETURNS_API_KEY` | `LOOP_RETURNS_API_BASE_URL` (default `https://api.loopreturns.com/api/v1`) |
 | **OpenAPI Packs** | Dynamic | `COMMERCE_MCP_OPENAPI_PACKS` (comma-separated pack JSON paths) | `COMMERCE_MCP_OPENAPI_AUTH_JSON` |
 
-### Demo Mode vs Fail-Closed Production Mode
+### Strict Demo Mode vs Live Production Mode
 
-- `COMMERCE_MCP_DEMO_MODE=0` (default): Unconfigured providers fail closed with `PROVIDER_NOT_CONFIGURED`.
-- `COMMERCE_MCP_DEMO_MODE=1`: Unconfigured providers return deterministic, `outputSchema`-valid fixture responses for local quickstart testing. Configured providers always execute real upstream HTTP requests even when demo mode is enabled.
+- `COMMERCE_MCP_MODE=live` (default when unset and `COMMERCE_MCP_DEMO_MODE` is not `1`, or automatically activated whenever ANY live provider credential is configured): Never falls back to demo fixtures. Unconfigured providers fail closed with `PROVIDER_UNCONFIGURED` (`status: 503`, MCP `isError: true`).
+- `COMMERCE_MCP_MODE=demo` (or legacy `COMMERCE_MCP_DEMO_MODE=1` when NO live provider credentials are configured): Pure demo mode. All tool calls execute deterministic, `outputSchema`-valid fixtures (never mixed half-live / half-simulated), attach `_meta: { simulated: true, mode: 'demo' }` to MCP tool responses, and set the `x-archway-commerce-mode: demo` HTTP response header.
 
 ## Encrypted Local Credentials Vault (`AES-256-GCM`)
 
