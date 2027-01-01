@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { createContext, Script } from 'node:vm';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
@@ -344,7 +346,7 @@ const COMMANDS: readonly CommandHelp[] = [
     name: 'approvals',
     group: 'runtime',
     usage: 'archway-flows approvals [--flow <slug>] [--limit <n>] [--api <url>] [--token <token>]',
-    summary: 'List runs currently waiting for Action Ledger approval.',
+    summary: 'List runs currently waiting for approval (standalone or Action Ledger).',
     options: [
       ['--flow <slug>', 'Filter pending approvals by flow slug'],
       ['--limit <n>', 'Maximum number of runs to return'],
@@ -507,17 +509,30 @@ function json(value: unknown): string {
 
 export type DryRunStepProvenanceKind = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
 
+export type DryRunCodeEvaluator = (node: Record<string, unknown>, input: unknown) => unknown | Promise<unknown>;
+
+type DryRunSimulationOptionsWithCode = DryRunSimulationOptions & {
+  readonly codeEvaluator?: DryRunCodeEvaluator;
+};
+
+type DryRunStepTraceWithExecutionKind = DryRunStepTrace & {
+  readonly executionKind?: DryRunStepProvenanceKind;
+};
+
 export interface DryRunStepProvenance {
   readonly nodeId: string;
   readonly type: string;
   readonly status: 'succeeded' | 'failed' | 'unreached';
   readonly provenance: DryRunStepProvenanceKind;
   readonly reason: string;
+  readonly inconclusive?: true;
+  readonly dependsOnSyntheticSteps?: readonly string[];
 }
 
 export interface DryRunProvenanceSummary {
   readonly externalCallsExecuted: 0;
   readonly counts: Readonly<Record<DryRunStepProvenanceKind, number>>;
+  readonly inconclusive: readonly string[];
   readonly steps: readonly DryRunStepProvenance[];
 }
 
@@ -525,7 +540,26 @@ interface DeclaredNodeInfo {
   readonly id: string;
   readonly type: string;
   readonly node: Record<string, unknown>;
+  readonly parentLoopId?: string;
 }
+
+const DRY_RUN_CODE_TIMEOUT_MS = 150;
+const DRY_RUN_CODE_MAX_SOURCE_BYTES = 512 * 1024;
+const DRY_RUN_CODE_MAX_JSON_BYTES = 1024 * 1024;
+const DRY_RUN_MAX_FALLBACK_CODE_PASSES = 64;
+const JS_CODE_LANGUAGES = new Set(['javascript', 'js', 'typescript', 'ts']);
+const EXPORT_DEFAULT_LINE_RE = /(^|\r?\n)([ \t]*)export\s+default\s+/;
+const DISALLOWED_IMPORT_LINE_RE = /(^|\r?\n)[ \t]*import\s+(?:[\s\S]*?\s+from\s+)?['"]/;
+const STEP_REF_PATH_RE = /^steps\.([a-z_][a-z0-9_]{0,62})(?:\.|$)/;
+const LOOP_REF_PATH_RE = /^loop(?:\.|$)/;
+const EXPR_STEP_REF_RE = /(?<![A-Za-z0-9_$.])steps\.([a-z_][a-z0-9_]{0,62})(?![A-Za-z0-9_])/g;
+const EXPR_LOOP_REF_RE = /(?<![A-Za-z0-9_$.])loop(?:\.[A-Za-z_][A-Za-z0-9_]*|(?![A-Za-z0-9_]))/;
+const EXPR_STRING_LITERAL_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
+const NODE_DATA_INPUT_KEYS = [
+  'input', 'args', 'params', 'query', 'output', 'fields', 'merge', 'source', 'items',
+  'left', 'right', 'sourceA', 'sourceB', 'keyExpr', 'key', 'body', 'headers', 'url',
+  'mapping', 'template', 'status', 'instructions',
+] as const;
 
 const PURE_KERNEL_NODE_TYPES = new Set([
   'transform',
@@ -548,10 +582,125 @@ const PURE_KERNEL_NODE_TYPES = new Set([
 const EXTERNAL_ACTION_NODE_TYPES = new Set(['cli', 'subflow', 'agent', 'agent_loop']);
 const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+function isJsCodeNodeDef(node: Record<string, unknown> | undefined): boolean {
+  if (!node || node.type !== 'code' || typeof node.code !== 'string') return false;
+  if (node.language === undefined) return true;
+  return typeof node.language === 'string' && JS_CODE_LANGUAGES.has(node.language.toLowerCase());
+}
+
+function stripOptionalTypeScript(source: string): string {
+  const mod = nodeModule as { stripTypeScriptTypes?: (code: string) => string };
+  if (typeof mod.stripTypeScriptTypes !== 'function') {
+    throw new Error('TypeScript dry-run code evaluation requires Node.js stripTypeScriptTypes support');
+  }
+  return mod.stripTypeScriptTypes(source);
+}
+
+export function evaluateDryRunJsCode(node: Record<string, unknown>, input: unknown): unknown {
+  const rawCode = typeof node.code === 'string' ? node.code : '';
+  if (!rawCode.trim()) throw new Error('Code node source must be non-empty');
+  if (Buffer.byteLength(rawCode, 'utf8') > DRY_RUN_CODE_MAX_SOURCE_BYTES) {
+    throw new Error(`Code node source exceeds ${DRY_RUN_CODE_MAX_SOURCE_BYTES} bytes`);
+  }
+  if (DISALLOWED_IMPORT_LINE_RE.test(rawCode)) {
+    throw new Error('Static imports are not allowed in dry-run code evaluation');
+  }
+  const lang = typeof node.language === 'string' ? node.language.toLowerCase() : 'javascript';
+  const isTs = lang === 'typescript' || lang === 'ts';
+
+  let preparedBody: string;
+  if (EXPORT_DEFAULT_LINE_RE.test(rawCode)) {
+    const stripped = isTs ? stripOptionalTypeScript(rawCode) : rawCode;
+    preparedBody = stripped.replace(EXPORT_DEFAULT_LINE_RE, '$1$2const __archway_default__ = ');
+  } else {
+    const wrappedSource = isTs
+      ? `function __archway_entry__(input: any) {\n${rawCode}\n; if (typeof run === 'function') { return run(input); }\nif (typeof main === 'function') { return main(input); }\n}`
+      : `function __archway_entry__(input) {\n${rawCode}\n; if (typeof run === 'function') { return run(input); }\nif (typeof main === 'function') { return main(input); }\n}`;
+    const stripped = isTs ? stripOptionalTypeScript(wrappedSource) : wrappedSource;
+    preparedBody = `${stripped}\nconst __archway_default__ = __archway_entry__;`;
+  }
+
+  let inputJson: string;
+  try {
+    inputJson = JSON.stringify(input === undefined ? null : input);
+  } catch {
+    throw new Error('Code node input is not JSON-serializable');
+  }
+  if (typeof inputJson !== 'string') inputJson = 'null';
+  if (Buffer.byteLength(inputJson, 'utf8') > DRY_RUN_CODE_MAX_JSON_BYTES) {
+    throw new Error(`Code node input exceeds ${DRY_RUN_CODE_MAX_JSON_BYTES} bytes`);
+  }
+
+  const sandbox = Object.create(null) as Record<string, unknown>;
+  Object.defineProperty(sandbox, '__archwayInputJson__', {
+    value: inputJson,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const context = createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  const runnerSource = [
+    '"use strict";',
+    '(() => {',
+    '  const __jsonParse = JSON.parse;',
+    '  const __jsonStringify = JSON.stringify;',
+    '  const __objectFreeze = Object.freeze;',
+    '  const __objectIsFrozen = Object.isFrozen;',
+    '  const __objectKeys = Object.keys;',
+    '  const __rawInput = __archwayInputJson__;',
+    '  delete globalThis.__archwayInputJson__;',
+    '  const __deepFreeze = (val, depth) => {',
+    '    if (depth > 64 || val === null || typeof val !== "object") return val;',
+    '    if (!__objectIsFrozen(val)) __objectFreeze(val);',
+    '    const keys = __objectKeys(val);',
+    '    for (let i = 0; i < keys.length; i++) __deepFreeze(val[keys[i]], depth + 1);',
+    '    return val;',
+    '  };',
+    '  const __input = __deepFreeze(__jsonParse(__rawInput), 0);',
+    '  const __entry = (() => {',
+    preparedBody,
+    '    return __archway_default__;',
+    '  })();',
+    '  if (typeof __entry !== "function") {',
+    '    throw new TypeError("Code node default export must be a function");',
+    '  }',
+    '  const __out = __entry(__input);',
+    '  if (__out !== null && (typeof __out === "object" || typeof __out === "function") && typeof __out.then === "function") {',
+    '    throw new TypeError("Async code nodes are not supported in synchronous dry-run evaluation");',
+    '  }',
+    '  if (__out === undefined) return "null";',
+    '  const __serialized = __jsonStringify(__out);',
+    '  if (typeof __serialized !== "string") {',
+    '    throw new TypeError("Code node must return a JSON-serializable value");',
+    '  }',
+    '  return __serialized;',
+    '})()',
+  ].join('\n');
+
+  const script = new Script(runnerSource, { filename: 'archway-dry-run-code.js' });
+  const serializedOutput = script.runInContext(context, { timeout: DRY_RUN_CODE_TIMEOUT_MS }) as unknown;
+  if (typeof serializedOutput !== 'string') {
+    throw new Error('Code node evaluation did not return serialized JSON');
+  }
+  if (Buffer.byteLength(serializedOutput, 'utf8') > DRY_RUN_CODE_MAX_JSON_BYTES) {
+    throw new Error(`Code node output exceeds ${DRY_RUN_CODE_MAX_JSON_BYTES} bytes`);
+  }
+  const parsed = JSON.parse(serializedOutput) as unknown;
+  if (scanRawSecrets(parsed).length > 0) {
+    throw new Error('Raw secrets forbidden in code output');
+  }
+  return parsed;
+}
+
 function collectDeclaredNodes(
   rawNodes: unknown,
   out: DeclaredNodeInfo[],
   byId: Map<string, Record<string, unknown>>,
+  loopParents: Map<string, string>,
+  parentLoopId?: string,
   depth = 0,
 ): void {
   if (depth > 16 || !Array.isArray(rawNodes)) return;
@@ -559,24 +708,121 @@ function collectDeclaredNodes(
     if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.type !== 'string') continue;
     if (!byId.has(entry.id)) {
       byId.set(entry.id, entry);
-      out.push({ id: entry.id, type: entry.type, node: entry });
+      if (parentLoopId !== undefined) loopParents.set(entry.id, parentLoopId);
+      out.push({ id: entry.id, type: entry.type, node: entry, ...(parentLoopId !== undefined ? { parentLoopId } : {}) });
     }
     if (entry.type === 'for_each') {
       if (Array.isArray(entry.body)) {
-        collectDeclaredNodes(entry.body, out, byId, depth + 1);
+        collectDeclaredNodes(entry.body, out, byId, loopParents, entry.id, depth + 1);
       } else if (isRecord(entry.body) && Array.isArray(entry.body.nodes)) {
-        collectDeclaredNodes(entry.body.nodes, out, byId, depth + 1);
+        collectDeclaredNodes(entry.body.nodes, out, byId, loopParents, entry.id, depth + 1);
       }
     }
   }
 }
 
+function collectEdgeLoopParents(
+  rawEdges: unknown,
+  nodeMap: Map<string, Record<string, unknown>>,
+  loopParents: Map<string, string>,
+): void {
+  if (!Array.isArray(rawEdges)) return;
+  const edges = rawEdges.filter(
+    (e): e is { from: string; to: string; port: string } =>
+      isRecord(e) && typeof e.from === 'string' && typeof e.to === 'string' && typeof e.port === 'string',
+  );
+  for (const [id, node] of nodeMap) {
+    if (node.type !== 'for_each' || Array.isArray(node.body) || (isRecord(node.body) && Array.isArray(node.body.nodes))) {
+      continue;
+    }
+    const starts = edges.filter(e => e.from === id && (e.port === 'item' || e.port === 'body')).map(e => e.to);
+    const seen = new Set<string>(starts);
+    const queue = [...starts];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (!loopParents.has(curr)) loopParents.set(curr, id);
+      for (const e of edges) {
+        if (e.from === curr && e.to !== id && !seen.has(e.to)) {
+          seen.add(e.to);
+          queue.push(e.to);
+        }
+      }
+    }
+  }
+}
+
+function extractStepAndLoopRefs(
+  value: unknown,
+  stepRefs: Set<string>,
+  state: { usesLoop: boolean },
+  allowBareScopeString = false,
+  depth = 0,
+): void {
+  if (depth > 32 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (!allowBareScopeString) return;
+    const stepMatch = STEP_REF_PATH_RE.exec(value);
+    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
+    if (LOOP_REF_PATH_RE.test(value)) state.usesLoop = true;
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractStepAndLoopRefs(item, stepRefs, state, false, depth + 1);
+    return;
+  }
+  if (!isRecord(value)) return;
+  if (typeof value.$expr === 'string') {
+    const stripped = value.$expr.replace(EXPR_STRING_LITERAL_RE, '""');
+    EXPR_STEP_REF_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = EXPR_STEP_REF_RE.exec(stripped)) !== null) {
+      if (match[1]) stepRefs.add(match[1]);
+    }
+    if (EXPR_LOOP_REF_RE.test(stripped)) state.usesLoop = true;
+    return;
+  }
+  if (typeof value.path === 'string') {
+    const stepMatch = STEP_REF_PATH_RE.exec(value.path);
+    if (stepMatch?.[1]) stepRefs.add(stepMatch[1]);
+    if (LOOP_REF_PATH_RE.test(value.path)) state.usesLoop = true;
+  }
+  for (const child of Object.values(value)) {
+    extractStepAndLoopRefs(child, stepRefs, state, false, depth + 1);
+  }
+}
+
+function collectNodeDependencyRefs(
+  nodeDef: Record<string, unknown> | undefined,
+  mode: 'condition' | 'inputs',
+): { readonly stepRefs: Set<string>; readonly usesLoop: boolean } {
+  const stepRefs = new Set<string>();
+  const state = { usesLoop: false };
+  if (!nodeDef) return { stepRefs, usesLoop: false };
+  if (mode === 'condition') {
+    if (nodeDef.type === 'branch') {
+      extractStepAndLoopRefs(nodeDef.condition, stepRefs, state, false, 0);
+    } else if (nodeDef.type === 'switch' && Array.isArray(nodeDef.cases)) {
+      for (const entry of nodeDef.cases) {
+        if (!isRecord(entry)) continue;
+        extractStepAndLoopRefs(entry.condition ?? entry.when, stepRefs, state, false, 0);
+      }
+    }
+    return { stepRefs, usesLoop: state.usesLoop };
+  }
+  for (const key of NODE_DATA_INPUT_KEYS) {
+    if (Object.hasOwn(nodeDef, key)) {
+      extractStepAndLoopRefs(nodeDef[key], stepRefs, state, true, 0);
+    }
+  }
+  return { stepRefs, usesLoop: state.usesLoop };
+}
+
 function classifyDryRunStep(
-  step: DryRunStepTrace,
+  step: DryRunStepTraceWithExecutionKind,
   nodeDef: Record<string, unknown> | undefined,
   executedReadOnlyHooks: number,
 ): { readonly provenance: DryRunStepProvenanceKind; readonly reason: string } {
-  if (step.usedPinData) {
+  if (step.usedPinData || step.executionKind === 'pinned') {
     return { provenance: 'pinned', reason: 'pin_data' };
   }
   const outputObj = isRecord(step.output) ? step.output : null;
@@ -620,7 +866,11 @@ function classifyDryRunStep(
       : { provenance: 'simulated', reason: 'synthetic_file_transform_output' };
   }
   if (step.type === 'code') {
+    if (step.executionKind === 'executed') {
+      return { provenance: 'executed', reason: 'code_evaluated' };
+    }
     const isStubbedCode =
+      step.executionKind === 'simulated' ||
       step.skippedWrite === true ||
       (outputObj !== null &&
         outputObj.dryRun === true &&
@@ -630,6 +880,9 @@ function classifyDryRunStep(
       : { provenance: 'executed', reason: 'code_evaluated' };
   }
   if (step.type === 'query' || step.type === 'refresh_entity') {
+    if (step.executionKind === 'executed') {
+      return { provenance: 'executed', reason: 'read_only_hook_executed' };
+    }
     const isSynthetic = outputObj !== null && outputObj.dryRun === true;
     return !isSynthetic && executedReadOnlyHooks > 0
       ? { provenance: 'executed', reason: 'read_only_hook_executed' }
@@ -650,38 +903,91 @@ function classifyDryRunStep(
   if (PURE_KERNEL_NODE_TYPES.has(step.type)) {
     return { provenance: 'executed', reason: 'kernel_evaluated' };
   }
-  return { provenance: 'simulated', reason: 'synthetic_dry_run_output' };
+  return { provenance: step.executionKind ?? 'simulated', reason: 'synthetic_dry_run_output' };
 }
 
 export function buildDryRunProvenance(
   definition: unknown,
-  result: DryRunSimulationResult & { readonly trace?: readonly DryRunStepTrace[] },
+  result: DryRunSimulationResult & { readonly trace?: readonly DryRunStepTraceWithExecutionKind[] },
 ): DryRunProvenanceSummary {
   const declaredNodes: DeclaredNodeInfo[] = [];
   const nodeMap = new Map<string, Record<string, unknown>>();
+  const loopParents = new Map<string, string>();
   if (isRecord(definition)) {
-    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap);
+    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap, loopParents);
+    collectEdgeLoopParents(definition.edges, nodeMap, loopParents);
   }
-  const traceSteps: readonly DryRunStepTrace[] = Array.isArray(result.steps)
+  const traceSteps: readonly DryRunStepTraceWithExecutionKind[] = Array.isArray(result.steps)
     ? result.steps
     : Array.isArray(result.trace)
       ? result.trace
       : [];
   const reachedIds = new Set<string>();
   const classifiedSteps: DryRunStepProvenance[] = [];
+  const syntheticSourcesByStep = new Map<string, Set<string>>();
+  const inconclusiveBranchIds: string[] = [];
+  const seenInconclusive = new Set<string>();
+
+  const collectSyntheticDeps = (nodeId: string, refs: { readonly stepRefs: Set<string>; readonly usesLoop: boolean }): string[] => {
+    const found = new Set<string>();
+    for (const refId of refs.stepRefs) {
+      const sources = syntheticSourcesByStep.get(refId);
+      if (sources) {
+        for (const src of sources) found.add(src);
+      }
+    }
+    if (refs.usesLoop) {
+      const parentLoop = loopParents.get(nodeId);
+      if (parentLoop) {
+        const sources = syntheticSourcesByStep.get(parentLoop);
+        if (sources) {
+          for (const src of sources) found.add(src);
+        }
+      }
+    }
+    return [...found];
+  };
+
   for (const step of traceSteps) {
     reachedIds.add(step.nodeId);
+    const nodeDef = nodeMap.get(step.nodeId);
     const { provenance, reason } = classifyDryRunStep(
       step,
-      nodeMap.get(step.nodeId),
+      nodeDef,
       result.executedReadOnlyHooks,
     );
+    let inconclusiveDeps: string[] = [];
+    if (step.type === 'branch' || step.type === 'switch') {
+      inconclusiveDeps = collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'condition'));
+      if (inconclusiveDeps.length > 0 && !seenInconclusive.has(step.nodeId)) {
+        seenInconclusive.add(step.nodeId);
+        inconclusiveBranchIds.push(step.nodeId);
+      }
+    }
+    if (provenance === 'simulated' || provenance === 'suppressed') {
+      syntheticSourcesByStep.set(step.nodeId, new Set([step.nodeId]));
+    } else if (provenance === 'pinned') {
+      syntheticSourcesByStep.delete(step.nodeId);
+    } else if (provenance === 'executed') {
+      const inheritedDeps =
+        step.type === 'branch' || step.type === 'switch'
+          ? inconclusiveDeps
+          : collectSyntheticDeps(step.nodeId, collectNodeDependencyRefs(nodeDef, 'inputs'));
+      if (inheritedDeps.length > 0) {
+        syntheticSourcesByStep.set(step.nodeId, new Set(inheritedDeps));
+      } else {
+        syntheticSourcesByStep.delete(step.nodeId);
+      }
+    }
     classifiedSteps.push({
       nodeId: step.nodeId,
       type: step.type,
       status: step.status,
       provenance,
       reason,
+      ...(inconclusiveDeps.length > 0
+        ? { inconclusive: true as const, dependsOnSyntheticSteps: inconclusiveDeps }
+        : {}),
     });
   }
   for (const declared of declaredNodes) {
@@ -708,7 +1014,139 @@ export function buildDryRunProvenance(
   return {
     externalCallsExecuted: 0,
     counts,
+    inconclusive: inconclusiveBranchIds,
     steps: classifiedSteps,
+  };
+}
+
+async function runCliDryRun(
+  definition: unknown,
+  triggerPayload: unknown,
+): Promise<{
+  readonly result: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] };
+  readonly provenance: DryRunProvenanceSummary;
+}> {
+  const declaredNodes: DeclaredNodeInfo[] = [];
+  const nodeMap = new Map<string, Record<string, unknown>>();
+  const loopParents = new Map<string, string>();
+  if (isRecord(definition)) {
+    collectDeclaredNodes(definition.nodes, declaredNodes, nodeMap, loopParents);
+    collectEdgeLoopParents(definition.edges, nodeMap, loopParents);
+  }
+  const existingPins: Record<string, unknown> =
+    isRecord(definition) && isRecord(definition.pinData) ? { ...definition.pinData } : {};
+
+  let nativeCodeEvaluatorCalled = false;
+  const trackedEvaluator: DryRunCodeEvaluator = (node, input) => {
+    nativeCodeEvaluatorCalled = true;
+    return evaluateDryRunJsCode(node, input);
+  };
+
+  let simResult: DryRunSimulationResult = await simulateFlowDryRun(definition, {
+    ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+    codeEvaluator: trackedEvaluator,
+  } as DryRunSimulationOptionsWithCode);
+
+  const evaluatedCodeOutputs = new Map<string, unknown>();
+
+  if (!nativeCodeEvaluatorCalled && simResult.ok) {
+    for (let pass = 0; pass < DRY_RUN_MAX_FALLBACK_CODE_PASSES; pass++) {
+      const stepCounts = new Map<string, number>();
+      for (const s of simResult.steps) {
+        stepCounts.set(s.nodeId, (stepCounts.get(s.nodeId) ?? 0) + 1);
+      }
+      let targetIdx = -1;
+      for (let i = 0; i < simResult.steps.length; i++) {
+        const step = simResult.steps[i]!;
+        if (
+          step.type !== 'code' ||
+          step.status !== 'succeeded' ||
+          step.usedPinData ||
+          step.skippedWrite !== true ||
+          evaluatedCodeOutputs.has(step.nodeId) ||
+          (stepCounts.get(step.nodeId) ?? 0) !== 1
+        ) {
+          continue;
+        }
+        const nodeDef = nodeMap.get(step.nodeId);
+        if (!isJsCodeNodeDef(nodeDef) || (nodeDef?.runMode !== undefined && nodeDef.runMode !== 'live')) {
+          continue;
+        }
+        if (isRecord(step.output) && step.output.dryRun === true && step.output.skippedWrite === true) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) break;
+      const targetStep = simResult.steps[targetIdx]!;
+      const targetNodeDef = nodeMap.get(targetStep.nodeId)!;
+      const resolvedInput = isRecord(targetStep.output) ? targetStep.output.args : undefined;
+      try {
+        const evaluated = evaluateDryRunJsCode(targetNodeDef, resolvedInput);
+        evaluatedCodeOutputs.set(targetStep.nodeId, evaluated);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const failedStep: DryRunStepTraceWithExecutionKind = {
+          nodeId: targetStep.nodeId,
+          type: targetStep.type,
+          status: 'failed',
+          usedPinData: false,
+          executionKind: 'executed',
+          ...(targetStep.durationMs !== undefined ? { durationMs: targetStep.durationMs } : {}),
+          error: message,
+        };
+        const prefixSteps: DryRunStepTraceWithExecutionKind[] = simResult.steps.slice(0, targetIdx).map((s) => {
+          if (!evaluatedCodeOutputs.has(s.nodeId)) return s;
+          const { skippedWrite: _omit, ...rest } = s;
+          return { ...rest, usedPinData: false, executionKind: 'executed' as const };
+        });
+        simResult = {
+          ...simResult,
+          ok: false,
+          finalStatus: 'failed',
+          error: message,
+          steps: [...prefixSteps, failedStep],
+        };
+        break;
+      }
+      const nextPins: Record<string, unknown> = { ...existingPins };
+      for (const [nodeId, outVal] of evaluatedCodeOutputs) {
+        nextPins[nodeId] = outVal;
+      }
+      simResult = await simulateFlowDryRun(definition, {
+        ...(triggerPayload !== undefined ? { triggerPayload } : {}),
+        pinData: nextPins,
+        codeEvaluator: trackedEvaluator,
+      } as DryRunSimulationOptionsWithCode);
+      if (!simResult.ok) break;
+    }
+  }
+
+  const normalizedSteps: DryRunStepTraceWithExecutionKind[] = (simResult.steps as readonly DryRunStepTraceWithExecutionKind[]).map((step) => {
+    if (!evaluatedCodeOutputs.has(step.nodeId)) return step;
+    const { skippedWrite: _omit, ...rest } = step;
+    return {
+      ...rest,
+      usedPinData: false,
+      executionKind: 'executed' as const,
+    };
+  });
+
+  const normalizedResult: DryRunSimulationResult & { readonly steps: readonly DryRunStepTraceWithExecutionKind[] } = {
+    ...simResult,
+    steps: normalizedSteps,
+  };
+  const provenance = buildDryRunProvenance(definition, normalizedResult);
+  const stepsWithExecutionKind: DryRunStepTraceWithExecutionKind[] = normalizedSteps.map((step, index) => ({
+    ...step,
+    executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
+  }));
+  return {
+    result: {
+      ...normalizedResult,
+      steps: stepsWithExecutionKind,
+    },
+    provenance,
   };
 }
 
@@ -1303,8 +1741,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     }
     if (command === 'test') {
       const definition = await readJson(options.path);
-      const result = await simulateFlowDryRun(definition, options.trigger ? { triggerPayload: await readJson(options.trigger) } : {});
-      const provenance = buildDryRunProvenance(definition, result);
+      const triggerPayload = options.trigger ? await readJson(options.trigger) : undefined;
+      const { result, provenance } = await runCliDryRun(definition, triggerPayload);
       io.stdout(json({ ...result, provenance }));
       return result.ok ? 0 : 1;
     }

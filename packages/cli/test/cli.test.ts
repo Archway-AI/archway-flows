@@ -1330,7 +1330,7 @@ test('test command emits accurate provenance across executed, simulated, pinned,
       { id: 'sim_refresh', type: 'refresh_entity', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
       { id: 'wait_step', type: 'wait', durationSec: 3600 },
       { id: 'http_read', type: 'http_request', method: 'GET', url: 'https://api.example.com/v1/orders' },
-      { id: 'code_stub', type: 'code', language: 'javascript', code: 'export default function run(input) { return input; }', input: {} },
+      { id: 'code_stub', type: 'code', language: 'wasm', wasmBase64: 'AGFzbQEAAA==', input: {} },
       { id: 'check_tier', type: 'branch', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'VIP' } },
       { id: 'approve_hold', type: 'approval', title: 'Approve VIP hold', input: { order_id: 'ord_1' } },
       { id: 'http_write', type: 'http_request', method: 'POST', url: 'https://api.example.com/v1/holds', sideEffects: 'non_idempotent', idempotencyKey: 'hold:ord_1', body: {} },
@@ -1393,6 +1393,7 @@ test('test command emits accurate provenance across executed, simulated, pinned,
     suppressed: 3,
     skipped: 2,
   });
+  assert.deepEqual(body.provenance.inconclusive, []);
 
   // Evaluated code node (e.g., when simulator runs with codeEvaluator) classifies as executed.
   const evaluatedCodeProvenance = buildDryRunProvenance(
@@ -1436,8 +1437,292 @@ test('test command emits accurate provenance across executed, simulated, pinned,
   assert.deepEqual(invalidBody.provenance, {
     externalCallsExecuted: 0,
     counts: { executed: 0, simulated: 0, pinned: 0, suppressed: 0, skipped: 0 },
+    inconclusive: [],
     steps: [],
   });
+});
+
+test('test command evaluates JS code nodes in a bounded isolated VM so $785 VIP order routes to VIP branch', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-code-vip-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'b'.repeat(64)}`;
+  const vipFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'vip-order-routing',
+    title: 'VIP order routing via Shopify Flow code + branch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'webhook', provider: 'shopify', topic: 'orders/paid' },
+    nodes: [
+      {
+        id: 'parse_order',
+        type: 'code',
+        language: 'javascript',
+        code: [
+          'export default function run(input) {',
+          '  const amount = Number(String(input.total_price ?? "0").trim());',
+          '  const tags = String(input.customer_tags ?? "").split(",").map(t => t.trim().toLowerCase()).filter(Boolean);',
+          '  return { values: { total: Number.isFinite(amount) ? amount : 0 }, lists: { tags }, isVip: amount >= 250 && tags.includes("vip") };',
+          '}',
+        ].join('\n'),
+        input: {
+          total_price: { $expr: 'trigger.payload.total_price' },
+          customer_tags: { $expr: 'trigger.payload.customer.tags' },
+        },
+      },
+      {
+        id: 'is_vip',
+        type: 'branch',
+        condition: {
+          op: 'and',
+          children: [
+            { op: 'gt', path: 'steps.parse_order.output.values.total', value: 250 },
+            { op: 'contains', path: 'steps.parse_order.output.lists.tags', value: 'vip' },
+          ],
+        },
+      },
+      {
+        id: 'format_vip_msg',
+        type: 'code',
+        language: 'javascript',
+        code: 'export default function run(input) { return { text: `VIP ${input.name} ($${input.total.toFixed(2)})` }; }',
+        input: {
+          name: { $expr: 'trigger.payload.name' },
+          total: { $expr: 'steps.parse_order.output.values.total' },
+        },
+      },
+      {
+        id: 'tag_vip',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.payload.id' }, tag: 'VIP-Order' },
+      },
+      {
+        id: 'mark_standard',
+        type: 'connect_tool',
+        tool: 'shopify_update_order_note',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'trigger.payload.id' }, note: 'Standard order' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'parse_order' },
+      { from: 'parse_order', port: 'out', to: 'is_vip' },
+      { from: 'is_vip', port: 'true', to: 'format_vip_msg' },
+      { from: 'format_vip_msg', port: 'out', to: 'tag_vip' },
+      { from: 'is_vip', port: 'false', to: 'mark_standard' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'vip-routing.flow.json');
+  const vipTriggerPath = join(workDir, 'vip-785.json');
+  const standardTriggerPath = join(workDir, 'standard-49.json');
+  await writeFile(flowPath, JSON.stringify(vipFlow));
+  await writeFile(vipTriggerPath, JSON.stringify({
+    provider: 'shopify',
+    eventType: 'orders/paid',
+    payload: { id: '820982911946154500', name: '#1042', total_price: '785.00', customer: { tags: 'VIP, repeat' } },
+  }));
+  await writeFile(standardTriggerPath, JSON.stringify({
+    provider: 'shopify',
+    eventType: 'orders/paid',
+    payload: { id: '820982911946154501', name: '#1043', total_price: '49.00', customer: { tags: 'newsletter' } },
+  }));
+
+  const vipCap = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', vipTriggerPath, '--dry-run'], vipCap.io), 0);
+  const vipBody = JSON.parse(vipCap.out()) as {
+    ok: boolean;
+    executedExternalWrites: number;
+    steps: Array<{ nodeId: string; type: string; status: string; usedPinData: boolean; executionKind?: string; output?: Record<string, unknown> }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(vipBody.ok, true);
+  assert.equal(vipBody.executedExternalWrites, 0);
+
+  const parseStep = vipBody.steps.find(s => s.nodeId === 'parse_order');
+  assert.ok(parseStep);
+  assert.equal(parseStep.executionKind, 'executed');
+  assert.equal(parseStep.usedPinData, false);
+  assert.deepEqual(parseStep.output, { values: { total: 785 }, lists: { tags: ['vip', 'repeat'] }, isVip: true });
+
+  const branchStep = vipBody.steps.find(s => s.nodeId === 'is_vip');
+  assert.equal(branchStep?.executionKind, 'executed');
+  assert.deepEqual(branchStep?.output, { result: true });
+
+  const formatStep = vipBody.steps.find(s => s.nodeId === 'format_vip_msg');
+  assert.equal(formatStep?.executionKind, 'executed');
+  assert.deepEqual(formatStep?.output, { text: 'VIP #1042 ($785.00)' });
+
+  // VIP branch is selected; Standard branch is NOT selected.
+  assert.ok(vipBody.steps.some(s => s.nodeId === 'tag_vip'));
+  assert.equal(vipBody.steps.some(s => s.nodeId === 'mark_standard'), false);
+  assert.deepEqual(vipBody.provenance.inconclusive, []);
+
+  const vipProvByNode = new Map(vipBody.provenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(vipProvByNode.get('parse_order')?.provenance, 'executed');
+  assert.equal(vipProvByNode.get('parse_order')?.reason, 'code_evaluated');
+  assert.equal(vipProvByNode.get('format_vip_msg')?.provenance, 'executed');
+  assert.equal(vipProvByNode.get('tag_vip')?.provenance, 'suppressed');
+  assert.equal(vipProvByNode.get('mark_standard')?.provenance, 'skipped');
+  assert.equal(vipProvByNode.get('mark_standard')?.status, 'unreached');
+
+  // Verify a $49 standard order selects Standard and skips VIP.
+  const stdCap = capture();
+  assert.equal(await runCli(['test', flowPath, '--trigger', standardTriggerPath, '--dry-run'], stdCap.io), 0);
+  const stdBody = JSON.parse(stdCap.out()) as {
+    ok: boolean;
+    steps: Array<{ nodeId: string; executionKind?: string }>;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(stdBody.ok, true);
+  assert.ok(stdBody.steps.some(s => s.nodeId === 'mark_standard'));
+  assert.equal(stdBody.steps.some(s => s.nodeId === 'tag_vip'), false);
+  assert.deepEqual(stdBody.provenance.inconclusive, []);
+});
+
+test('test command JS code evaluator enforces null-prototype isolation, frozen input, no eval/wasm, timeout, and secret scanning', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-code-sec-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const makeCodeFlow = (slug: string, code: string) => ({
+    schema: 'archway.flows.definition.v1',
+    slug,
+    title: slug,
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'run_js', type: 'code', language: 'javascript', code, input: { nested: { total: 785 } } }],
+    edges: [{ from: 'start', port: 'out', to: 'run_js' }],
+  });
+
+  // 1. Isolation probes: zero process/require/fetch, frozen input, eval/Function/WASM blocked.
+  const probePath = join(workDir, 'probe.flow.json');
+  await writeFile(probePath, JSON.stringify(makeCodeFlow('code-probe', [
+    'export default function run(input) {',
+    '  let mutateBlocked = false;',
+    '  try { input.nested.total = 0; } catch (e) { mutateBlocked = e instanceof TypeError; }',
+    '  let evalBlocked = false;',
+    '  try { eval("1+1"); } catch (e) { evalBlocked = e.name === "EvalError"; }',
+    '  let escapeBlocked = false;',
+    '  try { input.constructor.constructor("return process")(); } catch (e) { escapeBlocked = e.name === "EvalError"; }',
+    '  let wasmBlocked = false;',
+    '  try { new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])); } catch (e) { wasmBlocked = e.name === "CompileError"; }',
+    '  return {',
+    '    hasProcess: typeof process !== "undefined",',
+    '    hasRequire: typeof require !== "undefined",',
+    '    hasFetch: typeof fetch !== "undefined",',
+    '    mutateBlocked,',
+    '    evalBlocked,',
+    '    escapeBlocked,',
+    '    wasmBlocked,',
+    '    total: input.nested.total,',
+    '  };',
+    '}',
+  ].join('\n'))));
+  const probeCap = capture();
+  assert.equal(await runCli(['test', probePath, '--dry-run'], probeCap.io), 0);
+  const probeBody = JSON.parse(probeCap.out()) as { ok: boolean; steps: Array<{ executionKind?: string; output?: Record<string, unknown> }> };
+  assert.equal(probeBody.ok, true);
+  assert.equal(probeBody.steps[0]?.executionKind, 'executed');
+  assert.deepEqual(probeBody.steps[0]?.output, {
+    hasProcess: false,
+    hasRequire: false,
+    hasFetch: false,
+    mutateBlocked: true,
+    evalBlocked: true,
+    escapeBlocked: true,
+    wasmBlocked: true,
+    total: 785,
+  });
+
+  // 2. Infinite loop hits the 150ms VM timeout and fails closed.
+  const loopPath = join(workDir, 'loop.flow.json');
+  await writeFile(loopPath, JSON.stringify(makeCodeFlow('code-timeout', 'export default function run() { while (true) {} }')));
+  const loopCap = capture();
+  assert.equal(await runCli(['test', loopPath, '--dry-run'], loopCap.io), 1);
+  const loopBody = JSON.parse(loopCap.out()) as { ok: boolean; error?: string; steps: Array<{ status: string; executionKind?: string }> };
+  assert.equal(loopBody.ok, false);
+  assert.match(loopBody.error ?? '', /timed out/i);
+  assert.equal(loopBody.steps[0]?.status, 'failed');
+  assert.equal(loopBody.steps[0]?.executionKind, 'executed');
+
+  // 3. Raw secret returned from code fails closed.
+  const leakPath = join(workDir, 'leak.flow.json');
+  await writeFile(leakPath, JSON.stringify(makeCodeFlow(
+    'code-secret',
+    'export default function run() { return { token: ["sk", "live", "0123456789abcdef0123456789abcdef"].join("_") }; }',
+  )));
+  const leakCap = capture();
+  assert.equal(await runCli(['test', leakPath, '--dry-run'], leakCap.io), 1);
+  const leakBody = JSON.parse(leakCap.out()) as { ok: boolean; error?: string };
+  assert.equal(leakBody.ok, false);
+  assert.match(leakBody.error ?? '', /Raw secrets forbidden/);
+});
+
+test('test command flags branches reading synthetic or suppressed steps in provenance.inconclusive', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-inconclusive-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+  const schemaHash = `sha256:${'c'.repeat(64)}`;
+  const flowDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-branches-demo',
+    title: 'Inconclusive branch provenance',
+    tenant: { connectProfileSlug: 'store-primary' },
+    pinData: {
+      pinned_order: { fulfillment_status: 'unfulfilled' },
+    },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'pinned_order', type: 'query', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'check_pinned', type: 'branch', condition: { op: 'eq', path: 'steps.pinned_order.output.fulfillment_status', value: 'unfulfilled' } },
+      { id: 'wait_48h', type: 'wait', durationSec: 172800 },
+      { id: 'refresh_order', type: 'refresh_entity', tool: 'shopify_get_order', schemaHash, sideEffects: 'none', args: { order_id: 'ord_1' } },
+      { id: 'check_direct_stub', type: 'branch', condition: { op: 'eq', path: 'steps.refresh_order.output.fulfillment_status', value: 'unfulfilled' } },
+      { id: 'shape_refresh', type: 'transform', input: {}, fields: { status: { $expr: 'steps.refresh_order.output.fulfillment_status' } } },
+      { id: 'check_transitive_stub', type: 'branch', condition: { op: 'eq', path: 'steps.shape_refresh.output.status', value: 'unfulfilled' } },
+      { id: 'tag_order', type: 'connect_tool', tool: 'shopify_add_order_tag', schemaHash, sideEffects: 'idempotent', args: { order_id: 'ord_1', tag: 'late' } },
+      { id: 'check_suppressed_write', type: 'branch', condition: { op: 'eq', path: 'steps.tag_order.output.ok', value: true } },
+      { id: 'done_true', type: 'noop', output: { path: 'true' } },
+      { id: 'done_false', type: 'noop', output: { path: 'false' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'pinned_order' },
+      { from: 'pinned_order', port: 'out', to: 'check_pinned' },
+      { from: 'check_pinned', port: 'true', to: 'wait_48h' },
+      { from: 'wait_48h', port: 'out', to: 'refresh_order' },
+      { from: 'refresh_order', port: 'out', to: 'check_direct_stub' },
+      { from: 'check_direct_stub', port: 'false', to: 'shape_refresh' },
+      { from: 'shape_refresh', port: 'out', to: 'check_transitive_stub' },
+      { from: 'check_transitive_stub', port: 'false', to: 'tag_order' },
+      { from: 'tag_order', port: 'out', to: 'check_suppressed_write' },
+      { from: 'check_suppressed_write', port: 'true', to: 'done_true' },
+      { from: 'check_suppressed_write', port: 'false', to: 'done_false' },
+    ],
+  };
+
+  const flowPath = join(workDir, 'inconclusive.flow.json');
+  await writeFile(flowPath, JSON.stringify(flowDef));
+  const cap = capture();
+  assert.equal(await runCli(['test', flowPath, '--dry-run'], cap.io), 0);
+  const body = JSON.parse(cap.out()) as {
+    ok: boolean;
+    provenance: DryRunProvenanceSummary;
+  };
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.provenance.inconclusive, [
+    'check_direct_stub',
+    'check_transitive_stub',
+    'check_suppressed_write',
+  ]);
+  const byNode = new Map(body.provenance.steps.map(s => [s.nodeId, s]));
+  assert.equal(byNode.get('check_pinned')?.inconclusive, undefined);
+  assert.equal(byNode.get('check_direct_stub')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_direct_stub')?.dependsOnSyntheticSteps, ['refresh_order']);
+  assert.equal(byNode.get('check_transitive_stub')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_transitive_stub')?.dependsOnSyntheticSteps, ['refresh_order']);
+  assert.equal(byNode.get('check_suppressed_write')?.inconclusive, true);
+  assert.deepEqual(byNode.get('check_suppressed_write')?.dependsOnSyntheticSteps, ['tag_order']);
 });
 
 test('list command fetches GET /v1/flows and rejects unexpected positional args', async () => {

@@ -26,7 +26,7 @@ Set `ARCHWAY_FLOWS_API_URL` and `ARCHWAY_FLOWS_TOKEN` (or pass `--api` and `--to
 | --- | --- |
 | `init` | Write a starter `archway.flows.config.v1` pack |
 | `validate` | Validate a flow definition or config pack locally |
-| `test` | Simulate a flow locally with zero external writes and per-step provenance |
+| `test` | Simulate a flow locally with bounded JS `code` evaluation, zero external writes, and per-step provenance |
 | `import-shopify-flow` | Convert a Shopify Flow `.flow` or JSON export into an Archway Flow |
 | `import-n8n` | Convert an n8n workflow JSON export into an Archway Flow |
 | `import-openapi` | Generate a hash-pinned Connect tool pack from an OpenAPI 3.x spec |
@@ -41,7 +41,7 @@ Set `ARCHWAY_FLOWS_API_URL` and `ARCHWAY_FLOWS_TOKEN` (or pass `--api` and `--to
 | `trigger` | Trigger a published `manual` or `mcp_tool` flow via `/v1/mcp/agent` |
 | `watch` | Stream live Server-Sent Events for a workflow run |
 | `mint-token` | Mint or rotate an ingress token for a webhook, form, or chat trigger |
-| `approvals` | List runs waiting for Action Ledger approval |
+| `approvals` | List runs waiting for approval (standalone or Action Ledger) |
 
 ## Examples
 

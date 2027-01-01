@@ -1,6 +1,6 @@
 # Shopify Quickstart: Dev Store to First Live Workflow
 
-This guide takes a Shopify merchant or developer from a fresh clone to a live, verified workflow running against a **Shopify Partners Development Store** on Admin GraphQL **`2026-10`**. You will seal your Shopify token inside an AES-256-GCM sidecar vault (never in Flows Postgres), verify HMAC-signed webhooks, import and dry-run a real `.flow` export, execute a real store action, and prove that a 48-hour wait survives a Temporal worker restart.
+This guide takes a Shopify merchant or developer from a fresh clone to a live, verified workflow running against a **Shopify Partners Development Store** on Admin GraphQL **`2026-10`**. You will create and install an app in the **Shopify Dev Dashboard (`dev.shopify.com`)**, seal your client credentials inside an AES-256-GCM sidecar vault (never in Flows Postgres) with automatic 24-hour token refresh, verify HMAC-signed webhooks, import and dry-run a real `.flow` export, execute a real store action, run approval-gated workflows with standalone built-in approvals (no external Action Ledger required), and prove that a 48-hour wait survives a Temporal worker restart.
 
 ## Prerequisites
 
@@ -23,37 +23,47 @@ pnpm install && pnpm build
 
 ---
 
-## Step 1: Create a Shopify Partners Development Store and Custom App
+## Step 1: Create a Shopify Partners Development Store and Dev Dashboard App
 
-Never test a new automation directly against a production storefront. Create an isolated development store first:
+Never test a new automation directly against a production storefront. Create an isolated development store first, then create your app in the **Shopify Dev Dashboard (`dev.shopify.com`)**.
+
+> **2026 Shopify API note:** As of January 1, 2026, Shopify deprecated creating new legacy custom apps inside Shopify Admin (`Settings -> Apps and sales channels -> Develop apps`). New apps are created, scoped, versioned, and installed from the [Shopify Dev Dashboard](https://dev.shopify.com/) and exchange `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` for short-lived 24-hour access tokens via Shopify's client-credentials grant.
 
 1. Sign in to [Shopify Partners](https://partners.shopify.com/) and open **Stores -> Add store -> Create development store**.
 2. Choose **Create a store to test and build**, select the option to **start with test data** (so you have sample products and can place test orders immediately), and note your store domain (for example, `my-dev-store.myshopify.com`).
-3. Open your new dev store's Shopify Admin, then go to **Settings -> Apps and sales channels -> Develop apps -> Create an app** (for example, `Archway Flows Dev`).
-4. Open **Configuration -> Admin API integration**, pin the Admin GraphQL API version to **`2026-10`**, and grant **only** these 9 minimal scopes:
+3. Open the **[Shopify Dev Dashboard](https://dev.shopify.com/)** and click **Apps -> Create app** (for example, `Archway Flows Dev`).
+4. Under **Versions -> Access** (or your app's `shopify.app.toml` configuration), pin the Admin GraphQL API & webhook version to **`2026-10`** and request **only** these 11 minimal scopes:
 
 | Scope | Used by |
 | --- | --- |
-| `read_orders` | Reading order state and post-wait `refresh_entity` (`shopify_get_order`, `shopify_list_orders`) |
-| `write_orders` | Tagging orders, updating order notes, creating draft orders, cancelling orders, setting order metafields |
+| `read_orders` | Reading order state and post-wait `refresh_entity` (`shopify_get_order`, `shopify_list_orders`, `shopify_get_order_data`) |
+| `write_orders` | Tagging orders, updating order notes, cancelling or archiving orders, capturing payments, setting order metafields (`shopify_add_order_tag`, `shopify_update_order_note`, `shopify_cancel_order`, `shopify_archive_order`, `shopify_capture_payment`, `shopify_set_metafield`) |
+| `write_draft_orders` | Creating draft orders and sending order invoices (`shopify_create_draft_order`, `shopify_send_order_invoice`) |
+| `write_order_edits` | Adding line items to open orders via Shopify Order Edit mutations (`shopify_add_order_line_item`) |
 | `read_customers` | Reading customer history and consent state (`shopify_get_customer`) |
-| `write_customers` | Adding or removing customer tags and setting customer metafields |
-| `read_products` | Reading product status and tags (`shopify_get_product`) |
-| `write_products` | Adding or removing product tags and setting product metafields |
-| `read_inventory` | Checking inventory levels and restock thresholds |
+| `write_customers` | Adding or removing customer tags and setting customer metafields (`shopify_add_customer_tags`, `shopify_remove_customer_tags`, `shopify_set_metafield`) |
+| `read_products` | Reading product status, variants, and tags (`shopify_get_product`, `shopify_get_product_data`) |
+| `write_products` | Adding or removing product tags, hiding or publishing products, and setting product metafields (`shopify_add_product_tags`, `shopify_remove_product_tags`, `shopify_hide_product`, `shopify_publish_product`, `shopify_set_metafield`) |
+| `read_inventory` | Checking inventory levels and restock thresholds (`shopify_get_inventory_data`) |
 | `read_fulfillments` | Inspecting fulfillment and fulfillment-order state |
 | `write_assigned_fulfillment_orders` | Placing and releasing fulfillment holds (`shopify_hold_fulfillment_order`, `shopify_release_fulfillment_order_hold`) |
 
-5. Click **Save**, then click **Install app**.
-6. Copy and save two values in your password manager (never commit either to Git):
-   - **Admin API access token** (`shpat_...`) — shown once on install; goes into the `commerce-mcp` encrypted vault in Step 2.
-   - **Webhook signing secret** — found under **Settings -> Notifications -> Webhooks** (for webhooks created in Shopify Admin) or under **API credentials -> API secret key** (for app-registered webhooks); goes into `ARCHWAY_FLOWS_WH_SHOPIFY` in Step 3.
+5. Release the app version in the Dev Dashboard, then click **Install app** and select your Partners development store (`my-dev-store.myshopify.com`).
+6. Open **Settings** for your app in the Shopify Dev Dashboard and copy these values into your password manager (never commit them to Git):
+   - **Client ID** (`SHOPIFY_CLIENT_ID`) — paired with the Client Secret in Step 2 so `commerce-mcp` automatically exchanges and refreshes 24-hour Admin API access tokens.
+   - **Client secret** (`SHOPIFY_CLIENT_SECRET`, `shpss_...`) — sealed into the `commerce-mcp` encrypted vault in Step 2. This secret also signs app-registered webhooks via `X-Shopify-Hmac-Sha256` (if you create webhooks manually inside Shopify Admin under **Settings -> Notifications -> Webhooks**, use the signing secret displayed on that page for `ARCHWAY_FLOWS_WH_SHOPIFY` in Step 3).
 
 ---
 
 ## Step 2: Configure `commerce-mcp` in Live Mode with an Encrypted Vault
 
 Archway Flows enforces a strict **credential ownership boundary**: third-party API tokens and OAuth secrets never enter Flows PostgreSQL. Instead, `flows-worker` calls the `commerce-mcp` sidecar (port `127.0.0.1:4105`), which holds credentials in memory after decrypting an AES-256-GCM vault file at startup.
+
+### Why client-credentials auto-refresh matters for 48-hour+ durable waits
+
+Shopify Dev Dashboard apps using the client-credentials grant issue **24-hour** Admin API access tokens (`POST https://<shop>/admin/oauth/access_token`). If you pasted a single short-lived token into a static environment variable, a 48-hour Temporal `wait` would resume to `401 Unauthorized` when its post-wait `refresh_entity` (`shopify_get_order`) call fired.
+
+When you configure `SHOPIFY_SHOP_DOMAIN`, `SHOPIFY_CLIENT_ID`, and `SHOPIFY_CLIENT_SECRET` in `commerce-mcp`, the sidecar automatically exchanges and refreshes the 24-hour token in memory ahead of expiry so 48-hour+ durable waits and long-running workflows stay authenticated without manual rotation.
 
 ### `demo` mode vs `live` mode
 
@@ -67,7 +77,7 @@ Archway Flows enforces a strict **credential ownership boundary**: third-party A
 
 > **Important:** When `COMMERCE_MCP_MODE` is unset, `commerce-mcp` stays in `demo` mode only when `COMMERCE_MCP_DEMO_MODE=1` and zero live provider credentials are present. Always set `COMMERCE_MCP_MODE=live` and `COMMERCE_MCP_DEMO_MODE=0` explicitly once you connect a real store so a missing secret fails loudly instead of returning fixture data.
 
-### Seal your Shopify credentials with `archway-commerce-mcp-seal`
+### Seal your Shopify Dev Dashboard credentials with `archway-commerce-mcp-seal`
 
 1. Generate a 32-byte hex master key (keep this key separate from the vault file):
 
@@ -75,24 +85,21 @@ Archway Flows enforces a strict **credential ownership boundary**: third-party A
 export COMMERCE_MCP_MASTER_KEY="$(openssl rand -hex 32)"
 ```
 
-2. Write a temporary plaintext credentials file with mode `0600`:
+2. Write a temporary plaintext credentials file with mode `0600` containing your Dev Dashboard client credentials:
 
 ```sh
 umask 077
 cat > /tmp/commerce-creds.json <<'JSON'
 {
   "SHOPIFY_SHOP_DOMAIN": "my-dev-store.myshopify.com",
-  "SHOPIFY_ACCESS_TOKEN": "shpat_replace_with_your_dev_store_token",
-  "SHOPIFY_API_VERSION": "2026-10",
-  "secrets": {
-    "connect:store-primary/shopify.access_token": {
-      "value": "shpat_replace_with_your_dev_store_token",
-      "allowedHosts": ["my-dev-store.myshopify.com"]
-    }
-  }
+  "SHOPIFY_CLIENT_ID": "replace_with_your_dev_dashboard_client_id",
+  "SHOPIFY_CLIENT_SECRET": "shpss_replace_with_your_dev_dashboard_client_secret",
+  "SHOPIFY_API_VERSION": "2026-10"
 }
 JSON
 ```
+
+> **Alternative for pre-existing OAuth offline tokens:** If your store already uses a static offline Admin API token (`shpat_...`) from an existing OAuth installation or legacy custom app, you can seal `"SHOPIFY_ACCESS_TOKEN": "shpat_..."` (plus an optional `"secrets"` entry for `"connect:store-primary/shopify.access_token"` scoped to `"allowedHosts": ["my-dev-store.myshopify.com"]`) instead of `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`.
 
 3. Seal the JSON into a mode-`0600` AES-256-GCM vault (AAD `archway.commerce-mcp.credentials.v1`), verify it without printing plaintext, and delete the temporary plaintext file immediately:
 
@@ -112,7 +119,7 @@ If `@archwayai/flows-commerce-mcp` is installed on `PATH`, the same binary is av
 Expected output:
 
 ```json
-{"ok":true,"file":"./commerce-vault.enc.json","kdf":"raw","envKeys":3,"secrets":1}
+{"ok":true,"file":"./commerce-vault.enc.json","kdf":"raw","envKeys":4,"secrets":0}
 ```
 
 4. Add live mode and vault settings to `.env` (for Docker quickstart, mount `./commerce-vault.enc.json` read-only into `commerce-mcp` at `/run/secrets/commerce-vault.enc.json`, or pass the host file path on a single-host systemd deployment):
@@ -124,7 +131,7 @@ COMMERCE_MCP_CREDENTIALS_FILE=/run/secrets/commerce-vault.enc.json
 COMMERCE_MCP_MASTER_KEY=<paste-your-64-hex-master-key>
 ```
 
-*(For quick local testing without mounting a vault file, setting `SHOPIFY_SHOP_DOMAIN` and `SHOPIFY_ACCESS_TOKEN` directly in `.env` also works; explicit non-empty environment variables take precedence over vault keys.)*
+*(For quick local testing without mounting a vault file, setting `SHOPIFY_SHOP_DOMAIN`, `SHOPIFY_CLIENT_ID`, and `SHOPIFY_CLIENT_SECRET` — or a static `SHOPIFY_ACCESS_TOKEN` — directly in `.env` also works; explicit non-empty environment variables take precedence over vault keys.)*
 
 5. Restart `commerce-mcp` and confirm it reports `"mode": "live"` and `"shopify"` in `configuredProviders`:
 
@@ -348,17 +355,18 @@ Inspect the **`provenance`** summary in the JSON output:
     "suppressed": 1,
     "skipped": 1
   },
+  "inconclusive": ["is_unfulfilled"],
   "steps": [
     { "nodeId": "wait_48h", "type": "wait", "status": "succeeded", "provenance": "simulated", "reason": "timer_simulated" },
     { "nodeId": "refresh_order", "type": "refresh_entity", "status": "succeeded", "provenance": "simulated", "reason": "synthetic_read_only_output" },
-    { "nodeId": "is_unfulfilled", "type": "branch", "status": "succeeded", "provenance": "executed", "reason": "kernel_evaluated" },
+    { "nodeId": "is_unfulfilled", "type": "branch", "status": "succeeded", "provenance": "executed", "reason": "kernel_evaluated", "inconclusive": true, "dependsOnSyntheticSteps": ["refresh_order"] },
     { "nodeId": "tag_order", "type": "connect_tool", "status": "succeeded", "provenance": "suppressed", "reason": "external_write_suppressed" },
     { "nodeId": "already_fulfilled", "type": "noop", "status": "unreached", "provenance": "skipped", "reason": "unreached" }
   ]
 }
 ```
 
-Every step is explicitly classified as `executed` (pure kernel/transform/branch/evaluated code), `simulated` (synthetic dry-run output), `pinned` (user `pinData`), `suppressed` (external write, HTTP write, or approval skipped in dry-run), or `skipped` (`draft` mode or unreached branch), and `externalCallsExecuted` is always `0`.
+Every step is explicitly classified as `executed` (pure kernel/transform/branch or JavaScript `code` evaluated inside a bounded isolated `node:vm` sandbox), `simulated` (synthetic dry-run output), `pinned` (user `pinData`), `suppressed` (external write, HTTP write, or approval skipped in dry-run), or `skipped` (`draft` mode or unreached branch), and `externalCallsExecuted` is always `0`. Any branch that reads from a `simulated` or `suppressed` step (such as `is_unfulfilled` after an unpinned `refresh_order`) is explicitly flagged in `provenance.inconclusive` so you can pin realistic mock data before relying on its path.
 
 ### 4. Activate and verify your first real store action
 
@@ -418,8 +426,52 @@ Unlike an in-memory scheduler, `flows-worker` delegates every `wait` timer to Te
 4. **(Optional) Publish a v2 edit while v1 is still waiting.** Edit the workflow title or a downstream tag in Flows Studio and publish v2. The waiting run stays pinned to v1's immutable `fl_flow_versions` snapshot and will never execute half-v1 / half-v2 logic.
 5. **Verify clean resumption and post-wait refresh.** When the timer fires:
    - `flows-worker` replays the Temporal history deterministically against the pinned `flow_version_id`.
+   - `commerce-mcp` refreshes the 24-hour Shopify Dev Dashboard access token automatically using your vaulted `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`, so even a 48-hour+ wait resumes without a `401 Unauthorized` failure.
    - The auto-inserted `refresh_entity` (`shopify_get_order`) step calls Shopify Admin GraphQL `2026-10` to fetch the **current** order state (so if you fulfilled the order during the wait, the unfulfilled-order branch does **not** fire!).
    - Downstream actions execute at most once (guarded by `idempotencyKey` and `fl_dedupe_keys`), and Flows Studio records the completed step trace.
+
+---
+
+## Step 6: Run Approval-Gated Workflows with Built-In Standalone Approvals
+
+High-risk Shopify workflows (such as holding fulfillment on high-value orders or cancelling suspicious orders) use an `approval` node to pause for a human decision before mutating the store. You do **not** need an external Action Ledger deployment to run them.
+
+1. **Leave `ACTION_LEDGER_URL` unset and keep `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`** (the default in local standalone quickstart):
+
+```env
+ACTION_LEDGER_URL=
+ARCHWAY_FLOWS_STANDALONE_APPROVALS=1
+```
+
+When `ACTION_LEDGER_URL` is empty and `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, `flows-worker` activates built-in standalone approvals and mints HMAC-SHA256-signed local warrants derived from `ARCHWAY_FLOWS_INTERNAL_SECRET`.
+
+2. **Deploy and trigger an approval-gated template** (for example, `examples/templates/commerce-high-value-order-hold.flow.json`):
+
+```sh
+set -a && . ./.env && set +a
+pnpm --filter @archwayai/flows-cli exec archway-flows apply \
+  examples/templates/commerce-high-value-order-hold.flow.json \
+  --live --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
+```
+
+3. **List runs waiting for approval** via the CLI or Flows Studio (`http://127.0.0.1:4102`):
+
+```sh
+pnpm --filter @archwayai/flows-cli exec archway-flows approvals \
+  --flow commerce-high-value-order-hold \
+  --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
+```
+
+4. **Approve or decline the pending run** directly in Flows Studio or through `POST /v1/runs/<run-id>/human-input`:
+
+```sh
+curl -fsS -X POST "http://127.0.0.1:4101/v1/runs/<run-id>/human-input" \
+  -H "Authorization: Bearer $ARCHWAY_FLOWS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"approval","actionId":"<action-id>","decision":"approved","reason":"Verified buyer in Shopify Admin"}'
+```
+
+`flows-worker` verifies the local HMAC-signed warrant, executes the governed Shopify action (`shopify_hold_fulfillment_order` / `shopify_update_order_note`), and records the full step receipt in PostgreSQL 18. When you later need centralized cross-service policy or separation of duties across multiple apps, set `ACTION_LEDGER_URL` and `ACTION_LEDGER_API_KEY` to hand approval governance off to an external Action Ledger (which automatically disables standalone local warrants).
 
 ---
 
