@@ -379,6 +379,40 @@ describe('Migration assessment report card', () => {
     expect(cardHtml).toContain('Unsupported Legacy');
     expect(cardHtml).toContain('Placeholder');
 
+    // Clean portable import displays "Migration complete" rather than "Ready to activate",
+    // explaining that live provider accounts still govern activation.
+    const cleanAssessment: MigrationAssessment = {
+      totalSteps: 2,
+      translatedSteps: 2,
+      unresolvedPlaceholderCount: 0,
+      manualReviewCount: 0,
+      accountsRequiredCount: 0,
+      activationBlocked: false,
+      status: 'ready',
+      stepDiffs: [
+        {
+          sourceName: 'Start',
+          sourceType: 'n8n-nodes-base.manualTrigger',
+          translatedId: 'start',
+          translatedType: 'manual',
+          status: 'translated',
+        },
+        {
+          sourceName: 'Wait 10m',
+          sourceType: 'n8n-nodes-base.wait',
+          translatedId: 'wait_10m',
+          translatedType: 'wait',
+          status: 'translated',
+        },
+      ],
+    };
+    const cleanCardHtml = renderToStaticMarkup(
+      <MigrationAssessmentCard assessment={cleanAssessment} sourceLabel="n8n" executedExternalWrites={0} />,
+    );
+    expect(cleanCardHtml).toContain('Migration complete');
+    expect(cleanCardHtml).not.toContain('Ready to activate');
+    expect(cleanCardHtml).toContain('Workflow structure translated cleanly; live provider accounts still govern activation.');
+
     const n8nExport = JSON.stringify({
       name: 'Modal Assessment Check',
       nodes: [
@@ -406,11 +440,43 @@ describe('Migration assessment report card', () => {
     expect(dialog.textContent).toContain('No external writes performed');
     expect(dialog.textContent).toContain('Step-by-step migration map');
     expect(dialog.textContent).toContain('Mystery Step');
+
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    const cleanN8nExport = JSON.stringify({
+      name: 'Portable Clean Flow',
+      nodes: [
+        { id: '1', name: 'Start', type: 'n8n-nodes-base.manualTrigger', typeVersion: 1, position: [0, 0], parameters: {} },
+        { id: '2', name: 'Wait 10m', type: 'n8n-nodes-base.wait', typeVersion: 1, position: [260, 0], parameters: { amount: 10, unit: 'minutes' } },
+      ],
+      connections: { Start: { main: [[{ node: 'Wait 10m', type: 'main', index: 0 }]] } },
+    });
+
+    await renderDom(
+      <ImportFlowModal
+        open
+        initialTab="n8n"
+        initialText={cleanN8nExport}
+        dataSource={createStandaloneDataSource()}
+        onClose={() => undefined}
+        onImportedFlow={() => undefined}
+        loadConnectedAccounts={async () => ({ status: 'ok', accounts: [] })}
+      />,
+    );
+
+    const cleanDialog = document.querySelector('[role="dialog"]')!;
+    expect(cleanDialog.textContent).toContain('Migration complete');
+    expect(cleanDialog.textContent).not.toContain('Ready to activate');
+    expect(cleanDialog.textContent).toContain(
+      'Workflow structure translated cleanly; live provider accounts still govern activation.',
+    );
   });
 });
 
 describe('Template capability readiness classification and filtering', () => {
-  it('classifies templates accurately across standalone, live Connect discovery, account status, and paired estate modes', () => {
+  it('classifies templates accurately across no-discovery standalone, live Connect discovery, account status, and paired estate modes without contradictions', () => {
     const allTemplates = listAllStudioTemplates();
     const standaloneStates = new Map(
       allTemplates.map(tpl => [
@@ -419,14 +485,42 @@ describe('Template capability readiness classification and filtering', () => {
       ]),
     );
 
-    const readySlugs = allTemplates.filter(t => standaloneStates.get(t.slug)?.state === 'ready').map(t => t.slug);
-    for (const coreReady of [
+    // Without live discovery, built-in executable templates must NEVER display contradictory
+    // "Ready to activate" + "Configuration required" — they classify as Configure accounts.
+    for (const coreBuiltIn of [
       'stripe-dispute-poll-triage',
       'ops-assistant-chat-triage',
       'shipstation-delay-human-resume',
     ]) {
-      expect(readySlugs).toContain(coreReady);
+      const assessment = standaloneStates.get(coreBuiltIn)!;
+      expect(assessment.state).toBe('needs_account');
+      expect(assessment.label).toBe('Configure accounts');
+      expect(assessment.label).not.toBe('Ready to activate');
+      expect(assessment.providerCapability.state).toBe('configuration_required');
+      expect(assessment.providerCapability.label).toBe('Configuration required');
     }
+    for (const assessment of standaloneStates.values()) {
+      expect(
+        assessment.state === 'ready' && assessment.providerCapability.state === 'configuration_required',
+      ).toBe(false);
+    }
+
+    // A template with zero external connector tools (and zero secrets) still classifies as ready without discovery.
+    const zeroToolTemplate = {
+      apps: [],
+      definition: {
+        schema: 'archway.flows.definition.v1',
+        slug: 'pure-manual-noop',
+        title: 'Pure manual noop',
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+        edges: [{ from: 'start', port: 'out', to: 'done' }],
+      } as unknown as Parameters<typeof classifyTemplateReadiness>[0]['definition'],
+    };
+    const zeroToolReadiness = classifyTemplateReadiness(zeroToolTemplate, { standaloneMode: true });
+    expect(zeroToolReadiness.state).toBe('ready');
+    expect(zeroToolReadiness.label).toBe('Ready to activate');
+    expect(zeroToolReadiness.requiredTools).toEqual([]);
 
     // Catalog-only template (`linear_create_issue` is NOT in the 12 built-in executable providers)
     // stays `needs_integration` / `unsupported` until live Connect discovery supplies it.
@@ -448,21 +542,42 @@ describe('Template capability readiness classification and filtering', () => {
     expect(helpdeskTriage.missingTools).toContain('helpdesk_get_ticket');
 
     const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
+    const shopifyLiveDiscovery = normalizeConnectDiscovery({
+      available: true,
+      demoMode: false,
+      runtimeMode: 'live',
+      tools: [
+        { name: 'shopify_get_order', description: 'Get Shopify order', inputSchema: { type: 'object', properties: {} } },
+      ],
+    });
     expect(
       classifyTemplateReadiness(shopifyTpl, {
         standaloneMode: true,
+        liveDiscovery: shopifyLiveDiscovery,
         connectedAccounts: [],
       }).state,
     ).toBe('needs_account');
 
-    expect(
-      classifyTemplateReadiness(shopifyTpl, {
-        standaloneMode: true,
-        connectedAccounts: [
-          { profileSlug: 'shopify', displayName: 'Shopify', enabled: true, status: 'connected' },
-        ],
-      }).state,
-    ).toBe('ready');
+    // Connected account alone without live discovery still stays needs_account (never contradicts Configuration required).
+    const shopifyNoDiscoveryWithAccount = classifyTemplateReadiness(shopifyTpl, {
+      standaloneMode: true,
+      connectedAccounts: [
+        { profileSlug: 'shopify', displayName: 'Shopify', enabled: true, status: 'connected' },
+      ],
+    });
+    expect(shopifyNoDiscoveryWithAccount.state).toBe('needs_account');
+    expect(shopifyNoDiscoveryWithAccount.providerCapability.state).toBe('configuration_required');
+
+    // Live non-demo discovery + connected account -> Ready to activate + Connected.
+    const shopifyLiveWithAccount = classifyTemplateReadiness(shopifyTpl, {
+      standaloneMode: true,
+      liveDiscovery: shopifyLiveDiscovery,
+      connectedAccounts: [
+        { profileSlug: 'shopify', displayName: 'Shopify', enabled: true, status: 'connected' },
+      ],
+    });
+    expect(shopifyLiveWithAccount.state).toBe('ready');
+    expect(shopifyLiveWithAccount.providerCapability.state).toBe('connected');
 
     // Catalog-only Linear template cannot be enabled by credentials alone; live discovery is required.
     expect(
@@ -502,29 +617,69 @@ describe('Template capability readiness classification and filtering', () => {
     expect(
       classifyTemplateReadiness(estateVip, { availableManifests: providerManifests, standaloneMode: false }).state,
     ).toBe('needs_integration');
-    expect(
-      classifyTemplateReadiness(estateVip, { availableManifests: catalogManifests, standaloneMode: false }).state,
-    ).toBe('ready');
+    const estateVipNoDiscovery = classifyTemplateReadiness(estateVip, {
+      availableManifests: catalogManifests,
+      standaloneMode: false,
+    });
+    expect(estateVipNoDiscovery.state).toBe('needs_account');
+    expect(estateVipNoDiscovery.providerCapability.state).toBe('configuration_required');
+    const estateVipTools: PinnedConnectToolDescriptor[] = estateVipNoDiscovery.requiredTools.map(name => ({
+      name,
+      description: `Tool ${name}`,
+      inputSchema: { type: 'object', properties: {} },
+    }));
+    const estateVipLive = classifyTemplateReadiness(estateVip, {
+      availableManifests: catalogManifests,
+      standaloneMode: false,
+      liveDiscovery: normalizeConnectDiscovery({ liveAvailable: true, tools: estateVipTools }),
+    });
+    expect(estateVipLive.state).toBe('ready');
+    expect(estateVipLive.providerCapability.state).toBe('connected');
 
+    const needsAccountSlugs = allTemplates
+      .filter(t => standaloneStates.get(t.slug)?.state === 'needs_account')
+      .map(t => t.slug);
+    expect(needsAccountSlugs.length).toBeGreaterThanOrEqual(4);
     const sorted = sortTemplatesByReadiness([...allTemplates].reverse(), standaloneStates);
-    expect(sorted.slice(0, readySlugs.length).every(t => standaloneStates.get(t.slug)?.state === 'ready')).toBe(true);
-    expect(standaloneStates.get(sorted[readySlugs.length]!.slug)?.state).toBe('needs_account');
+    expect(sorted.slice(0, needsAccountSlugs.length).every(t => standaloneStates.get(t.slug)?.state === 'needs_account')).toBe(true);
+    expect(standaloneStates.get(sorted[needsAccountSlugs.length]!.slug)?.state).toBe('needs_integration');
   });
 
-  it('defaults TemplatesPage to Ready to activate in standalone mode and supports readiness filtering and badges', async () => {
+  it('never pairs Ready to activate with Configuration required in TemplatesPage when discovery is absent and supports readiness filtering', async () => {
     const host = await renderDom(<TemplatesPage apiEnabled={false} />);
 
     const readyBtn = Array.from(host.querySelectorAll('button')).find(btn =>
       btn.textContent?.startsWith('Ready to activate'),
     );
     expect(readyBtn).toBeDefined();
-    expect(readyBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(readyBtn?.textContent).toContain('0');
 
-    const initialRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
-    expect(initialRows.length).toBeGreaterThanOrEqual(3);
-    for (const cell of initialRows) {
-      expect(cell.textContent).toContain('Ready to activate');
-      expect(cell.textContent).not.toContain('External integration required');
+    // Without live discovery, standalone TemplatesPage falls back to All templates so operators are never
+    // trapped on an empty Ready to activate tab and never see contradictory Ready to activate + Configuration required.
+    const allBtn = Array.from(host.querySelectorAll('button')).find(btn =>
+      btn.textContent?.startsWith('All templates'),
+    );
+    expect(allBtn).toBeDefined();
+    expect(allBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    expect(host.querySelectorAll('[data-readiness-state="ready"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
+
+    const firstPageAll = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
+    expect(firstPageAll).toHaveLength(6);
+    const rankOf = (text: string) =>
+      text.includes('Ready to activate') ? 0
+        : text.includes('Ready to simulate') ? 1
+          : text.includes('Configure accounts') ? 2
+            : text.includes('External integration required') ? 3 : 99;
+    const ranks = firstPageAll.map(cell => rankOf(cell.textContent ?? ''));
+    expect(ranks[0]).toBe(2);
+    for (let i = 1; i < ranks.length; i += 1) {
+      expect(ranks[i]!).toBeGreaterThanOrEqual(ranks[i - 1]!);
+      expect(ranks[i]!).toBeLessThan(99);
+    }
+    for (const cell of firstPageAll) {
+      expect(cell.textContent).not.toContain('Ready to activate');
     }
 
     const needsAccountBtn = Array.from(host.querySelectorAll('button')).find(btn =>
@@ -533,8 +688,12 @@ describe('Template capability readiness classification and filtering', () => {
     expect(needsAccountBtn).toBeDefined();
     await act(async () => needsAccountBtn!.click());
     const accountRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
-    expect(accountRows).toHaveLength(1);
-    expect(accountRows[0]!.textContent).toContain('Configure accounts');
+    expect(accountRows.length).toBeGreaterThanOrEqual(4);
+    for (const row of accountRows) {
+      expect(row.textContent).toContain('Configure accounts');
+      expect(row.textContent).toContain('Configuration required');
+      expect(row.textContent).not.toContain('Ready to activate');
+    }
 
     const needsIntegrationBtn = Array.from(host.querySelectorAll('button')).find(btn =>
       btn.textContent?.startsWith('External integration required'),
@@ -544,25 +703,6 @@ describe('Template capability readiness classification and filtering', () => {
     const integrationRows = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
     expect(integrationRows.length).toBeGreaterThan(0);
     expect(integrationRows[0]!.textContent).toContain('External integration required');
-
-    const allBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-      btn.textContent?.startsWith('All templates'),
-    );
-    expect(allBtn).toBeDefined();
-    await act(async () => allBtn!.click());
-    const firstPageAll = Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
-    expect(firstPageAll).toHaveLength(6);
-    const rankOf = (text: string) =>
-      text.includes('Ready to activate') ? 0
-        : text.includes('Ready to simulate') ? 1
-          : text.includes('Configure accounts') ? 2
-            : text.includes('External integration required') ? 3 : 99;
-    const ranks = firstPageAll.map(cell => rankOf(cell.textContent ?? ''));
-    expect(ranks[0]).toBe(0);
-    for (let i = 1; i < ranks.length; i += 1) {
-      expect(ranks[i]!).toBeGreaterThanOrEqual(ranks[i - 1]!);
-      expect(ranks[i]!).toBeLessThan(99);
-    }
 
     const singleCardHtml = renderToStaticMarkup(
       <TemplateRows
@@ -1929,5 +2069,102 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
     expect(shopifyReadiness.label).toBe('Configure accounts');
     expect(shopifyReadiness.providerCapability.state).toBe('configuration_required');
     expect(shopifyReadiness.providerCapability.label).toBe('Configuration required');
+  });
+
+  it('treats non-live or unrecognized runtimeMode (e.g. catalog) as configuration_required / needs_account while keeping explicit live and legacy live discovery connected', async () => {
+    const sixtyTools = buildSimulatedSixtyTools();
+    const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
+
+    for (const nonLiveMode of ['catalog', 'offline', 'unrecognized_mode']) {
+      const normalized = normalizeConnectDiscovery({
+        available: true,
+        demoMode: false,
+        runtimeMode: nonLiveMode,
+        tools: sixtyTools,
+      });
+      expect(normalized.status).toBe('unknown');
+      expect(normalized.tools).toEqual([]);
+      expect(normalized.runtimeMode).toBe(nonLiveMode);
+
+      const workspaceCap = classifyProviderCapability({ liveDiscovery: normalized });
+      expect(workspaceCap.state).toBe('configuration_required');
+      expect(workspaceCap.label).toBe('Configuration required');
+      expect(workspaceCap.label).not.toBe('Connected');
+
+      const toolCap = classifyProviderCapability({
+        requiredTools: ['shopify_get_order'],
+        liveDiscovery: normalized,
+      });
+      expect(toolCap.state).toBe('configuration_required');
+      expect(toolCap.label).toBe('Configuration required');
+
+      const readiness = classifyTemplateReadiness(shopifyTpl, {
+        standaloneMode: true,
+        liveDiscovery: normalized,
+      });
+      expect(readiness.state).toBe('needs_account');
+      expect(readiness.label).toBe('Configure accounts');
+      expect(readiness.label).not.toBe('Ready to activate');
+      expect(readiness.providerCapability.state).toBe('configuration_required');
+      expect(readiness.providerCapability.label).toBe('Configuration required');
+
+      // Even if a caller passes a direct LiveConnectDiscoveryInfo with status: 'live' + non-live runtimeMode.
+      const directReadiness = classifyTemplateReadiness(shopifyTpl, {
+        standaloneMode: true,
+        liveDiscovery: {
+          status: 'live',
+          demoMode: false,
+          runtimeMode: nonLiveMode,
+          tools: sixtyTools,
+        },
+      });
+      expect(directReadiness.state).toBe('needs_account');
+      expect(directReadiness.providerCapability.state).toBe('configuration_required');
+    }
+
+    // Explicit runtimeMode: 'live' AND legacy live discovery (no runtimeMode) both report Connected / Ready to activate.
+    for (const livePayload of [
+      { available: true, demoMode: false, runtimeMode: 'live', tools: sixtyTools },
+      { liveAvailable: true, tools: sixtyTools },
+    ]) {
+      const liveNormalized = normalizeConnectDiscovery(livePayload);
+      expect(liveNormalized.status).toBe('live');
+      const cap = classifyProviderCapability({
+        requiredTools: ['shopify_get_order'],
+        liveDiscovery: liveNormalized,
+      });
+      expect(cap.state).toBe('connected');
+      expect(cap.label).toBe('Connected');
+
+      const readiness = classifyTemplateReadiness(shopifyTpl, {
+        standaloneMode: true,
+        liveDiscovery: liveNormalized,
+      });
+      expect(readiness.state).toBe('ready');
+      expect(readiness.label).toBe('Ready to activate');
+      expect(readiness.providerCapability.state).toBe('connected');
+      expect(readiness.providerCapability.label).toBe('Connected');
+    }
+
+    // TemplatesPage with catalog runtimeMode renders Configuration required and ZERO Connected or Ready to activate badges.
+    mockApiDataSource.listExtensions.mockResolvedValue(PROVIDER_MANIFESTS as unknown as ExtensionManifest[]);
+    mockApiDataSource.listConnectTools.mockResolvedValue({
+      liveAvailable: true,
+      available: true,
+      demoMode: false,
+      runtimeMode: 'catalog',
+      tools: sixtyTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+    const host = await renderDom(<TemplatesPage apiEnabled />);
+    expect(host.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe(
+      'configuration_required',
+    );
+    expect(host.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Configuration required');
+    expect(host.querySelector('[data-workspace-provider-state]')?.textContent).not.toContain('Connected');
+    expect(host.querySelectorAll('[data-readiness-state="ready"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-readiness-state="needs_account"]').length).toBeGreaterThan(0);
   });
 });

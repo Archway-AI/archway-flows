@@ -457,7 +457,11 @@ export function MigrationAssessmentCard({
       ? 'Activation blocked'
       : assessment.status === 'needs_review'
         ? 'Needs review'
-        : 'Ready to activate';
+        : 'Migration complete';
+  const readyAccountNote =
+    assessment.status === 'ready'
+      ? 'Workflow structure translated cleanly; live provider accounts still govern activation.'
+      : undefined;
 
   return (
     <section
@@ -466,9 +470,12 @@ export function MigrationAssessmentCard({
     >
       <div className="w5c-migration-head">
         <span className="studio-field-label">Migration assessment</span>
-        <Badge tone={badgeTone}>{badgeLabel}</Badge>
+        <Badge tone={badgeTone} title={readyAccountNote}>
+          {badgeLabel}
+        </Badge>
       </div>
       <p className="w5c-migration-summary">{summaryLine}</p>
+      {readyAccountNote && <p className="w5c-migration-note studio-muted">{readyAccountNote}</p>}
       <p className="w5c-migration-dryrun">
         <ShieldCheck size={14} aria-hidden="true" />
         <span>

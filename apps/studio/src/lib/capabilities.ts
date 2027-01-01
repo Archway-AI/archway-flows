@@ -319,11 +319,16 @@ export function normalizeConnectToolsDiscoveryPayload(
   };
 }
 
+function isUnverifiedRuntimeMode(mode: unknown): boolean {
+  const normalized = normalizeModeString(mode);
+  return normalized !== undefined && normalized !== 'live' && normalized !== 'demo';
+}
+
 /**
  * Normalizes a `/v1/connect/tools` discovery payload into an explicit discovery
- * state so empty or failed live discovery is never confused with a live
- * connected provider or a curated catalog fallback, and demo-mode sidecars
- * always surface `status: 'demo'` rather than `'live'`.
+ * state so empty, failed, or non-live/unrecognized `runtimeMode` (e.g. `"catalog"`)
+ * discovery is never confused with a live connected provider or a curated catalog
+ * fallback, and demo-mode sidecars always surface `status: 'demo'` rather than `'live'`.
  */
 export function normalizeConnectDiscovery(
   discovery?: ConnectToolsDiscoveryInput | null,
@@ -355,6 +360,14 @@ export function normalizeConnectDiscovery(
       tools: normalized.tools,
       demoMode: true,
       runtimeMode: 'demo',
+      ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
+    };
+  }
+  if (isUnverifiedRuntimeMode(normalized.runtimeMode)) {
+    return {
+      status: 'unknown',
+      tools: [],
+      ...(normalized.runtimeMode !== undefined ? { runtimeMode: normalized.runtimeMode } : {}),
       ...(normalized.reason !== undefined ? { reason: normalized.reason } : {}),
     };
   }
@@ -501,11 +514,26 @@ export function classifyProviderCapability(
   const availableManifests = options.availableManifests ?? DEFAULT_STUDIO_MANIFESTS;
   const standaloneMode = options.standaloneMode ?? true;
   const discovery = options.liveDiscovery ?? null;
-  const effectiveLiveTools = discovery
+  const rawLiveTools = discovery
     ? discovery.status === 'live' || discovery.status === 'demo'
       ? discovery.tools
       : []
     : (options.liveConnectTools ?? []);
+
+  const isDemo = Boolean(
+    options.demoMode === true ||
+      normalizeModeString(options.runtimeMode) === 'demo' ||
+      discovery?.demoMode === true ||
+      normalizeModeString(discovery?.runtimeMode) === 'demo' ||
+      discovery?.status === 'demo' ||
+      (rawLiveTools.length > 0 && rawLiveTools.every(isDemoToolDescriptor)),
+  );
+  const effectiveRuntimeMode =
+    normalizeModeString(options.runtimeMode) ?? normalizeModeString(discovery?.runtimeMode);
+  const isUnverifiedMode =
+    !isDemo &&
+    (isUnverifiedRuntimeMode(options.runtimeMode) || isUnverifiedRuntimeMode(discovery?.runtimeMode));
+  const effectiveLiveTools = isUnverifiedMode ? [] : rawLiveTools;
 
   const executableTools = STANDALONE_EXECUTABLE_TOOL_NAMES;
   const catalogOnlyTools = CATALOG_ONLY_TOOL_NAMES;
@@ -516,15 +544,6 @@ export function classifyProviderCapability(
       liveToolNames.add(tool.name.trim());
     }
   }
-
-  const isDemo = Boolean(
-    options.demoMode === true ||
-      normalizeModeString(options.runtimeMode) === 'demo' ||
-      discovery?.demoMode === true ||
-      normalizeModeString(discovery?.runtimeMode) === 'demo' ||
-      discovery?.status === 'demo' ||
-      (effectiveLiveTools.length > 0 && effectiveLiveTools.every(isDemoToolDescriptor)),
-  );
 
   const requiredTools = options.requiredTools;
   const requiredEvents = options.requiredEvents ?? [];
@@ -555,6 +574,17 @@ export function classifyProviderCapability(
         state: 'configuration_required',
         label: PROVIDER_CAPABILITY_LABELS.configuration_required,
         reason: 'Live Connect discovery returned 0 tools. Configure provider credentials and scopes before activating.',
+        ...counts,
+        liveToolCount: 0,
+        missingLiveTools: [],
+        unsupportedTools: [],
+      };
+    }
+    if (isUnverifiedMode) {
+      return {
+        state: 'configuration_required',
+        label: PROVIDER_CAPABILITY_LABELS.configuration_required,
+        reason: `Connect discovery reported non-live runtime mode ("${effectiveRuntimeMode}"). Configure provider credentials and scopes before activating.`,
         ...counts,
         liveToolCount: 0,
         missingLiveTools: [],
@@ -643,15 +673,23 @@ export function classifyProviderCapability(
       ? ['Signing or API credentials']
       : [];
 
-  if (missingLiveTools.length > 0 || missingAccounts.length > 0 || discovery?.status === 'failed' || discovery?.status === 'empty') {
+  if (
+    missingLiveTools.length > 0 ||
+    missingAccounts.length > 0 ||
+    isUnverifiedMode ||
+    discovery?.status === 'failed' ||
+    discovery?.status === 'empty'
+  ) {
     const reason =
       discovery?.status === 'failed'
         ? 'Live Connect discovery failed; built-in standalone tools require provider configuration.'
         : discovery?.status === 'empty'
           ? 'Live Connect discovery returned 0 tools; configure provider credentials and scopes.'
-          : missingAccounts.length > 0
-            ? `Configure ${missingAccounts.join(', ')} credentials and scopes before activating.`
-            : 'Built-in standalone provider tool available; configure provider credentials and scopes to connect.';
+          : isUnverifiedMode
+            ? `Connect discovery reported non-live runtime mode ("${effectiveRuntimeMode}"); configure provider credentials and scopes before activating.`
+            : missingAccounts.length > 0
+              ? `Configure ${missingAccounts.join(', ')} credentials and scopes before activating.`
+              : 'Built-in standalone provider tool available; configure provider credentials and scopes to connect.';
     return {
       state: 'configuration_required',
       label: PROVIDER_CAPABILITY_LABELS.configuration_required,
@@ -721,11 +759,25 @@ export function classifyTemplateReadiness(
 ): TemplateReadinessAssessment {
   const availableManifests = options.availableManifests ?? DEFAULT_STUDIO_MANIFESTS;
   const discovery = options.liveDiscovery ?? null;
-  const effectiveLiveTools = discovery
+  const rawLiveTools = discovery
     ? discovery.status === 'live' || discovery.status === 'demo'
       ? discovery.tools
       : []
     : (options.liveConnectTools ?? []);
+  const isExplicitDemoOption =
+    options.demoMode === true || normalizeModeString(options.runtimeMode) === 'demo';
+  const isDemoDiscovery =
+    discovery?.status === 'demo' ||
+    discovery?.demoMode === true ||
+    normalizeModeString(discovery?.runtimeMode) === 'demo' ||
+    (rawLiveTools.length > 0 && rawLiveTools.every(isDemoToolDescriptor));
+  const effectiveRuntimeMode =
+    normalizeModeString(options.runtimeMode) ?? normalizeModeString(discovery?.runtimeMode);
+  const isUnverifiedMode =
+    !isExplicitDemoOption &&
+    !isDemoDiscovery &&
+    (isUnverifiedRuntimeMode(options.runtimeMode) || isUnverifiedRuntimeMode(discovery?.runtimeMode));
+  const effectiveLiveTools = isUnverifiedMode ? [] : rawLiveTools;
   const standaloneMode = options.standaloneMode ?? true;
   const definition = template.definition as unknown as Pick<StudioFlow, 'trigger' | 'nodes'> | undefined;
 
@@ -796,12 +848,20 @@ export function classifyTemplateReadiness(
     };
   }
 
-  // When live Connect discovery explicitly ran (connected API mode), never mark
-  // catalog-only templates as "Ready to activate" if required tools were absent
-  // from live discovery (0 tools or discovery failed).
-  if (discovery !== null && requirements.tools.length > 0) {
+  const isDemoMode =
+    providerCapability.state === 'demo' ||
+    isExplicitDemoOption ||
+    isDemoDiscovery;
+
+  // Never classify a template requiring external connector tools as "Ready to activate"
+  // unless live discovery (or explicit liveConnectTools) verified every required tool.
+  // When discovery is absent, failed, empty, partial, or reported a non-live runtimeMode
+  // (e.g. "catalog"), classify as "Configure accounts" so readiness never contradicts
+  // "Configuration required".
+  if (requirements.tools.length > 0) {
     const missingLiveTools = requirements.tools.filter(tool => !liveToolNames.has(tool));
-    if (missingLiveTools.length > 0) {
+    const allowUnverifiedDemo = isExplicitDemoOption && discovery === null && !isUnverifiedMode;
+    if (missingLiveTools.length > 0 && !allowUnverifiedDemo) {
       const missingAccountNames = new Set<string>();
       for (const tool of missingLiveTools) {
         missingAccountNames.add(appName(connectorSlugForTool(tool)));
@@ -811,11 +871,15 @@ export function classifyTemplateReadiness(
       }
       const accountList = [...missingAccountNames];
       const reason =
-        discovery.status === 'failed'
+        discovery?.status === 'failed'
           ? 'Live Connect discovery failed. Configure provider credentials and scopes before activating.'
-          : discovery.status === 'empty'
+          : discovery?.status === 'empty'
             ? 'Live Connect discovery returned 0 tools. Configure provider credentials and scopes before activating.'
-            : `Configure ${accountList.join(', ')} in Connect before activating.`;
+            : isUnverifiedMode
+              ? `Connect discovery reported non-live runtime mode ("${effectiveRuntimeMode}"). Configure ${accountList.join(', ')} credentials and scopes before activating.`
+              : discovery === null || discovery.status === 'unknown'
+                ? `Configure ${accountList.join(', ')} credentials and verify live Connect discovery before activating.`
+                : `Configure ${accountList.join(', ')} in Connect before activating.`;
       return {
         state: 'needs_account',
         label: TEMPLATE_READINESS_LABELS.needs_account,
@@ -863,14 +927,6 @@ export function classifyTemplateReadiness(
     };
   }
 
-  const isDemoMode =
-    providerCapability.state === 'demo' ||
-    options.demoMode === true ||
-    normalizeModeString(options.runtimeMode) === 'demo' ||
-    discovery?.status === 'demo' ||
-    discovery?.demoMode === true ||
-    normalizeModeString(discovery?.runtimeMode) === 'demo';
-
   if (isDemoMode) {
     return {
       state: 'ready_to_simulate',
@@ -888,9 +944,9 @@ export function classifyTemplateReadiness(
   }
 
   const readyReason =
-    providerCapability.state === 'connected'
-      ? 'All required tools are verified by live Connect discovery.'
-      : 'Required tools are in the bundled connector catalog; configure credentials before live execution.';
+    requirements.tools.length === 0
+      ? 'Uses only built-in workflow steps; no external connector tools required.'
+      : 'All required tools are verified by live Connect discovery.';
 
   return {
     state: 'ready',
