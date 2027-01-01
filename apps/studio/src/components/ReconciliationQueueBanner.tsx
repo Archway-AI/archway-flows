@@ -18,6 +18,8 @@ export interface ReconciliationQueueBannerProps {
   readonly onSelectCategory: (category: ReconciliationCategory | null) => void;
   readonly onInspectItem?: (item: ReconciliationItem) => void;
   readonly buildInspectHref?: (item: ReconciliationItem) => string | null;
+  readonly onResolveItem?: (item: ReconciliationItem, note?: string) => Promise<boolean | void> | boolean | void;
+  readonly resolvingRunId?: string | null;
 }
 
 const DEFAULT_VISIBLE_ITEMS = 3;
@@ -40,8 +42,11 @@ export function ReconciliationQueueBanner({
   onSelectCategory,
   onInspectItem,
   buildInspectHref,
+  onResolveItem,
+  resolvingRunId,
 }: ReconciliationQueueBannerProps) {
   const [expanded, setExpanded] = useState(false);
+  const [notesByRunId, setNotesByRunId] = useState<Readonly<Record<string, string>>>({});
 
   if (queue.isHealthy) return null;
 
@@ -187,6 +192,45 @@ export function ReconciliationQueueBanner({
                   </p>
                 </div>
                 <div className="studio-reconciliation-item-actions">
+                  {onResolveItem && (
+                    <div className="studio-reconciliation-resolve" data-reconciliation-resolve={item.runId}>
+                      <input
+                        type="text"
+                        className="studio-input studio-reconciliation-note-input"
+                        aria-label={`Reconciliation note for ${item.title}`}
+                        placeholder="Optional operator note"
+                        disabled={resolvingRunId === item.runId}
+                        value={notesByRunId[item.runId] ?? ''}
+                        onChange={event => {
+                          const value = event.target.value;
+                          setNotesByRunId(prev => ({ ...prev, [item.runId]: value }));
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="studio-button studio-reconciliation-resolve-btn"
+                        data-reconciliation-resolve-btn={item.runId}
+                        disabled={resolvingRunId === item.runId}
+                        onClick={() => {
+                          const noteText = (notesByRunId[item.runId] ?? '').trim();
+                          void Promise.resolve(onResolveItem(item, noteText || undefined))
+                            .then(outcome => {
+                              if (outcome === false) return;
+                              setNotesByRunId(prev => {
+                                if (!(item.runId in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[item.runId];
+                                return next;
+                              });
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        {resolvingRunId === item.runId ? 'Reconciling…' : 'Mark reconciled'}
+                        <span className="studio-sr-only">: {item.title}</span>
+                      </button>
+                    </div>
+                  )}
                   {onInspectItem && (
                     <button
                       type="button"

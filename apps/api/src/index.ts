@@ -583,6 +583,7 @@ const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
 const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
 const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
 const SIMULATED_STEPS_NAMESPACE = '_simulated_steps';
+const RECONCILIATION_RESOLUTIONS_NAMESPACE = '_reconciliation_resolutions';
 const AGENT_KV_NAMESPACE_RE = /^agent:[a-z0-9][a-z0-9._-]{0,63}$/;
 const AGENT_KV_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const AGENT_KV_MAX_VALUE_BYTES = 65_536;
@@ -1824,6 +1825,53 @@ function isSimulatedStepOutput(value: unknown): boolean {
   return false;
 }
 
+function isLiveStepOutput(value: unknown): boolean {
+  if (!object(value)) return false;
+  if (value.simulated === false) return true;
+  if (
+    (typeof value.runtimeMode === 'string' && value.runtimeMode.trim().toLowerCase() === 'live') ||
+    (typeof value.runtime_mode === 'string' && value.runtime_mode.trim().toLowerCase() === 'live')
+  ) {
+    return true;
+  }
+  if (
+    object(value._meta) &&
+    (value._meta.simulated === false ||
+      (typeof value._meta.runtimeMode === 'string' && value._meta.runtimeMode.trim().toLowerCase() === 'live') ||
+      (typeof value._meta.runtime_mode === 'string' && value._meta.runtime_mode.trim().toLowerCase() === 'live'))
+  ) {
+    return true;
+  }
+  if (
+    object(value.meta) &&
+    (value.meta.simulated === false ||
+      (typeof value.meta.runtimeMode === 'string' && value.meta.runtimeMode.trim().toLowerCase() === 'live') ||
+      (typeof value.meta.runtime_mode === 'string' && value.meta.runtime_mode.trim().toLowerCase() === 'live'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function simulatedStepOutputSql(column = 'output_json'): string {
+  return `(jsonb_typeof(${column}) = 'object' AND (
+    ${column}->'simulated' = 'true'::jsonb
+    OR ${column}->'shadow' = 'true'::jsonb
+    OR ${column}->'dryRun' = 'true'::jsonb
+    OR ${column}->'_meta'->'simulated' = 'true'::jsonb
+    OR ${column}->'meta'->'simulated' = 'true'::jsonb
+    OR lower(COALESCE(
+      ${column}->'_meta'->>'runtimeMode',
+      ${column}->'_meta'->>'runtime_mode',
+      ${column}->'meta'->>'runtimeMode',
+      ${column}->'meta'->>'runtime_mode',
+      ${column}->>'runtimeMode',
+      ${column}->>'runtime_mode',
+      ''
+    )) IN ('demo', 'simulated', 'dry_run', 'shadow')
+  ))`;
+}
+
 function extractSimulatedStepIds(value: unknown): Set<string> {
   const ids = new Set<string>();
   if (!object(value) || !object(value.step_ids)) return ids;
@@ -1864,31 +1912,54 @@ async function persistSimulatedStepIdsInTx(
   );
 }
 
-function normalizeStepRow(row: ObjectValue, simulatedOverride?: boolean): ObjectValue {
+function normalizeStepRow(
+  row: ObjectValue,
+  simulatedOverride?: boolean,
+  options?: { isInternalOnly?: boolean },
+): ObjectValue {
   let clean = row;
   if (
     Object.hasOwn(clean, 'is_new') ||
     Object.hasOwn(clean, 'prev_status') ||
-    Object.hasOwn(clean, 'output_simulated')
+    Object.hasOwn(clean, 'output_simulated') ||
+    Object.hasOwn(clean, 'simulated')
   ) {
     const {
       is_new: _ignoredNew,
       prev_status: _ignoredPrev,
       output_simulated: _ignoredOutSim,
+      simulated: _ignoredSim,
       ...rest
     } = clean;
     clean = rest;
   }
-  const simulated =
+  const isSimulated =
     simulatedOverride === true ||
     row.simulated === true ||
     row.output_simulated === true ||
     isSimulatedStepOutput(clean.output_json);
+  const status = typeof clean.status === 'string' ? clean.status : '';
+  const hasInlineOutput =
+    clean.output_json !== undefined &&
+    clean.output_json !== null &&
+    row.sql_truncated !== true &&
+    row.output_truncated !== true &&
+    row.has_output !== false;
+  const hasAffirmativeLiveEvidence =
+    !isSimulated &&
+    options?.isInternalOnly !== true &&
+    hasInlineOutput &&
+    (isLiveStepOutput(clean.output_json) || status === 'succeeded');
+  const provenanceField = isSimulated
+    ? { simulated: true as const }
+    : hasAffirmativeLiveEvidence
+      ? { simulated: false as const }
+      : {};
   if (typeof clean.duration_ms === 'string' && /^-?\d+$/.test(clean.duration_ms)) {
     const parsed = Number(clean.duration_ms);
-    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed, simulated };
+    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed, ...provenanceField };
   }
-  return { ...clean, simulated };
+  return { ...clean, ...provenanceField };
 }
 function isPinCleared(value: unknown): boolean {
   return object(value) && value[PIN_CLEARED_MARKER] === true && Object.keys(value).length === 1;
@@ -2807,6 +2878,14 @@ function triggerSummary(row: ObjectValue): ObjectValue | null {
 
 type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
 
+interface RunReconciliationResolution {
+  resolved_at: string;
+  resolved_by: string;
+  note: string | null;
+  step_id: string | null;
+  category: string | null;
+}
+
 interface RunReconciliationSummary {
   payment_reconciliation_count: number;
   first_payment_step_id: string | null;
@@ -2814,6 +2893,12 @@ interface RunReconciliationSummary {
   first_payment_receipt_id: string | null;
   truncated_fulfillment_count: number;
   first_truncated_step_id: string | null;
+  manual_review_routing_count: number;
+  first_manual_review_routing_step_id: string | null;
+  expired_approval_count: number;
+  first_expired_approval_step_id: string | null;
+  declined_approval_count: number;
+  first_declined_approval_step_id: string | null;
   routed_error_count: number;
   first_routed_error_step_id: string | null;
   first_routed_error_tool_name: string | null;
@@ -2822,6 +2907,28 @@ interface RunReconciliationSummary {
   live_step_count: number;
   unattested_external_step_count: number;
   provenance_mode: RunProvenanceMode;
+  resolved: boolean;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_note: string | null;
+}
+
+function parseReconciliationResolution(value: unknown): RunReconciliationResolution | null {
+  if (!object(value)) return null;
+  const resolvedAtRaw = value.resolvedAt ?? value.resolved_at;
+  const resolvedByRaw = value.resolvedBy ?? value.resolved_by;
+  if (typeof resolvedAtRaw !== 'string' || !resolvedAtRaw.trim()) return null;
+  if (typeof resolvedByRaw !== 'string' || !resolvedByRaw.trim()) return null;
+  const noteRaw = value.note ?? value.resolution_note;
+  const stepIdRaw = value.stepId ?? value.step_id;
+  const categoryRaw = value.category;
+  return {
+    resolved_at: resolvedAtRaw.trim(),
+    resolved_by: resolvedByRaw.trim(),
+    note: typeof noteRaw === 'string' && noteRaw.trim().length > 0 ? noteRaw.trim() : null,
+    step_id: typeof stepIdRaw === 'string' && stepIdRaw.trim().length > 0 ? stepIdRaw.trim() : null,
+    category: typeof categoryRaw === 'string' && categoryRaw.trim().length > 0 ? categoryRaw.trim() : null,
+  };
 }
 
 const RECONCILIATION_INTERNAL_STEP_TYPES = new Set([
@@ -2909,39 +3016,59 @@ function isDisablingOnErrorConfig(onError: unknown): boolean {
   );
 }
 
-function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary {
+function summarizeRunReconciliation(fact: ObjectValue): {
+  summary: RunReconciliationSummary;
+  resolution: RunReconciliationResolution | null;
+} {
+  const resolution = parseReconciliationResolution(fact.reconciliation_resolution_json);
   const rawSteps = Array.isArray(fact.step_facts) ? (fact.step_facts as ObjectValue[]) : null;
   if (rawSteps === null) {
     return {
-      payment_reconciliation_count: 0,
-      first_payment_step_id: null,
-      first_payment_settlement_status: null,
-      first_payment_receipt_id: null,
-      truncated_fulfillment_count: 0,
-      first_truncated_step_id: null,
-      routed_error_count: 0,
-      first_routed_error_step_id: null,
-      first_routed_error_tool_name: null,
-      recorded_step_count: 0,
-      simulated_step_count: 0,
-      live_step_count: 0,
-      unattested_external_step_count: 0,
-      provenance_mode: 'unknown',
+      resolution,
+      summary: {
+        payment_reconciliation_count: 0,
+        first_payment_step_id: null,
+        first_payment_settlement_status: null,
+        first_payment_receipt_id: null,
+        truncated_fulfillment_count: 0,
+        first_truncated_step_id: null,
+        manual_review_routing_count: 0,
+        first_manual_review_routing_step_id: null,
+        expired_approval_count: 0,
+        first_expired_approval_step_id: null,
+        declined_approval_count: 0,
+        first_declined_approval_step_id: null,
+        routed_error_count: 0,
+        first_routed_error_step_id: null,
+        first_routed_error_tool_name: null,
+        recorded_step_count: 0,
+        simulated_step_count: 0,
+        live_step_count: 0,
+        unattested_external_step_count: 0,
+        provenance_mode: 'unknown',
+        resolved: resolution !== null,
+        resolved_at: resolution?.resolved_at ?? null,
+        resolved_by: resolution?.resolved_by ?? null,
+        resolution_note: resolution?.note ?? null,
+      },
     };
   }
 
   const simulatedStepIds = new Set<string>();
   if (object(fact.simulated_step_ids)) {
-    for (const [nodeId, flag] of Object.entries(fact.simulated_step_ids)) {
-      if (flag === true && nodeId.length > 0) simulatedStepIds.add(nodeId);
+    for (const [key, flag] of Object.entries(fact.simulated_step_ids)) {
+      if (flag === true && key.length > 0) simulatedStepIds.add(key);
     }
   }
 
   const { triggerId, nodesById, errorEdgesByFrom } = collectDefinitionGraphFacts(fact.flow_definition_json);
   const executedNodeIds = new Set<string>();
+  const recordedStepIds = new Set<string>();
   const latestByNodeId = new Map<string, ObjectValue>();
 
   for (const step of rawSteps) {
+    const stepRowId = typeof step.id === 'string' && step.id.length > 0 ? step.id : '';
+    if (stepRowId) recordedStepIds.add(stepRowId);
     const nodeId = typeof step.node_id === 'string' ? step.node_id : '';
     if (!nodeId) continue;
     executedNodeIds.add(nodeId);
@@ -2953,6 +3080,16 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
     }
   }
 
+  // Production worker callbacks persist DB step-record IDs (`s.id`) in `_simulated_steps`.
+  // Fall back to `node_id` ONLY when no recorded step row matched by `s.id`.
+  let anyMatchedByRowId = false;
+  for (const stepRowId of recordedStepIds) {
+    if (simulatedStepIds.has(stepRowId)) {
+      anyMatchedByRowId = true;
+      break;
+    }
+  }
+
   let paymentReconciliationCount = 0;
   let firstPaymentStepId: string | null = null;
   let firstPaymentSettlementStatus: string | null = null;
@@ -2961,6 +3098,16 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
   let truncatedFulfillmentCount = 0;
   let firstTruncatedStepId: string | null = null;
 
+  let manualReviewRoutingCount = 0;
+  let firstManualReviewRoutingStepId: string | null = null;
+
+  let expiredApprovalCount = 0;
+  let firstExpiredApprovalStepId: string | null = null;
+
+  let declinedApprovalCount = 0;
+  let firstDeclinedApprovalStepId: string | null = null;
+  let firstDeclinedFallbackTagStepId: string | null = null;
+
   let routedErrorCount = 0;
   let firstRoutedErrorStepId: string | null = null;
   let firstRoutedErrorToolName: string | null = null;
@@ -2968,9 +3115,11 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
   let simulatedStepCount = 0;
   let liveStepCount = 0;
   let unattestedExternalStepCount = 0;
+  const matchedLatestSimKeys = new Set<string>();
 
   for (const [nodeId, step] of latestByNodeId) {
     const defNode = nodesById.get(nodeId);
+    const stepRowId = typeof step.id === 'string' && step.id.length > 0 ? step.id : '';
     const outStatus = typeof step.out_status === 'string' ? step.out_status : null;
     const outSettlementStatus = typeof step.out_settlement_status === 'string' ? step.out_settlement_status : null;
     const outReceiptId =
@@ -3016,18 +3165,49 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
       (outToolName?.toLowerCase().includes('fulfillment') ?? false) ||
       step.out_has_fulfillment_orders === true;
 
-    if (
-      step.out_fulfillment_truncated === true ||
-      (step.out_truncated === true && isFulfillmentNode) ||
-      step.out_manual_review_tag === true
-    ) {
+    if (step.out_fulfillment_truncated === true || (step.out_truncated === true && isFulfillmentNode)) {
       truncatedFulfillmentCount += 1;
       if (firstTruncatedStepId === null) {
         firstTruncatedStepId = nodeId;
       }
     }
 
-    const stepSimulated = simulatedStepIds.has(nodeId) || step.out_simulated_marker === true;
+    if (step.out_manual_review_routing === true || step.out_manual_review_tag === true) {
+      manualReviewRoutingCount += 1;
+      if (firstManualReviewRoutingStepId === null) {
+        firstManualReviewRoutingStepId = nodeId;
+      }
+    }
+
+    const status = typeof step.status === 'string' ? step.status : '';
+    const isApprovalStep =
+      defNode?.type === 'approval' ||
+      (typeof step.ledger_action_id === 'string' && step.ledger_action_id.trim().length > 0) ||
+      step.out_has_warrant === true;
+    const outDecision = typeof step.out_decision === 'string' ? step.out_decision.toLowerCase() : '';
+
+    if (status === 'expired' || (isApprovalStep && outDecision === 'expired')) {
+      expiredApprovalCount += 1;
+      if (firstExpiredApprovalStepId === null) {
+        firstExpiredApprovalStepId = nodeId;
+      }
+    } else if (isApprovalStep && (outDecision === 'rejected' || outDecision === 'declined')) {
+      declinedApprovalCount += 1;
+      if (firstDeclinedApprovalStepId === null) {
+        firstDeclinedApprovalStepId = nodeId;
+      }
+    }
+
+    if (step.out_declined_approval_tag === true && firstDeclinedFallbackTagStepId === null) {
+      firstDeclinedFallbackTagStepId = nodeId;
+    }
+
+    const matchedByRowId = stepRowId.length > 0 && simulatedStepIds.has(stepRowId);
+    const matchedByNodeFallback = !matchedByRowId && !anyMatchedByRowId && simulatedStepIds.has(nodeId);
+    if (matchedByRowId) matchedLatestSimKeys.add(stepRowId);
+    else if (matchedByNodeFallback) matchedLatestSimKeys.add(nodeId);
+
+    const stepSimulated = matchedByRowId || matchedByNodeFallback || step.out_simulated_marker === true;
     const isExternal = defNode
       ? RECONCILIATION_EXTERNAL_STEP_TYPES.has(defNode.type) || defNode.tool !== null
       : nodeId !== triggerId;
@@ -3038,11 +3218,12 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
     if (stepSimulated) {
       simulatedStepCount += 1;
     } else if (!isInternalOnly) {
-      const status = typeof step.status === 'string' ? step.status : '';
       if (step.out_live_marker === true) {
         liveStepCount += 1;
       } else if (
         status === 'waiting_approval' ||
+        status === 'waiting' ||
+        status === 'running' ||
         status === 'skipped' ||
         status === 'cancelled' ||
         status === 'pending' ||
@@ -3057,9 +3238,21 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
     }
   }
 
-  for (const simNodeId of simulatedStepIds) {
-    if (!latestByNodeId.has(simNodeId)) {
-      simulatedStepCount += 1;
+  // Only fall back to declined approval tag when no explicit expired/declined approval step was recorded
+  // (both expired and rejected paths can apply the same fallback tag).
+  if (expiredApprovalCount === 0 && declinedApprovalCount === 0 && firstDeclinedFallbackTagStepId !== null) {
+    declinedApprovalCount = 1;
+    firstDeclinedApprovalStepId = firstDeclinedFallbackTagStepId;
+  }
+
+  let hasEarlierAttemptSimulated = false;
+  let hasUnmatchedSimulatedKey = false;
+  for (const simKey of simulatedStepIds) {
+    if (matchedLatestSimKeys.has(simKey)) continue;
+    if (recordedStepIds.has(simKey)) {
+      hasEarlierAttemptSimulated = true;
+    } else {
+      hasUnmatchedSimulatedKey = true;
     }
   }
 
@@ -3097,43 +3290,104 @@ function summarizeRunReconciliation(fact: ObjectValue): RunReconciliationSummary
 
   const recordedStepCount = latestByNodeId.size;
   let provenanceMode: RunProvenanceMode;
-  if (simulatedStepCount > 0 && liveStepCount > 0) {
+  if (
+    (simulatedStepCount > 0 && liveStepCount > 0) ||
+    ((hasEarlierAttemptSimulated || hasUnmatchedSimulatedKey) && liveStepCount > 0)
+  ) {
     provenanceMode = 'mixed';
   } else if (
     simulatedStepCount > 0 &&
     liveStepCount === 0 &&
     unattestedExternalStepCount === 0 &&
+    !hasUnmatchedSimulatedKey &&
     recordedStepCount > 0
   ) {
     provenanceMode = 'fully_simulated';
   } else if (
     simulatedStepCount === 0 &&
     liveStepCount > 0 &&
-    unattestedExternalStepCount === 0
+    unattestedExternalStepCount === 0 &&
+    !hasEarlierAttemptSimulated &&
+    !hasUnmatchedSimulatedKey
   ) {
     provenanceMode = 'fully_live';
-  } else if (unattestedExternalStepCount > 0 || (simulatedStepCount > 0 && recordedStepCount === 0)) {
+  } else if (
+    unattestedExternalStepCount > 0 ||
+    hasEarlierAttemptSimulated ||
+    hasUnmatchedSimulatedKey ||
+    (simulatedStepCount > 0 && recordedStepCount === 0)
+  ) {
     provenanceMode = 'unknown';
   } else {
     provenanceMode = 'none';
   }
 
   return {
-    payment_reconciliation_count: paymentReconciliationCount,
-    first_payment_step_id: firstPaymentStepId,
-    first_payment_settlement_status: firstPaymentSettlementStatus,
-    first_payment_receipt_id: firstPaymentReceiptId,
-    truncated_fulfillment_count: truncatedFulfillmentCount,
-    first_truncated_step_id: firstTruncatedStepId,
-    routed_error_count: routedErrorCount,
-    first_routed_error_step_id: firstRoutedErrorStepId,
-    first_routed_error_tool_name: firstRoutedErrorToolName,
-    recorded_step_count: recordedStepCount,
-    simulated_step_count: simulatedStepCount,
-    live_step_count: liveStepCount,
-    unattested_external_step_count: unattestedExternalStepCount,
-    provenance_mode: provenanceMode,
+    resolution,
+    summary: {
+      payment_reconciliation_count: paymentReconciliationCount,
+      first_payment_step_id: firstPaymentStepId,
+      first_payment_settlement_status: firstPaymentSettlementStatus,
+      first_payment_receipt_id: firstPaymentReceiptId,
+      truncated_fulfillment_count: truncatedFulfillmentCount,
+      first_truncated_step_id: firstTruncatedStepId,
+      manual_review_routing_count: manualReviewRoutingCount,
+      first_manual_review_routing_step_id: firstManualReviewRoutingStepId,
+      expired_approval_count: expiredApprovalCount,
+      first_expired_approval_step_id: firstExpiredApprovalStepId,
+      declined_approval_count: declinedApprovalCount,
+      first_declined_approval_step_id: firstDeclinedApprovalStepId,
+      routed_error_count: routedErrorCount,
+      first_routed_error_step_id: firstRoutedErrorStepId,
+      first_routed_error_tool_name: firstRoutedErrorToolName,
+      recorded_step_count: recordedStepCount,
+      simulated_step_count: simulatedStepCount,
+      live_step_count: liveStepCount,
+      unattested_external_step_count: unattestedExternalStepCount,
+      provenance_mode: provenanceMode,
+      resolved: resolution !== null,
+      resolved_at: resolution?.resolved_at ?? null,
+      resolved_by: resolution?.resolved_by ?? null,
+      resolution_note: resolution?.note ?? null,
+    },
   };
+}
+
+function runHasReconciliationAttention(run: ObjectValue): boolean {
+  const status = typeof run.status === 'string' ? run.status : '';
+  if (
+    status === 'failed' ||
+    status === 'timed_out' ||
+    status === 'start_failed' ||
+    status === 'waiting_approval'
+  ) {
+    return true;
+  }
+  if (run.awaiting_approval === true) return true;
+  const errorSummary = typeof run.error_summary === 'string' ? run.error_summary : '';
+  if (
+    errorSummary.includes('reconciliation_required') ||
+    errorSummary.includes('payment-capture-pending-reconciliation') ||
+    errorSummary.includes('fulfillment_orders_truncated') ||
+    errorSummary.includes('high-value-routing-manual-review')
+  ) {
+    return true;
+  }
+  const summary = object(run.reconciliation_summary)
+    ? (run.reconciliation_summary as unknown as RunReconciliationSummary)
+    : null;
+  if (!summary) return false;
+  return (
+    summary.payment_reconciliation_count > 0 ||
+    summary.truncated_fulfillment_count > 0 ||
+    summary.manual_review_routing_count > 0 ||
+    summary.expired_approval_count > 0 ||
+    summary.declined_approval_count > 0 ||
+    summary.routed_error_count > 0 ||
+    summary.provenance_mode === 'mixed' ||
+    (summary.provenance_mode === 'unknown' &&
+      (run.has_simulated_steps === true || summary.unattested_external_step_count > 0))
+  );
 }
 
 function markValidationIncomplete(
@@ -5488,7 +5742,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                   CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                   CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
-                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
+                  ${simulatedStepOutputSql('output_json')} AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1
          ),
@@ -5508,29 +5762,53 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
       const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.rows[0].id));
-      return { rows: stepsRes.rows, simulatedStepIds };
+      let definitionJson: unknown = null;
+      if (typeof run.rows[0].flow_version_id === 'string' && run.rows[0].flow_version_id.length > 0) {
+        const verRes = await client.query<{ definition_json: unknown }>(
+          'SELECT definition_json FROM fl_flow_versions WHERE id=$1',
+          [run.rows[0].flow_version_id],
+        );
+        definitionJson = verRes.rows[0]?.definition_json ?? null;
+      }
+      return { rows: stepsRes.rows, simulatedStepIds, definitionJson };
     });
     if (!result || expired()) return null;
+    const { triggerId, nodesById } = collectDefinitionGraphFacts(result.definitionJson);
     const stepsEncoder = new TextEncoder();
     let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
     const steps: ObjectValue[] = [];
     for (const row of result.rows) {
       const sqlTruncated = row.sql_truncated === true;
       const stepId = typeof row.id === 'string' ? row.id : '';
-      const clean = normalizeStepRow(row, result.simulatedStepIds.has(stepId));
-      const rawBytes = typeof clean.output_bytes === 'number'
-        ? clean.output_bytes
-        : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
-          ? Number(clean.output_bytes)
-          : clean.output_json !== undefined && clean.output_json !== null
-            ? stepsEncoder.encode(JSON.stringify(clean.output_json)).byteLength
+      const nodeId = typeof row.node_id === 'string' ? row.node_id : '';
+      const defNode = nodeId ? nodesById.get(nodeId) : undefined;
+      const isExternal = defNode
+        ? RECONCILIATION_EXTERNAL_STEP_TYPES.has(defNode.type) || defNode.tool !== null
+        : nodeId !== triggerId;
+      const isInternalOnly = defNode
+        ? !isExternal && RECONCILIATION_INTERNAL_STEP_TYPES.has(defNode.type)
+        : triggerId !== null && nodeId === triggerId;
+      const clean = normalizeStepRow(row, result.simulatedStepIds.has(stepId), { isInternalOnly });
+      const enriched: ObjectValue = {
+        ...clean,
+        ...(defNode?.type && clean.type === undefined ? { type: defNode.type } : {}),
+        ...(defNode?.tool && clean.tool_name === undefined ? { tool_name: defNode.tool } : {}),
+      };
+      const rawBytes = typeof enriched.output_bytes === 'number'
+        ? enriched.output_bytes
+        : typeof enriched.output_bytes === 'string' && /^\d+$/.test(enriched.output_bytes)
+          ? Number(enriched.output_bytes)
+          : enriched.output_json !== undefined && enriched.output_json !== null
+            ? stepsEncoder.encode(JSON.stringify(enriched.output_json)).byteLength
             : null;
-      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = clean;
+      const { output_bytes: _ignoredBytes, sql_truncated: _ignoredSql, ...stripped } = enriched;
       if (sqlTruncated || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
         const { output_json: _dropped, ...rest } = stripped;
+        if (rest.simulated === false) delete rest.simulated;
         steps.push({ ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) });
       } else if (rawBytes !== null && rawBytes > 0 && rawBytes > budget) {
         const { output_json: _dropped, ...rest } = stripped;
+        if (rest.simulated === false) delete rest.simulated;
         steps.push({ ...rest, output_truncated: true, output_bytes: rawBytes });
       } else {
         if (rawBytes !== null && rawBytes > 0) budget -= rawBytes;
@@ -5907,16 +6185,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                  WHERE sk.org_id = r.org_id AND sk.namespace = $2 AND sk.key = r.id
                    AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
                  LIMIT 1) AS simulated_step_ids,
+                (SELECT rk.value_json
+                 FROM fl_state_kv rk
+                 WHERE rk.org_id = r.org_id AND rk.namespace = $3 AND rk.key = r.id
+                 LIMIT 1) AS reconciliation_resolution_json,
                 COALESCE((
                   SELECT jsonb_agg(
                     jsonb_build_object(
+                      'id', s.id,
                       'node_id', s.node_id,
                       'attempt', s.attempt,
                       'status', s.status,
                       'error_summary', s.error_summary,
                       'ledger_action_id', s.ledger_action_id,
                       'ledger_receipt_id', s.ledger_receipt_id,
-                      'has_output_json', s.output_json IS NOT NULL,
+                      'has_output_json', (s.output_json IS NOT NULL AND jsonb_typeof(s.output_json) <> 'null'),
                       'has_output_blob', s.output_blob_ref IS NOT NULL,
                       'has_output_sha256', s.output_sha256 IS NOT NULL,
                       'out_status', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN s.output_json->>'status' ELSE NULL END,
@@ -5979,9 +6262,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                         OR s.output_json ? 'fulfillmentOrders'
                         OR (jsonb_typeof(s.output_json->'data') = 'object' AND (s.output_json->'data' ? 'fulfillment_orders' OR s.output_json->'data' ? 'fulfillmentOrders'))
                       ) ELSE FALSE END,
-                      'out_manual_review_tag', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                      'out_manual_review_routing', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
                         s.output_json->>'tag' = 'high-value-routing-manual-review'
                         OR s.output_json->>'added_tag' = 'high-value-routing-manual-review'
+                        OR s.output_json->'manual_review_required' = 'true'::jsonb
+                        OR s.output_json->'manualReviewRequired' = 'true'::jsonb
+                        OR s.output_json->'data'->'manual_review_required' = 'true'::jsonb
+                        OR s.output_json->'result'->'manual_review_required' = 'true'::jsonb
+                      ) ELSE FALSE END,
+                      'out_decision', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN lower(COALESCE(s.output_json->>'decision', '')) ELSE NULL END,
+                      'out_has_warrant', CASE WHEN jsonb_typeof(s.output_json) = 'object' AND jsonb_typeof(s.output_json->'warrant') = 'object' THEN TRUE ELSE FALSE END,
+                      'out_declined_approval_tag', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
+                        s.output_json->>'tag' IN ('hold-not-approved', 'capture-review-declined')
+                        OR s.output_json->>'added_tag' IN ('hold-not-approved', 'capture-review-declined')
                       ) ELSE FALSE END,
                       'out_error_routed_to', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN COALESCE(
                         s.output_json->>'errorRoutedToStepId',
@@ -5992,22 +6285,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                         s.output_json->>'tool_name',
                         s.output_json->>'tool'
                       ) ELSE NULL END,
-                      'out_simulated_marker', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
-                        s.output_json->'simulated' = 'true'::jsonb
-                        OR s.output_json->'shadow' = 'true'::jsonb
-                        OR s.output_json->'dryRun' = 'true'::jsonb
-                        OR s.output_json->'_meta'->'simulated' = 'true'::jsonb
-                        OR s.output_json->'meta'->'simulated' = 'true'::jsonb
-                        OR lower(COALESCE(
-                          s.output_json->'_meta'->>'runtimeMode',
-                          s.output_json->'_meta'->>'runtime_mode',
-                          s.output_json->'meta'->>'runtimeMode',
-                          s.output_json->'meta'->>'runtime_mode',
-                          s.output_json->>'runtimeMode',
-                          s.output_json->>'runtime_mode',
-                          ''
-                        )) IN ('demo', 'simulated', 'dry_run', 'shadow')
-                      ) ELSE FALSE END,
+                      'out_simulated_marker', ${simulatedStepOutputSql('s.output_json')},
                       'out_live_marker', CASE WHEN jsonb_typeof(s.output_json) = 'object' THEN (
                         s.output_json->'simulated' = 'false'::jsonb
                         OR s.output_json->'_meta'->'simulated' = 'false'::jsonb
@@ -6038,37 +6316,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   OR EXISTS (
                     SELECT 1 FROM fl_run_steps s
                     WHERE s.org_id = r.org_id AND s.run_record_id = r.id
-                      AND jsonb_typeof(s.output_json) = 'object'
-                      AND (
-                        s.output_json->'simulated' = 'true'::jsonb
-                        OR s.output_json->'shadow' = 'true'::jsonb
-                        OR s.output_json->'dryRun' = 'true'::jsonb
-                        OR s.output_json->'_meta'->'simulated' = 'true'::jsonb
-                        OR s.output_json->'meta'->'simulated' = 'true'::jsonb
-                        OR lower(COALESCE(
-                          s.output_json->'_meta'->>'runtimeMode',
-                          s.output_json->'_meta'->>'runtime_mode',
-                          s.output_json->'meta'->>'runtimeMode',
-                          s.output_json->'meta'->>'runtime_mode',
-                          s.output_json->>'runtimeMode',
-                          s.output_json->>'runtime_mode',
-                          ''
-                        )) IN ('demo', 'simulated', 'dry_run', 'shadow')
-                      )
+                      AND ${simulatedStepOutputSql('s.output_json')}
                   )
                 ) AS has_simulated_steps
          FROM fl_runs r
          JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
          LEFT JOIN fl_flow_versions v ON v.org_id = r.org_id AND v.flow_id = r.flow_id AND v.id = r.flow_version_id
          WHERE r.id = ANY($1::text[])`,
-        [runs.map(run => run.id), SIMULATED_STEPS_NAMESPACE],
+        [runs.map(run => run.id), SIMULATED_STEPS_NAMESPACE, RECONCILIATION_RESOLUTIONS_NAMESPACE],
       ),
     );
     const facts = new Map(found.rows.map(row => [row.id, row]));
     return runs.map(run => {
       const fact = facts.get(run.id) ?? {};
       const waits = awaitsApproval(run.status, fact.waiting_step);
-      const reconciliationSummary = summarizeRunReconciliation(fact);
+      const { summary: reconciliationSummary, resolution: reconciliationResolution } = summarizeRunReconciliation(fact);
       return {
         ...run,
         flow_title: fact.flow_title ?? null,
@@ -6078,8 +6340,183 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         has_simulated_steps: fact.has_simulated_steps === true || reconciliationSummary.simulated_step_count > 0,
         provenance_mode: reconciliationSummary.provenance_mode,
         reconciliation_summary: reconciliationSummary,
+        reconciliation_resolution: reconciliationResolution,
       };
     });
+  };
+
+  const listReconciliationRuns = async (
+    orgId: string,
+    filter: {
+      flowSlug?: string | null;
+      statuses?: readonly string[] | null;
+      limit: number;
+      includeResolved: boolean;
+    },
+  ): Promise<ObjectValue[]> => {
+    const nowSec = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
+    const collected: ObjectValue[] = [];
+    const batchSize = Math.min(Math.max(filter.limit * 2, 100), 250);
+    let cursorStartedAt: string | Date | null = null;
+    let cursorId: string | null = null;
+    const maxBatches = 10;
+
+    for (let batch = 0; batch < maxBatches && collected.length < filter.limit; batch += 1) {
+      const result = await withOrgTx(deps.pool, orgId, client =>
+        client.query<ObjectValue>(
+          `WITH masked AS (
+             SELECT r.*, f.slug AS flow_slug, k.value_json AS sync_validation_marker,
+                    CASE
+                      WHEN r.status = 'succeeded' AND k.value_json IS NOT NULL THEN
+                        CASE
+                          WHEN k.value_json->>'rejected' = 'true' THEN 'failed'
+                          WHEN COALESCE((k.value_json->>'lease_until')::double precision, 0) > $4::double precision THEN 'running'
+                          ELSE 'failed'
+                        END
+                      ELSE r.status
+                    END AS effective_status
+             FROM fl_runs r
+             JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
+             LEFT JOIN fl_state_kv k ON k.org_id = r.org_id AND k.namespace = $3 AND k.key = r.id
+             WHERE ($1::text IS NULL OR f.slug = $1)
+               AND ($10::timestamptz IS NULL OR (r.started_at, r.id) < ($10::timestamptz, $11::text))
+           )
+           SELECT * FROM masked
+           WHERE ($2::text[] IS NULL OR CASE
+               WHEN effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')}) THEN 'waiting_approval'
+               ELSE effective_status
+             END = ANY($2::text[]))
+             AND (
+               $9::boolean = TRUE
+               OR NOT EXISTS (
+                 SELECT 1 FROM fl_state_kv rk
+                 WHERE rk.org_id = masked.org_id AND rk.namespace = $8 AND rk.key = masked.id
+               )
+             )
+             AND (
+               effective_status IN ('failed', 'timed_out', 'start_failed', 'waiting_approval')
+               OR (effective_status <> ALL($6::text[]) AND EXISTS (${waitingStepsSql('masked.org_id', 'masked.id')}))
+               OR (
+                 masked.error_summary IS NOT NULL AND (
+                   masked.error_summary LIKE '%reconciliation_required%'
+                   OR masked.error_summary LIKE '%payment-capture-pending-reconciliation%'
+                   OR masked.error_summary LIKE '%fulfillment_orders_truncated%'
+                   OR masked.error_summary LIKE '%high-value-routing-manual-review%'
+                 )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM fl_state_kv sk
+                 WHERE sk.org_id = masked.org_id AND sk.namespace = $7 AND sk.key = masked.id
+                   AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
+                   AND sk.value_json->'step_ids' <> '{}'::jsonb
+               )
+               OR EXISTS (
+                 SELECT 1 FROM fl_run_steps s
+                 WHERE s.org_id = masked.org_id AND s.run_record_id = masked.id
+                   AND (
+                     s.status = 'expired'
+                     OR (
+                       s.status IN ('failed', 'timed_out')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM fl_run_steps s2
+                         WHERE s2.org_id = s.org_id AND s2.run_record_id = s.run_record_id
+                           AND s2.node_id = s.node_id AND s2.attempt > s.attempt
+                       )
+                     )
+                     OR (
+                       (s.output_json IS NULL OR jsonb_typeof(s.output_json) = 'null')
+                       AND s.output_blob_ref IS NOT NULL
+                       AND s.status NOT IN ('waiting_approval', 'waiting', 'running', 'skipped', 'cancelled', 'pending', 'queued')
+                     )
+                     OR (
+                       jsonb_typeof(s.output_json) = 'object' AND (
+                         s.output_json->>'status' IN ('reconciliation_required', 'pending')
+                         OR s.output_json->'reconciliationRequired' = 'true'::jsonb
+                         OR s.output_json->'reconciliation_required' = 'true'::jsonb
+                         OR COALESCE(
+                           s.output_json->>'settlementStatus',
+                           s.output_json->>'settlement_status',
+                           s.output_json->'data'->>'settlementStatus',
+                           s.output_json->'data'->>'settlement_status',
+                           s.output_json->'result'->>'settlementStatus',
+                           s.output_json->'result'->>'settlement_status'
+                         ) IN ('reconciliation_required', 'pending_reconciliation')
+                         OR COALESCE(
+                           s.output_json->'data'->>'status',
+                           s.output_json->'result'->>'status',
+                           s.output_json->'body'->>'status',
+                           s.output_json->'receipt'->>'status'
+                         ) = 'reconciliation_required'
+                         OR s.output_json->'data'->'reconciliationRequired' = 'true'::jsonb
+                         OR s.output_json->'data'->'reconciliation_required' = 'true'::jsonb
+                         OR s.output_json->'result'->'reconciliationRequired' = 'true'::jsonb
+                         OR s.output_json->'result'->'reconciliation_required' = 'true'::jsonb
+                         OR (s.output_json->'captured' = 'false'::jsonb AND s.output_json->'pending' = 'true'::jsonb)
+                         OR s.output_json->>'tag' IN ('payment-capture-pending-reconciliation', 'high-value-routing-manual-review', 'hold-not-approved', 'capture-review-declined')
+                         OR s.output_json->>'added_tag' IN ('payment-capture-pending-reconciliation', 'high-value-routing-manual-review', 'hold-not-approved', 'capture-review-declined')
+                         OR s.output_json->'fulfillment_orders_truncated' = 'true'::jsonb
+                         OR s.output_json->'fulfillmentOrdersTruncated' = 'true'::jsonb
+                         OR s.output_json->'data'->'fulfillment_orders_truncated' = 'true'::jsonb
+                         OR s.output_json->'result'->'fulfillment_orders_truncated' = 'true'::jsonb
+                         OR s.output_json->'body'->'fulfillment_orders_truncated' = 'true'::jsonb
+                         OR s.output_json->'truncated' = 'true'::jsonb
+                         OR s.output_json->'data'->'truncated' = 'true'::jsonb
+                         OR s.output_json->'result'->'truncated' = 'true'::jsonb
+                         OR s.output_json->'body'->'truncated' = 'true'::jsonb
+                         OR s.output_json->'manual_review_required' = 'true'::jsonb
+                         OR s.output_json->'manualReviewRequired' = 'true'::jsonb
+                         OR s.output_json->'data'->'manual_review_required' = 'true'::jsonb
+                         OR s.output_json->'result'->'manual_review_required' = 'true'::jsonb
+                         OR lower(COALESCE(s.output_json->>'decision', '')) IN ('expired', 'rejected', 'declined')
+                         OR ${simulatedStepOutputSql('s.output_json')}
+                       )
+                     )
+                   )
+               )
+             )
+           ORDER BY started_at DESC, id DESC
+           LIMIT $5`,
+          [
+            filter.flowSlug ?? null,
+            filter.statuses?.length ? [...filter.statuses] : null,
+            SYNC_OUTPUT_VALIDATION_NAMESPACE,
+            nowSec,
+            batchSize,
+            [...TERMINAL_RUN_STATUSES],
+            SIMULATED_STEPS_NAMESPACE,
+            RECONCILIATION_RESOLUTIONS_NAMESPACE,
+            filter.includeResolved,
+            cursorStartedAt,
+            cursorId,
+          ],
+        ),
+      );
+
+      if (result.rows.length === 0) break;
+      const maskedRows = result.rows.map(row => {
+        const masked = applySyncValidationMask(row, nowSec);
+        const { sync_validation_marker: _m, effective_status: _e, ...clean } = masked;
+        return clean;
+      });
+      const described = await describeRuns(orgId, maskedRows);
+      for (const run of described) {
+        const summary = object(run.reconciliation_summary)
+          ? (run.reconciliation_summary as unknown as RunReconciliationSummary)
+          : null;
+        if (!filter.includeResolved && summary?.resolved === true) continue;
+        if (runHasReconciliationAttention(run)) {
+          collected.push(run);
+          if (collected.length >= filter.limit) break;
+        }
+      }
+      if (result.rows.length < batchSize) break;
+      const lastRow = result.rows[result.rows.length - 1]!;
+      cursorStartedAt = (lastRow.started_at as string | Date | null) ?? null;
+      cursorId = typeof lastRow.id === 'string' ? lastRow.id : null;
+      if (cursorStartedAt === null || cursorId === null) break;
+    }
+
+    return collected;
   };
 
   const isWorkflowAlreadyExistsError = (error: unknown): boolean =>
@@ -13661,6 +14098,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     return c.json({ ...(signalled ? { ok: true, signalled } : {}), status: started.length ? 'accepted' : duplicates.length ? 'duplicate' : 'ignored', event_id: eventId, started, duplicates, ...(skipped.length > 0 ? { skipped } : {}) }, 202);
   });
 
+  const parseOptionalBoolQuery = (raw: string | undefined): { ok: true; value: boolean } | { ok: false } => {
+    if (raw === undefined) return { ok: true, value: false };
+    if (raw === 'true' || raw === '1') return { ok: true, value: true };
+    if (raw === 'false' || raw === '0') return { ok: true, value: false };
+    return { ok: false };
+  };
+
   app.get('/v1/runs', async (c) => {
     const flowParam = c.req.query('flow');
     const flowSlugParam = c.req.query('flowSlug');
@@ -13671,14 +14115,149 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     // One status, or several with commas between them.
     const statuses = c.req.query('status')?.split(',');
     if (statuses?.some(status => !ALLOWED_RUN_STATUSES.has(status))) return invalid('Invalid status');
+    const attentionOnlyParsed = parseOptionalBoolQuery(c.req.query('attention_only'));
+    if (!attentionOnlyParsed.ok) return invalid('Invalid attention_only');
+    const includeResolvedParsed = parseOptionalBoolQuery(c.req.query('include_resolved'));
+    if (!includeResolvedParsed.ok) return invalid('Invalid include_resolved');
     const limitText = c.req.query('limit');
+    const maxLimit = attentionOnlyParsed.value ? 200 : 500;
     const limit = limitText === undefined ? 50 : Number(limitText);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return invalid('Invalid limit');
+    if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) return invalid('Invalid limit');
     const orgId = c.get('identity').orgId;
+    if (attentionOnlyParsed.value) {
+      const attentionRuns = await listReconciliationRuns(orgId, {
+        flowSlug: flow ?? null,
+        statuses: statuses ?? null,
+        limit,
+        includeResolved: includeResolvedParsed.value,
+      });
+      const lines = attentionRuns.map(({ trigger_payload_json: _event, person_key: _person, ...line }) => line);
+      return c.json({ runs: lines });
+    }
     const runs = await listRunsWithValidation(orgId, { flowSlug: flow ?? null, statuses: statuses ?? null, limit });
     // A line holds what a list shows. Reading one run gives the event and the person too.
     const lines = (await describeRuns(orgId, runs)).map(({ trigger_payload_json: _event, person_key: _person, ...line }) => line);
     return c.json({ runs: lines });
+  });
+  app.get('/v1/runs/reconciliation', async (c) => {
+    const flowParam = c.req.query('flow');
+    const flowSlugParam = c.req.query('flowSlug');
+    if (flowParam !== undefined && flowSlugParam !== undefined && flowParam !== flowSlugParam) {
+      return invalid('Conflicting flow and flowSlug query parameters');
+    }
+    const flow = flowParam ?? flowSlugParam;
+    const statuses = c.req.query('status')?.split(',');
+    if (statuses?.some(status => !ALLOWED_RUN_STATUSES.has(status))) return invalid('Invalid status');
+    const includeResolvedParsed = parseOptionalBoolQuery(c.req.query('include_resolved'));
+    if (!includeResolvedParsed.ok) return invalid('Invalid include_resolved');
+    const limitText = c.req.query('limit');
+    const limit = limitText === undefined ? 50 : Number(limitText);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) return invalid('Invalid limit');
+    const orgId = c.get('identity').orgId;
+    const attentionRuns = await listReconciliationRuns(orgId, {
+      flowSlug: flow ?? null,
+      statuses: statuses ?? null,
+      limit,
+      includeResolved: includeResolvedParsed.value,
+    });
+    const lines = attentionRuns.map(({ trigger_payload_json: _event, person_key: _person, ...line }) => line);
+    return c.json({ runs: lines, include_resolved: includeResolvedParsed.value });
+  });
+  app.post('/v1/runs/:runId/reconciliation/resolve', async (c) => {
+    const identity = c.get('identity');
+    if (!canWrite(identity)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    const rawBody = (await c.req.text()).trim();
+    let body: ObjectValue = {};
+    if (rawBody.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return invalid('Invalid JSON');
+      }
+      if (!object(parsed)) return invalid('Invalid reconciliation resolve request');
+      body = parsed;
+    }
+    const rawNote = body.note;
+    if (rawNote !== undefined && rawNote !== null && typeof rawNote !== 'string') {
+      return invalid('Invalid note');
+    }
+    const note = typeof rawNote === 'string' && rawNote.trim().length > 0 ? rawNote.trim() : null;
+    if (note !== null && (note.length > 1000 || scanRawSecrets(note).length > 0)) {
+      return invalid('Invalid note');
+    }
+    const rawStepId = body.stepId ?? body.step_id;
+    if (rawStepId !== undefined && rawStepId !== null && typeof rawStepId !== 'string') {
+      return invalid('Invalid stepId');
+    }
+    const stepId = typeof rawStepId === 'string' && rawStepId.trim().length > 0 ? rawStepId.trim() : null;
+    if (stepId !== null && (stepId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(stepId))) {
+      return invalid('Invalid stepId');
+    }
+    const rawCategory = body.category;
+    if (rawCategory !== undefined && rawCategory !== null && typeof rawCategory !== 'string') {
+      return invalid('Invalid category');
+    }
+    const category = typeof rawCategory === 'string' && rawCategory.trim().length > 0 ? rawCategory.trim() : null;
+    if (category !== null && (category.length > 64 || !/^[a-z0-9_-]+$/.test(category))) {
+      return invalid('Invalid category');
+    }
+    const resolvedAt = deps.nowSec
+      ? new Date(deps.nowSec() * 1000).toISOString()
+      : new Date().toISOString();
+    const record = {
+      resolvedAt,
+      resolvedBy: identity.actorId,
+      note,
+      stepId,
+      category,
+    };
+    const saved = await withOrgTx(deps.pool, identity.orgId, async client => {
+      const found = await lookupRun(client, c.req.param('runId'));
+      const runRow = found.rows[0];
+      if (!runRow) return null;
+      const runRecordId = String(runRow.id);
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json, expires_at)
+         VALUES ($1, $2, $3, $4::jsonb, NULL)
+         ON CONFLICT (org_id, namespace, key) DO UPDATE
+           SET value_json = EXCLUDED.value_json,
+               expires_at = NULL,
+               updated_at = now()`,
+        [identity.orgId, RECONCILIATION_RESOLUTIONS_NAMESPACE, runRecordId, JSON.stringify(record)],
+      );
+      await recordAuditEvent(client, {
+        orgId: identity.orgId,
+        actorId: identity.actorId,
+        actorRole: identity.orgRole ?? 'admin',
+        action: 'run.reconciliation_resolved',
+        resourceType: 'run',
+        resourceId: runRecordId,
+        summary: note
+          ? `Marked run reconciliation resolved: ${note.slice(0, 120)}`
+          : 'Marked run reconciliation resolved',
+        metadata: {
+          resolved_at: resolvedAt,
+          resolved_by: identity.actorId,
+          note,
+          step_id: stepId,
+          category,
+        },
+      });
+      return runRecordId;
+    });
+    if (!saved) return c.json({ ok: false, error: 'not_found' }, 404);
+    return c.json({
+      ok: true,
+      run_id: saved,
+      resolved: true,
+      resolved_at: resolvedAt,
+      resolved_by: identity.actorId,
+      note,
+      step_id: stepId,
+      category,
+      reconciliation_resolution: record,
+    });
   });
   app.get('/v1/runs/:runId', async (c) => {
     const result = await withOrgTx(deps.pool, c.get('identity').orgId, (client) => lookupRunWithValidation(client, c.req.param('runId')));
@@ -13739,10 +14318,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       if (forceTruncate || row.sql_truncated === true || (rawBytes !== null && rawBytes > SSE_MAX_STEP_OUTPUT_BYTES)) {
         const { output_json: _dropped, ...rest } = withoutHas;
+        if (rest.simulated === false) delete rest.simulated;
         return { ...rest, output_truncated: true, ...(rawBytes !== null ? { output_bytes: rawBytes } : {}) };
       }
       if (row.has_output === false) {
         const { output_json: _dropped, ...rest } = withoutHas;
+        if (rest.simulated === false) delete rest.simulated;
         return { ...rest, output_cleared: true };
       }
       return withoutHas;
@@ -13760,7 +14341,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
-                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
+                    ${simulatedStepOutputSql('output_json')} AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE run_record_id=$1
            ),
@@ -13782,7 +14363,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const steps: ObjectValue[] = stepsRes.rows.map((row): ObjectValue => {
           const stepId = typeof row.id === 'string' ? row.id : '';
           const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
-          return { ...row, simulated };
+          return simulated ? { ...row, simulated: true } : row;
         });
         const hasSimulatedSteps = simulatedStepIds.size > 0 || steps.some(row => row.simulated === true);
         return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), steps };
@@ -13797,7 +14378,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const metaRes = await client.query<ObjectValue>(
           `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
                   (output_json IS NOT NULL) AS has_output,
-                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
+                  ${simulatedStepOutputSql('output_json')} AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt`,
           [runRecordId],
@@ -13805,7 +14386,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
         const meta: ObjectValue[] = metaRes.rows.map((row): ObjectValue => {
           const stepId = typeof row.id === 'string' ? row.id : '';
-          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true };
+          return simulatedStepIds.has(stepId) || row.output_simulated === true ? { ...row, simulated: true } : row;
         });
         const hasSimulatedSteps = simulatedStepIds.size > 0 || meta.some(row => row.simulated === true);
         return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), meta };
@@ -13819,7 +14400,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
-                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
+                    ${simulatedStepOutputSql('output_json')} AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE id = ANY($1::text[])
            ),
@@ -13840,7 +14421,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
         return res.rows.map((row): ObjectValue => {
           const stepId = typeof row.id === 'string' ? row.id : '';
-          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json) };
+          const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
+          return simulated ? { ...row, simulated: true } : row;
         });
       });
 
@@ -17675,7 +18257,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === RECONCILIATION_RESOLUTIONS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {
@@ -18014,7 +18596,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           inputShas.push(record.input_sha256 ?? null);
           outputShas.push(record.output_sha256 ?? null);
           blobRefs.push(record.output_blob_ref ?? null);
-          outputJsons.push(record.output_json === undefined ? null : JSON.stringify(record.output_json));
+          outputJsons.push(record.output_json === undefined || record.output_json === null ? null : JSON.stringify(record.output_json));
           actionIds.push(record.ledger_action_id ?? null);
           receiptIds.push(record.ledger_receipt_id ?? null);
           durations.push(record.duration_ms ?? null);
@@ -18081,7 +18663,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                duration_ms=EXCLUDED.duration_ms,error_summary=EXCLUDED.error_summary,finished_at=EXCLUDED.finished_at
              WHERE fl_run_steps.status NOT IN ('succeeded','failed','cancelled') RETURNING ${batch ? 'id' : '*'}, (xmax = 0) AS is_new, OLD.status AS prev_status`,
             [randomUUID(), orgId, runRow.id, nodeId, attempt, record.status, record.input_sha256 ?? null,
-              record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined ? null : JSON.stringify(record.output_json),
+              record.output_sha256 ?? null, record.output_blob_ref ?? null, record.output_json === undefined || record.output_json === null ? null : JSON.stringify(record.output_json),
               record.ledger_action_id ?? null, record.ledger_receipt_id ?? null, record.duration_ms ?? null, record.error_summary ?? null,
               record.started_at ?? null, record.finished_at ?? null],
           );
