@@ -450,6 +450,63 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    pub(super) async fn record_standalone_child_approval(
+        &mut self,
+        ctx: &WorkflowContext<impl State>,
+        status: &str,
+        run_status: &str,
+        attempt: i32,
+        output: &Value,
+        error: Option<&str>,
+    ) -> StepResult<()> {
+        let mut body = self.build_record_body(status, run_status, output, error, || {
+            ctx.patched(ERROR_DETAIL_V1_PATCH)
+        })?;
+        let fields = body.as_object_mut().ok_or("INVALID_STEP_DATA")?;
+        fields.insert("attempt".into(), json!(attempt));
+        let run_terminal = matches!(run_status, "succeeded" | "failed" | "cancelled");
+        if ctx.patched(STEP_TIMING_V1_PATCH) {
+            if let Some(started) = self.started_at
+                && let Ok(ts) = OffsetDateTime::from(started).format(&Rfc3339)
+            {
+                fields.insert("started_at".into(), Value::String(ts));
+            }
+            if (matches!(status, "succeeded" | "failed" | "cancelled" | "skipped") || run_terminal)
+                && let Some(finished) = ctx.workflow_time()
+            {
+                if let Ok(ts) = OffsetDateTime::from(finished).format(&Rfc3339) {
+                    fields.insert("finished_at".into(), Value::String(ts.clone()));
+                    if run_terminal {
+                        fields.insert("run_finished_at".into(), Value::String(ts));
+                    }
+                }
+                if let Some(started) = self.started_at {
+                    let duration_ms = finished
+                        .duration_since(started)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    fields.insert("duration_ms".into(), json!(duration_ms));
+                }
+            }
+        }
+        let opts = LocalActivityOptions::builder()
+            .start_to_close_timeout(self.run.timeout())
+            .retry_policy(self.run.options(None).retry_policy.unwrap_or_default())
+            .include_arguments_in_marker(false)
+            .cancellation_token(WorkflowCancellationToken::new())
+            .build();
+        let record = StepRecord {
+            org_id: self.run.org_id.clone(),
+            run_id: self.run.run_record_id.clone(),
+            body,
+            skip_run_id_backfill: true,
+        };
+        ctx.execute_local_activity(FlowActivities::record_step, record, opts)
+            .await
+            .map_err(|_| "STEP_RECORD_FAILED")
+    }
+
     pub(super) fn decode_activity_error(
         &mut self,
         err: &ActivityExecutionError,

@@ -1656,3 +1656,62 @@ fn thousands_of_completed_actions_keep_every_child_envelope_under_the_temporal_p
     assert_eq!(surfaced.completed_action_ids.count(), 9_001);
     assert_eq!(surfaced.cause.as_deref(), Some("HTTP_ERROR"));
 }
+
+#[test]
+fn body_may_wait_for_approval_detects_direct_manual_and_nested_approvals() {
+    let subflows = BTreeMap::new();
+    let plain_body = Body {
+        entry: "loop".into(),
+        nodes: vec![serde_json::from_value(json!({"id": "n", "type": "noop"})).unwrap()],
+        edges: vec![],
+    };
+    assert!(!body_may_wait_for_approval(&plain_body, &subflows));
+
+    let direct_approval = Body {
+        entry: "loop".into(),
+        nodes: vec![
+            serde_json::from_value(json!({
+                "id": "approve_hold",
+                "type": "approval",
+                "ledgerAction": "shopify.fulfillment_order.hold",
+                "target": "fo_1"
+            }))
+            .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&direct_approval, &subflows));
+
+    let manual_step = Body {
+        entry: "loop".into(),
+        nodes: vec![
+            serde_json::from_value(json!({"id": "n", "type": "noop", "runMode": "manual"}))
+                .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&manual_step, &subflows));
+
+    let nested_for_each = Body {
+        entry: "outer".into(),
+        nodes: vec![
+            serde_json::from_value(json!({
+                "id": "inner",
+                "type": "for_each",
+                "items": {"$expr": "loop.item.sub"},
+                "body": {
+                    "nodes": [{
+                        "id": "approve_inner",
+                        "type": "approval",
+                        "ledgerAction": "shopify.fulfillment_order.hold",
+                        "target": "fo_2"
+                    }],
+                    "edges": []
+                }
+            }))
+            .unwrap(),
+        ],
+        edges: vec![],
+    };
+    assert!(body_may_wait_for_approval(&nested_for_each, &subflows));
+}

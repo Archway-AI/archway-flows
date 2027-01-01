@@ -892,3 +892,57 @@ fn to_warrant_embeds_claims_only_for_standalone_local_actions() {
         assert_eq!(wire.get("claims").is_some(), expect_claims, "{action_id}");
     }
 }
+
+#[test]
+fn standalone_child_approval_attempt_and_payload_preserve_per_item_metadata() {
+    assert_eq!(child_approval_attempt("wf:loop:batch:0", Some(0)), 1);
+    assert_eq!(child_approval_attempt("wf:loop:batch:1", Some(1)), 2);
+    let nested_a = child_approval_attempt("wf:outer:batch:0:0:inner:batch:0", Some(0));
+    let nested_b = child_approval_attempt("wf:outer:batch:1:1:inner:batch:0", Some(0));
+    assert!(nested_a > 100_000 && nested_b > 100_000);
+    assert_ne!(nested_a, nested_b);
+
+    let spec = json!({
+        "action": "shopify.fulfillment_order.hold",
+        "target": "gid://shopify/Order/1:gid://shopify/FulfillmentOrder/95001",
+        "amountCents": 125000,
+        "currency": "USD",
+        "input": {
+            "order_id": "gid://shopify/Order/1",
+            "fulfillment_order_id": "gid://shopify/FulfillmentOrder/95001",
+            "governedTool": "shopify_hold_fulfillment_order",
+            "governedArgs": {
+                "fulfillment_order_id": "gid://shopify/FulfillmentOrder/95001",
+                "reason": "HIGH_RISK_OF_FRAUD"
+            }
+        }
+    });
+    let action = ActionState {
+        status: "pending_approval".into(),
+        action_id: "local_act_0123456789abcdef".into(),
+        payload_sha256: "b".repeat(64),
+        warrant: None,
+        approval_url: String::new(),
+        receipt_id: None,
+    };
+    let pending = build_standalone_child_pending_payload(
+        "approve_hold",
+        "wf:loop:batch:0",
+        Some(0),
+        &spec,
+        &action,
+    );
+    assert_eq!(pending["actionId"], "local_act_0123456789abcdef");
+    assert_eq!(pending["nodeId"], "approve_hold");
+    assert_eq!(pending["childWorkflowId"], "wf:loop:batch:0");
+    assert_eq!(pending["loopIndex"], 0);
+    assert_eq!(pending["governedTool"], "shopify_hold_fulfillment_order");
+    assert_eq!(
+        pending["governedArgs"]["fulfillment_order_id"],
+        "gid://shopify/FulfillmentOrder/95001"
+    );
+    assert_eq!(
+        pending["target"],
+        "gid://shopify/Order/1:gid://shopify/FulfillmentOrder/95001"
+    );
+}

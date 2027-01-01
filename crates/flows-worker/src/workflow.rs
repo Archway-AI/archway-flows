@@ -29,7 +29,7 @@ use flows_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 use temporalio_common::error::IncomingError;
 use temporalio_macros::{workflow, workflow_methods};
@@ -38,7 +38,7 @@ use temporalio_sdk::{
     WorkflowContextView, WorkflowResult, WorkflowTermination,
 };
 
-pub use approval::{Decision, LedgerDecisionSignal};
+pub use approval::{ChildApprovalPendingSignal, Decision, LedgerDecisionSignal};
 pub use children::{FlowBatchChild, FlowBatchChildV2};
 pub use cli::expected_runner_queue;
 pub use consent::ConsentWithdrawalSignal;
@@ -392,6 +392,11 @@ pub struct FlowRun {
     failure_evidence: Option<step::FailureEvidence>,
     error_detail: Option<String>,
     completed_action_ids: actions::ActionIds,
+    active_batch_children: BTreeSet<String>,
+    child_approval_routes: BTreeMap<String, String>,
+    forwarded_child_actions: BTreeSet<String>,
+    child_decisions: VecDeque<(u64, approval::LedgerDecisionSignal)>,
+    next_child_decision_seq: u64,
 }
 
 impl FlowRun {
@@ -763,11 +768,96 @@ impl FlowRun {
         }
     }
 
-    fn receive_decision(&mut self, signal: LedgerDecisionSignal) {
-        if let Some(org) = &self.org_id {
-            for inbox in self.inboxes.values_mut() {
-                inbox.receive(org, signal.clone());
+    pub(super) fn register_batch_child(&mut self, child_workflow_id: String) {
+        self.active_batch_children.insert(child_workflow_id);
+    }
+
+    pub(super) fn unregister_batch_child(&mut self, child_workflow_id: &str) {
+        self.active_batch_children.remove(child_workflow_id);
+        self.child_approval_routes
+            .retain(|_, wf_id| wf_id != child_workflow_id);
+        if self.active_batch_children.is_empty() {
+            self.child_decisions.clear();
+            self.forwarded_child_actions.clear();
+        }
+    }
+
+    pub(super) fn register_child_approval(&mut self, signal: ChildApprovalPendingSignal) {
+        let Some(org) = self.org_id.as_deref() else {
+            return;
+        };
+        if signal.org_id.as_deref().is_some_and(|id| id != org) {
+            return;
+        }
+        if !signal.action_id.is_empty()
+            && !signal.child_workflow_id.is_empty()
+            && !self.forwarded_child_actions.contains(&signal.action_id)
+        {
+            self.child_approval_routes
+                .insert(signal.action_id, signal.child_workflow_id);
+        }
+    }
+
+    pub(super) fn child_approval_target(&self, action_id: &str) -> Option<String> {
+        self.child_approval_routes.get(action_id).cloned()
+    }
+
+    pub(super) fn is_child_action_forwarded(&self, action_id: &str) -> bool {
+        self.forwarded_child_actions.contains(action_id)
+    }
+
+    pub(super) fn mark_child_action_forwarded(&mut self, action_id: &str) {
+        self.child_approval_routes.remove(action_id);
+        self.forwarded_child_actions.insert(action_id.to_owned());
+    }
+
+    pub(super) fn child_decision_cursor(&self) -> u64 {
+        self.next_child_decision_seq
+    }
+
+    pub(super) fn has_child_decision_since(&self, cursor: u64) -> bool {
+        self.child_decisions
+            .back()
+            .is_some_and(|(seq, _)| *seq >= cursor)
+    }
+
+    pub(super) fn take_child_decisions_since(
+        &self,
+        cursor: u64,
+    ) -> (u64, Vec<LedgerDecisionSignal>) {
+        let mut next = cursor;
+        let mut out = Vec::new();
+        for (seq, signal) in &self.child_decisions {
+            if *seq >= cursor {
+                out.push(signal.clone());
+                next = seq.saturating_add(1);
             }
+        }
+        (next, out)
+    }
+
+    fn receive_decision(&mut self, signal: LedgerDecisionSignal) {
+        const MAX_PENDING_CHILD_DECISIONS: usize = 1024;
+        let Some(org) = self.org_id.as_deref() else {
+            return;
+        };
+        if signal.org_id.as_deref().is_some_and(|id| id != org) {
+            return;
+        }
+        let mut handled_locally = false;
+        for inbox in self.inboxes.values_mut() {
+            if inbox.expects(&signal.action_id) {
+                handled_locally = true;
+            }
+            inbox.receive(org, signal.clone());
+        }
+        if !handled_locally && !self.active_batch_children.is_empty() {
+            let seq = self.next_child_decision_seq;
+            self.next_child_decision_seq = self.next_child_decision_seq.saturating_add(1);
+            if self.child_decisions.len() == MAX_PENDING_CHILD_DECISIONS {
+                self.child_decisions.pop_front();
+            }
+            self.child_decisions.push_back((seq, signal));
         }
     }
 }
@@ -946,6 +1036,15 @@ impl FlowRunV2 {
         self.0.receive_decision(signal);
     }
 
+    #[signal(name = "flows.child_approval_pending")]
+    pub fn child_approval_pending(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ChildApprovalPendingSignal,
+    ) {
+        self.0.register_child_approval(signal);
+    }
+
     #[signal(name = "connections.event")]
     pub fn connections_event(
         &mut self,
@@ -994,6 +1093,15 @@ impl FlowRun {
         signal: LedgerDecisionSignal,
     ) {
         self.receive_decision(signal);
+    }
+
+    #[signal(name = "flows.child_approval_pending")]
+    pub fn child_approval_pending(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ChildApprovalPendingSignal,
+    ) {
+        self.register_child_approval(signal);
     }
 
     #[signal(name = "connections.event")]
@@ -1793,5 +1901,96 @@ mod tests {
         };
         assert_eq!(app.r#type, "STOP_AND_ERROR");
         assert!(app.non_retryable);
+    }
+
+    #[test]
+    fn child_approval_routing_enforces_org_isolation_and_separates_local_vs_child_decisions() {
+        let mut run = FlowRun {
+            org_id: Some("org_a".into()),
+            ..FlowRun::default()
+        };
+        let cursor0 = run.child_decision_cursor();
+        assert!(!run.has_child_decision_since(cursor0));
+
+        // Decisions arriving with no active batch children are not queued for forwarding.
+        run.receive_decision(
+            serde_json::from_value(json!({
+                "orgId": "org_a",
+                "actionId": "local_act_orphan",
+                "decision": "approved"
+            }))
+            .unwrap(),
+        );
+        assert!(!run.has_child_decision_since(cursor0));
+
+        run.register_batch_child("wf:loop:batch:0".into());
+        run.register_batch_child("wf:loop:batch:1".into());
+        run.register_child_approval(ChildApprovalPendingSignal {
+            org_id: Some("org_b".into()),
+            action_id: "local_act_wrong_org".into(),
+            child_workflow_id: "wf:loop:batch:0".into(),
+        });
+        assert_eq!(run.child_approval_target("local_act_wrong_org"), None);
+
+        run.register_child_approval(ChildApprovalPendingSignal {
+            org_id: Some("org_a".into()),
+            action_id: "local_act_item_0".into(),
+            child_workflow_id: "wf:loop:batch:0".into(),
+        });
+        run.register_child_approval(ChildApprovalPendingSignal {
+            org_id: Some("org_a".into()),
+            action_id: "local_act_item_1".into(),
+            child_workflow_id: "wf:loop:batch:1".into(),
+        });
+        assert_eq!(
+            run.child_approval_target("local_act_item_0").as_deref(),
+            Some("wf:loop:batch:0")
+        );
+        assert_eq!(
+            run.child_approval_target("local_act_item_1").as_deref(),
+            Some("wf:loop:batch:1")
+        );
+
+        // Wrong org decision must be dropped.
+        run.receive_decision(
+            serde_json::from_value(json!({
+                "orgId": "org_b",
+                "actionId": "local_act_item_0",
+                "decision": "approved"
+            }))
+            .unwrap(),
+        );
+        assert!(!run.has_child_decision_since(cursor0));
+
+        // Matching org decision is queued for active batch children.
+        run.receive_decision(
+            serde_json::from_value(json!({
+                "orgId": "org_a",
+                "actionId": "local_act_item_0",
+                "decision": "approved"
+            }))
+            .unwrap(),
+        );
+        assert!(run.has_child_decision_since(cursor0));
+        let (cursor1, decisions) = run.take_child_decisions_since(cursor0);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action_id, "local_act_item_0");
+        assert!(!run.has_child_decision_since(cursor1));
+
+        run.mark_child_action_forwarded("local_act_item_0");
+        assert!(run.is_child_action_forwarded("local_act_item_0"));
+        assert_eq!(run.child_approval_target("local_act_item_0"), None);
+
+        // Unregistering batch:0 leaves batch:1 route intact.
+        run.unregister_batch_child("wf:loop:batch:0");
+        assert_eq!(
+            run.child_approval_target("local_act_item_1").as_deref(),
+            Some("wf:loop:batch:1")
+        );
+
+        // Unregistering the final child clears queues and forwarded markers.
+        run.unregister_batch_child("wf:loop:batch:1");
+        assert_eq!(run.child_approval_target("local_act_item_1"), None);
+        assert!(!run.is_child_action_forwarded("local_act_item_0"));
     }
 }

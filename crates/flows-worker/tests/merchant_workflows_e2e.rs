@@ -1803,3 +1803,662 @@ async fn merchant_demo_mode_simulated_provenance_e2e() -> Result<()> {
     cp_handle.abort();
     Ok(())
 }
+
+fn shopify_webhook_high_value_hold_slack_workflow(
+    get_order_pin: &str,
+    hold_pin: &str,
+    tag_pin: &str,
+    slack_pin: &str,
+) -> Value {
+    let loop_body = json!({
+        "entry": "approve_hold",
+        "nodes": [
+            {
+                "id": "approve_hold",
+                "type": "approval",
+                "ledgerAction": "shopify.fulfillment_order.hold",
+                "governedTool": TOOL_HOLD_FO,
+                "governedSchemaHash": hold_pin,
+                "governedArgs": {
+                    "fulfillment_order_id": { "$expr": "loop.item.id" },
+                    "reason": "HIGH_RISK_OF_FRAUD",
+                    "reason_notes": "Order exceeded $500 review threshold."
+                },
+                "risk": "standard",
+                "target": { "$expr": "concat(steps.get_order.output.order_id, ':', loop.item.id)" },
+                "amountCents": { "$expr": "steps.get_order.output.total_cents" },
+                "currency": { "$expr": "steps.get_order.output.currency" },
+                "expiresInSec": 3600,
+                "input": {
+                    "order_id": { "$expr": "steps.get_order.output.order_id" },
+                    "order_number": { "$expr": "steps.get_order.output.order_number" },
+                    "fulfillment_order_id": { "$expr": "loop.item.id" },
+                    "fulfillment_order_status": { "$expr": "loop.item.status" },
+                    "total_cents": { "$expr": "steps.get_order.output.total_cents" }
+                }
+            },
+            {
+                "id": "hold_fulfillment",
+                "type": "connect_tool",
+                "tool": TOOL_HOLD_FO,
+                "schemaHash": hold_pin,
+                "sideEffects": "non_idempotent",
+                "idempotencyKey": { "$expr": "concat(steps.approve_hold.output.warrant.actionId, ':', loop.item.id)" },
+                "warrantRef": { "$expr": "steps.approve_hold.output.warrant" },
+                "args": {
+                    "fulfillment_order_id": { "$expr": "loop.item.id" },
+                    "reason": "HIGH_RISK_OF_FRAUD",
+                    "reason_notes": "Order exceeded $500 review threshold."
+                }
+            },
+            {
+                "id": "tag_declined",
+                "type": "connect_tool",
+                "tool": TOOL_ADD_TAG,
+                "schemaHash": tag_pin,
+                "sideEffects": "idempotent",
+                "args": {
+                    "order_id": { "$expr": "steps.get_order.output.order_id" },
+                    "tag": "hold-not-approved"
+                }
+            }
+        ],
+        "edges": [
+            { "from": "approve_hold", "port": "approved", "to": "hold_fulfillment" },
+            { "from": "approve_hold", "port": "rejected", "to": "tag_declined" },
+            { "from": "approve_hold", "port": "expired", "to": "tag_declined" }
+        ]
+    });
+    json!({
+        "schema": "archway.flows.definition.v1",
+        "slug": "shopify-webhook-high-value-hold-slack",
+        "title": "Hold high-value Shopify orders and notify Slack",
+        "tenant": {
+            "connectProfileSlug": PROFILE,
+            "consentPolicy": {
+                "cancelOnWithdrawal": true
+            }
+        },
+        "trigger": {
+            "id": "on_shopify_order_created",
+            "type": "webhook",
+            "provider": "shopify",
+            "eventTypes": ["orders/create"]
+        },
+        "nodes": [
+            {
+                "id": "extract_order",
+                "type": "transform",
+                "output": {
+                    "order_id": {
+                        "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+                    }
+                }
+            },
+            {
+                "id": "has_order_id",
+                "type": "branch",
+                "condition": {
+                    "op": "neq",
+                    "path": "steps.extract_order.output.order_id",
+                    "value": ""
+                }
+            },
+            {
+                "id": "missing_order_id",
+                "type": "stop_and_error",
+                "message": "Shopify orders/create webhook payload is missing an order ID."
+            },
+            {
+                "id": "get_order",
+                "type": "query",
+                "tool": TOOL_GET_ORDER,
+                "schemaHash": get_order_pin,
+                "sideEffects": "none",
+                "args": {
+                    "order_id": { "$expr": "steps.extract_order.output.order_id" }
+                }
+            },
+            {
+                "id": "is_high_value",
+                "type": "branch",
+                "condition": {
+                    "op": "gte",
+                    "path": "steps.get_order.output.total_cents",
+                    "value": 50000
+                }
+            },
+            {
+                "id": "count_holdable_fulfillment_orders",
+                "type": "transform",
+                "output": {
+                    "count": { "$expr": "len(steps.get_order.output.holdable_fulfillment_orders)" }
+                }
+            },
+            {
+                "id": "has_fulfillment_order",
+                "type": "branch",
+                "condition": {
+                    "op": "gt",
+                    "path": "steps.count_holdable_fulfillment_orders.output.count",
+                    "value": 0
+                }
+            },
+            {
+                "id": "notify_slack",
+                "type": "connect_tool",
+                "tool": TOOL_SLACK_POST,
+                "schemaHash": slack_pin,
+                "sideEffects": "non_idempotent",
+                "idempotencyKey": { "$expr": "concat('shopify-hold-review:', steps.get_order.output.order_id)" },
+                "args": {
+                    "channel": "#ops-orders",
+                    "text": {
+                        "$expr": "concat('High-value Shopify order ', steps.get_order.output.order_number, ' ($', steps.get_order.output.total_price, ' ', steps.get_order.output.currency, ') queued for fulfillment hold approval across ', str(steps.count_holdable_fulfillment_orders.output.count), ' eligible fulfillment order(s).')"
+                    }
+                }
+            },
+            {
+                "id": "hold_each_fulfillment_order",
+                "type": "for_each",
+                "items": { "$expr": "steps.get_order.output.holdable_fulfillment_orders" },
+                "maxItems": 50,
+                "body": loop_body
+            },
+            {
+                "id": "skip_standard_order",
+                "type": "noop"
+            },
+            {
+                "id": "skip_no_fulfillment_order",
+                "type": "noop"
+            }
+        ],
+        "edges": [
+            { "from": "on_shopify_order_created", "port": "out", "to": "extract_order" },
+            { "from": "extract_order", "port": "out", "to": "has_order_id" },
+            { "from": "has_order_id", "port": "true", "to": "get_order" },
+            { "from": "has_order_id", "port": "false", "to": "missing_order_id" },
+            { "from": "get_order", "port": "out", "to": "is_high_value" },
+            { "from": "is_high_value", "port": "true", "to": "count_holdable_fulfillment_orders" },
+            { "from": "is_high_value", "port": "false", "to": "skip_standard_order" },
+            { "from": "count_holdable_fulfillment_orders", "port": "out", "to": "has_fulfillment_order" },
+            { "from": "has_fulfillment_order", "port": "true", "to": "notify_slack" },
+            { "from": "has_fulfillment_order", "port": "false", "to": "skip_no_fulfillment_order" },
+            { "from": "notify_slack", "port": "out", "to": "hold_each_fulfillment_order" }
+        ]
+    })
+}
+
+async fn wait_for_pending_actions(
+    records: &Records,
+    run_id: &str,
+    node_id: &str,
+    expected_count: usize,
+) -> Result<Vec<Value>> {
+    timeout(DEADLINE, async {
+        loop {
+            let pending: Vec<Value> = records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|rec| {
+                    if rec.run_id != run_id {
+                        return None;
+                    }
+                    let status = rec.body.get("status").and_then(Value::as_str);
+                    let id = rec
+                        .body
+                        .get("node_id")
+                        .or_else(|| rec.body.get("nodeId"))
+                        .and_then(Value::as_str);
+                    (status == Some("waiting_approval") && id == Some(node_id))
+                        .then(|| rec.body.clone())
+                })
+                .collect();
+            if pending.len() >= expected_count {
+                return Result::Ok(pending);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+async fn wait_for_child_timer_started(
+    client: &temporalio_client::Client,
+    workflow_id: &str,
+) -> Result<()> {
+    let handle = client.get_workflow_handle::<FlowBatchChild>(workflow_id.to_owned());
+    timeout(DEADLINE, async {
+        loop {
+            if let Ok(events) = handle.fetch_history(Default::default()).into_events().await
+                && events.iter().any(|e| {
+                    matches!(
+                        e.attributes,
+                        Some(Attributes::TimerStartedEventAttributes(_))
+                    )
+                })
+            {
+                return Result::Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merchant_nested_for_each_standalone_approval_restart_e2e() -> Result<()> {
+    const ORDER_GID: &str = "gid://shopify/Order/820982911946154540";
+    const FO_CLOSED: &str = "gid://shopify/FulfillmentOrder/95000";
+    const FO_OPEN_1: &str = "gid://shopify/FulfillmentOrder/95001";
+    const FO_OPEN_2: &str = "gid://shopify/FulfillmentOrder/95002";
+    const HOLD_1: &str = "gid://shopify/FulfillmentHold/95001";
+
+    let (_temporal, temporal_address) = Temporal::start().await?;
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
+    let task_queue = format!("merchant-nested-approval-e2e-{run_tag}");
+    let mcp = CommerceMcp::start(ORG, McpMode::Live).await?;
+    let pins = mcp.pins().await?;
+
+    mcp.set_order(
+        ORDER_GID,
+        json!({
+            "order_id": ORDER_GID,
+            "order_number": "#9002",
+            "total_cents": 125000,
+            "total_price": "1250.00",
+            "currency": "USD",
+            "fulfillment_status": "partial",
+            "fulfillment_orders": [
+                {
+                    "id": FO_CLOSED,
+                    "status": "CLOSED",
+                    "assigned_location": "Warehouse East"
+                },
+                {
+                    "id": FO_OPEN_1,
+                    "status": "OPEN",
+                    "assigned_location": "Warehouse West"
+                },
+                {
+                    "id": FO_OPEN_2,
+                    "status": "OPEN",
+                    "assigned_location": "Warehouse Central"
+                }
+            ],
+            "holdable_fulfillment_orders": [
+                {
+                    "id": FO_OPEN_1,
+                    "status": "OPEN",
+                    "assigned_location": "Warehouse West"
+                },
+                {
+                    "id": FO_OPEN_2,
+                    "status": "OPEN",
+                    "assigned_location": "Warehouse Central"
+                }
+            ]
+        }),
+    );
+
+    let definition = shopify_webhook_high_value_hold_slack_workflow(
+        &pins[TOOL_GET_ORDER],
+        &pins[TOOL_HOLD_FO],
+        &pins[TOOL_ADD_TAG],
+        &pins[TOOL_SLACK_POST],
+    );
+    let report = flows_kernel::validate_flow_value(&definition);
+    assert!(
+        report.valid,
+        "shipped shopify-webhook-high-value-hold-slack workflow invalid: {report:?}"
+    );
+
+    let (control_plane_url, records, cp_handle) = start_control_plane().await?;
+    let http = reqwest::Client::new();
+
+    // 1. Start Worker #1 and trigger the exact flagship workflow topology.
+    let worker1 =
+        start_worker(&temporal_address, &task_queue, &control_plane_url, &mcp.url).await?;
+    let wf_id = format!("wf-nested-hold-{run_tag}");
+    let run_id = "run-nested-hold-1";
+    post_bridge(
+        &http,
+        worker1.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": wf_id,
+            "orgId": ORG,
+            "flowSlug": "shopify-webhook-high-value-hold-slack",
+            "flowVersionId": "v1",
+            "runRecordId": run_id,
+            "definition": definition,
+            "event": {
+                "provider": "shopify",
+                "eventType": "orders/create",
+                "deliveryId": "del_9002_create",
+                "verified": true,
+                "payload": {
+                    "id": 820982911946154540u64,
+                    "admin_graphql_api_id": ORDER_GID,
+                    "name": "#9002",
+                    "order_number": 9002,
+                    "total_price": "1250.00",
+                    "currency": "USD"
+                }
+            }
+        }),
+    )
+    .await?;
+
+    // 2. Verify BOTH pending standalone approvals appear on the parent run with distinct action_ids
+    // bound to 95001 and 95002.
+    let pending_steps = wait_for_pending_actions(&records, run_id, "approve_hold", 2).await?;
+    assert_eq!(
+        pending_steps.len(),
+        2,
+        "expected exactly 2 pending standalone approval steps on parent run: {pending_steps:?}"
+    );
+    let pending_for = |fo_id: &str| -> Value {
+        pending_steps
+            .iter()
+            .find(|step| {
+                step["output_json"]["governedArgs"]["fulfillment_order_id"] == json!(fo_id)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("missing pending approval for {fo_id}: {pending_steps:?}"))
+    };
+    let pending_1 = pending_for(FO_OPEN_1);
+    let pending_2 = pending_for(FO_OPEN_2);
+    let action_id_1 = pending_1["ledger_action_id"]
+        .as_str()
+        .expect("missing ledger_action_id for 95001")
+        .to_owned();
+    let action_id_2 = pending_2["ledger_action_id"]
+        .as_str()
+        .expect("missing ledger_action_id for 95002")
+        .to_owned();
+    assert!(action_id_1.starts_with("local_act_"), "{action_id_1}");
+    assert!(action_id_2.starts_with("local_act_"), "{action_id_2}");
+    assert_ne!(action_id_1, action_id_2);
+    assert_eq!(pending_1["attempt"], json!(1));
+    assert_eq!(pending_2["attempt"], json!(2));
+    let child_wf_0 = format!("{wf_id}:hold_each_fulfillment_order:batch:0");
+    let child_wf_1 = format!("{wf_id}:hold_each_fulfillment_order:batch:1");
+    assert_eq!(
+        pending_1["output_json"]["childWorkflowId"],
+        json!(child_wf_0)
+    );
+    assert_eq!(
+        pending_2["output_json"]["childWorkflowId"],
+        json!(child_wf_1)
+    );
+    assert_eq!(pending_1["output_json"]["nodeId"], json!("approve_hold"));
+    assert_eq!(pending_2["output_json"]["nodeId"], json!("approve_hold"));
+    assert_eq!(
+        pending_1["output_json"]["target"],
+        json!(format!("{ORDER_GID}:{FO_OPEN_1}"))
+    );
+    assert_eq!(
+        pending_2["output_json"]["target"],
+        json!(format!("{ORDER_GID}:{FO_OPEN_2}"))
+    );
+    assert_eq!(
+        pending_1["output_json"]["governedTool"],
+        json!(TOOL_HOLD_FO)
+    );
+    assert_eq!(
+        pending_2["output_json"]["governedTool"],
+        json!(TOOL_HOLD_FO)
+    );
+
+    // Confirm both child approval expiry timers are live and zero mutations ran before decisions.
+    wait_for_child_timer_started(&worker1.client, &child_wf_0).await?;
+    wait_for_child_timer_started(&worker1.client, &child_wf_1).await?;
+    assert_eq!(mcp.calls(TOOL_GET_ORDER).len(), 1);
+    assert_eq!(mcp.calls(TOOL_SLACK_POST).len(), 1);
+    assert!(mcp.calls(TOOL_HOLD_FO).is_empty());
+    assert!(mcp.calls(TOOL_ADD_TAG).is_empty());
+
+    // 3. Kill and completely restart Worker #1 -> Worker #2 BEFORE approval 1 while BOTH 95001 and 95002 wait.
+    worker1.shutdown().await?;
+    assert!(mcp.calls(TOOL_HOLD_FO).is_empty());
+    assert!(mcp.calls(TOOL_ADD_TAG).is_empty());
+    let worker2 =
+        start_worker(&temporal_address, &task_queue, &control_plane_url, &mcp.url).await?;
+
+    // 4. Deliver signed Approve for 95001 to the PARENT FlowRun workflow ID on Worker #2.
+    post_bridge(
+        &http,
+        worker2.addr,
+        &format!("/workflows/{wf_id}/signal/decision"),
+        &json!({
+            "orgId": ORG,
+            "actionId": action_id_1,
+            "decision": "approved",
+            "warrant": null
+        }),
+    )
+    .await?;
+
+    // Wait for batch:0 (95001) to finish holding while batch:1 (95002) remains waiting.
+    let child_0_result = timeout(
+        DEADLINE,
+        worker2
+            .client
+            .get_workflow_handle::<FlowBatchChild>(child_wf_0.clone())
+            .get_result(Default::default()),
+    )
+    .await??;
+    assert!(
+        child_0_result.to_string().contains(HOLD_1),
+        "expected batch:0 to complete with hold for 95001: {child_0_result}"
+    );
+    let holds_after_first = mcp.calls(TOOL_HOLD_FO);
+    assert_eq!(
+        holds_after_first.len(),
+        1,
+        "approving 95001 must ONLY hold 95001, got: {holds_after_first:?}"
+    );
+    assert_eq!(holds_after_first[0].args["fulfillment_order_id"], FO_OPEN_1);
+    assert!(mcp.calls(TOOL_ADD_TAG).is_empty());
+
+    // Confirm item 1 resolved to succeeded on parent run steps while item 2 has not resolved yet.
+    {
+        let guard = records.lock().unwrap();
+        let resolved_1 = guard.iter().any(|rec| {
+            rec.run_id == run_id
+                && rec.body["node_id"] == "approve_hold"
+                && rec.body["attempt"] == json!(1)
+                && rec.body["status"] == "succeeded"
+                && rec.body["output_json"]["decision"] == "approved"
+        });
+        let resolved_2 = guard.iter().any(|rec| {
+            rec.run_id == run_id
+                && rec.body["node_id"] == "approve_hold"
+                && rec.body["attempt"] == json!(2)
+                && rec.body["status"] == "succeeded"
+        });
+        assert!(
+            resolved_1,
+            "item 1 approval must record succeeded on parent run"
+        );
+        assert!(!resolved_2, "item 2 approval must still be waiting");
+    }
+
+    // 5. Kill and completely restart Worker #2 -> Worker #3 BETWEEN approval 1 and decline 2 while 95002 waits.
+    worker2.shutdown().await?;
+    assert_eq!(mcp.calls(TOOL_HOLD_FO).len(), 1);
+    assert!(mcp.calls(TOOL_ADD_TAG).is_empty());
+
+    let worker3 =
+        start_worker(&temporal_address, &task_queue, &control_plane_url, &mcp.url).await?;
+
+    // 6. Deliver signed Decline (rejected) for 95002 to the PARENT FlowRun workflow ID on Worker #3.
+    post_bridge(
+        &http,
+        worker3.addr,
+        &format!("/workflows/{wf_id}/signal/decision"),
+        &json!({
+            "orgId": ORG,
+            "actionId": action_id_2,
+            "decision": "rejected",
+            "warrant": null
+        }),
+    )
+    .await?;
+
+    let parent_handle = worker3.client.get_workflow_handle::<FlowRun>(wf_id.clone());
+    let result = timeout(DEADLINE, parent_handle.get_result(Default::default())).await??;
+    assert_eq!(result["status"], "succeeded", "{result}");
+
+    // 6. Verify exact side effects:
+    // - 95001 held with exact governed warrant + idempotency key binding
+    // - 95002 took declined branch (shopify_add_order_tag with hold-not-approved, NO hold)
+    // - 95000 (closed) completely untouched
+    let hold_calls = mcp.calls(TOOL_HOLD_FO);
+    assert_eq!(
+        hold_calls.len(),
+        1,
+        "only 95001 should receive a fulfillment hold: {hold_calls:?}"
+    );
+    assert_eq!(hold_calls[0].args["fulfillment_order_id"], FO_OPEN_1);
+    assert_eq!(hold_calls[0].args["reason"], "HIGH_RISK_OF_FRAUD");
+    assert_eq!(
+        hold_calls[0].args["reason_notes"],
+        "Order exceeded $500 review threshold."
+    );
+    assert_eq!(
+        hold_calls[0].idempotency_header.as_deref(),
+        Some(action_id_1.as_str())
+    );
+    assert_eq!(
+        hold_calls[0].meta_idempotency_key.as_deref(),
+        Some(action_id_1.as_str())
+    );
+    assert!(
+        hold_calls.iter().all(|call| {
+            call.args["fulfillment_order_id"] != FO_OPEN_2
+                && call.args["fulfillment_order_id"] != FO_CLOSED
+        }),
+        "95002 and closed 95000 must never be held"
+    );
+
+    let tag_calls = mcp.calls(TOOL_ADD_TAG);
+    assert_eq!(
+        tag_calls.len(),
+        1,
+        "declined 95002 must trigger tag_declined exactly once: {tag_calls:?}"
+    );
+    assert_eq!(
+        tag_calls[0].args,
+        json!({ "order_id": ORDER_GID, "tag": "hold-not-approved" })
+    );
+
+    let loop_step = find_step(&records, run_id, "hold_each_fulfillment_order")
+        .expect("missing hold_each_fulfillment_order step");
+    assert_eq!(loop_step["status"], "succeeded");
+    assert_eq!(loop_step["output_json"]["count"], 2);
+    assert_eq!(
+        loop_step["output_json"]["results"],
+        json!([
+            {
+                "fulfillment_order_id": FO_OPEN_1,
+                "hold_id": HOLD_1,
+                "status": "ON_HOLD",
+                "reason": "HIGH_RISK_OF_FRAUD"
+            },
+            {
+                "order_id": ORDER_GID,
+                "tag": "hold-not-approved",
+                "applied": true
+            }
+        ])
+    );
+
+    // Confirm item 2 resolution was also recorded on parent run steps.
+    assert!(
+        records.lock().unwrap().iter().any(|rec| {
+            rec.run_id == run_id
+                && rec.body["node_id"] == "approve_hold"
+                && rec.body["attempt"] == json!(2)
+                && rec.body["status"] == "succeeded"
+                && rec.body["ledger_action_id"] == json!(action_id_2)
+                && rec.body["output_json"]["decision"] == "rejected"
+        }),
+        "item 2 decline must record succeeded with decision=rejected on parent run"
+    );
+
+    // 7. Replay parent FlowRun AND BOTH FlowBatchChild histories cleanly with zero NDEs and zero war_v1. leak.
+    let replayer = build_replayer()?;
+    let parent_replay = replayer
+        .replay_workflows([parent_handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("parent replay result");
+    assert_eq!(parent_replay.replay_failure, None);
+    assert!(
+        !parent_replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::WorkflowTaskFailedEventAttributes(_))
+        )),
+        "parent FlowRun had WorkflowTaskFailed / NDE after worker restart"
+    );
+    assert!(
+        parent_replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(_))
+        )),
+        "expected parent FlowRun to forward approval signals to child workflows"
+    );
+    let parent_debug = format!("{:?}", parent_replay.history.events());
+    assert!(
+        !parent_debug.contains("war_v1."),
+        "raw warrant token leaked into parent Temporal history"
+    );
+
+    for (label, child_wf_id) in [
+        ("batch:0 (95001)", child_wf_0),
+        ("batch:1 (95002)", child_wf_1),
+    ] {
+        let child_handle = worker3
+            .client
+            .get_workflow_handle::<FlowBatchChild>(child_wf_id);
+        let child_replay = replayer
+            .replay_workflows([child_handle.fetch_history(Default::default())])
+            .await?
+            .pop()
+            .expect("child replay result");
+        assert_eq!(child_replay.replay_failure, None, "{label} failed replay");
+        assert!(
+            !child_replay.history.events().iter().any(|e| matches!(
+                e.attributes,
+                Some(Attributes::WorkflowTaskFailedEventAttributes(_))
+            )),
+            "{label} had WorkflowTaskFailed / NDE after worker restart"
+        );
+        assert!(
+            child_replay.history.events().iter().any(|e| matches!(
+                e.attributes,
+                Some(Attributes::TimerStartedEventAttributes(_))
+            )) && child_replay.history.events().iter().any(|e| matches!(
+                e.attributes,
+                Some(Attributes::WorkflowExecutionSignaledEventAttributes(_))
+            )) && child_replay.history.events().iter().any(|e| matches!(
+                e.attributes,
+                Some(Attributes::TimerCanceledEventAttributes(_))
+            )),
+            "{label} missing approval timer start, forwarded decision signal, or timer cancel"
+        );
+        let child_debug = format!("{:?}", child_replay.history.events());
+        assert!(
+            !child_debug.contains("war_v1."),
+            "raw warrant token leaked into {label} Temporal history"
+        );
+    }
+
+    worker3.shutdown().await?;
+    cp_handle.abort();
+    Ok(())
+}

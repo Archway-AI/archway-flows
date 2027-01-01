@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use temporalio_sdk::{
-    CancellableFuture, TimerOptions, TimerResult, WaitConditionOptions, WorkflowCancellationToken,
-    WorkflowContext,
+    CancellableFuture, SignalWorkflowOptions, TimerOptions, TimerResult, WaitConditionOptions,
+    WorkflowCancellationToken, WorkflowContext,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -57,12 +57,106 @@ pub struct LedgerDecisionSignal {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChildApprovalPendingSignal {
+    #[serde(default, alias = "orgId")]
+    pub org_id: Option<String>,
+    #[serde(alias = "actionId")]
+    pub action_id: String,
+    #[serde(alias = "childWorkflowId")]
+    pub child_workflow_id: String,
+}
+
 const MAX_EARLY_SIGNALS: usize = 64;
 const MANUAL_CONFIRM_ACTION: &str = "flows.manual_step.confirm";
 const MANUAL_CONFIRM_TTL_SEC: u64 = 86_400;
 const MANUAL_PROPOSAL_SUFFIX: &str = "#manual";
 pub(super) const APPROVAL_LOOP_ITEM_KEY_V1_PATCH: &str = "approval-loop-item-key-v1";
 pub(super) const STANDALONE_APPROVAL_V1_PATCH: &str = "flows-standalone-approval-v1";
+pub(super) const STANDALONE_CHILD_APPROVAL_V1_PATCH: &str = "flows-standalone-child-approval-v1";
+
+fn child_approval_attempt(workflow_id: &str, loop_index: Option<u64>) -> i32 {
+    let nested_batches = workflow_id.matches(":batch:").count() > 1;
+    if !nested_batches
+        && let Some(index) = loop_index
+        && index < 100_000
+    {
+        return (index as i32) + 1;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(workflow_id.as_bytes());
+    hasher.update(b":");
+    if let Some(index) = loop_index {
+        hasher.update(index.to_be_bytes());
+    }
+    let digest = hasher.finalize();
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    100_001 + (raw % 2_000_000_000) as i32
+}
+
+fn build_standalone_child_pending_payload(
+    node_id: &str,
+    child_workflow_id: &str,
+    loop_index: Option<u64>,
+    spec: &Value,
+    action: &ActionState,
+) -> Value {
+    let mut pending = json!({
+        "actionId": action.action_id,
+        "approvalUrl": action.approval_url,
+        "receiptId": action.receipt_id,
+        "nodeId": node_id,
+        "childWorkflowId": child_workflow_id,
+        "action": spec.get("action").cloned().unwrap_or(Value::Null),
+        "target": spec.get("target").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(index) = loop_index {
+        pending["loopIndex"] = json!(index);
+    }
+    for key in ["subject", "amountCents", "currency"] {
+        if let Some(value) = spec.get(key) {
+            pending[key] = value.clone();
+        }
+    }
+    if let Some(input_obj) = spec.get("input") {
+        if let Some(tool) = input_obj.get("governedTool") {
+            pending["governedTool"] = tool.clone();
+        }
+        if let Some(args) = input_obj.get("governedArgs") {
+            pending["governedArgs"] = args.clone();
+        }
+        pending["input"] = input_obj.clone();
+    }
+    pending
+}
+
+fn enrich_standalone_child_output(
+    recorded: &mut Value,
+    node_id: &str,
+    child_workflow_id: &str,
+    loop_index: Option<u64>,
+    spec: &Value,
+) {
+    let Some(obj) = recorded.as_object_mut() else {
+        return;
+    };
+    obj.insert("nodeId".into(), json!(node_id));
+    obj.insert("childWorkflowId".into(), json!(child_workflow_id));
+    if let Some(index) = loop_index {
+        obj.insert("loopIndex".into(), json!(index));
+    }
+    if let Some(target) = spec.get("target") {
+        obj.insert("target".into(), target.clone());
+    }
+    if let Some(input_obj) = spec.get("input") {
+        if let Some(tool) = input_obj.get("governedTool") {
+            obj.insert("governedTool".into(), tool.clone());
+        }
+        if let Some(args) = input_obj.get("governedArgs") {
+            obj.insert("governedArgs".into(), args.clone());
+        }
+    }
+}
 
 fn loop_item(data: &Value) -> Option<u64> {
     data.pointer("/loop/index").and_then(Value::as_u64)
@@ -118,6 +212,10 @@ impl Inbox {
             id: action_id.to_owned(),
             decision,
         };
+    }
+
+    pub(super) fn expects(&self, action_id: &str) -> bool {
+        matches!(&self.phase, Phase::Waiting { id, .. } if id == action_id)
     }
 
     fn ready(&self) -> bool {
@@ -599,11 +697,17 @@ async fn wait(
     result
 }
 
+struct StandaloneChildApproval {
+    attempt: i32,
+    loop_index: Option<u64>,
+}
+
 struct Decided {
     signal: LedgerDecisionSignal,
     digest: String,
     proposal_receipt: Option<String>,
     options: temporalio_sdk::ActivityOptions,
+    standalone_child: Option<StandaloneChildApproval>,
 }
 
 async fn propose_and_wait(
@@ -642,6 +746,7 @@ async fn propose_and_wait(
     step.action_id = Some(action.action_id.clone());
     let digest = action.payload_sha256.clone();
     let proposal_receipt = action.receipt_id.clone();
+    let mut standalone_child = None;
     let signal = if action.status == "pending_approval" {
         ctx.state_mut(|s| {
             s.flow_mut()
@@ -650,11 +755,83 @@ async fn propose_and_wait(
                 .or_default()
                 .wait_for(&action.action_id)
         });
-        let pending = json!({"actionId": action.action_id, "approvalUrl": action.approval_url, "receiptId":action.receipt_id});
-        step.record(ctx, "waiting_approval", "waiting_approval", &pending, None)
+        let parent_info = ctx.info().parent();
+        if step.run.record_steps == Some(false)
+            && action.action_id.starts_with(STANDALONE_ACTION_PREFIX)
+            && parent_info.is_some()
+            && ctx.patched(STANDALONE_CHILD_APPROVAL_V1_PATCH)
+        {
+            if let Some(parent) = parent_info {
+                let sig_opts = SignalWorkflowOptions::builder()
+                    .cancellation_token(step.cancel.clone())
+                    .build();
+                let pending_route = ChildApprovalPendingSignal {
+                    org_id: Some(step.run.org_id.clone()),
+                    action_id: action.action_id.clone(),
+                    child_workflow_id: ctx.workflow_id().to_owned(),
+                };
+                let signalled = ctx
+                    .external_workflow(
+                        parent.workflow_id().to_owned(),
+                        Some(parent.run_id().to_owned()),
+                    )
+                    .signal(FlowRun::child_approval_pending, pending_route, sig_opts)
+                    .await;
+                if signalled.is_err() && step.cancel.is_cancelled() {
+                    return Err("CANCELLED");
+                }
+            }
+            let attempt = child_approval_attempt(ctx.workflow_id(), loop_item);
+            let pending = build_standalone_child_pending_payload(
+                &node.id,
+                ctx.workflow_id(),
+                loop_item,
+                &step.input,
+                &action,
+            );
+            step.record_standalone_child_approval(
+                ctx,
+                "waiting_approval",
+                "waiting_approval",
+                attempt,
+                &pending,
+                None,
+            )
             .await
             .map_err(|_| "STEP_RECORD_FAILED")?;
-        wait(ctx, &action.action_id, &digest, ttl, node, step).await?
+            standalone_child = Some(StandaloneChildApproval {
+                attempt,
+                loop_index: loop_item,
+            });
+        } else {
+            let pending = json!({"actionId": action.action_id, "approvalUrl": action.approval_url, "receiptId":action.receipt_id});
+            step.record(ctx, "waiting_approval", "waiting_approval", &pending, None)
+                .await
+                .map_err(|_| "STEP_RECORD_FAILED")?;
+        }
+        match wait(ctx, &action.action_id, &digest, ttl, node, step).await {
+            Ok(signal) => signal,
+            Err(code) => {
+                if let Some(child) = &standalone_child {
+                    let status = if code == "CANCELLED" {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    let _ = step
+                        .record_standalone_child_approval(
+                            ctx,
+                            status,
+                            "running",
+                            child.attempt,
+                            &Value::Null,
+                            Some(code),
+                        )
+                        .await;
+                }
+                return Err(code);
+            }
+        }
     } else {
         from_state(action)?
     };
@@ -670,6 +847,7 @@ async fn propose_and_wait(
         digest,
         proposal_receipt,
         options,
+        standalone_child,
     })
 }
 
@@ -696,6 +874,7 @@ pub(super) async fn confirm_manual(
         digest,
         proposal_receipt,
         options,
+        standalone_child,
     } = propose_and_wait(
         ctx,
         node,
@@ -710,7 +889,7 @@ pub(super) async fn confirm_manual(
         if signal.action_id.starts_with(STANDALONE_ACTION_PREFIX)
             && ctx.patched(STANDALONE_APPROVAL_V1_PATCH)
         {
-            let warrant_ref = ctx
+            let warrant_ref = match ctx
                 .execute_activity(
                     FlowActivities::issue_standalone_warrant,
                     StandaloneWarrantRequest {
@@ -722,7 +901,25 @@ pub(super) async fn confirm_manual(
                     options,
                 )
                 .await
-                .map_err(|e| step.activity_error(ctx, e))?;
+                .map_err(|e| step.activity_error(ctx, e))
+            {
+                Ok(warrant_ref) => warrant_ref,
+                Err(code) => {
+                    if let Some(child) = &standalone_child {
+                        let _ = step
+                            .record_standalone_child_approval(
+                                ctx,
+                                "failed",
+                                "running",
+                                child.attempt,
+                                &Value::Null,
+                                Some(code),
+                            )
+                            .await;
+                    }
+                    return Err(code);
+                }
+            };
             signal.warrant = Some(warrant_ref);
         } else {
             let refreshed = ctx
@@ -743,21 +940,105 @@ pub(super) async fn confirm_manual(
     match signal.decision {
         Decision::Approved => {
             let raw = signal.warrant.ok_or("WARRANT_INVALID")?;
-            let approved = normalize(
+            let approved = match normalize(
                 raw,
                 &step.run.org_id,
                 &signal.action_id,
                 &digest,
                 Binding::default(),
                 "standard",
-            )?;
+            ) {
+                Ok(approved) => approved,
+                Err(code) => {
+                    if let Some(child) = &standalone_child {
+                        let _ = step
+                            .record_standalone_child_approval(
+                                ctx,
+                                "failed",
+                                "running",
+                                child.attempt,
+                                &Value::Null,
+                                Some(code),
+                            )
+                            .await;
+                    }
+                    return Err(code);
+                }
+            };
+            if let Some(child) = &standalone_child {
+                let mut recorded = json!({
+                    "decision": "approved",
+                    "actionId": signal.action_id,
+                    "receiptId": step.receipt_id,
+                    "warrant": approved.claims,
+                });
+                enrich_standalone_child_output(
+                    &mut recorded,
+                    &node.id,
+                    ctx.workflow_id(),
+                    child.loop_index,
+                    &step.input,
+                );
+                step.record_standalone_child_approval(
+                    ctx,
+                    "succeeded",
+                    "running",
+                    child.attempt,
+                    &recorded,
+                    None,
+                )
+                .await
+                .map_err(|_| "STEP_RECORD_FAILED")?;
+            }
             Ok(ManualConfirmation {
                 warrant: approved.to_warrant(),
             })
         }
-        Decision::Rejected => Err("MANUAL_STEP_REJECTED"),
-        Decision::Expired => Err("MANUAL_STEP_EXPIRED"),
-        Decision::Cancelled => Err("CANCELLED"),
+        Decision::Rejected => {
+            if let Some(child) = &standalone_child {
+                let _ = step
+                    .record_standalone_child_approval(
+                        ctx,
+                        "failed",
+                        "running",
+                        child.attempt,
+                        &Value::Null,
+                        Some("MANUAL_STEP_REJECTED"),
+                    )
+                    .await;
+            }
+            Err("MANUAL_STEP_REJECTED")
+        }
+        Decision::Expired => {
+            if let Some(child) = &standalone_child {
+                let _ = step
+                    .record_standalone_child_approval(
+                        ctx,
+                        "failed",
+                        "running",
+                        child.attempt,
+                        &Value::Null,
+                        Some("MANUAL_STEP_EXPIRED"),
+                    )
+                    .await;
+            }
+            Err("MANUAL_STEP_EXPIRED")
+        }
+        Decision::Cancelled => {
+            if let Some(child) = &standalone_child {
+                let _ = step
+                    .record_standalone_child_approval(
+                        ctx,
+                        "cancelled",
+                        "running",
+                        child.attempt,
+                        &Value::Null,
+                        Some("CANCELLED"),
+                    )
+                    .await;
+            }
+            Err("CANCELLED")
+        }
     }
 }
 
@@ -835,12 +1116,13 @@ pub(super) async fn decide(
         digest,
         proposal_receipt,
         options,
+        standalone_child,
     } = propose_and_wait(ctx, node, node.id.clone(), data, step, spec, ttl).await?;
     if matches!(signal.decision, Decision::Approved) && signal.warrant.is_none() {
         if signal.action_id.starts_with(STANDALONE_ACTION_PREFIX)
             && ctx.patched(STANDALONE_APPROVAL_V1_PATCH)
         {
-            let warrant_ref = ctx
+            let warrant_ref = match ctx
                 .execute_activity(
                     FlowActivities::issue_standalone_warrant,
                     StandaloneWarrantRequest {
@@ -852,7 +1134,25 @@ pub(super) async fn decide(
                     options,
                 )
                 .await
-                .map_err(|e| step.activity_error(ctx, e))?;
+                .map_err(|e| step.activity_error(ctx, e))
+            {
+                Ok(warrant_ref) => warrant_ref,
+                Err(code) => {
+                    if let Some(child) = &standalone_child {
+                        let _ = step
+                            .record_standalone_child_approval(
+                                ctx,
+                                "failed",
+                                "running",
+                                child.attempt,
+                                &Value::Null,
+                                Some(code),
+                            )
+                            .await;
+                    }
+                    return Err(code);
+                }
+            };
             signal.warrant = Some(warrant_ref);
         } else {
             let refreshed = ctx
@@ -874,20 +1174,51 @@ pub(super) async fn decide(
         Decision::Approved => "approved",
         Decision::Rejected => "rejected",
         Decision::Expired => "expired",
-        Decision::Cancelled => return Err("CANCELLED"),
+        Decision::Cancelled => {
+            if let Some(child) = &standalone_child {
+                let _ = step
+                    .record_standalone_child_approval(
+                        ctx,
+                        "cancelled",
+                        "running",
+                        child.attempt,
+                        &Value::Null,
+                        Some("CANCELLED"),
+                    )
+                    .await;
+            }
+            return Err("CANCELLED");
+        }
     };
     let mut value =
         json!({"decision":port, "actionId":signal.action_id, "receiptId":step.receipt_id});
     if matches!(signal.decision, Decision::Approved) {
         let raw = signal.warrant.ok_or("WARRANT_INVALID")?;
-        let approved = normalize(
+        let approved = match normalize(
             raw,
             &step.run.org_id,
             &signal.action_id,
             &digest,
             binding,
             risk,
-        )?;
+        ) {
+            Ok(approved) => approved,
+            Err(code) => {
+                if let Some(child) = &standalone_child {
+                    let _ = step
+                        .record_standalone_child_approval(
+                            ctx,
+                            "failed",
+                            "running",
+                            child.attempt,
+                            &Value::Null,
+                            Some(code),
+                        )
+                        .await;
+                }
+                return Err(code);
+            }
+        };
         value
             .as_object_mut()
             .ok_or("INVALID_APPROVAL")?
@@ -895,6 +1226,26 @@ pub(super) async fn decide(
         ctx.state_mut(|s| {
             s.flow_mut().approvals.insert(node.id.clone(), approved);
         });
+    }
+    if let Some(child) = &standalone_child {
+        let mut recorded = value.clone();
+        enrich_standalone_child_output(
+            &mut recorded,
+            &node.id,
+            ctx.workflow_id(),
+            child.loop_index,
+            &step.input,
+        );
+        step.record_standalone_child_approval(
+            ctx,
+            "succeeded",
+            "running",
+            child.attempt,
+            &recorded,
+            None,
+        )
+        .await
+        .map_err(|_| "STEP_RECORD_FAILED")?;
     }
     Ok(Output {
         port: port.into(),
