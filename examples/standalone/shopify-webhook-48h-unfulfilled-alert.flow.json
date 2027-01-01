@@ -1,0 +1,201 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-48h-unfulfilled-alert",
+  "title": "Alert Slack and tag metafield when a Shopify order stays unfulfilled for 48 hours",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_created",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/create"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_order",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        }
+      }
+    },
+    {
+      "id": "has_order_id",
+      "type": "branch",
+      "condition": {
+        "op": "neq",
+        "path": "steps.extract_order.output.order_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "missing_order_id",
+      "type": "stop_and_error",
+      "message": "Shopify orders/create webhook payload is missing an order ID."
+    },
+    {
+      "id": "wait_48h",
+      "type": "wait",
+      "durationSec": 172800
+    },
+    {
+      "id": "refresh_order",
+      "type": "refresh_entity",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "is_still_unfulfilled",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.refresh_order.output.fulfillment_status",
+        "value": "unfulfilled"
+      }
+    },
+    {
+      "id": "alert_unfulfilled_slack",
+      "type": "connect_tool",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"unfulfilled-48h:\", steps.refresh_order.output.order_id)"
+      },
+      "args": {
+        "channel": "#ops-fulfillment",
+        "text": {
+          "$expr": "concat(\"SLA breach: Shopify order \", steps.refresh_order.output.order_number, \" ($\", steps.refresh_order.output.total_price, \" \", steps.refresh_order.output.currency, \") is still unfulfilled 48 hours after creation.\")"
+        }
+      }
+    },
+    {
+      "id": "mark_sla_metafield",
+      "type": "connect_tool",
+      "tool": "shopify_set_metafield",
+      "schemaHash": "sha256:b6f1d064928aa6ae339b6a781b36a021a07d1d27050e240afcd0a239ab2193bb",
+      "sideEffects": "idempotent",
+      "args": {
+        "owner_id": {
+          "$expr": "steps.refresh_order.output.order_id"
+        },
+        "owner_type": "order",
+        "namespace": "archway_ops",
+        "key": "sla_48h_alerted",
+        "type": "single_line_text_field",
+        "value": "alerted"
+      }
+    },
+    {
+      "id": "skip_already_fulfilled",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_created",
+      "port": "out",
+      "to": "extract_order"
+    },
+    {
+      "from": "extract_order",
+      "port": "out",
+      "to": "has_order_id"
+    },
+    {
+      "from": "has_order_id",
+      "port": "true",
+      "to": "wait_48h"
+    },
+    {
+      "from": "has_order_id",
+      "port": "false",
+      "to": "missing_order_id"
+    },
+    {
+      "from": "wait_48h",
+      "port": "out",
+      "to": "refresh_order"
+    },
+    {
+      "from": "refresh_order",
+      "port": "out",
+      "to": "is_still_unfulfilled"
+    },
+    {
+      "from": "is_still_unfulfilled",
+      "port": "true",
+      "to": "alert_unfulfilled_slack"
+    },
+    {
+      "from": "is_still_unfulfilled",
+      "port": "false",
+      "to": "skip_already_fulfilled"
+    },
+    {
+      "from": "alert_unfulfilled_slack",
+      "port": "out",
+      "to": "mark_sla_metafield"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_created": {
+      "provider": "shopify",
+      "eventType": "orders/create",
+      "deliveryId": "del_48h_5001",
+      "verified": true,
+      "receivedAt": "2026-01-01T08:00:00.000Z",
+      "payload": {
+        "id": 5678905001,
+        "admin_graphql_api_id": "gid://shopify/Order/5678905001",
+        "name": "#5001",
+        "order_number": 5001,
+        "total_price": "320.00",
+        "currency": "USD",
+        "email": "buyer@shop.test",
+        "fulfillment_status": null
+      }
+    },
+    "refresh_order": {
+      "order_id": "5678905001",
+      "order_number": "#5001",
+      "name": "#5001",
+      "total_cents": 32000,
+      "total_price": "320.00",
+      "currency": "USD",
+      "fulfillment_status": "unfulfilled",
+      "display_fulfillment_status": "UNFULFILLED",
+      "financial_status": "paid",
+      "tags": [],
+      "note": null,
+      "email": "buyer@shop.test",
+      "customer_email": "buyer@shop.test",
+      "customer_id": "88001234",
+      "fulfillment_orders": [
+        {
+          "id": "99005001",
+          "status": "open"
+        }
+      ],
+      "holdable_fulfillment_orders": [
+        {
+          "id": "99005001",
+          "status": "open"
+        }
+      ]
+    }
+  }
+}

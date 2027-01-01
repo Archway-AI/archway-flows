@@ -43,7 +43,7 @@
       "url": "https://inventory.example.com/v1/restock-alerts",
       "headers": {
         "Authorization": {
-          "$secretRef": "vault:webhooks/restock-authorization"
+          "$secretRef": "connect:store-primary/restock.webhook_authorization"
         },
         "Content-Type": "application/json"
       },

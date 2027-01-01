@@ -47,13 +47,15 @@ export function SettingsPanel({
           {!apiEnabled && (connectConsoleUrl || frame?.consoleConfigured) && <p className="px-4 py-3">Account connections are unavailable in the local catalog.</p>}
         </div>
       </Card>
-      <Card>
-        <CardHeader><CardTitle>Approvals</CardTitle></CardHeader>
-        <CardContent className="flex flex-wrap items-center justify-between gap-3">
-          <div><span className="font-medium">Action Ledger</span><p className="studio-muted">{actionLedgerUrl ? 'Steps that ask first send their request there.' : 'No approval service connected.'}</p></div>
-          {actionLedgerUrl && <a className="studio-button" href={actionLedgerUrl} target="_blank" rel="noopener noreferrer">Open Action Ledger</a>}
-        </CardContent>
-      </Card>
+      {(actionLedgerUrl || frame?.consoleConfigured) && (
+        <Card>
+          <CardHeader><CardTitle>Approvals</CardTitle></CardHeader>
+          <CardContent className="flex flex-wrap items-center justify-between gap-3">
+            <div><span className="font-medium">Action Ledger</span><p className="studio-muted">{actionLedgerUrl ? 'Steps that ask first send their request there.' : 'No approval service connected.'}</p></div>
+            {actionLedgerUrl && <a className="studio-button" href={actionLedgerUrl} target="_blank" rel="noopener noreferrer">Open Action Ledger</a>}
+          </CardContent>
+        </Card>
+      )}
   </>;
   if (services) return (
     <div className="studio-services grid max-w-[47.5rem] gap-5">
@@ -67,7 +69,7 @@ export function SettingsPanel({
       <CardHeader><CardTitle>Organization</CardTitle></CardHeader>
       <CardContent>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><span className="font-medium">{consoleObj?.org.name ?? frame?.organizationName ?? (frame?.consoleConfigured ? 'Unavailable' : 'Local catalog')}</span>
+          <div><span className="font-medium">{consoleObj?.org.name ?? frame?.organizationName ?? (frame?.consoleConfigured ? 'Unavailable' : apiEnabled ? 'Self-hosted workspace' : 'Local catalog')}</span>
             <p className="studio-muted">{frame?.consoleConfigured ? 'Name, people and roles are kept in Console.' : 'This installation runs without Console.'}</p>
           </div>
           {consoleObj?.links.orgSettings && <a className="studio-button service-link organization-settings-link" href={consoleObj.links.orgSettings}>Organization settings</a>}

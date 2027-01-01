@@ -568,9 +568,16 @@ export function buildPreviewContext(
         steps[node.id] = { output: sampleFromSchema(resolvedOutput) ?? {} };
         sources[node.id] = 'schema';
       }
-    } else if (node.type === 'agent' && node.outputSchema) {
-      steps[node.id] = { output: sampleFromSchema(node.outputSchema) ?? {} };
-      sources[node.id] = 'schema';
+    } else if (node.type === 'agent' || node.type === 'llm') {
+      const nestedLlm =
+        node.llm && typeof node.llm === 'object' && !Array.isArray(node.llm)
+          ? (node.llm as Record<string, unknown>)
+          : undefined;
+      const outSchema = node.outputSchema ?? nestedLlm?.responseSchema ?? nestedLlm?.outputSchema;
+      if (outSchema) {
+        steps[node.id] = { output: sampleFromSchema(outSchema) ?? {} };
+        sources[node.id] = 'schema';
+      }
     }
   }
 

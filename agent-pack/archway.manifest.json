@@ -1,12 +1,12 @@
 {
-  "schema": "archway.agent_pack.v1",
+  "schema": "archway.agent-pack.v1",
   "package": "@archwayai/flows-cli",
   "package_version": "0.1.0",
   "config_schema": "archway.flows.config.v1",
   "files": {
     "AGENTS.md": {
-      "bytes": 1980,
-      "sha256": "sha256:0a278667afa3eff8bb7e056811b8401c35c8d26020f7f3b5b8baea568c8c08de"
+      "bytes": 2044,
+      "sha256": "sha256:08966ebe7ba8b893da771417b7abcc91e43f3b7ae2168409e9f41d8d03e655a7"
     },
     "config.json": {
       "bytes": 6992,
@@ -14,7 +14,7 @@
     },
     "connect-federation.json": {
       "bytes": 2108,
-      "sha256": "sha256:ff96677a08b8f7abff0151031ab6c9db67f21c442b9d37b077f68e6462adfca1"
+      "sha256": "sha256:752ac292c4a316d04f38fe25e58cfc5e9574aa17fcd8eb28e3304b9b1cf67784"
     },
     "mcp.json": {
       "bytes": 669,
@@ -25,8 +25,8 @@
       "sha256": "sha256:69ff564970710458beaecf40f9ade98741ffd5eb8d2a2559b38fae8cb62c4f3f"
     },
     "skills/archway-flows/SKILL.md": {
-      "bytes": 6567,
-      "sha256": "sha256:77696f9e78a4942d12bf50e38ad3399ba96d51cc3bd0e6899b34af471211fb1c"
+      "bytes": 6631,
+      "sha256": "sha256:9199df504e292d157bc137cdc510fcdd3cae2f364b3070af08ac6b72bbc5c5fc"
     }
   }
 }

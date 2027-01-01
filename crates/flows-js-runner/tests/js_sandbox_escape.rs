@@ -363,7 +363,6 @@ async fn rejects_lossy_values_non_enumerable_getters_spoofed_errors_and_handles_
         "return Promise.resolve({ ok: true });",
         "return { p: Promise.resolve(1) };",
         "return undefined;",
-        "return { amount: undefined };",
         "return [undefined];",
         "return [1, , 3];",
         "const a = [1]; a.extra = 2; return a;",
@@ -381,7 +380,7 @@ async fn rejects_lossy_values_non_enumerable_getters_spoofed_errors_and_handles_
         "return () => 1;",
         "return new Map([['a', 1]]);",
         "return new Set([1, 2]);",
-        "return new Date(0);",
+        "return new Date(NaN);",
         "return /abc/;",
         "return new Uint8Array([1, 2]);",
         "class Box { constructor() { this.x = 1; } } return new Box();",
@@ -782,4 +781,147 @@ async fn standby_pool_preserves_single_use_isolation_and_tight_memory_limits() {
         )
         .await;
     assert_eq!(tight, Err(SandboxError::MemoryLimitExceeded));
+}
+
+#[tokio::test]
+async fn developer_ergonomics_console_web_helpers_json_normalization_regex_and_diagnostics() {
+    assert_eq!(
+        eval_js(
+            r#"
+            for (let i = 0; i < 200; i++) {
+                console.log("line", i, { ok: true });
+                console.warn("warn");
+                console.info("info");
+                console.error("err");
+            }
+            return { ok: true };
+            "#,
+            Value::Null
+        )
+        .await
+        .unwrap(),
+        json!({"ok": true})
+    );
+
+    assert_eq!(
+        eval_js(
+            r#"
+            return {
+                id: "ord_1",
+                note: undefined,
+                createdAt: new Date(0),
+                nested: { keep: 1, drop: undefined, at: new Date("2026-01-02T03:04:05.678Z") }
+            };
+            "#,
+            Value::Null
+        )
+        .await
+        .unwrap(),
+        json!({
+            "id": "ord_1",
+            "createdAt": "1970-01-01T00:00:00.000Z",
+            "nested": { "keep": 1, "at": "2026-01-02T03:04:05.678Z" }
+        })
+    );
+
+    assert_eq!(
+        eval_js(
+            r#"
+            const encoded = btoa("hello:world");
+            const decoded = atob(encoded);
+            const te = new TextEncoder();
+            const td = new TextDecoder();
+            const roundtrip = td.decode(te.encode("café 🚀"));
+            const u = new URL("https://shop.example.com/orders?status=open&tag=vip");
+            u.searchParams.append("tag", "rush");
+            u.searchParams.set("page", "2");
+            const sp = new URLSearchParams({ a: "1", b: "two words" });
+            return {
+                encoded,
+                decoded,
+                roundtrip,
+                host: u.hostname,
+                path: u.pathname,
+                tags: u.searchParams.getAll("tag"),
+                href: u.href,
+                qs: sp.toString()
+            };
+            "#,
+            Value::Null
+        )
+        .await
+        .unwrap(),
+        json!({
+            "encoded": "aGVsbG86d29ybGQ=",
+            "decoded": "hello:world",
+            "roundtrip": "café 🚀",
+            "host": "shop.example.com",
+            "path": "/orders",
+            "tags": ["vip", "rush"],
+            "href": "https://shop.example.com/orders?status=open&tag=vip&tag=rush&page=2",
+            "qs": "a=1&b=two+words"
+        })
+    );
+
+    assert_eq!(
+        eval_js(
+            r#"
+            const stripped = input.text.replace(/"/g, "'").replace(/['\[\(]/g, "_");
+            const hasQuote = /"/.test(input.text);
+            return { stripped, hasQuote };
+            "#,
+            json!({"text": "a\"b[c(d"})
+        )
+        .await
+        .unwrap(),
+        json!({"stripped": "a_b_c_d", "hasQuote": true})
+    );
+
+    let sandbox = WasmSandbox::new();
+    let runtime_err = sandbox
+        .execute_js_detailed(
+            &JsSource::javascript("const x = undefined; return x.sku;"),
+            Value::Null,
+            test_limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(runtime_err.error, SandboxError::Trap);
+    assert!(
+        runtime_err
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("TypeError") && d.len() <= 256),
+        "expected sanitized TypeError detail, got {runtime_err:?}"
+    );
+
+    let secret_err = sandbox
+        .execute_js_detailed(
+            &JsSource::javascript(
+                r#"throw new Error("failed with sk_live_1234567890abcdef123456");"#,
+            ),
+            Value::Null,
+            test_limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(secret_err.error, SandboxError::Trap);
+    assert!(!secret_err.to_string().contains("sk_live_"));
+
+    let syntax_err = sandbox
+        .execute_js_detailed(
+            &JsSource::javascript("const broken = ;"),
+            Value::Null,
+            test_limits(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(syntax_err.error, SandboxError::CompilationFailed);
+    assert!(
+        syntax_err
+            .detail
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && d.len() <= 256),
+        "expected sanitized compile diagnostic, got {syntax_err:?}"
+    );
 }

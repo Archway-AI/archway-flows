@@ -39,8 +39,8 @@ struct LoopConfig {
     allowed_tools: Vec<String>,
     #[serde(deserialize_with = "exact_u32")]
     max_turns: u32,
-    #[serde(deserialize_with = "exact_u32")]
-    max_tokens: u32,
+    #[serde(default, deserialize_with = "optional_exact_u32")]
+    max_tokens: Option<u32>,
     #[serde(deserialize_with = "exact_u64")]
     timeout_ms: u64,
     mutation_policy: Option<MutationPolicy>,
@@ -126,8 +126,19 @@ fn prepare_agent_loop(
     config: &Config,
     data: &Value,
 ) -> StepResult<LoopDispatch> {
+    let llm_max_tokens = config
+        .get("llm")
+        .and_then(Value::as_object)
+        .and_then(|llm| llm.get("maxTokens"))
+        .and_then(exact_integer)
+        .and_then(|n| u32::try_from(n).ok());
     let config: LoopConfig =
         serde_json::from_value(Value::Object(config.clone())).map_err(|_| INVALID)?;
+    let max_tokens = match (config.max_tokens, llm_max_tokens) {
+        (Some(top), None) => top,
+        (None, Some(llm_cap)) => llm_cap,
+        _ => return Err(INVALID),
+    };
     let unique: std::collections::BTreeSet<&String> = config.allowed_tools.iter().collect();
     if !(1..=32).contains(&config.allowed_tools.len())
         || unique.len() != config.allowed_tools.len()
@@ -136,7 +147,7 @@ fn prepare_agent_loop(
             .iter()
             .any(|name| name.trim().is_empty())
         || !(1..=25).contains(&config.max_turns)
-        || !(512..=200_000).contains(&config.max_tokens)
+        || !(512..=200_000).contains(&max_tokens)
         || !(1_000..=300_000).contains(&config.timeout_ms)
     {
         return Err(INVALID);
@@ -197,7 +208,7 @@ fn prepare_agent_loop(
         allowed_tools: config.allowed_tools,
         max_steps: 0,
         max_turns: Some(config.max_turns),
-        max_tokens: Some(config.max_tokens),
+        max_tokens: Some(max_tokens),
         timeout_ms: config.timeout_ms,
         max_total_tokens: None,
         output_schema: config.output_schema.unwrap_or(Value::Null),
@@ -705,6 +716,7 @@ mod tests {
                 action_id: action.into(),
                 warrant_id: format!("war_{action}"),
                 payload_sha256: format!("sha256:{}", "c".repeat(64)),
+                claims: None,
             })
             .to_vec()
     }

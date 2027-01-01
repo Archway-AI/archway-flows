@@ -5,13 +5,15 @@ import { EditorSelect } from './EditorSelect';
 import { Disclosure, Button, DataTable, Badge, Card, CardHeader, CardTitle, CardContent } from '@archwayai/ui/ui';
 
 import type { N8nCredentialMapping } from '@archwayai/flows-config';
+import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
-import { AlertCircle, CheckCircle2, ExternalLink, RefreshCw, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, ExternalLink, RefreshCw, ShieldCheck, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   applyImportAccounts,
   chooseImportAccount,
   describeImportIssue,
+  formatMigrationAssessmentSummary,
   importNotices,
   commitImportedStudioFlow,
   formatConnectPackJson,
@@ -34,6 +36,7 @@ import {
   type ImportPlaceholderWarning,
   type ImportReachSummary,
   type LiquidTranslationPreviewRow,
+  type MigrationAssessment,
   type StudioImportTab,
 } from '../lib/import-flow';
 import { isSlugConflictError } from '../lib/overview';
@@ -426,16 +429,128 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
         <span className="studio-field-label">Steps to replace</span>
       </span>
       <p>
-        Placeholders do nothing. Replace or remove them before publishing.
+        {count === 1
+          ? '1 unresolved migration placeholder blocks publishing until you replace or remove it.'
+          : `${count} unresolved migration placeholders block publishing until you replace or remove them.`}
+        Placeholders do nothing.
         {count > PLACEHOLDERS_SHOWN && ` Showing the first ${PLACEHOLDERS_SHOWN} of ${count} placeholders.`}
       </p>
       <ul className="studio-issue-list">
         {warnings.slice(0, PLACEHOLDERS_SHOWN).map(warning => (
           <li key={warning.nodeId}>
-            <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step needs a replacement before publishing.')}
+            <strong>{warning.title}</strong>: {plainImportText(warning.message, 'This step blocks publishing until you replace or remove it.')}
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+function formatTranslatedStepType(translatedType: string): string {
+  if (translatedType.startsWith('connect_tool:')) {
+    return `${importedStepName('connect_tool')} · ${stepName(translatedType.slice('connect_tool:'.length))}`;
+  }
+  return importedStepName(translatedType);
+}
+
+export function MigrationAssessmentCard({
+  assessment,
+  sourceLabel,
+  accountsNeeded,
+  executedExternalWrites = 0,
+}: {
+  assessment: MigrationAssessment;
+  sourceLabel: string;
+  accountsNeeded?: number;
+  executedExternalWrites?: number;
+}) {
+  const effectiveAccountsNeeded = accountsNeeded ?? assessment.accountsRequiredCount;
+  const summaryLine = formatMigrationAssessmentSummary(assessment, { accountsNeeded: effectiveAccountsNeeded });
+  const badgeTone =
+    assessment.status === 'blocked' ? 'bad' : assessment.status === 'needs_review' ? 'warn' : 'ok';
+  const badgeLabel =
+    assessment.status === 'blocked'
+      ? 'Activation blocked'
+      : assessment.status === 'needs_review'
+        ? 'Needs review'
+        : 'Migration complete';
+  const readyAccountNote =
+    assessment.status === 'ready'
+      ? 'Workflow structure translated cleanly; live provider accounts still govern activation.'
+      : undefined;
+
+  return (
+    <section
+      className={`w5c-import-section w5c-migration-card is-${assessment.status}`}
+      aria-label="Migration assessment"
+    >
+      <div className="w5c-migration-head">
+        <span className="studio-field-label">Migration assessment</span>
+        <Badge tone={badgeTone} title={readyAccountNote}>
+          {badgeLabel}
+        </Badge>
+      </div>
+      <p className="w5c-migration-summary">{summaryLine}</p>
+      {readyAccountNote && <p className="w5c-migration-note studio-muted">{readyAccountNote}</p>}
+      <p className="w5c-migration-dryrun">
+        <ShieldCheck size={14} aria-hidden="true" />
+        <span>
+          {executedExternalWrites === 0
+            ? 'No external writes performed'
+            : `${executedExternalWrites} external ${executedExternalWrites === 1 ? 'write' : 'writes'} performed`}
+        </span>
+      </p>
+      {assessment.stepDiffs.length > 0 && (
+        <Disclosure
+          className="w5c-migration-map"
+          open={assessment.activationBlocked ? true : undefined}
+          summary={`Step-by-step migration map (${assessment.stepDiffs.length})`}
+        >
+          <div className="w5c-import-table-wrap">
+            <table className="w5c-import-liquid w5c-migration-table" aria-label="Step-by-step migration map">
+              <thead>
+                <tr>
+                  <th scope="col">{`In ${sourceLabel}`}</th>
+                  <th scope="col" aria-hidden="true" />
+                  <th scope="col">In Archway</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {assessment.stepDiffs.map((diff, index) => {
+                  const statusTone =
+                    diff.status === 'placeholder' ? 'bad' : diff.status === 'manual_review' ? 'warn' : 'ok';
+                  const statusText =
+                    diff.status === 'placeholder'
+                      ? 'Placeholder'
+                      : diff.status === 'manual_review'
+                        ? 'Needs adaptation'
+                        : 'Translated';
+                  return (
+                    <tr key={`${diff.translatedId}-${index}`}>
+                      <td>
+                        <strong>{diff.sourceName}</strong>
+                        <span className="block studio-muted mono">{diff.sourceType}</span>
+                      </td>
+                      <td className="w5c-migration-arrow" aria-hidden="true">
+                        <ArrowRight size={13} />
+                      </td>
+                      <td>
+                        <span>{formatTranslatedStepType(diff.translatedType)}</span>
+                        <span className="block studio-muted mono">{diff.translatedId}</span>
+                      </td>
+                      <td>
+                        <Badge tone={statusTone}>{statusText}</Badge>
+                        {diff.note && <p className="w5c-migration-note studio-muted">{diff.note}</p>}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Disclosure>
+      )}
     </section>
   );
 }
@@ -546,6 +661,7 @@ export interface ImportFlowModalProps {
   onImportedFlow: (flow: StudioFlow, details?: ImportedFlowDetails) => void;
   loadConnectedAccounts?: () => Promise<ConnectedAccountsResult>;
   connectConsoleUrl?: string;
+  connectTools?: readonly PinnedConnectToolDescriptor[];
 }
 
 export interface ImportedFlowDetails {
@@ -567,6 +683,7 @@ export function ImportFlowModal({
   onImportedFlow,
   loadConnectedAccounts,
   connectConsoleUrl,
+  connectTools,
 }: ImportFlowModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -679,8 +796,9 @@ export function ImportFlowModal({
       ...(slugOverride.trim() ? { slug: slugOverride.trim() } : {}),
       ...(prefixOverride.trim() ? { prefix: prefixOverride.trim() } : {}),
       ...(authKindOverride ? { authKind: authKindOverride } : {}),
+      ...(connectTools && connectTools.length > 0 ? { toolDescriptors: connectTools } : {}),
     });
-  }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride]);
+  }, [tab, rawText, rawBytes, slugOverride, prefixOverride, authKindOverride, connectTools]);
 
   const credentialMappings =
     preview?.kind === 'flow' ? preview.credentialMappings : NO_CREDENTIAL_MAPPINGS;
@@ -713,8 +831,18 @@ export function ImportFlowModal({
   );
 
   const showsSteps = preview?.kind === 'flow' && preview.ok && preview.graph && !preview.graph.truncated;
+  const allPlaceholdersInTable = Boolean(
+    showsSteps &&
+      preview.placeholderWarnings.every(warning =>
+        preview.graph!.nodes.some(node => node.id === warning.nodeId && node.role === 'placeholder'),
+      ),
+  );
   const notices = importNotices(preview?.warnings ?? [], {
-    replacements: Boolean(showsSteps && preview.fallbackNodes > 0),
+    replacements: Boolean(
+      preview?.kind === 'flow' &&
+        allPlaceholdersInTable &&
+        (preview.placeholderWarnings.length > 0 || preview.fallbackNodes > 0),
+    ),
     accounts: Boolean(showsSteps && preview.credentialMappings.length && accountState.triggerSignInExcluded && accountState.rows.length),
   });
   const reach = useMemo(
@@ -1099,6 +1227,19 @@ export function ImportFlowModal({
                   </dl>
                 )}
 
+                {preview.kind === 'flow' && preview.migrationAssessment.totalSteps > 0 && (
+                  <MigrationAssessmentCard
+                    assessment={preview.migrationAssessment}
+                    sourceLabel={TAB_LABELS[tab]}
+                    accountsNeeded={
+                      preview.ok && accountState.rows.length > 0
+                        ? accountState.rows.filter(row => row.chosen === '' || row.needsSignIn).length
+                        : preview.migrationAssessment.accountsRequiredCount
+                    }
+                    executedExternalWrites={0}
+                  />
+                )}
+
                 {preview.kind === 'openapi' && preview.ok && (
                   <>
                     <dl className="studio-run-facts">
@@ -1167,15 +1308,26 @@ export function ImportFlowModal({
                         { id: 'type', label: 'Here', phone: 'secondary', cell: node =>
                           node.role === 'placeholder' ? 'Placeholder' : importedStepName(node.type) },
                         { id: 'role', label: 'State', phone: 'state', cell: node =>
-                          node.role === 'placeholder' ? <Badge tone="idle">Not translated</Badge>
+                          node.role === 'placeholder' ? <Badge tone="warn">Blocks publishing</Badge>
                             : accountState.rows.some(row => (!row.chosen || row.needsSignIn) && row.need.steps.some(step => step.nodeId === node.id))
                               ? <Badge tone="warn">Needs an account</Badge> : <Badge tone="ok">Brought in</Badge> },
                       ]} />
                     {preview.graph.truncated && <p>Showing the first {preview.graph.nodes.length} items in the preview.</p>}
-                    {preview.fallbackNodes > 0 && <p className="studio-muted import-placeholder-note">
-                      {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
-                      Placeholders do nothing. Replace or remove them before publishing.
-                    </p>}
+                    {preview.placeholderWarnings.length > 0 ? (
+                      <p className="studio-muted import-placeholder-note" role="status">
+                        {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
+                        {preview.placeholderWarnings.length === 1
+                          ? '1 step stays as an unresolved migration placeholder. Publishing is blocked until you replace or remove it.'
+                          : `${preview.placeholderWarnings.length} steps stay as unresolved migration placeholders. Publishing is blocked until you replace or remove them.`}
+                      </p>
+                    ) : preview.fallbackNodes > 0 ? (
+                      <p className="studio-muted import-placeholder-note">
+                        {preview.source === 'shopify' && 'One step in the original file can create several rows. '}
+                        {preview.fallbackNodes === 1
+                          ? 'One step stays as a placeholder. Replace it or remove it before publishing.'
+                          : 'Some steps stay as placeholders. Replace or remove them before publishing.'}
+                      </p>
+                    ) : null}
                   </div>
                 )}
 
@@ -1212,7 +1364,7 @@ export function ImportFlowModal({
                   <LiquidTranslationTable rows={preview.liquidTranslations} />
                 )}
 
-                {preview.kind === 'flow' && !showsSteps && preview.placeholderWarnings.length > 0 && (
+                {preview.kind === 'flow' && !allPlaceholdersInTable && preview.placeholderWarnings.length > 0 && (
                   <PlaceholderStepList warnings={preview.placeholderWarnings} />
                 )}
 

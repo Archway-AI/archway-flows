@@ -60,12 +60,12 @@ export function assertNoSelfApprovalInArgs(args: unknown): void {
 export interface ConnectMcpToolExecutorOptions {
   baseUrl: string; tokenResolver: ProfileTokenResolver; warrantVerifier?: WarrantVerifier;
   completeAction?: (params: { orgId: string; actionId: string; warrant: AgentWarrant; status: 'succeeded' | 'failed' | 'unknown' }, signal?: AbortSignal) => Promise<void>;
-  allowInsecureLocalhostForTests?: boolean; maxResponseBytes?: number; requestTimeoutMs?: number; fetch?: typeof fetch; cacheTtlMs?: number;
+  allowInsecureLocalhostForTests?: boolean; allowLoopbackHttp?: boolean; maxResponseBytes?: number; requestTimeoutMs?: number; fetch?: typeof fetch; cacheTtlMs?: number;
 }
 export class ConnectMcpToolExecutor implements AgentToolExecutor {
   readonly tracksPreDispatch = true;
   private readonly url: URL; private readonly cache = new Map<string, { expires: number; tools: ConnectMcpToolDescriptor[] }>();
-  constructor(private readonly options: ConnectMcpToolExecutorOptions) { this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests); this.url.pathname = '/api/mcp'; this.url.search = ''; this.url.hash = ''; }
+  constructor(private readonly options: ConnectMcpToolExecutorOptions) { this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests, options.allowLoopbackHttp); this.url.pathname = '/api/mcp'; this.url.search = ''; this.url.hash = ''; }
   private async rpc(ctx: AgentToolContext, method: string, params: unknown, signal: AbortSignal, idempotencyKey?: string, beforeSend?: () => Promise<void>, onBeforeDispatch?: () => void): Promise<unknown> {
     const combined = this.options.requestTimeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(this.options.requestTimeoutMs)]);
     try {

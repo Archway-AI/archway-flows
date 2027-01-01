@@ -66,6 +66,8 @@ export interface StudioRunStep {
   schemaHash?: string;
   usedPinData?: boolean;
   skippedWrite?: boolean;
+  paused?: boolean;
+  simulated?: boolean;
   outputTruncated?: boolean;
   outputCleared?: boolean;
   status: StudioRunStatus;
@@ -88,7 +90,28 @@ export interface StudioLastRun {
   /** The server's answer to whether a person has to approve something. */
   awaitingApproval?: boolean;
   dryRun?: boolean;
+  has_simulated_steps?: boolean;
+  hasSimulatedSteps?: boolean;
 }
+export type RunProvenanceMode = 'fully_simulated' | 'fully_live' | 'mixed' | 'none' | 'unknown';
+
+export interface StudioRunReconciliationSummary {
+  readonly paymentReconciliationCount: number;
+  readonly firstPaymentStepId: string | null;
+  readonly firstPaymentSettlementStatus: string | null;
+  readonly firstPaymentReceiptId: string | null;
+  readonly truncatedFulfillmentCount: number;
+  readonly firstTruncatedStepId: string | null;
+  readonly routedErrorCount: number;
+  readonly firstRoutedErrorStepId: string | null;
+  readonly firstRoutedErrorToolName: string | null;
+  readonly recordedStepCount: number;
+  readonly simulatedStepCount: number;
+  readonly liveStepCount: number;
+  readonly unattestedExternalStepCount: number;
+  readonly provenanceMode: RunProvenanceMode;
+}
+
 export interface StudioRun {
   id: string;
   flowSlug: string;
@@ -107,6 +130,12 @@ export interface StudioRun {
   errorSummary?: string;
   steps?: StudioRunStep[];
   dryRun?: boolean;
+  has_simulated_steps?: boolean;
+  hasSimulatedSteps?: boolean;
+  provenanceMode?: RunProvenanceMode;
+  provenance_mode?: RunProvenanceMode;
+  reconciliationSummary?: StudioRunReconciliationSummary;
+  reconciliation_summary?: StudioRunReconciliationSummary;
   executedExternalWrites?: number;
   webhookResponse?: DryRunWebhookResponse;
 }
@@ -153,12 +182,31 @@ export interface StudioCopilotDraftResponse {
   diff: CopilotFlowDiff;
   usedTools: string[];
 }
+export interface StudioConnectToolsDiscoveryMeta {
+  mode?: 'live' | 'demo' | 'catalog' | string;
+  runtimeMode?: 'live' | 'demo' | 'catalog' | string;
+  runtime_mode?: 'live' | 'demo' | 'catalog' | string;
+  demoMode?: boolean;
+  demo_mode?: boolean;
+  simulated?: boolean;
+  [key: string]: unknown;
+}
 export interface StudioConnectToolsDiscovery {
   liveAvailable: boolean;
+  available?: boolean;
+  live_available?: boolean;
   tools: PinnedConnectToolDescriptor[];
   skippedCount: number;
   truncated: boolean;
   reason?: string;
+  demoMode?: boolean;
+  demo_mode?: boolean;
+  simulated?: boolean;
+  runtimeMode?: 'live' | 'demo' | 'catalog' | string;
+  runtime_mode?: 'live' | 'demo' | 'catalog' | string;
+  mode?: 'live' | 'demo' | 'catalog' | string;
+  _meta?: StudioConnectToolsDiscoveryMeta;
+  meta?: StudioConnectToolsDiscoveryMeta;
 }
 export interface StudioObservedNodeMetadata {
   type: string;
@@ -194,6 +242,28 @@ export interface StudioBlobUploadResult {
 export interface StudioSimulateOptions {
   readonly triggerPayload?: Record<string, unknown>;
 }
+export type TriggerEndpointKind = 'webhook' | 'form' | 'chat' | 'email';
+export interface MintedTriggerEndpoint {
+  readonly kind: TriggerEndpointKind;
+  readonly token: string;
+  readonly ingressPath: string;
+  readonly subscriptionId?: string;
+  readonly provider?: string;
+  readonly requiresSecretRef?: boolean;
+  readonly signatureHeader?: string;
+}
+export interface StartFlowRunResult {
+  readonly runId?: string;
+  readonly workflowId?: string;
+  readonly status?: string;
+}
+export type FlowLifecycleStatus = 'active' | 'inactive' | 'paused';
+export interface HumanApprovalResult {
+  readonly ok: boolean;
+  readonly runId?: string;
+  readonly actionId: string;
+  readonly decision: 'approved' | 'declined';
+}
 export interface StudioDataSource {
   /** Standalone publication rejects drafts using unavailable optional steps. */
   readonly blocksUnavailableOptionalSteps?: boolean;
@@ -208,6 +278,18 @@ export interface StudioDataSource {
   saveDraft(flow: StudioFlow): Promise<StudioFlow>;
   saveDraftWithVersion?(flow: StudioFlow): Promise<{ flow: StudioFlow; versionId?: string }>;
   publishFlow(slug: string, versionId?: string): Promise<void>;
+  startRun?(slug: string, payload?: Record<string, unknown>): Promise<StartFlowRunResult>;
+  setFlowStatus?(slug: string, status: FlowLifecycleStatus): Promise<void>;
+  deleteFlow?(slug: string): Promise<void>;
+  mintTriggerEndpoint?(
+    slug: string,
+    kind: TriggerEndpointKind,
+    options?: { webhookSecretRef?: string },
+  ): Promise<MintedTriggerEndpoint>;
+  submitApproval?(
+    runId: string,
+    input: { actionId: string; decision: 'approved' | 'declined'; reason?: string },
+  ): Promise<HumanApprovalResult>;
   listVersions?(slug: string): Promise<StudioFlowVersion[]>;
   listTemplates?(): Promise<FlowTemplateDescriptor[]>;
   copiedFrom?(slug: string): string | undefined;

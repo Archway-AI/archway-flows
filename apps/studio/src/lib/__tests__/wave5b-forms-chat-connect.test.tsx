@@ -690,12 +690,12 @@ describe('Wave 5B authenticated proxy allowlist', () => {
       expect.objectContaining({ body: JSON.stringify({ runIds: ['one'] }) }));
   });
 
-  it('no longer proxies Agent Ops, bulk run, or backfill routes', async () => {
+  it('no longer proxies Agent Ops or backfill routes while allowing bulk run routes', async () => {
     expect(await status('GET', ['v1', 'agent-ops', 'summary'])).toBe(403);
     expect(await status('POST', ['v1', 'agent-ops', 'approvals', 'run_1', 'decide'])).toBe(403);
     expect(await status('GET', ['v1', 'agent-ops', 'approvals'])).toBe(403);
-    expect(await status('POST', ['v1', 'runs', 'bulk-retry'])).toBe(403);
-    expect(await status('POST', ['v1', 'runs', 'bulk-cancel'])).toBe(403);
+    expect(await status('POST', ['v1', 'runs', 'bulk-retry'])).toBe(200);
+    expect(await status('POST', ['v1', 'runs', 'bulk-cancel'])).toBe(200);
     expect(await status('POST', ['v1', 'flows', 'my-flow', 'backfill'])).toBe(403);
   });
 });

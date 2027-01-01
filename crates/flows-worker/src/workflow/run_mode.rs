@@ -37,6 +37,7 @@ fn node_config(kind: &NodeKind) -> &Config {
         | NodeKind::Subflow(config)
         | NodeKind::Code(config)
         | NodeKind::AgentLoop(config)
+        | NodeKind::Llm(config)
         | NodeKind::FileTransform(config)
         | NodeKind::RespondToWebhook(config)
         | NodeKind::StopAndError(config)

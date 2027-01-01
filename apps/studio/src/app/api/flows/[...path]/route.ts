@@ -18,12 +18,16 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   if (resource === 'flows') {
     if (segments.length === 2) return method === 'GET' || method === 'POST';
     if (segments.length === 3 && id === 'overlaps') return method === 'GET';
-    if (segments.length === 3 && id) return method === 'GET';
+    if (segments.length === 3 && id) return method === 'GET' || method === 'PATCH' || method === 'DELETE';
+    if (segments.length === 4 && id && sub === 'runs') return method === 'POST';
     if (segments.length === 4 && id && sub === 'analytics') return method === 'GET';
     if (segments.length === 4 && id && sub === 'audit') return method === 'POST';
     if (segments.length === 4 && id && sub === 'versions') return method === 'GET' || method === 'POST';
     if (segments.length === 4 && id && (sub === 'observed-schemas' || sub === 'recent-events')) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'publish' || sub === 'simulate' || sub === 'test-step' || sub === 'shadow-replay')) return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'webhook-token' || sub === 'form-token' || sub === 'chat-token' || sub === 'email-token')) return method === 'POST';
+    if (segments.length === 4 && id && sub === 'vendor-webhooks') return method === 'GET' || method === 'POST';
+    if (segments.length === 5 && id && sub === 'vendor-webhooks' && tail === 'reconcile') return method === 'POST';
     if (segments.length === 5 && id && sub === 'pin-data' && tail) return method === 'PUT' || method === 'DELETE';
     return false;
   }
@@ -35,11 +39,19 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
   }
   if (resource === 'runs') {
     if (segments.length === 2) return method === 'GET';
+    if (segments.length === 3 && (id === 'bulk-retry' || id === 'bulk-cancel')) return method === 'POST';
     if (segments.length === 3 && id) return method === 'GET';
     if (segments.length === 4 && id && (sub === 'steps' || sub === 'stream' || sub === 'bundle')) return method === 'GET';
-    if (segments.length === 4 && id && (sub === 'replay' || sub === 'cancel')) return method === 'POST';
+    if (segments.length === 4 && id && (sub === 'replay' || sub === 'cancel' || sub === 'human-input' || sub === 'human-input-token')) return method === 'POST';
     return false;
   }
+  if (resource === 'connectors' && segments.length === 2) return method === 'GET';
+  if (resource === 'recipes' && id === 'shopify') {
+    if (segments.length === 3) return method === 'GET' || method === 'POST';
+    if (segments.length === 5 && sub && tail === 'install') return method === 'POST';
+    return false;
+  }
+  if (resource === 'audit' && segments.length === 3 && id === 'export') return method === 'GET';
   if (resource === 'copilot' && segments.length === 3 && id === 'draft') return method === 'POST';
   if (resource === 'extensions' && segments.length === 2) return method === 'GET';
   if (resource === 'connect' && segments.length === 3 && id === 'tools') return method === 'GET';
@@ -53,7 +65,8 @@ function isAllowedUpstreamRoute(method: string, segments: readonly string[]): bo
     if (id === 'export') return method === 'GET';
     if (id === 'plan' || id === 'apply') return method === 'POST';
   }
-  if ((resource === 'quotas' || resource === 'usage') && segments.length === 2) return method === 'GET';
+  if (resource === 'quotas' && segments.length === 2) return method === 'GET' || method === 'PUT';
+  if (resource === 'usage' && segments.length === 2) return method === 'GET';
   return false;
 }
 
@@ -81,7 +94,7 @@ async function proxyRequest(
   });
   if (originFailure) return originFailure;
 
-  if (request.method === 'POST' || request.method === 'PUT') {
+  if (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH') {
     const ct = request.headers.get('content-type')?.trim().toLowerCase() ?? '';
     if (!ct.startsWith('application/json')) {
       return Response.json({ ok: false, error: 'unsupported_media_type' }, { status: 415 });
@@ -139,7 +152,7 @@ async function proxyRequest(
     return Response.json({ ok: false, error: 'unauthorized' }, { status: 401 });
   }
 
-  const cancel = request.method === 'POST' && path[1] === 'runs' && path[3] === 'cancel';
+  const cancel = request.method === 'POST' && path.length === 4 && path[1] === 'runs' && path[3] === 'cancel';
   const encodedPath = cancel ? 'v1/runs/bulk-cancel' : path.map(seg => encodeURIComponent(seg)).join('/');
   const basePath = upstreamOrigin.pathname.replace(/\/+$/, '');
   const target = new URL(`${upstreamOrigin.origin}${basePath}/${encodedPath}`);
@@ -214,4 +227,5 @@ async function proxyRequest(
 export const GET = proxyRequest;
 export const POST = proxyRequest;
 export const PUT = proxyRequest;
+export const PATCH = proxyRequest;
 export const DELETE = proxyRequest;

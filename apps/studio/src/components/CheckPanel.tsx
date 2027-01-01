@@ -10,6 +10,7 @@ import {
   type CheckFinding,
   type CheckReport,
 } from '../lib/check-findings';
+import type { PreActivationSummary } from '../lib/merchant-config-checklist';
 
 export function CheckButton({
   report,
@@ -70,6 +71,7 @@ function FindingItem({
   const label = extend ? 'Add step'
     : finding.code === 'NAME_STEP' && onAddStep ? 'Name it'
     : finding.code === 'ACCOUNT_REQUIRED' && onAddStep ? 'Connect'
+    : finding.code === 'MIGRATION_REVIEW_REQUIRED' ? 'Review step'
     : finding.code === 'MISSING_ACTION' ? 'Set action'
     : finding.code === 'MISSING_TARGET' ? 'Set target'
     : 'Show step';
@@ -180,8 +182,159 @@ function FindingSection({
   );
 }
 
+function PreActivationChecklist({
+  summary,
+  onShowStep,
+}: {
+  summary: PreActivationSummary;
+  onShowStep: (nodeId: string) => void;
+}) {
+  const provider = summary.providerState;
+  const providerTone =
+    provider.state === 'connected'
+      ? 'ok'
+      : provider.state === 'demo' || provider.state === 'configuration_required'
+        ? 'warn'
+        : 'idle';
+  return (
+    <section
+      className="studio-check-section studio-pre-activation"
+      aria-label="Pre-Activation Checklist"
+      data-pre-activation-checklist="true"
+    >
+      <h3>Pre-Activation Checklist</h3>
+      <div className="studio-pre-activation-card">
+        <div className="studio-pre-activation-row">
+          <span className="studio-pre-activation-label">Provider status</span>
+          <span
+            className={`studio-pre-activation-badge is-${providerTone}`}
+            data-provider-state={provider.state}
+            title={provider.reason}
+          >
+            {provider.label}
+          </span>
+        </div>
+        <p className="studio-pre-activation-note">{provider.reason}</p>
+        {summary.requiredAccounts.length > 0 && (
+          <div className="studio-pre-activation-row">
+            <span className="studio-pre-activation-label">Required accounts</span>
+            <span className="studio-pre-activation-value">{summary.requiredAccounts.join(', ')}</span>
+          </div>
+        )}
+        <div className="studio-pre-activation-metrics">
+          <div className="studio-pre-activation-metric" data-pre-activation-metric="external-writes">
+            <span className="studio-pre-activation-metric-count">{summary.externalWriteSteps.length}</span>
+            <span className="studio-pre-activation-metric-label">
+              {summary.externalWriteSteps.length === 1 ? 'External write' : 'External writes'}
+            </span>
+          </div>
+          <div className="studio-pre-activation-metric" data-pre-activation-metric="approval-gates">
+            <span className="studio-pre-activation-metric-count">{summary.approvalGates.length}</span>
+            <span className="studio-pre-activation-metric-label">
+              {summary.approvalGates.length === 1 ? 'Approval gate' : 'Approval gates'}
+            </span>
+          </div>
+          <div className="studio-pre-activation-metric" data-pre-activation-metric="placeholders">
+            <span className="studio-pre-activation-metric-count">{summary.placeholderDefaults.length}</span>
+            <span className="studio-pre-activation-metric-label">
+              {summary.placeholderDefaults.length === 1 ? 'Sample default' : 'Sample defaults'}
+            </span>
+          </div>
+        </div>
+        {summary.externalWriteSteps.length > 0 && (
+          <div className="studio-pre-activation-group">
+            <span className="studio-pre-activation-label">External write steps</span>
+            <ul className="studio-pre-activation-chips">
+              {summary.externalWriteSteps.map(step => {
+                const label = step.parentNodeLabel ? `${step.nodeLabel} in ${step.parentNodeLabel}` : step.nodeLabel;
+                return (
+                  <li key={`write:${step.ownerId}:${step.nodeId}`}>
+                    <button
+                      type="button"
+                      className="studio-inline-link"
+                      onClick={() => onShowStep(step.ownerId)}
+                    >
+                      {label}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+        {summary.approvalGates.length > 0 && (
+          <div className="studio-pre-activation-group">
+            <span className="studio-pre-activation-label">Approval gates</span>
+            <ul className="studio-pre-activation-chips">
+              {summary.approvalGates.map(step => {
+                const label = step.parentNodeLabel ? `${step.nodeLabel} in ${step.parentNodeLabel}` : step.nodeLabel;
+                return (
+                  <li key={`approval:${step.ownerId}:${step.nodeId}`}>
+                    <button
+                      type="button"
+                      className="studio-inline-link"
+                      onClick={() => onShowStep(step.ownerId)}
+                    >
+                      {label}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+        {summary.placeholderDefaults.length > 0 ? (
+          <div className="studio-pre-activation-placeholders" role="region" aria-label="Sample merchant defaults">
+            <div className="studio-pre-activation-warn-head">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <strong>Customize sample defaults before live activation</strong>
+            </div>
+            <ul className="studio-pre-activation-placeholder-list">
+              {summary.placeholderDefaults.map(item => {
+                const displayStep = item.parentNodeLabel
+                  ? `${item.nodeLabel} in ${item.parentNodeLabel}`
+                  : item.nodeLabel;
+                return (
+                  <li
+                    key={`${item.ownerId}:${item.nodeId}:${item.fieldPath}:${item.currentValue}`}
+                    className="studio-pre-activation-placeholder-item"
+                    data-placeholder-category={item.category}
+                    data-placeholder-node={item.nodeId}
+                  >
+                    <div className="studio-pre-activation-placeholder-body">
+                      <span className="studio-check-step">{displayStep}</span>
+                      <span className="studio-pre-activation-placeholder-detail">
+                        {item.fieldLabel}: <code>{item.currentValue}</code>
+                      </span>
+                      <p className="studio-check-suggestion">{item.suggestion}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="studio-button studio-pre-activation-configure"
+                      aria-label={`Configure step: ${displayStep}`}
+                      onClick={() => onShowStep(item.ownerId)}
+                    >
+                      Configure step
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : (
+          <p className="studio-pre-activation-clean">
+            <CheckCircle2 size={14} aria-hidden="true" />
+            <span>No sample placeholder defaults detected.</span>
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function CheckPanel({
   report,
+  preActivationSummary,
   stepName,
   onShowStep,
   onAddStep,
@@ -194,6 +347,7 @@ export function CheckPanel({
   onCheckAgain,
 }: {
   report: CheckReport;
+  preActivationSummary?: PreActivationSummary;
   stepName: (nodeId: string) => string | undefined;
   onShowStep: (nodeId: string) => void;
   onAddStep?: (nodeId: string, port: string) => void;
@@ -207,12 +361,14 @@ export function CheckPanel({
 }) {
   const focusId = focusFirstProblem && report.firstProblem ? `${report.firstProblem.id}#${focusToken}` : undefined;
   const plainFocus = focusId ? report.firstProblem!.id : undefined;
+  const hasPlaceholderDefaults = Boolean(preActivationSummary && preActivationSummary.placeholderDefaults.length > 0);
   const empty =
     report.state === 'ready' &&
     report.mustFix.length === 0 &&
     report.worthALook.length === 0 &&
     report.suggestions.length === 0 &&
-    report.sameStart.length === 0;
+    report.sameStart.length === 0 &&
+    !hasPlaceholderDefaults;
   return (
     <aside className="studio-inspector studio-panel studio-check-panel is-floating nokey" aria-label="Check" tabIndex={-1} hidden={hidden} onKeyDown={event => handlePanelEscape(event, onClose)}>
       <div className="studio-panel-header">
@@ -237,6 +393,9 @@ export function CheckPanel({
             <CheckCircle2 size={14} aria-hidden="true" />
             <span>No problems</span>
           </p>
+        )}
+        {preActivationSummary && (
+          <PreActivationChecklist summary={preActivationSummary} onShowStep={onShowStep} />
         )}
         <FindingSection
           title="Must fix"

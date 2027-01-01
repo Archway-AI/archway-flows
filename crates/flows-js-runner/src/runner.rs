@@ -3,13 +3,15 @@ use flows_sandbox::{
     HARD_MAX_INPUT_BYTES, HARD_MAX_MODULE_BYTES, SandboxError, SandboxLimits,
     js_protocol::{
         MAX_HEADER_BYTES, PHASE_EXECUTION_STARTED, PHASE_READY, PHASE_RESPONSE, PROTOCOL_MAGIC,
-        RunnerMode, RunnerRequestHeader, RunnerResponseMeta, max_compiled_bytes,
-        remaining_deadline, serialize_bounded, validate_js_sizes, validate_output,
+        RunnerMode, RunnerRequestHeader, RunnerResponseMeta, SandboxFailure, max_compiled_bytes,
+        remaining_deadline, sanitize_diagnostic, serialize_bounded, validate_js_sizes,
+        validate_output,
     },
 };
 use rquickjs::{
     Context, Ctx, Error as JsError, Function, Module, Object, Runtime, Value as JsValue,
     context::intrinsic,
+    function::This,
     loader::{ImportAttributes, Loader, Resolver},
     module::Declared,
     object::Filter,
@@ -30,6 +32,315 @@ const INTERRUPT_TIMED_OUT: u8 = 1;
 const INTERRUPT_OUT_OF_FUEL: u8 = 2;
 const MAX_OUTPUT_DEPTH: usize = 64;
 const MAX_OUTPUT_VALUES: usize = 100_000;
+
+/// Pure zero-I/O standard web primitives installed in every sandbox isolate:
+/// bounded `console` (max 64 lines / 16 KiB), `atob`, `btoa`, `TextEncoder`,
+/// `TextDecoder`, `URLSearchParams`, and `URL`.
+/// Heavier web classes are materialized lazily on first access so simple
+/// scripts pay minimal baseline heap overhead.
+const PRELUDE_JS: &str = r##"(function() {
+  const MAX_CONSOLE_LINES = 64;
+  const MAX_CONSOLE_BYTES = 16384;
+  let consoleLines = 0;
+  let consoleBytes = 0;
+  const sink = (...args) => {
+    if (consoleLines >= MAX_CONSOLE_LINES || consoleBytes >= MAX_CONSOLE_BYTES) return;
+    let line = "";
+    for (let i = 0; i < args.length; i++) {
+      if (i > 0) line += " ";
+      const a = args[i];
+      if (typeof a === "string") line += a;
+      else {
+        try { line += typeof a === "object" && a !== null ? JSON.stringify(a) : String(a); }
+        catch { line += "[unserializable]"; }
+      }
+      if (line.length > MAX_CONSOLE_BYTES - consoleBytes) {
+        line = line.slice(0, MAX_CONSOLE_BYTES - consoleBytes);
+        break;
+      }
+    }
+    consoleLines++;
+    consoleBytes += line.length;
+  };
+  Object.defineProperty(globalThis, "console", {
+    value: Object.freeze({ log: sink, info: sink, warn: sink, error: sink }),
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  function installWebHelpers() {
+    const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const B64_INV = new Int16Array(128).fill(-1);
+    for (let i = 0; i < B64.length; i++) B64_INV[B64.charCodeAt(i)] = i;
+
+    function btoa(input) {
+      const str = String(input);
+      let out = "";
+      for (let i = 0; i < str.length; i += 3) {
+        const a = str.charCodeAt(i);
+        const hasB = i + 1 < str.length;
+        const hasC = i + 2 < str.length;
+        const b = hasB ? str.charCodeAt(i + 1) : 0;
+        const c = hasC ? str.charCodeAt(i + 2) : 0;
+        if (a > 0xff || b > 0xff || c > 0xff) throw new Error("btoa: character out of Latin-1 range");
+        const n = (a << 16) | (b << 8) | c;
+        out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (hasB ? B64[(n >> 6) & 63] : "=") + (hasC ? B64[n & 63] : "=");
+      }
+      return out;
+    }
+
+    function atob(input) {
+      const cleaned = String(input).replace(/[\t\n\f\r ]+/g, "");
+      let len = cleaned.length;
+      if (len % 4 === 1) throw new Error("atob: invalid base64 length");
+      let pad = 0;
+      if (cleaned.endsWith("==")) { pad = 2; len -= 2; }
+      else if (cleaned.endsWith("=")) { pad = 1; len -= 1; }
+      if (pad > 0 && cleaned.length % 4 !== 0) throw new Error("atob: invalid padding");
+      let out = "", buf = 0, bits = 0;
+      for (let i = 0; i < len; i++) {
+        const code = cleaned.charCodeAt(i);
+        const val = code < 128 ? B64_INV[code] : -1;
+        if (val < 0) throw new Error("atob: invalid base64 character");
+        buf = (buf << 6) | val;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out += String.fromCharCode((buf >> bits) & 0xff); }
+      }
+      return out;
+    }
+
+    class TextEncoder {
+      get encoding() { return "utf-8"; }
+      encode(input = "") {
+        const str = String(input), bytes = [];
+        for (let i = 0; i < str.length; i++) {
+          let cp = str.charCodeAt(i);
+          if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00); i++; }
+            else cp = 0xfffd;
+          } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
+          if (cp < 0x80) bytes.push(cp);
+          else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+          else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+        return new Uint8Array(bytes);
+      }
+    }
+
+    class TextDecoder {
+      constructor(label = "utf-8") {
+        const norm = String(label).trim().toLowerCase();
+        if (norm !== "utf-8" && norm !== "utf8" && norm !== "unicode-1-1-utf-8") {
+          throw new RangeError("Unsupported encoding: " + label);
+        }
+        this._encoding = "utf-8";
+      }
+      get encoding() { return this._encoding; }
+      decode(input) {
+        if (input === undefined || input === null) return "";
+        let bytes;
+        if (input instanceof Uint8Array) bytes = input;
+        else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+        else throw new TypeError("TextDecoder.decode requires a BufferSource");
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const b0 = bytes[i++];
+          if (b0 < 0x80) out += String.fromCharCode(b0);
+          else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+            const b1 = bytes[i++];
+            if ((b1 & 0xc0) !== 0x80) { out += "\ufffd"; continue; }
+            const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+            out += cp >= 0x80 ? String.fromCharCode(cp) : "\ufffd";
+          } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+            const b1 = bytes[i++], b2 = bytes[i++];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) { out += "\ufffd"; continue; }
+            const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+            out += cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCharCode(cp) : "\ufffd";
+          } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+            const b1 = bytes[i++], b2 = bytes[i++], b3 = bytes[i++];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) { out += "\ufffd"; continue; }
+            const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            if (cp >= 0x10000 && cp <= 0x10ffff) {
+              const o = cp - 0x10000;
+              out += String.fromCharCode(0xd800 + (o >> 10), 0xdc00 + (o & 0x3ff));
+            } else out += "\ufffd";
+          } else out += "\ufffd";
+        }
+        return out;
+      }
+    }
+
+    const decForm = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+    const encForm = (s) => encodeURIComponent(String(s)).replace(/%20/g, "+").replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+
+    class URLSearchParams {
+      constructor(init = "", onChange = null) {
+        this._entries = [];
+        this._onChange = typeof onChange === "function" ? onChange : null;
+        if (typeof init === "string") {
+          const q = init.startsWith("?") ? init.slice(1) : init;
+          if (q.length > 0) {
+            for (const part of q.split("&")) {
+              if (!part) continue;
+              const eq = part.indexOf("=");
+              this._entries.push(eq === -1 ? [decForm(part), ""] : [decForm(part.slice(0, eq)), decForm(part.slice(eq + 1))]);
+            }
+          }
+        } else if (init instanceof URLSearchParams) {
+          for (const [k, v] of init._entries) this._entries.push([k, v]);
+        } else if (Array.isArray(init)) {
+          for (const pair of init) {
+            if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("URLSearchParams pair must have 2 elements");
+            this._entries.push([String(pair[0]), String(pair[1])]);
+          }
+        } else if (init && typeof init === "object") {
+          for (const k of Object.keys(init)) this._entries.push([String(k), String(init[k])]);
+        }
+      }
+      _notify() { if (this._onChange) this._onChange(); }
+      get size() { return this._entries.length; }
+      append(name, value) { this._entries.push([String(name), String(value)]); this._notify(); }
+      delete(name, value) {
+        const n = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : "";
+        this._entries = this._entries.filter(([k, val]) => !(k === n && (!hasVal || val === v)));
+        this._notify();
+      }
+      get(name) { const n = String(name); for (const [k, v] of this._entries) if (k === n) return v; return null; }
+      getAll(name) { const n = String(name); return this._entries.filter(([k]) => k === n).map(([, v]) => v); }
+      has(name, value) {
+        const n = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : "";
+        return this._entries.some(([k, val]) => k === n && (!hasVal || val === v));
+      }
+      set(name, value) {
+        const n = String(name), v = String(value);
+        let replaced = false;
+        const next = [];
+        for (const e of this._entries) {
+          if (e[0] === n) { if (!replaced) { next.push([n, v]); replaced = true; } }
+          else next.push(e);
+        }
+        if (!replaced) next.push([n, v]);
+        this._entries = next;
+        this._notify();
+      }
+      sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._notify(); }
+      keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+      values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
+      entries() { return this._entries.map(([k, v]) => [k, v])[Symbol.iterator](); }
+      [Symbol.iterator]() { return this.entries(); }
+      forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
+      toString() { return this._entries.map(([k, v]) => encForm(k) + "=" + encForm(v)).join("&"); }
+    }
+
+    const DEFAULT_PORTS = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443" };
+    function normPath(path) {
+      const out = [];
+      for (const seg of path.split("/")) {
+        if (seg === "..") { if (out.length > 1) out.pop(); }
+        else if (seg !== "." || out.length === 0) out.push(seg);
+      }
+      let res = out.join("/");
+      return res.startsWith("/") ? res : "/" + res;
+    }
+
+    class URL {
+      constructor(input, base) {
+        let raw = String(input).trim();
+        const absRe = /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/\/)?([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/;
+        let m = absRe.exec(raw);
+        if (!m) {
+          if (base === undefined) throw new TypeError("Invalid URL: " + raw);
+          const b = base instanceof URL ? base : new URL(base);
+          if (raw.startsWith("//")) raw = b.protocol + raw;
+          else if (raw.startsWith("/")) raw = b.protocol + "//" + b.host + raw;
+          else if (raw.startsWith("?")) raw = b.protocol + "//" + b.host + b.pathname + raw;
+          else if (raw.startsWith("#")) raw = b.protocol + "//" + b.host + b.pathname + b.search + raw;
+          else raw = b.protocol + "//" + b.host + normPath(b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1) + raw);
+          m = absRe.exec(raw);
+          if (!m) throw new TypeError("Invalid URL");
+        }
+        this.protocol = m[1].toLowerCase() + ":";
+        const hasSlashes = Boolean(m[2]);
+        const authority = m[3] || "";
+        this.username = ""; this.password = ""; this.hostname = ""; this.port = "";
+        if (hasSlashes) {
+          if (!authority) throw new TypeError("Invalid URL: missing host");
+          const at = authority.lastIndexOf("@");
+          const hp = at >= 0 ? authority.slice(at + 1) : authority;
+          if (at >= 0) {
+            const ui = authority.slice(0, at), c = ui.indexOf(":");
+            if (c >= 0) { this.username = ui.slice(0, c); this.password = ui.slice(c + 1); }
+            else this.username = ui;
+          }
+          if (hp.startsWith("[")) {
+            const end = hp.indexOf("]");
+            if (end < 0) throw new TypeError("Invalid URL: malformed IPv6 host");
+            this.hostname = hp.slice(0, end + 1).toLowerCase();
+            if (hp[end + 1] === ":") this.port = hp.slice(end + 2);
+          } else {
+            const c = hp.lastIndexOf(":");
+            if (c >= 0) { this.hostname = hp.slice(0, c).toLowerCase(); this.port = hp.slice(c + 1); }
+            else this.hostname = hp.toLowerCase();
+          }
+          if (!this.hostname) throw new TypeError("Invalid URL: empty hostname");
+          if (this.port && !/^\d+$/.test(this.port)) throw new TypeError("Invalid URL: invalid port");
+          if (DEFAULT_PORTS[this.protocol] === this.port) this.port = "";
+        }
+        this.pathname = hasSlashes ? (m[4] ? normPath(m[4]) : "/") : (m[4] || "");
+        this._search = m[5] && m[5] !== "?" ? m[5] : "";
+        this.hash = m[6] && m[6] !== "#" ? m[6] : "";
+        this._hasSlashes = hasSlashes;
+        this.searchParams = new URLSearchParams(this._search, () => {
+          const s = this.searchParams.toString();
+          this._search = s ? "?" + s : "";
+        });
+      }
+      get host() { return this.port ? this.hostname + ":" + this.port : this.hostname; }
+      get origin() { return DEFAULT_PORTS[this.protocol] ? this.protocol + "//" + this.host : "null"; }
+      get search() { return this._search; }
+      set search(val) {
+        const s = String(val);
+        this._search = s ? (s.startsWith("?") ? s : "?" + s) : "";
+        this.searchParams = new URLSearchParams(this._search, () => {
+          const str = this.searchParams.toString();
+          this._search = str ? "?" + str : "";
+        });
+      }
+      get href() {
+        const auth = this.username ? this.username + (this.password ? ":" + this.password : "") + "@" : "";
+        return this.protocol + (this._hasSlashes ? "//" + auth + this.host : "") + this.pathname + this._search + this.hash;
+      }
+      toString() { return this.href; }
+      toJSON() { return this.href; }
+    }
+
+    const exportsMap = { atob, btoa, TextEncoder, TextDecoder, URLSearchParams, URL };
+    for (const [k, v] of Object.entries(exportsMap)) {
+      Object.defineProperty(globalThis, k, { value: v, writable: true, enumerable: false, configurable: true });
+    }
+    return exportsMap;
+  }
+
+  let installed = null;
+  for (const name of ["atob", "btoa", "TextEncoder", "TextDecoder", "URLSearchParams", "URL"]) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (!installed) installed = installWebHelpers();
+        return installed[name];
+      },
+      set(v) {
+        Object.defineProperty(globalThis, name, { value: v, writable: true, enumerable: false, configurable: true });
+      },
+    });
+  }
+})();
+"##;
 
 struct DenyResolver;
 
@@ -67,14 +378,20 @@ enum ExecPhase {
     ExtractOutput,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum InternalExecErr {
-    Error(SandboxError),
+    Error(SandboxFailure),
     NullException,
 }
 
 impl From<SandboxError> for InternalExecErr {
     fn from(err: SandboxError) -> Self {
+        Self::Error(SandboxFailure::new(err))
+    }
+}
+
+impl From<SandboxFailure> for InternalExecErr {
+    fn from(err: SandboxFailure) -> Self {
         Self::Error(err)
     }
 }
@@ -95,14 +412,57 @@ fn is_engine_oom<'js>(caught: &JsValue<'js>, internal_error_proto: Option<&Objec
             .get_prototype()
             .as_ref()
             .is_some_and(|p| p.as_value() == proto.as_value())
-        && matches!(
-            obj.get::<_, String>("message").ok().as_deref(),
-            Some("out of memory" | "out of memory in regexp execution" | "string too long")
-        )
     {
-        return true;
+        match obj.get::<_, String>("message") {
+            Ok(msg)
+                if matches!(
+                    msg.as_str(),
+                    "out of memory" | "out of memory in regexp execution" | "string too long"
+                ) =>
+            {
+                return true;
+            }
+            Err(JsError::Allocation) => return true,
+            _ => {}
+        }
     }
     false
+}
+
+fn extract_js_exception_detail<'js>(
+    caught: &JsValue<'js>,
+    get_own_prop_desc: Option<&Function<'js>>,
+) -> Option<String> {
+    if let Some(s) = caught.as_string() {
+        return s.to_string().ok().and_then(|raw| sanitize_diagnostic(&raw));
+    }
+    let obj = caught.as_object()?;
+    let read_own_string = |target: Object<'js>, key: &str| -> Option<String> {
+        let get_desc = get_own_prop_desc?;
+        let desc_val: JsValue<'js> = get_desc.call((target, key)).ok()?;
+        let desc = desc_val.as_object()?;
+        if desc.contains_key("get").unwrap_or(true) || !desc.contains_key("value").unwrap_or(false)
+        {
+            return None;
+        }
+        desc.get::<_, JsValue<'js>>("value")
+            .ok()?
+            .as_string()?
+            .to_string()
+            .ok()
+    };
+    let name = read_own_string(obj.clone(), "name").or_else(|| {
+        obj.get_prototype()
+            .and_then(|proto| read_own_string(proto, "name"))
+    });
+    let message = read_own_string(obj.clone(), "message");
+    let raw = match (name, message) {
+        (Some(n), Some(m)) if !n.is_empty() && !m.is_empty() => format!("{n}: {m}"),
+        (_, Some(m)) if !m.is_empty() => m,
+        (Some(n), _) if !n.is_empty() => n,
+        _ => return None,
+    };
+    sanitize_diagnostic(&raw)
 }
 
 fn map_js_error<'js>(
@@ -110,16 +470,19 @@ fn map_js_error<'js>(
     err: JsError,
     phase: ExecPhase,
     internal_error_proto: Option<&Object<'js>>,
+    get_own_prop_desc: Option<&Function<'js>>,
     deadline: Instant,
     reason: &AtomicU8,
 ) -> InternalExecErr {
     if let Err(budget_err) = check_deadline(deadline, reason) {
-        return InternalExecErr::Error(budget_err);
+        return InternalExecErr::Error(SandboxFailure::new(budget_err));
     }
     match err {
-        JsError::Allocation => InternalExecErr::Error(SandboxError::MemoryLimitExceeded),
+        JsError::Allocation => {
+            InternalExecErr::Error(SandboxFailure::new(SandboxError::MemoryLimitExceeded))
+        }
         JsError::Resolving { .. } | JsError::Loading { .. } => {
-            InternalExecErr::Error(SandboxError::DisallowedImport)
+            InternalExecErr::Error(SandboxFailure::new(SandboxError::DisallowedImport))
         }
         JsError::Exception => {
             let caught = ctx.catch();
@@ -127,21 +490,25 @@ fn map_js_error<'js>(
                 return InternalExecErr::NullException;
             }
             if is_engine_oom(&caught, internal_error_proto) {
-                return InternalExecErr::Error(SandboxError::MemoryLimitExceeded);
+                return InternalExecErr::Error(SandboxFailure::new(
+                    SandboxError::MemoryLimitExceeded,
+                ));
             }
-            InternalExecErr::Error(match phase {
+            let detail = extract_js_exception_detail(&caught, get_own_prop_desc);
+            let code = match phase {
                 ExecPhase::CompileModule => SandboxError::CompilationFailed,
                 ExecPhase::ParseInput | ExecPhase::EvaluateModule | ExecPhase::CallEntry => {
                     SandboxError::Trap
                 }
                 ExecPhase::ExtractOutput => SandboxError::InvalidOutputJson,
-            })
+            };
+            InternalExecErr::Error(SandboxFailure::with_detail(code, detail))
         }
-        _ => InternalExecErr::Error(match phase {
+        _ => InternalExecErr::Error(SandboxFailure::new(match phase {
             ExecPhase::CompileModule => SandboxError::CompilationFailed,
             ExecPhase::ExtractOutput => SandboxError::InvalidOutputJson,
             _ => SandboxError::Trap,
-        }),
+        })),
     }
 }
 
@@ -149,6 +516,8 @@ struct ExtractState<'a, 'js> {
     ctx: &'a Ctx<'js>,
     object_proto: Object<'js>,
     array_proto: Object<'js>,
+    date_proto: Object<'js>,
+    date_to_iso_string: Function<'js>,
     get_own_prop_desc: Function<'js>,
     internal_error_proto: Option<Object<'js>>,
     limits: &'a SandboxLimits,
@@ -160,8 +529,6 @@ struct ExtractState<'a, 'js> {
 }
 
 impl<'a, 'js> ExtractState<'a, 'js> {
-    /// Accounts a strict lower bound on serialized UTF-8 JSON bytes without
-    /// counting object keys as extra JSON values.
     fn bump_bytes(&mut self, min_serialized_bytes: usize) -> Result<(), InternalExecErr> {
         check_deadline(self.deadline, self.reason)?;
         self.min_bytes = self.min_bytes.saturating_add(min_serialized_bytes);
@@ -194,6 +561,7 @@ impl<'a, 'js> ExtractState<'a, 'js> {
                         err,
                         ExecPhase::ExtractOutput,
                         self.internal_error_proto.as_ref(),
+                        Some(&self.get_own_prop_desc),
                         self.deadline,
                         self.reason,
                     )
@@ -204,7 +572,6 @@ impl<'a, 'js> ExtractState<'a, 'js> {
         if desc.get::<_, bool>("enumerable").ok() != Some(true) {
             return Err(SandboxError::InvalidOutputJson.into());
         }
-        // Reject getter/setter accessors without invoking them.
         if desc.contains_key("get").unwrap_or(true)
             || desc.contains_key("set").unwrap_or(true)
             || !desc.contains_key("value").unwrap_or(false)
@@ -217,6 +584,7 @@ impl<'a, 'js> ExtractState<'a, 'js> {
                 err,
                 ExecPhase::ExtractOutput,
                 self.internal_error_proto.as_ref(),
+                Some(&self.get_own_prop_desc),
                 self.deadline,
                 self.reason,
             )
@@ -285,7 +653,6 @@ impl<'a, 'js> ExtractState<'a, 'js> {
             {
                 return Err(SandboxError::InvalidOutputJson.into());
             }
-            // Reject any own symbol keys (enumerable or non-enumerable).
             if obj
                 .own_keys::<JsValue<'js>>(Filter::new().symbol())
                 .next()
@@ -297,8 +664,6 @@ impl<'a, 'js> ExtractState<'a, 'js> {
             if len > self.limits.max_output_bytes {
                 return Err(SandboxError::OutputTooLarge.into());
             }
-            // Enumerate ALL own string keys (including non-enumerable) to guarantee
-            // dense indices, no expando properties, and no hidden properties.
             let mut own_index_count = 0usize;
             for key_res in obj.own_keys::<String>(Filter::new().string()) {
                 check_deadline(self.deadline, self.reason)?;
@@ -308,6 +673,7 @@ impl<'a, 'js> ExtractState<'a, 'js> {
                         err,
                         ExecPhase::ExtractOutput,
                         self.internal_error_proto.as_ref(),
+                        Some(&self.get_own_prop_desc),
                         self.deadline,
                         self.reason,
                     )
@@ -350,12 +716,30 @@ impl<'a, 'js> ExtractState<'a, 'js> {
             {
                 return Err(SandboxError::InvalidOutputJson.into());
             }
+            if obj
+                .get_prototype()
+                .as_ref()
+                .is_some_and(|p| p.as_value() == self.date_proto.as_value())
+            {
+                if obj
+                    .own_keys::<JsValue<'js>>(Filter::new().string().symbol())
+                    .next()
+                    .is_some()
+                {
+                    return Err(SandboxError::InvalidOutputJson.into());
+                }
+                let iso: String = self
+                    .date_to_iso_string
+                    .call((This(obj),))
+                    .map_err(|_| SandboxError::InvalidOutputJson)?;
+                self.bump_node(iso.len().saturating_add(2))?;
+                return Ok(Value::String(iso));
+            }
             match obj.get_prototype() {
                 None => {}
                 Some(proto) if proto.as_value() == self.object_proto.as_value() => {}
                 Some(_) => return Err(SandboxError::InvalidOutputJson.into()),
             }
-            // Reject any own symbol keys (enumerable or non-enumerable).
             if obj
                 .own_keys::<JsValue<'js>>(Filter::new().symbol())
                 .next()
@@ -376,6 +760,7 @@ impl<'a, 'js> ExtractState<'a, 'js> {
                             err,
                             ExecPhase::ExtractOutput,
                             self.internal_error_proto.as_ref(),
+                            Some(&self.get_own_prop_desc),
                             self.deadline,
                             self.reason,
                         )
@@ -384,6 +769,9 @@ impl<'a, 'js> ExtractState<'a, 'js> {
                         return Err(SandboxError::UnsafeOutputKey.into());
                     }
                     let child = self.read_enumerable_data_property(&obj, &key)?;
+                    if child.is_undefined() {
+                        continue;
+                    }
                     let overhead = key.len().saturating_add(if first { 3 } else { 4 });
                     first = false;
                     self.bump_bytes(overhead)?;
@@ -426,6 +814,12 @@ impl PrewarmedJsEngine {
             )>()
             .build(&runtime)
             .map_err(|_| SandboxError::MemoryLimitExceeded)?;
+        context.with(|ctx| -> Result<(), SandboxError> {
+            ctx.eval::<(), _>(PRELUDE_JS)
+                .map_err(|_| SandboxError::Trap)?;
+            Ok(())
+        })?;
+        runtime.run_gc();
         Ok(Self { runtime, context })
     }
 }
@@ -436,14 +830,14 @@ fn execute_compiled(
     input_json: &str,
     limits: &SandboxLimits,
     deadline: Instant,
-) -> Result<(Vec<u8>, usize, u64), SandboxError> {
+) -> Result<(Vec<u8>, usize, u64), SandboxFailure> {
     let reason = Arc::new(AtomicU8::new(INTERRUPT_NONE));
     check_deadline(deadline, &reason)?;
 
     let PrewarmedJsEngine { runtime, context } = engine;
     let baseline_bytes = usize::try_from(runtime.memory_usage().malloc_size).unwrap_or(usize::MAX);
     if baseline_bytes > limits.max_memory_bytes {
-        return Err(SandboxError::MemoryLimitExceeded);
+        return Err(SandboxError::MemoryLimitExceeded.into());
     }
     runtime.set_memory_limit(limits.max_memory_bytes);
 
@@ -478,6 +872,11 @@ fn execute_compiled(
         let array_proto: Object<'_> = array_ctor
             .get("prototype")
             .map_err(|_| SandboxError::Trap)?;
+        let date_ctor: Object<'_> = globals.get("Date").map_err(|_| SandboxError::Trap)?;
+        let date_proto: Object<'_> = date_ctor.get("prototype").map_err(|_| SandboxError::Trap)?;
+        let date_to_iso_string: Function<'_> = date_proto
+            .get("toISOString")
+            .map_err(|_| SandboxError::Trap)?;
         let internal_error_proto: Option<Object<'_>> = globals
             .get::<_, Object<'_>>("InternalError")
             .ok()
@@ -492,6 +891,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::ParseInput,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -504,6 +904,7 @@ fn execute_compiled(
                     err,
                     ExecPhase::CompileModule,
                     internal_error_proto.as_ref(),
+                    Some(&get_own_prop_desc),
                     deadline,
                     &reason,
                 )
@@ -514,6 +915,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::EvaluateModule,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -524,6 +926,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::EvaluateModule,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -535,6 +938,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::EvaluateModule,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -545,6 +949,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::EvaluateModule,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -557,6 +962,7 @@ fn execute_compiled(
                 err,
                 ExecPhase::CallEntry,
                 internal_error_proto.as_ref(),
+                Some(&get_own_prop_desc),
                 deadline,
                 &reason,
             )
@@ -567,6 +973,8 @@ fn execute_compiled(
             ctx: &ctx,
             object_proto,
             array_proto,
+            date_proto,
+            date_to_iso_string,
             get_own_prop_desc,
             internal_error_proto,
             limits,
@@ -588,9 +996,9 @@ fn execute_compiled(
         Err(InternalExecErr::NullException) => {
             let usage = runtime.memory_usage();
             if usage.malloc_size as usize >= limits.max_memory_bytes.saturating_sub(64 * 1024) {
-                return Err(SandboxError::MemoryLimitExceeded);
+                return Err(SandboxError::MemoryLimitExceeded.into());
             }
-            return Err(SandboxError::Trap);
+            return Err(SandboxError::Trap.into());
         }
     };
     validate_output(&value)?;
@@ -608,8 +1016,12 @@ fn execute_compiled(
     Ok((bytes, output_bytes, fuel_consumed))
 }
 
-fn write_err(stdout: &mut impl Write, error: SandboxError) -> io::Result<()> {
-    let meta = serde_json::to_vec(&RunnerResponseMeta::Err { error }).map_err(io::Error::other)?;
+fn write_err(stdout: &mut impl Write, failure: SandboxFailure) -> io::Result<()> {
+    let meta = serde_json::to_vec(&RunnerResponseMeta::Err {
+        error: failure.error,
+        detail: failure.detail,
+    })
+    .map_err(io::Error::other)?;
     let mut frame = Vec::with_capacity(5 + meta.len());
     frame.push(PHASE_RESPONSE);
     frame.extend_from_slice(&(meta.len() as u32).to_be_bytes());
@@ -675,7 +1087,7 @@ pub fn run_js_runner_stdio() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if header.limits.validate().is_err() {
-        let _ = write_err(&mut stdout, SandboxError::InvalidLimits);
+        let _ = write_err(&mut stdout, SandboxError::InvalidLimits.into());
         return ExitCode::SUCCESS;
     }
     let max_code = match header.mode {
@@ -683,11 +1095,11 @@ pub fn run_js_runner_stdio() -> ExitCode {
         RunnerMode::RunCompiled => max_compiled_bytes(header.limits.max_module_bytes),
     };
     if header.code_len > max_code {
-        let _ = write_err(&mut stdout, SandboxError::ModuleTooLarge);
+        let _ = write_err(&mut stdout, SandboxError::ModuleTooLarge.into());
         return ExitCode::SUCCESS;
     }
     if header.input_len > header.limits.max_input_bytes.min(HARD_MAX_INPUT_BYTES) {
-        let _ = write_err(&mut stdout, SandboxError::InputTooLarge);
+        let _ = write_err(&mut stdout, SandboxError::InputTooLarge.into());
         return ExitCode::SUCCESS;
     }
 
@@ -702,11 +1114,11 @@ pub fn run_js_runner_stdio() -> ExitCode {
 
     let deadline = remaining_deadline(header.remaining_ms);
     let Ok(code_str) = String::from_utf8(code_buf) else {
-        let _ = write_err(&mut stdout, SandboxError::CompilationFailed);
+        let _ = write_err(&mut stdout, SandboxError::CompilationFailed.into());
         return ExitCode::SUCCESS;
     };
     let Ok(input_str) = String::from_utf8(input_buf) else {
-        let _ = write_err(&mut stdout, SandboxError::InputTooLarge);
+        let _ = write_err(&mut stdout, SandboxError::InputTooLarge.into());
         return ExitCode::SUCCESS;
     };
 
@@ -718,11 +1130,11 @@ pub fn run_js_runner_stdio() -> ExitCode {
                     compiled.len(),
                     header.limits.max_module_bytes,
                 ) {
-                    let _ = write_err(&mut stdout, error);
+                    let _ = write_err(&mut stdout, error.into());
                     return ExitCode::SUCCESS;
                 }
                 if Instant::now() >= deadline {
-                    let _ = write_err(&mut stdout, SandboxError::TimedOut);
+                    let _ = write_err(&mut stdout, SandboxError::TimedOut.into());
                     return ExitCode::SUCCESS;
                 }
                 let clone_for_cache = compiled.clone();
@@ -759,7 +1171,7 @@ pub fn run_js_runner_stdio() -> ExitCode {
                     deadline,
                 )
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         },
     };
     match exec_result {

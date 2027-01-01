@@ -9,9 +9,11 @@ import { canonicalizeJson } from '@archwayai/flows-config';
 import { DataTable, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Disclosure, SidePanel } from '@archwayai/ui/ui';
 import { describeFlowStep } from './FlowNodeCard';
 import { whenText, stepName } from '../lib/run-words';
+import { isPausedFlowStatus } from '../lib/automations';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import { diffStudioFlowVersions } from '../lib/version-diff';
+import { findManualReviewItems, findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { mutateServerThenReload } from '../lib/test-path';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
@@ -141,11 +143,29 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
     }
   }
 
-  async function rollback({ id, version }: StudioFlowVersion, confirm: HTMLButtonElement) {
+  async function rollback({ id, version, definition }: StudioFlowVersion, confirm: HTMLButtonElement) {
     if (!editable || !canPublish || busy) return;
     setNotice('');
     setError('');
     if (hasUnappliedDrafts) { setError('Apply or discard pending JSON/inspector edits before rolling back.'); return; }
+    const placeholders = findMigrationPlaceholderNodes(definition);
+    if (placeholders.length > 0) {
+      setError(
+        placeholders.length === 1
+          ? `Cannot publish version ${version}: replace or remove the unresolved migration placeholder "${placeholders[0]!.title}" first.`
+          : `Cannot publish version ${version}: replace or remove ${placeholders.length} unresolved migration placeholders first.`,
+      );
+      return;
+    }
+    const manualReviews = findManualReviewItems(definition);
+    if (manualReviews.length > 0) {
+      setError(
+        manualReviews.length === 1
+          ? `Cannot publish version ${version}: inspect and mark "${manualReviews[0]!.title}" as reviewed first.`
+          : `Cannot publish version ${version}: inspect and mark ${manualReviews.length} migration items as reviewed first.`,
+      );
+      return;
+    }
     const request = { startRev: getFlowRevision?.(), generation: generation.current };
     await withVersionLock(async () => {
       try {
@@ -290,7 +310,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         { id: 'state', label: 'State', phone: 'state', cell: version =>
           version.id !== draft && !version.published ? 'Earlier' :
           <Badge className="font-normal" tone={version.published ? 'ok' : 'idle'}>
-            {version.id === draft ? 'Draft' : status === 'inactive' ? 'Paused' : 'Live'}
+            {version.id === draft ? 'Draft' : isPausedFlowStatus(status) ? 'Paused' : 'Live'}
           </Badge> },
       ]}
       rowActions={version => version.id === draft ? null : <div className="flex flex-wrap justify-end gap-2 whitespace-nowrap">
@@ -340,7 +360,7 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         <DialogHeader>
           <DialogTitle>Go back to version {target.version}?</DialogTitle>
           <DialogDescription>This publishes version {target.version} for new runs. Runs already under way keep the version they started on.{' '}
-            {status === 'inactive' ? 'This also turns the automation on. ' : status !== 'active' ? 'Publishing turns the automation on. ' : ''}
+            {isPausedFlowStatus(status) ? 'This also turns the automation on. ' : status !== 'active' ? 'Publishing turns the automation on. ' : ''}
             This replaces the draft on screen. Unsaved changes will be lost.</DialogDescription>
         </DialogHeader>
         {hasUnappliedDrafts && <p role="alert">Apply or discard pending edits first.</p>}

@@ -97,7 +97,7 @@ const PINNED_ORIGINS: Record<Exclude<LlmGatewayProvider, 'gateway'>, string> = {
   openrouter: 'https://openrouter.ai',
 };
 
-const ANTHROPIC_API_VERSION = '2026-10-21';
+const ANTHROPIC_API_VERSION = '2023-06-01';
 const API_KEY_RE = /^[\x21-\x7e]{8,512}$/;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const GEMINI_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -752,7 +752,7 @@ const NODE_SHAPES: Readonly<Record<string, string>> = {
   transform: '{output:{field:value}} port out',
   split_out: '{input,path} port out',
   aggregate: '{items,op:"count"|"sum",field?} port out',
-  sort: '{items,by,order:"asc"|"desc"} port out',
+  sort: '{items,field,direction:"asc"|"desc"} port out',
   limit: '{items,limit} port out',
   dedupe: '{items,field} port out',
   compare_datasets: '{a,b,keyField} port out',
@@ -762,6 +762,7 @@ const NODE_SHAPES: Readonly<Record<string, string>> = {
   stop_and_error: '{message} fails the run, so use it only on a branch for bad data; no ports',
   respond_to_webhook: '{status,body} port out',
   code: '{language:"javascript",sideEffects:"none",code,input} port out',
+  llm: '{provider,model,instructions,system?,input?,outputSchema?,maxTokens?,temperature?,sideEffects:"none"} single-shot LLM call without tools; port out',
 };
 
 const COPILOT_NODE_TYPES = [...COPILOT_CATALOG_NODE_TYPES, 'approval', ...COPILOT_PURE_NODE_TYPES];
@@ -935,6 +936,8 @@ function isGatewayProvider(value: string): value is LlmGatewayProvider {
   return PROVIDER_NAMES.has(value);
 }
 
+const REQUIRED_ENV_SETTINGS: ReadonlySet<string> = new Set(['PROVIDER', 'MODEL', 'API_KEY']);
+
 export function resolveLlmGatewayConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): LlmGatewayConfig | null {
@@ -945,7 +948,12 @@ export function resolveLlmGatewayConfigFromEnv(
   if ([...settings.values()].every(value => value === '')) return null;
   for (const [setting, value] of settings) {
     if (!ENV_SETTINGS.has(setting)) throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is not a recognized setting`);
-    if (value === '') throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is set but blank`);
+    if (value === '') {
+      if (REQUIRED_ENV_SETTINGS.has(setting)) {
+        throw new LlmGatewayConfigError(`${ENV_PREFIX}${setting} is set but blank`);
+      }
+      settings.delete(setting);
+    }
   }
   const required = (setting: string): string => {
     const value = settings.get(setting);

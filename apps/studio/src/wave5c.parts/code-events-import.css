@@ -120,6 +120,41 @@
 .w5c-import-developers { display: grid; gap: 0.5rem; font-size: 0.8125rem; }
 .w5c-import-developers > summary { color: var(--ds-muted); cursor: pointer; }
 
+.w5c-migration-card {
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--ds-line);
+  border-inline-start-width: 3px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-subtle);
+}
+.w5c-migration-card.is-ready { border-inline-start-color: var(--ds-success); }
+.w5c-migration-card.is-needs_review { border-inline-start-color: var(--ds-warning); }
+.w5c-migration-card.is-blocked { border-inline-start-color: var(--ds-danger); }
+.w5c-migration-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.w5c-migration-summary {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--ds-foreground);
+}
+.w5c-migration-dryrun {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--ds-muted);
+}
+.w5c-migration-map { display: grid; gap: 0.5rem; }
+.w5c-migration-arrow { width: 1.5rem; color: var(--ds-muted); text-align: center; }
+.w5c-migration-note { margin: 0.25rem 0 0; font-size: 0.75rem; }
+
 .studio-modal-footer .studio-button:disabled {
   opacity: 0.45;
   cursor: not-allowed;

@@ -334,6 +334,14 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                         "Queries and entity refreshes must be read-only.",
                     );
                 }
+                Some("llm") if node.get("sideEffects").is_some_and(|value| value != "none") => {
+                    report.error(
+                        "INVALID_SIDE_EFFECTS",
+                        &format!("{base}.sideEffects"),
+                        id,
+                        "LLM nodes are pure generation and must declare sideEffects none if provided.",
+                    );
+                }
                 Some("branch") => {
                     check_condition(&node["condition"], &format!("{base}.condition"), id, report)
                 }
@@ -726,6 +734,13 @@ fn check_agent_loop(
             "Expected 1 to 32 unique Connect tool names.",
         );
     }
+    let llm_max_tokens = (!options.allow_legacy_wave4)
+        .then(|| {
+            node.get("llm")
+                .and_then(Value::as_object)
+                .and_then(|llm| llm.get("maxTokens"))
+        })
+        .flatten();
     for (field, range, message) in [
         (
             "maxTurns",
@@ -743,6 +758,20 @@ fn check_agent_loop(
             "Expected an integer timeout from 1000 to 300000 milliseconds.",
         ),
     ] {
+        if field == "maxTokens"
+            && node.get(field).is_none()
+            && let Some(llm_tokens) = llm_max_tokens
+        {
+            if !safe_integer_value(llm_tokens).is_some_and(|bound| {
+                (*AGENT_LOOP_TOKENS.start()..=wave4::LLM_MAX_TOKENS).contains(&bound)
+            }) {
+                reject(
+                    "llm.maxTokens",
+                    "Expected an integer token budget from 512 to 128000.",
+                );
+            }
+            continue;
+        }
         if !node
             .get(field)
             .and_then(safe_integer_value)
@@ -2605,6 +2634,8 @@ fn check_trigger_config(
                             | "resend"
                             | "postmark"
                             | "twilio"
+                            | "loop_returns"
+                            | "recharge"
                             | "standard_webhooks"
                     )
                 )
@@ -4846,5 +4877,64 @@ mod tests {
                 .iter()
                 .any(|e| e.code == "FORBIDDEN_SECRET_PROFILE")
         );
+    }
+
+    #[test]
+    fn webhook_trigger_accepts_loop_returns_and_recharge_providers() {
+        for (provider, event_type) in [
+            ("loop_returns", "return.created"),
+            ("recharge", "charge/failed"),
+        ] {
+            let flow = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "webhook-provider-check",
+                "title": "Webhook Provider Check",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {
+                    "id": "start",
+                    "type": "webhook",
+                    "provider": provider,
+                    "eventTypes": [event_type]
+                },
+                "nodes": [{"id": "done", "type": "noop"}],
+                "edges": [{"from": "start", "port": "out", "to": "done"}]
+            });
+            let report = validate_flow_value(&flow);
+            assert!(
+                report.valid,
+                "{provider} should validate cleanly: {report:?}"
+            );
+            assert!(report.errors.is_empty(), "{provider}: {report:?}");
+        }
+
+        for bogus in [
+            json!("bogus_provider"),
+            json!("loop-returns"),
+            json!(123),
+            json!(null),
+        ] {
+            let flow = json!({
+                "schema": "archway.flows.definition.v1",
+                "slug": "webhook-bogus-provider",
+                "title": "Webhook Bogus Provider",
+                "tenant": {"connectProfileSlug": "primary"},
+                "trigger": {
+                    "id": "start",
+                    "type": "webhook",
+                    "provider": bogus
+                },
+                "nodes": [{"id": "done", "type": "noop"}],
+                "edges": [{"from": "start", "port": "out", "to": "done"}]
+            });
+            let report = validate_flow_value(&flow);
+            assert!(!report.valid, "bogus provider {bogus} should be rejected");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INVALID_WEBHOOK_TRIGGER" && e.path == "trigger.provider"),
+                "expected INVALID_WEBHOOK_TRIGGER at trigger.provider for {bogus}: {report:?}"
+            );
+        }
     }
 }

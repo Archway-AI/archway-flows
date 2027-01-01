@@ -13,10 +13,12 @@ import {
   type ExtensionPicker,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
-import { ChevronDown, MoreHorizontal, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
+import { ChevronDown, Link2, MoreHorizontal, Play, Redo2, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectedAccount } from '../lib/wave5c-api';
-import { useStudioOperations } from '../lib/studio-session';
+import { useStudioApiEnabled, useStudioOperations } from '../lib/studio-session';
+import { FlowsApiError } from '../lib/api-client';
+import { buildPickerQueryFlow, extractPickerOptions } from '../lib/picker-options';
 import { pruneStaleCredentialMappings } from '../lib/import-flow';
 import { ensureBrowserBuffer } from '../lib/browser-shims/ensure-buffer';
 import {
@@ -98,7 +100,9 @@ import type {
   StudioStickyNote,
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
-import { DEFAULT_STUDIO_MANIFESTS } from '../lib/capabilities';
+import { DEFAULT_STUDIO_MANIFESTS, normalizeConnectDiscovery, type LiveConnectDiscoveryInfo } from '../lib/capabilities';
+import { buildPreActivationSummary } from '../lib/merchant-config-checklist';
+import { findManualReviewItems, findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { prepareAuditDraft } from '../lib/audit-draft';
 import { createBackGuard, type BackGuard } from '../lib/back-guard';
 import { friendlyStepText } from '../lib/friendly-text';
@@ -142,6 +146,7 @@ import {
   type LeaveGuardState,
 } from '../lib/workspace-guards';
 import { runState } from '../lib/run-words';
+import { isPausedFlowStatus } from '../lib/automations';
 import { focusFirstMenuItem, handleMenuKeyDown, handlePanelEscape } from '../lib/menu-keys';
 import {
   buildEditorActions,
@@ -173,8 +178,10 @@ import { LeaveDialog } from './LeaveDialog';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
 import { NodeInspector, type InspectorTab } from './NodeInspector';
 import { NodePalette } from './NodePalette';
+import { PastRunsComparisonPanel, stepTitlesFromFlow } from './PastRunsComparisonPanel';
 import { RunInspector } from './RunInspector';
 import { TestDataMenu, TestResultsPanel } from './TestResultsPanel';
+import { ShareEndpointDialog, isShareableTriggerType } from './TriggerEndpointShare';
 import { TriggerTesterModal } from './TriggerTesterModal';
 
 ensureBrowserBuffer();
@@ -192,6 +199,8 @@ export interface StudioQueryState {
 export interface FlowsStudioWorkspaceProps {
   initialFlow: StudioFlow;
   dataSource: StudioDataSource;
+  apiEnabled?: boolean;
+  apiPublicUrl?: string;
   initialQuery?: StudioQueryState;
   onQueryChange?: (query: Partial<StudioQueryState>) => void;
   onNavigateToFlow?: (slug: string) => void;
@@ -212,7 +221,7 @@ const TRIGGER_SPECIFIC_KEYS = [
   'eventName', 'cron', 'intervalSec', 'timezone', 'source', 'itemsPath', 'cursorPath',
   'dedupeKeyPath', 'maxItemsPerPoll', 'authMode', 'title', 'submitLabel', 'fields', 'inputSchema',
   'sessionKeyPath', 'welcomeMessage', 'maxMessageBytes', 'toolName', 'webhookSecretRef', 'filter',
-  'provider', 'eventTypes',
+  'provider', 'eventTypes', 'manualReviewRequired', 'manualReviewReasons', 'manualReviewReason',
 ] as const;
 
 export function applyTriggerUpdate(flow: StudioFlow, nextTrigger: StudioNode): StudioFlow {
@@ -396,6 +405,8 @@ export function EditorActionButtons({ actions, onDiscard, publishDisabled, needs
 export function FlowsStudioWorkspace({
   initialFlow,
   dataSource,
+  apiEnabled,
+  apiPublicUrl,
   initialQuery,
   onQueryChange,
   onNavigateToFlow,
@@ -403,7 +414,11 @@ export function FlowsStudioWorkspace({
   connectConsoleUrl,
   connectTools,
 }: FlowsStudioWorkspaceProps) {
+  const sessionApiEnabled = useStudioApiEnabled(Boolean(dataSource.listConnectTools));
+  const liveApiEnabled = apiEnabled ?? sessionApiEnabled;
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
+  const [liveConnectDemoMode, setLiveConnectDemoMode] = useState(false);
+  const [liveConnectDiscovery, setLiveConnectDiscovery] = useState<LiveConnectDiscoveryInfo | null>(null);
   const [discovery, setDiscovery] = useState<'unknown' | 'partial' | 'complete'>('unknown');
   const liveConnectAvailable = discovery !== 'unknown';
   const partialDiscovery = discovery === 'partial';
@@ -469,6 +484,11 @@ export function FlowsStudioWorkspace({
   }, []);
   const [triggerTesterOpen, setTriggerTesterOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [comparePastRunsOpen, setComparePastRunsOpen] = useState(false);
+  const [selectedPastRunStepId, setSelectedPastRunStepId] = useState<string | null>(null);
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [confirmPauseFlow, setConfirmPauseFlow] = useState(false);
+  const [confirmDeleteFlow, setConfirmDeleteFlow] = useState(false);
   const [baselineFlow, setBaselineFlow] = useState<StudioFlow>(initialFlow);
   const pinIdentityLedgerRef = useRef<PinIdentityLedger>(
     derivePersistedPinState(initialFlow, undefined, dataSource.getLoadedVersionPinData?.(initialFlow.slug)).ledger,
@@ -667,6 +687,8 @@ export function FlowsStudioWorkspace({
     const forceRefresh = manualRefreshRequestedRef.current;
     manualRefreshRequestedRef.current = false;
     setLiveConnectTools([]);
+    setLiveConnectDemoMode(false);
+    setLiveConnectDiscovery(null);
     setDiscovery('unknown');
     if (!dataSource.listConnectTools || !profile) {
       return;
@@ -675,15 +697,21 @@ export function FlowsStudioWorkspace({
       .listConnectTools(profile, forceRefresh ? { refresh: true } : undefined)
       .then(result => {
         if (active) {
+          const normalized = normalizeConnectDiscovery(result);
           const partial = result.truncated || result.skippedCount > 0;
+          const demo = normalized.status === 'demo';
           setDiscovery(result.liveAvailable ? (partial ? 'partial' : 'complete') : 'unknown');
           setLiveConnectTools(result.liveAvailable ? result.tools : []);
+          setLiveConnectDemoMode(Boolean(result.liveAvailable && demo));
+          setLiveConnectDiscovery(normalized);
         }
       })
       .catch(() => {
         if (active) {
           setDiscovery('unknown');
           setLiveConnectTools([]);
+          setLiveConnectDemoMode(false);
+          setLiveConnectDiscovery({ status: 'failed', tools: [] });
         }
       });
     return () => {
@@ -782,6 +810,11 @@ export function FlowsStudioWorkspace({
   const cancelAccountRefreshRef = useRef<(() => void) | undefined>(undefined);
   const refreshConnectedAccounts = useCallback(() => {
     cancelAccountRefreshRef.current?.();
+    if (!liveApiEnabled) {
+      setConnectedAccounts(null);
+      setConnectedAccountsUnavailable(false);
+      return () => {};
+    }
     let active = true;
     cancelAccountRefreshRef.current = () => { active = false; };
     operations.fetchConnectedAccounts()
@@ -798,19 +831,20 @@ export function FlowsStudioWorkspace({
     return () => {
       active = false;
     };
-  }, [operations]);
+  }, [liveApiEnabled, operations]);
   useEffect(() => {
     if (importModalOpen) return;
     return refreshConnectedAccounts();
   }, [importModalOpen, refreshConnectedAccounts]);
   useEffect(() => {
+    if (!liveApiEnabled) return;
     const onFocus = () => refreshConnectedAccounts();
     window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('focus', onFocus);
       cancelAccountRefreshRef.current?.();
     };
-  }, [refreshConnectedAccounts]);
+  }, [liveApiEnabled, refreshConnectedAccounts]);
 
   const validationResult = useMemo(() => {
     try {
@@ -1546,6 +1580,24 @@ export function FlowsStudioWorkspace({
       setErrorMessage(JSON_BLOCK_MESSAGE);
       return;
     }
+    const unresolvedPlaceholders = findMigrationPlaceholderNodes(latestFlowRef.current);
+    if (unresolvedPlaceholders.length > 0) {
+      setErrorMessage(
+        unresolvedPlaceholders.length === 1
+          ? `Replace or remove the unresolved migration placeholder "${unresolvedPlaceholders[0]!.title}" before publishing.`
+          : `Replace or remove ${unresolvedPlaceholders.length} unresolved migration placeholders before publishing.`,
+      );
+      return;
+    }
+    const unresolvedManualReviews = findManualReviewItems(latestFlowRef.current);
+    if (unresolvedManualReviews.length > 0) {
+      setErrorMessage(
+        unresolvedManualReviews.length === 1
+          ? `Inspect and mark "${unresolvedManualReviews[0]!.title}" as reviewed before publishing.`
+          : `Inspect and mark ${unresolvedManualReviews.length} migration items as reviewed before publishing.`,
+      );
+      return;
+    }
     const lockToken = acquireMutationLock('publish');
     if (!lockToken) return;
     const initiatingSlug = latestFlowRef.current.slug;
@@ -1956,11 +2008,12 @@ export function FlowsStudioWorkspace({
       const publishedVersion =
         summary.activeVersionNum ?? versions.find(item => item.published)?.version;
       const loaded = loadedVersion(versions, baselineFlow, dataSource.getLoadedVersionId?.(flow.slug) ?? undefined);
+      const isPaused = isPausedFlowStatus(summary.status);
       const live = summary.status === 'active'
         ? (publishedVersion === undefined ? 'Live version unknown' : `Version ${publishedVersion} is live`)
-        : summary.status === 'inactive' ? 'Paused' : '';
+        : isPaused ? 'Paused' : '';
       const versionLabel = loaded?.published
-        ? (summary.status === 'inactive' ? `Version ${loaded.version} is paused` : live)
+        ? (isPaused ? `Version ${loaded.version} is paused` : live)
         : [loaded ? `Draft of version ${loaded.version}` : 'Draft', live].filter(Boolean).join(' · ');
       setFlowMeta({
         status: summary.status,
@@ -2116,6 +2169,18 @@ export function FlowsStudioWorkspace({
   const [shortcuts, setShortcuts] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmPublish, setConfirmPublish] = useState(false);
+  const preActivationSummary = useMemo(
+    () =>
+      showCheck || confirmPublish
+        ? buildPreActivationSummary(flow, {
+            liveDiscovery: liveConnectDiscovery,
+            availableManifests: manifests ?? DEFAULT_STUDIO_MANIFESTS,
+            connectedAccounts,
+            standaloneMode: !frame?.consoleConfigured,
+          })
+        : undefined,
+    [showCheck, confirmPublish, flow, liveConnectDiscovery, manifests, connectedAccounts, frame?.consoleConfigured],
+  );
   const publishWaitTimerRef = useRef(0);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2210,6 +2275,7 @@ export function FlowsStudioWorkspace({
   const [runActions, setRunActions] = useState<HTMLDivElement | null>(null);
   const [runTime, setRunTime] = useState('');
   const sourceTemplate = dataSource.copiedFrom?.(flow.slug);
+  const unresolvedManualReviews = useMemo(() => findManualReviewItems(flow), [flow]);
   const [confirmedChannels, setConfirmedChannels] = useState(new Set<string>());
   const channelStep = editable && sourceTemplate && flow.nodes.find(node => {
     if (typeof node.tool !== 'string' || !/slack/i.test(node.tool)) return false;
@@ -2351,6 +2417,108 @@ export function FlowsStudioWorkspace({
     handleApplyCopilotDraft(nextFlow, summary, expectedFingerprint);
   };
 
+  const handleLoadPickerOptions = useCallback(
+    async (picker: ExtensionPicker) => {
+      if (!dataSource.testStep) {
+        throw new Error(`Connect a live Automations API to query ${picker.queryId}.`);
+      }
+      const query = buildPickerQueryFlow(
+        latestFlowRef.current,
+        picker,
+        manifests ?? [],
+        effectiveConnectTools,
+      );
+      if (!query) {
+        throw new Error(`No query tool matched ${picker.queryId}.`);
+      }
+      const result = await dataSource.testStep(latestFlowRef.current.slug, query.nodeId, {
+        definition: query.definition,
+      });
+      if (result.error) {
+        throw new Error(result.error);
+      }
+      const choices = extractPickerOptions(result.output, picker.labelPath, picker.valuePath);
+      if (choices.length > 0) return choices;
+      for (const recorded of recordedRunSteps) {
+        const fallback = extractPickerOptions(recorded.output, picker.labelPath, picker.valuePath);
+        if (fallback.length > 0) return fallback;
+      }
+      return choices;
+    },
+    [dataSource, manifests, effectiveConnectTools, recordedRunSteps],
+  );
+
+  async function handleRunNow() {
+    if (!dataSource.startRun) return;
+    const lockToken = acquireMutationLock('run-now');
+    if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
+    try {
+      const started = await dataSource.startRun(initiatingSlug);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      setRunRefreshToken(value => value + 1);
+      if (started.runId) updateSelectedRun(started.runId);
+      updateTab('runs');
+      setStatusMessage('Started a new run.');
+    } catch (reason) {
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (reason instanceof FlowsApiError && (reason.status === 404 || reason.status === 405 || reason.status === 501)) {
+        setErrorMessage('Manual runs are not supported by the connected API version.');
+      } else {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to start automation run');
+      }
+    } finally {
+      releaseMutationLock(lockToken);
+    }
+  }
+
+  async function handleSetFlowStatus(nextStatus: 'active' | 'inactive' | 'paused') {
+    if (!dataSource.setFlowStatus) return;
+    const pausing = isPausedFlowStatus(nextStatus);
+    const lockToken = acquireMutationLock(pausing ? 'pause' : 'resume');
+    if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
+    try {
+      await dataSource.setFlowStatus(initiatingSlug, nextStatus);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      setConfirmPauseFlow(false);
+      setRunRefreshToken(value => value + 1);
+      setStatusMessage(pausing ? 'Paused automation.' : 'Resumed automation.');
+    } catch (reason) {
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (reason instanceof FlowsApiError && (reason.status === 404 || reason.status === 405 || reason.status === 501)) {
+        setErrorMessage('Pausing and resuming automations is not supported by the connected API version.');
+      } else {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to update automation status');
+      }
+    } finally {
+      releaseMutationLock(lockToken);
+    }
+  }
+
+  async function handleDeleteFlow() {
+    if (!dataSource.deleteFlow) return;
+    const lockToken = acquireMutationLock('delete');
+    if (!lockToken) return;
+    const initiatingSlug = latestFlowRef.current.slug;
+    try {
+      await dataSource.deleteFlow(initiatingSlug);
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      setConfirmDeleteFlow(false);
+      markLeaving();
+      window.location.assign('/');
+    } catch (reason) {
+      if (!mountedRef.current || latestFlowRef.current.slug !== initiatingSlug) return;
+      if (reason instanceof FlowsApiError && (reason.status === 404 || reason.status === 405 || reason.status === 501)) {
+        setErrorMessage('Deleting automations is not supported by the connected API version.');
+      } else {
+        setErrorMessage(reason instanceof Error ? reason.message : 'Unable to delete automation');
+      }
+    } finally {
+      releaseMutationLock(lockToken);
+    }
+  }
+
   const controls = editingControls({ editable, jsonDirty, canUndo: canUndo(history), canRedo: canRedo(history) });
   const moreItems: MoreMenuItem[] = [
     ...(frame ? [...EDITOR_VIEWS, { id: 'json', label: 'For developers' } as const]
@@ -2366,6 +2534,25 @@ export function FlowsStudioWorkspace({
     { label: 'Add note', onSelect: handleAddStickyNote, disabled: controls.addNote.disabled, ...(controls.addNote.reason ? { reason: controls.addNote.reason } : {}) },
     ...(canEditFlow ? [{ label: 'Import', onSelect: () => setImportModalOpen(true) }] : []),
     { label: 'Keyboard shortcuts', onSelect: () => setShortcuts(true) },
+  ];
+  const isFlowPublished = flowMeta?.status === 'active';
+  const canManualRun = flow.trigger.type === 'manual' && isFlowPublished && Boolean(dataSource.startRun) && canEditFlow;
+  const shareableTriggerKind = isShareableTriggerType(flow.trigger.type) ? flow.trigger.type : null;
+  const canShareEndpoint = Boolean(shareableTriggerKind) && isFlowPublished;
+  const workspaceMenuItems: MoreMenuItem[] = [
+    ...moreItems,
+    { label: 'Compare past runs', onSelect: () => setComparePastRunsOpen(true) },
+    ...(canManualRun ? [{ label: 'Run now', onSelect: () => void handleRunNow(), disabled: Boolean(busyAction) }] : []),
+    ...(canShareEndpoint ? [{ label: 'Share endpoint URL', onSelect: () => setShareDialogOpen(true) }] : []),
+    ...(canPublishFlow && dataSource.setFlowStatus && flowMeta?.status === 'active'
+      ? [{ label: 'Pause automation', onSelect: () => setConfirmPauseFlow(true), disabled: Boolean(busyAction) }]
+      : []),
+    ...(canPublishFlow && dataSource.setFlowStatus && isPausedFlowStatus(flowMeta?.status)
+      ? [{ label: 'Resume automation', onSelect: () => void handleSetFlowStatus('active'), disabled: Boolean(busyAction) }]
+      : []),
+    ...(canPublishFlow && dataSource.deleteFlow
+      ? [{ label: 'Delete automation', onSelect: () => setConfirmDeleteFlow(true), disabled: Boolean(busyAction) }]
+      : []),
   ];
 
   return (
@@ -2453,7 +2640,19 @@ export function FlowsStudioWorkspace({
           {frame && tab !== 'editor' && <Button onClick={() => updateTab('editor')}>Canvas</Button>}
           {!canEditFlow && <span className="studio-muted">You can inspect this automation</span>}
           {(!frame || (!editable && checkReport.problemCount > 0)) && canEditFlow && <CheckButton report={checkReport} open={showCheck} onToggle={toggleCheck} />}
-          <MoreMenu items={moreItems} />
+          <MoreMenu items={workspaceMenuItems} />
+          {!editable && canManualRun && (
+            <Button type="button" variant="primary" disabled={Boolean(busyAction)} onClick={() => void handleRunNow()}>
+              <Play size={14} aria-hidden="true" />
+              <span>{busyAction === 'run-now' ? 'Starting…' : 'Run now'}</span>
+            </Button>
+          )}
+          {!editable && canShareEndpoint && (
+            <Button type="button" onClick={() => setShareDialogOpen(true)}>
+              <Link2 size={14} aria-hidden="true" />
+              <span>Share</span>
+            </Button>
+          )}
           {!frame && <EditorActionButtons actions={editorActions} publishDisabled={Boolean(jsonProblem)} />}
           {!frame && copilotAvailable && (
             <button
@@ -2581,6 +2780,19 @@ export function FlowsStudioWorkspace({
             {showCheck && checkReport.mustFix.length > 0 && <p className="runs-notice channel-notice" role="status">
               <TriangleAlert size={16} aria-hidden />Fix the problems before publishing.
             </p>}
+            {unresolvedManualReviews.length > 0 && (
+              <div className="runs-notice channel-notice" role="alert" data-migration-review-banner>
+                <TriangleAlert size={16} aria-hidden />
+                <span>
+                  {unresolvedManualReviews.length === 1
+                    ? `Manual review required on "${unresolvedManualReviews[0]!.title}" before publishing: ${unresolvedManualReviews[0]!.reasons[0]}`
+                    : `${unresolvedManualReviews.length} migration items require manual review before publishing.`}
+                </span>
+                <Button onClick={() => handleCanvasSelect(unresolvedManualReviews[0]!.ownerId)}>
+                  Review step
+                </Button>
+              </div>
+            )}
             {channelStep && <div className="runs-notice channel-notice">
               <TriangleAlert size={16} aria-hidden />Choose where to post before you publish. <span className="studio-muted">The copy is a draft.</span>
               {channelStep.args != null && typeof channelStep.args === 'object' && 'channel' in channelStep.args &&
@@ -2700,6 +2912,7 @@ export function FlowsStudioWorkspace({
         ) : showCheck ? (
           <CheckPanel
             report={checkReport}
+            preActivationSummary={preActivationSummary}
             stepName={stepName}
             onShowStep={showStepFromCheck}
             onAddStep={editable && !jsonDirty ? (nodeId, port) => openPicker({ source: { nodeId, port } }) : undefined}
@@ -2767,6 +2980,7 @@ export function FlowsStudioWorkspace({
             connectTools={effectiveConnectTools}
             liveConnectTools={liveConnectTools}
             liveConnectToolNames={liveConnectToolNames}
+            liveConnectDemoMode={liveConnectDemoMode}
             observedSchemas={observedSchemas}
             onRefreshConnectTools={
               dataSource.listConnectTools
@@ -2784,8 +2998,11 @@ export function FlowsStudioWorkspace({
             pickers={allPickers}
             findings={selectedNodeFindings}
             disabled={!contentEditable}
+            flowPublished={isFlowPublished}
+            apiPublicUrl={apiPublicUrl}
             connectProfileSlug={flow.tenant?.connectProfileSlug}
             connectConsoleUrl={connectConsoleUrl}
+            loadOptions={liveApiEnabled && dataSource.testStep ? handleLoadPickerOptions : undefined}
             codeDrafts={codeDrafts}
             onCodeDraftsChange={updater => {
               flowRevision.current += 1;
@@ -2831,39 +3048,54 @@ export function FlowsStudioWorkspace({
               disabled={busyAction === 'simulate'} onChoose={setTestData}
               onOpenCustomData={() => setTriggerTesterOpen(true)} />}
             testResults={
-              <TestResultsPanel
-                trigger={flow.trigger}
-                run={dryRun}
-                stale={!dryRunMatchesDraft}
-                busy={busyAction === 'simulate'}
-                selectedNodeId={selectedNodeId}
-                selectedIndex={selectedDryRunStepIndex}
-                stepName={id => {
-                  if (id !== flow.trigger.id || stepName(id) !== 'Start') return stepName(id);
-                  return flow.trigger.eventName === 'order_created' ? 'Order placed' : describeFlowStep('trigger', flow.trigger).title;
-                }}
-                onTest={panelTab === 'test' ? () => dryRunHandlerRef.current() : undefined}
-                stepIcon={id => {
-                  const trigger = id === flow.trigger.id;
-                  if (trigger && typeof flow.trigger.eventName === 'string') {
-                    const { app } = startsWhen({ type: flow.trigger.type, eventName: flow.trigger.eventName });
-                    if (app) return <ServiceIcon slug={app} />;
-                  }
-                  const step = trigger ? flow.trigger : flow.nodes.find(node => node.id === id);
-                  return step && <span className="studio-small-icon"><StepIcon
-                    visual={classifyFlowStep(trigger ? 'trigger' : 'node', step, false)} nodeType={step.type} /></span>;
-                }}
-                onSelectStep={handleTestResultSelect}
-                stepOwner={stepOwner}
-                notReached={notReachedIds}
-                testData={testData}
-                recentEvents={recentEvents}
-                onChooseTestData={setTestData}
-                onOpenCustomData={() => setTriggerTesterOpen(true)}
-                editable={editable}
-                pinnedData={flow.pinData}
-                onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
-              />
+              <>
+                <TestResultsPanel
+                  trigger={flow.trigger}
+                  run={dryRun}
+                  stale={!dryRunMatchesDraft}
+                  busy={busyAction === 'simulate'}
+                  selectedNodeId={selectedNodeId}
+                  selectedIndex={selectedDryRunStepIndex}
+                  stepName={id => {
+                    if (id !== flow.trigger.id || stepName(id) !== 'Start') return stepName(id);
+                    return flow.trigger.eventName === 'order_created' ? 'Order placed' : describeFlowStep('trigger', flow.trigger).title;
+                  }}
+                  onTest={panelTab === 'test' ? () => dryRunHandlerRef.current() : undefined}
+                  stepIcon={id => {
+                    const trigger = id === flow.trigger.id;
+                    if (trigger && typeof flow.trigger.eventName === 'string') {
+                      const { app } = startsWhen({ type: flow.trigger.type, eventName: flow.trigger.eventName });
+                      if (app) return <ServiceIcon slug={app} />;
+                    }
+                    const step = trigger ? flow.trigger : flow.nodes.find(node => node.id === id);
+                    return step && <span className="studio-small-icon"><StepIcon
+                      visual={classifyFlowStep(trigger ? 'trigger' : 'node', step, false)} nodeType={step.type} /></span>;
+                  }}
+                  onSelectStep={handleTestResultSelect}
+                  stepOwner={stepOwner}
+                  notReached={notReachedIds}
+                  testData={testData}
+                  recentEvents={recentEvents}
+                  onChooseTestData={setTestData}
+                  onOpenCustomData={() => setTriggerTesterOpen(true)}
+                  editable={editable}
+                  pinnedData={flow.pinData}
+                  onPinOutput={editable && dryRunMatchesDraft ? pinDryRunStepOutput : undefined}
+                />
+                {liveApiEnabled && (
+                  <Disclosure summary="Compare with past runs">
+                    <PastRunsComparisonPanel
+                      flowSlug={flow.slug}
+                      draftDefinition={flow}
+                      pastRunCount={flowMeta?.runsKnown ? flowMeta.totalRuns : undefined}
+                      stepTitles={stepTitlesFromFlow(flow)}
+                      onSelectRun={run => {
+                        if (run.divergedAt) handleCanvasSelect(run.divergedAt);
+                      }}
+                    />
+                  </Disclosure>
+                )}
+              </>
             }
             connectedAccounts={connectedAccounts}
             onAssignStepAccount={editable ? (nodeId, account) => {
@@ -3020,6 +3252,25 @@ export function FlowsStudioWorkspace({
                 </label>
               </Disclosure>
               <p className="studio-muted text-sm">Save draft keeps these edits. Publish applies them to new runs.</p>
+              {canPublishFlow && (dataSource.setFlowStatus || dataSource.deleteFlow) && (
+                <div className="studio-toolbar-group pt-2">
+                  {dataSource.setFlowStatus && flowMeta?.status === 'active' && (
+                    <Button type="button" disabled={Boolean(busyAction)} onClick={() => setConfirmPauseFlow(true)}>
+                      Pause automation
+                    </Button>
+                  )}
+                  {dataSource.setFlowStatus && isPausedFlowStatus(flowMeta?.status) && (
+                    <Button type="button" disabled={Boolean(busyAction)} onClick={() => void handleSetFlowStatus('active')}>
+                      Resume automation
+                    </Button>
+                  )}
+                  {dataSource.deleteFlow && (
+                    <Button type="button" variant="danger" disabled={Boolean(busyAction)} onClick={() => setConfirmDeleteFlow(true)}>
+                      Delete automation
+                    </Button>
+                  )}
+                </div>
+              )}
             </section>
 
           </aside>
@@ -3032,6 +3283,7 @@ export function FlowsStudioWorkspace({
         flow={flow}
         editable={editable}
         busy={busyAction === 'simulate'}
+        loadRecentEvents={liveApiEnabled ? slug => operations.fetchRecentEvents(slug) : undefined}
         onClose={() => setTriggerTesterOpen(false)}
         onRunSimulation={async payload => {
           const outcome = await handleDryRun({ triggerPayload: payload });
@@ -3051,6 +3303,7 @@ export function FlowsStudioWorkspace({
         open={importModalOpen}
         dataSource={dataSource}
         connectConsoleUrl={connectConsoleUrl}
+        connectTools={effectiveConnectTools}
         onClose={() => setImportModalOpen(false)}
         onImportedFlow={saved => {
           const open = () => {
@@ -3064,6 +3317,86 @@ export function FlowsStudioWorkspace({
           leaveGuard.request(open);
         }}
       />
+      <Dialog open={comparePastRunsOpen} onOpenChange={open => {
+        setComparePastRunsOpen(open);
+        if (!open) setSelectedPastRunStepId(null);
+      }}>
+        <DialogContent className="max-h-[85dvh] overflow-auto sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Compare past runs</DialogTitle>
+            <DialogDescription>Check how the current draft behaves against recent runs without sending anything outside Archway.</DialogDescription>
+          </DialogHeader>
+          <div className="studio-frame-body">
+            <PastRunsComparisonPanel
+              flowSlug={flow.slug}
+              draftDefinition={flow}
+              pastRunCount={flowMeta?.runsKnown ? flowMeta.totalRuns : undefined}
+              stepTitles={stepTitlesFromFlow(flow)}
+              onSelectRun={run => {
+                setSelectedPastRunStepId(run.divergedAt ?? null);
+              }}
+            />
+          </div>
+          <DialogFooter>
+            {selectedPastRunStepId && (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  const target = selectedPastRunStepId;
+                  setComparePastRunsOpen(false);
+                  setSelectedPastRunStepId(null);
+                  handleCanvasSelect(target);
+                }}
+              >
+                Show step on canvas
+              </Button>
+            )}
+            <Button type="button" onClick={() => setComparePastRunsOpen(false)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {shareableTriggerKind && (
+        <ShareEndpointDialog
+          open={shareDialogOpen}
+          onOpenChange={setShareDialogOpen}
+          flowSlug={flow.slug}
+          flowTitle={flow.title}
+          kind={shareableTriggerKind}
+          webhookSecretRef={typeof flow.trigger.webhookSecretRef === 'string' ? flow.trigger.webhookSecretRef : undefined}
+          dataSource={dataSource}
+          published={isFlowPublished}
+          apiPublicUrl={apiPublicUrl}
+        />
+      )}
+      <Dialog open={confirmPauseFlow} onOpenChange={setConfirmPauseFlow}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Pause “{flow.title}”?</DialogTitle>
+            <DialogDescription>New runs will not start until you resume this automation. Runs already in progress finish normally.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(busyAction)} onClick={() => setConfirmPauseFlow(false)}>Cancel</Button>
+            <Button type="button" variant="primary" disabled={Boolean(busyAction)} onClick={() => void handleSetFlowStatus('inactive')}>
+              {busyAction === 'pause' ? 'Pausing…' : 'Pause automation'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={confirmDeleteFlow} onOpenChange={setConfirmDeleteFlow}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete “{flow.title}”?</DialogTitle>
+            <DialogDescription>This removes the automation and stops new runs. Past run history remains available.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(busyAction)} onClick={() => setConfirmDeleteFlow(false)}>Cancel</Button>
+            <Button type="button" variant="danger" disabled={Boolean(busyAction)} onClick={() => void handleDeleteFlow()}>
+              {busyAction === 'delete' ? 'Deleting…' : 'Delete automation'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={shortcuts} onOpenChange={setShortcuts}>
         <DialogContent>
           <DialogHeader><DialogTitle>Keyboard shortcuts</DialogTitle>
@@ -3118,6 +3451,77 @@ export function FlowsStudioWorkspace({
             <DialogTitle>Publish “{flow.title}”?</DialogTitle>
             <DialogDescription>This saves the draft and turns it on for new runs. Its steps may contact customers or spend money. Runs in progress keep the version they started with.</DialogDescription>
           </DialogHeader>
+          {confirmPublish && preActivationSummary && (
+            <div className="studio-pre-activation-dialog" data-pre-activation-publish-summary="true">
+              <div className="studio-pre-activation-row">
+                <span className="studio-pre-activation-label">Provider status</span>
+                <span
+                  className={`studio-pre-activation-badge is-${
+                    preActivationSummary.providerState.state === 'connected'
+                      ? 'ok'
+                      : preActivationSummary.providerState.state === 'demo' ||
+                          preActivationSummary.providerState.state === 'configuration_required'
+                        ? 'warn'
+                        : 'idle'
+                  }`}
+                  data-provider-state={preActivationSummary.providerState.state}
+                >
+                  {preActivationSummary.providerState.label}
+                </span>
+              </div>
+              <p className="studio-pre-activation-note">
+                {preActivationSummary.externalWriteSteps.length}{' '}
+                {preActivationSummary.externalWriteSteps.length === 1 ? 'external write' : 'external writes'}
+                {' · '}
+                {preActivationSummary.approvalGates.length}{' '}
+                {preActivationSummary.approvalGates.length === 1 ? 'approval gate' : 'approval gates'}
+                {preActivationSummary.requiredAccounts.length > 0
+                  ? ` · Accounts: ${preActivationSummary.requiredAccounts.join(', ')}`
+                  : ''}
+              </p>
+              {preActivationSummary.placeholderDefaults.length > 0 && (
+                <div className="studio-pre-activation-placeholders">
+                  <div className="studio-pre-activation-warn-head">
+                    <TriangleAlert size={14} aria-hidden="true" />
+                    <strong>
+                      {preActivationSummary.placeholderDefaults.length}{' '}
+                      sample {preActivationSummary.placeholderDefaults.length === 1 ? 'default' : 'defaults'} still set
+                    </strong>
+                  </div>
+                  <ul className="studio-pre-activation-placeholder-list">
+                    {preActivationSummary.placeholderDefaults.map(item => {
+                      const displayStep = item.parentNodeLabel
+                        ? `${item.nodeLabel} in ${item.parentNodeLabel}`
+                        : item.nodeLabel;
+                      return (
+                        <li
+                          key={`publish:${item.ownerId}:${item.nodeId}:${item.fieldPath}:${item.currentValue}`}
+                          className="studio-pre-activation-placeholder-item"
+                        >
+                          <div className="studio-pre-activation-placeholder-body">
+                            <span className="studio-check-step">{displayStep}</span>
+                            <span className="studio-pre-activation-placeholder-detail">
+                              {item.fieldLabel}: <code>{item.currentValue}</code>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="studio-button studio-pre-activation-configure"
+                            onClick={() => {
+                              setConfirmPublish(false);
+                              showStepFromCheck(item.ownerId);
+                            }}
+                          >
+                            Configure step
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
           <DialogFooter>
             <Button onClick={() => setConfirmPublish(false)}>Cancel</Button>
             <Button variant="primary" disabled={needsChannel || Boolean(busyAction) || !canPublishFlow || !editable}

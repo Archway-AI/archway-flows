@@ -86,6 +86,12 @@ async function renderDom(element: React.ReactNode): Promise<HTMLElement> {
 }
 
 async function showAllTemplates(host: HTMLElement) {
+  const allBtn = Array.from(host.querySelectorAll('button')).find(
+    button => button.textContent?.startsWith('All templates'),
+  );
+  if (allBtn && allBtn.getAttribute('aria-pressed') !== 'true') {
+    await act(async () => allBtn.click());
+  }
   const expected = listAllStudioTemplates().length;
   const rows = () => Array.from(host.querySelectorAll('[role="row"] [role="cell"]:first-child'));
   let visible = rows().length;

@@ -9,8 +9,8 @@ Use this skill to operate Archway Flows either through a direct MCP connection o
 
 ## Endpoints
 
-- `POST /v1/mcp/agent` exposes all 21 `archway_flows_*` control plane tools alongside every published `mcp_tool` flow in the organization.
-- `POST /v1/mcp/control-plane` exposes only the 21 `archway_flows_*` control plane tools.
+- `POST /v1/mcp/agent` exposes all 24 `archway_flows_*` control plane tools alongside every published `mcp_tool` flow in the organization.
+- `POST /v1/mcp/control-plane` exposes only the 24 `archway_flows_*` control plane tools.
 - `POST /v1/mcp` exposes only published `mcp_tool` flows for the organization.
 
 Each endpoint requires an `Authorization: Bearer <token>` header and returns JSON-RPC 2.0 responses with `connect-tool-digest/v1` digests.
@@ -45,7 +45,7 @@ Each endpoint requires an `Authorization: Bearer <token>` header and returns JSO
 
 ## Safety rules
 
-- Never place raw API keys, OAuth tokens, or webhook secrets inside flow definitions, `pinData`, or tool arguments. Use `{ "$secretRef": "env:..." }` or `{ "$secretRef": "custody:..." }`.
+- Never place raw API keys, OAuth tokens, or webhook secrets inside flow definitions, `pinData`, or tool arguments. Use `{ "$secretRef": "connect:<profile>/<key>" }` in production or `{ "$secretRef": "env:<NAME>" }` in single-tenant local development.
 - Pin every `connect_tool` node to a `connect-tool-digest/v1` `schemaHash` and set `sideEffects` to `none`, `idempotent`, or `non_idempotent`. Add an `idempotencyKey` to every non-idempotent write.
 - Never name a published `mcp_tool` flow with the reserved `archway_flows_` prefix. The agent endpoint drops tenant tools that use the reserved prefix.
 - Never attempt to self-approve a run paused in `waiting_approval`. Wait for human warrant resolution in Action Ledger and poll with `archway_flows_get_run`.

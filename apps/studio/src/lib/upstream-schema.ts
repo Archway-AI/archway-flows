@@ -1168,8 +1168,13 @@ export function computeUpstreamPaths(
         sampleSource: recorded !== undefined ? sampleSource : 'schema',
       });
     }
-    if (node.type === 'agent') {
-      schema(node.outputSchema, prefix, {
+    if (node.type === 'agent' || node.type === 'llm') {
+      const nestedLlm =
+        node.llm && typeof node.llm === 'object' && !Array.isArray(node.llm)
+          ? (node.llm as Record<string, unknown>)
+          : undefined;
+      const outSchema = node.outputSchema ?? nestedLlm?.responseSchema ?? nestedLlm?.outputSchema;
+      schema(outSchema, prefix, {
         sourceId: node.id,
         sourceLabel,
         sampleRoot: recorded,

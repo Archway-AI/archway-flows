@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use temporalio_common::ActivityCloseTimeouts;
 
+/// Derive the default CLI runner task queue `flows-runner-<org_id>`.
+/// Queue names only admit lowercase ASCII `[a-z0-9-]`, so org IDs containing
+/// underscores or uppercase characters (e.g. `org_demo`) must supply an explicit
+/// `org_runner_queues` mapping rather than normalizing `_` to `-`, which would
+/// let distinct orgs (`acme_inc` vs `acme-inc`) collide on the same queue.
 pub fn expected_runner_queue(org_id: &str) -> Result<String, &'static str> {
     if org_id.is_empty()
         || !org_id

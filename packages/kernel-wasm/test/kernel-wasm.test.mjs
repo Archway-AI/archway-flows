@@ -567,3 +567,59 @@ test("only a single string $expr bypasses filter preflight", () => {
   }
   assert.deepEqual(kernel.validateFlow(flow({ id: "a", type: "branch", condition: { $expr: "trigger.x" } })), clean);
 });
+
+test("commerce expression helpers evaluate deterministically across the wasm boundary", () => {
+  const ctx = {
+    trigger: {
+      raw: "  vip, wholesale , rush  ",
+      price: "19.99",
+      obj: { ok: true, n: 1 },
+      items: [{ sku: "A-1", price: "19.99" }, { sku: "B-2", price: "0.01" }],
+    },
+  };
+  assert.equal(kernel.evaluateExpr("trim(trigger.raw)", ctx), "vip, wholesale , rush");
+  assert.equal(kernel.evaluateExpr("join(split('a,b,c', ','), '|')", ctx), "a|b|c");
+  assert.equal(kernel.evaluateExpr("replace('SKU-100-old', 'old', 'new')", ctx), "SKU-100-new");
+  assert.equal(kernel.evaluateExpr("slice('shopify', 0, 4)", ctx), "shop");
+  assert.equal(kernel.evaluateExpr("contains('vip-order', 'vip')", ctx), true);
+  assert.equal(kernel.evaluateExpr("starts_with('vip-order', 'vip')", ctx), true);
+  assert.equal(kernel.evaluateExpr("ends_with('vip-order', 'order')", ctx), true);
+  assert.deepEqual(kernel.evaluateExpr("at(trigger.items, -1)", ctx), { sku: "B-2", price: "0.01" });
+  assert.equal(kernel.evaluateExpr("add(0.1, 0.2)", ctx), 0.3);
+  assert.equal(kernel.evaluateExpr("sub(10, 0.01)", ctx), 9.99);
+  assert.equal(kernel.evaluateExpr("mul(19.99, 3)", ctx), 59.97);
+  assert.equal(kernel.evaluateExpr("round(div(10, 3), 2)", ctx), 3.33);
+  assert.equal(kernel.evaluateExpr("parse_float(trigger.price)", ctx), 19.99);
+  assert.equal(kernel.evaluateExpr("json_stringify(trigger.obj)", ctx), '{"n":1,"ok":true}');
+});
+
+test("loop_returns and recharge webhook providers validate via wasm and schema while bogus providers fail", async () => {
+  const schema = await fixture("schemas/flow-definition.v1.schema.json");
+  const schemaProviders = schema.$defs.trigger.properties.provider.enum;
+  assert.ok(schemaProviders.includes("loop_returns"));
+  assert.ok(schemaProviders.includes("recharge"));
+
+  for (const [provider, eventType] of [
+    ["loop_returns", "return.created"],
+    ["recharge", "charge/failed"],
+  ]) {
+    const def = {
+      ...flow({ id: "done", type: "noop" }),
+      trigger: { id: "start", type: "webhook", provider, eventTypes: [eventType] },
+    };
+    assert.deepEqual(kernel.validateFlow(def), clean, `${provider} should validate cleanly in wasm`);
+  }
+
+  for (const bogus of ["bogus_provider", "loop-returns", 123, null]) {
+    const def = {
+      ...flow({ id: "done", type: "noop" }),
+      trigger: { id: "start", type: "webhook", provider: bogus },
+    };
+    const report = kernel.validateFlow(def);
+    assert.equal(report.valid, false, `bogus provider ${JSON.stringify(bogus)} should fail`);
+    assert.ok(
+      report.errors.some(err => err.code === "INVALID_WEBHOOK_TRIGGER" && err.path === "trigger.provider"),
+      `expected INVALID_WEBHOOK_TRIGGER at trigger.provider for ${JSON.stringify(bogus)}: ${JSON.stringify(report.errors)}`,
+    );
+  }
+});

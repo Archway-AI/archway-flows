@@ -2,6 +2,7 @@
 
 import { GitFork, RotateCcw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { JsonTreeDiff } from './JsonTreeDiff';
 import { formatLocalDateTime, type LocalTimeOptions } from '../lib/local-time';
 import {
   SHADOW_REPLAY_RUN_LIMIT,
@@ -104,6 +105,7 @@ export function PastRunsComparisonView({
   const time: LocalTimeOptions = { ...(timeZone ? { timeZone } : {}), ...(locale ? { locale } : {}) };
   const noRuns = pastRunCount === 0 || (state.phase === 'done' && state.report.summary.total === 0);
   const another = state.phase === 'done' ? runsGoingAnotherWay(state.report) : [];
+  const selectedRun = selectedRunId ? another.find(run => run.runId === selectedRunId) : undefined;
   return (
     <section className="w5c-past" aria-labelledby="w5c-past-title" aria-busy={state.phase === 'running'}>
       <div className="w5c-past-head">
@@ -157,6 +159,14 @@ export function PastRunsComparisonView({
                 );
               })}
             </ul>
+          )}
+          {selectedRun && (
+            <JsonTreeDiff
+              before={selectedRun.baseline}
+              after={selectedRun.candidate}
+              beforeLabel="Past run"
+              afterLabel="Current draft"
+            />
           )}
         </>
       )}

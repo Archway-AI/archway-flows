@@ -25,6 +25,7 @@ export default async function Page({ params, searchParams }: {
         <StandaloneWorkspace
           slug={slug}
           apiEnabled={runtime.apiEnabled}
+          apiPublicUrl={runtime.apiPublicUrl}
           actionLedgerUrl={runtime.actionLedgerUrl}
           connectConsoleUrl={runtime.connectConsoleUrl}
         />

@@ -9,8 +9,11 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
-    "demo": "pnpm --filter @archwayai/flows-cli build && node packages/cli/dist/index.js test examples/commerce-order-review.flow.json --dry-run --trigger examples/triggers/pre-order.json",
     "build": "pnpm -r build",
+    "demo": "node scripts/demo-commerce.mjs",
+    "demo:order-review": "pnpm --filter @archwayai/flows-cli build && node packages/cli/dist/index.js test examples/commerce-order-review.flow.json --dry-run --trigger examples/triggers/pre-order.json",
+    "demo:durable-recovery": "node scripts/demo-durable-recovery.mjs",
+    "flows": "node packages/cli/dist/index.js",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs",

@@ -1,0 +1,429 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-high-risk-approval-capture",
+  "title": "Require approval before capturing payment on high-risk or high-value Shopify orders",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_created",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/create"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_order",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        },
+        "risk_level": {
+          "$expr": "lower(coalesce(trigger.payload.risk_level, \"normal\"))"
+        }
+      }
+    },
+    {
+      "id": "has_order_id",
+      "type": "branch",
+      "condition": {
+        "op": "neq",
+        "path": "steps.extract_order.output.order_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "missing_order_id",
+      "type": "stop_and_error",
+      "message": "Shopify orders/create webhook payload is missing an order ID."
+    },
+    {
+      "id": "get_order",
+      "type": "query",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "needs_capture_review",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "eq",
+            "path": "steps.get_order.output.financial_status",
+            "value": "authorized"
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "gte",
+                "path": "steps.get_order.output.total_cents",
+                "value": 50000
+              },
+              {
+                "op": "eq",
+                "path": "steps.extract_order.output.risk_level",
+                "value": "high"
+              },
+              {
+                "op": "contains",
+                "path": "steps.get_order.output.tags",
+                "value": "high-risk"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "has_unambiguous_authorization",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.authorization_transaction_id",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.authorization_transaction_id",
+            "value": ""
+          },
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.capturable_amount",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.capturable_amount",
+            "value": ""
+          },
+          {
+            "op": "exists",
+            "path": "steps.get_order.output.capturable_currency",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_order.output.capturable_currency",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "approve_capture",
+      "type": "approval",
+      "ledgerAction": "shopify.order.capture_payment",
+      "governedTool": "shopify_capture_payment",
+      "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "governedArgs": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "parent_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
+        "amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
+        }
+      },
+      "risk": "high",
+      "target": {
+        "$expr": "steps.get_order.output.order_id"
+      },
+      "subject": {
+        "$expr": "concat(\"Capture \", steps.get_order.output.capturable_amount, \" \", steps.get_order.output.capturable_currency, \" for Shopify order \", steps.get_order.output.order_number)"
+      },
+      "currency": {
+        "$expr": "steps.get_order.output.capturable_currency"
+      },
+      "expiresInSec": 3600,
+      "input": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "order_number": {
+          "$expr": "steps.get_order.output.order_number"
+        },
+        "authorization_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
+        "amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
+        },
+        "capturable_amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "capturable_currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
+        },
+        "presentment_total_price": {
+          "$expr": "steps.get_order.output.presentment_total_price"
+        },
+        "presentment_currency": {
+          "$expr": "steps.get_order.output.presentment_currency"
+        },
+        "shop_total_price": {
+          "$expr": "steps.get_order.output.total_price"
+        },
+        "shop_total_cents": {
+          "$expr": "steps.get_order.output.total_cents"
+        },
+        "shop_currency": {
+          "$expr": "steps.get_order.output.currency"
+        },
+        "risk_level": {
+          "$expr": "steps.extract_order.output.risk_level"
+        }
+      }
+    },
+    {
+      "id": "capture_payment",
+      "type": "connect_tool",
+      "tool": "shopify_capture_payment",
+      "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"shopify-capture:\", steps.approve_capture.output.warrant.actionId)"
+      },
+      "warrantRef": {
+        "$expr": "steps.approve_capture.output.warrant"
+      },
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "parent_transaction_id": {
+          "$expr": "steps.get_order.output.authorization_transaction_id"
+        },
+        "amount": {
+          "$expr": "steps.get_order.output.capturable_amount"
+        },
+        "currency": {
+          "$expr": "steps.get_order.output.capturable_currency"
+        }
+      }
+    },
+    {
+      "id": "capture_confirmed",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.capture_payment.output.captured",
+        "value": true
+      }
+    },
+    {
+      "id": "tag_captured",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "payment-captured-approved"
+      }
+    },
+    {
+      "id": "tag_capture_pending",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "payment-capture-pending-reconciliation"
+      }
+    },
+    {
+      "id": "tag_capture_declined",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "capture-review-declined"
+      }
+    },
+    {
+      "id": "skip_manual_capture_review",
+      "type": "noop"
+    },
+    {
+      "id": "skip_standard_order",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_created",
+      "port": "out",
+      "to": "extract_order"
+    },
+    {
+      "from": "extract_order",
+      "port": "out",
+      "to": "has_order_id"
+    },
+    {
+      "from": "has_order_id",
+      "port": "true",
+      "to": "get_order"
+    },
+    {
+      "from": "has_order_id",
+      "port": "false",
+      "to": "missing_order_id"
+    },
+    {
+      "from": "get_order",
+      "port": "out",
+      "to": "needs_capture_review"
+    },
+    {
+      "from": "needs_capture_review",
+      "port": "true",
+      "to": "has_unambiguous_authorization"
+    },
+    {
+      "from": "needs_capture_review",
+      "port": "false",
+      "to": "skip_standard_order"
+    },
+    {
+      "from": "has_unambiguous_authorization",
+      "port": "true",
+      "to": "approve_capture"
+    },
+    {
+      "from": "has_unambiguous_authorization",
+      "port": "false",
+      "to": "skip_manual_capture_review"
+    },
+    {
+      "from": "approve_capture",
+      "port": "approved",
+      "to": "capture_payment"
+    },
+    {
+      "from": "capture_payment",
+      "port": "out",
+      "to": "capture_confirmed"
+    },
+    {
+      "from": "capture_confirmed",
+      "port": "true",
+      "to": "tag_captured"
+    },
+    {
+      "from": "capture_confirmed",
+      "port": "false",
+      "to": "tag_capture_pending"
+    },
+    {
+      "from": "approve_capture",
+      "port": "rejected",
+      "to": "tag_capture_declined"
+    },
+    {
+      "from": "approve_capture",
+      "port": "expired",
+      "to": "tag_capture_declined"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_created": {
+      "provider": "shopify",
+      "eventType": "orders/create",
+      "deliveryId": "del_cap_5099",
+      "verified": true,
+      "receivedAt": "2026-01-01T10:00:00.000Z",
+      "payload": {
+        "id": 5678905099,
+        "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+        "name": "#5099",
+        "order_number": 5099,
+        "total_price": "920.00",
+        "currency": "USD",
+        "email": "risk@shop.test",
+        "financial_status": "authorized",
+        "risk_level": "high"
+      }
+    },
+    "get_order": {
+      "order_id": "5678905099",
+      "order_number": "#5099",
+      "name": "#5099",
+      "total_cents": 92000,
+      "total_price": "920.00",
+      "currency": "USD",
+      "presentment_total_price": "920.00",
+      "presentment_currency": "USD",
+      "capturable_amount": "920.00",
+      "capturable_currency": "USD",
+      "authorization_transaction_id": "auth_5099",
+      "fulfillment_status": "unfulfilled",
+      "display_fulfillment_status": "UNFULFILLED",
+      "financial_status": "authorized",
+      "tags": [
+        "high-risk"
+      ],
+      "note": null,
+      "email": "risk@shop.test",
+      "customer_email": "risk@shop.test",
+      "customer_id": "88001234",
+      "fulfillment_orders": [
+        {
+          "id": "99005099",
+          "status": "open"
+        }
+      ],
+      "holdable_fulfillment_orders": [
+        {
+          "id": "99005099",
+          "status": "open"
+        }
+      ]
+    },
+    "capture_payment": {
+      "order_id": "5678905099",
+      "transaction_id": "cap_5099",
+      "status": "success",
+      "captured": true,
+      "pending": false,
+      "amount": "920.00",
+      "currency": "USD"
+    }
+  }
+}

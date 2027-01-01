@@ -123,6 +123,9 @@ test('each provider uses its pinned endpoint, keeps the key in a header, and rep
     const call = calls[0]!;
     assert.equal(call.url, want.url);
     assert.equal(call.headers.get(want.header), want.value);
+    if (provider === 'anthropic') {
+      assert.equal(call.headers.get('anthropic-version'), '2023-06-01');
+    }
     assert.equal(call.init.redirect, 'error');
     assert.equal(call.init.method, 'POST');
     assert.equal(JSON.stringify(call.body).includes(API_KEY), false);
@@ -422,10 +425,42 @@ test('environment config rejects partial, misspelled and blank settings', () => 
     rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_PROVIDER: provider }, /PROVIDER must be one of: anthropic, openai/);
   }
   rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_MAX_COST: '1' }, /MAX_COST is not a recognized setting/);
-  rejectsEnv({ ...pricedEnv, ARCHWAY_FLOWS_LLM_MAX_COST_USD: '' }, /MAX_COST_USD is set but blank/);
+  rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_MAX_COST: '' }, /MAX_COST is not a recognized setting/);
   rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_API_KEY: 'short' }, /API key must be/);
   rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_PROVIDER: 'gateway' }, /requires endpointUrl/);
+  rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_PROVIDER: 'gateway', ARCHWAY_FLOWS_LLM_ENDPOINT_URL: '' }, /requires endpointUrl/);
   rejectsEnv({ ...llmEnv, ARCHWAY_FLOWS_LLM_ENDPOINT_URL: 'https://llm.example.com/v1' }, /only allowed with the gateway/);
+});
+
+test('environment config treats blank optional Compose passthrough variables as unset', () => {
+  assert.deepEqual(
+    resolveLlmGatewayConfigFromEnv({
+      ...llmEnv,
+      ARCHWAY_FLOWS_LLM_ENDPOINT_URL: '',
+      ARCHWAY_FLOWS_LLM_MAX_COST_USD: '',
+      ARCHWAY_FLOWS_LLM_MAX_TOKENS: '   ',
+      ARCHWAY_FLOWS_LLM_TIMEOUT_MS: '',
+      ARCHWAY_FLOWS_LLM_INPUT_COST_PER_M: '',
+      ARCHWAY_FLOWS_LLM_OUTPUT_COST_PER_M: '',
+    }),
+    {
+      provider: 'openai',
+      model: 'test-model',
+      apiKey: API_KEY,
+    },
+  );
+  assert.deepEqual(
+    resolveLlmGatewayConfigFromEnv({
+      ...pricedEnv,
+      ARCHWAY_FLOWS_LLM_MAX_COST_USD: '',
+    }),
+    {
+      provider: 'openai',
+      model: 'test-model',
+      apiKey: API_KEY,
+      pricing: { inputUsdPerMTok: 1.25, outputUsdPerMTok: 10 },
+    },
+  );
 });
 
 test('environment config parses every optional setting', () => {
@@ -669,7 +704,7 @@ test('the node shapes taught to the LLM pass the draft pipeline', async () => {
     transform: { output: { a: 1 } },
     split_out: { input: { items }, path: 'items' },
     aggregate: { items, op: 'sum', field: 'n' },
-    sort: { items, by: 'n', order: 'desc' },
+    sort: { items, field: 'n', direction: 'desc' },
     limit: { items, limit: 1 },
     dedupe: { items, field: 'id' },
     compare_datasets: { a: [{ id: 'a' }], b: [{ id: 'b' }], keyField: 'id' },
@@ -678,6 +713,7 @@ test('the node shapes taught to the LLM pass the draft pipeline', async () => {
     for_each: { items },
     parallel: { branches: ['a', 'b'] },
     code: { language: 'javascript', sideEffects: 'none', code: 'return { ok: true };', input: {} },
+    llm: { provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize the event.', sideEffects: 'none' },
     noop: {},
   };
   for (const [type, fields] of Object.entries(shapes)) {

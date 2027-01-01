@@ -1,0 +1,113 @@
+{
+  "name": "Order to Slack and Klaviyo VIP Sync",
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "path": "order-vip-sync",
+        "httpMethod": "POST"
+      }
+    },
+    {
+      "id": "n2",
+      "name": "Check High Value",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "leftValue": "={{ $json.total_price }}",
+              "rightValue": 250,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Notify Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "#vip-orders",
+        "text": "={{ \"VIP order \" + $json.name }}"
+      }
+    },
+    {
+      "id": "n4",
+      "name": "Track Klaviyo Event",
+      "type": "n8n-nodes-base.klaviyo",
+      "typeVersion": 1,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "profile_id": "={{ $json.customer_email }}",
+        "metric_name": "High Value Order Placed",
+        "event_id": "={{ $json.order_id }}"
+      }
+    }
+  ],
+  "connections": {
+    "Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Check High Value",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check High Value": {
+      "main": [
+        [
+          {
+            "node": "Notify Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Notify Slack": {
+      "main": [
+        [
+          {
+            "node": "Track Klaviyo Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

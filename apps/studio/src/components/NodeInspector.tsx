@@ -8,10 +8,22 @@ import { validateExpressionPreview } from '../lib/upstream-schema';
 import { durationText, stepState } from '../lib/run-words';
 import { displayField, displayValue, usesInput } from '../lib/display-values';
 import { StepIcon, classifyFlowStep, describeFlowStep, isStepDisabled } from './FlowNodeCard';
+import { CodeNodeEditor } from './CodeNodeEditor';
 import { ControlStepFields } from './ControlStepFields';
 import { EditorSelect } from './EditorSelect';
+import {
+  CodeWasmAndTimeoutFields,
+  DataAndCoreNodeFields,
+  EmailTriggerFields,
+  FormFieldsEditor,
+  HttpExtrasFields,
+  WebhookSecretRefField,
+} from './ExtendedNodeFields';
+import { TriggerEndpointShare } from './TriggerEndpointShare';
+import { buildPreviewInput } from '../lib/code-editor-utils';
 
 import { clearInlineUnbroughtForNode } from '../lib/import-flow';
+import { clearManualReviewAtPath, findManualReviewItems } from '../lib/migration-placeholders';
 import { handlePanelEscape } from '../lib/menu-keys';
 import { createPortal } from 'react-dom';
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Workflow, X } from 'lucide-react';
@@ -74,6 +86,7 @@ import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, t
 import { Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 import { ScheduleFields } from './ScheduleFields';
 import { ResultView } from './TestResultsPanel';
+import { classifyDryRunStepProvenance } from '../lib/test-results';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
 import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
@@ -103,6 +116,7 @@ interface NodeInspectorProps {
   connectTools?: readonly PinnedConnectToolDescriptor[];
   liveConnectTools?: readonly PinnedConnectToolDescriptor[];
   liveConnectToolNames?: ReadonlySet<string>;
+  liveConnectDemoMode?: boolean;
   observedSchemas?: StudioObservedSchemas | null;
   onRefreshConnectTools?: () => void;
   runSteps: readonly StudioRunStep[];
@@ -153,6 +167,8 @@ interface NodeInspectorProps {
   starts?: { windowDays: number; totalRuns: number };
   connectedAccounts?: readonly import('../lib/wave5c-api').ConnectedAccount[] | null;
   onAssignStepAccount?: (nodeId: string, account: import('../lib/wave5c-api').ConnectedAccount) => void;
+  flowPublished?: boolean;
+  apiPublicUrl?: string;
 }
 
 const TRIGGER_FILTER_TYPES: ReadonlySet<string> = new Set(['connections_event', 'webhook', 'form', 'chat', 'poll', 'email']);
@@ -164,7 +180,7 @@ export type InspectorTab = 'setup' | 'input' | 'results' | 'test';
 export function NodeInspector({
   hidden = false,
   node,
-  flow, dataSource, manifests, connectTools = [], liveConnectTools = [], liveConnectToolNames, observedSchemas, onRefreshConnectTools, runSteps, commitFlow,
+  flow, dataSource, manifests, connectTools = [], liveConnectTools = [], liveConnectToolNames, liveConnectDemoMode = false, observedSchemas, onRefreshConnectTools, runSteps, commitFlow,
   isTrigger,
   palette,
   pickers,
@@ -208,6 +224,8 @@ export function NodeInspector({
   numbers, onToggleNumbers, starts,
   connectedAccounts,
   onAssignStepAccount,
+  flowPublished = true,
+  apiPublicUrl,
 }: NodeInspectorProps) {
   const [httpTarget, setHttpTarget] = useState<HTMLDivElement | null>(null);
   const [lineTarget, setLineTarget] = useState<HTMLDivElement | null>(null);
@@ -237,6 +255,10 @@ export function NodeInspector({
   const skippable = !isTrigger && canSkipStep(flow, node);
   const offerRunMode = !isTrigger && shouldShowRunMode(node) && (skippable || node.type !== 'merge');
   const goesToRows = useMemo(() => buildGoesToRows(flow, node.id), [flow, node.id]);
+  const manualReviewItemsForStep = useMemo(
+    () => findManualReviewItems(flow).filter(item => item.ownerId === node.id),
+    [flow, node.id],
+  );
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
@@ -551,7 +573,7 @@ export function NodeInspector({
   const readOnlyMethod = hasExplicitLiteralMethod && isReadOnlyHttpMethod(currentMethod);
   const requiresHttpKey = node.type === 'http_request' && !readOnlyMethod &&
     !(node.sideEffects === 'idempotent' && (currentMethod === 'PUT' || currentMethod === 'DELETE'));
-  const requiresKey = requiresHttpKey || node.sideEffects === 'non_idempotent';
+  const requiresKey = requiresHttpKey || (node.type !== 'llm' && node.sideEffects === 'non_idempotent');
   const keyExpression = node.idempotencyKey && typeof node.idempotencyKey === 'object' && '$expr' in node.idempotencyKey
     ? node.idempotencyKey.$expr : undefined;
   const keyIssue = typeof keyExpression === 'string' ? validateExpressionPreview(keyExpression, allowedIds).error
@@ -581,7 +603,7 @@ export function NodeInspector({
     {!isTrigger && <div className="empty:hidden" ref={setRepairTarget} />}
     {showStepJson && stepJson}
   </>;
-  const keyField = !isTrigger && node.type !== 'http_request' && <div>
+  const keyField = !isTrigger && node.type !== 'http_request' && node.type !== 'llm' && <div>
     <SchemaForm
       key={`${node.id}-idempotency`}
       expressionPaths={expressionPaths}
@@ -694,27 +716,35 @@ export function NodeInspector({
         </dl>
         {!isTrigger && (
           <>
-          <label className="studio-field">
-            <span className="studio-field-label">Side effects</span>
-            <EditorSelect
-              value={String(node.sideEffects ?? 'none')}
-              disabled={disabled}
-              onValueChange={selected => {
-                const nextEffects = selected;
-                const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
-                if (node.type === 'http_request' && nextEffects !== 'none') {
-                  delete nextNode.paginate;
-                  delete nextNode.pagination;
-                }
-                onChange(nextNode);
-              }}
-              options={[
-                { value: "none", label: "None (read-only)" },
-                { value: "idempotent", label: "Idempotent write" },
-                { value: "non_idempotent", label: "Non-idempotent write" },
-              ]}
-            />
-          </label>
+          {node.type === 'llm' ? (
+            <div className="studio-field">
+              <span className="studio-field-label">Side effects</span>
+              <p className="studio-muted">None (read-only)</p>
+              <span className="studio-help">Pure LLM calls have no side effects. Use Agent or Agent loop for tool use.</span>
+            </div>
+          ) : (
+            <label className="studio-field">
+              <span className="studio-field-label">Side effects</span>
+              <EditorSelect
+                value={String(node.sideEffects ?? 'none')}
+                disabled={disabled}
+                onValueChange={selected => {
+                  const nextEffects = selected;
+                  const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                  if (node.type === 'http_request' && nextEffects !== 'none') {
+                    delete nextNode.paginate;
+                    delete nextNode.pagination;
+                  }
+                  onChange(nextNode);
+                }}
+                options={[
+                  { value: "none", label: "None (read-only)" },
+                  { value: "idempotent", label: "Idempotent write" },
+                  { value: "non_idempotent", label: "Non-idempotent write" },
+                ]}
+              />
+            </label>
+          )}
 
           {node.sideEffects !== 'non_idempotent' && keyField}
 
@@ -790,7 +820,7 @@ export function NodeInspector({
         <div className="studio-panel-header studio-inspector-header">
           <span className="studio-small-icon">{app?.appSlug ? <AppIcon slug={app.appSlug} size="sm" /> : simpleHead ? <Workflow size={16} /> : <StepIcon visual={classifyFlowStep(isTrigger ? 'trigger' : 'node', node, false)} nodeType={node.type} />}</span>
           <div className="studio-inspector-title">
-            <h2 tabIndex={-1} data-panel-title>{webhookStart ? 'Start from a webhook' : (isTrigger && stepTitle === 'Start' ? describeFlowStep('trigger', node).title : stepTitle) || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
+            <h2 tabIndex={-1} data-panel-title>{webhookStart ? 'Start from a webhook' : (isTrigger && stepTitle === 'Start' ? describeFlowStep('trigger', node).title : stepTitle) || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type === 'llm' ? 'LLM call' : node.type.replaceAll('_', ' '))}</h2>
             {isTrigger && node.type === 'chat' && typeof node.title === 'string' && node.title.trim() && node.title !== 'Chat' && <p className="studio-muted">Chat</p>}
             {isTrigger && node.type === 'form' && <p className="studio-muted">Form</p>}
             {app && <p className="studio-muted">{app.title}</p>}
@@ -901,19 +931,58 @@ export function NodeInspector({
               {visibleStepTest.error}
             </p>
           )}
-          {stepTestView === 'stale' && visibleStepTest?.result && (
+          {stepTestView === 'stale' && visibleStepTest?.result && (() => {
+            const staleProvenance =
+              visibleStepTest.result.status !== 'failed'
+                ? classifyDryRunStepProvenance({
+                    status: visibleStepTest.result.status,
+                    type: visibleStepTest.result.type ?? node.type,
+                    usedPinData: visibleStepTest.result.usedPinData,
+                    skippedWrite: visibleStepTest.result.skippedWrite,
+                    output: visibleStepTest.result?.output,
+                  })
+                : null;
+            return (
             <div className="studio-step-result">
+              {staleProvenance && (
+                <p className="studio-test-provenance-detail" data-provenance={staleProvenance.kind}>
+                  <Badge tone={staleProvenance.tone} className={`studio-provenance-badge is-${staleProvenance.kind}`}>
+                    {staleProvenance.label}
+                  </Badge>
+                  <span className="studio-muted">{staleProvenance.description}</span>
+                </p>
+              )}
               {visibleStepTest.result.skippedWrite && <p className="studio-would-run">Would run</p>}
               {visibleStepTest.result.error && <p role="alert">{visibleStepTest.result.error}</p>}
               <ResultView value={visibleStepTest.result?.output} skippedWrite={Boolean(visibleStepTest.result.skippedWrite)} />
               {!disabled && <Button disabled title="Test the current draft before saving its output">Save output as test data</Button>}
             </div>
-          )}
-          {currentStepResult && (
+            );
+          })()}
+          {currentStepResult && (() => {
+            const stepProvenance =
+              currentStepResult.status !== 'failed'
+                ? classifyDryRunStepProvenance({
+                    status: currentStepResult.status,
+                    type: currentStepResult.type ?? node.type,
+                    usedPinData: currentStepResult.usedPinData,
+                    skippedWrite: currentStepResult.skippedWrite,
+                    output: currentStepResult.output,
+                  })
+                : null;
+            return (
             <div className="studio-step-result">
               {currentStepResult.error && (
                 <p className="studio-error" role="alert">
                   {currentStepResult.error}
+                </p>
+              )}
+              {stepProvenance && (
+                <p className="studio-test-provenance-detail" data-provenance={stepProvenance.kind}>
+                  <Badge tone={stepProvenance.tone} className={`studio-provenance-badge is-${stepProvenance.kind}`}>
+                    {stepProvenance.label}
+                  </Badge>
+                  <span className="studio-muted">{stepProvenance.description}</span>
                 </p>
               )}
               {currentStepResult.skippedWrite && (
@@ -952,7 +1021,8 @@ export function NodeInspector({
                 </>
               )}
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 
@@ -977,6 +1047,40 @@ export function NodeInspector({
           <Disclosure className="studio-step-more" summary="More" openOnError open={keyIssue && !requiresKey ? true : undefined}>
             {extraSettings}
           </Disclosure>
+        )}
+
+        {manualReviewItemsForStep.length > 0 && (
+          <section
+            className="studio-migration-review"
+            aria-label="Migration manual review"
+            data-migration-review="required"
+          >
+            {manualReviewItemsForStep.map(item => (
+              <div key={item.path} className="studio-migration-review-item" data-review-path={item.path}>
+                <div className="studio-migration-review-head">
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <strong>
+                    {item.nodeId !== node.id
+                      ? `Manual review required · ${item.title}`
+                      : 'Manual review required before publishing'}
+                  </strong>
+                </div>
+                <ul className="studio-migration-review-reasons">
+                  {item.reasons.map((reason, idx) => (
+                    <li key={`${item.path}:reason:${idx}`}>{reason}</li>
+                  ))}
+                </ul>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={disabled}
+                  onClick={() => commitFlow(clearManualReviewAtPath(flow, item.path))}
+                >
+                  Mark reviewed
+                </Button>
+              </div>
+            ))}
+          </section>
         )}
 
         {!isTrigger && isStepDisabled(node) && (
@@ -1089,7 +1193,7 @@ export function NodeInspector({
             </button>
           );
           if (!hashDrifted && isLive && observationTarget) return createPortal(<>
-            <p>Live tool</p>
+            <p>{liveConnectDemoMode ? 'Demo mode tool' : 'Live tool'}</p>
             {observedEntry && <p className="studio-muted">Observed output schema from {observedEntry.sampleCount} sample{observedEntry.sampleCount === 1 ? '' : 's'}</p>}
             {refresh}
           </>, observationTarget);
@@ -1110,7 +1214,7 @@ export function NodeInspector({
                 {refresh}
                 <p className="text-ds-danger">This tool has changed.</p>
               </>}
-              {!hashDrifted && isLive && <p>Live tool</p>}
+              {!hashDrifted && isLive && <p>{liveConnectDemoMode ? 'Demo mode tool' : 'Live tool'}</p>}
               <div className="studio-toolbar-group">
                 {!hashDrifted && refresh}
                 {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (
@@ -1682,6 +1786,20 @@ export function NodeInspector({
                   <Badge tone="warn">A signing secret is required</Badge>
                   <p className="studio-muted">{providerMeta.setupSummary}</p>
                 </>}
+                <WebhookSecretRefField
+                  node={node}
+                  disabled={disabled}
+                  connectedAccounts={connectedAccounts}
+                  onChange={onChange}
+                />
+                <TriggerEndpointShare
+                  flowSlug={flow.slug}
+                  kind="webhook"
+                  webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
+                  dataSource={dataSource}
+                  published={flowPublished}
+                  apiPublicUrl={apiPublicUrl}
+                />
                 <Disclosure summary="For developers" open>
                   {startSettings}
                   <div className="studio-meta-block">
@@ -1775,18 +1893,34 @@ export function NodeInspector({
                 onChange={event => updateField('submitLabel', event.target.value)}
               />
             </label>
-            {Array.isArray(node.fields) && (
-              <div className="studio-form-list mt-4">
-                <span>Form fields · {node.fields.length} configured</span>
-                <div className="studio-form-fields">{node.fields.map((field, index) => field && typeof field === 'object' && (
-                  <div key={index} className="grid grid-cols-2 gap-1 py-2">
-                    <span>{String(field.label ?? field.name ?? index + 1)}</span>
-                    <span className="text-right">{field.type === 'string' ? 'Text' : field.type === 'textarea' ? 'Text area' : displayField(String(field.type ?? ''))}{field.required ? ', required' : ''}</span>
-                  </div>
-                ))}</div>
-              </div>
-            )}
+            <FormFieldsEditor node={node} disabled={disabled} onChange={onChange} />
             <p className="studio-help">Use a text field for codes and postcodes.</p>
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="form"
+              dataSource={dataSource}
+              published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
+            />
+          </>
+        )}
+
+        {isTrigger && node.type === 'email' && (
+          <>
+            <EmailTriggerFields
+              node={node}
+              disabled={disabled}
+              connectedAccounts={connectedAccounts}
+              onChange={onChange}
+            />
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="email"
+              webhookSecretRef={typeof node.webhookSecretRef === 'string' ? node.webhookSecretRef : undefined}
+              dataSource={dataSource}
+              published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
+            />
           </>
         )}
 
@@ -1815,6 +1949,13 @@ export function NodeInspector({
               />
             </label>
             <p className="studio-help">Browser chat is available when the link allows direct messages.</p>
+            <TriggerEndpointShare
+              flowSlug={flow.slug}
+              kind="chat"
+              dataSource={dataSource}
+              published={flowPublished}
+              apiPublicUrl={apiPublicUrl}
+            />
             <Disclosure summary="For developers" open>
               <label className="studio-field">
                 <span className="studio-field-label">Session key path</span>
@@ -2071,6 +2212,13 @@ export function NodeInspector({
                 </label>
               </>
             )}
+
+            <HttpExtrasFields
+              node={node}
+              disabled={disabled}
+              onChange={onChange}
+              exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
+            />
 
             <label className="studio-field">
               <span className="studio-field-label">Read more pages</span>
@@ -2359,6 +2507,18 @@ export function NodeInspector({
       {!isTrigger && <ControlStepFields detailsTarget={expressionTarget} key={node.id} node={node} flow={flow} paths={expressionPaths}
         disabled={disabled} manifests={manifests} dataSource={dataSource} parallelJoin={!skippable && node.type === 'merge'}
         update={updateField} onChange={onChange} />}
+      {!isTrigger && (
+        <DataAndCoreNodeFields
+          key={`${node.id}:${node.type}`}
+          node={node}
+          disabled={disabled}
+          connectProfileSlug={connectProfileSlug}
+          connectTools={connectTools}
+          connectedAccounts={connectedAccounts}
+          onChange={onChange}
+          exprCtx={{ expressionPaths, allowedIds, previewContext: previewBundle.context, wasmKernel }}
+        />
+      )}
       {schema && !isTrigger && !(schema.type === 'object' && !Object.keys(schema.properties ?? {}).length && !schema.required?.length && !schema.description && node.type === 'connect_tool') && (
         <section className="studio-inspector-section">
           <SourceTarget.Provider value={sourceTarget}>
@@ -2560,26 +2720,46 @@ export function NodeInspector({
 
           <p className="studio-help">JavaScript, TypeScript or WebAssembly / TransformSpec.</p>
           {!isWasmMode && (
-            <label className="studio-field">
-              <span className="studio-field-label">Source code</span>
-              <textarea
-                aria-label="Inline code source"
-                className="studio-textarea mono"
-                rows={4}
-                spellCheck={false}
-                disabled={disabled}
-                placeholder={'export default function run(input) {\n  return input;\n}'}
-                value={typeof node.code === 'string' ? node.code : ''}
-                onChange={event => {
-                  const next: StudioNode = { ...node, code: event.target.value };
-                  if (!next.language || next.language === 'wasm') {
-                    next.language = 'javascript';
-                  }
-                  onChange(next);
-                }}
-              />
-            </label>
+            <CodeNodeEditor
+              label="Source code"
+              disabled={disabled}
+              language={node.language === 'typescript' || node.language === 'ts' ? 'typescript' : 'javascript'}
+              value={typeof node.code === 'string' ? node.code : ''}
+              previewInput={
+                flow.pinData && Object.keys(flow.pinData).length > 0
+                  ? buildPreviewInput(flow, node.id)
+                  : node.input === undefined || (isCodeInputExpr(node.input) && node.input.$expr === 'trigger')
+                    ? previewBundle.triggerPayload
+                    : buildPreviewInput(flow, node.id)
+              }
+              onChange={nextCode => {
+                const next: StudioNode = { ...node, code: nextCode };
+                if (!next.language || next.language === 'wasm') {
+                  next.language = 'javascript';
+                }
+                onChange(next);
+              }}
+              onLanguageChange={nextLang => {
+                const next: StudioNode = { ...node, language: nextLang };
+                delete next.wasmBase64;
+                delete next.transformSpec;
+                if (typeof next.code !== 'string' || !next.code.trim()) {
+                  next.code =
+                    nextLang === 'typescript'
+                      ? 'export default function run(input: Record<string, unknown>) {\n  return input;\n}'
+                      : 'export default function run(input) {\n  return input;\n}';
+                }
+                onChange(next);
+              }}
+            />
           )}
+
+          <CodeWasmAndTimeoutFields
+            node={node}
+            isWasmMode={isWasmMode}
+            disabled={disabled}
+            onChange={onChange}
+          />
 
           <div className="studio-field">
             <div className="studio-code-mode">

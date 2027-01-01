@@ -22,7 +22,7 @@ services:
     volumes:
       - quickstart-pg-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U flows_admin -d archway_flows"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U flows_admin -d archway_flows"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -133,7 +133,7 @@ services:
       - "mkdir -p /data && chown 1000:1000 /data && chmod 0755 /data"
 
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.10.2
     depends_on:
       temporal-init:
         condition: service_completed_successfully
@@ -185,10 +185,14 @@ services:
       ARCHWAY_FLOWS_ORG_ID: "${ARCHWAY_FLOWS_ORG_ID:-org_demo}"
       ARCHWAY_FLOWS_INGRESS_ORG_SLUG: "${ARCHWAY_FLOWS_INGRESS_ORG_SLUG:-demo}"
       ARCHWAY_FLOWS_INGRESS_TARGETS_JSON:
-      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:-}"
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
       ARCHWAY_FLOWS_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_WEBHOOK_SECRET:-}"
+      ARCHWAY_FLOWS_WH_SHOPIFY: "${ARCHWAY_FLOWS_WH_SHOPIFY:-}"
+      ARCHWAY_FLOWS_WH_LOOP_RETURNS: "${ARCHWAY_FLOWS_WH_LOOP_RETURNS:-}"
+      ARCHWAY_FLOWS_WH_RECHARGE: "${ARCHWAY_FLOWS_WH_RECHARGE:-}"
       ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET: "${ARCHWAY_FLOWS_LEDGER_WEBHOOK_SECRET:-}"
       ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER:-}"
       ARCHWAY_FLOWS_FORWARDED_IP_SECRET: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET:-}"
       ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET_PREVIOUS:-}"
       ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS: "${ARCHWAY_FLOWS_CALLBACK_ENCRYPTION_KEYS:-}"
@@ -219,20 +223,73 @@ services:
       timeout: 3s
       retries: 20
 
+  commerce-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: commerce-mcp
+    networks:
+      default:
+        aliases:
+          - flows-worker
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${COMMERCE_MCP_PORT:-4105}:4105"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4105"
+      COMMERCE_MCP_TOKEN: "${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}"
+      COMMERCE_MCP_MODE: "${COMMERCE_MCP_MODE:-}"
+      COMMERCE_MCP_DEMO_MODE: "${COMMERCE_MCP_DEMO_MODE:-1}"
+      SHOPIFY_SHOP_DOMAIN: "${SHOPIFY_SHOP_DOMAIN:-}"
+      SHOPIFY_ACCESS_TOKEN: "${SHOPIFY_ACCESS_TOKEN:-}"
+      SHOPIFY_CLIENT_ID: "${SHOPIFY_CLIENT_ID:-}"
+      SHOPIFY_CLIENT_SECRET: "${SHOPIFY_CLIENT_SECRET:-}"
+      SHOPIFY_API_VERSION: "${SHOPIFY_API_VERSION:-2026-10}"
+      SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      KLAVIYO_API_KEY: "${KLAVIYO_API_KEY:-}"
+      GORGIAS_DOMAIN: "${GORGIAS_DOMAIN:-}"
+      GORGIAS_EMAIL: "${GORGIAS_EMAIL:-}"
+      GORGIAS_API_KEY: "${GORGIAS_API_KEY:-}"
+      ZENDESK_SUBDOMAIN: "${ZENDESK_SUBDOMAIN:-}"
+      ZENDESK_EMAIL: "${ZENDESK_EMAIL:-}"
+      ZENDESK_API_TOKEN: "${ZENDESK_API_TOKEN:-}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      HUBSPOT_ACCESS_TOKEN: "${HUBSPOT_ACCESS_TOKEN:-}"
+      GOOGLE_SHEETS_ACCESS_TOKEN: "${GOOGLE_SHEETS_ACCESS_TOKEN:-}"
+      SHIPSTATION_API_KEY: "${SHIPSTATION_API_KEY:-}"
+      SHIPSTATION_API_SECRET: "${SHIPSTATION_API_SECRET:-}"
+      RECHARGE_API_TOKEN: "${RECHARGE_API_TOKEN:-}"
+      RECHARGE_API_VERSION: "${RECHARGE_API_VERSION:-2021-11}"
+      LOOP_RETURNS_API_KEY: "${LOOP_RETURNS_API_KEY:-}"
+      COMMERCE_MCP_OPENAPI_PACKS: "${COMMERCE_MCP_OPENAPI_PACKS:-}"
+      COMMERCE_MCP_OPENAPI_AUTH_JSON: "${COMMERCE_MCP_OPENAPI_AUTH_JSON:-}"
+      COMMERCE_MCP_CREDENTIALS_JSON: "${COMMERCE_MCP_CREDENTIALS_JSON:-}"
+      COMMERCE_MCP_CREDENTIALS_FILE: "${COMMERCE_MCP_CREDENTIALS_FILE:-}"
+      COMMERCE_MCP_MASTER_KEY: "${COMMERCE_MCP_MASTER_KEY:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4105/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   flows-worker:
     build:
       context: .
       dockerfile: Dockerfile
       target: worker
+    network_mode: "service:commerce-mcp"
     depends_on:
+      commerce-mcp:
+        condition: service_healthy
       blobs-init:
         condition: service_completed_successfully
       flows-api:
         condition: service_healthy
       temporal:
         condition: service_healthy
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
       - quickstart-blobs:/var/lib/archway-flows/blobs
     environment:
@@ -246,14 +303,42 @@ services:
       ARCHWAY_FLOWS_BRIDGE_SECRET: "${ARCHWAY_FLOWS_BRIDGE_SECRET:?Set ARCHWAY_FLOWS_BRIDGE_SECRET in .env}"
       ARCHWAY_FLOWS_BLOB_DIR: "/var/lib/archway-flows/blobs"
       ARCHWAY_FLOWS_SINGLE_TENANT_DEV: "${ARCHWAY_FLOWS_SINGLE_TENANT_DEV:-1}"
+      ARCHWAY_FLOWS_STANDALONE_APPROVALS: "${ARCHWAY_FLOWS_STANDALONE_APPROVALS:-1}"
       ARCHWAY_FLOWS_CONNECT_BINDINGS: "${ARCHWAY_FLOWS_CONNECT_BINDINGS:-}"
-      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-}"
-      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-}"
-      ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:?Set ACTION_LEDGER_URL in .env}"
-      ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:?Set ACTION_LEDGER_API_KEY in .env}"
+      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-http://127.0.0.1:4105/api/mcp}"
+      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}}"
+      ACTION_LEDGER_URL: "${ACTION_LEDGER_URL:-}"
+      ACTION_LEDGER_API_KEY: "${ACTION_LEDGER_API_KEY:-}"
+      ARCHWAY_FLOWS_AGENT_WORKER_URL:
       ARCHWAY_FLOWS_WORKER_THREADS: "${ARCHWAY_FLOWS_WORKER_THREADS:-4}"
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7234 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"ok.:true\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  agent-worker:
+    profiles: ["agents"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: agent-worker
+    network_mode: "service:commerce-mcp"
+    depends_on:
+      commerce-mcp:
+        condition: service_healthy
+    environment:
+      HOST: "127.0.0.1"
+      PORT: "4106"
+      ARCHWAY_FLOWS_INTERNAL_SECRET: "${ARCHWAY_FLOWS_INTERNAL_SECRET:?Set ARCHWAY_FLOWS_INTERNAL_SECRET in .env}"
+      ARCHWAY_AGENT_LLM_BASE_URL: "${ARCHWAY_AGENT_LLM_BASE_URL:-}"
+      ARCHWAY_AGENT_LLM_API_KEY: "${ARCHWAY_AGENT_LLM_API_KEY:-}"
+      ARCHWAY_AGENT_LLM_MODEL: "${ARCHWAY_AGENT_LLM_MODEL:-gpt-4o-mini}"
+      ARCHWAY_CONNECT_URL: "${ARCHWAY_CONNECT_URL:-http://127.0.0.1:4105/api/mcp}"
+      ARCHWAY_CONNECT_TOKEN: "${ARCHWAY_CONNECT_TOKEN:-${COMMERCE_MCP_TOKEN:?Set COMMERCE_MCP_TOKEN in .env}}"
+      ARCHWAY_AGENT_ALLOW_LOOPBACK_HTTP: "${ARCHWAY_AGENT_ALLOW_LOOPBACK_HTTP:-1}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4106/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -275,7 +360,7 @@ services:
       ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HEADER:-}"
       ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS: "${ARCHWAY_FLOWS_TRUSTED_PROXY_HOPS:-}"
       ARCHWAY_FLOWS_FORWARDED_IP_SECRET: "${ARCHWAY_FLOWS_FORWARDED_IP_SECRET:-}"
-      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:-}"
+      ARCHWAY_FLOWS_TOKEN: "${ARCHWAY_FLOWS_TOKEN:?Set ARCHWAY_FLOWS_TOKEN in .env}"
       ACTION_LEDGER_PUBLIC_URL: "${ACTION_LEDGER_PUBLIC_URL:-}"
       CONNECT_CONSOLE_PUBLIC_URL: "${CONNECT_CONSOLE_PUBLIC_URL:-}"
       ARCHWAY_CONSOLE_URL: "${ARCHWAY_CONSOLE_URL:-}"

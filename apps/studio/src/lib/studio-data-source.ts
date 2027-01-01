@@ -38,6 +38,7 @@ export function createStudioSession(
     return response;
   } : undefined;
   return {
+    apiEnabled,
     dataSource: !apiEnabled && orgId ? createStandaloneDataSource() : getStudioDataSource(apiEnabled, scopedFetch),
     bindings: createWave5bClient({ fetch: scopedFetch }),
     operations: createWave5cClient({ fetch: scopedFetch }),

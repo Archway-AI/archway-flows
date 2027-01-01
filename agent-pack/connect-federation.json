@@ -33,7 +33,7 @@
     },
     {
       "id": "archway-flows-control-plane",
-      "description": "Control plane MCP server exposing the 14 built-in archway_flows_* tools for authoring, validation, simulation, publishing, and run observation.",
+      "description": "Control plane MCP server exposing the 24 built-in archway_flows_* tools for authoring, validation, simulation, publishing, and run observation.",
       "transport": "streamable_http",
       "url": "https://api.flows.example.com/v1/mcp/control-plane",
       "requiredScopes": [

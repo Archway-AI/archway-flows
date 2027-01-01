@@ -275,8 +275,9 @@ fn integer_sums_stay_exact_and_serialization_rejects_out_of_range_totals() {
         Err(DataError::NonFiniteNumber)
     ));
     assert!(SumResult::Float(f64::NAN).to_json().is_err());
+    assert_eq!(sum(&[json!("2")], None).unwrap(), SumResult::Integer(2));
     assert!(matches!(
-        sum(&[json!("2")], None),
+        sum(&[json!("abc")], None),
         Err(DataError::NotANumber)
     ));
 }
@@ -595,4 +596,169 @@ proptest! {
         prop_assert_eq!(sum(&pair, None).unwrap(), SumResult::Integer(i128::from(a) + i128::from(b)));
         prop_assert_eq!(compare_json_values(&pair[0], &pair[1]), i128::from(a).cmp(&i128::from(b)));
     }
+}
+
+#[test]
+fn split_out_supports_ignore_missing_and_parent_prefix() {
+    let order = json!({
+        "id": "order-1",
+        "currency": "USD",
+        "line_items": [
+            {"id": "li-1", "sku": "HAT", "price": "19.99"},
+            {"id": "li-2", "sku": "TEE", "price": "25.00"}
+        ]
+    });
+    let spec: SplitOutSpec = serde_json::from_value(json!({
+        "path": "line_items",
+        "includeParentFields": ["id", "currency"],
+        "parentPrefix": "order_"
+    }))
+    .unwrap();
+    assert_eq!(
+        split_out(&order, &spec).unwrap(),
+        [
+            json!({"order_id": "order-1", "order_currency": "USD", "id": "li-1", "sku": "HAT", "price": "19.99"}),
+            json!({"order_id": "order-1", "order_currency": "USD", "id": "li-2", "sku": "TEE", "price": "25.00"})
+        ]
+    );
+
+    let missing_spec: SplitOutSpec = serde_json::from_value(json!({
+        "path": "trigger.line_items",
+        "includeParentFields": ["trigger.id"],
+        "parentPrefix": "order_",
+        "ignoreMissing": true
+    }))
+    .unwrap();
+    assert_eq!(
+        split_out(&json!({"trigger": {"id": "o1"}}), &missing_spec).unwrap(),
+        Vec::<Value>::new()
+    );
+    assert_eq!(
+        split_out(
+            &json!({"trigger": {"id": "o1", "line_items": null}}),
+            &missing_spec
+        )
+        .unwrap(),
+        Vec::<Value>::new()
+    );
+    assert!(matches!(
+        split_out(
+            &json!({"trigger": {"id": "o1", "line_items": "bad"}}),
+            &missing_spec
+        ),
+        Err(DataError::NotAnArray)
+    ));
+}
+
+#[test]
+fn aggregate_handles_numeric_strings_exact_decimals_and_new_ops() {
+    let items = [
+        json!({"sku": "A", "price": "19.99", "tag": "vip"}),
+        json!({"sku": "B", "price": "0.01", "tag": "vip"}),
+        json!({"sku": "C", "price": "100.00", "tag": "std"}),
+        json!({"sku": "D", "price": null, "tag": null}),
+    ];
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::Sum {
+                field: Some("price".into())
+            }
+        )
+        .unwrap(),
+        json!(120)
+    );
+    assert_eq!(
+        aggregate(
+            &[json!(0.1), json!(0.2)],
+            &AggregateSpec::Sum { field: None }
+        )
+        .unwrap(),
+        json!(0.3)
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::Min {
+                field: Some("price".into())
+            }
+        )
+        .unwrap(),
+        json!("0.01")
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::Max {
+                field: Some("price".into())
+            }
+        )
+        .unwrap(),
+        json!("100.00")
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::Avg {
+                field: Some("price".into())
+            }
+        )
+        .unwrap(),
+        json!(40)
+    );
+    assert_eq!(
+        aggregate(&[json!(1), json!(2)], &AggregateSpec::Avg { field: None }).unwrap(),
+        json!(1.5)
+    );
+    assert_eq!(
+        aggregate(&[Value::Null], &AggregateSpec::Avg { field: None }).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::First {
+                field: Some("sku".into())
+            }
+        )
+        .unwrap(),
+        json!("A")
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::Last {
+                field: Some("tag".into())
+            }
+        )
+        .unwrap(),
+        json!("std")
+    );
+    assert_eq!(
+        aggregate(
+            &items,
+            &AggregateSpec::CountDistinct {
+                field: Some("tag".into())
+            }
+        )
+        .unwrap(),
+        json!(2)
+    );
+    assert_eq!(
+        aggregate_legacy(
+            &[json!(0.1), json!(0.2)],
+            &AggregateSpec::Sum { field: None }
+        )
+        .unwrap(),
+        json!(0.1_f64 + 0.2_f64)
+    );
+    assert!(matches!(
+        aggregate_legacy(
+            &items,
+            &AggregateSpec::Sum {
+                field: Some("price".into())
+            }
+        ),
+        Err(DataError::NotANumber)
+    ));
 }

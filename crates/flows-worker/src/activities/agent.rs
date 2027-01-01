@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -689,10 +692,150 @@ pub trait AgentExecutor: Send + Sync {
     async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult, AgentExecError>;
 }
 
+#[async_trait]
+pub(crate) trait AgentDnsResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, std::io::Error>;
+}
+
+struct SystemAgentDnsResolver;
+
+#[async_trait]
+impl AgentDnsResolver for SystemAgentDnsResolver {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, std::io::Error> {
+        let addrs = tokio::net::lookup_host((host, port)).await?;
+        Ok(addrs.collect())
+    }
+}
+
 pub struct HttpAgentExecutor {
-    client: Client,
     endpoint: Url,
     secret: String,
+    allow_private_http: bool,
+    dns_resolver: Arc<dyn AgentDnsResolver>,
+}
+
+const AWS_IPV6_METADATA: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+fn is_forbidden_agent_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn is_forbidden_agent_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_agent_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_agent_ipv4(v4);
+            }
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6 == AWS_IPV6_METADATA
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified())
+        }
+    }
+}
+
+fn is_private_agent_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if is_forbidden_agent_ipv4(v4) {
+        return false;
+    }
+    v4.is_loopback() || v4.is_private()
+}
+
+fn is_allowed_resolved_agent_ip(
+    ip: std::net::IpAddr,
+    scheme: &str,
+    allow_private_http: bool,
+) -> bool {
+    if is_forbidden_agent_ip(ip) {
+        return false;
+    }
+    if scheme == "https" {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if allow_private_http {
+                is_private_agent_ipv4(v4)
+            } else {
+                v4.is_loopback()
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return if allow_private_http {
+                    is_private_agent_ipv4(v4)
+                } else {
+                    v4.is_loopback()
+                };
+            }
+            if allow_private_http {
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            } else {
+                v6.is_loopback()
+            }
+        }
+    }
+}
+
+fn is_private_agent_http_host(host: &str) -> bool {
+    if matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_private_agent_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_private_agent_ipv4(v4);
+                }
+                if v6 == AWS_IPV6_METADATA || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    return false;
+                }
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            }
+        };
+    }
+    let lower = host.to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    if matches!(
+        normalized,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || normalized.starts_with("metadata.")
+    {
+        return false;
+    }
+    // Docker Compose / cluster service names (single-label hostnames) and private local suffixes.
+    let is_single_label = !lower.is_empty()
+        && !lower.contains('.')
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    is_single_label
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".docker")
 }
 
 impl HttpAgentExecutor {
@@ -700,14 +843,22 @@ impl HttpAgentExecutor {
         base_url: impl AsRef<str>,
         internal_secret: impl Into<String>,
     ) -> Result<Self, &'static str> {
+        Self::new_with_private_http(base_url, internal_secret, false)
+    }
+
+    pub fn new_with_private_http(
+        base_url: impl AsRef<str>,
+        internal_secret: impl Into<String>,
+        allow_private_http: bool,
+    ) -> Result<Self, &'static str> {
         const INVALID: &str = "invalid ARCHWAY_FLOWS_AGENT_WORKER_URL";
         let base_url = base_url.as_ref();
         let mut endpoint = Url::parse(base_url).map_err(|_| INVALID)?;
-        let loopback = matches!(
-            endpoint.host_str(),
-            Some("127.0.0.1" | "[::1]" | "localhost")
-        );
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+        let http_allowed = endpoint.host_str().is_some_and(|host| {
+            matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+                || (allow_private_http && is_private_agent_http_host(host))
+        });
+        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && http_allowed))
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.path() != "/"
@@ -719,16 +870,70 @@ impl HttpAgentExecutor {
         endpoint.set_path(AGENT_PATH);
         crate::init_crypto_provider();
         Ok(Self {
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .pool_max_idle_per_host(16)
-                .tcp_nodelay(true)
-                .build()
-                .map_err(|_| "invalid agent HTTP client configuration")?,
             endpoint,
             secret: internal_secret.into(),
+            allow_private_http,
+            dns_resolver: Arc::new(SystemAgentDnsResolver),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dns_resolver(mut self, resolver: Arc<dyn AgentDnsResolver>) -> Self {
+        self.dns_resolver = resolver;
+        self
+    }
+
+    async fn pinned_client(&self) -> Result<Client, AgentExecError> {
+        let host = self
+            .endpoint
+            .host_str()
+            .ok_or_else(|| AgentExecError::Rejected.unexecuted())?;
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = self
+            .endpoint
+            .port_or_known_default()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| AgentExecError::Rejected.unexecuted())?;
+        let literal_ip = bare_host.parse::<std::net::IpAddr>().ok();
+        let pinned_addrs: Vec<std::net::SocketAddr> = match literal_ip {
+            Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            None => {
+                let resolved = self
+                    .dns_resolver
+                    .resolve(bare_host, port)
+                    .await
+                    .map_err(|_| AgentExecError::ModelError.unexecuted())?;
+                let mut unique = Vec::with_capacity(resolved.len());
+                for addr in resolved {
+                    let normalized = std::net::SocketAddr::new(addr.ip(), port);
+                    if !unique.contains(&normalized) {
+                        unique.push(normalized);
+                    }
+                }
+                unique
+            }
+        };
+        if pinned_addrs.is_empty()
+            || pinned_addrs.iter().any(|addr| {
+                !is_allowed_resolved_agent_ip(
+                    addr.ip(),
+                    self.endpoint.scheme(),
+                    self.allow_private_http,
+                )
+            })
+        {
+            return Err(AgentExecError::Rejected.unexecuted());
+        }
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .tcp_nodelay(true);
+        if literal_ip.is_none() {
+            builder = builder.resolve_to_addrs(bare_host, &pinned_addrs);
+        }
+        builder
+            .build()
+            .map_err(|_| AgentExecError::Rejected.unexecuted())
     }
 }
 
@@ -743,8 +948,8 @@ impl AgentExecutor for HttpAgentExecutor {
         if signature.is_empty() {
             return Err(AgentExecError::Rejected.unexecuted());
         }
-        let mut response = self
-            .client
+        let client = self.pinned_client().await?;
+        let mut response = client
             .post(self.endpoint.clone())
             .header("x-archway-internal-signature", signature)
             .header("x-archway-org-id", &request.org_id)
@@ -951,7 +1156,7 @@ impl FlowActivities {
                 return Err(failure("WARRANT_ORG_MISMATCH", true));
             }
             warrant.warrant_token = self
-                .ledger
+                .require_ledger()?
                 .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
                 .await
                 .map_err(|_| failure("WARRANT_INVALID", true))?;
@@ -972,7 +1177,7 @@ impl FlowActivities {
                 return Err(failure("WARRANT_BINDING_MISMATCH", true));
             }
             warrant.warrant_token = self
-                .ledger
+                .require_ledger()?
                 .resolve_warrant(&org_id, &warrant.action_id, &warrant.warrant_token)
                 .await
                 .map_err(|_| failure("WARRANT_INVALID", true))?;
@@ -1149,6 +1354,7 @@ mod tests {
         for base in [
             "invalid",
             "http://agent.example",
+            "http://agent-worker:4103",
             "http://localhost.example",
             "http://[::2]",
             "ftp://localhost",
@@ -1160,6 +1366,364 @@ mod tests {
         ] {
             assert!(HttpAgentExecutor::new(base, "test").is_err(), "{base}");
         }
+
+        for base in [
+            "http://agent-worker:4103",
+            "http://agent.internal:4103",
+            "http://10.0.0.5:4103",
+            "http://172.18.0.4:4103",
+            "http://192.168.1.20:4103",
+            "http://[fd00::1]:4103",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(base, "test", true).is_ok(),
+                "{base}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(base, "test", false).is_err(),
+                "{base}"
+            );
+        }
+        for blocked in [
+            "http://169.254.169.254:80",
+            "http://[fe80::1]:4103",
+            "http://[fd00:ec2::254]/",
+            "http://metadata/",
+            "http://metadata./",
+            "http://metadata.google.internal/",
+            "http://metadata.google.internal./",
+            "http://metadata.goog/",
+            "http://metadata.internal/",
+            "http://instance-data/",
+            "http://instance-data.ec2.internal/",
+            "http://agent.example:4103",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", true).is_err(),
+                "{blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_agent_executor_handles_ipv4_mapped_ipv6_addresses() {
+        for blocked in [
+            "http://[::ffff:169.254.169.254]:8080",
+            "http://[::ffff:169.254.0.1]:8080",
+            "http://[::ffff:8.8.8.8]:8080",
+            "http://[::ffff:192.0.2.1]:8080",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", true).is_err(),
+                "expected blocked with allow_private_http=true: {blocked}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", false).is_err(),
+                "expected blocked with allow_private_http=false: {blocked}"
+            );
+        }
+        for allowed in [
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:10.0.0.5]:8080",
+            "http://[::ffff:172.18.0.4]:8080",
+            "http://[::ffff:192.168.1.20]:8080",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(allowed, "test", true).is_ok(),
+                "expected allowed with allow_private_http=true: {allowed}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(allowed, "test", false).is_err(),
+                "expected rejected with allow_private_http=false: {allowed}"
+            );
+        }
+        assert!(!is_private_agent_http_host("[::ffff:169.254.169.254]"));
+        assert!(!is_private_agent_http_host("[::ffff:a9fe:a9fe]"));
+        assert!(is_private_agent_http_host("[::ffff:127.0.0.1]"));
+        assert!(is_private_agent_http_host("[::ffff:7f00:1]"));
+        assert!(is_private_agent_http_host("[::ffff:10.0.0.5]"));
+        assert!(is_private_agent_http_host("[::ffff:a00:5]"));
+    }
+
+    #[tokio::test]
+    async fn http_agent_executor_refuses_redirect_to_metadata_endpoint() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        async fn spawn_redirect_server(
+            status_line: &'static str,
+            location: String,
+        ) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let contacted = Arc::new(AtomicBool::new(false));
+            let contacted_flag = contacted.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    contacted_flag.store(true, Ordering::SeqCst);
+                    read_http_request(&mut stream).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (base, contacted, handle)
+        }
+
+        let make_request = || -> AgentRunRequest {
+            serde_json::from_value(json!({
+                "orgId": "org",
+                "connectProfileSlug": "primary",
+                "instructions": "test redirect",
+                "allowedTools": ["read"],
+                "maxSteps": 1,
+                "timeoutMs": 5_000,
+                "outputSchema": {"type": "object"}
+            }))
+            .unwrap()
+        };
+
+        // 1. 302 redirect targeting cloud metadata IP is never followed.
+        let (meta_base, meta_redirect_hit, meta_server) = spawn_redirect_server(
+            "302 Found",
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+        )
+        .await;
+        let meta_agent =
+            HttpAgentExecutor::new_with_private_http(&meta_base, "test", true).unwrap();
+        let err = meta_agent.run(make_request()).await.err().unwrap();
+        assert_eq!(err, AgentExecError::Rejected);
+        assert!(!err.is_retryable());
+        assert!(meta_redirect_hit.load(Ordering::SeqCst));
+        meta_server.abort();
+
+        // 2. 302 and 307 redirects targeting a live local listener never contact the target.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_contacted = Arc::new(AtomicBool::new(false));
+        let target_flag = target_contacted.clone();
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_flag.store(true, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"ok\":true,\"output\":{}}",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let target_url = format!("http://{target_addr}/latest/meta-data/");
+        for status_line in ["302 Found", "307 Temporary Redirect"] {
+            let (redirect_base, redirect_hit, redirect_server) =
+                spawn_redirect_server(status_line, target_url.clone()).await;
+            let agent =
+                HttpAgentExecutor::new_with_private_http(&redirect_base, "test", true).unwrap();
+            let err = agent.run(make_request()).await.err().unwrap();
+            assert_eq!(err, AgentExecError::Rejected, "{status_line}");
+            assert!(!err.is_retryable(), "{status_line}");
+            assert!(redirect_hit.load(Ordering::SeqCst), "{status_line}");
+            redirect_server.abort();
+        }
+
+        tokio::task::yield_now().await;
+        assert!(
+            !target_contacted.load(Ordering::SeqCst),
+            "redirect target listener must never be contacted"
+        );
+        target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_agent_executor_resolves_pins_ip_and_rejects_metadata_dns_rebinding() {
+        use std::net::{IpAddr, SocketAddr};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        struct FixedAgentDns(Vec<SocketAddr>);
+        #[async_trait]
+        impl AgentDnsResolver for FixedAgentDns {
+            async fn resolve(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> Result<Vec<SocketAddr>, std::io::Error> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let make_request = || -> AgentRunRequest {
+            serde_json::from_value(json!({
+                "orgId": "org",
+                "connectProfileSlug": "primary",
+                "instructions": "test dns pinning",
+                "allowedTools": ["read"],
+                "maxSteps": 1,
+                "timeoutMs": 5_000,
+                "outputSchema": {"type": "object"}
+            }))
+            .unwrap()
+        };
+
+        // 1. Hostname resolves via AgentDnsResolver to local listener and pins the validated IP.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_srv = hit.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hit_srv.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true,"output":{"pinned":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let pinned_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://agent-worker.internal:{}", addr.port()),
+            "test-secret",
+            true,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![addr])));
+        let result = pinned_agent.run(make_request()).await.unwrap();
+        assert_eq!(result.output, Some(json!({"pinned": true})));
+        assert!(hit.load(Ordering::SeqCst));
+
+        // 2. DNS rebinding to any metadata / link-local / unspecified IP (even mixed with loopback) fails closed.
+        let bad_ips: &[&str] = &[
+            "169.254.169.254",
+            "169.254.0.1",
+            "0.0.0.0",
+            "100.100.100.200",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::",
+        ];
+        for raw_ip in bad_ips {
+            let ip: IpAddr = raw_ip.parse().unwrap();
+            let bad_addr = SocketAddr::new(ip, addr.port());
+            // Pure bad answer AND mixed [good, bad] answer must both fail closed without contacting server.
+            for answers in [vec![bad_addr], vec![addr, bad_addr]] {
+                hit.store(false, Ordering::SeqCst);
+                let agent = HttpAgentExecutor::new_with_private_http(
+                    format!("http://agent-worker.internal:{}", addr.port()),
+                    "test-secret",
+                    true,
+                )
+                .unwrap()
+                .with_dns_resolver(Arc::new(FixedAgentDns(answers)));
+                let err = agent.run(make_request()).await.err().unwrap();
+                assert_eq!(
+                    err,
+                    AgentExecError::Rejected.unexecuted(),
+                    "expected rejection for {raw_ip}"
+                );
+                assert!(!err.is_retryable(), "expected non-retryable for {raw_ip}");
+                assert!(err.is_unexecuted(), "expected unexecuted for {raw_ip}");
+                assert!(
+                    !hit.load(Ordering::SeqCst),
+                    "listener must not be contacted when DNS includes {raw_ip}"
+                );
+            }
+            // HTTPS endpoints must ALSO reject forbidden metadata/link-local/unspecified IPs.
+            assert!(
+                !is_allowed_resolved_agent_ip(ip, "https", false),
+                "https must reject {raw_ip}"
+            );
+        }
+
+        // 3. Public IP on cleartext private HTTP and private IP on loopback-only HTTP fail closed.
+        let public_addr = SocketAddr::new("93.184.216.34".parse().unwrap(), addr.port());
+        let pub_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://agent-worker.internal:{}", addr.port()),
+            "test-secret",
+            true,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![public_addr])));
+        assert_eq!(
+            pub_agent.run(make_request()).await.err().unwrap(),
+            AgentExecError::Rejected.unexecuted()
+        );
+
+        let private_addr = SocketAddr::new("10.0.0.5".parse().unwrap(), addr.port());
+        let localhost_agent = HttpAgentExecutor::new_with_private_http(
+            format!("http://localhost:{}", addr.port()),
+            "test-secret",
+            false,
+        )
+        .unwrap()
+        .with_dns_resolver(Arc::new(FixedAgentDns(vec![private_addr])));
+        assert_eq!(
+            localhost_agent.run(make_request()).await.err().unwrap(),
+            AgentExecError::Rejected.unexecuted()
+        );
+
+        // Localhost IPv4 and IPv6 remain allowed for sidecars.
+        assert!(is_allowed_resolved_agent_ip(
+            "127.0.0.1".parse().unwrap(),
+            "http",
+            false
+        ));
+        assert!(is_allowed_resolved_agent_ip(
+            "::1".parse().unwrap(),
+            "http",
+            false
+        ));
+        server.abort();
     }
 
     #[tokio::test]
@@ -2076,6 +2640,7 @@ mod tests {
                 action_id: action.into(),
                 warrant_id: format!("war_{action}"),
                 payload_sha256: pin("c"),
+                claims: None,
             })
             .to_vec()
     }

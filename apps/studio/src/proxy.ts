@@ -1,9 +1,9 @@
 import type { NextRequest } from 'next/server';
 import { consolePageGate, readConsoleSessionDetailed, readConsoleSignInEnvConfig } from './lib/console-session';
 
-// Public chat and forms never read a Console session. API routes verify their own callers.
+// Public chat, forms, and playground never read a Console session. API routes verify their own callers.
 export const config = {
-  matcher: [{ source: '/((?!api/|_next/|forms/|chat/|favicon.ico).*)', has: [{ type: 'query', key: 'org_id' }] }],
+  matcher: [{ source: '/((?!api/|_next/|forms/|chat/|playground(?:/|$)|favicon.ico).*)', has: [{ type: 'query', key: 'org_id' }] }],
 };
 
 export async function proxy(request: NextRequest) {

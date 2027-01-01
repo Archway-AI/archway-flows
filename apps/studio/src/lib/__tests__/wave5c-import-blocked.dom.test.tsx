@@ -94,10 +94,18 @@ describe('import preview step names', () => {
           position: [400, 0],
         },
         { name: 'noop', type: 'example.unsupported', parameters: {}, position: [400, 100] },
+        {
+          name: 'Add channel',
+          type: 'n8n-nodes-base.slack',
+          parameters: { resource: 'channel', operation: 'create', channel: 'example' },
+          credentials: { slackApi: { name: 'Example' } },
+          position: [600, 0],
+        },
       ],
       connections: {
         'New stock': { main: [[{ node: 'Check inventory', type: 'main', index: 0 }]] },
         'Check inventory': { main: [[{ node: 'Alert team', type: 'main', index: 0 }], [{ node: 'noop', type: 'main', index: 0 }]] },
+        'Alert team': { main: [[{ node: 'Add channel', type: 'main', index: 0 }]] },
       },
     });
     const host = document.createElement('div');
@@ -124,19 +132,19 @@ describe('import preview step names', () => {
     expect(rows).toEqual([
       ['Shopify trigger', 'Webhook', 'Brought in'],
       ['Check inventory', 'Check', 'Brought in'],
-      ['Alert team', 'Placeholder', 'Not translated'],
-      ['noop', 'Placeholder', 'Not translated'],
+      ['Alert team', 'Outside tool', 'Needs an account'],
+      ['noop', 'Placeholder', 'Blocks publishing'],
+      ['Add channel', 'Placeholder', 'Blocks publishing'],
     ]);
-    expect(dialog.textContent).toContain('Needs an account');
-    expect(dialog.textContent).toContain('Choosing an account');
+    expect(dialog.textContent).toContain('“Add channel” is a placeholder. Choosing an account won’t make it run.');
   });
 
-  it('counts the original Shopify step once and marks both generated rows as untranslated', async () => {
+  it('counts the original Shopify step once and marks its row as untranslated', async () => {
     const source = JSON.stringify({
       name: 'Review order',
       steps: [
-        { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'tag' },
-        { id: 'tag', type: 'ACTION', action: 'add_order_tags', properties: { tags: ['vip', 'review'] } },
+        { id: 'start', type: 'TRIGGER', trigger: 'shopify/orders/create', next: 'lookup' },
+        { id: 'lookup', type: 'ACTION', action: 'get_customer_data' },
       ],
     });
     const host = document.createElement('div');
@@ -164,7 +172,7 @@ describe('import preview step names', () => {
     expect(summary?.querySelector('span')?.textContent).toBe('1 not translated');
     const rows = dialog.querySelectorAll('.studio-import-steps tbody tr');
     expect(Array.from(rows, row => row.lastElementChild?.textContent?.trim())).toEqual([
-      'Brought in', 'Not translated', 'Not translated',
+      'Brought in', 'Blocks publishing',
     ]);
   });
 });

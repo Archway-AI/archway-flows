@@ -1,0 +1,44 @@
+d9e1ed96ea298f0c52b39cb2cf921a6942cf073b5ae5e957ce728efe59988f0f
+{
+  "__metadata": {
+    "version": 0.1,
+    "name": "Payment Capture Shop Money Review Blocker"
+  },
+  "root": {
+    "steps": [
+      {
+        "step_id": "33333333-3333-4333-8333-333333333301",
+        "task_id": "shopify::admin::order_created",
+        "task_type": "TRIGGER",
+        "task_version": "0.1",
+        "name": "Order created",
+        "config_field_values": []
+      },
+      {
+        "step_id": "33333333-3333-4333-8333-333333333302",
+        "task_id": "shopify::admin::capture_payment",
+        "task_type": "ACTION",
+        "task_version": "0.1",
+        "name": "Capture payment using shop money",
+        "config_field_values": [
+          {
+            "config_field_id": "amount",
+            "value": "{{ order.totalPriceSet.shopMoney.amount }}"
+          },
+          {
+            "config_field_id": "currency",
+            "value": "{{ order.totalPriceSet.shopMoney.currencyCode }}"
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from_step_id": "33333333-3333-4333-8333-333333333301",
+        "from_port_id": "output",
+        "to_step_id": "33333333-3333-4333-8333-333333333302",
+        "to_port_id": "input"
+      }
+    ]
+  }
+}

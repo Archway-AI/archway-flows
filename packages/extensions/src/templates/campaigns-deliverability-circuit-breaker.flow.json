@@ -106,13 +106,13 @@
     {
       "id": "notify_paused",
       "type": "connect_tool",
-      "tool": "slack_postMessage",
-      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
-      "sideEffects": "idempotent",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
       "args": {
         "channel": "#ops-deliverability",
         "text": {
-          "$expr": "concat('Campaign ', steps.get_campaign.output.campaign_id, ' was paused after a deliverability alert. Check bounce and complaint rates before resuming.')"
+          "$expr": "concat('Deliverability alert for campaign ', steps.get_campaign.output.campaign_id, ' is awaiting pause approval. Check bounce and complaint rates.')"
         }
       },
       "idempotencyKey": {
@@ -122,9 +122,9 @@
     {
       "id": "notify_declined",
       "type": "connect_tool",
-      "tool": "slack_postMessage",
-      "schemaHash": "sha256:ee623f4098f7c59f50bd8b3a6d2a790606016d99b2b676cc76df62fd2acb9fbb",
-      "sideEffects": "idempotent",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
       "args": {
         "channel": "#ops-deliverability",
         "text": {
@@ -150,6 +150,11 @@
     {
       "from": "still_sending",
       "port": "true",
+      "to": "notify_paused"
+    },
+    {
+      "from": "notify_paused",
+      "port": "out",
       "to": "approve_pause"
     },
     {
@@ -166,11 +171,6 @@
       "from": "approve_pause",
       "port": "expired",
       "to": "notify_declined"
-    },
-    {
-      "from": "pause_campaign",
-      "port": "out",
-      "to": "notify_paused"
     }
   ],
   "pinData": {

@@ -60,7 +60,7 @@ echo "=== 2. Repository Invariants & Permissive OSS License Audit (Rust Crates +
 FLOWS_REQUIRE_CARGO=1 node scripts/check-invariants.mjs
 node --test scripts/check-invariants.test.mjs
 
-echo "=== 3. Postgres 18 FORCE RLS Control Plane, Extensions (6 Apps / 18 Templates), Agent Worker, CLI & Studio Tests ==="
+echo "=== 3. Postgres 18 FORCE RLS Control Plane, Extensions (7 Apps / 18 Templates), Agent Worker, CLI & Studio Tests ==="
 if [[ -z "${FLOWS_TEST_DATABASE_URL:-}" ]]; then
   POSTGRES_PASSWORD=$(node -p "crypto.randomUUID()")
   export POSTGRES_PASSWORD
@@ -93,7 +93,7 @@ for flow in \
 done
 node scripts/soak-phase2.mjs
 
-echo "=== 5. Live Flows Studio Next.js 16 SSR Smoke Test & Hallmark Static Audit ==="
+echo "=== 5. Live Flows Studio Next.js 16 SSR Smoke Test ==="
 studio_port=$(node -e "const server = require('node:net').createServer(); server.listen(0, '127.0.0.1', () => { console.log(server.address().port); server.close(); });")
 pnpm --filter @archwayai/flows-studio exec next start -H 127.0.0.1 -p "$studio_port" >"$verify_tmp_dir/studio.log" 2>&1 &
 studio_pid=$!
@@ -134,10 +134,8 @@ kill -TERM "$studio_pid" 2>/dev/null || true
 wait "$studio_pid" 2>/dev/null || true
 studio_pid=
 
-if [[ -f "$HOME/.agents/skills/hallmark/scripts/sloplint.mjs" ]]; then
-  node "$HOME/.agents/skills/hallmark/scripts/sloplint.mjs" apps/studio/src --scope app
-else
-  echo "Hallmark sloplint not installed on this host; skipping optional local UI lint."
+if [[ -n "${FLOWS_UI_SLOPLINT_SCRIPT:-}" ]]; then
+  node "$FLOWS_UI_SLOPLINT_SCRIPT" apps/studio/src --scope app
 fi
 
 echo "=== 6. Live Temporal Server (1.32.2) Full E2E Suites (Phase 0 + Phase 1 + Phase 2) ==="

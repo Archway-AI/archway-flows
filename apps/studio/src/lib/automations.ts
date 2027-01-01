@@ -43,7 +43,22 @@ export const FLOW_STATES: readonly (Word & { value: string })[] = [
   { value: 'draft', label: 'Draft', tone: 'warn' },
 ];
 
+export function isPausedFlowStatus(status: string | undefined): boolean {
+  return status === 'inactive' || status === 'paused';
+}
+
+export function normalizeFlowStatusFilter(status: string): string {
+  return isPausedFlowStatus(status) ? 'inactive' : status;
+}
+
+export function matchesFlowStatus(rowStatus: string, filterStatus: string): boolean {
+  if (!filterStatus) return true;
+  if (isPausedFlowStatus(filterStatus)) return isPausedFlowStatus(rowStatus);
+  return rowStatus === filterStatus;
+}
+
 export function flowState(status: string): Word {
+  if (isPausedFlowStatus(status)) return FLOW_STATES[1]!;
   return FLOW_STATES.find(state => state.value === status) ?? { label: 'Unknown', tone: 'neutral' };
 }
 

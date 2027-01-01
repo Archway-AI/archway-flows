@@ -1,12 +1,17 @@
 import { normalizeProvenanceBundle } from './wave5c-api';
 import { scanRawSecrets } from '@archwayai/flows-config';
+import { normalizeConnectToolsDiscoveryPayload } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
+import { hasSimulatedOutputMarker } from './run-provenance';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
+  HumanApprovalResult,
+  MintedTriggerEndpoint,
   SingleStepSimulationResult,
+  StartFlowRunResult,
   StudioBlobUploadResult,
   StudioConnectToolsDiscovery,
   StudioCopilotDraftRequest,
@@ -17,9 +22,12 @@ import type {
   StudioObservedSchemas,
   StudioLastRun,
   StudioRun,
+  StudioRunReconciliationSummary,
   StudioRunStep,
   StudioRunStreamHandlers,
   StudioTriggerSummary,
+  TriggerEndpointKind,
+  RunProvenanceMode,
 } from './types';
 
 function safeBase(raw: string): URL | null {
@@ -100,6 +108,12 @@ function apiTrigger(value: unknown): StudioTriggerSummary | undefined {
 function apiLastRun(value: unknown): StudioLastRun | null | undefined {
   if (value === null) return null;
   if (!object(value) || !str(value.id) || !str(value.status)) return undefined;
+  const hasSimulatedSteps =
+    value.has_simulated_steps === true || value.hasSimulatedSteps === true
+      ? true
+      : value.has_simulated_steps === false || value.hasSimulatedSteps === false
+        ? false
+        : undefined;
   return {
     id: String(value.id),
     status: String(value.status),
@@ -107,6 +121,51 @@ function apiLastRun(value: unknown): StudioLastRun | null | undefined {
     ...(str(value.finished_at) ? { finishedAt: String(value.finished_at) } : {}),
     ...(str(value.error_summary) ? { errorSummary: String(value.error_summary) } : {}),
     ...(value.awaiting_approval === true ? { awaitingApproval: true } : {}),
+    ...(hasSimulatedSteps !== undefined
+      ? { has_simulated_steps: hasSimulatedSteps, hasSimulatedSteps }
+      : {}),
+  };
+}
+function apiProvenanceMode(value: unknown): RunProvenanceMode | undefined {
+  if (
+    value === 'fully_simulated' ||
+    value === 'fully_live' ||
+    value === 'mixed' ||
+    value === 'none' ||
+    value === 'unknown'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+function nonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+function nullableStr(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+function apiReconciliationSummary(value: unknown): StudioRunReconciliationSummary | undefined {
+  if (!object(value)) return undefined;
+  const provenanceMode = apiProvenanceMode(value.provenance_mode ?? value.provenanceMode) ?? 'unknown';
+  return {
+    paymentReconciliationCount: nonNegInt(value.payment_reconciliation_count ?? value.paymentReconciliationCount),
+    firstPaymentStepId: nullableStr(value.first_payment_step_id ?? value.firstPaymentStepId),
+    firstPaymentSettlementStatus: nullableStr(
+      value.first_payment_settlement_status ?? value.firstPaymentSettlementStatus,
+    ),
+    firstPaymentReceiptId: nullableStr(value.first_payment_receipt_id ?? value.firstPaymentReceiptId),
+    truncatedFulfillmentCount: nonNegInt(value.truncated_fulfillment_count ?? value.truncatedFulfillmentCount),
+    firstTruncatedStepId: nullableStr(value.first_truncated_step_id ?? value.firstTruncatedStepId),
+    routedErrorCount: nonNegInt(value.routed_error_count ?? value.routedErrorCount),
+    firstRoutedErrorStepId: nullableStr(value.first_routed_error_step_id ?? value.firstRoutedErrorStepId),
+    firstRoutedErrorToolName: nullableStr(value.first_routed_error_tool_name ?? value.firstRoutedErrorToolName),
+    recordedStepCount: nonNegInt(value.recorded_step_count ?? value.recordedStepCount),
+    simulatedStepCount: nonNegInt(value.simulated_step_count ?? value.simulatedStepCount),
+    liveStepCount: nonNegInt(value.live_step_count ?? value.liveStepCount),
+    unattestedExternalStepCount: nonNegInt(
+      value.unattested_external_step_count ?? value.unattestedExternalStepCount,
+    ),
+    provenanceMode,
   };
 }
 function apiRun(row: ApiRecord): StudioRun {
@@ -115,7 +174,38 @@ function apiRun(row: ApiRecord): StudioRun {
   const elapsed = startedAt && finishedAt ? Date.parse(finishedAt) - Date.parse(startedAt) : NaN;
   const flowVersionId = str(row.flow_version_id);
   const isEmbeddedChild = row.is_embedded_child === true;
-  return { id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''), flowSlug: String(row.flow_slug ?? ''), ...(flowVersionId ? { flowVersionId } : {}), ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}), status: String(row.status ?? 'unknown'), ...(startedAt ? { startedAt } : {}), ...(finishedAt ? { finishedAt } : {}), ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}), ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}), ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}), ...(trigger ? { trigger } : {}), ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}), ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}) };
+  const hasSimulatedSteps =
+    row.has_simulated_steps === true || row.hasSimulatedSteps === true
+      ? true
+      : row.has_simulated_steps === false || row.hasSimulatedSteps === false
+        ? false
+        : undefined;
+  const reconciliationSummary = apiReconciliationSummary(
+    row.reconciliation_summary ?? row.reconciliationSummary,
+  );
+  const provenanceMode =
+    apiProvenanceMode(row.provenance_mode ?? row.provenanceMode) ??
+    reconciliationSummary?.provenanceMode;
+  return {
+    id: String(row.id ?? row.run_record_id ?? row.run_id ?? ''),
+    flowSlug: String(row.flow_slug ?? ''),
+    ...(flowVersionId ? { flowVersionId } : {}),
+    ...(isEmbeddedChild ? { isEmbeddedChild: true } : {}),
+    status: String(row.status ?? 'unknown'),
+    ...(startedAt ? { startedAt } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
+    ...(Number.isFinite(elapsed) && elapsed >= 0 ? { durationMs: elapsed } : {}),
+    ...(str(row.error_summary) ? { errorSummary: String(row.error_summary) } : {}),
+    ...(str(row.flow_title) ? { flowTitle: String(row.flow_title) } : {}),
+    ...(trigger ? { trigger } : {}),
+    ...(row.awaiting_approval === true ? { awaitingApproval: true } : {}),
+    ...(str(row.pending_action_id) ? { pendingActionId: String(row.pending_action_id) } : {}),
+    ...(hasSimulatedSteps !== undefined
+      ? { has_simulated_steps: hasSimulatedSteps, hasSimulatedSteps }
+      : {}),
+    ...(provenanceMode ? { provenanceMode, provenance_mode: provenanceMode } : {}),
+    ...(reconciliationSummary ? { reconciliationSummary } : {}),
+  };
 }
 function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
@@ -126,10 +216,21 @@ function apiStep(row: ApiRecord): StudioRunStep {
     : typeof row.attempt === 'string' && /^\d+$/.test(row.attempt) && Number(row.attempt) > 0
       ? Number(row.attempt)
       : undefined;
+  const rawOutput = row.output_json !== undefined ? row.output_json : row.output;
+  const simulated =
+    row.simulated === true || hasSimulatedOutputMarker(rawOutput)
+      ? true
+      : row.simulated === false
+        ? false
+        : undefined;
   return {
     nodeId: String(row.node_id ?? ''),
     ...(parsedAttempt !== undefined ? { attempt: parsedAttempt } : {}),
+    ...(str(row.flow_version_id) ? { flowVersionId: String(row.flow_version_id) } : {}),
+    ...(str(row.tool_name) ? { toolName: String(row.tool_name) } : {}),
+    ...(str(row.type) ? { type: String(row.type) } : {}),
     status: String(row.status ?? ''),
+    ...(simulated !== undefined ? { simulated } : {}),
     ...(row.output_truncated === true ? { outputTruncated: true } : {}),
     ...(row.output_cleared === true ? { outputCleared: true } : {}),
     ...(row.input_json !== undefined ? { input: row.input_json } : {}),
@@ -185,6 +286,25 @@ export class FlowsApiClient {
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
   getFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`); }
   createFlow(flow: Pick<StudioFlow, 'slug' | 'title' | 'description'>, definition?: StudioFlow) { return this.request<ApiRecord>('/v1/flows', 'POST', definition ? { ...flow, definition } : flow); }
+  patchFlow(slug: string, patch: { status?: 'active' | 'inactive' | 'paused' | 'draft'; title?: string; description?: string }) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'PATCH', patch); }
+  removeFlow(slug: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}`, 'DELETE'); }
+  startFlowRun(slug: string, payload?: Record<string, unknown>) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/runs`, 'POST', payload ? { payload } : {}); }
+  mintTriggerToken(slug: string, kind: TriggerEndpointKind, options?: { webhookSecretRef?: string }) {
+    const tokenRoute = `${kind}-token`;
+    return this.request<ApiRecord>(
+      `/v1/flows/${safeSegment(slug, 'slug')}/${tokenRoute}`,
+      'POST',
+      options?.webhookSecretRef ? { webhook_secret_ref: options.webhookSecretRef } : {},
+    );
+  }
+  submitHumanInput(runId: string, body: { kind?: 'approval'; actionId: string; decision: 'approved' | 'declined'; reason?: string }) {
+    return this.request<ApiRecord>(`/v1/runs/${safeSegment(runId, 'runId')}/human-input`, 'POST', {
+      kind: 'approval',
+      actionId: body.actionId,
+      decision: body.decision,
+      ...(body.reason ? { reason: body.reason } : {}),
+    });
+  }
   createVersion(slug: string, definition: StudioFlow) { return this.request<{ id: string }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`, 'POST', { definition }); }
   publishFlow(slug: string, versionId?: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/publish`, 'POST', versionId ? { flow_version_id: versionId } : {}); }
   listVersions(slug: string) { return this.request<{ versions: ApiRecord[] }>(`/v1/flows/${safeSegment(slug, 'slug')}/versions`); }
@@ -210,7 +330,7 @@ export class FlowsApiClient {
   listExtensions() { return this.request<{ extensions: ExtensionManifest[] }>('/v1/extensions'); }
   listConnectTools(profile: string, options?: { refresh?: boolean }) {
     const refreshQuery = options?.refresh ? '&refresh=1' : '';
-    return this.request<StudioConnectToolsDiscovery & { ok: true; profile: string }>(
+    return this.request<StudioConnectToolsDiscovery & { ok?: boolean; profile?: string }>(
       `/v1/connect/tools?profile=${encodeURIComponent(profile)}${refreshQuery}`,
     );
   }
@@ -564,6 +684,60 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         sessionDraftVersions.delete(slug);
       }
     },
+    async startRun(slug, payload): Promise<StartFlowRunResult> {
+      const res = await client.startFlowRun(slug, payload);
+      const runId = str(res.runId) ?? str(res.run_id) ?? str(res.id);
+      const workflowId = str(res.workflowId) ?? str(res.workflow_id);
+      const status = str(res.status);
+      return {
+        ...(runId ? { runId } : {}),
+        ...(workflowId ? { workflowId } : {}),
+        ...(status ? { status } : {}),
+      };
+    },
+    async setFlowStatus(slug, status) {
+      await client.patchFlow(slug, { status });
+    },
+    async deleteFlow(slug) {
+      await client.removeFlow(slug);
+      sessionDrafts.delete(slug);
+      sessionDraftVersions.delete(slug);
+      loadedVersionBySlug.delete(slug);
+      loadedVersionPinsBySlug.delete(slug);
+    },
+    async mintTriggerEndpoint(slug, kind, options): Promise<MintedTriggerEndpoint> {
+      const res = await client.mintTriggerToken(slug, kind, options);
+      const token = str(res.token) ?? '';
+      const ingressKindSegment = kind === 'webhook' ? 'webhooks' : kind === 'form' ? 'forms' : kind;
+      const ingressPath = str(res.ingress_path) ?? str(res.ingressPath) ?? `/v1/ingress/${ingressKindSegment}/${encodeURIComponent(token)}`;
+      const subscriptionId = str(res.subscription_id) ?? str(res.subscriptionId);
+      const provider = str(res.provider);
+      const signatureHeader = str(res.signature_header) ?? str(res.signatureHeader);
+      return {
+        kind,
+        token,
+        ingressPath,
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(provider ? { provider } : {}),
+        ...(typeof res.requires_secret_ref === 'boolean' ? { requiresSecretRef: res.requires_secret_ref } : {}),
+        ...(signatureHeader ? { signatureHeader } : {}),
+      };
+    },
+    async submitApproval(runId, input): Promise<HumanApprovalResult> {
+      const res = await client.submitHumanInput(runId, {
+        kind: 'approval',
+        actionId: input.actionId,
+        decision: input.decision,
+        ...(input.reason ? { reason: input.reason } : {}),
+      });
+      const resolvedRunId = str(res.run_id) ?? str(res.runId) ?? runId;
+      return {
+        ok: res.ok !== false,
+        runId: resolvedRunId,
+        actionId: str(res.action_id) ?? str(res.actionId) ?? input.actionId,
+        decision: res.decision === 'declined' ? 'declined' : input.decision,
+      };
+    },
     async listVersions(slug) { return (await client.listVersions(slug)).versions.map(apiVersion); },
     async setPinData(slug, nodeId, payload) {
       if (['__proto__', 'constructor', 'prototype'].includes(nodeId)) throw new Error('Reserved node ID');
@@ -655,13 +829,7 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async listExtensions() { return (await client.listExtensions()).extensions; },
     async listConnectTools(profileSlug, options) {
       const res = await client.listConnectTools(profileSlug, options);
-      return {
-        liveAvailable: Boolean(res.liveAvailable),
-        tools: Array.isArray(res.tools) ? res.tools : [],
-        skippedCount: typeof res.skippedCount === 'number' ? res.skippedCount : 0,
-        truncated: res.truncated === true,
-        ...(typeof res.reason === 'string' ? { reason: res.reason } : {}),
-      };
+      return normalizeConnectToolsDiscoveryPayload(res);
     },
     async getObservedSchemas(slug) {
       const res = await client.getObservedSchemas(slug);

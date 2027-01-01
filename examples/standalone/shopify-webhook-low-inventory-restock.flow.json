@@ -1,0 +1,224 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-low-inventory-restock",
+  "title": "Alert Slack when total Shopify inventory across all locations drops below 10",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_inventory_updated",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "inventory_levels/update"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_inventory",
+      "type": "transform",
+      "output": {
+        "inventory_item_id": {
+          "$expr": "str(coalesce(trigger.payload.inventory_item_id, trigger.payload.id))"
+        },
+        "event_entity_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id, trigger.payload.inventory_item_id))"
+        },
+        "delivery_id": {
+          "$expr": "str(coalesce(trigger.deliveryId, trigger.payload.admin_graphql_api_id, trigger.payload.inventory_item_id, trigger.payload.id))"
+        }
+      }
+    },
+    {
+      "id": "has_inventory_item",
+      "type": "branch",
+      "condition": {
+        "op": "neq",
+        "path": "steps.extract_inventory.output.inventory_item_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "missing_inventory_item",
+      "type": "stop_and_error",
+      "message": "Shopify inventory_levels/update webhook payload is missing inventory_item_id."
+    },
+    {
+      "id": "get_inventory",
+      "type": "query",
+      "tool": "shopify_get_inventory_data",
+      "schemaHash": "sha256:f1ef078c6e4eba64bd50efd000dfe35cceda7a9d32c6157f8e031b30c29a0ef2",
+      "sideEffects": "none",
+      "args": {
+        "query": {
+          "$expr": "concat(\"id:\", steps.extract_inventory.output.inventory_item_id)"
+        },
+        "max_items": 10
+      }
+    },
+    {
+      "id": "has_complete_low_stock",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.get_inventory.output.truncated",
+            "value": true
+          },
+          {
+            "op": "any",
+            "path": "steps.get_inventory.output.inventory_items",
+            "where": {
+              "op": "lt",
+              "path": "total_available",
+              "value": 10
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "alert_low_stock_items",
+      "type": "for_each",
+      "items": {
+        "$expr": "steps.get_inventory.output.inventory_items"
+      },
+      "maxItems": 50,
+      "body": {
+        "entry": "is_item_low",
+        "nodes": [
+          {
+            "id": "is_item_low",
+            "type": "branch",
+            "condition": {
+              "op": "lt",
+              "path": "loop.item.total_available",
+              "value": 10
+            }
+          },
+          {
+            "id": "notify_restock_slack",
+            "type": "connect_tool",
+            "tool": "slack_post_message",
+            "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat(\"low-inventory:\", steps.extract_inventory.output.delivery_id, \":\", loop.item.inventory_item_id)"
+            },
+            "args": {
+              "channel": "#ops-inventory",
+              "text": {
+                "$expr": "concat(\"Low inventory alert: SKU \", coalesce(loop.item.sku, loop.item.inventory_item_id), \" has only \", str(loop.item.total_available), \" total unit(s) available across all locations. Trigger restock.\")"
+              }
+            }
+          },
+          {
+            "id": "skip_healthy_item",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "is_item_low",
+            "port": "true",
+            "to": "notify_restock_slack"
+          },
+          {
+            "from": "is_item_low",
+            "port": "false",
+            "to": "skip_healthy_item"
+          }
+        ]
+      }
+    },
+    {
+      "id": "skip_sufficient_stock",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_inventory_updated",
+      "port": "out",
+      "to": "extract_inventory"
+    },
+    {
+      "from": "extract_inventory",
+      "port": "out",
+      "to": "has_inventory_item"
+    },
+    {
+      "from": "has_inventory_item",
+      "port": "true",
+      "to": "get_inventory"
+    },
+    {
+      "from": "has_inventory_item",
+      "port": "false",
+      "to": "missing_inventory_item"
+    },
+    {
+      "from": "get_inventory",
+      "port": "out",
+      "to": "has_complete_low_stock"
+    },
+    {
+      "from": "has_complete_low_stock",
+      "port": "true",
+      "to": "alert_low_stock_items"
+    },
+    {
+      "from": "has_complete_low_stock",
+      "port": "false",
+      "to": "skip_sufficient_stock"
+    }
+  ],
+  "pinData": {
+    "on_shopify_inventory_updated": {
+      "provider": "shopify",
+      "eventType": "inventory_levels/update",
+      "deliveryId": "del_inv_6101",
+      "verified": true,
+      "receivedAt": "2026-01-01T09:00:00.000Z",
+      "payload": {
+        "inventory_item_id": 6101,
+        "location_id": 101,
+        "available": 3,
+        "updated_at": "2026-01-01T09:00:00Z",
+        "admin_graphql_api_id": "gid://shopify/InventoryLevel/6101?inventory_item_id=6101"
+      }
+    },
+    "get_inventory": {
+      "inventory_items": [
+        {
+          "inventory_item_id": "6101",
+          "sku": "ESPRESSO-PRO",
+          "tracked": true,
+          "total_available": 3,
+          "inventory_levels": [
+            {
+              "location_id": "101",
+              "location_name": "PDX-01",
+              "available": 3
+            },
+            {
+              "location_id": "102",
+              "location_name": "NYC-02",
+              "available": 0
+            }
+          ]
+        }
+      ],
+      "count": 1,
+      "has_next_page": false,
+      "end_cursor": null,
+      "locations_complete": true,
+      "truncated": false
+    }
+  }
+}

@@ -2,7 +2,9 @@
 
 import { startsWhen } from '../../lib/automations';
 import { recordedOrder } from '../../lib/display-values';
-import { Disclosure, Button, EmptyState } from '@archwayai/ui/ui';
+import { Badge, Disclosure, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
+import { InlineApprovalControls, describeApprovalError } from '../../components/InlineApprovalControls';
+import { ReconciliationQueueBanner } from '../../components/ReconciliationQueueBanner';
 import { ReplayDialog, useReplayVersion } from '../../components/ReplayDialog';
 import { Clock, Search, Check, TriangleAlert, ExternalLink } from 'lucide-react';
 import Link from 'next/link';
@@ -14,8 +16,22 @@ import { buildActionLedgerUrl, FlowsApiError, ReplayConflictError } from '../../
 import { StepIcon, classifyFlowStep } from '../../components/FlowNodeCard';
 import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
+import { buildReconciliationQueue, type ReconciliationCategory } from '../../lib/reconciliation-queue';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
+import { classifyDryRunStepProvenance } from '../../lib/test-results';
+import {
+  classifyRunProvenance,
+  extractOperationReceipt,
+  FULLY_SIMULATED_RUN_EXPLANATION,
+  isStepSimulated,
+  MIXED_PROVENANCE_BANNER_LABEL,
+  MIXED_PROVENANCE_EXPLANATION,
+  SIMULATED_RUN_BANNER_LABEL,
+  SIMULATED_STEP_EXPLANATION,
+  UNKNOWN_PROVENANCE_BANNER_LABEL,
+  UNKNOWN_PROVENANCE_EXPLANATION,
+} from '../../lib/run-provenance';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
@@ -75,7 +91,15 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const sending = useRef(false);
   const [problem, setProblem] = useState('');
   const [notice, setNotice] = useState('');
+  const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
+  const [declineTarget, setDeclineTarget] = useState<{ readonly run: StudioRun; readonly actionId: string } | null>(null);
+  const [declineReason, setDeclineReason] = useState('');
   const [unconfirmed, setUnconfirmed] = useState<{ runId: string; nodeId: string }>();
+  const [queueCategory, setQueueCategory] = useState<ReconciliationCategory | null>(null);
+  const [loadedStepsByRunId, setLoadedStepsByRunId] = useState<ReadonlyMap<string, readonly StudioRunStep[]>>(() => new Map());
+  const handleRunStepsLoaded = useCallback((runId: string, loadedSteps: readonly StudioRunStep[]) => {
+    setLoadedStepsByRunId(prev => (prev.get(runId) === loadedSteps ? prev : new Map(prev).set(runId, loadedSteps)));
+  }, []);
   const opener = useRef<HTMLElement>(null);
   const noticeRef = useRef<HTMLParagraphElement>(null);
   function ask(next: Again | undefined) {
@@ -127,18 +151,50 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const opened = linked.state === 'ready' && linked.data?.id === wanted ? linked.data : undefined;
   const { rows: loaded, said, count, none } = readRuns(list, flow, filter, opened);
   const query = search.get('q') ?? '';
-  const shown = loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
-    run.trigger && startsWhen(run.trigger).words,
-    automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
-  ].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const matchedBySearch = useMemo(
+    () =>
+      loaded?.filter(run => run.id === wanted || [run.flowTitle, run.flowSlug, run.id, runState(run).word,
+        run.trigger && startsWhen(run.trigger).words,
+        automations.state === 'ready' && automations.data.find(item => item.slug === run.flowSlug)?.title,
+      ].join(' ').toLowerCase().includes(query.trim().toLowerCase())),
+    [loaded, wanted, automations, query],
+  );
   const openId = chosen ?? opened?.id ?? wanted;
   const nothingYet = resource.state === 'ready' && none && !flow && !filter && !wanted && !query.trim();
 
-  const titles = new Map(automations.state === 'ready' ? automations.data.filter(item => item.slug).map(item => [item.slug, item.title]) : []);
-  for (const run of [...(list?.newest ?? []), ...(shown ?? [])]) {
-    if (run.flowSlug && !titles.has(run.flowSlug)) titles.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
-  }
-  if (flow && !titles.has(flow)) titles.set(flow, readableName(flow));
+  const titles = useMemo(() => {
+    const map = new Map(automations.state === 'ready' ? automations.data.filter(item => item.slug).map(item => [item.slug, item.title]) : []);
+    for (const run of [...(list?.newest ?? []), ...(matchedBySearch ?? [])]) {
+      if (run.flowSlug && !map.has(run.flowSlug)) map.set(run.flowSlug, run.flowTitle ?? readableName(run.flowSlug));
+    }
+    if (flow && !map.has(flow)) map.set(flow, readableName(flow));
+    return map;
+  }, [automations, list, matchedBySearch, flow]);
+
+  const reconciliationQueue = useMemo(
+    () =>
+      buildReconciliationQueue({
+        runs: matchedBySearch ?? [],
+        stepsByRunId: loadedStepsByRunId,
+        flowTitles: titles,
+        loading: resource.state === 'loading' && !last,
+      }),
+    [matchedBySearch, loadedStepsByRunId, titles, resource.state, last],
+  );
+  const activeQueueCategory =
+    queueCategory && reconciliationQueue.counts[queueCategory] > 0 ? queueCategory : null;
+  const activeQueueRunIds = useMemo(() => {
+    if (!activeQueueCategory) return null;
+    const summary = reconciliationQueue.byCategory.find(entry => entry.category === activeQueueCategory);
+    return new Set(summary?.runIds ?? []);
+  }, [activeQueueCategory, reconciliationQueue]);
+  const shown = useMemo(
+    () =>
+      activeQueueRunIds && matchedBySearch
+        ? matchedBySearch.filter(run => activeQueueRunIds.has(run.id))
+        : matchedBySearch,
+    [activeQueueRunIds, matchedBySearch],
+  );
 
   const counted = (value: string) => {
     const number = count(value);
@@ -147,12 +203,34 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const missingRun = !notice && !!wanted && linked.state !== 'loading' && !opened && !loaded?.some(run => run.id === wanted);
   const now = new Date();
 
+  async function decideApproval(run: StudioRun, actionId: string, decision: 'approved' | 'declined', reasonText?: string) {
+    if (!dataSource.submitApproval || approvalBusyRunId) return;
+    setApprovalBusyRunId(run.id);
+    setProblem('');
+    try {
+      await dataSource.submitApproval(run.id, {
+        actionId,
+        decision,
+        ...(reasonText && reasonText.trim() ? { reason: reasonText.trim() } : {}),
+      });
+      setDeclineTarget(null);
+      setDeclineReason('');
+      setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+      retry();
+    } catch (reason) {
+      setNotice(describeApprovalError(reason));
+    } finally {
+      setApprovalBusyRunId(null);
+    }
+  }
+
   const featured = shown?.find(run => run.id === openId && runState(run).filter === 'failed');
   const remaining = shown?.filter(run => run !== featured) ?? [];
   const renderRun = (run: StudioRun) => (
     <RunRow
       key={run.id}
       run={run}
+      loadedSteps={loadedStepsByRunId.get(run.id)}
       title={run.flowTitle ?? titles.get(run.flowSlug) ?? readableName(run.flowSlug)}
       now={now}
       open={openId === run.id}
@@ -162,6 +240,21 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
           setChosen(openId === run.id ? '' : run.id);
         }}
       actionLedgerUrl={actionLedgerUrl}
+      approvalBusy={approvalBusyRunId === run.id}
+      onApprovalDecision={
+        mayRunAgain && dataSource.submitApproval && run.pendingActionId
+          ? (targetRun, decision) => {
+              const actionId = targetRun.pendingActionId;
+              if (!actionId) return;
+              if (decision === 'declined') {
+                setDeclineReason('');
+                setDeclineTarget({ run: targetRun, actionId });
+              } else {
+                void decideApproval(targetRun, actionId, 'approved');
+              }
+            }
+          : undefined
+      }
     >
       {showSubject => <RunDetail
         showSubject={showSubject}
@@ -169,6 +262,11 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         dataSource={dataSource}
         actionLedgerUrl={actionLedgerUrl}
         mayRunAgain={mayRunAgain}
+        onStepsLoaded={handleRunStepsLoaded}
+        onApprovalDecided={decision => {
+          setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+          retry();
+        }}
         onRunAgain={(nodeId, from, snapshot) => {
           opener.current = from;
           if (notice !== UNCERTAIN_REPLAY) setNotice('');
@@ -215,6 +313,20 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         </> : notice || (missingRun ? 'The run in the link could not be opened.' : '')}
       </p>
 
+      {resource.state !== 'error' && (
+        <ReconciliationQueueBanner
+          queue={reconciliationQueue}
+          activeCategory={activeQueueCategory}
+          onSelectCategory={setQueueCategory}
+          onInspectItem={item => setChosen(item.runId)}
+          buildInspectHref={item =>
+            item.flowSlug
+              ? `/flows/${encodeURIComponent(item.flowSlug)}?tab=runs&run=${encodeURIComponent(item.runId)}${item.focusStepId ? `&node=${encodeURIComponent(item.focusStepId)}` : ''}`
+              : null
+          }
+        />
+      )}
+
       {featured && resource.state !== 'error' && <ul className="runs-featured">{renderRun(featured)}</ul>}
       {(!featured || remaining.length > 0) && (shown || resource.state !== 'ready') && (
         <div className="runs-table">
@@ -241,12 +353,12 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
             </ul>
           ) : (
             <EmptyState icon={<Search />} title="No runs match these filters" description="Try another word or clear the filters.">
-              <Button variant="primary" onClick={() => setParam({ flow: '', status: '', run: '', q: '' })}>
+              <Button variant="primary" onClick={() => { setQueueCategory(null); setParam({ flow: '', status: '', run: '', q: '' }); }}>
                 Clear filters
               </Button>
             </EmptyState>
           )}
-          {shown && !nothingYet && <p className="studio-table-foot" role="status">{query ? `${shown.length} matches in ${said}` : said}</p>}
+          {shown && !nothingYet && <p className="studio-table-foot" role="status">{query || activeQueueCategory ? `${shown.length} matches in ${said}` : said}</p>}
         </div>
       )}
 
@@ -256,6 +368,40 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
         problem={problem} busy={busy}
         returnTo={() => opener.current?.isConnected ? opener.current : noticeRef.current}
         onCancel={() => ask(undefined)} onConfirm={() => void runAgain(again)} />}
+      <Dialog open={Boolean(declineTarget)} onOpenChange={open => { if (!open) setDeclineTarget(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Decline this approval?</DialogTitle>
+            <DialogDescription>The waiting run will follow its rejected path or stop.</DialogDescription>
+          </DialogHeader>
+          <div className="studio-frame-body">
+            <label className="studio-field">
+              <span className="studio-field-label">Reason (optional)</span>
+              <input
+                aria-label="Decline reason"
+                className="studio-input"
+                placeholder="Order flagged for manual review"
+                disabled={Boolean(approvalBusyRunId)}
+                value={declineReason}
+                onChange={event => setDeclineReason(event.target.value)}
+              />
+            </label>
+          </div>
+          <DialogFooter>
+            <Button type="button" autoFocus disabled={Boolean(approvalBusyRunId)} onClick={() => setDeclineTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={Boolean(approvalBusyRunId)}
+              onClick={() => declineTarget && void decideApproval(declineTarget.run, declineTarget.actionId, 'declined', declineReason)}
+            >
+              {approvalBusyRunId ? 'Declining…' : 'Decline approval'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -277,15 +423,19 @@ function LedgerLink({ href, children, icon = true, className = 'studio-button ru
 
 export function RunRow({
   run,
+  loadedSteps,
   title,
   now,
   open,
   linked,
   onToggle,
   actionLedgerUrl,
+  approvalBusy = false,
+  onApprovalDecision,
   children,
 }: {
   run: StudioRun;
+  loadedSteps?: readonly StudioRunStep[];
   title: string;
   now: Date;
   open: boolean;
@@ -293,10 +443,25 @@ export function RunRow({
   linked: boolean;
   onToggle: () => void;
   actionLedgerUrl?: string;
+  approvalBusy?: boolean;
+  onApprovalDecision?: (run: StudioRun, decision: 'approved' | 'declined') => void;
   children: ReactNode | ((showSubject: (order?: string) => void) => ReactNode);
 }) {
   const [subject, setSubject] = useState<string>();
   const state = runState(run);
+  const provenance = classifyRunProvenance(run, loadedSteps);
+  const runFullySimulated = provenance.mode === 'fully_simulated';
+  const runMixedProvenance = provenance.mode === 'mixed';
+  const runUnknownProvenance =
+    provenance.mode === 'unknown' &&
+    (provenance.hasSimulatedSignal || provenance.unattestedExternalStepCount > 0);
+  const runProvenanceAttr = runFullySimulated
+    ? 'simulated'
+    : runMixedProvenance
+      ? 'mixed'
+      : runUnknownProvenance
+        ? 'unknown'
+        : undefined;
   const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, run.pendingActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
@@ -314,13 +479,20 @@ export function RunRow({
   }, [linked, state.filter]);
 
   return (
-    <li className="runs-item" data-tone={state.tone}>
+    <li
+      className="runs-item"
+      data-tone={(runFullySimulated || runMixedProvenance || runUnknownProvenance) && state.tone === 'ok' ? 'waiting' : state.tone}
+      data-run-provenance={runProvenanceAttr}
+    >
       <div className="runs-grid">
         <div className="runs-what">
           <div>
             <strong className="studio-row-name" title={title} tabIndex={0}>{title}</strong>
             {open && <span>{subject ?? (run.trigger && startsWhen(run.trigger).words)}</span>}
             {run.dryRun && <span>Test run from the editor</span>}
+            {runFullySimulated && <span className="runs-note" data-tone="waiting">{SIMULATED_RUN_BANNER_LABEL}</span>}
+            {runMixedProvenance && <span className="runs-note" data-tone="waiting">{MIXED_PROVENANCE_BANNER_LABEL}</span>}
+            {runUnknownProvenance && <span className="runs-note" data-tone="waiting">{UNKNOWN_PROVENANCE_BANNER_LABEL}</span>}
             {!open && state.filter === 'failed' && <span className="runs-note" data-tone="failed">{stoppedBecause(run.errorSummary, run.status)}</span>}
           </div>
         </div>
@@ -329,9 +501,60 @@ export function RunRow({
           {howLong && <span>{howLong}</span>}
         </div>
         <div>
-          <StatusMark tone={state.tone}>{state.word}</StatusMark>
+          {runFullySimulated && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+              Simulated
+            </Badge>
+          ) : runMixedProvenance && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+              Mixed provenance
+            </Badge>
+          ) : runUnknownProvenance && state.tone === 'ok' ? (
+            <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+              Provenance unknown
+            </Badge>
+          ) : (
+            <span className="runs-status-badges">
+              <StatusMark tone={state.tone}>{state.word}</StatusMark>
+              {runFullySimulated && (
+                <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+                  Simulated
+                </Badge>
+              )}
+              {runMixedProvenance && (
+                <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+                  Mixed provenance
+                </Badge>
+              )}
+              {runUnknownProvenance && (
+                <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+                  Provenance unknown
+                </Badge>
+              )}
+            </span>
+          )}
         </div>
         <div className="runs-next">
+          {state.filter === 'waiting_approval' && onApprovalDecision && run.pendingActionId && (
+            <>
+              <button
+                type="button"
+                className="studio-button runs-action"
+                disabled={approvalBusy}
+                onClick={() => onApprovalDecision(run, 'approved')}
+              >
+                Approve<span className="studio-sr-only">: {which}</span>
+              </button>
+              <button
+                type="button"
+                className="studio-button runs-action"
+                disabled={approvalBusy}
+                onClick={() => onApprovalDecision(run, 'declined')}
+              >
+                Decline<span className="studio-sr-only">: {which}</span>
+              </button>
+            </>
+          )}
           {review && (
             <LedgerLink href={review} icon={false}>
               Open approval<span className="studio-sr-only">: {which}</span>
@@ -361,6 +584,8 @@ function RunDetail({
   dataSource,
   actionLedgerUrl,
   mayRunAgain,
+  onStepsLoaded,
+  onApprovalDecided,
   onRunAgain,
 }: {
   run: StudioRun;
@@ -368,6 +593,8 @@ function RunDetail({
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
   showSubject: (order?: string) => void;
+  onStepsLoaded?: (runId: string, steps: readonly StudioRunStep[]) => void;
+  onApprovalDecided?: (decision: 'approved' | 'declined') => void;
   onRunAgain: (nodeId: string, from: HTMLElement, snapshot: Again['snapshot']) => void;
 }) {
   const snapshot = useReplayVersion(dataSource, run);
@@ -376,8 +603,9 @@ function RunDetail({
   const [resource, retry] = useResource(useCallback(() => dataSource.getRunSteps(run.id), [dataSource, run.id]));
   useEffect(() => {
     showSubject(resource.state === 'ready' ? recordedOrder(resource.data) : undefined);
+    if (resource.state === 'ready') onStepsLoaded?.(run.id, resource.data);
     return () => showSubject(undefined);
-  }, [resource, showSubject]);
+  }, [resource, showSubject, onStepsLoaded, run.id]);
   const state = runState(run);
   const openFlow = run.flowSlug && <Link className={resource.state !== 'error' && state.filter === 'failed' ? "runs-flow-link" : "studio-button runs-action"} href={`/flows/${encodeURIComponent(run.flowSlug)}`}>Open automation</Link>;
 
@@ -404,9 +632,49 @@ function RunDetail({
         );
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
+        const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
+        const provenance = classifyRunProvenance(run, steps, snapshot.version?.definition ?? null);
+        const runFullySimulated = provenance.mode === 'fully_simulated';
+        const runMixedProvenance = provenance.mode === 'mixed';
+        const runUnknownProvenance =
+          provenance.mode === 'unknown' &&
+          (provenance.hasSimulatedSignal || provenance.unattestedExternalStepCount > 0);
         return (
           <>
-            {(state.filter === 'failed' || action) && <div className="runs-overview">
+            {runFullySimulated && (
+              <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                    {SIMULATED_RUN_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">{FULLY_SIMULATED_RUN_EXPLANATION}</p>
+                </div>
+              </div>
+            )}
+            {runMixedProvenance && (
+              <div className="studio-run-provenance-banner is-mixed" data-run-provenance="mixed" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-mixed">
+                    {MIXED_PROVENANCE_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">{MIXED_PROVENANCE_EXPLANATION}</p>
+                </div>
+              </div>
+            )}
+            {runUnknownProvenance && (
+              <div className="studio-run-provenance-banner is-unknown" data-run-provenance="unknown" role="status">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-unknown">
+                    {UNKNOWN_PROVENANCE_BANNER_LABEL}
+                  </Badge>
+                  <p className="studio-muted">{UNKNOWN_PROVENANCE_EXPLANATION}</p>
+                </div>
+              </div>
+            )}
+            {(state.filter === 'failed' || action || inlineApproval) && <div className="runs-overview">
             {state.filter === 'failed' && (
               <div className="runs-stopped">
                 <TriangleAlert size={18} aria-hidden="true" />
@@ -422,6 +690,14 @@ function RunDetail({
                   Run again from step {stoppedAt + 1}
                 </Button>
               )}
+              {inlineApproval && actionId && (
+                <InlineApprovalControls
+                  runId={run.id}
+                  actionId={actionId}
+                  dataSource={dataSource}
+                  onDecided={decision => onApprovalDecided?.(decision)}
+                />
+              )}
               {action && <LedgerLink href={action}>Open in Action Ledger</LedgerLink>}
             </div>
             </div>}
@@ -430,6 +706,7 @@ function RunDetail({
             <div className="runs-facts">
               <span>Started {run.startedAt ? whenText(run.startedAt) : 'Not known'}</span>
               <span>Duration {run.durationMs !== undefined ? durationText(run.durationMs) : 'Not known'}</span>
+              {run.dryRun && run.executedExternalWrites === 0 && <span>No external writes performed</span>}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="runs-steps-title">Steps in this run</h3>
@@ -442,16 +719,97 @@ function RunDetail({
                   const trigger = definition?.trigger.id === step.nodeId;
                   const node = trigger ? definition.trigger : definition?.nodes.find(entry => entry.id === step.nodeId);
                   const receipt = step.receiptId ? ledgerHref(actionLedgerUrl, step.actionId) : null;
+                  const dryRunProvenance =
+                    run.dryRun && (step.status === 'succeeded' || step.status === 'skipped')
+                      ? classifyDryRunStepProvenance(step)
+                      : null;
+                  const recordedSimulated = !run.dryRun && isStepSimulated(step);
+                  const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);
+                  const operationReceipt = extractOperationReceipt(step, {
+                    run,
+                    node,
+                    versionNumber: snapshot.version?.version,
+                  });
                   return (
-                    <li key={step.nodeId} data-status={step.status}>
+                    <li key={step.nodeId} data-status={step.status} data-provenance={stepProvenanceAttr}>
                       <span>{index + 1}</span>
                       {stopped && (node ? <span className="studio-small-icon"><StepIcon visual={classifyFlowStep(trigger ? 'trigger' : 'node', node, false)} nodeType={node.type} /></span> : <Clock size={16} />)}
                       <div>
                         <span>{typeof node?.title === 'string' ? node.title : stepName(step.nodeId)}</span>
                         <span className="runs-step-result">
-                          {stepState(step.status)}
-                          {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                          {dryRunProvenance ? (
+                            <Badge
+                              tone={dryRunProvenance.tone}
+                              className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                              title={dryRunProvenance.description}
+                            >
+                              {dryRunProvenance.label}
+                            </Badge>
+                          ) : recordedSimulated ? (
+                            step.status === 'failed' || step.status === 'timed_out' ? (
+                              <span className="runs-status-badges">
+                                <span>
+                                  {stepState(step.status)}
+                                  {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                                </span>
+                                <Badge
+                                  tone="warn"
+                                  className="studio-provenance-badge is-simulated"
+                                  title={SIMULATED_STEP_EXPLANATION}
+                                >
+                                  Simulated
+                                </Badge>
+                              </span>
+                            ) : (
+                              <Badge
+                                tone="warn"
+                                className="studio-provenance-badge is-simulated"
+                                title={SIMULATED_STEP_EXPLANATION}
+                              >
+                                Simulated
+                              </Badge>
+                            )
+                          ) : (
+                            <>
+                              {stepState(step.status)}
+                              {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                            </>
+                          )}
                         </span>
+                        {recordedSimulated && (
+                          <p className="studio-muted">
+                            Connector returned demo fixture data (<code>_meta.simulated: true</code>) — no live external write was performed.
+                          </p>
+                        )}
+                        {operationReceipt && (
+                          <div
+                            className="studio-operation-receipt"
+                            data-operation-receipt={operationReceipt.mode}
+                            aria-label="Operation Receipt"
+                          >
+                            <div className="studio-operation-receipt-head">
+                              <span className="studio-field-label">Operation Receipt</span>
+                              <Badge tone="ok" className="studio-provenance-badge is-live">
+                                Live
+                              </Badge>
+                              {operationReceipt.version && (
+                                <span className="studio-operation-receipt-version mono">
+                                  {operationReceipt.version}
+                                </span>
+                              )}
+                            </div>
+                            {operationReceipt.identifiers.length > 0 && (
+                              <dl className="studio-operation-receipt-list">
+                                {operationReceipt.identifiers.map(item => (
+                                  <div key={`${item.key}:${item.value}`} className="studio-operation-receipt-item">
+                                    <dt>{item.label}</dt>
+                                    <dd className="mono">{item.value}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            )}
+                          </div>
+                        )}
                         {step.outputCleared && <p>Output removed.</p>}
                         {step.outputTruncated && <p>Only part of the output is available.</p>}
                         {step !== stopped && (step.status === 'failed' || step.status === 'timed_out') && (

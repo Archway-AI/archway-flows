@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateFilter, validateFilterAst, validateFlowDefinition, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -725,7 +725,7 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
     'coalesce("ok", concat())',
     'coalesce("ok", coalesce())',
     'coalesce("ok", vars)',
-    'coalesce("ok", length("hi"))',
+    'coalesce("ok", unknownFn("hi"))',
     'coalesce("ok", 01)',
     'coalesce("ok", 1e999)',
     `steps.${'a'.repeat(64)}.output`,
@@ -738,6 +738,13 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
     assert.equal(sim.ok, false, `Expected simulator to reject ${badExpr}`);
     assert.throws(() => evaluateKernelExpr(badExpr, {}), `Expected kernel-expr to reject ${badExpr}`);
   }
+  const strictLengthReject = await simulateFlowDryRun(wrap({
+    id: 'bad_strict_length',
+    type: 'transform',
+    output: { x: { $expr: 'coalesce("ok", length("hi"))' } },
+  }), { strictKernelExpr: true });
+  assert.equal(strictLengthReject.ok, false);
+  assert.throws(() => evaluateKernelExpr('coalesce("ok", length("hi"))', {}));
 
   const chainedBranchFlow = {
     schema: 'archway.flows.definition.v1',
@@ -1554,13 +1561,22 @@ test('simulator and kernel-expr preserve 64-bit integer precision and loop.index
   }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
   assert.equal(badNullLimit.ok, false);
 
-  const strictAvgRejected = await simulateFlowDryRun(wrap({
-    id: 'bad_avg',
+  const strictAvgOk = await simulateFlowDryRun(wrap({
+    id: 'strict_avg',
     type: 'aggregate',
     items: { $expr: 'trigger.items' },
     op: 'avg',
   }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
-  assert.equal(strictAvgRejected.ok, false);
+  assert.equal(strictAvgOk.ok, true);
+  assert.equal(strictAvgOk.steps[0]?.output, 1.5);
+
+  const strictUnsupportedAgg = await simulateFlowDryRun(wrap({
+    id: 'bad_agg',
+    type: 'aggregate',
+    items: { $expr: 'trigger.items' },
+    op: 'median',
+  }), { triggerPayload: { items: [1, 2] }, strictKernelExpr: true });
+  assert.equal(strictUnsupportedAgg.ok, false);
 
   assert.throws(() => evaluateKernelExpr('-0', {}));
   assert.throws(() => evaluateKernelExpr('-0.0', {}));
@@ -2861,4 +2877,934 @@ test('parallel fork outputs, top-level null outputs, webhookResponse rollback, a
     maxTotalOutputBytes: 150,
   });
   assert.equal(firstCompletedSim.ok, true, JSON.stringify(firstCompletedSim));
+});
+
+test('commerce kernel-expr functions, simulator arity, filter bounds, switch/agent validation, data-shaping parity, and codeEvaluator', async () => {
+  const exprCtx = {
+    trigger: {
+      raw: '  Hello, World  ',
+      csv: 'red,green,blue',
+      items: ['first', 'second', 'third'],
+      amount: '12.345',
+      meta: { a: 1 },
+    },
+  };
+  assert.equal(evaluateKernelExpr('trim(trigger.raw)', exprCtx), 'Hello, World');
+  assert.deepEqual(evaluateKernelExpr('split(trigger.csv, ",")', exprCtx), ['red', 'green', 'blue']);
+  assert.equal(evaluateKernelExpr('join(trigger.items, "-")', exprCtx), 'first-second-third');
+  assert.equal(evaluateKernelExpr('replace(trim(trigger.raw), "World", "Flows")', exprCtx), 'Hello, Flows');
+  assert.equal(evaluateKernelExpr('slice(trim(trigger.raw), 0, 5)', exprCtx), 'Hello');
+  assert.equal(evaluateKernelExpr('contains(trigger.raw, "World")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('starts_with(trim(trigger.raw), "Hello")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('ends_with(trim(trigger.raw), "World")', exprCtx), true);
+  assert.equal(evaluateKernelExpr('at(trigger.items, 1)', exprCtx), 'second');
+  assert.equal(evaluateKernelExpr('at(trigger.items, -1)', exprCtx), 'third');
+  assert.equal(evaluateKernelExpr('add(10, 5)', exprCtx), 15);
+  assert.equal(evaluateKernelExpr('sub(10, 3)', exprCtx), 7);
+  assert.equal(evaluateKernelExpr('mul(4, 2.5)', exprCtx), 10);
+  assert.equal(evaluateKernelExpr('div(9, 2)', exprCtx), 4.5);
+  assert.equal(evaluateKernelExpr('round(parse_float(trigger.amount), 2)', exprCtx), 12.35);
+  assert.equal(evaluateKernelExpr('json_stringify(trigger.meta)', exprCtx), '{"a":1}');
+
+  // Non-strict simulator supports length, string, number without validateCallArity drift
+  assert.equal(evaluateExpression('length(trigger.items)', exprCtx), 3);
+  assert.equal(evaluateExpression('string(42)', exprCtx), '42');
+  assert.equal(evaluateExpression('number("7.5")', exprCtx), 7.5);
+  assert.throws(() => evaluateExpression('length(trigger.items, 1)', exprCtx));
+
+  // Filter AST Rust parity bounds
+  assert.equal(validateFilterAst({ op: 'and', children: Array.from({ length: 32 }, () => ({ op: 'exists', path: 'trigger.a', value: true })) }), true);
+  assert.equal(validateFilterAst({ op: 'and', children: Array.from({ length: 33 }, () => ({ op: 'exists', path: 'trigger.a', value: true })) }), false);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', value: ['x'] }), false);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', values: Array.from({ length: 64 }, (_, i) => `v${i}`) }), true);
+  assert.equal(validateFilterAst({ op: 'in', path: 'trigger.a', values: Array.from({ length: 65 }, (_, i) => `v${i}`) }), false);
+  assert.equal(validateFilterAst({ op: 'gt', path: 'trigger.a', value: 10 }), true);
+  assert.equal(validateFilterAst({ op: 'gt', path: 'trigger.a', value: '10' }), false);
+  assert.equal(validateFilterAst({ op: 'contains', path: 'trigger.a', value: 'a'.repeat(256) }), true);
+  assert.equal(validateFilterAst({ op: 'contains', path: 'trigger.a', value: 'a'.repeat(257) }), false);
+  assert.equal(evaluateFilter({ op: 'contains', path: 'trigger.tags', value: '123' }, { trigger: { tags: [123] } }), false);
+  assert.equal(evaluateFilter({ op: 'contains', path: 'trigger.tags', value: 'vip' }, { trigger: { tags: ['vip'] } }), true);
+
+  // Switch duplicate/reserved ports and empty agent.outputSchema rejected
+  const badSwitch = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-switch',
+    title: 'Bad switch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'route',
+        type: 'switch',
+        cases: [
+          { port: 'default', condition: { op: 'eq', path: 'trigger.x', value: 1 } },
+          { port: 'vip', condition: { op: 'eq', path: 'trigger.x', value: 2 } },
+          { port: 'vip', condition: { op: 'eq', path: 'trigger.x', value: 3 } },
+        ],
+      },
+      { id: 'done', type: 'noop' },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'route' }, { from: 'route', port: 'vip', to: 'done' }],
+  };
+  const badSwitchRes = validateFlowDefinition(badSwitch, { strict: true });
+  assert.equal(badSwitchRes.ok, false);
+  assert.ok(badSwitchRes.findings.some(f => f.rule === 'INVALID_CASE'));
+
+  const emptySchemaAgent = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'empty-agent-schema',
+    title: 'Empty agent schema',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'ag', type: 'agent', allowedTools: ['orders_get'], maxSteps: 2, timeoutMs: 5000, outputSchema: {} },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'ag' }],
+  };
+  assert.equal(validateFlowDefinition(emptySchemaAgent, { strict: true }).ok, false);
+
+  // split_out ignoreMissing & parentPrefix + aggregate numeric strings/first/last/count_distinct + strict alias rejection
+  const splitOutFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'split-out-parity',
+    title: 'Split out parity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'split_prefix', type: 'split_out', input: { $expr: 'trigger' }, path: 'items', includeParentFields: ['id'], parentPrefix: 'order_' },
+      { id: 'split_missing', type: 'split_out', input: { $expr: 'trigger' }, path: 'absent', ignoreMissing: true },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'split_prefix' }, { from: 'split_prefix', port: 'out', to: 'split_missing' }],
+  };
+  const simSplit = await simulateFlowDryRun(splitOutFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { id: 'o1', items: [{ sku: 'A' }] },
+  });
+  assert.equal(simSplit.ok, true, simSplit.error);
+  assert.deepEqual(simSplit.steps[0].output, [{ sku: 'A', order_id: 'o1' }]);
+  assert.deepEqual(simSplit.steps[1].output, []);
+
+  for (const [op, expected] of [
+    ['sum', 35],
+    ['avg', 17.5],
+    ['first', '10'],
+    ['last', '25'],
+    ['count_distinct', 2],
+  ]) {
+    const aggFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: `agg-${op.replace(/_/g, '-')}`,
+      title: `Agg ${op}`,
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [{ id: 'agg', type: 'aggregate', input: { $expr: 'trigger.rows' }, op, field: 'amt' }],
+      edges: [{ from: 'start', port: 'out', to: 'agg' }],
+    };
+    const simAgg = await simulateFlowDryRun(aggFlow, {
+      strictKernelExpr: true,
+      triggerPayload: { rows: [{ amt: '10' }, { amt: '25' }, ...(op === 'count_distinct' ? [{ amt: '10' }] : [])] },
+    });
+    assert.equal(simAgg.ok, true, `${op}: ${simAgg.error}`);
+    assert.equal(simAgg.steps[0].output, expected, op);
+  }
+
+  // Strict mode rejects non-canonical aliases on sort, aggregate, compare_datasets
+  const badSortAlias = await simulateFlowDryRun({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-sort-alias',
+    title: 'Bad sort alias',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 's', type: 'sort', input: { $expr: 'trigger.rows' }, by: 'id' }],
+    edges: [{ from: 'start', port: 'out', to: 's' }],
+  }, { strictKernelExpr: true, triggerPayload: { rows: [{ id: 1 }] } });
+  assert.equal(badSortAlias.ok, false);
+
+  const badCmpAlias = await simulateFlowDryRun({
+    schema: 'archway.flows.definition.v1',
+    slug: 'bad-cmp-alias',
+    title: 'Bad cmp alias',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'c', type: 'compare_datasets', sourceA: { $expr: 'trigger.a' }, sourceB: { $expr: 'trigger.b' }, by: 'id' }],
+    edges: [{ from: 'start', port: 'out', to: 'c' }],
+  }, { strictKernelExpr: true, triggerPayload: { a: [], b: [] } });
+  assert.equal(badCmpAlias.ok, false);
+
+  // Simulator codeEvaluator runs JS code nodes and enforces secret scanning
+  const codeFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'code-eval-sim',
+    title: 'Code eval sim',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'calc', type: 'code', language: 'javascript', code: 'return { doubled: input.n * 2 };', input: { n: { $expr: 'trigger.n' } } }],
+    edges: [{ from: 'start', port: 'out', to: 'calc' }],
+  };
+  const simCode = await simulateFlowDryRun(codeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { n: 21 },
+    codeEvaluator: (_node, input) => ({ doubled: input.n * 2 }),
+  });
+  assert.equal(simCode.ok, true, simCode.error);
+  assert.deepEqual(simCode.steps[0].output, { doubled: 42 });
+
+  const simCodeSecret = await simulateFlowDryRun(codeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { n: 1 },
+    codeEvaluator: () => ({ token: ['sk', 'live', '0123456789abcdef0123456789abcdef'].join('_') }),
+  });
+  assert.equal(simCodeSecret.ok, false);
+  assert.equal(simCodeSecret.error, 'Raw secrets forbidden in code output');
+});
+
+test('Rust parity: exact decimal arithmetic, env: llm.credentialRef, error trigger, and conservative termGuarantees', async () => {
+  // 1. Exact scaled-integer / decimal arithmetic in both non-strict simulator and strict kernel-expr
+  const arithCases = [
+    ['add(0.1, 0.2)', 0.3],
+    ['add(19.99, 0.01)', 20],
+    ['sub(20, 0.01)', 19.99],
+    ['sub(0.3, 0.1)', 0.2],
+    ['mul(19.99, 3)', 59.97],
+    ['mul(0.1, 0.2)', 0.02],
+    ['div(10, 4)', 2.5],
+    ['div(0.3, 0.1)', 3],
+    ['round(19.995, 2)', 20],
+    ['round(19.994, 2)', 19.99],
+    ['round(1.005, 2)', 1.01],
+    ['round(-19.995, 2)', -20],
+    ['round(2.5)', 3],
+    ['round(-2.5)', -3],
+    ['round(parse_float(" 19.995 "), 2)', 20],
+  ];
+  for (const [src, expected] of arithCases) {
+    assert.equal(evaluateExpression(src, {}), expected, `simulator ${src}`);
+    assert.equal(evaluateKernelExpr(src, {}), expected, `kernel-expr ${src}`);
+  }
+  assert.throws(() => evaluateExpression('round(19.995, 13)', {}));
+  assert.throws(() => evaluateKernelExpr('round(19.995, 13)', {}));
+
+  const decimalFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'exact-decimal-sim',
+    title: 'Exact decimal sim',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'calc',
+        type: 'transform',
+        output: {
+          sum: { $expr: 'add(trigger.a, trigger.b)' },
+          diff: { $expr: 'sub(trigger.total, trigger.discount)' },
+          prod: { $expr: 'mul(trigger.price, trigger.qty)' },
+          rounded: { $expr: 'round(trigger.raw, 2)' },
+        },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'calc' }],
+  };
+  const payload = { a: 0.1, b: 0.2, total: 20, discount: 0.01, price: 19.99, qty: 3, raw: 19.995 };
+  for (const strictKernelExpr of [false, true]) {
+    const sim = await simulateFlowDryRun(decimalFlow, { strictKernelExpr, triggerPayload: payload });
+    assert.equal(sim.ok, true, `strict=${strictKernelExpr}: ${sim.error}`);
+    assert.deepEqual(sim.steps[0].output, { sum: 0.3, diff: 19.99, prod: 59.97, rounded: 20 }, `strict=${strictKernelExpr}`);
+  }
+
+  // 2. env:<NAME> accepted in llm.credentialRef alongside connect:<profile>/<key>, rejected on file_transform and invalid names
+  const makeLlmFlow = credentialRef => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'env-llm-cred',
+    title: 'Env LLM cred',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'loop_agent',
+        type: 'agent_loop',
+        instructions: 'Classify order risk.',
+        allowedTools: ['shopify_get_order'],
+        maxTurns: 3,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        llm: { provider: 'openai', model: 'gpt-4o-mini', credentialRef },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'loop_agent' }],
+  });
+  for (const ref of ['env:OPENAI_API_KEY', 'env:_LOCAL_KEY_1', 'env:A', `env:${'K'.repeat(128)}`]) {
+    assert.equal(isLlmNodeConfig({ provider: 'openai', model: 'gpt-4o-mini', credentialRef: ref }, 'shop_a'), true, ref);
+    assert.deepEqual(validateWave4Contracts(makeLlmFlow(ref)), [], ref);
+    assert.equal(validateFlowDefinition(makeLlmFlow(ref), { strict: true }).ok, true, ref);
+  }
+  for (const badRef of ['env:', 'env:1KEY', 'env:BAD-KEY', 'env:BAD.KEY', 'env:BAD KEY', `env:${'K'.repeat(129)}`]) {
+    assert.equal(isLlmNodeConfig({ provider: 'openai', model: 'gpt-4o-mini', credentialRef: badRef }, 'shop_a'), false, badRef);
+    assert.ok(validateWave4Contracts(makeLlmFlow(badRef)).some(f => f.rule === 'INVALID_LLM_CONFIG'), badRef);
+    assert.equal(validateFlowDefinition(makeLlmFlow(badRef), { strict: true }).ok, false, badRef);
+  }
+  const fileWithEnvRef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'file-env-cred-rejected',
+    title: 'File env cred rejected',
+    tenant: { connectProfileSlug: 'shop_a' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'fetch', type: 'file_transform', operation: 'blob_fetch', url: 'https://files.example.com/a.csv', credentialRef: 'env:FILES_API_KEY' }],
+    edges: [{ from: 'start', port: 'out', to: 'fetch' }],
+  };
+  assert.ok(validateWave4Contracts(fileWithEnvRef).some(f => f.rule === 'INVALID_FILE_TRANSFORM'));
+
+  // 3. trigger.type === 'error' accepted by validator and runnable in simulator
+  const errorTriggerFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'error-handler-flow',
+    title: 'Error handler flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_error', type: 'error' },
+    nodes: [
+      {
+        id: 'format_alert',
+        type: 'transform',
+        output: {
+          summary: { $expr: 'concat("Flow failed: ", trigger.failedFlowSlug, " - ", trigger.error)' },
+        },
+      },
+    ],
+    edges: [{ from: 'on_error', port: 'out', to: 'format_alert' }],
+  };
+  assert.deepEqual(validateFlowDefinition(errorTriggerFlow, { strict: true }), { ok: true, findings: [] });
+  const errSim = await simulateFlowDryRun(errorTriggerFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { failedFlowSlug: 'orders-sync', error: 'upstream_timeout' },
+  });
+  assert.equal(errSim.ok, true, errSim.error);
+  assert.deepEqual(errSim.steps[0].output, { summary: 'Flow failed: orders-sync - upstream_timeout' });
+
+  // 4. replace, slice, join, and at do not propagate uniqueness through termGuarantees or runtime identity
+  const makeLoopWriteFlow = idempotencyExpr => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'loop-key-uniqueness',
+    title: 'Loop key uniqueness',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [
+          {
+            id: 'post_item',
+            type: 'http_request',
+            method: 'POST',
+            url: 'https://ops.example.com/items',
+            sideEffects: 'non_idempotent',
+            idempotencyKey: { $expr: idempotencyExpr },
+          },
+        ],
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'each' }],
+  });
+  for (const collapsingExpr of [
+    "replace(loop.item.id, 'a', 'b')",
+    'slice(loop.item.id, 0, 1)',
+    "join(loop.item.tags, '-')",
+    'at(loop.item.codes, 0)',
+  ]) {
+    const res = validateFlowDefinition(makeLoopWriteFlow(collapsingExpr), { strict: true });
+    assert.equal(res.ok, false, `expected rejection for ${collapsingExpr}`);
+    assert.ok(
+      res.findings.some(f => f.rule === 'INVALID_IDEMPOTENCY_KEY' || f.rule === 'LOOP_INVARIANT_IDEMPOTENCY_KEY'),
+      `${collapsingExpr}: ${JSON.stringify(res.findings)}`,
+    );
+    assert.equal(
+      hasResolvedDynamicIdentity(collapsingExpr, { loop: { item: { id: 'ord_1', tags: ['a', 'b'], codes: ['c1'] } } }, true),
+      false,
+      `runtime identity should not propagate through ${collapsingExpr}`,
+    );
+  }
+  for (const preservingExpr of ['trim(loop.item.id)', 'json_stringify(loop.item.id)']) {
+    const res = validateFlowDefinition(makeLoopWriteFlow(preservingExpr), { strict: true });
+    assert.equal(res.ok, true, `${preservingExpr}: ${JSON.stringify(res.findings)}`);
+    assert.equal(
+      hasResolvedDynamicIdentity(preservingExpr, { loop: { item: { id: 'ord_1' } } }, true),
+      true,
+      `runtime identity should propagate through ${preservingExpr}`,
+    );
+  }
+});
+
+test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary across all step categories', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'a'.repeat(64)}`;
+  const base = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'provenance-classification',
+    title: 'Provenance classification',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+  };
+
+  // 1. Executed (deterministic + hooks), simulated (read-only external), pinned, suppressed (writes/approval/blob_put/cli), skipped (draft + untaken branch)
+  const mixedFlow = {
+    ...base,
+    nodes: [
+      { id: 'split', type: 'split_out', input: { $expr: 'trigger' }, path: 'items' },
+      { id: 'shape', type: 'transform', input: { $expr: 'trigger' }, fields: { count: { $expr: 'len(steps.split.output)' } } },
+      { id: 'check', type: 'branch', condition: { op: 'gt', path: 'steps.shape.output.count', value: 0 } },
+      { id: 'untaken', type: 'noop' },
+      { id: 'read_query', type: 'query', tool: 'shopify_get_order', schemaHash, args: { order_id: 'ord_1' } },
+      { id: 'ro_tool', type: 'connect_tool', tool: 'shopify_get_order', schemaHash, args: { order_id: 'ord_1' }, sideEffects: 'none' },
+      { id: 'http_get', type: 'http_request', method: 'GET', url: 'https://api.example.com/status', sideEffects: 'none' },
+      { id: 'llm_preview', type: 'llm', provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize order' },
+      { id: 'agent_ro', type: 'agent', allowedTools: ['shopify_get_order'], maxSteps: 2, timeoutMs: 5000, outputSchema: { type: 'object', properties: { summary: { type: 'string' } } } },
+      { id: 'agent_loop_ro', type: 'agent_loop', allowedTools: ['shopify_get_order'], instructions: 'Inspect order', writePolicy: 'read_only', maxTurns: 2, maxTokens: 512, timeoutMs: 5000 },
+      { id: 'code_no_hook', type: 'code', language: 'javascript', code: 'export default function run(i) { return i; }', input: { $expr: 'trigger' } },
+      { id: 'wait_step', type: 'wait', durationSec: 5 },
+      { id: 'pinned_http', type: 'http_request', method: 'POST', url: 'https://api.example.com/pinned', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'draft_step', type: 'transform', input: { $expr: 'trigger' }, runMode: 'draft' },
+      { id: 'approve', type: 'approval', input: { order_id: 'ord_1' } },
+      { id: 'write_tool', type: 'connect_tool', tool: 'slack_post_message', schemaHash, args: { channel: '#ops', text: 'hi' }, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'http_post', type: 'http_request', method: 'POST', url: 'https://api.example.com/orders', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'blob_store', type: 'file_transform', operation: 'blob_put', url: 'https://files.example.com/upload', source: { $expr: 'trigger.payload' }, idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'cli_step', type: 'cli', command: 'echo', args: ['ok'], runnerQueue: 'flows-runner-default', risk: 'high', idempotencyKey: { $expr: 'trigger.event_id' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'split' },
+      { from: 'split', port: 'out', to: 'shape' },
+      { from: 'shape', port: 'out', to: 'check' },
+      { from: 'check', port: 'false', to: 'untaken' },
+      { from: 'check', port: 'true', to: 'read_query' },
+      { from: 'read_query', port: 'out', to: 'ro_tool' },
+      { from: 'ro_tool', port: 'out', to: 'http_get' },
+      { from: 'http_get', port: 'out', to: 'llm_preview' },
+      { from: 'llm_preview', port: 'out', to: 'agent_ro' },
+      { from: 'agent_ro', port: 'out', to: 'agent_loop_ro' },
+      { from: 'agent_loop_ro', port: 'out', to: 'code_no_hook' },
+      { from: 'code_no_hook', port: 'out', to: 'pinned_http' },
+      { from: 'pinned_http', port: 'out', to: 'draft_step' },
+      { from: 'draft_step', port: 'out', to: 'approve' },
+      { from: 'approve', port: 'approved', to: 'write_tool' },
+      { from: 'write_tool', port: 'out', to: 'http_post' },
+      { from: 'http_post', port: 'out', to: 'blob_store' },
+      { from: 'blob_store', port: 'out', to: 'cli_step' },
+      { from: 'cli_step', port: 'out', to: 'wait_step' },
+    ],
+  };
+
+  // 1. Executed (deterministic + default bounded JS evaluator), simulated (read-only external + disabled code eval), pinned, suppressed (writes/approval/blob_put/cli), skipped (draft + untaken branch)
+  const simNoHooks = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    disableDefaultCodeEvaluator: true,
+  });
+  assert.equal(simNoHooks.ok, true, simNoHooks.error);
+  const kindById = Object.fromEntries(simNoHooks.steps.map(s => [s.nodeId, s.executionKind]));
+  assert.equal(kindById.split, 'executed');
+  assert.equal(kindById.shape, 'executed');
+  assert.equal(kindById.check, 'executed');
+  assert.equal(kindById.wait_step, 'executed');
+  assert.equal(kindById.read_query, 'simulated');
+  assert.equal(kindById.ro_tool, 'simulated');
+  assert.equal(kindById.http_get, 'simulated');
+  assert.equal(kindById.llm_preview, 'simulated');
+  assert.equal(kindById.agent_ro, 'simulated');
+  assert.equal(kindById.agent_loop_ro, 'simulated');
+  assert.equal(kindById.code_no_hook, 'simulated');
+  assert.equal(kindById.pinned_http, 'pinned');
+  assert.equal(kindById.draft_step, 'skipped');
+  assert.equal(kindById.approve, 'suppressed');
+  assert.equal(kindById.write_tool, 'suppressed');
+  assert.equal(kindById.http_post, 'suppressed');
+  assert.equal(kindById.blob_store, 'suppressed');
+  assert.equal(kindById.cli_step, 'suppressed');
+
+  assert.deepEqual(simNoHooks.provenanceSummary.executed, ['split', 'shape', 'check', 'wait_step']);
+  assert.deepEqual(simNoHooks.provenanceSummary.simulated, [
+    'read_query',
+    'ro_tool',
+    'http_get',
+    'llm_preview',
+    'agent_ro',
+    'agent_loop_ro',
+    'code_no_hook',
+  ]);
+  assert.deepEqual(simNoHooks.provenanceSummary.pinned, ['pinned_http']);
+  assert.deepEqual(simNoHooks.provenanceSummary.suppressed, [
+    'approve',
+    'write_tool',
+    'http_post',
+    'blob_store',
+    'cli_step',
+  ]);
+  assert.deepEqual(simNoHooks.provenanceSummary.skipped, ['draft_step', 'untaken']);
+  assert.equal(simNoHooks.provenanceSummary.executedExternalWrites, 0);
+
+  // 1b. With default bounded JS evaluator enabled (no custom hooks), JS code_no_hook executes directly
+  const simDefaultCode = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+  });
+  assert.equal(simDefaultCode.ok, true, simDefaultCode.error);
+  assert.equal(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.executionKind, 'executed');
+
+  // 1c. With allowCodeExecution: false, custom JS codeEvaluator and default node:vm are both bypassed fail-closed
+  let codeHookCalled = false;
+  const simCodeDisabled = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    allowCodeExecution: false,
+    codeEvaluator: () => {
+      codeHookCalled = true;
+      throw new Error('must not be invoked');
+    },
+  });
+  assert.equal(simCodeDisabled.ok, true, simCodeDisabled.error);
+  assert.equal(codeHookCalled, false);
+  const disabledCodeStep = simCodeDisabled.steps.find(s => s.nodeId === 'code_no_hook');
+  assert.equal(disabledCodeStep?.inconclusive, true);
+  assert.equal(disabledCodeStep?.output?.codeExecutionDisabled, true);
+  assert.equal(disabledCodeStep?.output?.reason, 'code_execution_disabled_in_public_playground');
+  assert.deepEqual(simDefaultCode.steps.find(s => s.nodeId === 'code_no_hook')?.output, {
+    event_id: 'evt_1',
+    items: [{ id: 1 }],
+    payload: 'hello',
+  });
+  assert.ok(simDefaultCode.provenanceSummary.executed.includes('code_no_hook'));
+  assert.equal(simDefaultCode.provenanceSummary.simulated.includes('code_no_hook'), false);
+
+  // 2. Supplying evaluateCode and onReadOnlyTool upgrades those steps from simulated -> executed
+  const simWithHooks = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    onReadOnlyTool: () => ({ id: 'ord_1', status: 'paid' }),
+    evaluateCode: (_node, input) => ({ evaluated: true, count: input.items.length }),
+  });
+  assert.equal(simWithHooks.ok, true, simWithHooks.error);
+  const hookKindById = Object.fromEntries(simWithHooks.steps.map(s => [s.nodeId, s.executionKind]));
+  assert.equal(hookKindById.read_query, 'executed');
+  assert.equal(hookKindById.code_no_hook, 'executed');
+  assert.ok(simWithHooks.provenanceSummary.executed.includes('read_query'));
+  assert.ok(simWithHooks.provenanceSummary.executed.includes('code_no_hook'));
+  assert.equal(simWithHooks.provenanceSummary.simulated.includes('read_query'), false);
+  assert.equal(simWithHooks.provenanceSummary.simulated.includes('code_no_hook'), false);
+
+  // 3. Paused manual step and its unreached downstream node both land in skipped
+  const manualPauseFlow = {
+    ...base,
+    nodes: [
+      { id: 'prep', type: 'transform', input: { $expr: 'trigger' } },
+      { id: 'gate', type: 'http_request', method: 'POST', url: 'https://api.example.com/go', runMode: 'manual', idempotencyKey: 'k1' },
+      { id: 'after_gate', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'prep' },
+      { from: 'prep', port: 'out', to: 'gate' },
+      { from: 'gate', port: 'out', to: 'after_gate' },
+    ],
+  };
+  const simManual = await simulateFlowDryRun(manualPauseFlow);
+  assert.equal(simManual.ok, true, simManual.error);
+  assert.equal(simManual.steps.find(s => s.nodeId === 'gate')?.executionKind, 'skipped');
+  assert.deepEqual(simManual.provenanceSummary.executed, ['prep']);
+  assert.deepEqual(simManual.provenanceSummary.skipped, ['gate', 'after_gate']);
+  assert.equal(simManual.provenanceSummary.executedExternalWrites, 0);
+
+  // 4. Invalid flow still exposes a well-formed empty provenanceSummary
+  const invalidSim = await simulateFlowDryRun({ invalid: true });
+  assert.equal(invalidSim.ok, false);
+  assert.deepEqual(invalidSim.provenanceSummary, {
+    executed: [],
+    simulated: [],
+    pinned: [],
+    suppressed: [],
+    skipped: [],
+    executedExternalWrites: 0,
+  });
+});
+
+test('P0.1: default bounded JS code evaluator runs Astra VIP order workflow without custom codeEvaluator and resolves VIP branch + Slack text', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'b'.repeat(64)}`;
+  const vipOrderFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'astra-vip-order-routing',
+    title: 'Astra VIP Order Routing',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order_paid', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+    nodes: [
+      {
+        id: 'classify_order',
+        type: 'code',
+        language: 'javascript',
+        code: `export default function run(input) {
+          const total = Number(input.total_price || 0);
+          const tags = String(input.customer?.tags || '').split(',').map(t => t.trim().toUpperCase());
+          const isVip = total >= 500 || tags.includes('VIP');
+          return {
+            isVip,
+            tier: isVip ? 'VIP' : 'Standard',
+            orderTag: isVip ? 'vip-priority' : 'standard-order',
+            slackText: isVip
+              ? 'VIP order ' + input.name + ' ($' + total.toFixed(2) + ') for ' + input.customer.email
+              : 'Standard order ' + input.name + ' ($' + total.toFixed(2) + ')',
+          };
+        }`,
+        input: { $expr: 'trigger' },
+      },
+      {
+        id: 'route_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.classify_order.output.isVip', value: true },
+      },
+      {
+        id: 'tag_vip_order',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: {
+          order_id: { $expr: 'str(trigger.id)' },
+          tag: { $expr: 'steps.classify_order.output.orderTag' },
+        },
+      },
+      {
+        id: 'notify_vip_slack',
+        type: 'connect_tool',
+        tool: 'slack_post_message',
+        schemaHash,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'concat("vip-slack:", str(trigger.id))' },
+        args: {
+          channel: '#vip-orders',
+          text: { $expr: 'steps.classify_order.output.slackText' },
+        },
+      },
+      {
+        id: 'tag_standard_order',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash,
+        sideEffects: 'idempotent',
+        args: {
+          order_id: { $expr: 'str(trigger.id)' },
+          tag: { $expr: 'steps.classify_order.output.orderTag' },
+        },
+      },
+    ],
+    edges: [
+      { from: 'on_order_paid', port: 'out', to: 'classify_order' },
+      { from: 'classify_order', port: 'out', to: 'route_vip' },
+      { from: 'route_vip', port: 'true', to: 'tag_vip_order' },
+      { from: 'tag_vip_order', port: 'out', to: 'notify_vip_slack' },
+      { from: 'route_vip', port: 'false', to: 'tag_standard_order' },
+    ],
+  };
+
+  // Astra 6.3 v2 exact VIP order repro ($785 order, customer tagged VIP), NO custom codeEvaluator passed
+  const vipPayload = {
+    id: 'ord_785',
+    name: '#10785',
+    total_price: '785.00',
+    currency: 'USD',
+    customer: { id: 'cust_vip_1', email: 'vip@example.com', tags: 'VIP, repeat-buyer' },
+  };
+  const vipSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+  });
+  assert.equal(vipSim.ok, true, vipSim.error);
+  assert.equal(vipSim.executedExternalWrites, 0);
+
+  const classifyStep = vipSim.steps.find(s => s.nodeId === 'classify_order');
+  assert.equal(classifyStep?.executionKind, 'executed');
+  assert.equal(classifyStep?.skippedWrite, undefined);
+  assert.deepEqual(classifyStep?.output, {
+    isVip: true,
+    tier: 'VIP',
+    orderTag: 'vip-priority',
+    slackText: 'VIP order #10785 ($785.00) for vip@example.com',
+  });
+
+  const branchStep = vipSim.steps.find(s => s.nodeId === 'route_vip');
+  assert.equal(branchStep?.executionKind, 'executed');
+  assert.equal(branchStep?.inconclusive, undefined);
+  assert.deepEqual(branchStep?.output, { result: true });
+
+  const vipTagStep = vipSim.steps.find(s => s.nodeId === 'tag_vip_order');
+  assert.equal(vipTagStep?.executionKind, 'suppressed');
+  assert.deepEqual(vipTagStep?.output?.args, { order_id: 'ord_785', tag: 'vip-priority' });
+
+  const vipSlackStep = vipSim.steps.find(s => s.nodeId === 'notify_vip_slack');
+  assert.equal(vipSlackStep?.executionKind, 'suppressed');
+  assert.deepEqual(vipSlackStep?.output?.args, {
+    channel: '#vip-orders',
+    text: 'VIP order #10785 ($785.00) for vip@example.com',
+  });
+
+  assert.equal(vipSim.steps.some(s => s.nodeId === 'tag_standard_order'), false);
+  assert.deepEqual(vipSim.provenanceSummary.executed, ['classify_order', 'route_vip']);
+  assert.deepEqual(vipSim.provenanceSummary.suppressed, ['tag_vip_order', 'notify_vip_slack']);
+  assert.deepEqual(vipSim.provenanceSummary.skipped, ['tag_standard_order']);
+  assert.equal(vipSim.provenanceSummary.inconclusive, undefined);
+
+  // Non-VIP order takes Standard branch cleanly
+  const stdSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: {
+      id: 'ord_45',
+      name: '#10045',
+      total_price: '45.00',
+      currency: 'USD',
+      customer: { id: 'cust_std_1', email: 'buyer@example.com', tags: 'newsletter' },
+    },
+  });
+  assert.equal(stdSim.ok, true, stdSim.error);
+  assert.deepEqual(stdSim.steps.find(s => s.nodeId === 'route_vip')?.output, { result: false });
+  assert.deepEqual(stdSim.steps.find(s => s.nodeId === 'tag_standard_order')?.output?.args, {
+    order_id: 'ord_45',
+    tag: 'standard-order',
+  });
+  assert.equal(stdSim.steps.some(s => s.nodeId === 'notify_vip_slack'), false);
+  assert.equal(stdSim.provenanceSummary.inconclusive, undefined);
+
+  // pinData overrides default code evaluator (executionKind: 'pinned'), and runMode: 'draft' skips (executionKind: 'skipped')
+  const pinnedSim = await simulateFlowDryRun(vipOrderFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+    pinData: { classify_order: { isVip: false, tier: 'Standard', orderTag: 'pinned-standard', slackText: 'pinned' } },
+  });
+  assert.equal(pinnedSim.ok, true, pinnedSim.error);
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'classify_order')?.executionKind, 'pinned');
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'route_vip')?.inconclusive, undefined);
+  assert.equal(pinnedSim.steps.some(s => s.nodeId === 'tag_standard_order'), true);
+
+  const draftCodeFlow = {
+    ...vipOrderFlow,
+    nodes: vipOrderFlow.nodes.map(n => (n.id === 'classify_order' ? { ...n, runMode: 'draft' } : n)),
+  };
+  const draftSim = await simulateFlowDryRun(draftCodeFlow, {
+    strictKernelExpr: true,
+    triggerPayload: vipPayload,
+  });
+  assert.equal(draftSim.ok, true, draftSim.error);
+  assert.equal(draftSim.steps.find(s => s.nodeId === 'classify_order')?.executionKind, 'skipped');
+  assert.equal(draftSim.steps.find(s => s.nodeId === 'route_vip')?.inconclusive, true);
+  assert.deepEqual(draftSim.provenanceSummary.inconclusive, ['route_vip']);
+});
+
+test('P0.1: inconclusive branch and switch propagation flags routing over simulated/suppressed steps and clears with pinData', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'c'.repeat(64)}`;
+
+  const branchOverToolFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-branch-over-tool',
+    title: 'Inconclusive branch over stubbed connect_tool',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'lookup_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.orderId' } },
+      },
+      {
+        id: 'check_vip',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.lookup_order.output.tier', value: 'VIP' },
+      },
+      { id: 'vip_path', type: 'noop' },
+      { id: 'std_path', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'lookup_order' },
+      { from: 'lookup_order', port: 'out', to: 'check_vip' },
+      { from: 'check_vip', port: 'true', to: 'vip_path' },
+      { from: 'check_vip', port: 'false', to: 'std_path' },
+    ],
+  };
+
+  // Un-hooked, un-pinned connect_tool -> executionKind: 'simulated', branch is explicitly inconclusive
+  const stubSim = await simulateFlowDryRun(branchOverToolFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_785' },
+  });
+  assert.equal(stubSim.ok, true, stubSim.error);
+  assert.equal(stubSim.steps.find(s => s.nodeId === 'lookup_order')?.executionKind, 'simulated');
+  const checkStep = stubSim.steps.find(s => s.nodeId === 'check_vip');
+  assert.equal(checkStep?.executionKind, 'executed');
+  assert.equal(checkStep?.inconclusive, true);
+  assert.deepEqual(stubSim.provenanceSummary.inconclusive, ['check_vip']);
+
+  // With pinData on lookup_order -> executionKind: 'pinned', branch is conclusive!
+  const pinnedSim = await simulateFlowDryRun(branchOverToolFlow, {
+    strictKernelExpr: true,
+    triggerPayload: { orderId: 'ord_785' },
+    pinData: { lookup_order: { tier: 'VIP' } },
+  });
+  assert.equal(pinnedSim.ok, true, pinnedSim.error);
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'lookup_order')?.executionKind, 'pinned');
+  assert.equal(pinnedSim.steps.find(s => s.nodeId === 'check_vip')?.inconclusive, undefined);
+  assert.equal(pinnedSim.provenanceSummary.inconclusive, undefined);
+  assert.equal(pinnedSim.steps.some(s => s.nodeId === 'vip_path'), true);
+
+  // Transitive taint through transform + switch reading from simulated step
+  const transitiveSwitchFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'inconclusive-transitive-switch',
+    title: 'Inconclusive transitive switch',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'lookup_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash,
+        sideEffects: 'none',
+        args: { order_id: 'ord_1' },
+      },
+      {
+        id: 'normalize',
+        type: 'transform',
+        input: { $expr: 'steps.lookup_order.output' },
+        fields: { tier: { $expr: 'steps.lookup_order.output.tier' } },
+      },
+      {
+        id: 'route_tier',
+        type: 'switch',
+        cases: [
+          { port: 'vip', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'VIP' } },
+          { port: 'gold', condition: { op: 'eq', path: 'steps.normalize.output.tier', value: 'GOLD' } },
+        ],
+      },
+      { id: 'vip_step', type: 'noop' },
+      { id: 'gold_step', type: 'noop' },
+      { id: 'default_step', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'lookup_order' },
+      { from: 'lookup_order', port: 'out', to: 'normalize' },
+      { from: 'normalize', port: 'out', to: 'route_tier' },
+      { from: 'route_tier', port: 'vip', to: 'vip_step' },
+      { from: 'route_tier', port: 'gold', to: 'gold_step' },
+      { from: 'route_tier', port: 'default', to: 'default_step' },
+    ],
+  };
+
+  const switchSim = await simulateFlowDryRun(transitiveSwitchFlow, { strictKernelExpr: true });
+  assert.equal(switchSim.ok, true, switchSim.error);
+  assert.equal(switchSim.steps.find(s => s.nodeId === 'route_tier')?.inconclusive, true);
+  assert.deepEqual(switchSim.provenanceSummary.inconclusive, ['route_tier']);
+});
+
+test('P0.1: bounded default JS code evaluator enforces VM isolation, 150ms timeout, 256 KiB cap, frozen input, honest errors, and multiple JS formats', async () => {
+  const { createDefaultBoundedCodeEvaluator, simulateFlowDryRun } = await import('../dist/index.js');
+  const runCodeFlow = (code, triggerPayload = { n: 21, nested: { label: 'ok' } }, opts = {}) =>
+    simulateFlowDryRun(
+      {
+        schema: 'archway.flows.definition.v1',
+        slug: 'bounded-code-check',
+        title: 'Bounded code check',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'calc', type: 'code', language: 'javascript', code, input: { $expr: 'trigger' } }],
+        edges: [{ from: 'start', port: 'out', to: 'calc' }],
+      },
+      { strictKernelExpr: true, triggerPayload, ...opts },
+    );
+
+  // 1. All supported JS code node shapes + safe VM built-ins (console, Map, Set, RegExp, URLSearchParams, Math, Date, JSON)
+  const formatCases = [
+    ['export default function run(input) { console.log("hi"); return { doubled: input.n * 2 }; }', { doubled: 42 }],
+    ['export default (input) => ({ doubled: input.n * 2 });', { doubled: 42 }],
+    ['return { doubled: input.n * 2 };', { doubled: 42 }],
+    ['function run(input) { return { doubled: input.n * 2 }; }', { doubled: 42 }],
+    ['module.exports = (input) => ({ doubled: input.n * 2 });', { doubled: 42 }],
+    ['({ doubled: input.n * 2 })', { doubled: 42 }],
+    [
+      `export default function run(input) {
+        const qs = new URLSearchParams('a=1&b=two');
+        const set = new Set(['vip', 'vip']);
+        const map = new Map([['k', input.n]]);
+        console.warn('check'); console.error('check');
+        return {
+          a: qs.get('a'),
+          qs: qs.toString(),
+          setSize: set.size,
+          mapVal: map.get('k'),
+          re: /^ok$/i.test(input.nested.label),
+          noGlobals: typeof process === 'undefined' && typeof require === 'undefined' && typeof fetch === 'undefined' && typeof Buffer === 'undefined',
+        };
+      }`,
+      { a: '1', qs: 'a=1&b=two', setSize: 1, mapVal: 21, re: true, noGlobals: true },
+    ],
+  ];
+  for (const [src, expected] of formatCases) {
+    const sim = await runCodeFlow(src);
+    assert.equal(sim.ok, true, `${src}: ${sim.error}`);
+    assert.equal(sim.steps[0].executionKind, 'executed');
+    assert.deepEqual(sim.steps[0].output, expected);
+  }
+
+  // 2. Sandbox escape attempts, eval, Function, import, and frozen input mutation all fail honestly
+  const inputFixture = { n: 21, nested: { label: 'ok' } };
+  const blockedSnippets = [
+    'return input.constructor.constructor("return process")();',
+    'return ({}).constructor.constructor("return process")();',
+    'return eval("1 + 1");',
+    'return new Function("return 1")();',
+    'import fs from "node:fs"; export default function run() { return { ok: true }; }',
+    'return import("node:fs");',
+    'input.nested.label = "mutated"; return input;',
+    'throw new Error("boom-runtime-failure");',
+  ];
+  for (const bad of blockedSnippets) {
+    const sim = await runCodeFlow(bad, inputFixture);
+    assert.equal(sim.ok, false, `expected failure for: ${bad}`);
+    assert.equal(sim.steps[0].status, 'failed');
+    assert.equal(sim.steps[0].executionKind, 'executed');
+    assert.equal(sim.steps[0].output, undefined);
+  }
+  assert.equal(inputFixture.nested.label, 'ok', 'host triggerPayload must never be mutated');
+
+  // Runtime error message is preserved honestly (not masked by a dryRun stub)
+  const errSim = await runCodeFlow('throw new Error("custom_calc_error");');
+  assert.equal(errSim.ok, false);
+  assert.match(String(errSim.error), /custom_calc_error/);
+
+  // 3. Strict 150ms timeout kills infinite loops and microtask loops promptly
+  const t0 = Date.now();
+  const loopSim = await runCodeFlow('while (true) {}');
+  const elapsedMs = Date.now() - t0;
+  assert.equal(loopSim.ok, false);
+  assert.equal(loopSim.steps[0].status, 'failed');
+  assert.equal(loopSim.steps[0].executionKind, 'executed');
+  assert.match(String(loopSim.error), /timed out/i);
+  assert.ok(elapsedMs < 2000, `expected bounded timeout, took ${elapsedMs}ms`);
+
+  const microSim = await runCodeFlow('Promise.resolve().then(function f() { return Promise.resolve().then(f); }); return { ok: true };');
+  assert.equal(microSim.ok, false);
+  assert.equal(microSim.steps[0].status, 'failed');
+  assert.equal(microSim.steps[0].executionKind, 'executed');
+
+  // 4. 256 KiB JSON output cap enforced
+  const hugeSim = await runCodeFlow('return { big: "x".repeat(300000) };');
+  assert.equal(hugeSim.ok, false);
+  assert.equal(hugeSim.steps[0].status, 'failed');
+  assert.match(String(hugeSim.error), /byte limit/i);
+
+  // 5. Raw secrets in default VM code output are still blocked
+  const secretSim = await runCodeFlow(`return { token: ["sk", "live", "0123456789abcdef0123456789abcdef"].join("_") };`);
+  assert.equal(secretSim.ok, false);
+  assert.equal(secretSim.error, 'Raw secrets forbidden in code output');
+
+  // 6. Exported createDefaultBoundedCodeEvaluator works directly
+  const evaluator = createDefaultBoundedCodeEvaluator({ timeoutMs: 150, maxOutputBytes: 256 * 1024 });
+  const direct = await evaluator({ id: 'c', type: 'code', code: 'return { sum: input.a + input.b };' }, { a: 7, b: 8 });
+  assert.deepEqual(direct, { sum: 15 });
 });

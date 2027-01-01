@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "flows-worker"
+path = "src/main.rs"
+
+[[bin]]
+name = "flows-runner"
+path = "src/bin/flows_runner.rs"
+
 [dependencies]
 flows-sandbox = { path = "../flows-sandbox" }
 flows-runner-archd = { path = "../flows-runner-archd" }

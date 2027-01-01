@@ -2,15 +2,30 @@
 
 import { SlowRetry } from './SlowRetry';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
-import { flattenResultRows } from '../lib/test-results';
+import { classifyDryRunStepProvenance, flattenResultRows } from '../lib/test-results';
+import {
+  classifyRunProvenance,
+  extractOperationReceipt,
+  FULLY_SIMULATED_RUN_EXPLANATION,
+  isStepSimulated,
+  MIXED_PROVENANCE_BANNER_LABEL,
+  MIXED_PROVENANCE_EXPLANATION,
+  SIMULATED_RUN_BANNER_LABEL,
+  SIMULATED_STEP_EXPLANATION,
+  UNKNOWN_PROVENANCE_BANNER_LABEL,
+  UNKNOWN_PROVENANCE_EXPLANATION,
+} from '../lib/run-provenance';
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
+import { InlineApprovalControls } from './InlineApprovalControls';
+import { ExecutionDebuggerPanel } from './ExecutionDebuggerPanel';
+import { JsonTreeDiff } from './JsonTreeDiff';
 import { ResultView } from './TestResultsPanel';
 import { StopRun } from './StopRun';
 import { EditorSelect } from './EditorSelect';
 
 import { ReplayDialog, canRepeat, useReplayVersion } from './ReplayDialog';
-import { Disclosure, Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@archwayai/ui/ui';
+import { Badge, Disclosure, Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@archwayai/ui/ui';
 import { createPortal } from 'react-dom';
 import { StatusMark } from './list-parts';
 import { startsWhen } from '../lib/automations';
@@ -46,6 +61,7 @@ import {
   type PendingReplayOverride,
   type ReplayAttemptOutcome,
 } from '../lib/run-replay';
+import { buildExecutionDebuggerTrace } from '../lib/execution-debugger';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
 interface RunInspectorProps {
@@ -70,6 +86,7 @@ interface RunInspectorProps {
   simulationDisabled?: boolean;
   onPinOutput?: (nodeId: string, output: unknown) => Promise<void> | void;
   actionLedgerUrl?: string;
+  defaultDebuggerOpen?: boolean;
 }
 
 const EMPTY_DIFF_MAP: ReadonlyMap<string, RunStepDiffKind> = new Map();
@@ -135,30 +152,15 @@ function mergeStepUpdate(steps: readonly StudioRunStep[], incoming: StudioRunSte
   return steps.map((item, i) => (i === index ? merged : item));
 }
 
-interface DiffLine {
-  kind: 'same' | 'removed' | 'added';
-  text: string;
-}
-
-function buildJsonDiff(input: unknown, output: unknown): DiffLine[] {
-  const before = JSON.stringify(input ?? null, null, 2).split('\n');
-  const after = JSON.stringify(output ?? null, null, 2).split('\n');
-  const afterSet = new Set(after);
-  const beforeSet = new Set(before);
-  const lines: DiffLine[] = [];
-  for (const line of before) {
-    lines.push({ kind: afterSet.has(line) ? 'same' : 'removed', text: line });
-  }
-  for (const line of after) {
-    if (!beforeSet.has(line)) {
-      lines.push({ kind: 'added', text: line });
-    }
-  }
-  return lines;
-}
-
 function runLabel(run: StudioRun) {
-  return [run.startedAt ? whenText(run.startedAt) : 'No start time', runState(run).word].join(' · ');
+  const provenance = classifyRunProvenance(run);
+  const stateWord =
+    !run.dryRun && provenance.mode === 'fully_simulated' && runState(run).tone === 'ok'
+      ? 'Simulated (Demo mode)'
+      : !run.dryRun && provenance.mode === 'mixed' && runState(run).tone === 'ok'
+        ? 'Mixed provenance'
+        : runState(run).word;
+  return [run.startedAt ? whenText(run.startedAt) : 'No start time', stateWord].join(' · ');
 }
 
 function ChangedValues({ steps, labels }: { labels: string[]; steps: (StudioRunStep | undefined)[] }) {
@@ -206,9 +208,11 @@ export function RunInspector({
   simulationDisabled = false,
   onPinOutput,
   actionLedgerUrl,
+  defaultDebuggerOpen = false,
 }: RunInspectorProps) {
   const [proof, setProof] = useState('');
   const [besideCanvas, setBesideCanvas] = useState(false);
+  const [debuggerOpen, setDebuggerOpen] = useState(defaultDebuggerOpen);
   const [runs, setRuns] = useState<StudioRun[]>([]);
   const [steps, setSteps] = useState<StudioRunStep[]>([]);
   const [verifiedRunId, setVerifiedRunId] = useState('');
@@ -231,6 +235,7 @@ export function RunInspector({
   const replay = useMemo(() => createReplayAttempt(dataSource, scope), [dataSource, flowSlug, runId, scope]);
   const [replayingStepKey, setReplayingStepKey] = useState<string | null>(null);
   const [replayNotice, setReplayNotice] = useState<{ message: string; newRunId?: string; uncertainNode?: string } | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState('');
   const [stepsFailed, setStepsFailed] = useState(false);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<{ run: string; node: string; key: string; retryKey?: string }>();
@@ -458,6 +463,15 @@ export function RunInspector({
     runVerified && activeRun && canRepeat(activeRun),
   );
   const snapshot = useReplayVersion(dataSource, activeRun);
+  const debuggerTrace = useMemo(() => {
+    if (!runVerified || !activeRun) return null;
+    return buildExecutionDebuggerTrace({
+      run: activeRun,
+      steps,
+      pinnedVersion: snapshot.version ?? null,
+      ...(snapshot.live !== undefined ? { currentPublishedVersion: snapshot.live } : {}),
+    });
+  }, [runVerified, activeRun, steps, snapshot.version, snapshot.live]);
   const comparableRuns = useMemo(
     () => runs.filter(item => item.id !== runId),
     [runs, runId],
@@ -597,10 +611,6 @@ export function RunInspector({
   const step = runVerified
     ? steps.find((entry, idx) => stepSelectionKey(entry, idx) === selectedStepKey)
     : undefined;
-  const diffLines = useMemo(
-    () => (step ? buildJsonDiff(step.input, step.output) : []),
-    [step],
-  );
   const ledgerHref =
     step?.actionId && actionLedgerUrl
       ? buildActionLedgerUrl(actionLedgerUrl, step.actionId)
@@ -750,8 +760,15 @@ export function RunInspector({
     );
   }
 
-  const approval = activeRun?.pendingActionId && actionLedgerUrl && runState(activeRun).filter === 'waiting_approval'
-    ? buildActionLedgerUrl(actionLedgerUrl, activeRun.pendingActionId) : null;
+  const pendingApprovalActionId =
+    activeRun && runState(activeRun).filter === 'waiting_approval'
+      ? activeRun.pendingActionId ??
+        steps.findLast(item => item.status === 'waiting_approval' && item.actionId)?.actionId ??
+        step?.actionId
+      : undefined;
+  const approval = pendingApprovalActionId && actionLedgerUrl
+    ? buildActionLedgerUrl(actionLedgerUrl, pendingApprovalActionId)
+    : null;
   const order = !loading && !stepsFailed ? recordedOrder(steps) : undefined;
   const total = order ? recordedOrderTotal(steps) : undefined;
   const completed = [...new Set(steps.filter(entry => entry.status === 'succeeded').map(entry => entry.nodeId))];
@@ -760,13 +777,92 @@ export function RunInspector({
     !steps.some(entry => entry.nodeId === node.id) &&
     !(node.type === 'noop' && !pinned.edges.some(edge => edge.from === node.id)));
   const stepTotal = missingSteps && new Set([...steps.map(entry => entry.nodeId), ...missingSteps.map(node => node.id)]).size;
-  const badge = runVerified && activeRun && <span className="studio-run-state"><StatusMark tone={runState(activeRun).tone}>{runState(activeRun).word}</StatusMark></span>;
+  const runProvenance = runVerified && activeRun
+    ? classifyRunProvenance(activeRun, steps, pinned ?? null)
+    : null;
+  const runFullySimulated = runProvenance?.mode === 'fully_simulated';
+  const runMixedProvenance = runProvenance?.mode === 'mixed';
+  const runUnknownProvenance = Boolean(
+    runProvenance &&
+      runProvenance.mode === 'unknown' &&
+      (runProvenance.hasSimulatedSignal || runProvenance.unattestedExternalStepCount > 0),
+  );
+  const runProvenanceAttr = runFullySimulated
+    ? 'simulated'
+    : runMixedProvenance
+      ? 'mixed'
+      : runUnknownProvenance
+        ? 'unknown'
+        : undefined;
+  const selectedStepNode = step
+    ? pinned?.trigger.id === step.nodeId
+      ? pinned.trigger
+      : pinned?.nodes.find(item => item.id === step.nodeId)
+    : undefined;
+  const selectedStepSimulated = Boolean(step && !activeRun?.dryRun && isStepSimulated(step));
+  const selectedStepReceipt = step
+    ? extractOperationReceipt(step, {
+        run: activeRun,
+        node: selectedStepNode,
+        versionNumber: snapshot.version?.version,
+      })
+    : null;
+  const runTone = activeRun ? runState(activeRun).tone : 'neutral';
+  const badge = runVerified && activeRun && (
+    <span className="studio-run-state" data-run-provenance={runProvenanceAttr}>
+      {runFullySimulated && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+          Simulated
+        </Badge>
+      ) : runMixedProvenance && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+          Mixed provenance
+        </Badge>
+      ) : runUnknownProvenance && runTone === 'ok' ? (
+        <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+          Provenance unknown
+        </Badge>
+      ) : (
+        <>
+          <StatusMark tone={runTone}>{runState(activeRun).word}</StatusMark>
+          {runFullySimulated && (
+            <Badge tone="warn" className="studio-provenance-badge is-simulated" title={SIMULATED_RUN_BANNER_LABEL}>
+              Simulated
+            </Badge>
+          )}
+          {runMixedProvenance && (
+            <Badge tone="warn" className="studio-provenance-badge is-mixed" title={MIXED_PROVENANCE_BANNER_LABEL}>
+              Mixed provenance
+            </Badge>
+          )}
+          {runUnknownProvenance && (
+            <Badge tone="warn" className="studio-provenance-badge is-unknown" title={UNKNOWN_PROVENANCE_BANNER_LABEL}>
+              Provenance unknown
+            </Badge>
+          )}
+        </>
+      )}
+    </span>
+  );
   const actions = <>
     {badgeTarget ? createPortal(badge, badgeTarget) : badge}
         {canStop && runVerified && activeRun?.flowSlug === flowSlug && (
           <StopRun key={activeRun.id} completed={completed.map(snapshot.name)} source={dataSource} run={activeRun}
             onRefresh={updated => setRuns(current => current.map(item => item.id === updated.id ? updated : item))} />
         )}
+    {runVerified && activeRun && canReplay && pendingApprovalActionId && dataSource.submitApproval && (
+      <InlineApprovalControls
+        runId={activeRun.id}
+        actionId={pendingApprovalActionId}
+        dataSource={dataSource}
+        onDecided={decision => {
+          setError('');
+          setApprovalNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
+          setRevision(value => value + 1);
+        }}
+        onError={message => setError(message)}
+      />
+    )}
     {approval && <a className="studio-button studio-approval-link" href={approval} target="_blank" rel="noopener noreferrer">Open approval<ExternalLink size={13} aria-hidden="true" /><span className="studio-sr-only"> (opens in a new tab)</span></a>}
   </>;
   const totalDeltaLabel = formatDurationDelta(runDiff?.summary.totalDurationDeltaMs);
@@ -793,6 +889,39 @@ export function RunInspector({
 
       <div className="studio-inspector-section" data-run-layout={besideCanvas ? 'panel' : 'full'}>
         {runVerified && activeRun && <div className="studio-run-summary">
+          {runFullySimulated && (
+            <div className="studio-run-provenance-banner is-simulated" data-run-provenance="simulated" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                  {SIMULATED_RUN_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">{FULLY_SIMULATED_RUN_EXPLANATION}</p>
+              </div>
+            </div>
+          )}
+          {runMixedProvenance && (
+            <div className="studio-run-provenance-banner is-mixed" data-run-provenance="mixed" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-mixed">
+                  {MIXED_PROVENANCE_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">{MIXED_PROVENANCE_EXPLANATION}</p>
+              </div>
+            </div>
+          )}
+          {runUnknownProvenance && (
+            <div className="studio-run-provenance-banner is-unknown" data-run-provenance="unknown" role="status">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <div>
+                <Badge tone="warn" className="studio-provenance-badge is-unknown">
+                  {UNKNOWN_PROVENANCE_BANNER_LABEL}
+                </Badge>
+                <p className="studio-muted">{UNKNOWN_PROVENANCE_EXPLANATION}</p>
+              </div>
+            </div>
+          )}
           <dl className="studio-run-facts">
 
             <div><dt>Started</dt><dd>{activeRun.startedAt ? whenText(activeRun.startedAt) : '—'}</dd>{order && <span>By {order.replace('Order #', 'order ')}</span>}</div>
@@ -801,7 +930,13 @@ export function RunInspector({
               {(order || activeRun.trigger) && activeRun.durationMs !== undefined && <span>{durationText(activeRun.durationMs)}</span>}
             </div>
             {!stepsFailed && !loading && <div><dt>Steps done</dt><dd>{completed.length}{stepTotal !== undefined && ` of ${stepTotal}`}</dd></div>}
-            <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}</div>
+            <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}{snapshot.live && snapshot.version && snapshot.live !== snapshot.version.version && <Badge tone="warn" className="studio-version-mismatch-badge">Pinned · v{snapshot.live} live</Badge>}</div>
+            {activeRun.dryRun && (
+              <div>
+                <dt>Dry run</dt>
+                <dd>{activeRun.executedExternalWrites === 0 ? 'No external writes performed' : `${activeRun.executedExternalWrites ?? 'Unknown'} external writes`}</dd>
+              </div>
+            )}
           </dl>
 
         </div>}
@@ -856,6 +991,12 @@ export function RunInspector({
           </div>
         )}
 
+        {approvalNotice && (
+          <p className="studio-notice" role="status">
+            {approvalNotice}
+          </p>
+        )}
+
         {error && (
           <p className="studio-error" role="alert">
             {error}
@@ -867,7 +1008,15 @@ export function RunInspector({
         <div className="studio-inspector-section studio-recorded-steps">
           <div className="studio-field-heading">
             <h3>Steps</h3>
-            {comparableRuns.length > 0 && (
+            <div className="studio-toolbar-group">
+              <Button
+                type="button"
+                aria-pressed={debuggerOpen}
+                onClick={() => setDebuggerOpen(open => !open)}
+              >
+                {debuggerOpen ? 'Hide step debugger' : 'Step debugger'}
+              </Button>
+              {comparableRuns.length > 0 && (
               <Dialog open={comparing} onOpenChange={setComparing}>
                 <DialogTrigger asChild><Button>Compare with another run</Button></DialogTrigger>
                 <DialogContent className="studio-run-dialog max-h-[85dvh] overflow-auto sm:max-w-3xl">
@@ -977,9 +1126,24 @@ export function RunInspector({
                       }}>Clear compare</Button>
                       {runDiff.entries.filter(entry => expandedDiffNodes.has(entry.nodeId)).map(entry => {
                         const pair = [entry.baseStep, entry.compareStep];
+                        const [baseLabel, compareLabel] = [runDiff.baseRun, runDiff.compareRun].map((run, i) =>
+                          run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run',
+                        );
+                        const canTreeDiff =
+                          (!entry.baseStep || !entry.baseStep.outputCleared) &&
+                          (!entry.compareStep || !entry.compareStep.outputCleared) &&
+                          (entry.baseStep?.output !== undefined || entry.compareStep?.output !== undefined);
                         return <div key={entry.nodeId}>
                           {expandedDiffNodes.size > 1 && <h3>{snapshot.name(entry.nodeId)}</h3>}
-                                  <ChangedValues steps={pair} labels={[runDiff.baseRun, runDiff.compareRun].map((run, i) => run.startedAt ? whenText(run.startedAt) : i ? 'Other run' : 'This run')} />
+                                  <ChangedValues steps={pair} labels={[baseLabel!, compareLabel!]} />
+                                  {canTreeDiff && (
+                                    <JsonTreeDiff
+                                      before={entry.baseStep?.output ?? null}
+                                      after={entry.compareStep?.output ?? null}
+                                      beforeLabel={baseLabel!}
+                                      afterLabel={compareLabel!}
+                                    />
+                                  )}
                                   {pair.map((item, side) => (item?.error || item?.outputTruncated) && (
                                     <div key={side}>
                                       <strong>{side ? 'Other run' : 'This run'}</strong>
@@ -1083,8 +1247,19 @@ export function RunInspector({
                 </DialogContent>
               </Dialog>
             )}
+            </div>
           </div>
-          {steps.length ? (
+          {debuggerOpen && debuggerTrace ? (
+            <ExecutionDebuggerPanel
+              trace={debuggerTrace}
+              selectedSelectionKey={selectedStepKey}
+              onSelectStep={(key, nodeId) => {
+                setSelectedStepKey(key);
+                onNodeChange(nodeId);
+              }}
+              actionLedgerUrl={actionLedgerUrl}
+            />
+          ) : steps.length ? (
             <ol className="studio-timeline">
               {steps.map((entry, index) => {
                 const definition = snapshot.version?.definition;
@@ -1101,12 +1276,19 @@ export function RunInspector({
                   <StepIcon visual={classifyFlowStep(kind, node, false)} nodeType={node.type} />
                 </span> : <Clock3 size={14} aria-hidden />;
                 const key = stepSelectionKey(entry, index);
+                const dryRunProvenance =
+                  activeRun?.dryRun && (entry.status === 'succeeded' || entry.status === 'skipped')
+                    ? classifyDryRunStepProvenance(entry)
+                    : null;
+                const recordedSimulated = !activeRun?.dryRun && isStepSimulated(entry);
+                const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);
                 return (
                   <li key={key} className="studio-step-row">
                     <button
                       type="button"
                       className="studio-step-btn"
                       aria-pressed={key === selectedStepKey}
+                      data-provenance={stepProvenanceAttr}
                       onClick={() => {
                         setSelectedStepKey(key);
                         onNodeChange(entry.nodeId);
@@ -1122,7 +1304,38 @@ export function RunInspector({
                         </strong>
                       </span>
                       <span className="studio-step-meta">
-                        <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
+                        {dryRunProvenance ? (
+                          <Badge
+                            tone={dryRunProvenance.tone}
+                            className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                            title={dryRunProvenance.description}
+                          >
+                            {dryRunProvenance.label}
+                          </Badge>
+                        ) : recordedSimulated ? (
+                          entry.status === 'failed' || entry.status === 'timed_out' ? (
+                            <span className="runs-status-badges">
+                              <StatusMark tone={runState(entry).tone}>{stepState(entry.status)}</StatusMark>
+                              <Badge
+                                tone="warn"
+                                className="studio-provenance-badge is-simulated"
+                                title={SIMULATED_STEP_EXPLANATION}
+                              >
+                                Simulated
+                              </Badge>
+                            </span>
+                          ) : (
+                            <Badge
+                              tone="warn"
+                              className="studio-provenance-badge is-simulated"
+                              title={SIMULATED_STEP_EXPLANATION}
+                            >
+                              Simulated
+                            </Badge>
+                          )
+                        ) : (
+                          <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
+                        )}
                       </span>
                       <span className="studio-step-meta">
                         {entry.durationMs != null ? durationText(entry.durationMs) : '—'}
@@ -1135,8 +1348,8 @@ export function RunInspector({
           ) : (
             <p className="studio-muted">No steps recorded for this run yet.</p>
           )}
-          {missingSteps?.map((node, index) => (
-            <div className="studio-step-row" key={node.id}>
+          {!debuggerOpen && missingSteps?.map((node, index) => (
+            <div className="studio-step-row" key={node.id} data-provenance={activeRun?.dryRun ? 'skipped' : undefined}>
               <div className="studio-step-btn">
                 <span className="studio-step-name">
                   <span>{steps.length + index + 1}</span>
@@ -1145,9 +1358,17 @@ export function RunInspector({
                     <span className="block font-normal studio-muted">{describeFlowStep('node', node).subtitle || classifyFlowStep('node', node, false).subtitle}</span>
                   </strong>
                 </span>
-                <span className="studio-step-meta"><StatusMark tone="neutral">
-                  {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
-                </StatusMark></span>
+                <span className="studio-step-meta">
+                  {activeRun?.dryRun ? (
+                    <Badge tone="idle" className="studio-provenance-badge is-skipped" title="Step was not reached along the dry-run path.">
+                      Skipped
+                    </Badge>
+                  ) : (
+                    <StatusMark tone="neutral">
+                      {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
+                    </StatusMark>
+                  )}
+                </span>
                 <span className="studio-step-meta">—</span>
               </div>
             </div>
@@ -1175,6 +1396,59 @@ export function RunInspector({
               </Button>
             )}
           </div>
+
+          {activeRun?.dryRun && (step.status === 'succeeded' || step.status === 'skipped') && (() => {
+            const provenance = classifyDryRunStepProvenance(step);
+            return (
+              <p className="studio-test-provenance-detail" data-provenance={provenance.kind}>
+                <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
+                  {provenance.label}
+                </Badge>
+                <span className="studio-muted">{provenance.description}</span>
+              </p>
+            );
+          })()}
+
+          {selectedStepSimulated && (
+            <div className="studio-test-provenance-detail is-simulated-live" data-provenance="simulated" role="status">
+              <Badge tone="warn" className="studio-provenance-badge is-simulated">
+                Simulated
+              </Badge>
+              <span className="studio-muted">
+                Connector returned demo fixture data (<code>_meta.simulated: true</code>) — no live external write was performed.
+              </span>
+            </div>
+          )}
+
+          {selectedStepReceipt && (
+            <div
+              className="studio-operation-receipt"
+              data-operation-receipt={selectedStepReceipt.mode}
+              aria-label="Operation Receipt"
+            >
+              <div className="studio-operation-receipt-head">
+                <span className="studio-field-label">Operation Receipt</span>
+                <Badge tone="ok" className="studio-provenance-badge is-live">
+                  Live
+                </Badge>
+                {selectedStepReceipt.version && (
+                  <span className="studio-operation-receipt-version mono">
+                    {selectedStepReceipt.version}
+                  </span>
+                )}
+              </div>
+              {selectedStepReceipt.identifiers.length > 0 && (
+                <dl className="studio-operation-receipt-list">
+                  {selectedStepReceipt.identifiers.map(item => (
+                    <div key={`${item.key}:${item.value}`} className="studio-operation-receipt-item">
+                      <dt>{item.label}</dt>
+                      <dd className="mono">{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </div>
+          )}
 
 
           {step.error && (
@@ -1255,15 +1529,12 @@ export function RunInspector({
               {step.outputTruncated && step.output === undefined ? (
                 <p className="studio-muted">Diff unavailable because output exceeded the size limit and was omitted.</p>
               ) : (
-                <pre className="studio-pre studio-diff mono">
-                  {diffLines.map((line, index) => (
-                    <span key={index} className={`studio-diff-line is-${line.kind}`}>
-                      {line.kind === 'removed' ? '- ' : line.kind === 'added' ? '+ ' : '  '}
-                      {line.text}
-                      {'\n'}
-                    </span>
-                  ))}
-                </pre>
+                <JsonTreeDiff
+                  before={step.input ?? null}
+                  after={step.output ?? null}
+                  beforeLabel="Went in"
+                  afterLabel="Came out"
+                />
               )}
             </div>
           )}

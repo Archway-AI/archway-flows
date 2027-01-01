@@ -589,3 +589,21 @@ test('TS and WASM reject the same tool output, temperature and unicode whitespac
     ['temperature'],
   );
 });
+
+test('agent_loop accepts llm.maxTokens when node.maxTokens is omitted and rejects invalid or duplicate bounds', () => {
+  const { maxTokens: _omitted, ...baseWithoutMax } = readOnly();
+  const baseLlm = { provider: 'openai', model: 'gpt-4o-mini', credentialRef: 'connect:shop_a/openai_key' };
+  const withLlmTokens = { ...baseWithoutMax, llm: { ...baseLlm, maxTokens: 4096 } };
+  assert.deepEqual(agentLoopIssues(withLlmTokens), []);
+  assert.equal(validateFlowDefinition(flow(withLlmTokens), { strict: true }).ok, true);
+
+  const tooLowLlmTokens = { ...baseWithoutMax, llm: { ...baseLlm, maxTokens: 256 } };
+  const lowValidation = validateFlowDefinition(flow(tooLowLlmTokens), { strict: true });
+  assert.equal(lowValidation.ok, false);
+  assert.ok(lowValidation.findings.some(f => f.path.includes('maxTokens')));
+
+  const duplicateTokens = readOnly({ maxTokens: 2048, llm: { ...baseLlm, maxTokens: 4096 } });
+  const dupValidation = validateFlowDefinition(flow(duplicateTokens), { strict: true });
+  assert.equal(dupValidation.ok, false);
+  assert.ok(dupValidation.findings.some(f => f.rule === 'INVALID_LLM_CONFIG'));
+});

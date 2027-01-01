@@ -29,11 +29,12 @@ const HEADINGS: Record<NewStep, readonly [title: string, line: string]> = {
   import: ['Import from n8n or a file', 'Paste or upload an n8n export or an Archway file. Saved passwords are left out. Files can be up to 1 MiB.'],
 };
 
-const TRIGGER_CHOICES = [
+export const TRIGGER_CHOICES = [
   { value: 'manual', label: startsWhen({ type: 'manual' }).words },
   { value: 'schedule', label: startsWhen({ type: 'schedule' }).words },
   { value: 'form', label: startsWhen({ type: 'form' }).words },
   { value: 'chat', label: startsWhen({ type: 'chat' }).words },
+  { value: 'email', label: startsWhen({ type: 'email' }).words },
   { value: 'webhook', label: startsWhen({ type: 'webhook' }).words },
   ...WEBHOOK_PROVIDERS.filter(provider => provider.id !== 'archway' && provider.id !== 'standard_webhooks').map(provider => ({
     value: `webhook:${provider.id}`,
@@ -181,17 +182,26 @@ export function ImportSummary({ preview, children, fileError }: { fileError?: st
             <strong>{report.sourceName}</strong> from {report.source === 'n8n' ? 'n8n' : 'Shopify Flow'}
           </p>
           {report.ok ? (
-            <ul>
-              <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
-              {report.fallbackNodes > 0 && <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>}
-              {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
-              {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
-              {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
-            </ul>
+          <ul>
+            <li>{counted(report.mappedNodes, 'step', 'steps')} brought over</li>
+            {report.placeholderWarnings.length > 0 ? (
+              <li>
+                {counted(report.placeholderWarnings.length, 'unresolved migration placeholder blocks', 'unresolved migration placeholders block')} publishing until replaced or removed
+              </li>
+            ) : report.fallbackNodes > 0 ? (
+              <li>{counted(report.fallbackNodes, 'step needs', 'steps need')} setting up</li>
+            ) : null}
+            {report.translatedExpressions > 0 && <li>{counted(report.translatedExpressions, 'value', 'values')} translated</li>}
+            {report.strippedCredentials > 0 && <li>{counted(report.strippedCredentials, 'saved password', 'saved passwords')} left out</li>}
+            {report.warnings.length > 0 && <li>{counted(report.warnings.length, 'thing', 'things')} to check after import</li>}
+          </ul>
           ) : (
+            <>
+            {report.placeholderWarnings.length > 0 && <p className="studio-auto-problem" role="status">{counted(report.placeholderWarnings.length, 'unresolved migration placeholder blocks', 'unresolved migration placeholders block')} publishing until replaced or removed</p>}
             <p className="studio-auto-problem" role="alert">
               {counted(report.errors.length, 'problem stops', 'problems stop')} this from being saved.
             </p>
+            </>
           )}
         </div>
       )}
