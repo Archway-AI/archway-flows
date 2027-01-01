@@ -3681,7 +3681,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     const mutationNameTranslated = reader.text('mutation name', 'mutation_name', 'mutationName');
     const variablesTranslated = reader.structured('variables', 'variables', 'mutation_input', 'mutationInput', 'payload', 'body');
     const apiVersionRaw = [props.api_version, props.apiVersion].find((v): v is string => typeof v === 'string' && /^\d{4}-\d{2}$/.test(v.trim()));
-    const apiVersion = apiVersionRaw?.trim() ?? '2025-10';
+    const apiVersion = apiVersionRaw?.trim() ?? '2026-10';
     const hasQuery = queryTranslated !== undefined && queryTranslated !== '';
     const hasMutationName = typeof mutationNameTranslated === 'string' && mutationNameTranslated.trim().length > 0;
     if (!hasQuery && !hasMutationName) {

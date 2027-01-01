@@ -551,6 +551,52 @@ test('real Shopify .flow foreach/loop port variants and send_admin_api_request m
   }
 });
 
+test('send_admin_api_request HTTP fallback defaults to Shopify Admin API 2026-10 and preserves explicit api_version', async () => {
+  const buildFlow = apiVersion => ({
+    __metadata: { version: 0.1, name: apiVersion ? `Admin API ${apiVersion}` : 'Admin API default version' },
+    root: {
+      steps: [
+        { step_id: 't1', task_id: 'shopify::admin::order_created', task_type: 'TRIGGER', name: 'Order created', config_field_values: [] },
+        {
+          step_id: 'a1',
+          task_id: 'shopify::admin::send_admin_api_request',
+          task_type: 'ACTION',
+          name: 'Tag via Admin API',
+          config_field_values: [
+            {
+              config_field_id: 'mutation',
+              value: 'mutation tagsAdd($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }',
+            },
+            {
+              config_field_id: 'variables',
+              value: '{"id":"gid://shopify/Order/{{ order.legacyResourceId }}","tags":["vip"]}',
+            },
+            ...(apiVersion ? [{ config_field_id: 'api_version', value: apiVersion }] : []),
+          ],
+        },
+      ],
+      links: [{ from_step_id: 't1', from_port_id: 'output', to_step_id: 'a1', to_port_id: 'input' }],
+    },
+  });
+
+  const withoutVersion = importShopifyFlow(buildFlow(undefined));
+  await assertFullValidationParity(withoutVersion);
+  const defaultHttp = withoutVersion.definition.nodes.find(n => n.type === 'http_request');
+  assert.ok(defaultHttp);
+  assert.equal(defaultHttp.method, 'POST');
+  assert.equal(defaultHttp.url, 'https://store.myshopify.com/admin/api/2026-10/graphql.json');
+  assert.deepEqual(defaultHttp.headers['X-Shopify-Access-Token'], { $secretRef: 'connect:default/shopify_admin_api_token' });
+  assert.ok(warningCodes(withoutVersion).includes('SHOPIFY_ADMIN_API_HTTP_FALLBACK'));
+
+  const withExplicitVersion = importShopifyFlow(buildFlow('2025-07'));
+  await assertFullValidationParity(withExplicitVersion);
+  const explicitHttp = withExplicitVersion.definition.nodes.find(n => n.type === 'http_request');
+  assert.ok(explicitHttp);
+  assert.equal(explicitHttp.method, 'POST');
+  assert.equal(explicitHttp.url, 'https://store.myshopify.com/admin/api/2025-07/graphql.json');
+  assert.ok(warningCodes(withExplicitVersion).includes('SHOPIFY_ADMIN_API_HTTP_FALLBACK'));
+});
+
 test('all real Shopify .flow fixtures validate strictly against top25.ts schemas for shopify_set_metafield, shopify_create_draft_order, and slack_post_message', async () => {
   const str = maxLength => ({ type: 'string', minLength: 1, maxLength });
   const int = (minimum = 0) => ({ type: 'integer', minimum });
