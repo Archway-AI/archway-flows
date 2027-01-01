@@ -667,6 +667,182 @@ function unresolvedMigrationPlaceholdersResponse(
     findings: [...placeholders.findings],
   };
 }
+export type SimulationExecutionKind =
+  | 'executed'
+  | 'simulated'
+  | 'pinned'
+  | 'suppressed'
+  | 'skipped';
+
+export interface SimulationProvenanceSummary {
+  readonly executed: number;
+  readonly simulated: number;
+  readonly pinned: number;
+  readonly suppressed: number;
+  readonly skipped: number;
+  readonly executed_external_writes: number;
+}
+
+type WithEnrichedSteps<T extends object> = T extends { readonly steps: readonly (infer S)[] }
+  ? Omit<T, 'steps'> & { readonly steps: Array<S & { readonly execution_kind: SimulationExecutionKind }> }
+  : T;
+
+type WithEnrichedTrace<T extends object> = T extends { readonly trace: readonly (infer S)[] }
+  ? Omit<T, 'trace'> & { readonly trace: Array<S & { readonly execution_kind: SimulationExecutionKind }> }
+  : T;
+
+export type EnrichedSimulationResponse<T extends object> = WithEnrichedTrace<WithEnrichedSteps<T>> & {
+  readonly provenance_summary: SimulationProvenanceSummary;
+};
+
+const SIMULATION_EXECUTION_KINDS: ReadonlySet<string> = new Set<SimulationExecutionKind>([
+  'executed',
+  'simulated',
+  'pinned',
+  'suppressed',
+  'skipped',
+]);
+
+const SYNTHETIC_SIMULATED_NODE_TYPES: ReadonlySet<string> = new Set([
+  'query',
+  'refresh_entity',
+  'llm',
+  'approval',
+  'hold_until',
+  'wait',
+]);
+
+function isSimulationExecutionKind(value: unknown): value is SimulationExecutionKind {
+  return typeof value === 'string' && SIMULATION_EXECUTION_KINDS.has(value);
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function classifySimulationStepExecutionKind(entry: object): SimulationExecutionKind {
+  const step = entry as ObjectValue;
+  if (isSimulationExecutionKind(step.executionKind)) return step.executionKind;
+  if (isSimulationExecutionKind(step.execution_kind)) return step.execution_kind;
+  if (step.usedPinData === true) return 'pinned';
+  const out = object(step.output) ? step.output : null;
+  const matchesEntryNodeId = (candidate: ObjectValue): boolean =>
+    candidate.nodeId === undefined || candidate.nodeId === step.nodeId;
+  if (
+    step.status === 'skipped' ||
+    step.skipped === true ||
+    (out !== null &&
+      out.dryRun === true &&
+      out.skipped === true &&
+      out.runMode === 'draft' &&
+      matchesEntryNodeId(out))
+  ) {
+    return 'skipped';
+  }
+  if (step.status === 'failed') return 'executed';
+  if (
+    step.skippedWrite === true ||
+    (out !== null && out.dryRun === true && out.skippedWrite === true && matchesEntryNodeId(out))
+  ) {
+    return 'suppressed';
+  }
+  if (step.paused === true) return 'simulated';
+  if (step.type === 'file_transform') return 'simulated';
+  if (
+    out !== null &&
+    ((typeof step.type === 'string' &&
+      SYNTHETIC_SIMULATED_NODE_TYPES.has(step.type) &&
+      (out.dryRun === true || out.simulated === true)) ||
+      (out.dryRun === true && out.simulated === true && matchesEntryNodeId(out)))
+  ) {
+    return 'simulated';
+  }
+  return 'executed';
+}
+
+function enrichSimulationTraceItems(items: readonly unknown[]): unknown[] {
+  return items.map(entry => {
+    if (!object(entry)) return entry;
+    const execution_kind = classifySimulationStepExecutionKind(entry);
+    return { ...entry, execution_kind };
+  });
+}
+
+function resolveSimulationProvenanceSummary(
+  result: ObjectValue,
+  enrichedItems: readonly unknown[],
+): SimulationProvenanceSummary {
+  const executedExternalWrites = isNonNegativeSafeInt(result.executedExternalWrites)
+    ? result.executedExternalWrites
+    : isNonNegativeSafeInt(result.executed_external_writes)
+      ? result.executed_external_writes
+      : 0;
+  const rawSummary = object(result.provenanceSummary)
+    ? result.provenanceSummary
+    : object(result.provenance_summary)
+      ? result.provenance_summary
+      : null;
+  if (
+    rawSummary !== null &&
+    isNonNegativeSafeInt(rawSummary.executed) &&
+    isNonNegativeSafeInt(rawSummary.simulated) &&
+    isNonNegativeSafeInt(rawSummary.pinned) &&
+    isNonNegativeSafeInt(rawSummary.suppressed) &&
+    isNonNegativeSafeInt(rawSummary.skipped)
+  ) {
+    const summaryWrites = isNonNegativeSafeInt(rawSummary.executedExternalWrites)
+      ? rawSummary.executedExternalWrites
+      : isNonNegativeSafeInt(rawSummary.executed_external_writes)
+        ? rawSummary.executed_external_writes
+        : executedExternalWrites;
+    return {
+      executed: rawSummary.executed,
+      simulated: rawSummary.simulated,
+      pinned: rawSummary.pinned,
+      suppressed: rawSummary.suppressed,
+      skipped: rawSummary.skipped,
+      executed_external_writes: summaryWrites,
+    };
+  }
+  const counts: Record<SimulationExecutionKind, number> = {
+    executed: 0,
+    simulated: 0,
+    pinned: 0,
+    suppressed: 0,
+    skipped: 0,
+  };
+  for (const item of enrichedItems) {
+    if (object(item) && isSimulationExecutionKind(item.execution_kind)) {
+      counts[item.execution_kind] += 1;
+    }
+  }
+  return {
+    ...counts,
+    executed_external_writes: executedExternalWrites,
+  };
+}
+
+export function enrichSimulationResponse<T extends object>(result: T): EnrichedSimulationResponse<T> {
+  const raw = result as ObjectValue;
+  const enrichedSteps = Array.isArray(raw.steps)
+    ? enrichSimulationTraceItems(raw.steps)
+    : undefined;
+  const enrichedTrace = Array.isArray(raw.trace)
+    ? enrichSimulationTraceItems(raw.trace)
+    : undefined;
+  const summarySource =
+    enrichedSteps && (enrichedSteps.length > 0 || !enrichedTrace)
+      ? enrichedSteps
+      : (enrichedTrace ?? []);
+  const provenance_summary = resolveSimulationProvenanceSummary(raw, summarySource);
+  return {
+    ...result,
+    ...(enrichedSteps !== undefined ? { steps: enrichedSteps } : {}),
+    ...(enrichedTrace !== undefined ? { trace: enrichedTrace } : {}),
+    provenance_summary,
+  } as EnrichedSimulationResponse<T>;
+}
+
 const POLL_SCHEDULE_PREFIX = 'poll.';
 const LEGACY_POLL_ACTION_VERSION = 1;
 const POLL_ACTION_VERSION = 2;
@@ -8239,7 +8415,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!resolvedSim.ok) return resolvedSim.errorResponse;
     const simSubflowCheck = validateExternalSubflows(resolvedSim.legacyPatternsValidator, simSubflows);
     if (!simSubflowCheck.ok) return c.json({ ok: false, findings: simSubflowCheck.findings }, 422);
-    return c.json(await simulateFlowDryRun(data.definition, { validator: resolvedSim.validator, strictKernelExpr: true, pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) }, ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}) }));
+    const simulationResult = await simulateFlowDryRun(data.definition, {
+      validator: resolvedSim.validator,
+      strictKernelExpr: true,
+      pinData: { ...data.pinData, ...(object(body.pinData) ? body.pinData : {}) },
+      ...(body.triggerPayload !== undefined ? { triggerPayload: body.triggerPayload } : {}),
+    });
+    return c.json(enrichSimulationResponse(simulationResult));
   });
   app.post('/v1/flows/:slug/test-step', async (c) => {
     const identity = c.get('identity');

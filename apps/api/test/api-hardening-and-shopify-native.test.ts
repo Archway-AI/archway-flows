@@ -17,12 +17,14 @@ import {
   TenantRateLimiter,
   VENDOR_WEBHOOK_VENDORS,
   VendorWebhookError,
+  classifySimulationStepExecutionKind,
   createApp,
   createIngressOnlyRateLimiters,
   createStaticTokenAuthResolver,
   createVendorWebhookLifecycle,
   createVendorWebhookRuntime,
   deleteWebhook,
+  enrichSimulationResponse,
   ensureWebhook,
   findUnresolvedMigrationPlaceholders,
   listRemoteVendorWebhooks,
@@ -2060,4 +2062,238 @@ test('Shopify vendor webhook lifecycle ensureWebhook + deleteWebhook works clean
 
   const lifecycle = createVendorWebhookLifecycle({ pool, fetchImpl, nowSec: () => NOW });
   assert.deepEqual(await lifecycle.list(orgId, 'missing-flow'), { kind: 'not_found' });
+});
+
+test('POST /v1/flows/:slug/simulate classifies executed, simulated, pinned, suppressed, and skipped steps with provenance_summary', async () => {
+  const top25 = exportTop25ConnectTools();
+  const shopifyGetOrder = top25.find(t => t.name === 'shopify_get_order');
+  const shopifyAddTag = top25.find(t => t.name === 'shopify_add_order_tag');
+  assert.ok(shopifyGetOrder, 'shopify_get_order descriptor must exist');
+  assert.ok(shopifyAddTag, 'shopify_add_order_tag descriptor must exist');
+
+  const flowDef = {
+    schema: SCHEMA,
+    slug: 'provenance-clarity-demo',
+    title: 'Dry-run step provenance clarity',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'shape_order',
+        type: 'transform',
+        fields: {
+          order_id: { $expr: 'trigger.order_id' },
+          dryRun: true,
+        },
+      },
+      {
+        id: 'lookup_simulated',
+        type: 'query',
+        tool: 'shopify_get_order',
+        schemaHash: shopifyGetOrder.schemaHash,
+        args: { order_id: { $expr: 'steps.shape_order.output.order_id' } },
+      },
+      {
+        id: 'lookup_pinned',
+        type: 'query',
+        tool: 'shopify_get_order',
+        schemaHash: shopifyGetOrder.schemaHash,
+        args: { order_id: 'ord_pinned_1' },
+      },
+      {
+        id: 'tag_pinned',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.shape_order.output.order_id' }, tag: 'pinned-tag' },
+      },
+      {
+        id: 'tag_suppressed',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        args: { order_id: { $expr: 'steps.shape_order.output.order_id' }, tag: 'vip' },
+      },
+      {
+        id: 'tag_draft_skipped',
+        type: 'connect_tool',
+        tool: 'shopify_add_order_tag',
+        schemaHash: shopifyAddTag.schemaHash,
+        sideEffects: 'idempotent',
+        runMode: 'draft',
+        args: { order_id: { $expr: 'steps.shape_order.output.order_id' }, tag: 'draft-only' },
+      },
+      {
+        id: 'noop_draft_skipped',
+        type: 'noop',
+        runMode: 'draft',
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'shape_order' },
+      { from: 'shape_order', port: 'out', to: 'lookup_simulated' },
+      { from: 'lookup_simulated', port: 'out', to: 'lookup_pinned' },
+      { from: 'lookup_pinned', port: 'out', to: 'tag_pinned' },
+      { from: 'tag_pinned', port: 'out', to: 'tag_suppressed' },
+      { from: 'tag_suppressed', port: 'out', to: 'tag_draft_skipped' },
+      { from: 'tag_draft_skipped', port: 'out', to: 'noop_draft_skipped' },
+    ],
+  };
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string) => {
+        if (sql.includes('FROM fl_flows f') && sql.includes('JOIN fl_flow_versions v')) {
+          return { rows: [{ id: 'flow_prov_1', definition_json: flowDef }] };
+        }
+        if (sql.includes('FROM fl_pinned_data')) {
+          return { rows: [{ node_id: 'lookup_pinned', payload_json: { id: 'ord_pinned_1', total: 25000 } }] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_prov', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-prov-test-00000001',
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const res = await app.request('/v1/flows/provenance-clarity-demo/simulate', {
+    method: 'POST',
+    headers: bearer('editor'),
+    body: JSON.stringify({
+      triggerPayload: { order_id: 'ord_9001' },
+      pinData: { tag_pinned: { tagged: true, tag: 'pinned-tag' } },
+    }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  const body = (await res.json()) as {
+    ok: boolean;
+    dryRun: boolean;
+    executedExternalWrites: number;
+    executedReadOnlyHooks: number;
+    finalStatus: string;
+    steps: Array<{
+      nodeId: string;
+      type: string;
+      status: string;
+      usedPinData: boolean;
+      skippedWrite?: boolean;
+      output?: Json;
+      execution_kind: string;
+    }>;
+    provenance_summary: {
+      executed: number;
+      simulated: number;
+      pinned: number;
+      suppressed: number;
+      skipped: number;
+      executed_external_writes: number;
+    };
+  };
+
+  // Backwards-compatible fields preserved intact
+  assert.equal(body.ok, true);
+  assert.equal(body.dryRun, true);
+  assert.equal(body.executedExternalWrites, 0);
+  assert.equal(body.executedReadOnlyHooks, 0);
+  assert.equal(body.finalStatus, 'succeeded');
+
+  const byId = new Map(body.steps.map(step => [step.nodeId, step]));
+  assert.equal(byId.get('shape_order')?.execution_kind, 'executed');
+  assert.deepEqual(byId.get('shape_order')?.output, { order_id: 'ord_9001', dryRun: true });
+  assert.equal(byId.get('lookup_simulated')?.execution_kind, 'simulated');
+  assert.equal(byId.get('lookup_pinned')?.execution_kind, 'pinned');
+  assert.equal(byId.get('lookup_pinned')?.usedPinData, true);
+  assert.equal(byId.get('tag_pinned')?.execution_kind, 'pinned');
+  assert.equal(byId.get('tag_pinned')?.usedPinData, true);
+  assert.equal(byId.get('tag_pinned')?.skippedWrite, true);
+  assert.equal(byId.get('tag_suppressed')?.execution_kind, 'suppressed');
+  assert.equal(byId.get('tag_suppressed')?.skippedWrite, true);
+  assert.equal(byId.get('tag_draft_skipped')?.execution_kind, 'skipped');
+  assert.equal(byId.get('noop_draft_skipped')?.execution_kind, 'skipped');
+
+  assert.deepEqual(body.provenance_summary, {
+    executed: 1,
+    simulated: 1,
+    pinned: 2,
+    suppressed: 1,
+    skipped: 2,
+    executed_external_writes: 0,
+  });
+
+  // Prefers PR #90 result.provenanceSummary and entry.executionKind when provided
+  const pr90Style = enrichSimulationResponse({
+    ok: true,
+    dryRun: true as const,
+    executedExternalWrites: 0 as const,
+    executedReadOnlyHooks: 0,
+    finalStatus: 'succeeded' as const,
+    steps: [
+      { nodeId: 'code_eval', type: 'code', status: 'succeeded' as const, usedPinData: false, skippedWrite: false, executionKind: 'executed' as const },
+      { nodeId: 'llm_step', type: 'llm', status: 'succeeded' as const, usedPinData: false, executionKind: 'simulated' as const },
+    ],
+    provenanceSummary: {
+      executed: 1,
+      simulated: 1,
+      pinned: 0,
+      suppressed: 0,
+      skipped: 0,
+      executedExternalWrites: 0,
+    },
+  });
+  assert.equal(pr90Style.steps[0]?.execution_kind, 'executed');
+  assert.equal(pr90Style.steps[1]?.execution_kind, 'simulated');
+  assert.deepEqual(pr90Style.provenance_summary, {
+    executed: 1,
+    simulated: 1,
+    pinned: 0,
+    suppressed: 0,
+    skipped: 0,
+    executed_external_writes: 0,
+  });
+
+  // Derives cleanly from result.trace as well when running against trace-shaped payloads
+  const traceOnly = enrichSimulationResponse({
+    ok: true,
+    dryRun: true,
+    executedExternalWrites: 0,
+    trace: [
+      { nodeId: 'n_exec', type: 'branch', status: 'succeeded', usedPinData: false, output: { result: true } },
+      { nodeId: 'n_blob', type: 'file_transform', status: 'succeeded', usedPinData: false, output: { $blob: { sha256: '0'.repeat(64), bytes: 0 } } },
+      { nodeId: 'n_manual', type: 'noop', status: 'succeeded', usedPinData: false, paused: true, output: { dryRun: true, runMode: 'manual', paused: true, pendingApproval: true, nodeId: 'n_manual' } },
+      { nodeId: 'n_pin', type: 'query', status: 'succeeded', usedPinData: true, output: { ok: true } },
+      { nodeId: 'n_sup', type: 'http_request', status: 'succeeded', usedPinData: false, skippedWrite: true, output: { dryRun: true, skippedWrite: true, nodeId: 'n_sup' } },
+      { nodeId: 'n_skip', type: 'noop', status: 'skipped', usedPinData: false },
+    ],
+  });
+  assert.deepEqual(
+    traceOnly.trace.map(item => item.execution_kind),
+    ['executed', 'simulated', 'simulated', 'pinned', 'suppressed', 'skipped'],
+  );
+  assert.deepEqual(traceOnly.provenance_summary, {
+    executed: 1,
+    simulated: 2,
+    pinned: 1,
+    suppressed: 1,
+    skipped: 1,
+    executed_external_writes: 0,
+  });
+  assert.equal(
+    classifySimulationStepExecutionKind({ nodeId: 'failed_step', type: 'stop_and_error', status: 'failed', usedPinData: false, error: 'STOP_AND_ERROR' }),
+    'executed',
+  );
 });
