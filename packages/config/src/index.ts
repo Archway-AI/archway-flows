@@ -1,4 +1,6 @@
 export * from './canonical-json.js';
+export * from './lossless-json.js';
+export * from './exact-money.js';
 export * from './secret-scanner.js';
 export * from './filter.js';
 export * from './kernel-expr.js';
