@@ -277,7 +277,7 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
   t.after(() => started.close());
 
   const health = await (await fetch(`${started.url}/healthz`)).json() as Record<string, unknown>;
-  assert.equal(health.toolCount, 52);
+  assert.equal(health.toolCount, 60);
   assert.deepEqual(health.configuredProviders, ['hubspot', 'google_sheets', 'shipstation', 'recharge', 'loop_returns']);
 
   // Verify exact annotations parity with top25.ts for all 14 new tools

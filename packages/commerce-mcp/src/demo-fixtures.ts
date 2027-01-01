@@ -116,6 +116,120 @@ export function executeDemoToolFixture(toolName: string, args: Record<string, un
     }
     case 'shopify_graphql_request':
       return { data: { demo: true }, ok: true };
+    case 'shopify_get_order_data':
+      return {
+        orders: [
+          {
+            order_id: '5678904821',
+            order_number: '#4821',
+            total_cents: 78500,
+            total_price: '785.00',
+            currency: 'USD',
+            fulfillment_status: 'unfulfilled',
+            financial_status: 'paid',
+            tags: ['vip', 'demo'],
+            email: 'demo-buyer@example.com',
+            created_at: '2026-01-01T09:00:00Z',
+          },
+        ],
+        count: 1,
+        has_next_page: false,
+        end_cursor: null,
+      };
+    case 'shopify_capture_payment': {
+      const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
+      const rawAmt = args.amount;
+      const amount = typeof rawAmt === 'number' && Number.isFinite(rawAmt)
+        ? rawAmt.toFixed(2)
+        : typeof rawAmt === 'string' && /^\d+(?:\.\d+)?$/.test(rawAmt.trim())
+          ? Number(rawAmt.trim()).toFixed(2)
+          : '785.00';
+      const currency = strArg(args, 'currency', 'USD').toUpperCase();
+      return {
+        order_id: orderId,
+        transaction_id: `demo_tx_${stableHex(`${orderId}:${amount}`)}`,
+        status: 'success',
+        amount,
+        currency,
+      };
+    }
+    case 'shopify_add_order_line_item': {
+      const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
+      const variantId = strArg(args, 'variant_id', '9002').replace(/^gid:\/\/shopify\/ProductVariant\//, '');
+      const rawQty = args.quantity;
+      const quantity = typeof rawQty === 'number' && Number.isInteger(rawQty) && rawQty >= 1
+        ? rawQty
+        : typeof rawQty === 'string' && /^\d+$/.test(rawQty.trim()) && Number(rawQty.trim()) >= 1
+          ? Number(rawQty.trim())
+          : 1;
+      return {
+        order_id: orderId,
+        calculated_order_id: `demo_calc_${stableHex(`${orderId}:${variantId}`)}`,
+        variant_id: variantId,
+        quantity,
+        committed: true,
+      };
+    }
+    case 'shopify_archive_order': {
+      const orderId = strArg(args, 'order_id', '5678904821').replace(/^gid:\/\/shopify\/Order\//, '');
+      return {
+        order_id: orderId,
+        archived: true,
+        closed_at: '2026-01-01T12:00:00Z',
+      };
+    }
+    case 'shopify_get_product_data':
+      return {
+        products: [
+          {
+            product_id: '77001001',
+            title: 'Demo Espresso Grinder',
+            handle: 'demo-espresso-grinder',
+            status: 'active',
+            total_inventory: 12,
+            tags: ['featured', 'coffee'],
+            vendor: 'Archway Demo',
+            product_type: 'Equipment',
+          },
+        ],
+        count: 1,
+        has_next_page: false,
+        end_cursor: null,
+      };
+    case 'shopify_get_inventory_data':
+      return {
+        inventory_items: [
+          {
+            inventory_item_id: '88001001',
+            sku: 'SKU-100',
+            tracked: true,
+            total_available: 4,
+            inventory_levels: [
+              { location_id: 'loc_1', location_name: 'PDX Warehouse', available: 4 },
+            ],
+          },
+        ],
+        count: 1,
+        has_next_page: false,
+        end_cursor: null,
+      };
+    case 'shopify_hide_product': {
+      const productId = strArg(args, 'product_id', '77001001').replace(/^gid:\/\/shopify\/Product\//, '');
+      const hasPublication = typeof args.publication_id === 'string' && args.publication_id.trim().length > 0;
+      return {
+        product_id: productId,
+        published: false,
+        status: hasPublication ? 'unpublished' : 'draft',
+      };
+    }
+    case 'shopify_publish_product': {
+      const productId = strArg(args, 'product_id', '77001001').replace(/^gid:\/\/shopify\/Product\//, '');
+      return {
+        product_id: productId,
+        published: true,
+        status: 'active',
+      };
+    }
     case 'slack_post_message': {
       const channel = strArg(args, 'channel', '#ops');
       const text = strArg(args, 'text', '');

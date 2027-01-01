@@ -8,13 +8,13 @@ It implements the Archway Connect wire contract (`POST /api/mcp` JSON-RPC 2.0 St
 
 All third-party API tokens, OAuth bearer tokens, and host-bound `$secretRef` values live strictly inside this independent sidecar process — **never** in Archway Flows PostgreSQL or Flow JSON definitions.
 
-## Built-In Providers (12 Providers, 52 Tools)
+## Built-In Providers (12 Providers, 60 Tools)
 
-Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotations`, and `connect-tool-digest/v1` `schemaHash`) is loaded directly from `TOP25_CONNECTOR_PACK` in `@archwayai/flows-extensions`.
+Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotations`, and `connect-tool-digest/v1` `schemaHash`) is loaded directly from `TOP25_CONNECTOR_PACK` in `@archwayai/flows-extensions`. See [docs/COMPATIBILITY-MATRIX.md](../../docs/COMPATIBILITY-MATRIX.md) for the generated tool-by-tool status matrix across all 25 catalog connectors.
 
 | Provider | Tools | Required Environment Variables | Optional Overrides |
 | --- | --- | --- | --- |
-| **Shopify** | 18 (`shopify_*`) | `SHOPIFY_SHOP_DOMAIN` (or `SHOPIFY_STORE_DOMAIN`), `SHOPIFY_ACCESS_TOKEN` (or `SHOPIFY_ADMIN_ACCESS_TOKEN`) | `SHOPIFY_API_VERSION` (default `2026-10`), `SHOPIFY_API_BASE_URL` |
+| **Shopify** | 26 (`shopify_*`) | `SHOPIFY_SHOP_DOMAIN` (or `SHOPIFY_STORE_DOMAIN`), `SHOPIFY_ACCESS_TOKEN` (or `SHOPIFY_ADMIN_ACCESS_TOKEN`) | `SHOPIFY_API_VERSION` (default `2026-10`), `SHOPIFY_API_BASE_URL` |
 | **HubSpot** | 6 (`hubspot_get_contact`, `hubspot_search_contacts`, `hubspot_list_deals`, `hubspot_upsert_deal`, `hubspot_log_note`, `hubspot_associate_records`) | `HUBSPOT_ACCESS_TOKEN` | `HUBSPOT_API_BASE_URL` (default `https://api.hubapi.com`) |
 | **Zendesk** | 5 (`zendesk_*`) | `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL`, `ZENDESK_API_TOKEN` | `ZENDESK_API_BASE_URL` |
 | **Stripe** | 4 (`stripe_*`) | `STRIPE_SECRET_KEY` | `STRIPE_API_BASE_URL` (default `https://api.stripe.com`) |

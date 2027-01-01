@@ -157,7 +157,7 @@ describe('Wave 5.3 Studio trigger palette, upstream schema pills, and Top-25 tem
     const pollingTools = allTools.filter(tool => {
       const connector = TOP25_CONNECTOR_PACK.find(c => c.slug === tool.connectorSlug);
       if (!connector?.supportsPolling || !tool.annotations.readOnlyHint) return false;
-      if (/_get_/.test(tool.name)) return false;
+      if (/_get_/.test(tool.name) && !/_data$/.test(tool.name)) return false;
       const outProps = (tool.outputSchema as { properties?: Record<string, { type?: string; items?: { type?: string } }> }).properties ?? {};
       return Object.values(outProps).some(prop => prop?.type === 'array' && prop.items?.type === 'object');
     });

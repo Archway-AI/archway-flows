@@ -5,12 +5,85 @@ import { CommerceMcpError, type ShopifyProviderConfig, type ToolCallContext } fr
 export type ToolHandler = (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<Record<string, unknown>>;
 
 function toShopifyGid(
-  resource: 'Order' | 'Customer' | 'Product' | 'ProductVariant' | 'FulfillmentOrder',
+  resource: 'Order' | 'Customer' | 'Product' | 'ProductVariant' | 'FulfillmentOrder' | 'OrderTransaction' | 'Publication',
   rawId: string,
 ): string {
   const trimmed = rawId.trim();
   if (trimmed.startsWith('gid://shopify/')) return trimmed;
   return `gid://shopify/${resource}/${trimmed}`;
+}
+
+function parseBoundedIntArg(
+  raw: unknown,
+  field: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined || raw === null) return fallback;
+  let parsed: number;
+  if (typeof raw === 'number') {
+    parsed = raw;
+  } else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    parsed = Number(raw.trim());
+  } else {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be an integer between ${min} and ${max}`, {
+      provider: 'shopify',
+    });
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be an integer between ${min} and ${max}`, {
+      provider: 'shopify',
+    });
+  }
+  return parsed;
+}
+
+function parsePositiveAmountString(raw: unknown, field: string): string {
+  let num: number;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())) {
+    num = Number(raw.trim());
+  } else {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+      provider: 'shopify',
+    });
+  }
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new CommerceMcpError('INVALID_ARGUMENTS', `shopify ${field} must be a positive decimal amount`, {
+      provider: 'shopify',
+    });
+  }
+  return num.toFixed(2);
+}
+
+function extractConnectionNodes(conn: unknown): Record<string, unknown>[] {
+  if (!isObject(conn)) return [];
+  if (Array.isArray(conn.nodes)) {
+    return conn.nodes.filter(isObject);
+  }
+  if (Array.isArray(conn.edges)) {
+    return conn.edges
+      .map(edge => (isObject(edge) ? edge.node : undefined))
+      .filter(isObject);
+  }
+  return [];
+}
+
+function extractAvailableQuantity(level: Record<string, unknown>): number {
+  if (Array.isArray(level.quantities)) {
+    const avail = level.quantities.find(
+      (entry): entry is Record<string, unknown> => isObject(entry) && entry.name === 'available',
+    );
+    if (avail && typeof avail.quantity === 'number' && Number.isFinite(avail.quantity)) {
+      return Math.trunc(avail.quantity);
+    }
+  }
+  if (typeof level.available === 'number' && Number.isFinite(level.available)) {
+    return Math.trunc(level.available);
+  }
+  return 0;
 }
 
 const METAFIELD_OWNER_RESOURCES: Readonly<Record<string, string>> = {
@@ -789,6 +862,573 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         );
       }
       return { data, ok: true };
+    },
+
+    async shopify_get_order_data(args, ctx) {
+      const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
+      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
+      const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
+
+      const data = await shopifyGraphql(
+        cfg,
+        `query GetOrderData($first: Int!, $after: String, $query: String, $sortKey: OrderSortKeys, $reverse: Boolean) {
+          orders(first: $first, after: $after, query: $query, sortKey: $sortKey, reverse: $reverse) {
+            edges {
+              node {
+                id name email tags createdAt displayFulfillmentStatus displayFinancialStatus
+                currentTotalPriceSet { shopMoney { amount currencyCode } }
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        {
+          first,
+          ...(after !== undefined ? { after } : {}),
+          ...(queryFilter !== undefined ? { query: queryFilter } : {}),
+          ...(sortKey !== undefined ? { sortKey } : {}),
+          ...(reverse !== undefined ? { reverse } : {}),
+        },
+        ctx,
+        'shopify_get_order_data',
+      );
+      const conn = isObject(data.orders) ? data.orders : {};
+      const nodes = extractConnectionNodes(conn);
+      const orders = nodes
+        .filter(node => typeof node.id === 'string' && node.id.trim().length > 0)
+        .map(node => {
+          const shopMoney = isObject(node.currentTotalPriceSet) && isObject(node.currentTotalPriceSet.shopMoney)
+            ? node.currentTotalPriceSet.shopMoney
+            : {};
+          const totalCents = moneyAmountToCents(shopMoney.amount);
+          return {
+            order_id: stripGid(String(node.id).trim()),
+            order_number: String(node.name ?? stripGid(String(node.id).trim())),
+            total_cents: totalCents,
+            total_price: formatDecimalMoney(shopMoney.amount, totalCents),
+            currency: String(shopMoney.currencyCode ?? 'USD').trim().toUpperCase() || 'USD',
+            fulfillment_status: normalizeFulfillmentStatus(node.displayFulfillmentStatus),
+            financial_status: String(node.displayFinancialStatus ?? 'PENDING').trim().toLowerCase() || 'pending',
+            tags: normalizeTagsArray(node.tags),
+            email: typeof node.email === 'string' && node.email.trim() ? node.email.trim() : null,
+            created_at: typeof node.createdAt === 'string' && node.createdAt.trim() ? node.createdAt.trim() : null,
+          };
+        });
+      const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
+      const hasNextPage = pageInfo.hasNextPage === true;
+      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
+        ? pageInfo.endCursor.trim()
+        : null;
+      return {
+        orders,
+        count: orders.length,
+        has_next_page: hasNextPage,
+        end_cursor: endCursor,
+      };
+    },
+
+    async shopify_capture_payment(args, ctx) {
+      const orderGid = toShopifyGid('Order', String(args.order_id));
+      let parentTransactionId = typeof args.parent_transaction_id === 'string' && args.parent_transaction_id.trim()
+        ? toShopifyGid('OrderTransaction', args.parent_transaction_id)
+        : undefined;
+      let captureAmount = args.amount !== undefined && args.amount !== null
+        ? parsePositiveAmountString(args.amount, 'amount')
+        : undefined;
+      let captureCurrency = typeof args.currency === 'string' && args.currency.trim()
+        ? args.currency.trim().toUpperCase()
+        : undefined;
+
+      if (!parentTransactionId || !captureAmount) {
+        const txData = await shopifyGraphql(
+          cfg,
+          `query GetOrderTransactions($id: ID!) {
+            order(id: $id) {
+              id
+              currencyCode
+              transactions(first: 20, capturable: true) {
+                id kind status
+                amountSet { shopMoney { amount currencyCode } }
+              }
+            }
+          }`,
+          { id: orderGid },
+          ctx,
+          'shopify_capture_payment_lookup',
+        );
+        const order = txData.order;
+        if (!isObject(order)) {
+          throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
+        }
+        const rawTxs = Array.isArray(order.transactions)
+          ? order.transactions.filter(isObject)
+          : extractConnectionNodes(order.transactions);
+        const capturableTx =
+          rawTxs.find(
+            tx => typeof tx.id === 'string' && tx.id.trim().length > 0 &&
+              String(tx.kind ?? '').toUpperCase() === 'AUTHORIZATION' &&
+              String(tx.status ?? '').toUpperCase() === 'SUCCESS',
+          ) ?? rawTxs.find(tx => typeof tx.id === 'string' && tx.id.trim().length > 0);
+        if (!parentTransactionId) {
+          if (!capturableTx || typeof capturableTx.id !== 'string') {
+            throw new CommerceMcpError(
+              'UPSTREAM_GRAPHQL_ERROR',
+              'shopify shopify_capture_payment: no capturable authorization transaction found for order',
+              { provider: 'shopify' },
+            );
+          }
+          parentTransactionId = toShopifyGid('OrderTransaction', capturableTx.id);
+        }
+        const txMoney = capturableTx && isObject(capturableTx.amountSet) && isObject(capturableTx.amountSet.shopMoney)
+          ? capturableTx.amountSet.shopMoney
+          : {};
+        if (!captureAmount) {
+          if (txMoney.amount === undefined || txMoney.amount === null) {
+            throw new CommerceMcpError(
+              'UPSTREAM_GRAPHQL_ERROR',
+              'shopify shopify_capture_payment: capturable transaction is missing amount',
+              { provider: 'shopify' },
+            );
+          }
+          captureAmount = parsePositiveAmountString(txMoney.amount, 'amount');
+        }
+        if (!captureCurrency) {
+          const fallbackCurrency = typeof txMoney.currencyCode === 'string' && txMoney.currencyCode.trim()
+            ? txMoney.currencyCode.trim()
+            : typeof order.currencyCode === 'string' && order.currencyCode.trim()
+              ? order.currencyCode.trim()
+              : undefined;
+          if (fallbackCurrency) captureCurrency = fallbackCurrency.toUpperCase();
+        }
+      }
+
+      const captureData = await shopifyGraphql(
+        cfg,
+        `mutation OrderCapture($input: OrderCaptureInput!) {
+          orderCapture(input: $input) {
+            transaction {
+              id status
+              amountSet { shopMoney { amount currencyCode } }
+            }
+            userErrors { field message }
+          }
+        }`,
+        {
+          input: {
+            id: orderGid,
+            parentTransactionId,
+            amount: captureAmount,
+            ...(captureCurrency ? { currency: captureCurrency } : {}),
+          },
+        },
+        ctx,
+        'shopify_capture_payment',
+      );
+      const payload = isObject(captureData.orderCapture) ? captureData.orderCapture : {};
+      checkUserErrors(payload.userErrors, 'shopify_capture_payment');
+      const tx = payload.transaction;
+      if (!isObject(tx) || typeof tx.id !== 'string' || !tx.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_capture_payment: orderCapture returned no transaction',
+          { provider: 'shopify' },
+        );
+      }
+      const txMoney = isObject(tx.amountSet) && isObject(tx.amountSet.shopMoney) ? tx.amountSet.shopMoney : {};
+      const finalAmountRaw = txMoney.amount ?? captureAmount;
+      return {
+        order_id: stripGid(orderGid),
+        transaction_id: stripGid(tx.id.trim()),
+        status: String(tx.status ?? 'SUCCESS').trim().toLowerCase() || 'success',
+        amount: formatDecimalMoney(finalAmountRaw, moneyAmountToCents(finalAmountRaw)),
+        currency: String(txMoney.currencyCode ?? captureCurrency ?? 'USD').trim().toUpperCase() || 'USD',
+      };
+    },
+
+    async shopify_add_order_line_item(args, ctx) {
+      const orderGid = toShopifyGid('Order', String(args.order_id));
+      const variantGid = toShopifyGid('ProductVariant', String(args.variant_id));
+      const quantity = parseBoundedIntArg(args.quantity, 'quantity', 1, 1, 10_000);
+      const allowDuplicates = typeof args.allow_duplicates === 'boolean' ? args.allow_duplicates : undefined;
+      const notifyCustomer = args.notify_customer === true;
+      const staffNote = typeof args.staff_note === 'string' && args.staff_note.trim() ? args.staff_note.trim() : undefined;
+
+      const beginData = await shopifyGraphql(
+        cfg,
+        `mutation OrderEditBegin($id: ID!) {
+          orderEditBegin(id: $id) {
+            calculatedOrder { id }
+            userErrors { field message }
+          }
+        }`,
+        { id: orderGid },
+        ctx,
+        'shopify_add_order_line_item_begin',
+      );
+      const beginPayload = isObject(beginData.orderEditBegin) ? beginData.orderEditBegin : {};
+      checkUserErrors(beginPayload.userErrors, 'shopify_add_order_line_item');
+      const calcOrder = beginPayload.calculatedOrder;
+      if (!isObject(calcOrder) || typeof calcOrder.id !== 'string' || !calcOrder.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_add_order_line_item: orderEditBegin returned no calculatedOrder',
+          { provider: 'shopify' },
+        );
+      }
+      const calculatedOrderId = calcOrder.id.trim();
+
+      const addData = await shopifyGraphql(
+        cfg,
+        `mutation OrderEditAddVariant($id: ID!, $variantId: ID!, $quantity: Int!, $allowDuplicates: Boolean) {
+          orderEditAddVariant(id: $id, variantId: $variantId, quantity: $quantity, allowDuplicates: $allowDuplicates) {
+            calculatedLineItem { id quantity }
+            calculatedOrder { id }
+            userErrors { field message }
+          }
+        }`,
+        {
+          id: calculatedOrderId,
+          variantId: variantGid,
+          quantity,
+          ...(allowDuplicates !== undefined ? { allowDuplicates } : {}),
+        },
+        ctx,
+        'shopify_add_order_line_item_add_variant',
+      );
+      const addPayload = isObject(addData.orderEditAddVariant) ? addData.orderEditAddVariant : {};
+      checkUserErrors(addPayload.userErrors, 'shopify_add_order_line_item');
+
+      const commitData = await shopifyGraphql(
+        cfg,
+        `mutation OrderEditCommit($id: ID!, $notifyCustomer: Boolean, $staffNote: String) {
+          orderEditCommit(id: $id, notifyCustomer: $notifyCustomer, staffNote: $staffNote) {
+            order { id }
+            userErrors { field message }
+          }
+        }`,
+        {
+          id: calculatedOrderId,
+          notifyCustomer,
+          ...(staffNote !== undefined ? { staffNote } : {}),
+        },
+        ctx,
+        'shopify_add_order_line_item_commit',
+      );
+      const commitPayload = isObject(commitData.orderEditCommit) ? commitData.orderEditCommit : {};
+      checkUserErrors(commitPayload.userErrors, 'shopify_add_order_line_item');
+      const committedOrder = commitPayload.order;
+      if (!isObject(committedOrder) || typeof committedOrder.id !== 'string' || !committedOrder.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_add_order_line_item: orderEditCommit returned no order',
+          { provider: 'shopify' },
+        );
+      }
+
+      return {
+        order_id: stripGid(committedOrder.id.trim()),
+        calculated_order_id: stripGid(calculatedOrderId),
+        variant_id: stripGid(variantGid),
+        quantity,
+        committed: true,
+      };
+    },
+
+    async shopify_archive_order(args, ctx) {
+      const orderGid = toShopifyGid('Order', String(args.order_id));
+      const data = await shopifyGraphql(
+        cfg,
+        `mutation OrderClose($input: OrderCloseInput!) {
+          orderClose(input: $input) {
+            order { id closed closedAt }
+            userErrors { field message }
+          }
+        }`,
+        { input: { id: orderGid } },
+        ctx,
+        'shopify_archive_order',
+      );
+      const payload = isObject(data.orderClose) ? data.orderClose : {};
+      checkUserErrors(payload.userErrors, 'shopify_archive_order');
+      const order = payload.order;
+      if (!isObject(order) || typeof order.id !== 'string' || !order.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_archive_order: orderClose returned no order',
+          { provider: 'shopify' },
+        );
+      }
+      return {
+        order_id: stripGid(order.id.trim()),
+        archived: true,
+        closed_at: typeof order.closedAt === 'string' && order.closedAt.trim() ? order.closedAt.trim() : null,
+      };
+    },
+
+    async shopify_get_product_data(args, ctx) {
+      const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
+      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const sortKey = typeof args.sort_by === 'string' && args.sort_by.trim() ? args.sort_by.trim().toUpperCase() : undefined;
+      const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
+
+      const data = await shopifyGraphql(
+        cfg,
+        `query GetProductData($first: Int!, $after: String, $query: String, $sortKey: ProductSortKeys, $reverse: Boolean) {
+          products(first: $first, after: $after, query: $query, sortKey: $sortKey, reverse: $reverse) {
+            edges {
+              node {
+                id title handle status totalInventory tags vendor productType
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        {
+          first,
+          ...(after !== undefined ? { after } : {}),
+          ...(queryFilter !== undefined ? { query: queryFilter } : {}),
+          ...(sortKey !== undefined ? { sortKey } : {}),
+          ...(reverse !== undefined ? { reverse } : {}),
+        },
+        ctx,
+        'shopify_get_product_data',
+      );
+      const conn = isObject(data.products) ? data.products : {};
+      const nodes = extractConnectionNodes(conn);
+      const products = nodes
+        .filter(node => typeof node.id === 'string' && node.id.trim().length > 0)
+        .map(node => ({
+          product_id: stripGid(String(node.id).trim()),
+          title: String(node.title ?? ''),
+          ...(typeof node.handle === 'string' && node.handle.trim() ? { handle: node.handle.trim() } : {}),
+          status: String(node.status ?? 'ACTIVE').trim().toLowerCase() || 'active',
+          total_inventory: typeof node.totalInventory === 'number' && Number.isFinite(node.totalInventory)
+            ? Math.trunc(node.totalInventory)
+            : 0,
+          tags: normalizeTagsArray(node.tags),
+          vendor: typeof node.vendor === 'string' && node.vendor.trim() ? node.vendor.trim() : null,
+          product_type: typeof node.productType === 'string' && node.productType.trim() ? node.productType.trim() : null,
+        }));
+      const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
+      const hasNextPage = pageInfo.hasNextPage === true;
+      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
+        ? pageInfo.endCursor.trim()
+        : null;
+      return {
+        products,
+        count: products.length,
+        has_next_page: hasNextPage,
+        end_cursor: endCursor,
+      };
+    },
+
+    async shopify_get_inventory_data(args, ctx) {
+      const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
+      const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+      const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
+
+      const data = await shopifyGraphql(
+        cfg,
+        `query GetInventoryData($first: Int!, $after: String, $query: String, $reverse: Boolean) {
+          inventoryItems(first: $first, after: $after, query: $query, reverse: $reverse) {
+            edges {
+              node {
+                id sku tracked
+                inventoryLevels(first: 25) {
+                  edges {
+                    node {
+                      id
+                      location { id name }
+                      quantities(names: ["available"]) { name quantity }
+                    }
+                  }
+                }
+              }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        {
+          first,
+          ...(after !== undefined ? { after } : {}),
+          ...(queryFilter !== undefined ? { query: queryFilter } : {}),
+          ...(reverse !== undefined ? { reverse } : {}),
+        },
+        ctx,
+        'shopify_get_inventory_data',
+      );
+      const conn = isObject(data.inventoryItems) ? data.inventoryItems : {};
+      const nodes = extractConnectionNodes(conn);
+      const inventoryItems = nodes
+        .filter(node => typeof node.id === 'string' && node.id.trim().length > 0)
+        .map(node => {
+          const levelNodes = extractConnectionNodes(node.inventoryLevels);
+          const inventoryLevels = levelNodes
+            .map(level => {
+              const loc = isObject(level.location) ? level.location : {};
+              const rawLocId = typeof loc.id === 'string' && loc.id.trim()
+                ? loc.id.trim()
+                : typeof level.id === 'string' && level.id.trim()
+                  ? level.id.trim()
+                  : '';
+              if (!rawLocId) return null;
+              return {
+                location_id: stripGid(rawLocId),
+                location_name: typeof loc.name === 'string' && loc.name.trim() ? loc.name.trim() : null,
+                available: extractAvailableQuantity(level),
+              };
+            })
+            .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+          const totalAvailable = inventoryLevels.reduce((sum, entry) => sum + entry.available, 0);
+          return {
+            inventory_item_id: stripGid(String(node.id).trim()),
+            sku: typeof node.sku === 'string' && node.sku.trim() ? node.sku.trim() : null,
+            tracked: node.tracked === true,
+            total_available: totalAvailable,
+            inventory_levels: inventoryLevels,
+          };
+        });
+      const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
+      const hasNextPage = pageInfo.hasNextPage === true;
+      const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
+        ? pageInfo.endCursor.trim()
+        : null;
+      return {
+        inventory_items: inventoryItems,
+        count: inventoryItems.length,
+        has_next_page: hasNextPage,
+        end_cursor: endCursor,
+      };
+    },
+
+    async shopify_hide_product(args, ctx) {
+      const productGid = toShopifyGid('Product', String(args.product_id));
+      const rawPublicationId = typeof args.publication_id === 'string' && args.publication_id.trim()
+        ? args.publication_id.trim()
+        : undefined;
+
+      if (rawPublicationId) {
+        const publicationGid = toShopifyGid('Publication', rawPublicationId);
+        const data = await shopifyGraphql(
+          cfg,
+          `mutation PublishableUnpublish($id: ID!, $input: [PublicationInput!]!) {
+            publishableUnpublish(id: $id, input: $input) {
+              publishable {
+                ... on Product { id status }
+              }
+              userErrors { field message }
+            }
+          }`,
+          { id: productGid, input: [{ publicationId: publicationGid }] },
+          ctx,
+          'shopify_hide_product',
+        );
+        const payload = isObject(data.publishableUnpublish) ? data.publishableUnpublish : {};
+        checkUserErrors(payload.userErrors, 'shopify_hide_product');
+        const publishable = isObject(payload.publishable) ? payload.publishable : {};
+        return {
+          product_id: stripGid(typeof publishable.id === 'string' && publishable.id.trim() ? publishable.id.trim() : productGid),
+          published: false,
+          status: typeof publishable.status === 'string' && publishable.status.trim()
+            ? publishable.status.trim().toLowerCase()
+            : 'unpublished',
+        };
+      }
+
+      const data = await shopifyGraphql(
+        cfg,
+        `mutation ProductUpdateStatus($product: ProductUpdateInput!) {
+          productUpdate(product: $product) {
+            product { id status }
+            userErrors { field message }
+          }
+        }`,
+        { product: { id: productGid, status: 'DRAFT' } },
+        ctx,
+        'shopify_hide_product',
+      );
+      const payload = isObject(data.productUpdate) ? data.productUpdate : {};
+      checkUserErrors(payload.userErrors, 'shopify_hide_product');
+      const product = payload.product;
+      if (!isObject(product) || typeof product.id !== 'string' || !product.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_hide_product: productUpdate returned no product',
+          { provider: 'shopify' },
+        );
+      }
+      return {
+        product_id: stripGid(product.id.trim()),
+        published: false,
+        status: String(product.status ?? 'DRAFT').trim().toLowerCase() || 'draft',
+      };
+    },
+
+    async shopify_publish_product(args, ctx) {
+      const productGid = toShopifyGid('Product', String(args.product_id));
+      const rawPublicationId = typeof args.publication_id === 'string' && args.publication_id.trim()
+        ? args.publication_id.trim()
+        : undefined;
+
+      if (rawPublicationId) {
+        const publicationGid = toShopifyGid('Publication', rawPublicationId);
+        const data = await shopifyGraphql(
+          cfg,
+          `mutation PublishablePublish($id: ID!, $input: [PublicationInput!]!) {
+            publishablePublish(id: $id, input: $input) {
+              publishable {
+                ... on Product { id status }
+              }
+              userErrors { field message }
+            }
+          }`,
+          { id: productGid, input: [{ publicationId: publicationGid }] },
+          ctx,
+          'shopify_publish_product',
+        );
+        const payload = isObject(data.publishablePublish) ? data.publishablePublish : {};
+        checkUserErrors(payload.userErrors, 'shopify_publish_product');
+        const publishable = isObject(payload.publishable) ? payload.publishable : {};
+        return {
+          product_id: stripGid(typeof publishable.id === 'string' && publishable.id.trim() ? publishable.id.trim() : productGid),
+          published: true,
+          status: typeof publishable.status === 'string' && publishable.status.trim()
+            ? publishable.status.trim().toLowerCase()
+            : 'active',
+        };
+      }
+
+      const data = await shopifyGraphql(
+        cfg,
+        `mutation ProductUpdateStatus($product: ProductUpdateInput!) {
+          productUpdate(product: $product) {
+            product { id status }
+            userErrors { field message }
+          }
+        }`,
+        { product: { id: productGid, status: 'ACTIVE' } },
+        ctx,
+        'shopify_publish_product',
+      );
+      const payload = isObject(data.productUpdate) ? data.productUpdate : {};
+      checkUserErrors(payload.userErrors, 'shopify_publish_product');
+      const product = payload.product;
+      if (!isObject(product) || typeof product.id !== 'string' || !product.id.trim()) {
+        throw new CommerceMcpError(
+          'UPSTREAM_GRAPHQL_ERROR',
+          'shopify shopify_publish_product: productUpdate returned no product',
+          { provider: 'shopify' },
+        );
+      }
+      return {
+        product_id: stripGid(product.id.trim()),
+        published: true,
+        status: String(product.status ?? 'ACTIVE').trim().toLowerCase() || 'active',
+      };
     },
   };
 }

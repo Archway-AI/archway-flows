@@ -50,7 +50,7 @@ assert.equal(mcpHealthRes.status, 200, 'commerce-mcp /healthz must return 200');
 const mcpHealth = await mcpHealthRes.json();
 assert.equal(mcpHealth.ok, true);
 assert.equal(mcpHealth.service, 'archway-commerce-mcp');
-assert.ok(mcpHealth.toolCount >= 52, `expected >= 52 commerce-mcp tools, got ${mcpHealth.toolCount}`);
+assert.ok(mcpHealth.toolCount >= 60, `expected >= 60 commerce-mcp tools, got ${mcpHealth.toolCount}`);
 
 const mcpListRes = await fetch(`${mcpRoot}/api/mcp`, {
   method: 'POST',

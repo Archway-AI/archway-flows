@@ -74,7 +74,34 @@ test('every Top-25 connector tool has closed schemas, 4-flag annotations, exact 
   assert.ok(seenTools.has('klaviyo_add_profile_to_list'));
   assert.ok(seenTools.has('gorgias_create_ticket'));
   const shopify = TOP25_CONNECTOR_PACK.find(c => c.slug === 'shopify')!;
-  assert.equal(shopify.tools.length, 18);
+  assert.equal(shopify.tools.length, 26);
+  for (const name of [
+    'shopify_get_order_data',
+    'shopify_get_product_data',
+    'shopify_get_inventory_data',
+  ]) {
+    const tool = shopify.tools.find(t => t.name === name)!;
+    assert.ok(tool, `missing ${name}`);
+    assert.equal(tool.sideEffects, 'none');
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+    assert.equal(tool.annotations.idempotentHint, true);
+  }
+  const capturePayment = shopify.tools.find(t => t.name === 'shopify_capture_payment')!;
+  assert.equal(capturePayment.sideEffects, 'non_idempotent');
+  assert.equal(capturePayment.annotations.destructiveHint, true);
+  assert.equal(capturePayment.annotations.idempotentHint, false);
+  const addLineItem = shopify.tools.find(t => t.name === 'shopify_add_order_line_item')!;
+  assert.equal(addLineItem.sideEffects, 'non_idempotent');
+  assert.equal(addLineItem.annotations.destructiveHint, false);
+  assert.equal(addLineItem.annotations.idempotentHint, false);
+  for (const name of ['shopify_archive_order', 'shopify_hide_product', 'shopify_publish_product']) {
+    const tool = shopify.tools.find(t => t.name === name)!;
+    assert.ok(tool, `missing ${name}`);
+    assert.equal(tool.sideEffects, 'idempotent');
+    assert.equal(tool.annotations.idempotentHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+  }
   const slackPost = exported.find(t => t.name === 'slack_post_message')!;
   assert.equal(slackPost.sideEffects, 'non_idempotent');
   assert.equal(slackPost.annotations.idempotentHint, false);

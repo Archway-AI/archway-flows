@@ -21,7 +21,7 @@ import {
   type RegisteredTool,
 } from './types.js';
 
-const BUILTIN_PROVIDERS: readonly Exclude<ProviderName, 'openapi'>[] = [
+export const BUILTIN_COMMERCE_PROVIDERS: readonly Exclude<ProviderName, 'openapi'>[] = [
   'shopify',
   'slack',
   'stripe',
@@ -36,7 +36,7 @@ const BUILTIN_PROVIDERS: readonly Exclude<ProviderName, 'openapi'>[] = [
   'loop_returns',
 ];
 
-const BUILTIN_SET = new Set<string>(BUILTIN_PROVIDERS);
+const BUILTIN_SET = new Set<string>(BUILTIN_COMMERCE_PROVIDERS);
 
 export interface CommerceToolRegistry {
   readonly mode: CommerceMcpMode;
@@ -108,6 +108,9 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
     const provider = connector.slug as Exclude<ProviderName, 'openapi'>;
     for (const tool of connector.tools) {
       const liveHandler = handlers[tool.name];
+      if (mode === 'live' && config.providers[provider] && !liveHandler) {
+        throw new Error(`Missing live handler for configured built-in provider "${provider}" tool "${tool.name}"`);
+      }
       const descriptor = {
         name: tool.name,
         title: tool.title,

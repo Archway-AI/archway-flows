@@ -420,6 +420,248 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       inputSchema: obj({ query: str(16000), variables: { type: 'object', additionalProperties: true } }, ['query']),
       outputSchema: obj({ data: { type: 'object', additionalProperties: true }, ok: bool() }, ['ok']),
     },
+    {
+      name: 'shopify_get_order_data',
+      title: 'Query Shopify order data',
+      description: 'Query Shopify orders by search filter, sort key, and limit.',
+      kind: 'query',
+      sideEffects: 'none',
+      defaultRisk: 'low',
+      inputSchema: obj(
+        {
+          query: str(1000),
+          max_items: { type: ['integer', 'string'], minimum: 1, maximum: 250, minLength: 1, maxLength: 16 },
+          sort_by: str(64),
+          reverse: bool(),
+          after: str(256),
+        },
+        [],
+      ),
+      outputSchema: obj(
+        {
+          orders: arr(
+            obj(
+              {
+                order_id: str(64),
+                order_number: str(64),
+                total_cents: int(0),
+                total_price: str(32),
+                currency: str(8),
+                fulfillment_status: str(32),
+                financial_status: str(64),
+                tags: arr(str(128), 100),
+                email: nullableStr(254),
+                created_at: nullableStr(64),
+              },
+              ['order_id', 'order_number', 'total_cents', 'total_price', 'currency', 'fulfillment_status', 'financial_status', 'tags'],
+            ),
+            250,
+          ),
+          count: int(0),
+          has_next_page: bool(),
+          end_cursor: nullableStr(256),
+        },
+        ['orders', 'count', 'has_next_page', 'end_cursor'],
+      ),
+    },
+    {
+      name: 'shopify_capture_payment',
+      title: 'Capture Shopify order payment',
+      description: 'Capture an authorized payment transaction on a Shopify order.',
+      kind: 'action',
+      sideEffects: 'non_idempotent',
+      defaultRisk: 'high',
+      inputSchema: obj(
+        {
+          order_id: str(128),
+          amount: { type: ['string', 'number'], minLength: 1, maxLength: 32 },
+          currency: str(8),
+          parent_transaction_id: str(128),
+        },
+        ['order_id'],
+      ),
+      outputSchema: obj(
+        {
+          order_id: str(128),
+          transaction_id: str(128),
+          status: str(32),
+          amount: str(32),
+          currency: str(8),
+        },
+        ['order_id', 'transaction_id', 'status', 'amount', 'currency'],
+      ),
+    },
+    {
+      name: 'shopify_add_order_line_item',
+      title: 'Add Shopify order line item',
+      description: 'Begin an order edit, add a variant line item, and commit the edit on a Shopify order.',
+      kind: 'action',
+      sideEffects: 'non_idempotent',
+      defaultRisk: 'standard',
+      inputSchema: obj(
+        {
+          order_id: str(128),
+          variant_id: str(128),
+          quantity: { type: ['integer', 'string'], minimum: 1, maximum: 10000, minLength: 1, maxLength: 16 },
+          allow_duplicates: bool(),
+          notify_customer: bool(),
+          staff_note: str(1000),
+        },
+        ['order_id', 'variant_id'],
+      ),
+      outputSchema: obj(
+        {
+          order_id: str(128),
+          calculated_order_id: str(128),
+          variant_id: str(128),
+          quantity: int(1),
+          committed: bool(),
+        },
+        ['order_id', 'calculated_order_id', 'variant_id', 'quantity', 'committed'],
+      ),
+    },
+    {
+      name: 'shopify_archive_order',
+      title: 'Archive Shopify order',
+      description: 'Close and archive a Shopify order idempotently.',
+      kind: 'action',
+      sideEffects: 'idempotent',
+      defaultRisk: 'low',
+      inputSchema: obj({ order_id: str(128) }, ['order_id']),
+      outputSchema: obj(
+        {
+          order_id: str(128),
+          archived: bool(),
+          closed_at: nullableStr(64),
+        },
+        ['order_id', 'archived', 'closed_at'],
+      ),
+    },
+    {
+      name: 'shopify_get_product_data',
+      title: 'Query Shopify product data',
+      description: 'Query Shopify products by search filter, sort key, and limit.',
+      kind: 'query',
+      sideEffects: 'none',
+      defaultRisk: 'low',
+      inputSchema: obj(
+        {
+          query: str(1000),
+          max_items: { type: ['integer', 'string'], minimum: 1, maximum: 250, minLength: 1, maxLength: 16 },
+          sort_by: str(64),
+          reverse: bool(),
+          after: str(256),
+        },
+        [],
+      ),
+      outputSchema: obj(
+        {
+          products: arr(
+            obj(
+              {
+                product_id: str(128),
+                title: str(256),
+                handle: str(256),
+                status: str(32),
+                total_inventory: { type: 'integer' },
+                tags: arr(str(128), 100),
+                vendor: nullableStr(256),
+                product_type: nullableStr(256),
+              },
+              ['product_id', 'title', 'status', 'total_inventory', 'tags'],
+            ),
+            250,
+          ),
+          count: int(0),
+          has_next_page: bool(),
+          end_cursor: nullableStr(256),
+        },
+        ['products', 'count', 'has_next_page', 'end_cursor'],
+      ),
+    },
+    {
+      name: 'shopify_get_inventory_data',
+      title: 'Query Shopify inventory data',
+      description: 'Query Shopify inventory items and available inventory levels across locations.',
+      kind: 'query',
+      sideEffects: 'none',
+      defaultRisk: 'low',
+      inputSchema: obj(
+        {
+          query: str(1000),
+          max_items: { type: ['integer', 'string'], minimum: 1, maximum: 250, minLength: 1, maxLength: 16 },
+          sort_by: str(64),
+          reverse: bool(),
+          after: str(256),
+        },
+        [],
+      ),
+      outputSchema: obj(
+        {
+          inventory_items: arr(
+            obj(
+              {
+                inventory_item_id: str(128),
+                sku: nullableStr(128),
+                tracked: bool(),
+                total_available: { type: 'integer' },
+                inventory_levels: arr(
+                  obj(
+                    {
+                      location_id: str(128),
+                      location_name: nullableStr(256),
+                      available: { type: 'integer' },
+                    },
+                    ['location_id', 'available'],
+                  ),
+                  50,
+                ),
+              },
+              ['inventory_item_id', 'sku', 'tracked', 'total_available', 'inventory_levels'],
+            ),
+            250,
+          ),
+          count: int(0),
+          has_next_page: bool(),
+          end_cursor: nullableStr(256),
+        },
+        ['inventory_items', 'count', 'has_next_page', 'end_cursor'],
+      ),
+    },
+    {
+      name: 'shopify_hide_product',
+      title: 'Hide Shopify product',
+      description: 'Unpublish a Shopify product from a publication or set its status to draft idempotently.',
+      kind: 'action',
+      sideEffects: 'idempotent',
+      defaultRisk: 'standard',
+      inputSchema: obj({ product_id: str(128), publication_id: str(128) }, ['product_id']),
+      outputSchema: obj(
+        {
+          product_id: str(128),
+          published: bool(),
+          status: str(32),
+        },
+        ['product_id', 'published', 'status'],
+      ),
+    },
+    {
+      name: 'shopify_publish_product',
+      title: 'Publish Shopify product',
+      description: 'Publish a Shopify product to a publication or set its status to active idempotently.',
+      kind: 'action',
+      sideEffects: 'idempotent',
+      defaultRisk: 'standard',
+      inputSchema: obj({ product_id: str(128), publication_id: str(128) }, ['product_id']),
+      outputSchema: obj(
+        {
+          product_id: str(128),
+          published: bool(),
+          status: str(32),
+        },
+        ['product_id', 'published', 'status'],
+      ),
+    },
   ]),
   connector('stripe', 'Stripe', 'payments', 'api_key', 'Inspect payment intents and customers, poll disputes, and issue governed refunds.', true, [
     {

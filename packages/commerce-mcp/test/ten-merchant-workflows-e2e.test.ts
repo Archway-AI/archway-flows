@@ -1,0 +1,1802 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import {
+  exportTop25ConnectTools,
+  matchesJsonSchema,
+  type JsonSchema,
+} from '@archwayai/flows-extensions';
+import {
+  loadCommerceMcpConfigFromEnv,
+  startCommerceMcpServer,
+  type StartedCommerceMcpServer,
+} from '../dist/index.js';
+
+interface RecordedUpstreamCall {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: http.IncomingHttpHeaders;
+  readonly body: string;
+  readonly operation?: string;
+}
+
+interface MockServerHandle {
+  readonly url: string;
+  readonly requests: RecordedUpstreamCall[];
+  readonly close: () => Promise<void>;
+}
+
+interface McpCallOutcome {
+  readonly status: number;
+  readonly modeHeader: string | null;
+  readonly isError: boolean;
+  readonly meta: unknown;
+  readonly output?: Record<string, unknown>;
+  readonly error?: { readonly code: string; readonly message: string; readonly provider?: string; readonly status?: number };
+}
+
+const top25ByName = new Map(exportTop25ConnectTools().map(t => [t.name, t]));
+const BEARER_TOKEN = 'astra-m2-ten-workflows-e2e-token-0123456789abcdef';
+
+async function startUpstreamServer(
+  handler: (req: RecordedUpstreamCall) => { readonly status?: number; readonly body: unknown },
+): Promise<MockServerHandle> {
+  const requests: RecordedUpstreamCall[] = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    let operation: string | undefined;
+    if (rawBody.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawBody) as { query?: string };
+        if (typeof parsed.query === 'string') {
+          const match = /\b(?:query|mutation)\s+([A-Za-z0-9_]+)/.exec(parsed.query);
+          if (match) operation = match[1];
+        }
+      } catch {
+        // Not GraphQL JSON
+      }
+    }
+    const call: RecordedUpstreamCall = {
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers: req.headers,
+      body: rawBody,
+      ...(operation ? { operation } : {}),
+    };
+    requests.push(call);
+    const outcome = handler(call);
+    res.writeHead(outcome.status ?? 200, { 'content-type': 'application/json' });
+    res.end(typeof outcome.body === 'string' ? outcome.body : JSON.stringify(outcome.body));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    requests,
+    close: () => new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve()))),
+  };
+}
+
+async function callMcpTool(
+  baseUrl: string,
+  name: string,
+  args: Record<string, unknown>,
+  options: { readonly idempotencyKey?: string } = {},
+): Promise<McpCallOutcome> {
+  const response = await fetch(`${baseUrl}/api/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${BEARER_TOKEN}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_merchant_e2e',
+      'x-archway-connect-profile': 'store-primary',
+      ...(options.idempotencyKey ? { 'idempotency-key': options.idempotencyKey } : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: `${name}:${Date.now()}`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  });
+  assert.equal(response.status, 200, `${name} HTTP status`);
+  const modeHeader = response.headers.get('x-archway-commerce-mode');
+  assert.equal(modeHeader, 'live', `${name} must run strictly in live mode`);
+  const payload = (await response.json()) as {
+    result: {
+      isError: boolean;
+      _meta?: unknown;
+      structuredContent?: Record<string, unknown>;
+      content: Array<{ text: string }>;
+    };
+  };
+  assert.equal(payload.result._meta, undefined, `${name} must never return simulated demo _meta in live mode`);
+  if (payload.result.isError) {
+    const parsedErr = JSON.parse(payload.result.content[0]!.text) as {
+      code: string;
+      message: string;
+      provider?: string;
+      status?: number;
+    };
+    return { status: response.status, modeHeader, isError: true, meta: payload.result._meta, error: parsedErr };
+  }
+  const output = payload.result.structuredContent!;
+  const schema = top25ByName.get(name)!.outputSchema as JsonSchema;
+  assert.equal(matchesJsonSchema(output, schema), true, `${name} outputSchema mismatch: ${JSON.stringify(output)}`);
+  return { status: response.status, modeHeader, isError: false, meta: payload.result._meta, output };
+}
+
+interface ShopifyOrderRecord {
+  id: string;
+  name: string;
+  email: string;
+  amount: string;
+  currencyCode: string;
+  displayFulfillmentStatus: string;
+  displayFinancialStatus: string;
+  tags: string[];
+  note: string | null;
+  customerId: string;
+  fulfillmentOrders: Array<{ id: string; status: string; holdId?: string }>;
+  closedAt: string | null;
+  createdAt: string;
+}
+
+interface ShopifyCustomerRecord {
+  id: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  ordersCount: number;
+  totalSpent: string;
+  tags: string[];
+}
+
+interface ShopifyProductRecord {
+  id: string;
+  title: string;
+  handle: string;
+  status: string;
+  totalInventory: number;
+  tags: string[];
+  vendor: string;
+  productType: string;
+  publishedPublications: Set<string>;
+}
+
+interface ShopifyInventoryRecord {
+  id: string;
+  sku: string;
+  tracked: boolean;
+  levels: Array<{ locationId: string; locationName: string; available: number }>;
+}
+
+interface LiveMerchantHarness {
+  readonly mcp: StartedCommerceMcpServer;
+  readonly mcpUnconfigured: StartedCommerceMcpServer;
+  readonly shopify: MockServerHandle;
+  readonly slack: MockServerHandle;
+  readonly klaviyo: MockServerHandle;
+  readonly gorgias: MockServerHandle;
+  readonly shipstation: MockServerHandle;
+  readonly recharge: MockServerHandle;
+  readonly stripe: MockServerHandle;
+  readonly loopReturns: MockServerHandle;
+  readonly outage: {
+    shopify: boolean;
+    slack: boolean;
+    klaviyo: boolean;
+    gorgias: boolean;
+    shipstation: boolean;
+    recharge: boolean;
+    stripe: boolean;
+    loop_returns: boolean;
+  };
+  readonly state: {
+    orders: Map<string, ShopifyOrderRecord>;
+    customers: Map<string, ShopifyCustomerRecord>;
+    products: Map<string, ShopifyProductRecord>;
+    inventory: Map<string, ShopifyInventoryRecord>;
+    slackMessages: Array<{ channel: string; text: string; ts: string }>;
+    klaviyoEvents: Map<string, { metric: string; profile: string }>;
+    klaviyoLists: Map<string, Set<string>>;
+    gorgiasTickets: Array<{ id: string; subject: string; customerEmail: string; status: string; priority: string; notes: string[] }>;
+    shipstationOrders: Array<{ orderId: number; orderNumber: string; age_hours: number; warehouse: string; carrier: string; status: string }>;
+    rechargeSubscriptions: Map<string, { id: string; status: string; nextChargeAt: string }>;
+    rechargeSkippedCharges: Set<string>;
+    stripeDisputes: Array<{ id: string; charge: string; amount: number; reason: string; status: string; paymentIntentId: string; orderId: string }>;
+    stripeRefundsByIdemKey: Map<string, { id: string; paymentIntent: string; amount: number; status: string }>;
+    stripeRefundCount: number;
+    loopReturns: Map<string, { id: string; orderId: string; refundCents: number; state: string; notes: string[] }>;
+  };
+  readonly close: () => Promise<void>;
+}
+
+async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
+  const outage = {
+    shopify: false,
+    slack: false,
+    klaviyo: false,
+    gorgias: false,
+    shipstation: false,
+    recharge: false,
+    stripe: false,
+    loop_returns: false,
+  };
+
+  const state: LiveMerchantHarness['state'] = {
+    orders: new Map([
+      ['5001', {
+        id: 'gid://shopify/Order/5001',
+        name: '#5001',
+        email: 'platinum@merchant.test',
+        amount: '650.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95001', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T08:00:00Z',
+      }],
+      ['5002', {
+        id: 'gid://shopify/Order/5002',
+        name: '#5002',
+        email: 'small@merchant.test',
+        amount: '85.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'FULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8002',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95002', status: 'CLOSED' }],
+        closedAt: null,
+        createdAt: '2026-01-01T09:00:00Z',
+      }],
+      ['5003', {
+        id: 'gid://shopify/Order/5003',
+        name: '#5003',
+        email: 'highvalue@merchant.test',
+        amount: '785.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95003', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T10:00:00Z',
+      }],
+      ['5005', {
+        id: 'gid://shopify/Order/5005',
+        name: '#5005',
+        email: 'cancelled@merchant.test',
+        amount: '245.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'REFUNDED',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95005', status: 'CANCELLED' }],
+        closedAt: null,
+        createdAt: '2026-01-01T11:00:00Z',
+      }],
+      ['5006', {
+        id: 'gid://shopify/Order/5006',
+        name: '#5006',
+        email: 'tinycancel@merchant.test',
+        amount: '15.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'VOIDED',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8002',
+        fulfillmentOrders: [],
+        closedAt: null,
+        createdAt: '2026-01-01T11:30:00Z',
+      }],
+      ['7001', {
+        id: 'gid://shopify/Order/7001',
+        name: '#7001',
+        email: 'delayed@merchant.test',
+        amount: '320.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/97001', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2025-12-30T08:00:00Z',
+      }],
+      ['9001', {
+        id: 'gid://shopify/Order/9001',
+        name: '#9001',
+        email: 'dispute@merchant.test',
+        amount: '250.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'FULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [],
+        closedAt: null,
+        createdAt: '2026-01-01T12:00:00Z',
+      }],
+      ['10001', {
+        id: 'gid://shopify/Order/10001',
+        name: '#10001',
+        email: 'returner@merchant.test',
+        amount: '149.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'FULFILLED',
+        displayFinancialStatus: 'PAID',
+        tags: [],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [],
+        closedAt: null,
+        createdAt: '2026-01-01T13:00:00Z',
+      }],
+    ]),
+    customers: new Map([
+      ['8001', {
+        id: 'gid://shopify/Customer/8001',
+        email: 'vip-repeat@merchant.test',
+        firstName: 'Maya',
+        lastName: 'Chen',
+        ordersCount: 5,
+        totalSpent: '1850.00',
+        tags: ['repeat'],
+      }],
+      ['8002', {
+        id: 'gid://shopify/Customer/8002',
+        email: 'first-time@merchant.test',
+        firstName: 'Alex',
+        lastName: 'Rivera',
+        ordersCount: 1,
+        totalSpent: '85.00',
+        tags: [],
+      }],
+    ]),
+    products: new Map([
+      ['6001', {
+        id: 'gid://shopify/Product/6001',
+        title: 'Espresso Pro Grinder',
+        handle: 'espresso-pro-grinder',
+        status: 'ACTIVE',
+        totalInventory: 0,
+        tags: ['coffee', 'sku:ESPRESSO-PRO'],
+        vendor: 'Archway Coffee',
+        productType: 'Equipment',
+        publishedPublications: new Set(['gid://shopify/Publication/1']),
+      }],
+      ['6002', {
+        id: 'gid://shopify/Product/6002',
+        title: 'Standard Ceramic Mug',
+        handle: 'standard-ceramic-mug',
+        status: 'ACTIVE',
+        totalInventory: 42,
+        tags: ['drinkware', 'sku:MUG-STD'],
+        vendor: 'Archway Coffee',
+        productType: 'Drinkware',
+        publishedPublications: new Set(['gid://shopify/Publication/1']),
+      }],
+    ]),
+    inventory: new Map([
+      ['ESPRESSO-PRO', {
+        id: 'gid://shopify/InventoryItem/6101',
+        sku: 'ESPRESSO-PRO',
+        tracked: true,
+        levels: [
+          { locationId: 'gid://shopify/Location/101', locationName: 'PDX-01', available: 0 },
+          { locationId: 'gid://shopify/Location/102', locationName: 'NYC-02', available: 0 },
+        ],
+      }],
+      ['MUG-STD', {
+        id: 'gid://shopify/InventoryItem/6102',
+        sku: 'MUG-STD',
+        tracked: true,
+        levels: [
+          { locationId: 'gid://shopify/Location/101', locationName: 'PDX-01', available: 42 },
+        ],
+      }],
+    ]),
+    slackMessages: [],
+    klaviyoEvents: new Map(),
+    klaviyoLists: new Map(),
+    gorgiasTickets: [],
+    shipstationOrders: [
+      { orderId: 7001, orderNumber: '#7001', age_hours: 38, warehouse: 'PDX-01', carrier: 'ups', status: 'awaiting_shipment' },
+      { orderId: 7002, orderNumber: '#7002', age_hours: 4, warehouse: 'PDX-01', carrier: 'usps', status: 'awaiting_shipment' },
+    ],
+    rechargeSubscriptions: new Map([
+      ['rc_sub_801', { id: 'rc_sub_801', status: 'active', nextChargeAt: '2026-02-01T00:00:00Z' }],
+      ['rc_sub_802', { id: 'rc_sub_802', status: 'cancelled', nextChargeAt: '2026-02-01T00:00:00Z' }],
+    ]),
+    rechargeSkippedCharges: new Set(),
+    stripeDisputes: [
+      { id: 'dp_9001', charge: 'ch_9001', amount: 25000, reason: 'fraudulent', status: 'needs_response', paymentIntentId: 'pi_9001', orderId: '9001' },
+      { id: 'dp_9002', charge: 'ch_9002', amount: 2500, reason: 'general', status: 'needs_response', paymentIntentId: 'pi_9002', orderId: '5002' },
+    ],
+    stripeRefundsByIdemKey: new Map(),
+    stripeRefundCount: 0,
+    loopReturns: new Map([
+      ['lr_1001', { id: 'lr_1001', orderId: '10001', refundCents: 14900, state: 'flagged', notes: [] }],
+      ['lr_1002', { id: 'lr_1002', orderId: '5002', refundCents: 4500, state: 'closed', notes: [] }],
+    ]),
+  };
+
+  const shopify = await startUpstreamServer(req => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/admin/api/2026-10/graphql.json');
+    assert.equal(req.headers['x-shopify-access-token'], 'shpat_live_e2e_token');
+    if (outage.shopify) {
+      return { status: 503, body: { errors: [{ message: 'Shopify upstream temporarily unavailable' }] } };
+    }
+    const { query, variables } = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const strip = (gid: string) => gid.replace(/^gid:\/\/shopify\/[^/]+\//, '');
+
+    if (query.includes('query GetOrder(')) {
+      const order = state.orders.get(strip(String(variables.id)));
+      if (!order) return { body: { data: { order: null } } };
+      return {
+        body: {
+          data: {
+            order: {
+              id: order.id,
+              name: order.name,
+              email: order.email,
+              note: order.note,
+              tags: order.tags,
+              displayFulfillmentStatus: order.displayFulfillmentStatus,
+              displayFinancialStatus: order.displayFinancialStatus,
+              currentTotalPriceSet: { shopMoney: { amount: order.amount, currencyCode: order.currencyCode } },
+              customer: { id: order.customerId },
+              fulfillmentOrders: { nodes: order.fulfillmentOrders.map(fo => ({ id: fo.id, status: fo.status })) },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('query GetOrderData')) {
+      const qStr = String(variables.query ?? '');
+      const matching = [...state.orders.values()].filter(order => {
+        if (qStr.includes('fulfillment_status:unshipped')) {
+          return order.displayFulfillmentStatus === 'UNFULFILLED';
+        }
+        const nameMatch = /name:(#\d+)/.exec(qStr);
+        if (nameMatch) return order.name === nameMatch[1];
+        return true;
+      });
+      return {
+        body: {
+          data: {
+            orders: {
+              edges: matching.map(order => ({
+                node: {
+                  id: order.id,
+                  name: order.name,
+                  email: order.email,
+                  tags: order.tags,
+                  createdAt: order.createdAt,
+                  displayFulfillmentStatus: order.displayFulfillmentStatus,
+                  displayFinancialStatus: order.displayFinancialStatus,
+                  currentTotalPriceSet: { shopMoney: { amount: order.amount, currencyCode: order.currencyCode } },
+                },
+              })),
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('mutation TagsAdd')) {
+      const rawId = String(variables.id);
+      const id = strip(rawId);
+      const newTags = (variables.tags as string[]) ?? [];
+      if (rawId.includes('/Order/')) {
+        const order = state.orders.get(id);
+        if (order) {
+          for (const tag of newTags) {
+            if (!order.tags.includes(tag)) order.tags.push(tag);
+          }
+        }
+      } else if (rawId.includes('/Customer/')) {
+        const customer = state.customers.get(id);
+        if (customer) {
+          for (const tag of newTags) {
+            if (!customer.tags.includes(tag)) customer.tags.push(tag);
+          }
+        }
+      }
+      return { body: { data: { tagsAdd: { node: { id: rawId }, userErrors: [] } } } };
+    }
+
+    if (query.includes('mutation OrderUpdate')) {
+      const input = variables.input as { id: string; note: string };
+      const order = state.orders.get(strip(input.id));
+      if (order) order.note = input.note;
+      return { body: { data: { orderUpdate: { order: { id: input.id, note: input.note }, userErrors: [] } } } };
+    }
+
+    if (query.includes('mutation FulfillmentOrderHold')) {
+      const foGid = String(variables.id);
+      for (const order of state.orders.values()) {
+        const fo = order.fulfillmentOrders.find(entry => entry.id === foGid);
+        if (fo) {
+          fo.status = 'ON_HOLD';
+          fo.holdId = `gid://shopify/FulfillmentHold/hold_${strip(foGid)}`;
+          return {
+            body: {
+              data: {
+                fulfillmentOrderHold: {
+                  fulfillmentOrder: { id: fo.id, status: fo.status, fulfillmentHolds: [{ id: fo.holdId }] },
+                  userErrors: [],
+                },
+              },
+            },
+          };
+        }
+      }
+      return { body: { data: { fulfillmentOrderHold: { fulfillmentOrder: null, userErrors: [{ message: 'FulfillmentOrder not found' }] } } } };
+    }
+
+    if (query.includes('mutation OrderClose')) {
+      const input = variables.input as { id: string };
+      const order = state.orders.get(strip(input.id));
+      if (!order) {
+        return { body: { data: { orderClose: { order: null, userErrors: [{ message: 'Order not found' }] } } } };
+      }
+      order.closedAt = order.closedAt ?? '2026-01-02T10:00:00Z';
+      return {
+        body: {
+          data: {
+            orderClose: {
+              order: { id: order.id, closed: true, closedAt: order.closedAt },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('query GetCustomer')) {
+      const customer = state.customers.get(strip(String(variables.id)));
+      if (!customer) return { body: { data: { customer: null } } };
+      return {
+        body: {
+          data: {
+            customer: {
+              id: customer.id,
+              email: customer.email,
+              firstName: customer.firstName,
+              lastName: customer.lastName,
+              state: 'ENABLED',
+              numberOfOrders: String(customer.ordersCount),
+              tags: customer.tags,
+              amountSpent: { amount: customer.totalSpent, currencyCode: 'USD' },
+              emailMarketingConsent: { marketingState: 'SUBSCRIBED' },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('query GetProductData')) {
+      const qStr = String(variables.query ?? '');
+      const matching = [...state.products.values()].filter(p => !qStr || p.tags.some(t => t.includes(qStr)) || qStr.includes('status:active'));
+      return {
+        body: {
+          data: {
+            products: {
+              edges: matching.map(p => ({
+                node: {
+                  id: p.id,
+                  title: p.title,
+                  handle: p.handle,
+                  status: p.status,
+                  totalInventory: p.totalInventory,
+                  tags: p.tags,
+                  vendor: p.vendor,
+                  productType: p.productType,
+                },
+              })),
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('query GetInventoryData')) {
+      const qStr = String(variables.query ?? '');
+      const skuMatch = /sku:([A-Za-z0-9_-]+)/.exec(qStr);
+      const matching = [...state.inventory.values()].filter(item => !skuMatch || item.sku === skuMatch[1]);
+      return {
+        body: {
+          data: {
+            inventoryItems: {
+              edges: matching.map(item => ({
+                node: {
+                  id: item.id,
+                  sku: item.sku,
+                  tracked: item.tracked,
+                  inventoryLevels: {
+                    edges: item.levels.map((lvl, idx) => ({
+                      node: {
+                        id: `gid://shopify/InventoryLevel/${idx + 1}`,
+                        location: { id: lvl.locationId, name: lvl.locationName },
+                        quantities: [{ name: 'available', quantity: lvl.available }],
+                      },
+                    })),
+                  },
+                },
+              })),
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('mutation PublishableUnpublish')) {
+      const prod = state.products.get(strip(String(variables.id)));
+      const pubInputs = (variables.input as Array<{ publicationId: string }>) ?? [];
+      if (!prod) {
+        return { body: { data: { publishableUnpublish: { publishable: null, userErrors: [{ message: 'Product not found' }] } } } };
+      }
+      for (const pub of pubInputs) prod.publishedPublications.delete(pub.publicationId);
+      return {
+        body: {
+          data: {
+            publishableUnpublish: {
+              publishable: { id: prod.id, status: prod.publishedPublications.size === 0 ? 'UNPUBLISHED' : prod.status },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    throw new Error(`Unexpected Shopify GraphQL query in E2E harness: ${query}`);
+  });
+
+  const slack = await startUpstreamServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer xoxb-live-e2e-slack-token');
+    if (outage.slack) return { status: 503, body: { ok: false, error: 'service_unavailable' } };
+    if (req.method === 'POST' && req.url === '/chat.postMessage') {
+      const parsed = JSON.parse(req.body) as { channel: string; text: string };
+      const ts = `1735689600.${String(state.slackMessages.length + 1).padStart(6, '0')}`;
+      state.slackMessages.push({ channel: parsed.channel, text: parsed.text, ts });
+      return { body: { ok: true, channel: parsed.channel, ts } };
+    }
+    return { status: 404, body: { ok: false, error: 'not_found' } };
+  });
+
+  const klaviyo = await startUpstreamServer(req => {
+    assert.equal(req.headers.authorization, 'Klaviyo-API-Key pk_live_e2e_klaviyo');
+    assert.equal(req.headers.revision, '2024-10-15');
+    if (outage.klaviyo) return { status: 503, body: { errors: [{ detail: 'Klaviyo temporarily unavailable' }] } };
+    if (req.method === 'GET' && req.url.startsWith('/api/profiles/')) {
+      return {
+        body: {
+          data: [{
+            id: 'klav_prof_8001',
+            attributes: {
+              email: 'vip-repeat@merchant.test',
+              subscriptions: { email: { marketing: { consent: 'SUBSCRIBED' } } },
+            },
+          }],
+        },
+      };
+    }
+    if (req.method === 'POST' && req.url === '/api/events/') {
+      const parsed = JSON.parse(req.body) as {
+        data: {
+          attributes: {
+            unique_id: string;
+            metric: { data: { attributes: { name: string } } };
+            profile: { data: { id?: string; attributes?: { email?: string } } };
+          };
+        };
+      };
+      const uniqueId = parsed.data.attributes.unique_id;
+      if (!state.klaviyoEvents.has(uniqueId)) {
+        state.klaviyoEvents.set(uniqueId, {
+          metric: parsed.data.attributes.metric.data.attributes.name,
+          profile: parsed.data.attributes.profile.data.id ?? parsed.data.attributes.profile.data.attributes?.email ?? '',
+        });
+      }
+      return { status: 202, body: {} };
+    }
+    if (req.method === 'POST' && /^\/api\/lists\/[^/]+\/relationships\/profiles\/$/.test(req.url)) {
+      const listId = req.url.split('/')[3]!;
+      const parsed = JSON.parse(req.body) as { data: Array<{ id: string }> };
+      const set = state.klaviyoLists.get(listId) ?? new Set<string>();
+      for (const entry of parsed.data) set.add(entry.id);
+      state.klaviyoLists.set(listId, set);
+      return { status: 204, body: '' };
+    }
+    return { status: 404, body: { errors: [{ detail: 'Not found' }] } };
+  });
+
+  const gorgias = await startUpstreamServer(req => {
+    assert.ok(String(req.headers.authorization).startsWith('Basic '));
+    if (outage.gorgias) return { status: 503, body: { error: 'Gorgias unavailable' } };
+    if (req.method === 'GET' && req.url.startsWith('/api/tickets?')) {
+      return {
+        body: {
+          data: state.gorgiasTickets.map(t => ({ id: t.id, subject: t.subject, priority: t.priority })),
+          meta: {},
+        },
+      };
+    }
+    if (req.method === 'POST' && req.url === '/api/tickets') {
+      const parsed = JSON.parse(req.body) as { subject: string; priority?: string; customer: { email: string } };
+      const id = String(100 + state.gorgiasTickets.length + 1);
+      state.gorgiasTickets.push({
+        id,
+        subject: parsed.subject,
+        customerEmail: parsed.customer.email,
+        status: 'open',
+        priority: parsed.priority ?? 'normal',
+        notes: [],
+      });
+      return { status: 201, body: { id, subject: parsed.subject, status: 'open' } };
+    }
+    const noteMatch = /^\/api\/tickets\/([^/]+)\/messages$/.exec(req.url);
+    if (req.method === 'POST' && noteMatch) {
+      const ticket = state.gorgiasTickets.find(t => t.id === noteMatch[1]);
+      const parsed = JSON.parse(req.body) as { body_text: string };
+      if (ticket) ticket.notes.push(parsed.body_text);
+      return { status: 201, body: { id: `note_${ticket?.notes.length ?? 1}` } };
+    }
+    return { status: 404, body: { error: 'not_found' } };
+  });
+
+  const shipstation = await startUpstreamServer(req => {
+    assert.ok(String(req.headers.authorization).startsWith('Basic '));
+    if (outage.shipstation) return { status: 503, body: { Message: 'ShipStation unavailable' } };
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && parsedUrl.pathname === '/orders') {
+      return {
+        body: {
+          orders: state.shipstationOrders.map(o => ({
+            orderId: o.orderId,
+            orderNumber: o.orderNumber,
+            age_hours: o.age_hours,
+            warehouse: o.warehouse,
+          })),
+          page: 1,
+          pages: 1,
+        },
+      };
+    }
+    if (req.method === 'GET' && parsedUrl.pathname === '/shipments') {
+      const shipmentId = parsedUrl.searchParams.get('shipmentId');
+      const found = state.shipstationOrders.find(o => String(o.orderId) === shipmentId);
+      if (!found) return { status: 404, body: { shipments: [] } };
+      return {
+        body: {
+          shipments: [{
+            shipmentId: found.orderId,
+            orderNumber: found.orderNumber,
+            carrierCode: found.carrier,
+            status: found.status,
+          }],
+        },
+      };
+    }
+    return { status: 404, body: { Message: 'not_found' } };
+  });
+
+  const recharge = await startUpstreamServer(req => {
+    assert.equal(req.headers['x-recharge-access-token'], 'rc_live_e2e_token');
+    assert.equal(req.headers['x-recharge-version'], '2021-11');
+    if (outage.recharge) return { status: 503, body: { error: 'Recharge unavailable' } };
+    const subMatch = /^\/subscriptions\/([^/]+)$/.exec(req.url);
+    if (req.method === 'GET' && subMatch) {
+      const sub = state.rechargeSubscriptions.get(subMatch[1]!);
+      if (!sub) return { status: 404, body: { error: 'Not found' } };
+      return {
+        body: {
+          subscription: {
+            id: sub.id,
+            status: sub.status,
+            next_charge_scheduled_at: sub.nextChargeAt,
+          },
+        },
+      };
+    }
+    const skipMatch = /^\/charges\/([^/]+)\/skip$/.exec(req.url);
+    if (req.method === 'POST' && skipMatch) {
+      const chargeId = skipMatch[1]!;
+      state.rechargeSkippedCharges.add(chargeId);
+      return { body: { charge: { id: chargeId, status: 'SKIPPED' } } };
+    }
+    return { status: 404, body: { error: 'Not found' } };
+  });
+
+  const stripe = await startUpstreamServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer sk_live_e2e_stripe');
+    if (outage.stripe) return { status: 503, body: { error: { message: 'Stripe unavailable' } } };
+    if (req.method === 'GET' && req.url.startsWith('/v1/disputes')) {
+      return {
+        body: {
+          data: state.stripeDisputes.map(d => ({
+            id: d.id,
+            charge: d.charge,
+            amount: d.amount,
+            reason: d.reason,
+            status: d.status,
+          })),
+          has_more: false,
+        },
+      };
+    }
+    const piMatch = /^\/v1\/payment_intents\/([^/]+)$/.exec(req.url);
+    if (req.method === 'GET' && piMatch) {
+      const dispute = state.stripeDisputes.find(d => d.paymentIntentId === piMatch[1]);
+      return {
+        body: {
+          id: piMatch[1],
+          amount: dispute?.amount ?? 25000,
+          currency: 'usd',
+          status: 'succeeded',
+        },
+      };
+    }
+    if (req.method === 'POST' && req.url === '/v1/refunds') {
+      const idemKey = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '';
+      if (idemKey && state.stripeRefundsByIdemKey.has(idemKey)) {
+        const existing = state.stripeRefundsByIdemKey.get(idemKey)!;
+        return { body: { id: existing.id, amount: existing.amount, status: existing.status } };
+      }
+      const form = new URLSearchParams(req.body);
+      const paymentIntent = form.get('payment_intent') ?? '';
+      const amount = Number(form.get('amount') ?? '0');
+      state.stripeRefundCount += 1;
+      const refund = { id: `re_live_${state.stripeRefundCount}`, paymentIntent, amount, status: 'succeeded' };
+      if (idemKey) state.stripeRefundsByIdemKey.set(idemKey, refund);
+      return { body: { id: refund.id, amount: refund.amount, status: refund.status } };
+    }
+    return { status: 404, body: { error: { message: 'Not found' } } };
+  });
+
+  const loopReturns = await startUpstreamServer(req => {
+    assert.equal(req.headers['x-authorization'], 'loop_live_e2e_key');
+    if (outage.loop_returns) return { status: 503, body: { error: 'Loop Returns unavailable' } };
+    const parsedUrl = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && parsedUrl.pathname === '/api/v1/warehouse/return/details') {
+      const returnId = parsedUrl.searchParams.get('return_id') ?? '';
+      const ret = state.loopReturns.get(returnId);
+      if (!ret) return { status: 404, body: { error: 'Return not found' } };
+      return {
+        body: {
+          return: {
+            id: ret.id,
+            order_id: ret.orderId,
+            refund_cents: ret.refundCents,
+            state: ret.state,
+          },
+        },
+      };
+    }
+    const processMatch = /^\/api\/v1\/warehouse\/return\/([^/]+)\/process$/.exec(parsedUrl.pathname);
+    if (req.method === 'POST' && processMatch) {
+      const ret = state.loopReturns.get(processMatch[1]!);
+      if (!ret) return { status: 404, body: { error: 'Return not found' } };
+      const parsed = JSON.parse(req.body || '{}') as { note?: string };
+      ret.state = 'approved';
+      if (parsed.note) ret.notes.push(parsed.note);
+      return { body: { id: ret.id, approved: true } };
+    }
+    return { status: 404, body: { error: 'Not found' } };
+  });
+
+  const liveCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: BEARER_TOKEN,
+    // Deliberately set inherited quickstart demo flag alongside live credentials:
+    // strict live mode MUST win and NEVER fall back to demo fixtures.
+    COMMERCE_MCP_DEMO_MODE: '1',
+    SHOPIFY_SHOP_DOMAIN: 'merchant-e2e.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_e2e_token',
+    SHOPIFY_API_BASE_URL: shopify.url,
+    SLACK_BOT_TOKEN: 'xoxb-live-e2e-slack-token',
+    SLACK_API_BASE_URL: slack.url,
+    KLAVIYO_API_KEY: 'pk_live_e2e_klaviyo',
+    KLAVIYO_API_BASE_URL: klaviyo.url,
+    GORGIAS_DOMAIN: 'merchant-e2e',
+    GORGIAS_EMAIL: 'ops@merchant.test',
+    GORGIAS_API_KEY: 'gorgias_live_e2e_key',
+    GORGIAS_API_BASE_URL: gorgias.url,
+    SHIPSTATION_API_KEY: 'ss_live_e2e_key',
+    SHIPSTATION_API_SECRET: 'ss_live_e2e_secret',
+    SHIPSTATION_API_BASE_URL: shipstation.url,
+    RECHARGE_API_TOKEN: 'rc_live_e2e_token',
+    RECHARGE_API_BASE_URL: recharge.url,
+    STRIPE_SECRET_KEY: 'sk_live_e2e_stripe',
+    STRIPE_API_BASE_URL: stripe.url,
+    LOOP_RETURNS_API_KEY: 'loop_live_e2e_key',
+    LOOP_RETURNS_API_BASE_URL: `${loopReturns.url}/api/v1`,
+  });
+  assert.equal(liveCfg.mode, 'live');
+  assert.equal(liveCfg.demoMode, false);
+
+  const unconfiguredCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: BEARER_TOKEN,
+    COMMERCE_MCP_MODE: 'live',
+  });
+  assert.equal(unconfiguredCfg.mode, 'live');
+
+  const mcp = await startCommerceMcpServer(liveCfg);
+  const mcpUnconfigured = await startCommerceMcpServer(unconfiguredCfg);
+
+  return {
+    mcp,
+    mcpUnconfigured,
+    shopify,
+    slack,
+    klaviyo,
+    gorgias,
+    shipstation,
+    recharge,
+    stripe,
+    loopReturns,
+    outage,
+    state,
+    async close() {
+      await Promise.all([
+        mcp.close(),
+        mcpUnconfigured.close(),
+        shopify.close(),
+        slack.close(),
+        klaviyo.close(),
+        gorgias.close(),
+        shipstation.close(),
+        recharge.close(),
+        stripe.close(),
+        loopReturns.close(),
+      ]);
+    },
+  };
+}
+
+test('Workflow 1: Tag paid orders by spend tier (Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runSpendTierWorkflow(baseUrl: string, orderId: string) {
+    const orderRes = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (orderRes.isError) return { ok: false as const, error: orderRes.error! };
+    const totalCents = Number(orderRes.output!.total_cents);
+    if (totalCents < 20_000) return { ok: true as const, tagged: false };
+    const tierTag = totalCents >= 50_000 ? 'spend-platinum' : 'spend-gold';
+    const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', { order_id: orderId, tag: tierTag });
+    if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+    return { ok: true as const, tagged: true, tag: tierTag };
+  }
+
+  // Positive branch: $650.00 paid order gets spend-platinum tag
+  const pos = await runSpendTierWorkflow(h.mcp.url, '5001');
+  assert.deepEqual(pos, { ok: true, tagged: true, tag: 'spend-platinum' });
+  assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'TagsAdd').length, 1);
+
+  // Negative branch: $85.00 order below tier threshold skips mutations cleanly
+  const tagsBeforeNeg = h.shopify.requests.filter(r => r.operation === 'TagsAdd').length;
+  const neg = await runSpendTierWorkflow(h.mcp.url, '5002');
+  assert.deepEqual(neg, { ok: true, tagged: false });
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'TagsAdd').length, tagsBeforeNeg);
+  assert.deepEqual(h.state.orders.get('5002')!.tags, []);
+
+  // Duplicate delivery / idempotency: re-running same order keeps single spend-platinum tag
+  const dup = await runSpendTierWorkflow(h.mcp.url, '5001');
+  assert.deepEqual(dup, { ok: true, tagged: true, tag: 'spend-platinum' });
+  assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
+
+  // Unavailable provider: (a) missing credentials fails closed with PROVIDER_UNCONFIGURED
+  const uncfg = await runSpendTierWorkflow(h.mcpUnconfigured.url, '5001');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'shopify');
+  assert.equal(uncfg.error.status, 503);
+
+  // Unavailable provider: (b) upstream 503 fails closed with UPSTREAM_HTTP_ERROR
+  h.state.orders.get('5001')!.tags = [];
+  h.outage.shopify = true;
+  const down = await runSpendTierWorkflow(h.mcp.url, '5001');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.status, 503);
+  assert.deepEqual(h.state.orders.get('5001')!.tags, []);
+
+  // Safe recovery: upstream returns 200 and retry succeeds cleanly
+  h.outage.shopify = false;
+  const recovered = await runSpendTierWorkflow(h.mcp.url, '5001');
+  assert.deepEqual(recovered, { ok: true, tagged: true, tag: 'spend-platinum' });
+  assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
+});
+
+test('Workflow 2: Alert on orders unfulfilled after 48 hours (Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runUnfulfilled48hWorkflow(baseUrl: string, orderId: string) {
+    const batch = await callMcpTool(baseUrl, 'shopify_get_order_data', {
+      query: 'fulfillment_status:unshipped status:open',
+      max_items: 25,
+    });
+    if (batch.isError) return { ok: false as const, error: batch.error! };
+    const fresh = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (fresh.isError) return { ok: false as const, error: fresh.error! };
+    if (fresh.output!.fulfillment_status !== 'unfulfilled') {
+      return { ok: true as const, alerted: false };
+    }
+    const slackRes = await callMcpTool(
+      baseUrl,
+      'slack_post_message',
+      {
+        channel: '#ops-fulfillment',
+        text: `Order ${fresh.output!.order_number} (${fresh.output!.order_id}) remains unfulfilled after 48h.`,
+      },
+      { idempotencyKey: `unfulfilled-48h:${orderId}` },
+    );
+    if (slackRes.isError) return { ok: false as const, error: slackRes.error! };
+    return { ok: true as const, alerted: true, ts: String(slackRes.output!.ts) };
+  }
+
+  // Positive branch: order 5001 is unfulfilled -> posts real Slack alert
+  const pos = await runUnfulfilled48hWorkflow(h.mcp.url, '5001');
+  assert.equal(pos.ok, true);
+  assert.equal(pos.alerted, true);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.equal(h.state.slackMessages[0]!.channel, '#ops-fulfillment');
+  assert.match(h.state.slackMessages[0]!.text, /#5001 \(5001\)/);
+
+  // Negative branch: order 5002 is already fulfilled -> zero Slack posts
+  const neg = await runUnfulfilled48hWorkflow(h.mcp.url, '5002');
+  assert.deepEqual(neg, { ok: true, alerted: false });
+  assert.equal(h.state.slackMessages.length, 1);
+
+  // Duplicate delivery / idempotency: retrying same 48h alert reuses Slack dedupe cache (no duplicate upstream POST)
+  const dup = await runUnfulfilled48hWorkflow(h.mcp.url, '5001');
+  assert.equal(dup.ok, true);
+  assert.equal(dup.ts, pos.ts);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.equal(h.slack.requests.length, 1);
+
+  // Unavailable provider: (a) missing Slack token in live mode fails closed
+  const noSlackCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: BEARER_TOKEN,
+    COMMERCE_MCP_DEMO_MODE: '1',
+    SHOPIFY_SHOP_DOMAIN: 'merchant-e2e.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_e2e_token',
+    SHOPIFY_API_BASE_URL: h.shopify.url,
+  });
+  const noSlack = await startCommerceMcpServer(noSlackCfg);
+  t.after(() => noSlack.close());
+  const uncfg = await runUnfulfilled48hWorkflow(noSlack.url, '5001');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'slack');
+  assert.equal(uncfg.error.status, 503);
+
+  // Unavailable provider: (b) upstream Slack 503 fails closed for a fresh unfulfilled order (5003) and does not cache failure
+  h.outage.slack = true;
+  const down = await runUnfulfilled48hWorkflow(h.mcp.url, '5003');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'slack');
+  assert.equal(down.error.status, 503);
+  assert.equal(h.state.slackMessages.length, 1);
+
+  // Safe recovery: Slack recovers and retry with same idempotency key posts alert cleanly
+  h.outage.slack = false;
+  const recovered = await runUnfulfilled48hWorkflow(h.mcp.url, '5003');
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.alerted, true);
+  assert.equal(h.state.slackMessages.length, 2);
+  assert.match(h.state.slackMessages[1]!.text, /#5003 \(5003\)/);
+});
+
+test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approval + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+  const executedWarrants = new Set<string>();
+
+  async function runHighValueHoldWorkflow(
+    baseUrl: string,
+    orderId: string,
+    approval: { readonly approved: boolean; readonly actionId: string },
+  ) {
+    const orderRes = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (orderRes.isError) return { ok: false as const, error: orderRes.error! };
+    const totalCents = Number(orderRes.output!.total_cents);
+    const fos = orderRes.output!.fulfillment_orders as Array<{ id: string; status: string }>;
+    if (totalCents < 50_000 || fos.length === 0) {
+      return { ok: true as const, held: false, reason: 'below_threshold' as const };
+    }
+    const foId = fos[0]!.id;
+    const slackRes = await callMcpTool(
+      baseUrl,
+      'slack_post_message',
+      {
+        channel: '#fraud-review',
+        text: `High-value order ${orderRes.output!.order_number} ($${orderRes.output!.total_price}) awaiting hold approval for FO ${foId}.`,
+      },
+      { idempotencyKey: `hold-review:${orderId}` },
+    );
+    if (slackRes.isError) return { ok: false as const, error: slackRes.error! };
+    if (!approval.approved) {
+      return { ok: true as const, held: false, reason: 'approval_rejected' as const };
+    }
+    if (!executedWarrants.has(approval.actionId)) {
+      const holdRes = await callMcpTool(baseUrl, 'shopify_hold_fulfillment_order', {
+        fulfillment_order_id: foId,
+        reason: 'HIGH_RISK_OF_FRAUD',
+        reason_notes: `Approved hold warrant ${approval.actionId}`,
+      });
+      if (holdRes.isError) return { ok: false as const, error: holdRes.error! };
+      executedWarrants.add(approval.actionId);
+    }
+    const noteRes = await callMcpTool(baseUrl, 'shopify_update_order_note', {
+      order_id: orderId,
+      note: `Fulfillment held under warrant ${approval.actionId}`,
+    });
+    if (noteRes.isError) return { ok: false as const, error: noteRes.error! };
+    return { ok: true as const, held: true, fulfillmentOrderId: foId };
+  }
+
+  // Positive branch: $785 order approved -> Slack review + FulfillmentOrderHold + OrderUpdate note
+  const pos = await runHighValueHoldWorkflow(h.mcp.url, '5003', { approved: true, actionId: 'act_hold_5003' });
+  assert.deepEqual(pos, { ok: true, held: true, fulfillmentOrderId: '95003' });
+  assert.equal(h.state.orders.get('5003')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+  assert.equal(h.state.orders.get('5003')!.note, 'Fulfillment held under warrant act_hold_5003');
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'FulfillmentOrderHold').length, 1);
+
+  // Negative branch: (a) $85 order skips Slack and hold; (b) rejected approval skips hold
+  const negLow = await runHighValueHoldWorkflow(h.mcp.url, '5002', { approved: true, actionId: 'act_low_5002' });
+  assert.deepEqual(negLow, { ok: true, held: false, reason: 'below_threshold' });
+  const negRejected = await runHighValueHoldWorkflow(h.mcp.url, '5001', { approved: false, actionId: 'act_rej_5001' });
+  assert.deepEqual(negRejected, { ok: true, held: false, reason: 'approval_rejected' });
+  assert.equal(h.state.orders.get('5001')!.fulfillmentOrders[0]!.status, 'OPEN');
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'FulfillmentOrderHold').length, 1);
+
+  // Duplicate delivery / idempotency: retrying approved hold 5003 does not duplicate Slack or FulfillmentOrderHold
+  const slackCountBeforeDup = h.slack.requests.length;
+  const dup = await runHighValueHoldWorkflow(h.mcp.url, '5003', { approved: true, actionId: 'act_hold_5003' });
+  assert.deepEqual(dup, { ok: true, held: true, fulfillmentOrderId: '95003' });
+  assert.equal(h.slack.requests.length, slackCountBeforeDup);
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'FulfillmentOrderHold').length, 1);
+
+  // Unavailable provider: (a) unconfigured Shopify fails closed; (b) Shopify 503 fails closed cleanly
+  const uncfg = await runHighValueHoldWorkflow(h.mcpUnconfigured.url, '5001', { approved: true, actionId: 'act_uncfg' });
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+
+  h.outage.shopify = true;
+  const down = await runHighValueHoldWorkflow(h.mcp.url, '5001', { approved: true, actionId: 'act_hold_5001' });
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.status, 503);
+  assert.equal(executedWarrants.has('act_hold_5001'), false);
+
+  // Safe recovery: Shopify recovers and hold completes cleanly
+  h.outage.shopify = false;
+  const recovered = await runHighValueHoldWorkflow(h.mcp.url, '5001', { approved: true, actionId: 'act_hold_5001' });
+  assert.deepEqual(recovered, { ok: true, held: true, fulfillmentOrderId: '95001' });
+  assert.equal(h.state.orders.get('5001')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+});
+
+test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runVipUpgradeWorkflow(baseUrl: string, customerId: string, orderId: string) {
+    const custRes = await callMcpTool(baseUrl, 'shopify_get_customer', { customer_id: customerId });
+    if (custRes.isError) return { ok: false as const, error: custRes.error! };
+    if (Number(custRes.output!.orders_count) < 3) {
+      return { ok: true as const, upgraded: false };
+    }
+    const tagRes = await callMcpTool(baseUrl, 'shopify_add_customer_tags', {
+      customer_id: customerId,
+      tags: ['vip', 'repeat-buyer'],
+    });
+    if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+
+    const profRes = await callMcpTool(baseUrl, 'klaviyo_get_profile', {
+      profile_id: String(custRes.output!.email),
+    });
+    if (profRes.isError) return { ok: false as const, error: profRes.error! };
+
+    const listRes = await callMcpTool(baseUrl, 'klaviyo_add_profile_to_list', {
+      list_id: 'list_vip_tier',
+      profile_id: String(profRes.output!.profile_id),
+    });
+    if (listRes.isError) return { ok: false as const, error: listRes.error! };
+
+    const evtRes = await callMcpTool(baseUrl, 'klaviyo_track_event', {
+      profile_id: String(profRes.output!.profile_id),
+      metric_name: 'VIP Tier Upgraded',
+      event_id: `vip-upgrade:${customerId}:${orderId}`,
+    });
+    if (evtRes.isError) return { ok: false as const, error: evtRes.error! };
+    return { ok: true as const, upgraded: true, profileId: String(profRes.output!.profile_id) };
+  }
+
+  // Positive branch: repeat buyer (5 orders) tagged VIP + added to Klaviyo list + tracked event
+  const pos = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5001');
+  assert.deepEqual(pos, { ok: true, upgraded: true, profileId: 'klav_prof_8001' });
+  assert.deepEqual(h.state.customers.get('8001')!.tags, ['repeat', 'vip', 'repeat-buyer']);
+  assert.equal(h.state.klaviyoLists.get('list_vip_tier')!.has('klav_prof_8001'), true);
+  assert.equal(h.state.klaviyoEvents.size, 1);
+  assert.equal(h.state.klaviyoEvents.get('vip-upgrade:8001:5001')!.metric, 'VIP Tier Upgraded');
+
+  // Negative branch: first-time buyer (1 order) skips all mutations
+  const klavBeforeNeg = h.klaviyo.requests.length;
+  const neg = await runVipUpgradeWorkflow(h.mcp.url, '8002', '5002');
+  assert.deepEqual(neg, { ok: true, upgraded: false });
+  assert.equal(h.klaviyo.requests.length, klavBeforeNeg);
+  assert.deepEqual(h.state.customers.get('8002')!.tags, []);
+
+  // Duplicate delivery / idempotency: retrying same order deduplicates tags, list membership, and Klaviyo event unique_id
+  const dup = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5001');
+  assert.deepEqual(dup, { ok: true, upgraded: true, profileId: 'klav_prof_8001' });
+  assert.deepEqual(h.state.customers.get('8001')!.tags, ['repeat', 'vip', 'repeat-buyer']);
+  assert.equal(h.state.klaviyoLists.get('list_vip_tier')!.size, 1);
+  assert.equal(h.state.klaviyoEvents.size, 1);
+
+  // Unavailable provider: (a) missing Klaviyo key fails closed; (b) upstream Klaviyo 503 fails closed
+  const noKlaviyo = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: BEARER_TOKEN,
+    SHOPIFY_SHOP_DOMAIN: 'merchant-e2e.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_e2e_token',
+    SHOPIFY_API_BASE_URL: h.shopify.url,
+  }));
+  t.after(() => noKlaviyo.close());
+  const uncfg = await runVipUpgradeWorkflow(noKlaviyo.url, '8001', '5003');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'klaviyo');
+
+  h.outage.klaviyo = true;
+  const down = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5003');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'klaviyo');
+  assert.equal(down.error.status, 503);
+  assert.equal(h.state.klaviyoEvents.has('vip-upgrade:8001:5003'), false);
+
+  // Safe recovery: Klaviyo returns 200/202 and retry records new event cleanly
+  h.outage.klaviyo = false;
+  const recovered = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5003');
+  assert.deepEqual(recovered, { ok: true, upgraded: true, profileId: 'klav_prof_8001' });
+  assert.equal(h.state.klaviyoEvents.has('vip-upgrade:8001:5003'), true);
+});
+
+test('Workflow 5: Escalate cancelled orders (Shopify + Gorgias) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runCancelledOrderWorkflow(baseUrl: string, orderId: string, cancelReason: string) {
+    const orderRes = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (orderRes.isError) return { ok: false as const, error: orderRes.error! };
+    const totalCents = Number(orderRes.output!.total_cents);
+    if (totalCents < 10_000 && cancelReason !== 'inventory') {
+      return { ok: true as const, escalated: false };
+    }
+    const subject = `Cancelled Shopify order ${orderRes.output!.order_number}`;
+    const openRes = await callMcpTool(baseUrl, 'gorgias_list_open_tickets', { limit: 50 });
+    if (openRes.isError) return { ok: false as const, error: openRes.error! };
+    const existing = (openRes.output!.tickets as Array<{ ticket_id: string; subject: string }>)
+      .find(tk => tk.subject === subject);
+
+    let ticketId = existing?.ticket_id;
+    if (!ticketId) {
+      const createRes = await callMcpTool(baseUrl, 'gorgias_create_ticket', {
+        customer_email: String(orderRes.output!.email),
+        subject,
+        body: `Order ${orderRes.output!.order_id} ($${orderRes.output!.total_price}) cancelled (${cancelReason}).`,
+        channel: 'api',
+        priority: 'high',
+      });
+      if (createRes.isError) return { ok: false as const, error: createRes.error! };
+      ticketId = String(createRes.output!.ticket_id);
+
+      const noteRes = await callMcpTool(baseUrl, 'gorgias_add_internal_note', {
+        ticket_id: ticketId,
+        body: `Automated escalation for Shopify order ${orderRes.output!.order_number} (reason: ${cancelReason}).`,
+      });
+      if (noteRes.isError) return { ok: false as const, error: noteRes.error! };
+    }
+
+    const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
+      order_id: orderId,
+      tag: 'cancel-escalated',
+    });
+    if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+    return { ok: true as const, escalated: true, ticketId };
+  }
+
+  // Positive branch: cancelled $245 order opens Gorgias ticket + internal note + tags Shopify order
+  const pos = await runCancelledOrderWorkflow(h.mcp.url, '5005', 'inventory');
+  assert.equal(pos.ok, true);
+  assert.equal(pos.escalated, true);
+  assert.equal(h.state.gorgiasTickets.length, 1);
+  assert.equal(h.state.gorgiasTickets[0]!.customerEmail, 'cancelled@merchant.test');
+  assert.equal(h.state.gorgiasTickets[0]!.notes.length, 1);
+  assert.deepEqual(h.state.orders.get('5005')!.tags, ['cancel-escalated']);
+
+  // Negative branch: low-value $15 customer-requested cancellation skips Gorgias & tagging
+  const neg = await runCancelledOrderWorkflow(h.mcp.url, '5006', 'customer');
+  assert.deepEqual(neg, { ok: true, escalated: false });
+  assert.equal(h.state.gorgiasTickets.length, 1);
+  assert.deepEqual(h.state.orders.get('5006')!.tags, []);
+
+  // Duplicate delivery / idempotency: retry sees existing open Gorgias ticket and does NOT create duplicate
+  const dup = await runCancelledOrderWorkflow(h.mcp.url, '5005', 'inventory');
+  assert.equal(dup.ok, true);
+  assert.equal(dup.ticketId, pos.ticketId);
+  assert.equal(h.state.gorgiasTickets.length, 1);
+  assert.deepEqual(h.state.orders.get('5005')!.tags, ['cancel-escalated']);
+
+  // Unavailable provider: (a) missing Gorgias config fails closed; (b) upstream Gorgias 503 fails closed
+  const noGorgias = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: BEARER_TOKEN,
+    SHOPIFY_SHOP_DOMAIN: 'merchant-e2e.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_live_e2e_token',
+    SHOPIFY_API_BASE_URL: h.shopify.url,
+  }));
+  t.after(() => noGorgias.close());
+  const uncfg = await runCancelledOrderWorkflow(noGorgias.url, '5001', 'inventory');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'gorgias');
+
+  h.outage.gorgias = true;
+  const down = await runCancelledOrderWorkflow(h.mcp.url, '5001', 'inventory');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'gorgias');
+  assert.equal(down.error.status, 503);
+  assert.equal(h.state.gorgiasTickets.length, 1);
+
+  // Safe recovery: Gorgias recovers and retry creates ticket for 5001 cleanly
+  h.outage.gorgias = false;
+  const recovered = await runCancelledOrderWorkflow(h.mcp.url, '5001', 'inventory');
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.escalated, true);
+  assert.equal(h.state.gorgiasTickets.length, 2);
+});
+
+test('Workflow 6: Alert on low warehouse inventory (Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runLowInventoryWorkflow(baseUrl: string, sku: string, lowThreshold = 5) {
+    const invRes = await callMcpTool(baseUrl, 'shopify_get_inventory_data', { query: `sku:${sku}`, max_items: 10 });
+    if (invRes.isError) return { ok: false as const, error: invRes.error! };
+    const items = invRes.output!.inventory_items as Array<{ inventory_item_id: string; sku: string | null; total_available: number }>;
+    const match = items.find(i => i.sku === sku);
+    if (!match || match.total_available > lowThreshold) {
+      return { ok: true as const, alerted: false, hidden: false };
+    }
+
+    let hidden = false;
+    if (match.total_available <= 0) {
+      const prodRes = await callMcpTool(baseUrl, 'shopify_get_product_data', { query: `sku:${sku}`, max_items: 5 });
+      if (prodRes.isError) return { ok: false as const, error: prodRes.error! };
+      const prod = (prodRes.output!.products as Array<{ product_id: string }>)[0];
+      if (prod) {
+        const hideRes = await callMcpTool(baseUrl, 'shopify_hide_product', {
+          product_id: prod.product_id,
+          publication_id: 'gid://shopify/Publication/1',
+        });
+        if (hideRes.isError) return { ok: false as const, error: hideRes.error! };
+        hidden = true;
+      }
+    }
+
+    const slackRes = await callMcpTool(
+      baseUrl,
+      'slack_post_message',
+      {
+        channel: '#warehouse-alerts',
+        text: `Low inventory alert: SKU ${sku} available=${match.total_available} (hidden=${hidden}).`,
+      },
+      { idempotencyKey: `low-inv:${sku}:${match.total_available}` },
+    );
+    if (slackRes.isError) return { ok: false as const, error: slackRes.error! };
+    return { ok: true as const, alerted: true, hidden };
+  }
+
+  // Positive branch: ESPRESSO-PRO at 0 stock -> unpublishes product + posts Slack alert
+  const pos = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
+  assert.deepEqual(pos, { ok: true, alerted: true, hidden: true });
+  assert.equal(h.state.products.get('6001')!.publishedPublications.size, 0);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.match(h.state.slackMessages[0]!.text, /ESPRESSO-PRO available=0 \(hidden=true\)/);
+
+  // Negative branch: MUG-STD at 42 stock -> zero hides, zero Slack alerts
+  const neg = await runLowInventoryWorkflow(h.mcp.url, 'MUG-STD');
+  assert.deepEqual(neg, { ok: true, alerted: false, hidden: false });
+  assert.equal(h.state.products.get('6002')!.publishedPublications.size, 1);
+  assert.equal(h.state.slackMessages.length, 1);
+
+  // Duplicate delivery / idempotency: retry keeps product hidden and deduplicates Slack alert
+  const dup = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
+  assert.deepEqual(dup, { ok: true, alerted: true, hidden: true });
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.equal(h.slack.requests.length, 1);
+
+  // Unavailable provider: (a) unconfigured fails closed; (b) Shopify 503 fails closed cleanly
+  const uncfg = await runLowInventoryWorkflow(h.mcpUnconfigured.url, 'ESPRESSO-PRO');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+
+  h.outage.shopify = true;
+  const down = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.status, 503);
+
+  // Safe recovery: Shopify recovers -> workflow completes cleanly
+  h.outage.shopify = false;
+  h.state.inventory.get('ESPRESSO-PRO')!.levels[0]!.available = 2;
+  const recovered = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
+  assert.deepEqual(recovered, { ok: true, alerted: true, hidden: false });
+  assert.equal(h.state.slackMessages.length, 2);
+});
+
+test('Workflow 7: Detect delayed shipments (ShipStation + Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runDelayedShipmentsWorkflow(baseUrl: string, slaHours = 24) {
+    const listRes = await callMcpTool(baseUrl, 'shipstation_list_awaiting_shipments', { limit: 50 });
+    if (listRes.isError) return { ok: false as const, error: listRes.error! };
+    const shipments = listRes.output!.shipments as Array<{ shipment_id: string; order_number: string; age_hours: number; warehouse?: string }>;
+    const delayed = shipments.filter(s => s.age_hours >= slaHours);
+    const updatedOrders: string[] = [];
+
+    for (const shipment of delayed) {
+      const detailRes = await callMcpTool(baseUrl, 'shipstation_get_shipment', { shipment_id: shipment.shipment_id });
+      if (detailRes.isError) return { ok: false as const, error: detailRes.error! };
+
+      const orderData = await callMcpTool(baseUrl, 'shopify_get_order_data', {
+        query: `name:${shipment.order_number}`,
+        max_items: 5,
+      });
+      if (orderData.isError) return { ok: false as const, error: orderData.error! };
+      const order = (orderData.output!.orders as Array<{ order_id: string }>)[0];
+      if (!order) continue;
+
+      const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
+        order_id: order.order_id,
+        tag: 'shipment-delayed',
+      });
+      if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+
+      const noteRes = await callMcpTool(baseUrl, 'shopify_update_order_note', {
+        order_id: order.order_id,
+        note: `ShipStation ${shipment.shipment_id} delayed ${shipment.age_hours}h at ${shipment.warehouse ?? 'default'}`,
+      });
+      if (noteRes.isError) return { ok: false as const, error: noteRes.error! };
+      updatedOrders.push(order.order_id);
+    }
+    return { ok: true as const, updatedOrders };
+  }
+
+  // Positive branch: shipment 7001 (38h) tags and notes Shopify order 7001; shipment 7002 (4h) ignored
+  const pos = await runDelayedShipmentsWorkflow(h.mcp.url, 24);
+  assert.deepEqual(pos, { ok: true, updatedOrders: ['7001'] });
+  assert.deepEqual(h.state.orders.get('7001')!.tags, ['shipment-delayed']);
+  assert.equal(h.state.orders.get('7001')!.note, 'ShipStation 7001 delayed 38h at PDX-01');
+
+  // Negative branch: higher SLA threshold (48h) skips all mutations cleanly
+  const tagsBeforeNeg = h.shopify.requests.filter(r => r.operation === 'TagsAdd').length;
+  const neg = await runDelayedShipmentsWorkflow(h.mcp.url, 48);
+  assert.deepEqual(neg, { ok: true, updatedOrders: [] });
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'TagsAdd').length, tagsBeforeNeg);
+
+  // Duplicate delivery / idempotency: polling again keeps single tag and deterministic note
+  const dup = await runDelayedShipmentsWorkflow(h.mcp.url, 24);
+  assert.deepEqual(dup, { ok: true, updatedOrders: ['7001'] });
+  assert.deepEqual(h.state.orders.get('7001')!.tags, ['shipment-delayed']);
+  assert.equal(h.state.orders.get('7001')!.note, 'ShipStation 7001 delayed 38h at PDX-01');
+
+  // Unavailable provider: (a) missing ShipStation credentials fails closed; (b) ShipStation 503 fails closed
+  const uncfg = await runDelayedShipmentsWorkflow(h.mcpUnconfigured.url, 24);
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'shipstation');
+
+  h.outage.shipstation = true;
+  const down = await runDelayedShipmentsWorkflow(h.mcp.url, 24);
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'shipstation');
+  assert.equal(down.error.status, 503);
+
+  // Safe recovery: ShipStation recovers and poll succeeds cleanly
+  h.outage.shipstation = false;
+  const recovered = await runDelayedShipmentsWorkflow(h.mcp.url, 24);
+  assert.deepEqual(recovered, { ok: true, updatedOrders: ['7001'] });
+});
+
+test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runDunningRecoveryWorkflow(baseUrl: string, subscriptionId: string, chargeId: string, customerEmail: string) {
+    const subRes = await callMcpTool(baseUrl, 'recharge_get_subscription', { subscription_id: subscriptionId });
+    if (subRes.isError) return { ok: false as const, error: subRes.error! };
+    if (subRes.output!.status !== 'active') {
+      return { ok: true as const, recovered: false };
+    }
+    const skipRes = await callMcpTool(baseUrl, 'recharge_skip_charge', {
+      subscription_id: subscriptionId,
+      charge_id: chargeId,
+    });
+    if (skipRes.isError) return { ok: false as const, error: skipRes.error! };
+
+    const evtRes = await callMcpTool(baseUrl, 'klaviyo_track_event', {
+      profile_id: customerEmail,
+      metric_name: 'Subscription Charge Recovery',
+      event_id: `dunning:${chargeId}`,
+    });
+    if (evtRes.isError) return { ok: false as const, error: evtRes.error! };
+    return { ok: true as const, recovered: true, chargeId: String(skipRes.output!.charge_id) };
+  }
+
+  // Positive branch: active subscription skips failed charge and triggers Klaviyo recovery event
+  const pos = await runDunningRecoveryWorkflow(h.mcp.url, 'rc_sub_801', 'rc_chg_801', 'vip-repeat@merchant.test');
+  assert.deepEqual(pos, { ok: true, recovered: true, chargeId: 'rc_chg_801' });
+  assert.equal(h.state.rechargeSkippedCharges.has('rc_chg_801'), true);
+  assert.equal(h.state.klaviyoEvents.get('dunning:rc_chg_801')!.metric, 'Subscription Charge Recovery');
+
+  // Negative branch: cancelled subscription skips Recharge mutation and Klaviyo event
+  const skipCountBeforeNeg = h.state.rechargeSkippedCharges.size;
+  const neg = await runDunningRecoveryWorkflow(h.mcp.url, 'rc_sub_802', 'rc_chg_802', 'first-time@merchant.test');
+  assert.deepEqual(neg, { ok: true, recovered: false });
+  assert.equal(h.state.rechargeSkippedCharges.size, skipCountBeforeNeg);
+  assert.equal(h.state.klaviyoEvents.has('dunning:rc_chg_802'), false);
+
+  // Duplicate delivery / idempotency: retrying same failed charge is idempotent across Recharge and Klaviyo
+  const dup = await runDunningRecoveryWorkflow(h.mcp.url, 'rc_sub_801', 'rc_chg_801', 'vip-repeat@merchant.test');
+  assert.deepEqual(dup, { ok: true, recovered: true, chargeId: 'rc_chg_801' });
+  assert.equal(h.state.rechargeSkippedCharges.size, 1);
+  assert.equal(h.state.klaviyoEvents.size, 1);
+
+  // Unavailable provider: (a) missing Recharge token fails closed; (b) upstream Recharge 503 fails closed
+  const uncfg = await runDunningRecoveryWorkflow(h.mcpUnconfigured.url, 'rc_sub_801', 'rc_chg_803', 'vip-repeat@merchant.test');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'recharge');
+
+  h.outage.recharge = true;
+  const down = await runDunningRecoveryWorkflow(h.mcp.url, 'rc_sub_801', 'rc_chg_803', 'vip-repeat@merchant.test');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'recharge');
+  assert.equal(down.error.status, 503);
+  assert.equal(h.state.rechargeSkippedCharges.has('rc_chg_803'), false);
+
+  // Safe recovery: Recharge recovers -> retry skips charge and tracks recovery cleanly
+  h.outage.recharge = false;
+  const recovered = await runDunningRecoveryWorkflow(h.mcp.url, 'rc_sub_801', 'rc_chg_803', 'vip-repeat@merchant.test');
+  assert.deepEqual(recovered, { ok: true, recovered: true, chargeId: 'rc_chg_803' });
+  assert.equal(h.state.rechargeSkippedCharges.has('rc_chg_803'), true);
+  assert.equal(h.state.klaviyoEvents.has('dunning:rc_chg_803'), true);
+});
+
+test('Workflow 9: Escalate refund or dispute exceptions (Stripe + Shopify + Slack) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runDisputeEscalationWorkflow(
+    baseUrl: string,
+    disputeId: string,
+    paymentIntentId: string,
+    orderId: string,
+    minAmountCents = 10_000,
+  ) {
+    const disputesRes = await callMcpTool(baseUrl, 'stripe_list_disputes', { limit: 25 });
+    if (disputesRes.isError) return { ok: false as const, error: disputesRes.error! };
+    const dispute = (disputesRes.output!.disputes as Array<{ dispute_id: string; amount_cents: number; reason: string }>)
+      .find(d => d.dispute_id === disputeId);
+    if (!dispute || dispute.amount_cents < minAmountCents) {
+      return { ok: true as const, escalated: false };
+    }
+
+    const piRes = await callMcpTool(baseUrl, 'stripe_get_payment_intent', { payment_intent_id: paymentIntentId });
+    if (piRes.isError) return { ok: false as const, error: piRes.error! };
+
+    const orderRes = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (orderRes.isError) return { ok: false as const, error: orderRes.error! };
+
+    const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
+      order_id: orderId,
+      tag: 'stripe-dispute-open',
+    });
+    if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+
+    const refundRes = await callMcpTool(
+      baseUrl,
+      'stripe_create_refund',
+      {
+        payment_intent_id: paymentIntentId,
+        amount_cents: Math.min(2500, Number(piRes.output!.amount_cents)),
+        reason: 'requested_by_customer',
+      },
+      { idempotencyKey: `dispute-refund:${disputeId}` },
+    );
+    if (refundRes.isError) return { ok: false as const, error: refundRes.error! };
+
+    const slackRes = await callMcpTool(
+      baseUrl,
+      'slack_post_message',
+      {
+        channel: '#payments-disputes',
+        text: `Escalated dispute ${disputeId} on order ${orderRes.output!.order_number} (refund ${refundRes.output!.refund_id}).`,
+      },
+      { idempotencyKey: `dispute-alert:${disputeId}` },
+    );
+    if (slackRes.isError) return { ok: false as const, error: slackRes.error! };
+
+    return {
+      ok: true as const,
+      escalated: true,
+      refundId: String(refundRes.output!.refund_id),
+    };
+  }
+
+  // Positive branch: $250 dispute tags Shopify order, issues keyed Stripe refund, alerts Slack
+  const pos = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9001', 'pi_9001', '9001');
+  assert.deepEqual(pos, { ok: true, escalated: true, refundId: 're_live_1' });
+  assert.deepEqual(h.state.orders.get('9001')!.tags, ['stripe-dispute-open']);
+  assert.equal(h.state.stripeRefundCount, 1);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.match(h.state.slackMessages[0]!.text, /dp_9001.*#9001.*re_live_1/);
+
+  // Negative branch: $25 dispute below threshold skips refund, Shopify tag, and Slack alert
+  const neg = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9002', 'pi_9002', '5002');
+  assert.deepEqual(neg, { ok: true, escalated: false });
+  assert.equal(h.state.stripeRefundCount, 1);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.deepEqual(h.state.orders.get('5002')!.tags, []);
+
+  // Duplicate delivery / idempotency: retry forwards Stripe Idempotency-Key and reuses Slack dedupe cache (no second refund or alert)
+  const dup = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9001', 'pi_9001', '9001');
+  assert.deepEqual(dup, { ok: true, escalated: true, refundId: 're_live_1' });
+  assert.equal(h.state.stripeRefundCount, 1);
+  assert.equal(h.state.slackMessages.length, 1);
+  assert.equal(h.slack.requests.length, 1);
+
+  // Unavailable provider: (a) missing Stripe key fails closed; (b) Stripe 503 fails closed
+  const uncfg = await runDisputeEscalationWorkflow(h.mcpUnconfigured.url, 'dp_9001', 'pi_9001', '9001');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'stripe');
+
+  h.outage.stripe = true;
+  const down = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9001', 'pi_9001', '9001');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'stripe');
+  assert.equal(down.error.status, 503);
+
+  // Safe recovery: Stripe recovers and retry succeeds cleanly without duplicating refund
+  h.outage.stripe = false;
+  const recovered = await runDisputeEscalationWorkflow(h.mcp.url, 'dp_9001', 'pi_9001', '9001');
+  assert.deepEqual(recovered, { ok: true, escalated: true, refundId: 're_live_1' });
+  assert.equal(h.state.stripeRefundCount, 1);
+});
+
+test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positive, negative, duplicate, unavailable, recovery', async (t) => {
+  const h = await createLiveMerchantHarness();
+  t.after(() => h.close());
+
+  async function runApprovedReturnWorkflow(baseUrl: string, returnId: string) {
+    const retRes = await callMcpTool(baseUrl, 'loop_returns_get_return', { return_id: returnId });
+    if (retRes.isError) return { ok: false as const, error: retRes.error! };
+    const stateVal = String(retRes.output!.state);
+    const orderId = String(retRes.output!.order_id);
+
+    if (stateVal === 'closed') {
+      return { ok: true as const, processed: false };
+    }
+    const orderRes = await callMcpTool(baseUrl, 'shopify_get_order', { order_id: orderId });
+    if (orderRes.isError) return { ok: false as const, error: orderRes.error! };
+
+    if (stateVal === 'flagged') {
+      const approveRes = await callMcpTool(baseUrl, 'loop_returns_approve_return', {
+        return_id: returnId,
+        reason: 'Warehouse inspection verified',
+      });
+      if (approveRes.isError) return { ok: false as const, error: approveRes.error! };
+    }
+
+    const tagRes = await callMcpTool(baseUrl, 'shopify_add_order_tag', {
+      order_id: orderId,
+      tag: 'return-approved',
+    });
+    if (tagRes.isError) return { ok: false as const, error: tagRes.error! };
+
+    const archiveRes = await callMcpTool(baseUrl, 'shopify_archive_order', {
+      order_id: orderId,
+    });
+    if (archiveRes.isError) return { ok: false as const, error: archiveRes.error! };
+
+    return { ok: true as const, processed: true, orderId, archived: archiveRes.output!.archived === true };
+  }
+
+  // Positive branch: flagged return lr_1001 approves in Loop + tags & archives Shopify order 10001
+  const pos = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1001');
+  assert.deepEqual(pos, { ok: true, processed: true, orderId: '10001', archived: true });
+  assert.equal(h.state.loopReturns.get('lr_1001')!.state, 'approved');
+  assert.deepEqual(h.state.orders.get('10001')!.tags, ['return-approved']);
+  assert.ok(h.state.orders.get('10001')!.closedAt);
+  assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, 1);
+
+  // Negative branch: already-closed return lr_1002 skips Loop approval and Shopify mutations
+  const loopPostsBeforeNeg = h.loopReturns.requests.filter(r => r.method === 'POST').length;
+  const neg = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1002');
+  assert.deepEqual(neg, { ok: true, processed: false });
+  assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, loopPostsBeforeNeg);
+  assert.deepEqual(h.state.orders.get('5002')!.tags, []);
+
+  // Duplicate delivery / idempotency: retrying lr_1001 sees state='approved', does NOT re-POST Loop process, keeps Shopify order cleanly archived
+  const dup = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1001');
+  assert.deepEqual(dup, { ok: true, processed: true, orderId: '10001', archived: true });
+  assert.equal(h.loopReturns.requests.filter(r => r.method === 'POST').length, 1);
+  assert.deepEqual(h.state.orders.get('10001')!.tags, ['return-approved']);
+
+  // Unavailable provider: (a) missing Loop Returns key fails closed; (b) upstream Loop Returns 503 fails closed
+  const uncfg = await runApprovedReturnWorkflow(h.mcpUnconfigured.url, 'lr_1001');
+  assert.equal(uncfg.ok, false);
+  assert.equal(uncfg.error.code, 'PROVIDER_UNCONFIGURED');
+  assert.equal(uncfg.error.provider, 'loop_returns');
+
+  h.state.loopReturns.set('lr_1003', { id: 'lr_1003', orderId: '5001', refundCents: 19900, state: 'flagged', notes: [] });
+  h.outage.loop_returns = true;
+  const down = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1003');
+  assert.equal(down.ok, false);
+  assert.equal(down.error.code, 'UPSTREAM_HTTP_ERROR');
+  assert.equal(down.error.provider, 'loop_returns');
+  assert.equal(down.error.status, 503);
+  assert.equal(h.state.loopReturns.get('lr_1003')!.state, 'flagged');
+
+  // Safe recovery: Loop Returns recovers and retry completes approval + tag + archive cleanly
+  h.outage.loop_returns = false;
+  const recovered = await runApprovedReturnWorkflow(h.mcp.url, 'lr_1003');
+  assert.deepEqual(recovered, { ok: true, processed: true, orderId: '5001', archived: true });
+  assert.equal(h.state.loopReturns.get('lr_1003')!.state, 'approved');
+  assert.deepEqual(h.state.orders.get('5001')!.tags, ['return-approved']);
+  assert.ok(h.state.orders.get('5001')!.closedAt);
+});

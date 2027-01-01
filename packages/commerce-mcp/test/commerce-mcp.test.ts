@@ -98,7 +98,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(health.mode, 'live');
   assert.equal(health.demoMode, false);
   assert.deepEqual(health.configuredProviders, []);
-  assert.equal(health.toolCount, 52);
+  assert.equal(health.toolCount, 60);
 
   const unauth = await fetch(`${started.url}/api/mcp`, {
     method: 'POST',
@@ -127,9 +127,9 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(listed.status, 200);
   assert.equal(listed.json.result._meta.digestAlgorithm, CONNECT_TOOL_DIGEST_ALGORITHM);
   const tools = listed.json.result.tools as Array<Record<string, unknown>>;
-  assert.equal(tools.length, 52);
+  assert.equal(tools.length, 60);
   const shopifyTools = tools.filter(tool => String(tool.name).startsWith('shopify_'));
-  assert.equal(shopifyTools.length, 18);
+  assert.equal(shopifyTools.length, 26);
 
   for (const tool of tools) {
     const expected = top25ByName.get(String(tool.name));
@@ -173,14 +173,14 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(del.status, 204);
 });
 
-test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify API and satisfy outputSchema', async (t) => {
+test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify API and satisfy outputSchema', async (t) => {
   const shopifyStub = await startStubHttpServer(req => {
     assert.equal(req.method, 'POST');
     assert.equal(req.url, '/admin/api/2026-10/graphql.json');
     assert.equal(req.headers['x-shopify-access-token'], 'shpat_stub_token');
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
     const q = body.query;
-    if (q.includes('query GetOrder')) {
+    if (q.includes('query GetOrder(')) {
       return {
         body: {
           data: {
@@ -304,7 +304,7 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
         },
       };
     }
-    if (q.includes('query GetProduct')) {
+    if (q.includes('query GetProduct(')) {
       return {
         body: {
           data: {
@@ -325,6 +325,227 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
           data: {
             metafieldsSet: {
               metafields: [{ id: 'gid://shopify/Metafield/301', namespace: 'custom', key: 'vip_tier' }],
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetOrderData')) {
+      assert.equal(body.variables.first, 50);
+      assert.equal(body.variables.query, 'fulfillment_status:unshipped status:open');
+      assert.equal(body.variables.sortKey, 'CREATED_AT');
+      assert.equal(body.variables.reverse, true);
+      return {
+        body: {
+          data: {
+            orders: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Order/5001',
+                  name: '#5001',
+                  email: 'buyer@example.com',
+                  tags: ['vip', 'rush'],
+                  createdAt: '2026-01-01T09:00:00Z',
+                  displayFulfillmentStatus: 'UNFULFILLED',
+                  displayFinancialStatus: 'PAID',
+                  currentTotalPriceSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+                },
+              }],
+              pageInfo: { hasNextPage: true, endCursor: 'ord_cursor_2' },
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetOrderTransactions')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: body.variables.id,
+              currencyCode: 'USD',
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/8101',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderCapture')) {
+      const input = body.variables.input as Record<string, unknown>;
+      assert.equal(input.parentTransactionId, 'gid://shopify/OrderTransaction/8101');
+      assert.equal(input.amount, '199.95');
+      assert.equal(input.currency, 'USD');
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: 'gid://shopify/OrderTransaction/8102',
+                status: 'SUCCESS',
+                amountSet: { shopMoney: { amount: '199.95', currencyCode: 'USD' } },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderEditBegin')) {
+      return {
+        body: {
+          data: {
+            orderEditBegin: {
+              calculatedOrder: { id: 'gid://shopify/CalculatedOrder/7201' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderEditAddVariant')) {
+      assert.equal(body.variables.id, 'gid://shopify/CalculatedOrder/7201');
+      assert.equal(body.variables.variantId, 'gid://shopify/ProductVariant/9002');
+      assert.equal(body.variables.quantity, 2);
+      assert.equal(body.variables.allowDuplicates, false);
+      return {
+        body: {
+          data: {
+            orderEditAddVariant: {
+              calculatedLineItem: { id: 'gid://shopify/CalculatedLineItem/7202', quantity: 2 },
+              calculatedOrder: { id: 'gid://shopify/CalculatedOrder/7201' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderEditCommit')) {
+      assert.equal(body.variables.id, 'gid://shopify/CalculatedOrder/7201');
+      return {
+        body: {
+          data: {
+            orderEditCommit: {
+              order: { id: 'gid://shopify/Order/5001' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderClose')) {
+      const input = body.variables.input as Record<string, unknown>;
+      return {
+        body: {
+          data: {
+            orderClose: {
+              order: { id: input.id, closed: true, closedAt: '2026-01-02T15:30:00Z' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetProductData')) {
+      assert.equal(body.variables.first, 10);
+      assert.equal(body.variables.query, 'status:active');
+      return {
+        body: {
+          data: {
+            products: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Product/901',
+                  title: 'Ceramic Mug',
+                  handle: 'ceramic-mug',
+                  status: 'ACTIVE',
+                  totalInventory: 18,
+                  tags: ['drinkware', 'featured'],
+                  vendor: 'Archway Goods',
+                  productType: 'Drinkware',
+                },
+              }],
+              pageInfo: { hasNextPage: false, endCursor: 'prod_cursor_1' },
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('query GetInventoryData')) {
+      assert.equal(body.variables.query, 'sku:SKU-100');
+      return {
+        body: {
+          data: {
+            inventoryItems: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/InventoryItem/4401',
+                  sku: 'SKU-100',
+                  tracked: true,
+                  inventoryLevels: {
+                    edges: [
+                      {
+                        node: {
+                          id: 'gid://shopify/InventoryLevel/1',
+                          location: { id: 'gid://shopify/Location/10', name: 'PDX-01' },
+                          quantities: [{ name: 'available', quantity: 3 }],
+                        },
+                      },
+                      {
+                        node: {
+                          id: 'gid://shopify/InventoryLevel/2',
+                          location: { id: 'gid://shopify/Location/20', name: 'NYC-02' },
+                          quantities: [{ name: 'available', quantity: 2 }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation PublishableUnpublish')) {
+      return {
+        body: {
+          data: {
+            publishableUnpublish: {
+              publishable: { id: body.variables.id, status: 'ACTIVE' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation PublishablePublish')) {
+      return {
+        body: {
+          data: {
+            publishablePublish: {
+              publishable: { id: body.variables.id, status: 'ACTIVE' },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation ProductUpdateStatus')) {
+      const product = body.variables.product as Record<string, unknown>;
+      return {
+        body: {
+          data: {
+            productUpdate: {
+              product: { id: product.id, status: product.status },
               userErrors: [],
             },
           },
@@ -366,6 +587,14 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     ['shopify_remove_product_tags', { product_id: '901', tags: ['clearance'] }],
     ['shopify_set_metafield', { owner_id: 'gid://shopify/Order/5001', namespace: 'custom', key: 'vip_tier', type: 'single_line_text_field', value: 'platinum' }],
     ['shopify_graphql_request', { query: '{ shop { name } }' }],
+    ['shopify_get_order_data', { query: 'fulfillment_status:unshipped status:open', max_items: '50', sort_by: 'CREATED_AT', reverse: true }],
+    ['shopify_capture_payment', { order_id: '5001', amount: '199.95', currency: 'USD' }],
+    ['shopify_add_order_line_item', { order_id: '5001', variant_id: 'gid://shopify/ProductVariant/9002', quantity: '2', allow_duplicates: false }],
+    ['shopify_archive_order', { order_id: '5001' }],
+    ['shopify_get_product_data', { query: 'status:active', max_items: '10' }],
+    ['shopify_get_inventory_data', { query: 'sku:SKU-100' }],
+    ['shopify_hide_product', { product_id: 'gid://shopify/Product/777', publication_id: 'gid://shopify/Publication/1' }],
+    ['shopify_publish_product', { product_id: 'gid://shopify/Product/778', publication_id: 'gid://shopify/Publication/1' }],
   ];
 
   const outputs = new Map<string, Record<string, unknown>>();
@@ -420,7 +649,110 @@ test('all 18 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     status: 'cancelled',
     job_id: 'gid://shopify/Job/1',
   });
-  assert.equal(shopifyStub.requests.length, 18);
+  assert.deepEqual(outputs.get('shopify_get_order_data'), {
+    orders: [{
+      order_id: '5001',
+      order_number: '#5001',
+      total_cents: 19995,
+      total_price: '199.95',
+      currency: 'USD',
+      fulfillment_status: 'unfulfilled',
+      financial_status: 'paid',
+      tags: ['vip', 'rush'],
+      email: 'buyer@example.com',
+      created_at: '2026-01-01T09:00:00Z',
+    }],
+    count: 1,
+    has_next_page: true,
+    end_cursor: 'ord_cursor_2',
+  });
+  assert.deepEqual(outputs.get('shopify_capture_payment'), {
+    order_id: '5001',
+    transaction_id: '8102',
+    status: 'success',
+    amount: '199.95',
+    currency: 'USD',
+  });
+  assert.deepEqual(outputs.get('shopify_add_order_line_item'), {
+    order_id: '5001',
+    calculated_order_id: '7201',
+    variant_id: '9002',
+    quantity: 2,
+    committed: true,
+  });
+  assert.deepEqual(outputs.get('shopify_archive_order'), {
+    order_id: '5001',
+    archived: true,
+    closed_at: '2026-01-02T15:30:00Z',
+  });
+  assert.deepEqual(outputs.get('shopify_get_product_data'), {
+    products: [{
+      product_id: '901',
+      title: 'Ceramic Mug',
+      handle: 'ceramic-mug',
+      status: 'active',
+      total_inventory: 18,
+      tags: ['drinkware', 'featured'],
+      vendor: 'Archway Goods',
+      product_type: 'Drinkware',
+    }],
+    count: 1,
+    has_next_page: false,
+    end_cursor: 'prod_cursor_1',
+  });
+  assert.deepEqual(outputs.get('shopify_get_inventory_data'), {
+    inventory_items: [{
+      inventory_item_id: '4401',
+      sku: 'SKU-100',
+      tracked: true,
+      total_available: 5,
+      inventory_levels: [
+        { location_id: '10', location_name: 'PDX-01', available: 3 },
+        { location_id: '20', location_name: 'NYC-02', available: 2 },
+      ],
+    }],
+    count: 1,
+    has_next_page: false,
+    end_cursor: null,
+  });
+  assert.deepEqual(outputs.get('shopify_hide_product'), {
+    product_id: '777',
+    published: false,
+    status: 'active',
+  });
+  assert.deepEqual(outputs.get('shopify_publish_product'), {
+    product_id: '778',
+    published: true,
+    status: 'active',
+  });
+
+  // Also verify productUpdate DRAFT/ACTIVE fallback when publication_id is omitted
+  const hideDraftRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'hide-draft',
+    method: 'tools/call',
+    params: { name: 'shopify_hide_product', arguments: { product_id: '777' } },
+  });
+  assert.equal(hideDraftRes.json.result.isError, false);
+  assert.deepEqual(hideDraftRes.json.result.structuredContent, {
+    product_id: '777',
+    published: false,
+    status: 'draft',
+  });
+  const pubActiveRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'pub-active',
+    method: 'tools/call',
+    params: { name: 'shopify_publish_product', arguments: { product_id: '778' } },
+  });
+  assert.equal(pubActiveRes.json.result.isError, false);
+  assert.deepEqual(pubActiveRes.json.result.structuredContent, {
+    product_id: '778',
+    published: true,
+    status: 'active',
+  });
+  // 26 tools + 1 extra GetOrderTransactions (capture) + 2 extra OrderEdit steps (add_line_item) + 2 productUpdate fallback calls = 31 requests
+  assert.equal(shopifyStub.requests.length, 31);
 });
 
 test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Resend execute live against stubs', async (t) => {
@@ -727,6 +1059,14 @@ test('pure demo mode (COMMERCE_MCP_DEMO_MODE=1 with no live credentials) returns
     ['shopify_cancel_order', { order_id: '5678904821' }],
     ['shopify_get_customer', { customer_id: '88001234' }],
     ['shopify_get_product', { product_id: '77001001' }],
+    ['shopify_get_order_data', { query: 'status:open', max_items: '10' }],
+    ['shopify_capture_payment', { order_id: '5678904821', amount: '785.00', currency: 'USD' }],
+    ['shopify_add_order_line_item', { order_id: '5678904821', variant_id: 'gid://shopify/ProductVariant/9002', quantity: '1' }],
+    ['shopify_archive_order', { order_id: '5678904821' }],
+    ['shopify_get_product_data', { query: 'status:active', max_items: 10 }],
+    ['shopify_get_inventory_data', { query: 'sku:SKU-100' }],
+    ['shopify_hide_product', { product_id: '77001001', publication_id: 'gid://shopify/Publication/1' }],
+    ['shopify_publish_product', { product_id: '77001001' }],
     ['slack_post_message', { channel: '#ops', text: 'Demo alert' }],
     ['stripe_get_payment_intent', { payment_intent_id: 'pi_demo_1' }],
     ['klaviyo_track_event', { profile_id: 'demo@example.com', metric_name: 'Order', event_id: 'evt_1' }],
@@ -1314,4 +1654,101 @@ test('shopify_set_metafield owner_type and shopify_create_draft_order extended f
       customAttributes: [{ key: 'source', value: 'shopify_flow' }],
     },
   });
+});
+
+test('new Shopify Admin 2026-10 mutations fail closed on userErrors at every step', async (t) => {
+  let failStage: 'capture' | 'edit_begin' | 'edit_add' | 'edit_commit' | 'archive' | 'hide' | 'publish' = 'capture';
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('query GetOrderTransactions')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: body.variables.id,
+              currencyCode: 'USD',
+              transactions: [{ id: 'gid://shopify/OrderTransaction/8101', kind: 'AUTHORIZATION', status: 'SUCCESS', amountSet: { shopMoney: { amount: '50.00', currencyCode: 'USD' } } }],
+            },
+          },
+        },
+      };
+    }
+    if (q.includes('mutation OrderCapture')) {
+      return { body: { data: { orderCapture: { transaction: null, userErrors: [{ field: ['input', 'amount'], message: 'Authorization already captured' }] } } } };
+    }
+    if (q.includes('mutation OrderEditBegin')) {
+      if (failStage === 'edit_begin') {
+        return { body: { data: { orderEditBegin: { calculatedOrder: null, userErrors: [{ field: ['id'], message: 'Order cannot be edited' }] } } } };
+      }
+      return { body: { data: { orderEditBegin: { calculatedOrder: { id: 'gid://shopify/CalculatedOrder/7201' }, userErrors: [] } } } };
+    }
+    if (q.includes('mutation OrderEditAddVariant')) {
+      if (failStage === 'edit_add') {
+        return { body: { data: { orderEditAddVariant: { calculatedLineItem: null, calculatedOrder: null, userErrors: [{ field: ['variantId'], message: 'Variant out of stock' }] } } } };
+      }
+      return { body: { data: { orderEditAddVariant: { calculatedLineItem: { id: 'gid://shopify/CalculatedLineItem/7202', quantity: 1 }, calculatedOrder: { id: 'gid://shopify/CalculatedOrder/7201' }, userErrors: [] } } } };
+    }
+    if (q.includes('mutation OrderEditCommit')) {
+      return { body: { data: { orderEditCommit: { order: null, userErrors: [{ field: ['id'], message: 'Commit conflict' }] } } } };
+    }
+    if (q.includes('mutation OrderClose')) {
+      return { body: { data: { orderClose: { order: null, userErrors: [{ field: ['input', 'id'], message: 'Order not found' }] } } } };
+    }
+    if (q.includes('mutation PublishableUnpublish')) {
+      return { body: { data: { publishableUnpublish: { publishable: null, userErrors: [{ field: ['input'], message: 'Publication missing' }] } } } };
+    }
+    if (q.includes('mutation PublishablePublish')) {
+      return { body: { data: { publishablePublish: { publishable: null, userErrors: [{ field: ['input'], message: 'Publication denied' }] } } } };
+    }
+    return { body: { data: {} } };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'shopify-user-errors-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  });
+  const started = await startCommerceMcpServer(cfg);
+  t.after(() => started.close());
+
+  const expectGqlError = async (name: string, args: Record<string, unknown>, pattern: RegExp) => {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `${name}-${failStage}`,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.result.isError, true, `expected ${name} to fail closed`);
+    const payload = JSON.parse(res.json.result.content[0].text) as { code: string; message: string };
+    assert.equal(payload.code, 'UPSTREAM_GRAPHQL_ERROR');
+    assert.match(payload.message, pattern);
+  };
+
+  failStage = 'capture';
+  await expectGqlError('shopify_capture_payment', { order_id: '5001', amount: '50.00', currency: 'USD' }, /Authorization already captured/);
+
+  failStage = 'edit_begin';
+  await expectGqlError('shopify_add_order_line_item', { order_id: '5001', variant_id: '9002', quantity: 1 }, /Order cannot be edited/);
+
+  failStage = 'edit_add';
+  await expectGqlError('shopify_add_order_line_item', { order_id: '5001', variant_id: '9002', quantity: 1 }, /Variant out of stock/);
+
+  failStage = 'edit_commit';
+  await expectGqlError('shopify_add_order_line_item', { order_id: '5001', variant_id: '9002', quantity: 1 }, /Commit conflict/);
+
+  failStage = 'archive';
+  await expectGqlError('shopify_archive_order', { order_id: '5001' }, /Order not found/);
+
+  failStage = 'hide';
+  await expectGqlError('shopify_hide_product', { product_id: '777', publication_id: '1' }, /Publication missing/);
+
+  failStage = 'publish';
+  await expectGqlError('shopify_publish_product', { product_id: '778', publication_id: '1' }, /Publication denied/);
 });
