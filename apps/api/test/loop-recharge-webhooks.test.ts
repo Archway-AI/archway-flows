@@ -50,6 +50,7 @@ function createWebhookIngressHarness(
     }
   >,
   secrets: ReadonlyMap<string, string>,
+  nowSec: () => number = () => NOW,
 ) {
   const started: StartWorkflowRequest[] = [];
   const dedupe = new Map<string, { state?: string; nonce: string }>();
@@ -158,7 +159,7 @@ function createWebhookIngressHarness(
     webhookSecretResolver: ref => secrets.get(ref) ?? null,
     internalAuthSecret: 'internal-loop-recharge-test-secret',
     publicBaseUrl: 'https://flows.example.com',
-    nowSec: () => NOW,
+    nowSec,
     workflowStarter: {
       async startWorkflow(req) {
         started.push(req);
@@ -245,7 +246,10 @@ test('loop_returns adapter verifies X-Loop-Signature, avoids mutable resource-ID
   if (okNoDeliveryHeader.ok && okNoDeliveryHeader.kind === 'event') {
     assert.equal(okNoDeliveryHeader.eventType, 'return.created');
     assert.equal(okNoDeliveryHeader.deliveryId, null);
-    assert.match(okNoDeliveryHeader.dedupeDigest, /^sig:[0-9a-f]{64}:return\.created:[0-9a-f]{64}$/);
+    assert.equal(
+      okNoDeliveryHeader.dedupeDigest,
+      `body:loop_returns:return.created:${createHash('sha256').update(rawWithTrigger).digest('hex')}`,
+    );
   }
 
   // Distinct lifecycle events on the same return ID without X-Loop-Delivery-Id produce distinct dedupeDigests,
@@ -345,7 +349,10 @@ test('loop_returns adapter verifies X-Loop-Signature, avoids mutable resource-ID
   if (okHeaderEvent.ok && okHeaderEvent.kind === 'event') {
     assert.equal(okHeaderEvent.eventType, 'return.closed');
     assert.equal(okHeaderEvent.deliveryId, null);
-    assert.match(okHeaderEvent.dedupeDigest, /^sig:[0-9a-f]{64}:return\.closed:[0-9a-f]{64}$/);
+    assert.equal(
+      okHeaderEvent.dedupeDigest,
+      `body:loop_returns:return.closed:${createHash('sha256').update(rawHeaderEvent).digest('hex')}`,
+    );
   }
 
   // Fail-closed 401 checks
@@ -455,7 +462,10 @@ test('recharge adapter verifies official V2 timestamp-bound HMAC and legacy SHA-
     assert.equal(okV2Rotated.eventType, 'charge/queued');
     assert.equal(okV2Rotated.deliveryId, null);
     assert.equal(okV2Rotated.timestamp, NOW - 120);
-    assert.match(okV2Rotated.dedupeDigest, new RegExp(`^sig:${NOW - 120}:[0-9a-f]{64}:charge/queued:[0-9a-f]{64}$`));
+    assert.equal(
+      okV2Rotated.dedupeDigest,
+      `body:recharge:charge/queued:${createHash('sha256').update(rawCharge).digest('hex')}`,
+    );
   }
 
   // 3. Legacy scheme: X-Recharge-Hmac-Sha256 = SHA-256(secret + rawBody) when X-Recharge-Webhook-Signature is absent
@@ -471,7 +481,10 @@ test('recharge adapter verifies official V2 timestamp-bound HMAC and legacy SHA-
   if (okLegacyUpper.ok && okLegacyUpper.kind === 'event') {
     assert.equal(okLegacyUpper.eventType, 'charge/queued');
     assert.equal(okLegacyUpper.deliveryId, null);
-    assert.match(okLegacyUpper.dedupeDigest, /^sig:[0-9a-f]{64}:charge\/queued:[0-9a-f]{64}$/);
+    assert.equal(
+      okLegacyUpper.dedupeDigest,
+      `body:recharge:charge/queued:${createHash('sha256').update(rawCharge).digest('hex')}`,
+    );
   }
 
   // Legacy scheme with minimal payload and no topic -> eventType 'webhook'
@@ -488,7 +501,10 @@ test('recharge adapter verifies official V2 timestamp-bound HMAC and legacy SHA-
   if (okMinimal.ok && okMinimal.kind === 'event') {
     assert.equal(okMinimal.eventType, 'webhook');
     assert.equal(okMinimal.deliveryId, null);
-    assert.match(okMinimal.dedupeDigest, /^sig:[0-9a-f]{64}:webhook:[0-9a-f]{64}$/);
+    assert.equal(
+      okMinimal.dedupeDigest,
+      `body:recharge:webhook:${createHash('sha256').update(rawMinimal).digest('hex')}`,
+    );
   }
 
   // 4. Distinct lifecycle events on the same charge ID (42) without X-Recharge-Delivery-Id MUST produce
@@ -1141,4 +1157,112 @@ test('HTTP ingress /v1/ingress/webhooks/:token verifies Loop Returns and Recharg
   );
   assert.equal(started.length, 6);
   assert.equal(started[5]!.event.eventType, 'charge/updated');
+});
+
+test('recharge V2 retry freshly re-signed 1 second later produces identical dedupeDigest and deduplicates on HTTP ingress', async () => {
+  const rawBodyStr = `{"charge":{"id":${UNSAFE_ID_STR},"customer_id":${UNSAFE_ID_CUSTOMER_STR},"total_price":"49.00","status":"ERROR"}}`;
+  const rawBody = Buffer.from(rawBodyStr, 'utf8');
+  const bodyHash = createHash('sha256').update(rawBody).digest('hex');
+
+  const sigAtT = signRechargeV2(rawBody, NOW);
+  const sigAtTPlus1 = signRechargeV2(rawBody, NOW + 1);
+  assert.notEqual(sigAtT, sigAtTPlus1);
+
+  const first = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody,
+    headers: h({
+      'X-Recharge-Webhook-Signature': sigAtT,
+      'X-Recharge-Webhook-Timestamp': String(NOW),
+      'X-Recharge-Topic': 'charge/failed',
+    }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW,
+  });
+  const retryAtTPlus1 = verifyProviderWebhook({
+    provider: 'recharge',
+    rawBody,
+    headers: h({
+      'X-Recharge-Webhook-Signature': sigAtTPlus1,
+      'X-Recharge-Webhook-Timestamp': String(NOW + 1),
+      'X-Recharge-Topic': 'charge/failed',
+    }),
+    secret: RECHARGE_SECRET,
+    canonicalUrl: BASE_URL,
+    nowSec: NOW + 1,
+  });
+
+  assert.equal(first.ok && first.kind === 'event', true);
+  assert.equal(retryAtTPlus1.ok && retryAtTPlus1.kind === 'event', true);
+  if (first.ok && first.kind === 'event' && retryAtTPlus1.ok && retryAtTPlus1.kind === 'event') {
+    assert.equal(first.deliveryId, null);
+    assert.equal(retryAtTPlus1.deliveryId, null);
+    assert.equal(first.timestamp, NOW);
+    assert.equal(retryAtTPlus1.timestamp, NOW + 1);
+    assert.equal(first.dedupeDigest, `body:recharge:charge/failed:${bodyHash}`);
+    assert.equal(retryAtTPlus1.dedupeDigest, first.dedupeDigest);
+  }
+
+  const rechargeToken = 'flw_recharge_resigned_retry_tok';
+  const tokenHash = createHash('sha256').update(rechargeToken).digest('hex');
+  const flows = new Map([
+    [
+      tokenHash,
+      {
+        orgId: 'org_commerce_resign',
+        flowId: 'flow_recharge_resign',
+        slug: 'recharge-resign-dunning',
+        subscriptionId: 'sub_recharge_resign',
+        versionId: 'ver_recharge_resign',
+        webhookSecretRef: 'env:ARCHWAY_FLOWS_WH_RECHARGE',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'recharge-resign-dunning',
+          title: 'Recharge Re-signed Retry Dedupe',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: {
+            id: 'on_charge',
+            type: 'webhook',
+            provider: 'recharge',
+            eventTypes: ['charge/failed'],
+          },
+          nodes: [{ id: 'done', type: 'noop' }],
+          edges: [{ from: 'on_charge', port: 'out', to: 'done' }],
+        },
+      },
+    ],
+  ]);
+  const secrets = new Map([['env:ARCHWAY_FLOWS_WH_RECHARGE', RECHARGE_SECRET]]);
+
+  let clock = NOW;
+  const { app, started } = createWebhookIngressHarness(flows, secrets, () => clock);
+
+  const firstRes = await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-recharge-webhook-signature': sigAtT,
+      'x-recharge-webhook-timestamp': String(NOW),
+      'x-recharge-topic': 'charge/failed',
+    },
+    body: rawBodyStr,
+  });
+  assert.equal(firstRes.status, 202);
+  assert.equal(started.length, 1);
+
+  clock = NOW + 1;
+  const retryRes = await app.request(`/v1/ingress/webhooks/${rechargeToken}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-recharge-webhook-signature': sigAtTPlus1,
+      'x-recharge-webhook-timestamp': String(NOW + 1),
+      'x-recharge-topic': 'charge/failed',
+    },
+    body: rawBodyStr,
+  });
+  assert.equal(retryRes.status, 409);
+  assert.deepEqual(await retryRes.json(), { ok: false, error: 'duplicate_webhook_signature' });
+  assert.equal(started.length, 1);
 });
