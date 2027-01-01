@@ -17,6 +17,11 @@ const safePath = (path: unknown): path is string => {
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const leaf = new Set(['eq', 'neq', 'in', 'not_in', 'gt', 'gte', 'lt', 'lte', 'contains', 'starts_with', 'ends_with', 'exists']);
 const stringOps = new Set(['contains', 'starts_with', 'ends_with']);
+const scalar = (value: unknown): boolean => {
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  return typeof value === 'string' && value.length <= 512;
+};
 export function validateFilterAst(input: unknown): boolean {
   try { canonicalizeJson(input); } catch { return false; }
   const safeKeys = (value: unknown): boolean => {
@@ -29,23 +34,30 @@ export function validateFilterAst(input: unknown): boolean {
   const allowedKeys = (v: Record<string, unknown>, allowed: string[]): boolean => Object.keys(v).every(key => allowed.includes(key));
   const visit = (v: unknown, depth: number): boolean => {
     if (++count > 64 || depth > 10 || !record(v) || typeof v.op !== 'string') return false;
-    if (v.op === 'and' || v.op === 'or') return allowedKeys(v, ['op', 'children']) && Array.isArray(v.children) && v.children.length > 0 && v.children.every(child => visit(child, depth + 1));
+    if (v.op === 'and' || v.op === 'or') {
+      return allowedKeys(v, ['op', 'children']) && Array.isArray(v.children) && v.children.length >= 1 && v.children.length <= 32 && v.children.every(child => visit(child, depth + 1));
+    }
     if (v.op === 'not') return allowedKeys(v, ['op', 'child']) && visit(v.child, depth + 1);
     if (v.op === 'any' || v.op === 'all' || v.op === 'none') return allowedKeys(v, ['op', 'path', 'where']) && safePath(v.path) && visit(v.where, depth + 1);
     if (!leaf.has(v.op) || !safePath(v.path)) return false;
     if (v.op === 'in' || v.op === 'not_in') {
-      if (!allowedKeys(v, ['op', 'path', 'value', 'values'])) return false;
-      const list = Object.hasOwn(v, 'values') ? v.values : v.value;
-      return Array.isArray(list) && !(Object.hasOwn(v, 'values') && Object.hasOwn(v, 'value'));
+      return allowedKeys(v, ['op', 'path', 'values'])
+        && Array.isArray(v.values)
+        && v.values.length >= 1
+        && v.values.length <= 64
+        && v.values.every(scalar);
     }
     if (stringOps.has(v.op)) {
       if (!allowedKeys(v, ['op', 'path', 'value', 'caseInsensitive'])) return false;
       if (v.caseInsensitive !== undefined && typeof v.caseInsensitive !== 'boolean') return false;
-      return Object.hasOwn(v, 'value');
+      return typeof v.value === 'string' && v.value.length <= 256;
     }
     if (!allowedKeys(v, ['op', 'path', 'value'])) return false;
     if (v.op === 'exists') return typeof v.value === 'boolean';
-    return Object.hasOwn(v, 'value');
+    if (v.op === 'gt' || v.op === 'gte' || v.op === 'lt' || v.op === 'lte') {
+      return typeof v.value === 'number' && Number.isFinite(v.value);
+    }
+    return Object.hasOwn(v, 'value') && scalar(v.value);
   };
   return visit(input, 1);
 }
@@ -79,23 +91,24 @@ export function evaluateFilter(input: unknown, data: unknown): boolean {
       case 'eq': return actual === expected;
       case 'neq': return actual !== expected;
       case 'in': {
-        const list = node.values ?? expected;
+        const list = node.values;
         return Array.isArray(list) && list.includes(actual);
       }
       case 'not_in': {
-        const list = node.values ?? expected;
+        const list = node.values;
         return Array.isArray(list) && !list.includes(actual);
       }
       case 'exists': return (actual !== null) === (expected !== false);
       case 'contains': {
+        if (typeof expected !== 'string') return false;
         if (Array.isArray(actual)) {
-          if (node.caseInsensitive && typeof expected === 'string') {
+          if (node.caseInsensitive) {
             const needle = expected.toLowerCase();
             return actual.some(item => typeof item === 'string' && item.toLowerCase() === needle);
           }
-          return actual.includes(expected);
+          return actual.some(item => typeof item === 'string' && item === expected);
         }
-        if (typeof actual !== 'string' || typeof expected !== 'string') return false;
+        if (typeof actual !== 'string') return false;
         return node.caseInsensitive ? actual.toLowerCase().includes(expected.toLowerCase()) : actual.includes(expected);
       }
       case 'starts_with': {
@@ -107,7 +120,7 @@ export function evaluateFilter(input: unknown, data: unknown): boolean {
         return node.caseInsensitive ? actual.toLowerCase().endsWith(expected.toLowerCase()) : actual.endsWith(expected);
       }
       case 'gt': case 'gte': case 'lt': case 'lte': {
-        if (!((typeof actual === 'number' && typeof expected === 'number') || (typeof actual === 'string' && typeof expected === 'string'))) return false;
+        if (typeof actual !== 'number' || typeof expected !== 'number') return false;
         if (node.op === 'gt') return actual > expected;
         if (node.op === 'gte') return actual >= expected;
         if (node.op === 'lt') return actual < expected;

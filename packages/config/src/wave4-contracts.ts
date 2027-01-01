@@ -179,6 +179,7 @@ const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const MIME_PART = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CONNECT_SECRET_KEY = /^[A-Za-z][A-Za-z0-9._/-]{0,127}$/;
+const ENV_CREDENTIAL_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 type Obj = Record<string, unknown>;
 
@@ -248,11 +249,11 @@ function httpsUrl(value: unknown): boolean {
   return question === -1 || queryValid(tail.slice(question + 1));
 }
 
-function modelName(value: unknown): boolean {
+export function isValidLlmModelName(value: unknown): value is string {
   return typeof value === 'string' && MODEL_NAME.test(value) && scanRawSecrets(value).length === 0;
 }
 
-function connectCredentialRef(value: unknown, connectProfileSlug: string): boolean {
+export function isValidConnectCredentialRef(value: unknown, connectProfileSlug: string): boolean {
   if (typeof value !== 'string' || !value.startsWith('connect:')) return false;
   const rest = value.slice('connect:'.length);
   const slash = rest.indexOf('/');
@@ -260,6 +261,12 @@ function connectCredentialRef(value: unknown, connectProfileSlug: string): boole
   const slug = connectProfileSlug.trim();
   return rest.length <= MAX_CREDENTIAL_REF_TAIL && slug !== '' && rest.slice(0, slash) === slug
     && isValidConnectSecretKey(rest.slice(slash + 1)) && scanRawSecrets(value).length === 0;
+}
+
+export function isValidEnvCredentialRef(value: unknown): boolean {
+  if (typeof value !== 'string' || !value.startsWith('env:')) return false;
+  const name = value.slice('env:'.length);
+  return ENV_CREDENTIAL_NAME.test(name) && scanRawSecrets(value).length === 0;
 }
 
 function sourceValid(value: unknown, depth: number, budget: { remaining: number }): boolean {
@@ -311,7 +318,7 @@ function depthBounded(value: unknown, depth: number): boolean {
   return Object.values(value).every(child => depthBounded(child, depth + 1));
 }
 
-function responseSchemaValid(schema: unknown, options: SchemaPatternOptions = {}): boolean {
+export function isValidLlmResponseSchema(schema: unknown, options: SchemaPatternOptions = {}): boolean {
   return depthBounded(schema, 0)
     && new TextEncoder().encode(JSON.stringify(schema)).byteLength <= MAX_SCHEMA_BYTES
     && validFormInputSchema(schema, 0, options);
@@ -338,15 +345,15 @@ function llmConfigFields(
   const bad: string[] = [];
   if (Object.keys(value).some(key => !(LLM_KEYS as readonly string[]).includes(key))) bad.push('');
   if (typeof value.provider !== 'string' || !(LLM_PROVIDERS as readonly string[]).includes(value.provider)) bad.push('provider');
-  if (!modelName(value.model)) bad.push('model');
-  if (!connectCredentialRef(value.credentialRef, connectProfileSlug)) bad.push('credentialRef');
+  if (!isValidLlmModelName(value.model)) bad.push('model');
+  if (!isValidConnectCredentialRef(value.credentialRef, connectProfileSlug) && !isValidEnvCredentialRef(value.credentialRef)) bad.push('credentialRef');
   const endpointOk = value.provider === 'gateway' ? httpsUrl(value.endpointUrl) : value.endpointUrl === undefined;
   if (!endpointOk) bad.push('endpointUrl');
   if (value.systemPrompt !== undefined && (typeof value.systemPrompt !== 'string' || charCount(value.systemPrompt) > 16_000)) bad.push('systemPrompt');
   if (value.maxTokens !== undefined && !intIn(value.maxTokens, 1, LLM_MAX_TOKENS)) bad.push('maxTokens');
   if (value.maxCostUsd !== undefined && !finiteIn(value.maxCostUsd, 0, LLM_MAX_COST_USD, true)) bad.push('maxCostUsd');
   if (value.temperature !== undefined && !finiteIn(value.temperature, 0, 2, false)) bad.push('temperature');
-  if (value.responseSchema !== undefined && !responseSchemaValid(value.responseSchema, options)) bad.push('responseSchema');
+  if (value.responseSchema !== undefined && !isValidLlmResponseSchema(value.responseSchema, options)) bad.push('responseSchema');
   return bad;
 }
 
@@ -438,7 +445,7 @@ function checkFileTransform(node: Obj, path: string, connectProfileSlug: string,
   }
   if (node.credentialRef !== undefined) {
     if (!remote) reject('credentialRef', 'credentialRef is only valid for blob_fetch and blob_put.');
-    else if (!connectCredentialRef(node.credentialRef, connectProfileSlug)) {
+    else if (!isValidConnectCredentialRef(node.credentialRef, connectProfileSlug)) {
       reject('credentialRef', 'credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw credential.');
     }
   }
@@ -464,8 +471,9 @@ function checkLlm(
 ): void {
   if (!Object.hasOwn(node, 'llm')) return;
   const llm = node.llm;
+  if (node.type === 'llm') return;
   if (node.type !== 'agent' && node.type !== 'agent_loop') {
-    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent and agent_loop nodes.');
+    report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent, agent_loop, and llm nodes.');
     return;
   }
   if (!isObj(llm)) {
@@ -479,13 +487,16 @@ function checkLlm(
     report('INVALID_LLM_CONFIG', field === '' ? `${path}.llm` : `${path}.llm.${field}`,
       field === '' ? 'llm contains an unsupported key.'
         : patternIssue ? formatSchemaPatternIssue(patternIssue)
-        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key>, never a raw API key.');
+        : 'Invalid or missing llm field. credentialRef must be connect:<tenant.connectProfileSlug>/<key> or env:<NAME>, never a raw API key.');
   }
   if (node.type === 'agent_loop') {
     for (const field of ['maxTokens', 'temperature']) {
       if (Object.hasOwn(llm, field) && node[field] !== undefined) {
         report('INVALID_LLM_CONFIG', `${path}.llm.${field}`, 'Set maxTokens and temperature on the agent_loop or on llm, never both.');
       }
+    }
+    if (node.maxTokens === undefined && Object.hasOwn(llm, 'maxTokens') && !intIn(llm.maxTokens, 512, LLM_MAX_TOKENS)) {
+      report('INVALID_LLM_CONFIG', `${path}.llm.maxTokens`, 'maxTokens on an agent_loop llm config must be an integer between 512 and 128000.');
     }
   }
 }

@@ -21,8 +21,61 @@ export {
   type MigrationsManifest,
 } from './migrations-manifest.js';
 
-export function createPool(connectionString: string, opts: Omit<PoolConfig, 'connectionString'> = {}): Pool {
-  return new pg.Pool({ max: 32, ...opts, connectionString });
+export const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 10_000;
+export const DEFAULT_POOL_IDLE_TIMEOUT_MS = 30_000;
+export const MIN_POSTGRES_SERVER_VERSION_NUM = 180000;
+
+export interface PoolOptions extends Omit<PoolConfig, 'connectionString'> {
+  readonly onError?: (error: Error, client: PoolClient) => void;
+}
+
+export function createPool(connectionString: string, opts: PoolOptions = {}): Pool {
+  const { onError, ...poolOpts } = opts;
+  const pool = new pg.Pool({
+    max: 32,
+    connectionTimeoutMillis: DEFAULT_POOL_CONNECTION_TIMEOUT_MS,
+    idleTimeoutMillis: DEFAULT_POOL_IDLE_TIMEOUT_MS,
+    ...poolOpts,
+    connectionString,
+  });
+  pool.on('error', (error: Error, client: PoolClient) => {
+    if (onError) {
+      try {
+        onError(error, client);
+      } catch {
+      }
+      return;
+    }
+    process.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        component: 'flows_db_pool',
+        message: 'Idle PostgreSQL client error',
+        error: error instanceof Error ? error.message : String(error),
+      })}\n`,
+    );
+  });
+  return pool;
+}
+
+export async function assertPostgresVersionSupported(
+  pool: Pool,
+  minVersionNum = MIN_POSTGRES_SERVER_VERSION_NUM,
+): Promise<{ readonly serverVersionNum: number; readonly serverVersion: string }> {
+  const result = await pool.query<{ server_version_num: string; server_version: string }>(
+    `SELECT current_setting('server_version_num') AS server_version_num, current_setting('server_version') AS server_version`,
+  );
+  const row = result.rows[0];
+  const rawNum = typeof row?.server_version_num === 'string' ? row.server_version_num.trim() : '';
+  const serverVersion = typeof row?.server_version === 'string' && row.server_version.trim() ? row.server_version.trim() : 'unknown';
+  const serverVersionNum = /^\d+$/.test(rawNum) ? Number(rawNum) : Number.NaN;
+  if (!Number.isSafeInteger(serverVersionNum) || serverVersionNum < minVersionNum) {
+    const requiredMajor = Math.floor(minVersionNum / 10000);
+    throw new Error(
+      `Archway Flows requires PostgreSQL ${requiredMajor}+ (server_version_num >= ${minVersionNum}) for PostgreSQL 18 RETURNING OLD.* compatibility; connected server reported PostgreSQL ${serverVersion} (server_version_num=${rawNum || 'unknown'}). Upgrade PostgreSQL before starting flows-api.`,
+    );
+  }
+  return { serverVersionNum, serverVersion };
 }
 
 declare const orgScopedBrand: unique symbol;

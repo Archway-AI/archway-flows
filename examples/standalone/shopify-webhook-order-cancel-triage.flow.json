@@ -1,0 +1,157 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-order-cancel-triage",
+  "title": "Open a Gorgias ticket and alert Slack when an order cancels",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_cancelled",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/cancelled"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "normalize_cancellation",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        },
+        "order_number": {
+          "$expr": "str(coalesce(trigger.payload.name, trigger.payload.order_number, trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        },
+        "customer_email": {
+          "$expr": "str(coalesce(trigger.payload.email, trigger.payload.customer.email))"
+        },
+        "cancel_reason": {
+          "$expr": "coalesce(trigger.payload.cancel_reason, \"unspecified\")"
+        },
+        "total_price": {
+          "$expr": "str(coalesce(trigger.payload.total_price, trigger.payload.current_total_price))"
+        }
+      }
+    },
+    {
+      "id": "has_required_fields",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.normalize_cancellation.output.order_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.normalize_cancellation.output.customer_email",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing_required_fields",
+      "type": "stop_and_error",
+      "message": "Shopify orders/cancelled webhook payload is missing required order ID or customer email."
+    },
+    {
+      "id": "open_gorgias_ticket",
+      "type": "connect_tool",
+      "tool": "gorgias_create_ticket",
+      "schemaHash": "sha256:86824ccdd6dc7bd31c0d36acfea5f5df436b80c19dbf66864c317cf33ec94a86",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"cancel-ticket:\", steps.normalize_cancellation.output.order_id)"
+      },
+      "args": {
+        "customer_email": {
+          "$expr": "steps.normalize_cancellation.output.customer_email"
+        },
+        "subject": {
+          "$expr": "concat(\"Cancelled Shopify order \", steps.normalize_cancellation.output.order_number)"
+        },
+        "body": {
+          "$expr": "concat(\"Order \", steps.normalize_cancellation.output.order_id, \" ($\", steps.normalize_cancellation.output.total_price, \") cancelled with reason: \", steps.normalize_cancellation.output.cancel_reason)"
+        },
+        "channel": "api",
+        "priority": "high"
+      }
+    },
+    {
+      "id": "notify_support_slack",
+      "type": "connect_tool",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"cancel-slack:\", steps.normalize_cancellation.output.order_id)"
+      },
+      "args": {
+        "channel": "#support-escalations",
+        "text": {
+          "$expr": "concat(\"Cancelled order \", steps.normalize_cancellation.output.order_number, \" (\", steps.normalize_cancellation.output.cancel_reason, \") opened Gorgias ticket.\")"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_cancelled",
+      "port": "out",
+      "to": "normalize_cancellation"
+    },
+    {
+      "from": "normalize_cancellation",
+      "port": "out",
+      "to": "has_required_fields"
+    },
+    {
+      "from": "has_required_fields",
+      "port": "true",
+      "to": "open_gorgias_ticket"
+    },
+    {
+      "from": "has_required_fields",
+      "port": "false",
+      "to": "missing_required_fields"
+    },
+    {
+      "from": "open_gorgias_ticket",
+      "port": "out",
+      "to": "notify_support_slack"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_cancelled": {
+      "provider": "shopify",
+      "eventType": "orders/cancelled",
+      "deliveryId": "del_7741",
+      "verified": true,
+      "receivedAt": "2026-01-01T00:00:00.000Z",
+      "payload": {
+        "id": 5678907741,
+        "admin_graphql_api_id": "gid://shopify/Order/5678907741",
+        "name": "#7741",
+        "order_number": 7741,
+        "total_price": "189.00",
+        "currency": "USD",
+        "email": "customer@example.com",
+        "cancel_reason": "inventory",
+        "line_items": [
+          {
+            "sku": "BOOT-TAN-10",
+            "quantity": 1
+          }
+        ]
+      }
+    }
+  }
+}

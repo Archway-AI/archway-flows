@@ -18,7 +18,7 @@ test('flow annotations account for effects and nested loop bodies', () => {
   const pure={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
   assert.deepEqual(annotate([{type:'branch'}]),pure);
   for (const type of ['split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets']) assert.deepEqual(annotate([{type}]), pure);
-  for (const type of ['query', 'refresh_entity']) {
+  for (const type of ['query', 'refresh_entity', 'llm']) {
     assert.deepEqual(annotate([{type}]), {...pure, openWorldHint:true});
     assert.deepEqual(annotate([{type, sideEffects:'none'}]), {...pure, openWorldHint:true});
     assert.equal(annotate([{type, sideEffects:'non_idempotent'}]).readOnlyHint, false);

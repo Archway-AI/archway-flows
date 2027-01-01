@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [api, studio, worker]
+        target: [api, studio, worker, commerce-mcp, agent-worker]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [api, studio, worker]
+        target: [api, studio, worker, commerce-mcp, agent-worker]
     steps:
       - uses: actions/download-artifact@v4
         with:

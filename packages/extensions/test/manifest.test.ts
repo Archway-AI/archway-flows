@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { validateFlowDefinition } from '@archwayai/flows-config';
+import { simulateFlowDryRun, validateFlowDefinition } from '@archwayai/flows-config';
 import {
   BUILTIN_ESTATE_MANIFESTS, CAMPAIGNS_EXTENSION_MANIFEST, CONVERT_EXTENSION_MANIFEST,
   CRM_EXTENSION_MANIFEST, HELPDESK_EXTENSION_MANIFEST, createEstateExtensionRegistry,
@@ -241,11 +241,20 @@ test('registry exports isolated metadata and detects cross-app collisions', () =
   for (const mutate of [(m:any)=>m.triggers[0].id=commerce.triggers[0]!.id,(m:any)=>m.triggers[0].eventName=commerce.triggers[0]!.eventName,(m:any)=>{m.queries[0].id=commerce.queries[0]!.id;m.triggers[0].refreshQueryId=m.queries[0].id;},(m:any)=>m.actions[0].id=commerce.actions[0]!.id,(m:any)=>m.pickers[0].id=commerce.pickers[0]!.id,(m:any)=>m.actions[0].toolOrOperation=commerce.actions[0]!.toolOrOperation]) { const m=make(); mutate(m); assert.equal(original.register(m).ok,false); }
 });
 
-test('starter flows validate without warnings and pin estate schemas', () => {
+test('starter flows validate without warnings and pin estate schemas', async () => {
   const tools=createEstateExtensionRegistry().exportConnectToolDescriptors();
+  const expectedTerminal: Record<string, string> = {
+    'commerce-unfulfilled-order-followup': 'hold_fulfillment',
+    'subscriptions-dunning-escalation': 'retry_billing',
+    'reviews-sla-escalation': 'notify_sla',
+  };
   for (const name of ['commerce-unfulfilled-order-followup','subscriptions-dunning-escalation','reviews-sla-escalation']) {
     const flow=JSON.parse(readFileSync(new URL(`../../../examples/extensions/${name}.flow.json`,import.meta.url),'utf8'));
     assert.deepEqual(validateFlowDefinition(flow),{ok:true,findings:[]},name);
+    const sim = await simulateFlowDryRun(flow, { strictKernelExpr: true });
+    assert.equal(sim.ok, true, `${name}: ${sim.error}`);
+    assert.equal(sim.executedExternalWrites, 0, name);
+    assert.equal(sim.steps.at(-1)?.nodeId, expectedTerminal[name], name);
     for (const n of flow.nodes) {
       if (n.sideEffects==='non_idempotent') assert.equal(typeof n.idempotencyKey?.$expr,'string');
       if (n.type !== 'connect_tool' || !tools[n.tool]) continue;

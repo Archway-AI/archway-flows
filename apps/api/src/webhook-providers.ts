@@ -6,6 +6,110 @@ const DEFAULT_REPLAY_TOLERANCE_SEC = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const FORBIDDEN_FORM_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isJsonValueStartDelimiter(prevNonWs: number): boolean {
+  return prevNonWs === -1 || prevNonWs === 58 /* : */ || prevNonWs === 91 /* [ */ || prevNonWs === 44 /* , */;
+}
+
+function isJsonValueEndDelimiter(nextNonWs: number): boolean {
+  return nextNonWs === -1 || nextNonWs === 44 /* , */ || nextNonWs === 93 /* ] */ || nextNonWs === 125 /* } */;
+}
+
+/**
+ * Lexically scans JSON and quotes integer tokens whose exact magnitude exceeds
+ * Number.MAX_SAFE_INTEGER (2^53 - 1) before JSON.parse so 64-bit IDs (such as
+ * Shopify order/customer/line-item IDs) are preserved losslessly as exact
+ * strings while safe integers remain ordinary numbers and string literals
+ * (including escaped quotes/backslashes) are never modified.
+ */
+export function parseJsonPreservingUnsafeIds(rawText: string): unknown {
+  const len = rawText.length;
+  let i = 0;
+  let prevNonWs = -1;
+  let lastCopied = 0;
+  let chunks: string[] | null = null;
+
+  while (i < len) {
+    const ch = rawText.charCodeAt(i);
+    if (isJsonWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === 34 /* " */) {
+      i += 1;
+      while (i < len) {
+        const sCh = rawText.charCodeAt(i);
+        if (sCh === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (sCh === 34 /* " */) break;
+      }
+      prevNonWs = 34;
+      continue;
+    }
+
+    if ((ch === 45 /* - */ || isAsciiDigit(ch)) && isJsonValueStartDelimiter(prevNonWs)) {
+      const tokenStart = i;
+      if (ch === 45) i += 1;
+      const digitsStart = i;
+      while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      const digitsEnd = i;
+      const digitCount = digitsEnd - digitsStart;
+
+      let isInteger = digitCount > 0;
+      if (i < len && rawText.charCodeAt(i) === 46 /* . */) {
+        isInteger = false;
+        i += 1;
+        while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      }
+      if (i < len && (rawText.charCodeAt(i) === 101 /* e */ || rawText.charCodeAt(i) === 69 /* E */)) {
+        isInteger = false;
+        i += 1;
+        if (i < len && (rawText.charCodeAt(i) === 43 /* + */ || rawText.charCodeAt(i) === 45 /* - */)) i += 1;
+        while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      }
+      const tokenEnd = i;
+
+      if (isInteger && digitCount >= 16 && rawText.charCodeAt(digitsStart) !== 48 /* '0' */) {
+        let look = tokenEnd;
+        while (look < len && isJsonWhitespace(rawText.charCodeAt(look))) look += 1;
+        const nextNonWs = look < len ? rawText.charCodeAt(look) : -1;
+        if (isJsonValueEndDelimiter(nextNonWs)) {
+          const isUnsafe =
+            digitCount > 16 || BigInt(rawText.slice(digitsStart, digitsEnd)) > MAX_SAFE_INTEGER_BIGINT;
+          if (isUnsafe) {
+            if (chunks === null) chunks = [];
+            if (tokenStart > lastCopied) chunks.push(rawText.slice(lastCopied, tokenStart));
+            chunks.push('"', rawText.slice(tokenStart, tokenEnd), '"');
+            lastCopied = tokenEnd;
+          }
+        }
+      }
+
+      prevNonWs = rawText.charCodeAt(tokenEnd - 1);
+      continue;
+    }
+
+    prevNonWs = ch;
+    i += 1;
+  }
+
+  if (chunks === null) return JSON.parse(rawText);
+  if (lastCopied < len) chunks.push(rawText.slice(lastCopied));
+  return JSON.parse(chunks.join(''));
+}
 
 export interface ProviderWebhookInput {
   readonly provider: WebhookProviderId;
@@ -34,6 +138,9 @@ export type ProviderWebhookVerification =
       readonly eventType: string;
       readonly eventTypes?: readonly string[];
       readonly deliveryId: string | null;
+      readonly shopDomain?: string;
+      readonly apiVersion?: string;
+      readonly triggeredAt?: string;
       readonly timestamp: number;
       readonly dedupeDigest: string;
       readonly payload: Record<string, unknown>;
@@ -52,7 +159,7 @@ function decodeBase64Strict(raw: string, expectedBytes: number): Buffer | null {
   const trimmed = raw.trim();
   if (!trimmed || !/^[A-Za-z0-9+/]+=*$/.test(trimmed)) return null;
   const decoded = Buffer.from(trimmed, 'base64');
-  if (decoded.length !== expectedBytes) return null;
+  if (decoded.length !== expectedBytes || decoded.toString('base64') !== trimmed) return null;
   return decoded;
 }
 
@@ -80,7 +187,7 @@ function withinWindow(tsSec: number, nowSec: number, toleranceSec: number): bool
 function parseJsonBody(rawBody: Buffer): { ok: true; value: unknown } | { ok: false } {
   if (rawBody.length === 0) return { ok: true, value: {} };
   try {
-    return { ok: true, value: JSON.parse(rawBody.toString('utf8')) };
+    return { ok: true, value: parseJsonPreservingUnsafeIds(rawBody.toString('utf8')) };
   } catch {
     return { ok: false };
   }
@@ -153,6 +260,61 @@ function verifyStandardWebhooks(
     const actual = decodeBase64Strict(sigB64, 32);
     if (actual && timingSafeBytesEqual(actual, expected)) {
       return { ok: true, timestamp, deliveryId: msgId, signatureHex: expected.toString('hex') };
+    }
+  }
+  return { ok: false };
+}
+
+function verifyRechargeV2Signature(
+  rawBody: Buffer,
+  sigHeader: string,
+  tsHeader: string | null,
+  secret: string,
+  nowSec: number,
+  toleranceSec: number,
+): { ok: true; timestamp: number; signatureHex: string } | { ok: false } {
+  const trimmed = sigHeader.trim();
+  if (!trimmed) return { ok: false };
+
+  let tsSec: number | null = null;
+  const v1Sigs: string[] = [];
+  for (const part of trimmed.split(',')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) return { ok: false };
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key || !val) return { ok: false };
+    if (key === 't') {
+      if (tsSec !== null || !/^[1-9]\d*$/.test(val)) return { ok: false };
+      const parsed = Number(val);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false };
+      tsSec = parsed;
+    } else if (key === 'v1') {
+      if (!HEX_64_RE.test(val)) return { ok: false };
+      v1Sigs.push(val.toLowerCase());
+    } else {
+      return { ok: false };
+    }
+  }
+
+  if (tsSec === null || v1Sigs.length === 0) return { ok: false };
+
+  if (tsHeader !== null) {
+    const tsHeaderTrimmed = tsHeader.trim();
+    if (!/^[1-9]\d*$/.test(tsHeaderTrimmed) || Number(tsHeaderTrimmed) !== tsSec) {
+      return { ok: false };
+    }
+  }
+
+  if (!withinWindow(tsSec, nowSec, toleranceSec)) return { ok: false };
+
+  const expected = createHmac('sha256', secret)
+    .update(Buffer.concat([Buffer.from(`${tsSec}.`, 'utf8'), rawBody]))
+    .digest();
+
+  for (const hex of v1Sigs) {
+    if (timingSafeBytesEqual(Buffer.from(hex, 'hex'), expected)) {
+      return { ok: true, timestamp: tsSec, signatureHex: expected.toString('hex') };
     }
   }
   return { ok: false };
@@ -284,6 +446,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
   let verifiedSigHex = '';
   let headerDeliveryId: string | null = null;
   let headerEventType: string | null = null;
+  let shopDomain: string | null = null;
+  let apiVersion: string | null = null;
+  let triggeredAt: string | null = null;
 
   switch (provider) {
     case 'shopify': {
@@ -292,6 +457,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       verifiedSigHex = digest.toString('hex');
       headerDeliveryId = cleanString(headers.get('x-shopify-webhook-id'));
       headerEventType = cleanString(headers.get('x-shopify-topic'));
+      shopDomain = cleanString(headers.get('x-shopify-shop-domain'), 255);
+      apiVersion = cleanString(headers.get('x-shopify-api-version'), 64);
+      triggeredAt = cleanString(headers.get('x-shopify-triggered-at'), 64);
       break;
     }
     case 'stripe': {
@@ -465,6 +633,55 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       verifiedSigHex = digest.toString('hex');
       break;
     }
+    case 'loop_returns': {
+      const digest = verifyBase64HmacSha256(rawBody, secret, headers.get('x-loop-signature'));
+      if (!digest) return { ok: false, status: 401, error: 'unauthorized' };
+      verifiedSigHex = digest.toString('hex');
+      headerDeliveryId = cleanString(headers.get('x-loop-delivery-id'));
+      headerEventType =
+        cleanString(headers.get('x-loop-trigger')) ??
+        cleanString(headers.get('x-loop-topic')) ??
+        cleanString(headers.get('x-loop-event'));
+      break;
+    }
+    case 'recharge': {
+      const v2SigHeader = headers.get('x-recharge-webhook-signature');
+      if (v2SigHeader !== null) {
+        const checked = verifyRechargeV2Signature(
+          rawBody,
+          v2SigHeader,
+          headers.get('x-recharge-webhook-timestamp'),
+          secret,
+          nowSec,
+          toleranceSec,
+        );
+        if (!checked.ok) return { ok: false, status: 401, error: 'unauthorized' };
+        verifiedTimestamp = checked.timestamp;
+        hasProviderTimestamp = true;
+        verifiedSigHex = checked.signatureHex;
+      } else {
+        const legacyHeader = headers.get('x-recharge-hmac-sha256')?.trim();
+        if (!legacyHeader || !HEX_64_RE.test(legacyHeader)) {
+          return { ok: false, status: 401, error: 'unauthorized' };
+        }
+        const expected = createHash('sha256')
+          .update(Buffer.from(secret, 'utf8'))
+          .update(rawBody)
+          .digest();
+        if (!timingSafeBytesEqual(Buffer.from(legacyHeader, 'hex'), expected)) {
+          return { ok: false, status: 401, error: 'unauthorized' };
+        }
+        verifiedSigHex = expected.toString('hex');
+      }
+      headerDeliveryId = cleanString(headers.get('x-recharge-delivery-id'));
+      headerEventType = cleanString(headers.get('x-recharge-topic'));
+      break;
+    }
+    default: {
+      const _exhaustive: never = provider;
+      void _exhaustive;
+      return { ok: false, status: 401, error: 'unauthorized' };
+    }
   }
 
   const parsed = parseJsonBody(rawBody);
@@ -601,13 +818,25 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
       deliveryId = null;
       break;
     }
+    case 'loop_returns': {
+      eventType = cleanString(payload.trigger) ?? cleanString(payload.topic) ?? headerEventType ?? 'webhook';
+      deliveryId = headerDeliveryId;
+      break;
+    }
+    case 'recharge': {
+      eventType = headerEventType ?? cleanString(payload.topic) ?? 'webhook';
+      deliveryId = headerDeliveryId;
+      break;
+    }
   }
 
   const dedupeDigest = deliveryId
     ? `delivery:${deliveryId}`
-    : hasProviderTimestamp
-      ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${sha256Hex(rawBody)}`
-      : `sig:${verifiedSigHex}:${sha256Hex(rawBody)}`;
+    : provider === 'loop_returns' || provider === 'recharge'
+      ? `body:${provider}:${eventType}:${sha256Hex(rawBody)}`
+      : hasProviderTimestamp
+        ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`
+        : `sig:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`;
 
   return {
     ok: true,
@@ -616,6 +845,9 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
     eventType,
     ...(eventTypes ? { eventTypes } : {}),
     deliveryId,
+    ...(shopDomain ? { shopDomain } : {}),
+    ...(apiVersion ? { apiVersion } : {}),
+    ...(triggeredAt ? { triggeredAt } : {}),
     timestamp: verifiedTimestamp,
     dedupeDigest,
     payload,

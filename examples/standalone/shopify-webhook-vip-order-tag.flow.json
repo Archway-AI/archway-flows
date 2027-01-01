@@ -1,0 +1,213 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-vip-order-tag",
+  "title": "Tag paid Shopify orders by spend tier",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_paid",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/paid"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_order",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        }
+      }
+    },
+    {
+      "id": "has_order_id",
+      "type": "branch",
+      "condition": {
+        "op": "neq",
+        "path": "steps.extract_order.output.order_id",
+        "value": ""
+      }
+    },
+    {
+      "id": "missing_order_id",
+      "type": "stop_and_error",
+      "message": "Shopify orders/paid webhook payload is missing an order ID."
+    },
+    {
+      "id": "get_order",
+      "type": "query",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "spend_tier",
+      "type": "switch",
+      "cases": [
+        {
+          "port": "platinum",
+          "condition": {
+            "op": "gte",
+            "path": "steps.get_order.output.total_cents",
+            "value": 50000
+          }
+        },
+        {
+          "port": "gold",
+          "condition": {
+            "op": "gte",
+            "path": "steps.get_order.output.total_cents",
+            "value": 20000
+          }
+        }
+      ]
+    },
+    {
+      "id": "tag_platinum",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "spend-platinum"
+      }
+    },
+    {
+      "id": "tag_gold",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "spend-gold"
+      }
+    },
+    {
+      "id": "tag_standard",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_order.output.order_id"
+        },
+        "tag": "spend-standard"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_paid",
+      "port": "out",
+      "to": "extract_order"
+    },
+    {
+      "from": "extract_order",
+      "port": "out",
+      "to": "has_order_id"
+    },
+    {
+      "from": "has_order_id",
+      "port": "true",
+      "to": "get_order"
+    },
+    {
+      "from": "has_order_id",
+      "port": "false",
+      "to": "missing_order_id"
+    },
+    {
+      "from": "get_order",
+      "port": "out",
+      "to": "spend_tier"
+    },
+    {
+      "from": "spend_tier",
+      "port": "platinum",
+      "to": "tag_platinum"
+    },
+    {
+      "from": "spend_tier",
+      "port": "gold",
+      "to": "tag_gold"
+    },
+    {
+      "from": "spend_tier",
+      "port": "default",
+      "to": "tag_standard"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_paid": {
+      "provider": "shopify",
+      "eventType": "orders/paid",
+      "deliveryId": "del_4821",
+      "verified": true,
+      "receivedAt": "2026-01-01T00:00:00.000Z",
+      "payload": {
+        "id": 5678901234,
+        "admin_graphql_api_id": "gid://shopify/Order/5678901234",
+        "name": "#4821",
+        "order_number": 4821,
+        "total_price": "610.00",
+        "currency": "USD",
+        "email": "buyer@shop.test",
+        "financial_status": "paid",
+        "line_items": [
+          {
+            "sku": "JACKET-BLK-L",
+            "quantity": 2,
+            "price": "305.00"
+          }
+        ]
+      }
+    },
+    "get_order": {
+      "order_id": "5678901234",
+      "order_number": "#4821",
+      "name": "#4821",
+      "total_cents": 61000,
+      "total_price": "610.00",
+      "currency": "USD",
+      "fulfillment_status": "unfulfilled",
+      "display_fulfillment_status": "UNFULFILLED",
+      "financial_status": "paid",
+      "tags": [],
+      "note": null,
+      "email": "buyer@shop.test",
+      "customer_email": "buyer@shop.test",
+      "customer_id": "88001234",
+      "fulfillment_orders": [
+        {
+          "id": "99004821",
+          "status": "open"
+        }
+      ],
+      "holdable_fulfillment_orders": [
+        {
+          "id": "99004821",
+          "status": "open"
+        }
+      ]
+    }
+  }
+}

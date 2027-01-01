@@ -1,0 +1,304 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const OUTPUT_PATH = path.join(ROOT, 'docs', 'COMPATIBILITY-MATRIX.md');
+const EXTENSIONS_DIST = path.join(ROOT, 'packages', 'extensions', 'dist', 'index.js');
+const COMMERCE_MCP_DIST = path.join(ROOT, 'packages', 'commerce-mcp', 'dist', 'index.js');
+
+function formatAnnotations(annotations) {
+  const flags = [];
+  if (annotations.readOnlyHint) flags.push('readOnly');
+  if (annotations.idempotentHint) flags.push('idempotent');
+  if (annotations.destructiveHint) flags.push('destructive');
+  return flags.length > 0 ? flags.join(', ') : 'none';
+}
+
+function escapeCell(value) {
+  return String(value).replace(/\|/g, '\\|');
+}
+
+export async function generateCompatibilityMatrix() {
+  if (!existsSync(EXTENSIONS_DIST) || !existsSync(COMMERCE_MCP_DIST)) {
+    throw new Error(
+      'Built artifacts missing. Run: pnpm --filter @archwayai/flows-extensions --filter @archwayai/flows-commerce-mcp build',
+    );
+  }
+
+  const [
+    { TOP25_CONNECTOR_PACK },
+    {
+      BUILTIN_COMMERCE_PROVIDERS,
+      LIVE_SANDBOX_VERIFICATION_STATUS,
+      WORKFLOW_TESTED_TOOLS,
+      WORKFLOW_TESTED_WORKFLOWS,
+      buildCommerceToolRegistry,
+    },
+  ] = await Promise.all([
+    import(pathToFileURL(EXTENSIONS_DIST).href),
+    import(pathToFileURL(COMMERCE_MCP_DIST).href),
+  ]);
+
+  const builtinProviderSet = new Set(BUILTIN_COMMERCE_PROVIDERS);
+  const registry = buildCommerceToolRegistry({
+    host: '127.0.0.1',
+    port: 0,
+    bearerToken: 'matrix-introspection-placeholder',
+    mode: 'live',
+    demoMode: false,
+    timeoutMs: 10_000,
+    maxResponseBytes: 1_048_576,
+    maxRequestBytes: 1_048_576,
+    providers: {},
+    openApiPacks: [],
+    openApiAuth: {},
+    credentials: [],
+  });
+
+  if (!Array.isArray(WORKFLOW_TESTED_WORKFLOWS) || WORKFLOW_TESTED_WORKFLOWS.length !== 10) {
+    throw new Error(
+      `Expected 10 workflows in WORKFLOW_TESTED_WORKFLOWS, found ${Array.isArray(WORKFLOW_TESTED_WORKFLOWS) ? WORKFLOW_TESTED_WORKFLOWS.length : 'invalid'}`,
+    );
+  }
+  const workflowTestedToolSet = new Set(WORKFLOW_TESTED_TOOLS);
+  for (const toolName of workflowTestedToolSet) {
+    if (!registry.tools.has(toolName)) {
+      throw new Error(`WORKFLOW_TESTED_TOOLS lists "${toolName}" which is not registered in commerce-mcp`);
+    }
+  }
+
+  const toolToProvider = new Map();
+  const builtinConnectors = [];
+  const catalogedOnlyConnectors = [];
+
+  let totalCatalogTools = 0;
+  let totalExecutableTools = 0;
+  let totalWorkflowTestedTools = 0;
+  let totalContractTestedTools = 0;
+  let totalCatalogedOnlyTools = 0;
+
+  for (const connector of TOP25_CONNECTOR_PACK) {
+    const isBuiltin = builtinProviderSet.has(connector.slug);
+    const enrichedTools = [];
+    let workflowTestedCount = 0;
+    let contractTestedCount = 0;
+
+    for (const tool of connector.tools) {
+      totalCatalogTools += 1;
+      toolToProvider.set(tool.name, connector.name);
+
+      let status;
+      let runtimePath;
+      if (!isBuiltin) {
+        status = 'Cataloged';
+        runtimePath = 'Descriptor-only catalog pin (OpenAPI pack / Archway Connect)';
+        totalCatalogedOnlyTools += 1;
+      } else {
+        if (!registry.tools.has(tool.name)) {
+          throw new Error(`Built-in connector "${connector.slug}" tool "${tool.name}" is missing from commerce-mcp registry`);
+        }
+        totalExecutableTools += 1;
+        if (workflowTestedToolSet.has(tool.name)) {
+          status = 'Workflow tested';
+          runtimePath = '`@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks)';
+          workflowTestedCount += 1;
+          totalWorkflowTestedTools += 1;
+        } else {
+          status = 'Contract tested';
+          runtimePath = '`@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks)';
+          contractTestedCount += 1;
+          totalContractTestedTools += 1;
+        }
+      }
+
+      enrichedTools.push({
+        connectorSlug: connector.slug,
+        connectorName: connector.name,
+        tool,
+        status,
+        runtimePath,
+      });
+    }
+
+    const entry = {
+      connector,
+      isBuiltin,
+      tools: enrichedTools,
+      workflowTestedCount,
+      contractTestedCount,
+    };
+    if (isBuiltin) builtinConnectors.push(entry);
+    else catalogedOnlyConnectors.push(entry);
+  }
+
+  const shopifyEntry = builtinConnectors.find(c => c.connector.slug === 'shopify');
+  const shopifyToolCount = shopifyEntry ? shopifyEntry.tools.length : 0;
+  const workflowTestedProviderCount = builtinConnectors.filter(c => c.workflowTestedCount > 0).length;
+
+  const lines = [
+    '<!-- Generated by scripts/generate-compatibility-matrix.mjs. Do not edit manually. -->',
+    '<!-- Regenerate: node scripts/generate-compatibility-matrix.mjs | Drift check: node scripts/generate-compatibility-matrix.mjs --check -->',
+    '',
+    '# Archway Flows Connector & Tool Compatibility Matrix',
+    '',
+    'This matrix is generated directly from structured exports in `@archwayai/flows-extensions` (`TOP25_CONNECTOR_PACK`) and `@archwayai/flows-commerce-mcp` (`buildCommerceToolRegistry`, `WORKFLOW_TESTED_WORKFLOWS`, `WORKFLOW_TESTED_TOOLS`). Run `node scripts/generate-compatibility-matrix.mjs --check` to verify it has not drifted from code.',
+    '',
+    '## Live Sandbox Verification Status',
+    '',
+    `- **Shopify Partners dev-store / live provider sandboxes:** ${LIVE_SANDBOX_VERIFICATION_STATUS}.`,
+    '- Every `Workflow tested` and `Contract tested` entry below is enforced in CI against real loopback HTTP/GraphQL mock servers and strict `connect-tool-digest/v1` schema-hash parity — never via regex guessing over test source.',
+    '',
+    '## Summary',
+    '',
+    '| Metric | Value |',
+    '| --- | --- |',
+    `| Curated catalog connectors (\`TOP25_CONNECTOR_PACK\`) | ${TOP25_CONNECTOR_PACK.length} |`,
+    `| Built-in executable providers (\`@archwayai/flows-commerce-mcp\`) | ${builtinConnectors.length} |`,
+    `| Built-in executable tools (\`@archwayai/flows-commerce-mcp\`) | ${totalExecutableTools} |`,
+    `| Shopify Admin \`2026-10\` built-in tools | ${shopifyToolCount} |`,
+    `| Providers covered by 10-merchant-workflow E2E suite | ${workflowTestedProviderCount} |`,
+    `| Tools classified \`Workflow tested\` | ${totalWorkflowTestedTools} |`,
+    `| Tools classified \`Contract tested\` | ${totalContractTestedTools} |`,
+    `| Catalog-only providers (OpenAPI pack / Archway Connect) | ${catalogedOnlyConnectors.length} |`,
+    `| Tools classified \`Cataloged\` | ${totalCatalogedOnlyTools} |`,
+    `| Total curated catalog tools | ${totalCatalogTools} |`,
+    `| Live Shopify Partners dev-store verification | ${LIVE_SANDBOX_VERIFICATION_STATUS} |`,
+    '',
+    '## Status Legend',
+    '',
+    '| Status | Meaning |',
+    '| --- | --- |',
+    '| **Workflow tested** | Built-in executable handler in `@archwayai/flows-commerce-mcp`, explicitly listed in `WORKFLOW_TESTED_TOOLS` and runtime-verified in `packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts` across positive, negative, duplicate/idempotency, unavailable-provider fail-closed, and safe-recovery paths against controlled HTTP/GraphQL mocks. |',
+    '| **Contract tested** | Built-in executable handler in `@archwayai/flows-commerce-mcp` with `connect-tool-digest/v1` schema-hash parity against `TOP25_CONNECTOR_PACK` and provider contract tests (`packages/commerce-mcp/test/commerce-mcp.test.ts`, `packages/commerce-mcp/test/connectors-and-vault.test.ts`) against controlled HTTP/GraphQL mocks. |',
+    '| **Cataloged** | Descriptor-only schema pin (`connect-tool-digest/v1`) in `@archwayai/flows-extensions` (`TOP25_CONNECTOR_PACK`); no built-in handler in `@archwayai/flows-commerce-mcp`. Requires an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect. |',
+    '',
+    '## 10-Merchant-Workflow E2E Coverage (Controlled HTTP/GraphQL Mocks)',
+    '',
+    'Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts), including workflow-driven execution of all 10 real [`examples/standalone/*.flow.json`](../examples/standalone/README.md) definitions (unpinned, evaluated with real `@archwayai/flows-config` kernel expressions/filters and verified against live `tools/list` digests). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.',
+    '',
+    '| # | Merchant Workflow | Providers | Workflow-Tested Tools | Scenarios Verified |',
+    '| ---: | --- | --- | --- | --- |',
+  ];
+
+  for (const wf of WORKFLOW_TESTED_WORKFLOWS) {
+    const sortedTools = [...wf.tools].sort();
+    const providerNames = [...new Set(sortedTools.map(t => toolToProvider.get(t) ?? 'Unknown'))].sort();
+    const toolList = sortedTools.map(t => `\`${t}\``).join(', ');
+    lines.push(
+      `| ${wf.number} | ${escapeCell(wf.title)} | ${escapeCell(providerNames.join(', '))} | ${toolList} | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |`,
+    );
+  }
+
+  lines.push(
+    '',
+    '## Idempotency & Retry Guarantees',
+    '',
+    'Operation-level deduplication and retry semantics span three distinct layers across `@archwayai/flows-commerce-mcp` and `crates/flows-worker`:',
+    '',
+    '| Layer | Guarantee | Operations | Operational Notes |',
+    '| --- | --- | --- | --- |',
+    '| **Provider-native idempotency** | Upstream API enforces set semantics, unique event/external IDs, or forwarded `Idempotency-Key` headers. | Shopify tags (`shopify_add_*_tag*`, `shopify_remove_*_tags`), notes (`shopify_update_order_note`), metafields (`shopify_set_metafield`), archive/publish/hide/release-hold; Stripe `stripe_create_refund` (`Idempotency-Key`); Resend `resend_send_email` (`Idempotency-Key`); Klaviyo `klaviyo_track_event` (`unique_id`), `klaviyo_add_profile_to_list`; HubSpot `hubspot_upsert_deal` (`archway_external_id`), `hubspot_associate_records` (`PUT`); Zendesk tag `PUT` tools; Recharge `recharge_skip_charge`; OpenAPI `non_idempotent` actions (`Idempotency-Key`). | Survives sidecar restarts and multi-replica deployments. |',
+    '| **In-process coalescing + bounded TTL cache** | Concurrent identical `Idempotency-Key` requests coalesce via `inFlightByKey` into **one** upstream HTTP call; completed responses cache for 1 hour (up to 2,000 entries per handler instance), and failed in-flight entries evict in `finally` so retries proceed cleanly. | `slack_post_message` (in-flight coalescing + 1h TTL cache keyed by `orgId + profileSlug + idempotencyKey`); `hubspot_log_note` (1h TTL cache keyed by `orgId + profileSlug + external_id`). | Process-local memory only; does not persist across sidecar restarts or multiple unsharded replicas. |',
+    '| **Temporal single-attempt policy (`max_attempts = 1`)** | `crates/flows-worker` enforces `RetryPolicy::maximum_attempts(1)` on every `non_idempotent` step, warrant-governed `connect_tool`, and `agent` with `allowGovernedWrites: true`. Read-only (`sideEffects: "none"`) and naturally idempotent (`sideEffects: "idempotent"`) actions default to 3 attempts with exponential backoff. | All `non_idempotent` actions (`shopify_capture_payment`, `shopify_hold_fulfillment_order`, `shopify_cancel_order`, `shopify_create_draft_order`, `shopify_send_order_invoice`, `shopify_add_order_line_item`, `shopify_graphql_request`, `gorgias_create_ticket`, `gorgias_add_internal_note`, `zendesk_create_ticket`, `google_sheets_append_row`, `loop_returns_approve_return`, `slack_post_message`, `stripe_create_refund`, `resend_send_email`). | Prevents automatic duplicate charges, holds, tickets, or rows on ambiguous network errors; operators recover explicitly via approval/replay. |',
+  );
+
+  lines.push(
+    '',
+    `## Built-In Executable Providers (${builtinConnectors.length} Providers, ${totalExecutableTools} Tools)`,
+    '',
+    '| Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status |',
+    '| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |',
+  );
+
+  for (const entry of builtinConnectors) {
+    const { connector, tools, workflowTestedCount, contractTestedCount } = entry;
+    const providerStatus = workflowTestedCount > 0 ? '**Workflow tested**' : '**Contract tested**';
+    lines.push(
+      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | ${workflowTestedCount} | ${contractTestedCount} | ${providerStatus} |`,
+    );
+  }
+
+  lines.push(
+    '',
+    `## Cataloged Providers (${catalogedOnlyConnectors.length} Providers, ${totalCatalogedOnlyTools} Tools)`,
+    '',
+    'These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations`, and `schemaHash` descriptors in `@archwayai/flows-extensions`, but do not have built-in handlers in `@archwayai/flows-commerce-mcp`. Wire them via an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect.',
+    '',
+    '| Provider | Slug | Category | Auth | Polling | Tools | Status |',
+    '| --- | --- | --- | --- | --- | ---: | --- |',
+  );
+
+  for (const entry of catalogedOnlyConnectors) {
+    const { connector, tools } = entry;
+    lines.push(
+      `| ${escapeCell(connector.name)} | \`${connector.slug}\` | ${connector.category} | \`${connector.authKind}\` | ${connector.supportsPolling ? 'Yes' : 'No'} | ${tools.length} | Cataloged (OpenAPI pack / Archway Connect) |`,
+    );
+  }
+
+  lines.push(
+    '',
+    `## Complete Tool-by-Tool Matrix (${totalCatalogTools} Tools Across ${TOP25_CONNECTOR_PACK.length} Providers)`,
+    '',
+    '| Provider | Tool | Kind | Side Effects | Annotations | Status | Execution Path |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  );
+
+  const orderedEntries = [...builtinConnectors, ...catalogedOnlyConnectors];
+  for (const entry of orderedEntries) {
+    for (const item of entry.tools) {
+      const { tool, status, runtimePath } = item;
+      const statusBadge = status === 'Workflow tested'
+        ? '**Workflow tested**'
+        : status === 'Contract tested'
+          ? '**Contract tested**'
+          : 'Cataloged';
+      lines.push(
+        `| ${escapeCell(item.connectorName)} | \`${tool.name}\` | \`${tool.kind}\` | \`${tool.sideEffects}\` | ${formatAnnotations(tool.annotations)} | ${statusBadge} | ${runtimePath} |`,
+      );
+    }
+  }
+
+  lines.push('');
+
+  return {
+    markdown: lines.join('\n'),
+    summary: {
+      catalogProviders: TOP25_CONNECTOR_PACK.length,
+      builtinProviders: builtinConnectors.length,
+      catalogedOnlyProviders: catalogedOnlyConnectors.length,
+      executableTools: totalExecutableTools,
+      shopifyTools: shopifyToolCount,
+      workflowTestedTools: totalWorkflowTestedTools,
+      contractTestedTools: totalContractTestedTools,
+      catalogedOnlyTools: totalCatalogedOnlyTools,
+      totalCatalogTools,
+    },
+  };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const checkOnly = process.argv.includes('--check');
+  const { markdown, summary } = await generateCompatibilityMatrix();
+  if (checkOnly) {
+    if (!existsSync(OUTPUT_PATH)) {
+      console.error(`FAIL: ${path.relative(ROOT, OUTPUT_PATH)} does not exist. Run: node scripts/generate-compatibility-matrix.mjs`);
+      process.exit(1);
+    }
+    const existing = readFileSync(OUTPUT_PATH, 'utf8');
+    if (existing !== markdown) {
+      console.error(`FAIL: ${path.relative(ROOT, OUTPUT_PATH)} drifted from code. Run: node scripts/generate-compatibility-matrix.mjs`);
+      process.exit(1);
+    }
+    console.log(
+      `Compatibility matrix OK: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
+    );
+  } else {
+    writeFileSync(OUTPUT_PATH, markdown, 'utf8');
+    console.log(
+      `Wrote ${path.relative(ROOT, OUTPUT_PATH)}: ${summary.executableTools} executable tools across ${summary.builtinProviders} providers (${summary.shopifyTools} Shopify; ${summary.workflowTestedTools} Workflow tested, ${summary.contractTestedTools} Contract tested) + ${summary.catalogedOnlyTools} Cataloged tools across ${summary.catalogedOnlyProviders} providers.`,
+    );
+  }
+}

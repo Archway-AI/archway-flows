@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   evaluateFilter,
+  importN8nWorkflow,
   scanRawSecrets,
   simulateFlowDryRun,
   validateFlowDefinition,
@@ -68,8 +69,47 @@ test('every Top-25 connector tool has closed schemas, 4-flag annotations, exact 
     }
   }
   assert.ok(seenTools.has('zendesk_list_tickets'));
+  assert.ok(seenTools.has('zendesk_create_ticket'));
+  assert.ok(seenTools.has('zendesk_add_ticket_tag'));
+  assert.ok(seenTools.has('stripe_get_customer'));
+  assert.ok(seenTools.has('klaviyo_add_profile_to_list'));
+  assert.ok(seenTools.has('gorgias_create_ticket'));
+  const shopify = TOP25_CONNECTOR_PACK.find(c => c.slug === 'shopify')!;
+  assert.equal(shopify.tools.length, 26);
+  for (const name of [
+    'shopify_get_order_data',
+    'shopify_get_product_data',
+    'shopify_get_inventory_data',
+  ]) {
+    const tool = shopify.tools.find(t => t.name === name)!;
+    assert.ok(tool, `missing ${name}`);
+    assert.equal(tool.sideEffects, 'none');
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+    assert.equal(tool.annotations.idempotentHint, true);
+  }
+  const capturePayment = shopify.tools.find(t => t.name === 'shopify_capture_payment')!;
+  assert.equal(capturePayment.sideEffects, 'non_idempotent');
+  assert.equal(capturePayment.annotations.destructiveHint, true);
+  assert.equal(capturePayment.annotations.idempotentHint, false);
+  const addLineItem = shopify.tools.find(t => t.name === 'shopify_add_order_line_item')!;
+  assert.equal(addLineItem.sideEffects, 'non_idempotent');
+  assert.equal(addLineItem.annotations.destructiveHint, false);
+  assert.equal(addLineItem.annotations.idempotentHint, false);
+  for (const name of ['shopify_archive_order', 'shopify_hide_product', 'shopify_publish_product']) {
+    const tool = shopify.tools.find(t => t.name === name)!;
+    assert.ok(tool, `missing ${name}`);
+    assert.equal(tool.sideEffects, 'idempotent');
+    assert.equal(tool.annotations.idempotentHint, true);
+    assert.equal(tool.annotations.destructiveHint, false);
+  }
+  const slackPost = exported.find(t => t.name === 'slack_post_message')!;
+  assert.equal(slackPost.sideEffects, 'non_idempotent');
+  assert.equal(slackPost.annotations.idempotentHint, false);
+  assert.equal(slackPost.annotations.readOnlyHint, false);
+  assert.equal(slackPost.annotations.destructiveHint, false);
   assert.equal(exported.length, totalTools);
-  assert.ok(totalTools >= 52);
+  assert.ok(totalTools >= 70);
   assert.equal(validateJsonSchema({ type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), true);
   assert.equal(matchesJsonSchema({ id: '550e8400-e29b-41d4-a716-446655440000' }, { type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), true);
   assert.equal(matchesJsonSchema({ id: 'not-a-uuid' }, { type: 'object', properties: { id: { type: 'string', format: 'uuid' } }, additionalProperties: false }), false);
@@ -124,7 +164,7 @@ test('Top-25 lookup and filtering return isolated deep clones', () => {
 });
 
 test('all Top-25 starter templates validate strictly, align with flow-definition JSON schema, and dry-run cleanly', async () => {
-  assert.equal(TOP25_STARTER_TEMPLATES.length, 4);
+  assert.equal(TOP25_STARTER_TEMPLATES.length, 14);
   const toolHashes = new Map(exportTop25ConnectTools().map(t => [t.name, t.schemaHash]));
   const flowSchema = JSON.parse(
     readFileSync(new URL('../../../schemas/flow-definition.v1.schema.json', import.meta.url), 'utf8'),
@@ -169,4 +209,178 @@ test('all Top-25 starter templates validate strictly, align with flow-definition
   const holdNode = shipstation.definition.nodes.find(n => n.id === 'wait_warehouse_ack') as { filter?: unknown };
   assert.equal(evaluateFilter(holdNode.filter, { status: 'acknowledged' }), true);
   assert.equal(evaluateFilter(holdNode.filter, { status: 'escalated' }), false);
+});
+
+test('n8n Manual -> Shopify Get Order -> Slack Post Message imports cleanly with TOP25_CONNECTOR_PACK descriptors and flags placeholders without them', async () => {
+  const workflow = {
+    name: 'Shopify Order Alert',
+    nodes: [
+      { name: 'Manual Trigger', type: 'n8n-nodes-base.manualTrigger', parameters: {} },
+      {
+        name: 'Get Order',
+        type: 'n8n-nodes-base.shopify',
+        parameters: { resource: 'order', operation: 'get', orderId: '={{ $json.orderId }}' },
+      },
+      {
+        name: 'Post Slack',
+        type: 'n8n-nodes-base.slack',
+        parameters: {
+          resource: 'message',
+          operation: 'post',
+          channel: '#ops',
+          text: '=Order {{ $json.order_number }}',
+        },
+      },
+    ],
+    connections: {
+      'Manual Trigger': { main: [[{ node: 'Get Order', type: 'main', index: 0 }]] },
+      'Get Order': { main: [[{ node: 'Post Slack', type: 'main', index: 0 }]] },
+    },
+  };
+
+  const exportedTools = exportTop25ConnectTools();
+  const toolSchemas = new Map(
+    exportedTools.map(tool => [
+      tool.name,
+      {
+        name: tool.name,
+        schemaHash: tool.schemaHash,
+        inputSchema: tool.inputSchema as Record<string, unknown>,
+        readOnly: tool.sideEffects === 'none',
+        idempotent: tool.sideEffects === 'idempotent',
+        nonIdempotent: tool.sideEffects === 'non_idempotent',
+      },
+    ]),
+  );
+
+  const withDescriptors = importN8nWorkflow(workflow, { toolDescriptors: exportedTools });
+  assert.equal(withDescriptors.ok, true, JSON.stringify(withDescriptors.report.validation.findings));
+  assert.equal(withDescriptors.report.migrationStatus, 'complete');
+  assert.deepEqual(withDescriptors.report.unresolvedPlaceholderIds, []);
+  assert.deepEqual(withDescriptors.report.manualReviewNodeIds, []);
+
+  const nodes = withDescriptors.definition.nodes as Array<Record<string, unknown>>;
+  const connectTools = nodes.filter(node => node.type === 'connect_tool');
+  assert.equal(connectTools.length, 2);
+  assert.equal(connectTools[0]!.tool, 'shopify_get_order');
+  assert.equal(connectTools[0]!.sideEffects, 'none');
+  assert.equal(connectTools[1]!.tool, 'slack_post_message');
+  assert.equal(connectTools[1]!.sideEffects, 'non_idempotent');
+
+  const schemaValidation = validateFlowDefinition(withDescriptors.definition, {
+    strict: true,
+    toolSchemas,
+  });
+  assert.deepEqual(
+    schemaValidation.findings.filter(f => f.severity === 'error'),
+    [],
+    JSON.stringify(schemaValidation.findings),
+  );
+  const wasmWith = await validateFlow(withDescriptors.definition);
+  assert.deepEqual(wasmWith.errors, [], JSON.stringify(wasmWith.errors));
+  assert.equal(wasmWith.valid, true);
+
+  const withoutDescriptors = importN8nWorkflow(workflow);
+  assert.equal(withoutDescriptors.ok, true, JSON.stringify(withoutDescriptors.report.validation.findings));
+  assert.equal(withoutDescriptors.report.migrationStatus, 'partial');
+  assert.deepEqual(withoutDescriptors.report.unresolvedPlaceholderIds, ['get_order', 'post_slack']);
+  assert.deepEqual(withoutDescriptors.report.manualReviewNodeIds, []);
+  const placeholderNodes = withoutDescriptors.definition.nodes as Array<Record<string, unknown>>;
+  for (const id of ['get_order', 'post_slack']) {
+    const node = placeholderNodes.find(candidate => candidate.id === id);
+    assert.ok(node, `expected placeholder node ${id}`);
+    assert.equal(node.type, 'noop');
+    assert.equal(node.migrationPlaceholder, true);
+    assert.equal((node.config as Record<string, unknown> | undefined)?.migrationPlaceholder, true);
+  }
+  const wasmWithout = await validateFlow(withoutDescriptors.definition);
+  assert.deepEqual(wasmWithout.errors, [], JSON.stringify(wasmWithout.errors));
+  assert.equal(wasmWithout.valid, true);
+});
+
+test('Top-25 shopify_list_orders closed schema validates imported financial_status/fulfillment_status filters and surfaces dropped params + cardinality mismatch', async () => {
+  const exportedTools = exportTop25ConnectTools().map(tool => {
+    if (tool.name !== 'shopify_list_orders') return tool;
+    const inputSchema = tool.inputSchema as { properties?: Record<string, unknown> };
+    if (inputSchema.properties?.financial_status && inputSchema.properties?.fulfillment_status) {
+      return tool;
+    }
+    return {
+      ...tool,
+      inputSchema: {
+        ...inputSchema,
+        properties: {
+          ...(inputSchema.properties ?? {}),
+          financial_status: { type: 'string', maxLength: 32 },
+          fulfillment_status: { type: 'string', maxLength: 32 },
+        },
+      },
+    };
+  });
+  const toolSchemas = new Map(
+    exportedTools.map(tool => [
+      tool.name,
+      {
+        name: tool.name,
+        schemaHash: tool.schemaHash,
+        inputSchema: tool.inputSchema as Record<string, unknown>,
+        readOnly: tool.sideEffects === 'none',
+        idempotent: tool.sideEffects === 'idempotent',
+        nonIdempotent: tool.sideEffects === 'non_idempotent',
+      },
+    ]),
+  );
+
+  const imported = importN8nWorkflow(
+    {
+      name: 'Shopify Paid Orders Alert',
+      nodes: [
+        { name: 'Shopify Trigger', type: 'n8n-nodes-base.shopifyTrigger', parameters: { topic: 'orders/paid' } },
+        {
+          name: 'Get Paid Orders',
+          type: 'n8n-nodes-base.shopify',
+          parameters: {
+            resource: 'order',
+            operation: 'getAll',
+            returnAll: true,
+            options: { financialStatus: 'paid', fulfillmentStatus: 'unfulfilled' },
+          },
+        },
+        {
+          name: 'Notify Slack',
+          type: 'n8n-nodes-base.slack',
+          parameters: {
+            resource: 'message',
+            operation: 'post',
+            channel: '#orders',
+            text: '=Order {{ $json.name }}',
+          },
+        },
+      ],
+      connections: {
+        'Shopify Trigger': { main: [[{ node: 'Get Paid Orders', type: 'main', index: 0 }]] },
+        'Get Paid Orders': { main: [[{ node: 'Notify Slack', type: 'main', index: 0 }]] },
+      },
+    },
+    { toolDescriptors: exportedTools },
+  );
+
+  assert.equal(imported.ok, true, JSON.stringify(imported.report.validation.findings));
+  assert.deepEqual((imported.definition.trigger as Record<string, unknown>).eventTypes, ['orders/paid']);
+  const listNode = (imported.definition.nodes as Array<Record<string, unknown>>).find(n => n.tool === 'shopify_list_orders');
+  assert.deepEqual(listNode?.args, { financial_status: 'paid', fulfillment_status: 'unfulfilled' });
+  assert.equal(imported.report.migrationStatus, 'partial');
+  assert.equal(imported.report.migrationAssessment.status, 'needs_review');
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_PARAMETER_DROPPED'));
+  assert.ok(imported.report.warnings.some(w => w.code === 'N8N_COLLECTION_CARDINALITY_MISMATCH'));
+
+  const schemaValidation = validateFlowDefinition(imported.definition, { strict: true, toolSchemas });
+  assert.deepEqual(
+    schemaValidation.findings.filter(f => f.severity === 'error'),
+    [],
+    JSON.stringify(schemaValidation.findings),
+  );
+  const wasm = await validateFlow(imported.definition);
+  assert.deepEqual(wasm.errors, [], JSON.stringify(wasm.errors));
+  assert.equal(wasm.valid, true);
 });

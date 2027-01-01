@@ -6,3 +6,4 @@ export * from './otel.js';
 export * from './runner.js';
 export * from './agent-loop.js';
 export * from './server.js';
+export * from './main.js';

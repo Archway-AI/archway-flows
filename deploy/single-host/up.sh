@@ -18,7 +18,7 @@ for arg in "$@"; do
   case "${arg}" in
     -h|--help)
       echo "Usage: ./deploy/single-host/up.sh"
-      echo "Generates or completes .env with local secrets and starts Postgres 18, Temporal, flows-api, flows-worker, and flows-studio."
+      echo "Generates or completes .env with local secrets and starts Postgres 18, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio."
       exit 0
       ;;
     *)
@@ -39,7 +39,7 @@ is_blank_env_value() {
 
 default_value_for_key() {
   case "$1" in
-    POSTGRES_ADMIN_PASSWORD|FLOWS_APP_PASSWORD|ARCHWAY_FLOWS_INTERNAL_SECRET|ARCHWAY_FLOWS_BRIDGE_SECRET|ARCHWAY_FLOWS_TOKEN|ARCHWAY_FLOWS_WEBHOOK_SECRET|ACTION_LEDGER_API_KEY)
+    POSTGRES_ADMIN_PASSWORD|FLOWS_APP_PASSWORD|ARCHWAY_FLOWS_INTERNAL_SECRET|ARCHWAY_FLOWS_BRIDGE_SECRET|ARCHWAY_FLOWS_TOKEN|ARCHWAY_FLOWS_WEBHOOK_SECRET|ARCHWAY_FLOWS_FORWARDED_IP_SECRET|COMMERCE_MCP_TOKEN)
       openssl rand -hex 32
       ;;
     ARCHWAY_FLOWS_ORG_ID)
@@ -48,11 +48,8 @@ default_value_for_key() {
     ARCHWAY_FLOWS_INGRESS_ORG_SLUG)
       printf '%s\n' "demo"
       ;;
-    ARCHWAY_FLOWS_SINGLE_TENANT_DEV|ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY)
+    ARCHWAY_FLOWS_SINGLE_TENANT_DEV|ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY|ARCHWAY_FLOWS_STANDALONE_APPROVALS|COMMERCE_MCP_DEMO_MODE)
       printf '%s\n' "1"
-      ;;
-    ACTION_LEDGER_URL)
-      printf '%s\n' "http://127.0.0.1:4110"
       ;;
     *)
       return 1
@@ -67,12 +64,14 @@ REQUIRED_KEYS=(
   ARCHWAY_FLOWS_BRIDGE_SECRET
   ARCHWAY_FLOWS_TOKEN
   ARCHWAY_FLOWS_WEBHOOK_SECRET
+  ARCHWAY_FLOWS_FORWARDED_IP_SECRET
   ARCHWAY_FLOWS_ORG_ID
   ARCHWAY_FLOWS_INGRESS_ORG_SLUG
   ARCHWAY_FLOWS_SINGLE_TENANT_DEV
   ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY
-  ACTION_LEDGER_URL
-  ACTION_LEDGER_API_KEY
+  ARCHWAY_FLOWS_STANDALONE_APPROVALS
+  COMMERCE_MCP_TOKEN
+  COMMERCE_MCP_DEMO_MODE
 )
 
 ensure_env_file() {
@@ -88,15 +87,21 @@ ARCHWAY_FLOWS_INTERNAL_SECRET=$(openssl rand -hex 32)
 ARCHWAY_FLOWS_BRIDGE_SECRET=$(openssl rand -hex 32)
 ARCHWAY_FLOWS_TOKEN=$(openssl rand -hex 32)
 ARCHWAY_FLOWS_WEBHOOK_SECRET=$(openssl rand -hex 32)
+ARCHWAY_FLOWS_FORWARDED_IP_SECRET=$(openssl rand -hex 32)
 ARCHWAY_FLOWS_ORG_ID=org_demo
 ARCHWAY_FLOWS_INGRESS_ORG_SLUG=demo
 ARCHWAY_FLOWS_SINGLE_TENANT_DEV=1
 ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=1
 
-# Standalone authoring and simulation work out of the box with this loopback placeholder.
-# Live governed approvals pair with a running Action Ledger instance.
-ACTION_LEDGER_URL=http://127.0.0.1:4110
-ACTION_LEDGER_API_KEY=$(openssl rand -hex 32)
+# Bundled OSS Commerce MCP connector sidecar (demo fixtures enabled until real provider keys are added).
+COMMERCE_MCP_TOKEN=$(openssl rand -hex 32)
+COMMERCE_MCP_DEMO_MODE=1
+
+# Built-in standalone approvals work out of the box when ACTION_LEDGER_URL and ACTION_LEDGER_API_KEY are left blank.
+# Setting both switches flows-worker from built-in standalone approvals to an external Action Ledger instance.
+ARCHWAY_FLOWS_STANDALONE_APPROVALS=1
+ACTION_LEDGER_URL=
+ACTION_LEDGER_API_KEY=
 EOF
     chmod 600 "${TMP_ENV}"
     mv "${TMP_ENV}" "${ENV_FILE}"
@@ -110,7 +115,7 @@ EOF
   local line key val
   while IFS= read -r line || [[ -n "${line}" ]]; do
     case "${line}" in
-      POSTGRES_ADMIN_PASSWORD=*|FLOWS_APP_PASSWORD=*|ARCHWAY_FLOWS_INTERNAL_SECRET=*|ARCHWAY_FLOWS_BRIDGE_SECRET=*|ARCHWAY_FLOWS_TOKEN=*|ARCHWAY_FLOWS_WEBHOOK_SECRET=*|ARCHWAY_FLOWS_ORG_ID=*|ARCHWAY_FLOWS_INGRESS_ORG_SLUG=*|ARCHWAY_FLOWS_SINGLE_TENANT_DEV=*|ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=*|ACTION_LEDGER_URL=*|ACTION_LEDGER_API_KEY=*)
+      POSTGRES_ADMIN_PASSWORD=*|FLOWS_APP_PASSWORD=*|ARCHWAY_FLOWS_INTERNAL_SECRET=*|ARCHWAY_FLOWS_BRIDGE_SECRET=*|ARCHWAY_FLOWS_TOKEN=*|ARCHWAY_FLOWS_WEBHOOK_SECRET=*|ARCHWAY_FLOWS_FORWARDED_IP_SECRET=*|ARCHWAY_FLOWS_ORG_ID=*|ARCHWAY_FLOWS_INGRESS_ORG_SLUG=*|ARCHWAY_FLOWS_SINGLE_TENANT_DEV=*|ARCHWAY_FLOWS_STUDIO_SINGLE_TENANT_PROXY=*|ARCHWAY_FLOWS_STANDALONE_APPROVALS=*|COMMERCE_MCP_TOKEN=*|COMMERCE_MCP_DEMO_MODE=*)
         key="${line%%=*}"
         val="${line#*=}"
         seen_keys="${seen_keys}${key}|"
@@ -154,6 +159,7 @@ ensure_env_file
 
 ENV_API_PORT=""
 ENV_STUDIO_PORT=""
+ENV_MCP_PORT=""
 ENV_TEMPORAL_PORT=""
 ENV_TEMPORAL_UI_PORT=""
 ENV_PG_PORT=""
@@ -166,6 +172,7 @@ while IFS='=' read -r key val || [[ -n "${key}${val}" ]]; do
   case "${key}" in
     FLOWS_API_PORT) [[ -n "${val}" ]] && ENV_API_PORT="${val}" ;;
     FLOWS_STUDIO_PORT) [[ -n "${val}" ]] && ENV_STUDIO_PORT="${val}" ;;
+    COMMERCE_MCP_PORT) [[ -n "${val}" ]] && ENV_MCP_PORT="${val}" ;;
     TEMPORAL_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_PORT="${val}" ;;
     TEMPORAL_UI_PORT) [[ -n "${val}" ]] && ENV_TEMPORAL_UI_PORT="${val}" ;;
     FLOWS_PG_PORT) [[ -n "${val}" ]] && ENV_PG_PORT="${val}" ;;
@@ -174,17 +181,19 @@ done < "${ENV_FILE}"
 
 API_PORT="${FLOWS_API_PORT:-${ENV_API_PORT:-4101}}"
 STUDIO_PORT="${FLOWS_STUDIO_PORT:-${ENV_STUDIO_PORT:-4102}}"
+MCP_PORT="${COMMERCE_MCP_PORT:-${ENV_MCP_PORT:-4105}}"
 TEMPORAL_PORT_OUT="${TEMPORAL_PORT:-${ENV_TEMPORAL_PORT:-7233}}"
 TEMPORAL_UI_PORT_OUT="${TEMPORAL_UI_PORT:-${ENV_TEMPORAL_UI_PORT:-8233}}"
 PG_PORT="${FLOWS_PG_PORT:-${ENV_PG_PORT:-5439}}"
 
-echo "Starting Postgres 18, db-init, Temporal, flows-api, flows-worker, and flows-studio..."
+echo "Starting Postgres 18, db-init, Temporal, commerce-mcp, flows-api, flows-worker, and flows-studio..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait --wait-timeout "${WAIT_TIMEOUT}"
 
 echo ""
 echo "Archway Flows standalone stack is running."
 echo "  Flows Studio       http://127.0.0.1:${STUDIO_PORT}"
 echo "  API Readiness      http://127.0.0.1:${API_PORT}/readyz"
+echo "  Commerce MCP       http://127.0.0.1:${MCP_PORT}/healthz"
 echo "  Agent Card         http://127.0.0.1:${API_PORT}/.well-known/agent-card.json"
 echo "  Temporal UI        http://127.0.0.1:${TEMPORAL_UI_PORT_OUT}"
 echo "  Temporal gRPC      127.0.0.1:${TEMPORAL_PORT_OUT}"

@@ -15,11 +15,11 @@ export function chatCompletionsPrompt(request: Pick<ModelTurnRequest, 'messages'
   const messages = request.messages.map(m => m.role === 'assistant' ? { role: m.role, content: m.content ?? null, ...(m.toolCalls ? { tool_calls: m.toolCalls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } })) } : {}) } : m.role === 'tool' ? { role: m.role, tool_call_id: m.toolCallId, name: m.name, content: m.content } : m);
   return { messages, ...(request.tools.length > 0 ? { tools: request.tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) } : {}), ...(request.outputSchema ? { response_format: { type: 'json_schema', json_schema: { name: 'agent_output', schema: request.outputSchema } } } : {}) };
 }
-export interface OpenAiCompatibleProviderOptions { baseUrl: string; apiKey?: string; defaultModel?: string; system?: string; maxResponseBytes?: number; requestTimeoutMs?: number; allowInsecureLocalhostForTests?: boolean; fetch?: typeof fetch; extraHeaders?: Readonly<Record<string, string>> }
+export interface OpenAiCompatibleProviderOptions { baseUrl: string; apiKey?: string; defaultModel?: string; system?: string; maxResponseBytes?: number; requestTimeoutMs?: number; allowInsecureLocalhostForTests?: boolean; allowLoopbackHttp?: boolean; fetch?: typeof fetch; extraHeaders?: Readonly<Record<string, string>> }
 export class OpenAiCompatibleProvider implements AgentModelProvider {
   readonly system: string; readonly defaultModel?: string; private readonly url: URL;
   constructor(private readonly options: OpenAiCompatibleProviderOptions) {
-    this.system = options.system ?? 'openai_compatible'; this.defaultModel = options.defaultModel; this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests);
+    this.system = options.system ?? 'openai_compatible'; this.defaultModel = options.defaultModel; this.url = safeUrl(options.baseUrl, options.allowInsecureLocalhostForTests, options.allowLoopbackHttp);
     const path = this.url.pathname.replace(/\/+$/, '');
     this.url.pathname = path.endsWith('/chat/completions') ? path : `${path}${path.endsWith('/v1') ? '/chat/completions' : '/v1/chat/completions'}`;
     this.url.search = ''; this.url.hash = '';

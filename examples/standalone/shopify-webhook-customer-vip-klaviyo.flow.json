@@ -1,0 +1,390 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-webhook-customer-vip-klaviyo",
+  "title": "Tag repeat VIP customers and sync to Klaviyo",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_paid",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/paid"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_customer",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+        },
+        "customer_id": {
+          "$expr": "str(coalesce(trigger.payload.customer.admin_graphql_api_id, trigger.payload.customer.id))"
+        },
+        "email": {
+          "$expr": "str(coalesce(trigger.payload.email, trigger.payload.customer.email))"
+        }
+      }
+    },
+    {
+      "id": "has_required_ids",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.extract_customer.output.order_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.extract_customer.output.customer_id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "get_customer",
+      "type": "query",
+      "tool": "shopify_get_customer",
+      "schemaHash": "sha256:2c2826f792af6e92d8037342bf5c8551bc5deb42bff014e1b8894c9c3b8002f3",
+      "sideEffects": "none",
+      "args": {
+        "customer_id": {
+          "$expr": "steps.extract_customer.output.customer_id"
+        }
+      }
+    },
+    {
+      "id": "is_repeat_vip",
+      "type": "branch",
+      "condition": {
+        "op": "gte",
+        "path": "steps.get_customer.output.orders_count",
+        "value": 3
+      }
+    },
+    {
+      "id": "tag_vip_customer",
+      "type": "connect_tool",
+      "tool": "shopify_add_customer_tags",
+      "schemaHash": "sha256:f3a11ea7e034e39a8f223521d3b6ee0c54a70811912c231852361795b9f6f991",
+      "sideEffects": "idempotent",
+      "args": {
+        "customer_id": {
+          "$expr": "steps.get_customer.output.customer_id"
+        },
+        "tags": [
+          "vip",
+          "repeat-buyer"
+        ]
+      }
+    },
+    {
+      "id": "resolve_vip_email",
+      "type": "transform",
+      "output": {
+        "resolved_email": {
+          "$expr": "trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email)))"
+        },
+        "at_parts_count": {
+          "$expr": "len(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"))"
+        },
+        "local_part": {
+          "$expr": "str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 0))"
+        },
+        "local_len": {
+          "$expr": "len(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 0)))"
+        },
+        "domain_part": {
+          "$expr": "str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 1))"
+        },
+        "tld_len": {
+          "$expr": "len(str(at(split(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 1)), \".\"), -1)))"
+        }
+      }
+    },
+    {
+      "id": "has_valid_email_format",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.resolve_vip_email.output.resolved_email",
+            "value": ""
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": " "
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\t"
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\n"
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\r"
+            }
+          },
+          {
+            "op": "eq",
+            "path": "steps.resolve_vip_email.output.at_parts_count",
+            "value": 2
+          },
+          {
+            "op": "gte",
+            "path": "steps.resolve_vip_email.output.local_len",
+            "value": 1
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "starts_with",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "ends_with",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": ".."
+            }
+          },
+          {
+            "op": "contains",
+            "path": "steps.resolve_vip_email.output.domain_part",
+            "value": "."
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "starts_with",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "ends_with",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": ".."
+            }
+          },
+          {
+            "op": "gte",
+            "path": "steps.resolve_vip_email.output.tld_len",
+            "value": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "track_klaviyo",
+      "type": "connect_tool",
+      "tool": "klaviyo_track_event",
+      "schemaHash": "sha256:7827037ffcdd088a4b2cf5dd8ea62bd7f91bdd8113948d4b889ebf353274eca6",
+      "sideEffects": "idempotent",
+      "args": {
+        "profile_id": {
+          "$expr": "steps.resolve_vip_email.output.resolved_email"
+        },
+        "metric_name": "VIP Order Placed",
+        "event_id": {
+          "$expr": "concat(\"vip-order:\", steps.extract_customer.output.order_id)"
+        }
+      }
+    },
+    {
+      "id": "tag_vip_missing_email_review",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_customer.output.order_id"
+        },
+        "tag": "vip-klaviyo-email-missing-review"
+      }
+    },
+    {
+      "id": "notify_vip_slack",
+      "type": "connect_tool",
+      "tool": "slack_post_message",
+      "schemaHash": "sha256:0b40b38a45a4c0d3f88e2db6865599e6200d4278778f2c376d656af05b92d079",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"vip-slack:\", steps.extract_customer.output.order_id)"
+      },
+      "args": {
+        "channel": "#vip-concierge",
+        "text": {
+          "$expr": "concat(\"VIP customer \", steps.get_customer.output.customer_id, \" placed order \", steps.extract_customer.output.order_id, \".\")"
+        }
+      }
+    },
+    {
+      "id": "skip_non_vip",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_paid",
+      "port": "out",
+      "to": "extract_customer"
+    },
+    {
+      "from": "extract_customer",
+      "port": "out",
+      "to": "has_required_ids"
+    },
+    {
+      "from": "has_required_ids",
+      "port": "true",
+      "to": "get_customer"
+    },
+    {
+      "from": "has_required_ids",
+      "port": "false",
+      "to": "skip_non_vip"
+    },
+    {
+      "from": "get_customer",
+      "port": "out",
+      "to": "is_repeat_vip"
+    },
+    {
+      "from": "is_repeat_vip",
+      "port": "true",
+      "to": "tag_vip_customer"
+    },
+    {
+      "from": "tag_vip_customer",
+      "port": "out",
+      "to": "resolve_vip_email"
+    },
+    {
+      "from": "resolve_vip_email",
+      "port": "out",
+      "to": "has_valid_email_format"
+    },
+    {
+      "from": "has_valid_email_format",
+      "port": "true",
+      "to": "track_klaviyo"
+    },
+    {
+      "from": "track_klaviyo",
+      "port": "out",
+      "to": "notify_vip_slack"
+    },
+    {
+      "from": "has_valid_email_format",
+      "port": "false",
+      "to": "tag_vip_missing_email_review"
+    },
+    {
+      "from": "tag_vip_missing_email_review",
+      "port": "out",
+      "to": "notify_vip_slack"
+    },
+    {
+      "from": "is_repeat_vip",
+      "port": "false",
+      "to": "skip_non_vip"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_paid": {
+      "provider": "shopify",
+      "eventType": "orders/paid",
+      "deliveryId": "del_5510",
+      "verified": true,
+      "receivedAt": "2026-01-01T00:00:00.000Z",
+      "payload": {
+        "id": 5678905510,
+        "admin_graphql_api_id": "gid://shopify/Order/5678905510",
+        "name": "#5510",
+        "total_price": "240.00",
+        "currency": "USD",
+        "email": "vip@example.com",
+        "customer": {
+          "id": 88001234,
+          "admin_graphql_api_id": "gid://shopify/Customer/88001234",
+          "email": "vip@example.com",
+          "orders_count": 5,
+          "total_spent": "1450.00"
+        },
+        "line_items": [
+          {
+            "sku": "ROAST-SUB-1",
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    "get_customer": {
+      "customer_id": "88001234",
+      "email": "vip@example.com",
+      "first_name": "Maya",
+      "last_name": "Chen",
+      "state": "enabled",
+      "tags": [
+        "repeat"
+      ],
+      "orders_count": 5,
+      "total_spent": "1450.00",
+      "currency": "USD",
+      "email_marketing_consent": "subscribed"
+    }
+  }
+}

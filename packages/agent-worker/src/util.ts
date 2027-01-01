@@ -1,11 +1,12 @@
 import { scanRawSecrets } from '@archwayai/flows-config';
 import { AgentError } from './provider.js';
 
-export function safeUrl(value: string, local = false): URL {
+export function safeUrl(value: string, local = false, allowLoopbackHttp = false): URL {
   if (local && process.env.NODE_ENV === 'production') throw new Error('Insecure test endpoints are disabled in production');
   let url: URL;
   try { url = new URL(value); } catch { throw new Error('Invalid endpoint URL'); }
-  if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && local && ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)))) throw new Error('Endpoint must use HTTPS');
+  const loopbackPermitted = (local || allowLoopbackHttp) && ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname);
+  if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopbackPermitted))) throw new Error('Endpoint must use HTTPS');
   return url;
 }
 export function assertSafeObject(value: unknown): boolean {
