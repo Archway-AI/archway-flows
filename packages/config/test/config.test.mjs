@@ -3233,3 +3233,157 @@ test('Rust parity: exact decimal arithmetic, env: llm.credentialRef, error trigg
     );
   }
 });
+
+test('simulateFlowDryRun classifies explicit executionKind and provenanceSummary across all step categories', async () => {
+  const { simulateFlowDryRun } = await import('../dist/index.js');
+  const schemaHash = `sha256:${'a'.repeat(64)}`;
+  const base = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'provenance-classification',
+    title: 'Provenance classification',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+  };
+
+  // 1. Executed (deterministic + hooks), simulated (read-only external), pinned, suppressed (writes/approval/blob_put/cli), skipped (draft + untaken branch)
+  const mixedFlow = {
+    ...base,
+    nodes: [
+      { id: 'split', type: 'split_out', input: { $expr: 'trigger' }, path: 'items' },
+      { id: 'shape', type: 'transform', input: { $expr: 'trigger' }, fields: { count: { $expr: 'len(steps.split.output)' } } },
+      { id: 'check', type: 'branch', condition: { op: 'gt', path: 'steps.shape.output.count', value: 0 } },
+      { id: 'untaken', type: 'noop' },
+      { id: 'read_query', type: 'query', tool: 'shopify_get_order', schemaHash, args: { order_id: 'ord_1' } },
+      { id: 'ro_tool', type: 'connect_tool', tool: 'shopify_get_order', schemaHash, args: { order_id: 'ord_1' }, sideEffects: 'none' },
+      { id: 'http_get', type: 'http_request', method: 'GET', url: 'https://api.example.com/status', sideEffects: 'none' },
+      { id: 'llm_preview', type: 'llm', provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize order' },
+      { id: 'agent_ro', type: 'agent', allowedTools: ['shopify_get_order'], maxSteps: 2, timeoutMs: 5000, outputSchema: { type: 'object', properties: { summary: { type: 'string' } } } },
+      { id: 'agent_loop_ro', type: 'agent_loop', allowedTools: ['shopify_get_order'], instructions: 'Inspect order', writePolicy: 'read_only', maxTurns: 2, maxTokens: 512, timeoutMs: 5000 },
+      { id: 'code_no_hook', type: 'code', language: 'javascript', code: 'export default function run(i) { return i; }', input: { $expr: 'trigger' } },
+      { id: 'wait_step', type: 'wait', durationSec: 5 },
+      { id: 'pinned_http', type: 'http_request', method: 'POST', url: 'https://api.example.com/pinned', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'draft_step', type: 'transform', input: { $expr: 'trigger' }, runMode: 'draft' },
+      { id: 'approve', type: 'approval', input: { order_id: 'ord_1' } },
+      { id: 'write_tool', type: 'connect_tool', tool: 'slack_post_message', schemaHash, args: { channel: '#ops', text: 'hi' }, sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'http_post', type: 'http_request', method: 'POST', url: 'https://api.example.com/orders', sideEffects: 'non_idempotent', idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'blob_store', type: 'file_transform', operation: 'blob_put', url: 'https://files.example.com/upload', source: { $expr: 'trigger.payload' }, idempotencyKey: { $expr: 'trigger.event_id' } },
+      { id: 'cli_step', type: 'cli', command: 'echo', args: ['ok'], runnerQueue: 'flows-runner-default', risk: 'high', idempotencyKey: { $expr: 'trigger.event_id' } },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'split' },
+      { from: 'split', port: 'out', to: 'shape' },
+      { from: 'shape', port: 'out', to: 'check' },
+      { from: 'check', port: 'false', to: 'untaken' },
+      { from: 'check', port: 'true', to: 'read_query' },
+      { from: 'read_query', port: 'out', to: 'ro_tool' },
+      { from: 'ro_tool', port: 'out', to: 'http_get' },
+      { from: 'http_get', port: 'out', to: 'llm_preview' },
+      { from: 'llm_preview', port: 'out', to: 'agent_ro' },
+      { from: 'agent_ro', port: 'out', to: 'agent_loop_ro' },
+      { from: 'agent_loop_ro', port: 'out', to: 'code_no_hook' },
+      { from: 'code_no_hook', port: 'out', to: 'pinned_http' },
+      { from: 'pinned_http', port: 'out', to: 'draft_step' },
+      { from: 'draft_step', port: 'out', to: 'approve' },
+      { from: 'approve', port: 'approved', to: 'write_tool' },
+      { from: 'write_tool', port: 'out', to: 'http_post' },
+      { from: 'http_post', port: 'out', to: 'blob_store' },
+      { from: 'blob_store', port: 'out', to: 'cli_step' },
+      { from: 'cli_step', port: 'out', to: 'wait_step' },
+    ],
+  };
+
+  const simNoHooks = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+  });
+  assert.equal(simNoHooks.ok, true, simNoHooks.error);
+  const kindById = Object.fromEntries(simNoHooks.steps.map(s => [s.nodeId, s.executionKind]));
+  assert.equal(kindById.split, 'executed');
+  assert.equal(kindById.shape, 'executed');
+  assert.equal(kindById.check, 'executed');
+  assert.equal(kindById.wait_step, 'executed');
+  assert.equal(kindById.read_query, 'simulated');
+  assert.equal(kindById.ro_tool, 'simulated');
+  assert.equal(kindById.http_get, 'simulated');
+  assert.equal(kindById.llm_preview, 'simulated');
+  assert.equal(kindById.agent_ro, 'simulated');
+  assert.equal(kindById.agent_loop_ro, 'simulated');
+  assert.equal(kindById.code_no_hook, 'simulated');
+  assert.equal(kindById.pinned_http, 'pinned');
+  assert.equal(kindById.draft_step, 'skipped');
+  assert.equal(kindById.approve, 'suppressed');
+  assert.equal(kindById.write_tool, 'suppressed');
+  assert.equal(kindById.http_post, 'suppressed');
+  assert.equal(kindById.blob_store, 'suppressed');
+  assert.equal(kindById.cli_step, 'suppressed');
+
+  assert.deepEqual(simNoHooks.provenanceSummary.executed, ['split', 'shape', 'check', 'wait_step']);
+  assert.deepEqual(simNoHooks.provenanceSummary.simulated, [
+    'read_query',
+    'ro_tool',
+    'http_get',
+    'llm_preview',
+    'agent_ro',
+    'agent_loop_ro',
+    'code_no_hook',
+  ]);
+  assert.deepEqual(simNoHooks.provenanceSummary.pinned, ['pinned_http']);
+  assert.deepEqual(simNoHooks.provenanceSummary.suppressed, [
+    'approve',
+    'write_tool',
+    'http_post',
+    'blob_store',
+    'cli_step',
+  ]);
+  assert.deepEqual(simNoHooks.provenanceSummary.skipped, ['draft_step', 'untaken']);
+  assert.equal(simNoHooks.provenanceSummary.executedExternalWrites, 0);
+
+  // 2. Supplying evaluateCode and onReadOnlyTool upgrades those steps from simulated -> executed
+  const simWithHooks = await simulateFlowDryRun(mixedFlow, {
+    triggerPayload: { event_id: 'evt_1', items: [{ id: 1 }], payload: 'hello' },
+    pinData: { pinned_http: { status: 200, body: { ok: true } } },
+    onReadOnlyTool: () => ({ id: 'ord_1', status: 'paid' }),
+    evaluateCode: (_node, input) => ({ evaluated: true, count: input.items.length }),
+  });
+  assert.equal(simWithHooks.ok, true, simWithHooks.error);
+  const hookKindById = Object.fromEntries(simWithHooks.steps.map(s => [s.nodeId, s.executionKind]));
+  assert.equal(hookKindById.read_query, 'executed');
+  assert.equal(hookKindById.code_no_hook, 'executed');
+  assert.ok(simWithHooks.provenanceSummary.executed.includes('read_query'));
+  assert.ok(simWithHooks.provenanceSummary.executed.includes('code_no_hook'));
+  assert.equal(simWithHooks.provenanceSummary.simulated.includes('read_query'), false);
+  assert.equal(simWithHooks.provenanceSummary.simulated.includes('code_no_hook'), false);
+
+  // 3. Paused manual step and its unreached downstream node both land in skipped
+  const manualPauseFlow = {
+    ...base,
+    nodes: [
+      { id: 'prep', type: 'transform', input: { $expr: 'trigger' } },
+      { id: 'gate', type: 'http_request', method: 'POST', url: 'https://api.example.com/go', runMode: 'manual', idempotencyKey: 'k1' },
+      { id: 'after_gate', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'prep' },
+      { from: 'prep', port: 'out', to: 'gate' },
+      { from: 'gate', port: 'out', to: 'after_gate' },
+    ],
+  };
+  const simManual = await simulateFlowDryRun(manualPauseFlow);
+  assert.equal(simManual.ok, true, simManual.error);
+  assert.equal(simManual.steps.find(s => s.nodeId === 'gate')?.executionKind, 'skipped');
+  assert.deepEqual(simManual.provenanceSummary.executed, ['prep']);
+  assert.deepEqual(simManual.provenanceSummary.skipped, ['gate', 'after_gate']);
+  assert.equal(simManual.provenanceSummary.executedExternalWrites, 0);
+
+  // 4. Invalid flow still exposes a well-formed empty provenanceSummary
+  const invalidSim = await simulateFlowDryRun({ invalid: true });
+  assert.equal(invalidSim.ok, false);
+  assert.deepEqual(invalidSim.provenanceSummary, {
+    executed: [],
+    simulated: [],
+    pinned: [],
+    suppressed: [],
+    skipped: [],
+    executedExternalWrites: 0,
+  });
+});

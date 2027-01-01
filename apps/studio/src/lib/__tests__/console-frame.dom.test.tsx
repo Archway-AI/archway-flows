@@ -173,7 +173,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
     expect(assistantAside!.querySelector('[role=alert]')?.textContent).toContain('Provider unavailable');
     makeDraft.mockResolvedValueOnce({
       ok: true, mode: 'deterministic', summary: 'Change paths', usedTools: [],
-      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] },
+      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [], provenanceSummary: { executed: [], simulated: [], pinned: [], suppressed: [], skipped: [], executedExternalWrites: 0 } },
       definition: { ...guarded, edges: SAMPLE_FLOW.edges }, validation: { ok: true, findings: [] },
       diff: { addedNodes: [], removedNodes: [], modifiedNodes: [], addedEdges: 1, removedEdges: 2,
         triggerChanged: false, errorFlowChanged: false, tenantChanged: false, slugChanged: false, pinDataChanged: false },
@@ -185,7 +185,7 @@ describe('FlowsAppFrame and CopilotPanel in-frame assistant layout', () => {
     makeDraft.mockResolvedValueOnce({
       ok: true, mode: 'deterministic', summary: 'Review changes', usedTools: [],
       definition: { ...SAMPLE_FLOW, nodes: added }, validation: { ok: true, findings: [] },
-      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [] },
+      simulation: { ok: true, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'succeeded', steps: [], provenanceSummary: { executed: [], simulated: [], pinned: [], suppressed: [], skipped: [], executedExternalWrites: 0 } },
       diff: { addedNodes: added.map(node => node.id), removedNodes: ['step_1'], modifiedNodes: [],
         addedEdges: 0, removedEdges: 0, triggerChanged: false, errorFlowChanged: false,
         tenantChanged: false, slugChanged: false, pinDataChanged: false },

@@ -36,6 +36,30 @@ export type N8nToolDescriptor = ToolSchemaPinDescriptor & {
 
 export type N8nMigrationStatus = 'complete' | 'partial' | 'blocked';
 
+export type N8nMigrationAssessmentStatus = 'ready' | 'needs_review' | 'blocked';
+
+export type N8nMigrationStepDiffStatus = 'translated' | 'placeholder' | 'manual_review' | 'dropped';
+
+export interface N8nMigrationStepDiff {
+  readonly sourceName: string;
+  readonly sourceType: string;
+  readonly translatedId: string | null;
+  readonly translatedType: string | null;
+  readonly status: N8nMigrationStepDiffStatus;
+  readonly note?: string;
+}
+
+export interface N8nMigrationAssessment {
+  readonly status: N8nMigrationAssessmentStatus;
+  readonly totalSteps: number;
+  readonly translatedSteps: number;
+  readonly unresolvedPlaceholderCount: number;
+  readonly manualReviewCount: number;
+  readonly accountsRequired: readonly string[];
+  readonly activationBlocked: boolean;
+  readonly stepDiffs: readonly N8nMigrationStepDiff[];
+}
+
 export interface N8nImportOptions {
   readonly slug?: string;
   readonly title?: string;
@@ -67,10 +91,12 @@ export interface N8nImportReport {
   readonly strippedCredentials: number;
   readonly droppedCycles: number;
   readonly warnings: readonly N8nImportWarning[];
+  readonly notes: readonly string[];
   readonly validation: FlowValidationResult;
   readonly migrationStatus: N8nMigrationStatus;
   readonly unresolvedPlaceholderIds: readonly string[];
   readonly manualReviewNodeIds: readonly string[];
+  readonly migrationAssessment: N8nMigrationAssessment;
 }
 
 export interface N8nImportResult {
@@ -3098,6 +3124,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   const rawNodes: RawN8nNode[] = [];
   const stickyNotes: Array<{ id: string; text: string; x: number; y: number }> = [];
   const warnings: N8nImportWarning[] = [];
+  const notes: string[] = [];
   const importErrorFindings: FlowValidationFinding[] = [];
   const pushImportError = (rule: string, path: string, message: string, nodeName?: string, nodeId?: string) => {
     importErrorFindings.push({ rule, severity: 'error', path, message });
@@ -3616,6 +3643,174 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     }
   }
 
+  interface AutoSplitLoopPlan {
+    readonly loopId: string;
+    readonly splitId: string;
+    readonly splitTitle: string;
+    readonly arraySourceId: string;
+    readonly chainIds: readonly string[];
+  }
+  const autoSplitLoops: AutoSplitLoopPlan[] = [];
+  const autoSplitLoopByArraySource = new Map<string, AutoSplitLoopPlan>();
+  const autoSplitLoopBySplitId = new Map<string, AutoSplitLoopPlan>();
+  const autoWrapSourceToLoop = new Map<string, string>();
+  const autoWrapLoopByMemberId = new Map<string, AutoSplitLoopPlan>();
+  {
+    const rawById = new Map<string, RawN8nNode>();
+    for (const rawNode of reachableActionRawNodes) {
+      const id = nameToId.get(rawNode.name);
+      if (id) rawById.set(id, rawNode);
+    }
+    const autoWrapActionTypes = new Set(['http_request', 'connect_tool', 'transform', 'llm', 'code']);
+    const arrayPassthroughTypes = new Set(['limit', 'sort', 'dedupe']);
+    const hasUnsupportedSplitLoopHelper = (value: unknown, depth = 0): boolean => {
+      if (depth > 24 || value === null || value === undefined) return false;
+      if (typeof value === 'string') {
+        if (!value.includes('$input') && !value.includes('$(')) return false;
+        if (/\$input\s*\.\s*(?:all|last|first|params)\b/.test(value)) return true;
+        if (/\$\(\s*['"][^'"]+['"]\s*\)\s*\.\s*(?:all|last|first)\s*\(/.test(value)) return true;
+        return false;
+      }
+      if (Array.isArray(value)) {
+        return value.some(entry => hasUnsupportedSplitLoopHelper(entry, depth + 1));
+      }
+      if (isRecord(value)) {
+        return Object.values(value).some(entry => hasUnsupportedSplitLoopHelper(entry, depth + 1));
+      }
+      return false;
+    };
+
+    for (const rawNode of reachableActionRawNodes) {
+      if (rawNode.disabled === true) continue;
+      const lower = rawNode.type.toLowerCase();
+      const isSplitOutNode =
+        lower === 'n8n-nodes-base.splitout' ||
+        (lower === 'n8n-nodes-base.itemlists' && classifyItemListsOperation(rawNode.parameters) === 'split_out');
+      if (!isSplitOutNode) continue;
+      const splitId = nameToId.get(rawNode.name)!;
+      if (loopOfNode.has(splitId)) continue;
+
+      let arraySourceId = splitId;
+      const passthroughPrefix: string[] = [];
+      const seenPrefix = new Set<string>([splitId]);
+      while (true) {
+        const outs = edges.filter(edge => edge.from === arraySourceId);
+        if (outs.length !== 1 || outs[0]!.port !== 'out') break;
+        const nextId = outs[0]!.to;
+        if (seenPrefix.has(nextId) || loopOfNode.has(nextId)) break;
+        if ((incomingFrom.get(nextId) ?? []).length !== 1) break;
+        const nextRaw = rawById.get(nextId);
+        if (!nextRaw || nextRaw.disabled === true) break;
+        const nextType = nodeTypeById.get(nextId);
+        if (!nextType || !arrayPassthroughTypes.has(nextType)) break;
+        if (nextType === 'sort' && !planSortNode(nextRaw.parameters).supported) break;
+        if (nextType === 'dedupe' && !planDedupeNode(nextRaw.parameters, slug, nextId).supported) break;
+        seenPrefix.add(nextId);
+        passthroughPrefix.push(nextId);
+        arraySourceId = nextId;
+      }
+
+      const sourceOuts = edges.filter(edge => edge.from === arraySourceId);
+      if (sourceOuts.length !== 1 || sourceOuts[0]!.port !== 'out') continue;
+      const firstId = sourceOuts[0]!.to;
+
+      const chainIds: string[] = [];
+      const seenChain = new Set<string>();
+      let currId: string | null = firstId;
+      let chainValid = false;
+      while (currId !== null) {
+        if (seenChain.has(currId) || loopOfNode.has(currId)) break;
+        const currRaw = rawById.get(currId);
+        if (!currRaw || currRaw.disabled === true) break;
+        const expectedParent = chainIds.length === 0 ? arraySourceId : chainIds[chainIds.length - 1]!;
+        const parents = incomingFrom.get(currId) ?? [];
+        if (parents.length !== 1 || parents[0] !== expectedParent) break;
+        const currType = nodeTypeById.get(currId);
+        if (!currType || !autoWrapActionTypes.has(currType)) break;
+        if (currType === 'code') {
+          const codeParams = currRaw.parameters;
+          const isPython =
+            codeParams.language === 'python' ||
+            codeParams.language === 'pythonNative' ||
+            (typeof codeParams.pythonCode === 'string' &&
+              codeParams.pythonCode.trim().length > 0 &&
+              typeof codeParams.jsCode !== 'string');
+          const rawJs =
+            typeof codeParams.jsCode === 'string'
+              ? codeParams.jsCode
+              : typeof codeParams.functionCode === 'string'
+                ? codeParams.functionCode
+                : '';
+          const isPerItemCode =
+            codeParams.mode === 'runOnceForEachItem' ||
+            currRaw.type.toLowerCase() === 'n8n-nodes-base.functionitem';
+          if (
+            isPython ||
+            !isPerItemCode ||
+            contentHoldsRawSecret(rawJs) ||
+            detectUnsupportedN8nCodeHelpers(rawJs).length > 0
+          ) {
+            break;
+          }
+        }
+        if (hasUnsupportedSplitLoopHelper(currRaw.parameters)) break;
+
+        seenChain.add(currId);
+        chainIds.push(currId);
+
+        const currOuts = edges.filter(edge => edge.from === currId);
+        if (currOuts.length === 0) {
+          chainValid = true;
+          break;
+        }
+        if (currOuts.length === 1 && currOuts[0]!.port === 'out' && chainIds.length < 3) {
+          currId = currOuts[0]!.to;
+        } else {
+          break;
+        }
+      }
+
+      if (!chainValid || chainIds.length === 0) continue;
+      if (reachableActionRawNodes.length + autoSplitLoops.length + 1 >= MAX_N8N_NODES) continue;
+
+      const autoLoopId = toSafeNodeId(`${splitId}_for_each`, usedIds);
+      nodeTypeById.set(autoLoopId, 'for_each');
+
+      const entryEdgeIdx = edges.findIndex(
+        edge => edge.from === arraySourceId && edge.port === 'out' && edge.to === firstId,
+      );
+      if (entryEdgeIdx < 0) continue;
+      edges.splice(
+        entryEdgeIdx,
+        1,
+        { from: arraySourceId, port: 'out', to: autoLoopId },
+        { from: autoLoopId, port: 'item', to: firstId },
+      );
+
+      incomingFrom.set(autoLoopId, [arraySourceId]);
+      incomingFrom.set(firstId, [autoLoopId]);
+
+      const plan: AutoSplitLoopPlan = {
+        loopId: autoLoopId,
+        splitId,
+        splitTitle: rawNode.name,
+        arraySourceId,
+        chainIds,
+      };
+      for (const memberId of chainIds) {
+        loopOfNode.set(memberId, autoLoopId);
+        autoWrapLoopByMemberId.set(memberId, plan);
+      }
+      autoWrapSourceToLoop.set(splitId, autoLoopId);
+      for (const passId of passthroughPrefix) {
+        autoWrapSourceToLoop.set(passId, autoLoopId);
+      }
+      autoSplitLoops.push(plan);
+      autoSplitLoopByArraySource.set(arraySourceId, plan);
+      autoSplitLoopBySplitId.set(splitId, plan);
+    }
+  }
+
   const loopDepthOf = (startId: string): number => {
     const seen = new Set<string>();
     let depth = 0;
@@ -3791,7 +3986,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       ? toSafePathSegments(rawSegments ? `${leadingBracketKey}.${rawSegments}` : leadingBracketKey)
       : rawSegments;
     if (combined === null) return null;
-    if (consumerId !== undefined && nodeTypeById.get(sourceId) === 'for_each' && loopOfNode.get(consumerId) === sourceId) {
+    const mappedAutoLoopId = autoWrapSourceToLoop.get(sourceId);
+    if (
+      consumerId !== undefined &&
+      ((nodeTypeById.get(sourceId) === 'for_each' && loopOfNode.get(consumerId) === sourceId) ||
+        (mappedAutoLoopId !== undefined && loopOfNode.get(consumerId) === mappedAutoLoopId))
+    ) {
       const loopPath = combined ? `loop.item.${combined}` : 'loop.item';
       return isValidKernelPath(loopPath) ? loopPath : null;
     }
@@ -4916,7 +5116,7 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
         converted = buildMigrationPlaceholderNode(nodeId, rawNode.name, rawNode.type, 'python_code_unsupported');
       } else {
         mappedNodes += 1;
-        if (params.mode === 'runOnceForEachItem') {
+        if (params.mode === 'runOnceForEachItem' || lower === 'n8n-nodes-base.functionitem') {
           perItemCodeNodeIds.add(nodeId);
         }
         const rawJs =
@@ -6959,6 +7159,34 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
     }
 
     convertedNodes.push(converted);
+    const autoLoopPlan = autoSplitLoopByArraySource.get(nodeId);
+    if (autoLoopPlan && !severedNodeIds.has(nodeId)) {
+      const upstreamBound = upstreamItemBound(autoLoopPlan.arraySourceId);
+      const loopMaxItems = Number.isFinite(upstreamBound)
+        ? Math.max(1, Math.min(MAX_LOOP_ITEMS, Math.trunc(upstreamBound)))
+        : MAX_LOOP_ITEMS;
+      convertedNodes.push({
+        id: autoLoopPlan.loopId,
+        type: 'for_each',
+        title: `For Each (${safeLabel(autoLoopPlan.splitTitle)})`,
+        items: { $expr: `steps.${autoLoopPlan.arraySourceId}.output` },
+        maxItems: loopMaxItems,
+        maxConcurrency: 1,
+        batchSize: Math.min(25, loopMaxItems),
+      });
+      const sourcePos = positions[autoLoopPlan.arraySourceId];
+      if (sourcePos) {
+        positions[autoLoopPlan.loopId] = { x: sourcePos.x + 120, y: sourcePos.y };
+      }
+      const note = `Compiled implicit n8n per-item fan-out from Split Out "${safeLabel(autoLoopPlan.splitTitle)}" over steps.${autoLoopPlan.arraySourceId}.output into explicit for_each loop "${autoLoopPlan.loopId}" wrapping ${autoLoopPlan.chainIds.join(' -> ')} with explicit loop.item bindings.`;
+      notes.push(note);
+      warnings.push({
+        nodeName: safeLabel(autoLoopPlan.splitTitle),
+        nodeId: autoLoopPlan.loopId,
+        code: 'N8N_SPLIT_OUT_AUTO_LOOPED',
+        message: note,
+      });
+    }
   }
 
   {
@@ -7642,16 +7870,212 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
   };
 
   const finalNodesList = Array.isArray(definition.nodes) ? (definition.nodes as RecordValue[]) : [];
+  const finalNodeById = new Map<string, RecordValue>(
+    finalNodesList.filter(isRecord).map(node => [String(node.id), node]),
+  );
   const unresolvedPlaceholderIds = finalNodesList
     .filter(node => isRecord(node) && isMigrationPlaceholderNode(node))
     .map(node => String(node.id));
-  const liveNodeIds = new Set(finalNodesList.filter(isRecord).map(node => String(node.id)));
+  const liveNodeIds = new Set(finalNodeById.keys());
   const finalManualReviewNodeIds = [...manualReviewNodeIds].filter(id => liveNodeIds.has(id));
+  const finalManualReviewSet = new Set(finalManualReviewNodeIds);
   const migrationStatus: N8nMigrationStatus = !validation.ok
     ? 'blocked'
     : unresolvedPlaceholderIds.length > 0 || finalManualReviewNodeIds.length > 0
       ? 'partial'
       : 'complete';
+
+  const warningByNodeId = new Map<string, N8nImportWarning>();
+  for (const w of warnings) {
+    if (w.nodeId && !warningByNodeId.has(w.nodeId)) {
+      warningByNodeId.set(w.nodeId, w);
+    }
+  }
+  const triggerHasImportError = importErrorFindings.some(f => f.path === '$.trigger' || f.path.startsWith('$.trigger.'));
+
+  const stepDiffs: N8nMigrationStepDiff[] = [];
+  for (const rawNode of rawNodes) {
+    const sourceNodeName = rawNode.name;
+    const sourceNodeType = rawNode.type.slice(0, 160);
+    if (triggerRaw !== null && rawNode === triggerRaw) {
+      const trigWarn = warningByNodeId.get(triggerId);
+      const status: N8nMigrationStepDiffStatus = triggerHasImportError ? 'manual_review' : 'translated';
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: triggerId,
+        translatedType: String(trigger.type),
+        status,
+        ...(trigWarn ? { note: trigWarn.message } : {}),
+      });
+      continue;
+    }
+    if (isTriggerNodeType(rawNode.type)) {
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: null,
+        translatedType: null,
+        status: 'dropped',
+        note: rawNode.disabled === true
+          ? 'Disabled n8n trigger could not be imported as an active trigger.'
+          : 'Secondary trigger ignored; split secondary triggers into separate Flows.',
+      });
+      continue;
+    }
+    if (consumedAiNames.has(rawNode.name)) {
+      const lineage = new Set<string>();
+      let ownerName = rawNode.name;
+      while (aiParentByName.has(ownerName) && !lineage.has(ownerName)) {
+        lineage.add(ownerName);
+        ownerName = aiParentByName.get(ownerName)!;
+      }
+      const ownerId = nameToId.get(ownerName);
+      const ownerNode = ownerId ? finalNodeById.get(ownerId) : undefined;
+      if (rawNode.disabled === true || !ownerId || !ownerNode) {
+        stepDiffs.push({
+          sourceName: sourceNodeName,
+          sourceType: sourceNodeType,
+          translatedId: null,
+          translatedType: null,
+          status: 'dropped',
+          note: rawNode.disabled === true
+            ? 'Disabled AI sub-node was not wired into its parent node.'
+            : 'Parent AI node was not imported.',
+        });
+      } else {
+        stepDiffs.push({
+          sourceName: sourceNodeName,
+          sourceType: sourceNodeType,
+          translatedId: ownerId,
+          translatedType: String(ownerNode.type),
+          status: 'translated',
+          note: `Folded into parent ${String(ownerNode.type)} node "${ownerId}".`,
+        });
+      }
+      continue;
+    }
+
+    const nodeId = nameToId.get(rawNode.name);
+    const finalNode = nodeId ? finalNodeById.get(nodeId) : undefined;
+    if (!nodeId || !finalNode) {
+      const droppedWarn = nodeId ? warningByNodeId.get(nodeId) : undefined;
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: null,
+        translatedType: null,
+        status: 'dropped',
+        note: droppedWarn?.message ?? 'Node was unreachable or pruned during import.',
+      });
+      continue;
+    }
+    if (isMigrationPlaceholderNode(finalNode)) {
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: nodeId,
+        translatedType: 'noop',
+        status: 'placeholder',
+        ...(typeof finalNode.placeholderReason === 'string' ? { note: finalNode.placeholderReason } : {}),
+      });
+      continue;
+    }
+    if (finalManualReviewSet.has(nodeId)) {
+      const reason =
+        typeof finalNode.manualReviewReason === 'string'
+          ? finalNode.manualReviewReason
+          : warningByNodeId.get(nodeId)?.message;
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: nodeId,
+        translatedType: String(finalNode.type),
+        status: 'manual_review',
+        ...(reason ? { note: reason } : {}),
+      });
+      continue;
+    }
+    if (rawNode.disabled === true) {
+      stepDiffs.push({
+        sourceName: sourceNodeName,
+        sourceType: sourceNodeType,
+        translatedId: nodeId,
+        translatedType: String(finalNode.type),
+        status: 'dropped',
+        note: 'Disabled n8n node converted to noop so it will not execute.',
+      });
+      continue;
+    }
+
+    const autoLoopForMember = autoWrapLoopByMemberId.get(nodeId);
+    const autoLoopForSplit = autoSplitLoopBySplitId.get(nodeId);
+    const infoNote = autoLoopForMember
+      ? `Wrapped inside explicit for_each loop "${autoLoopForMember.loopId}" over steps.${autoLoopForMember.arraySourceId}.output.`
+      : autoLoopForSplit
+        ? `Auto-compiled downstream linear chain (${autoLoopForSplit.chainIds.join(' -> ')}) into explicit for_each loop "${autoLoopForSplit.loopId}".`
+        : warningByNodeId.get(nodeId)?.message;
+    stepDiffs.push({
+      sourceName: sourceNodeName,
+      sourceType: sourceNodeType,
+      translatedId: nodeId,
+      translatedType: String(finalNode.type),
+      status: 'translated',
+      ...(infoNote ? { note: infoNote } : {}),
+    });
+  }
+
+  const accountsRequiredSet = new Set<string>();
+  const mappedAccountNodeIds = new Set<string>();
+  for (const mapping of credentialMappings) {
+    if (!mapping.required) continue;
+    if (mapping.suggestedConnectProfile) {
+      accountsRequiredSet.add(mapping.suggestedConnectProfile);
+    }
+    if (mapping.targetFlowNodeId) {
+      mappedAccountNodeIds.add(mapping.targetFlowNodeId);
+    }
+  }
+  const collectConnectProfilesFromSecrets = (value: unknown, depth = 0): void => {
+    if (depth > 24 || value === null || typeof value !== 'object') return;
+    if (isRecord(value) && typeof value.$secretRef === 'string') {
+      const match = /^connect:([^/]+)\//.exec(value.$secretRef);
+      if (match?.[1]) accountsRequiredSet.add(match[1]);
+      return;
+    }
+    for (const child of Object.values(value)) collectConnectProfilesFromSecrets(child, depth + 1);
+  };
+  collectConnectProfilesFromSecrets(trigger);
+  for (const node of finalNodesList) {
+    if (!isRecord(node)) continue;
+    collectConnectProfilesFromSecrets(node);
+    const nodeId = String(node.id);
+    const isAppNode = node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity';
+    if (isAppNode && !mappedAccountNodeIds.has(nodeId)) {
+      const profile =
+        typeof node.connectProfileSlug === 'string' && node.connectProfileSlug.trim()
+          ? node.connectProfileSlug.trim()
+          : connectProfileSlug;
+      accountsRequiredSet.add(profile);
+    }
+  }
+
+  const assessmentStatus: N8nMigrationAssessmentStatus = !validation.ok
+    ? 'blocked'
+    : unresolvedPlaceholderIds.length > 0 || finalManualReviewNodeIds.length > 0
+      ? 'needs_review'
+      : 'ready';
+
+  const migrationAssessment: N8nMigrationAssessment = {
+    status: assessmentStatus,
+    totalSteps: stepDiffs.length,
+    translatedSteps: stepDiffs.filter(diff => diff.status === 'translated').length,
+    unresolvedPlaceholderCount: unresolvedPlaceholderIds.length,
+    manualReviewCount: finalManualReviewNodeIds.length,
+    accountsRequired: [...accountsRequiredSet],
+    activationBlocked: assessmentStatus !== 'ready',
+    stepDiffs,
+  };
 
   const outcome = sweepRawSecrets({
     report: {
@@ -7664,10 +8088,12 @@ export function importN8nWorkflow(rawWorkflow: unknown, options: N8nImportOption
       strippedCredentials,
       droppedCycles,
       warnings,
+      notes,
       validation,
       migrationStatus,
       unresolvedPlaceholderIds,
       manualReviewNodeIds: finalManualReviewNodeIds,
+      migrationAssessment,
     },
     credentialMappings,
   }).value;

@@ -26,6 +26,7 @@ export interface DryRunSimulationOptions {
   readonly onReadOnlyTool?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly onApprovalDryRun?: (node: Node, args: unknown) => unknown | Promise<unknown>;
   readonly codeEvaluator?: (node: Node, input: unknown) => unknown | Promise<unknown>;
+  readonly evaluateCode?: (node: Node, input: unknown) => unknown | Promise<unknown>;
   readonly maxSteps?: number;
   readonly maxStepOutputBytes?: number;
   readonly maxTotalOutputBytes?: number;
@@ -53,9 +54,18 @@ export interface SingleStepSimulationResult {
   readonly inferredFields: readonly InferredOutputField[];
   readonly upstreamStepsExecuted: number;
 }
-export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
+export type DryRunStepExecutionKind = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
+export interface DryRunProvenanceSummary {
+  readonly executed: readonly string[];
+  readonly simulated: readonly string[];
+  readonly pinned: readonly string[];
+  readonly suppressed: readonly string[];
+  readonly skipped: readonly string[];
+  readonly executedExternalWrites: 0;
+}
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly executionKind: DryRunStepExecutionKind; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
-export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
+export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly provenanceSummary: DryRunProvenanceSummary; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
 class UnsafeSimulationData extends Error {}
@@ -685,12 +695,86 @@ function resolve(value: unknown, context: RecordValue, strictKernelExpr = false,
 export async function simulateFlowDryRun(definition: unknown, options: DryRunSimulationOptions = {}): Promise<DryRunSimulationResult> {
   const strictKernelExpr = options.strictKernelExpr === true;
   const resolveVal = (value: unknown, ctx: RecordValue, budget?: OutputByteBudget): unknown => resolve(value, ctx, strictKernelExpr, budget);
+  const emptyProvenance = (): DryRunProvenanceSummary => ({
+    executed: [],
+    simulated: [],
+    pinned: [],
+    suppressed: [],
+    skipped: [],
+    executedExternalWrites: 0,
+  });
   const validation = (options.validator ?? new PureTsFlowValidator({ strict: strictKernelExpr })).validateFlow(definition);
-  if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], error: 'Invalid flow definition', validation };
+  if (!validation.ok) return { ok: false, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks: 0, finalStatus: 'failed', steps: [], provenanceSummary: emptyProvenance(), error: 'Invalid flow definition', validation };
   const steps: DryRunStepTrace[] = []; let executedReadOnlyHooks = 0; let webhookResponse: DryRunWebhookResponse | undefined;
-  const result = (error?: string): DryRunSimulationResult => ({ ok: !error, dryRun: true, executedExternalWrites: 0, executedReadOnlyHooks, finalStatus: error ? 'failed' : 'succeeded', steps, ...(error ? { error } : {}), ...(webhookResponse ? { webhookResponse } : {}) });
+  let allDefinitionNodes: readonly Node[] | undefined;
+  const collectAllNodeIds = (nodeList: readonly Node[], out: string[] = [], depth = 0): string[] => {
+    if (depth > 16) return out;
+    for (const n of nodeList) {
+      out.push(n.id);
+      const inlineBody = extractInlineForEachBody(n);
+      if (inlineBody) collectAllNodeIds(inlineBody.bodyNodes, out, depth + 1);
+    }
+    return out;
+  };
+  const buildProvenanceSummary = (): DryRunProvenanceSummary => {
+    const executed: string[] = [];
+    const simulated: string[] = [];
+    const pinned: string[] = [];
+    const suppressed: string[] = [];
+    const skipped: string[] = [];
+    const seenByKind: Record<DryRunStepExecutionKind, Set<string>> = {
+      executed: new Set<string>(),
+      simulated: new Set<string>(),
+      pinned: new Set<string>(),
+      suppressed: new Set<string>(),
+      skipped: new Set<string>(),
+    };
+    const visitedIds = new Set<string>();
+    const pushUnique = (kind: DryRunStepExecutionKind, id: string) => {
+      if (seenByKind[kind].has(id)) return;
+      seenByKind[kind].add(id);
+      switch (kind) {
+        case 'executed': executed.push(id); break;
+        case 'simulated': simulated.push(id); break;
+        case 'pinned': pinned.push(id); break;
+        case 'suppressed': suppressed.push(id); break;
+        case 'skipped': skipped.push(id); break;
+      }
+    };
+    for (const step of steps) {
+      visitedIds.add(step.nodeId);
+      pushUnique(step.executionKind, step.nodeId);
+    }
+    if (allDefinitionNodes && !options.stopAfterNodeId && !options.restrictToAncestorsByEntry) {
+      for (const id of collectAllNodeIds(allDefinitionNodes)) {
+        if (!visitedIds.has(id)) {
+          pushUnique('skipped', id);
+        }
+      }
+    }
+    return {
+      executed,
+      simulated,
+      pinned,
+      suppressed,
+      skipped,
+      executedExternalWrites: 0,
+    };
+  };
+  const result = (error?: string): DryRunSimulationResult => ({
+    ok: !error,
+    dryRun: true,
+    executedExternalWrites: 0,
+    executedReadOnlyHooks,
+    finalStatus: error ? 'failed' : 'succeeded',
+    steps,
+    provenanceSummary: buildProvenanceSummary(),
+    ...(error ? { error } : {}),
+    ...(webhookResponse ? { webhookResponse } : {}),
+  });
   try {
     if (!isRecord(definition) || !isRecord(definition.trigger) || typeof definition.trigger.id !== 'string' || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) throw new Error('Invalid flow definition');
+    allDefinitionNodes = definition.nodes as Node[];
     const nodes = new Map((definition.nodes as Node[]).map(node => [node.id, node]));
     const edges = definition.edges as Edge[];
     const pins = { ...(isRecord(definition.pinData) ? definition.pinData : {}), ...options.pinData };
@@ -1317,14 +1401,89 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           return '[dry-run]';
       }
     };
+    const classifyExecutionKind = (
+      node: Node,
+      opts: { readonly usedPin: boolean; readonly runMode: NodeRunMode; readonly usedHook?: boolean },
+    ): DryRunStepExecutionKind => {
+      if (opts.usedPin) return 'pinned';
+      if (opts.runMode !== 'live') return 'skipped';
+      if (opts.usedHook) return 'executed';
+      switch (node.type) {
+        case 'branch':
+        case 'switch':
+        case 'transform':
+        case 'split_out':
+        case 'aggregate':
+        case 'sort':
+        case 'limit':
+        case 'dedupe':
+        case 'compare_datasets':
+        case 'wait':
+        case 'for_each':
+        case 'parallel':
+        case 'merge':
+        case 'noop':
+        case 'respond_to_webhook':
+        case 'stop_and_error':
+          return 'executed';
+        case 'llm':
+        case 'query':
+        case 'refresh_entity':
+        case 'code':
+        case 'hold_until':
+          return 'simulated';
+        case 'http_request':
+          return isReadOnlyHttpSpec(node) && node.sideEffects !== 'non_idempotent' ? 'simulated' : 'suppressed';
+        case 'connect_tool':
+          return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
+        case 'agent':
+          return node.allowGovernedWrites === true ? 'suppressed' : 'simulated';
+        case 'agent_loop':
+          return node.writePolicy === 'warrant_required' || node.allowGovernedWrites === true ? 'suppressed' : 'simulated';
+        case 'file_transform':
+          return isBlobPutSpec(node) ? 'suppressed' : 'simulated';
+        case 'approval':
+        case 'cli':
+          return 'suppressed';
+        case 'subflow':
+          return node.sideEffects === 'none' ? 'simulated' : 'suppressed';
+        default:
+          return 'simulated';
+      }
+    };
+    const codeHook = options.codeEvaluator ?? options.evaluateCode;
+    const isJsCodeNodeSpec = (node: Node): boolean =>
+      node.type === 'code' &&
+      typeof node.code === 'string' &&
+      (node.language === undefined ||
+        node.language === 'javascript' ||
+        node.language === 'js' ||
+        node.language === 'typescript' ||
+        node.language === 'ts');
     const executeSingleNode = async (
       node: Node,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
-    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean; paused?: boolean }> => {
+    ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean; paused?: boolean; executionKind: DryRunStepExecutionKind }> => {
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
-      let skippedWrite = false; let port = 'out';
-      const args = (budget?: OutputByteBudget) => resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
+      let skippedWrite = false; let port = 'out'; let usedHook = false;
+      const args = (budget?: OutputByteBudget) => {
+        if (
+          node.type === 'http_request' &&
+          node.args === undefined &&
+          node.params === undefined &&
+          node.query === undefined &&
+          node.input === undefined
+        ) {
+          const preview: RecordValue = {};
+          if (node.method !== undefined) preview.method = node.method;
+          if (node.url !== undefined) preview.url = node.url;
+          if (node.headers !== undefined) preview.headers = node.headers;
+          if (node.body !== undefined) preview.body = node.body;
+          return resolveVal(preview, context, budget);
+        }
+        return resolveVal(node.args ?? node.params ?? node.query ?? node.input ?? {}, context, budget);
+      };
       const readOnly = node.type === 'query' || node.type === 'refresh_entity';
       const external = ['connect_tool', 'query', 'refresh_entity', 'http_request', 'subflow', 'code', 'agent', 'agent_loop', 'cli'].includes(node.type);
       const fileTransform = node.type === 'file_transform';
@@ -1343,7 +1502,14 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         } else {
           syntheticDryRunStepIds.delete(node.id);
         }
-        return { port: 'out', output, usedPin: hasPin, skippedWrite, paused: runMode === 'manual' };
+        return {
+          port: 'out',
+          output,
+          usedPin: hasPin,
+          skippedWrite,
+          paused: runMode === 'manual',
+          executionKind: classifyExecutionKind(node, { usedPin: hasPin, runMode }),
+        };
       }
       if (llmNode) {
         skippedWrite = false;
@@ -1405,19 +1571,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           syntheticDryRunStepIds.delete(node.id);
         }
       } else if (external) {
-        const isJsCodeNode =
-          node.type === 'code' &&
-          typeof node.code === 'string' &&
-          (node.language === undefined ||
-            node.language === 'javascript' ||
-            node.language === 'js' ||
-            node.language === 'typescript' ||
-            node.language === 'ts');
+        const isJsCodeNode = isJsCodeNodeSpec(node);
         skippedWrite = !readOnly;
         validateExternalIdempotency(node);
         if (!hasPin) {
           const externalBudget =
-            (readOnly && options.onReadOnlyTool) || (isJsCodeNode && options.codeEvaluator)
+            (readOnly && options.onReadOnlyTool) || (isJsCodeNode && codeHook)
               ? undefined
               : createStepBudget(node.id);
           const resolvedArgs = args(externalBudget);
@@ -1425,11 +1584,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           if (readOnly && options.onReadOnlyTool) {
             syntheticDryRunStepIds.delete(node.id);
             executedReadOnlyHooks++;
+            usedHook = true;
             output = await options.onReadOnlyTool(node, resolvedArgs);
-          } else if (isJsCodeNode && options.codeEvaluator) {
+          } else if (isJsCodeNode && codeHook) {
             syntheticDryRunStepIds.delete(node.id);
             skippedWrite = false;
-            const evaluated = await options.codeEvaluator(node, resolvedArgs);
+            usedHook = true;
+            const evaluated = await codeHook(node, resolvedArgs);
             if (scanRawSecrets(evaluated).length > 0) {
               throw new UnsafeSimulationData('Raw secrets forbidden in code output');
             }
@@ -2205,7 +2366,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             }
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
             if (stoppedAtTarget) {
-              return { port: 'after_loop', output: null, usedPin: false, skippedWrite: false };
+              return { port: 'after_loop', output: null, usedPin: false, skippedWrite: false, executionKind: 'executed' };
             }
             if (singleStepInsideLoop) {
               break;
@@ -2240,7 +2401,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       } else {
         throw new Error(`Unsupported node type: ${node.type}`);
       }
-      return { port, output, usedPin, skippedWrite };
+      return {
+        port,
+        output,
+        usedPin,
+        skippedWrite,
+        executionKind: classifyExecutionKind(node, { usedPin, runMode, usedHook }),
+      };
     };
     const runParallelMerge = async (
       entryId: string,
@@ -2466,6 +2633,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         let stepUsedPin = false;
         let stepSkippedWrite = false;
         let stepPaused = false;
+        let stepExecutionKind: DryRunStepExecutionKind | undefined;
         let stepError: string | undefined;
 
         if (node.type === 'parallel') {
@@ -2485,6 +2653,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               type: 'parallel',
               status: 'succeeded',
               usedPinData: hasForkPin,
+              executionKind: hasForkPin ? 'pinned' : 'executed',
               output: forkOutput,
             });
             if (options.stopAfterNodeId === node.id) {
@@ -2511,6 +2680,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               }
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
               stepUsedPin = hasMergePin;
+              stepExecutionKind = hasMergePin ? 'pinned' : 'executed';
               stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
             } catch (err) {
               if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
@@ -2532,6 +2702,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             stepUsedPin = res.usedPin;
             stepSkippedWrite = res.skippedWrite;
             stepPaused = res.paused === true;
+            stepExecutionKind = res.executionKind;
           } catch (err) {
             if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
             const rawCode = err instanceof Error ? err.message : String(err);
@@ -2539,12 +2710,28 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
         }
 
+        const resolvedRunMode = resolveRunMode(targetNode as { runMode?: NodeRunMode });
+        const effectiveRunMode: NodeRunMode =
+          resolvedRunMode === 'draft' && (targetNode.type === 'branch' || targetNode.type === 'switch')
+            ? 'live'
+            : resolvedRunMode;
+        const resolvedExecutionKind =
+          stepExecutionKind ??
+          classifyExecutionKind(targetNode, {
+            usedPin: stepUsedPin,
+            runMode: effectiveRunMode,
+            usedHook:
+              ((targetNode.type === 'query' || targetNode.type === 'refresh_entity') && Boolean(options.onReadOnlyTool)) ||
+              (isJsCodeNodeSpec(targetNode) && Boolean(codeHook)),
+          });
+
         if (stepError !== undefined) {
           setStep(targetNode, {
             nodeId: targetNode.id,
             type: targetNode.type,
             status: 'failed',
             usedPinData: false,
+            executionKind: resolvedExecutionKind,
             error: stepError,
           });
           if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
@@ -2568,6 +2755,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             type: targetNode.type,
             status: 'succeeded',
             usedPinData: stepUsedPin,
+            executionKind: resolvedExecutionKind,
             output: stepOutput,
             ...(stepSkippedWrite ? { skippedWrite: true } : {}),
             ...(stepPaused ? { paused: true as const } : {}),
