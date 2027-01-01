@@ -79,6 +79,7 @@ function renderInspector(node: StudioNode, options: {
   dataSource?: StudioDataSource;
   loadOptions?: (picker: import('@archwayai/flows-extensions').ExtensionPicker) => Promise<Array<{ label: string; value: string }>>;
   pickers?: readonly import('@archwayai/flows-extensions').ExtensionPicker[];
+  connectedAccounts?: readonly import('../wave5c-api').ConnectedAccount[] | null;
   onChange?: (next: StudioNode) => void;
 } = {}) {
   const isTrigger = options.isTrigger ?? false;
@@ -103,11 +104,26 @@ function renderInspector(node: StudioNode, options: {
           findings={[]}
           disabled={false}
           connectProfileSlug="store-primary"
+          connectedAccounts={options.connectedAccounts}
           loadOptions={options.loadOptions}
           onChange={onChange}
         />,
       ),
   };
+}
+
+async function selectEditorOption(button: Element | null | undefined, label: string) {
+  expect(button).toBeTruthy();
+  await act(async () => {
+    button!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+    item => item.textContent?.trim() === label,
+  );
+  expect(option, `option "${label}" not found`).toBeTruthy();
+  await act(async () => {
+    option!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
 }
 
 describe('Wired CodeNodeEditor, loadOptions, TriggerTesterModal, and CopilotPanel mode', () => {
@@ -367,6 +383,7 @@ describe('Complete visual node and trigger inspectors', () => {
       [{ id: 'n14', type: 'compare_datasets', keyField: 'id' }, 'Match by key field'],
       [{ id: 'n15', type: 'agent', instructions: 'Triage ticket', allowedTools: ['commerce_get_order'], maxSteps: 5 }, 'Model and provider (LLM)'],
       [{ id: 'n16', type: 'agent_loop', instructions: 'Investigate order', allowedTools: [], maxTurns: 4 }, 'Max turns'],
+      [{ id: 'n17', type: 'llm', provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize order', sideEffects: 'none' }, 'LLM call settings'],
     ];
 
     for (const [node, expectedMarker] of samples) {
@@ -376,6 +393,204 @@ describe('Complete visual node and trigger inspectors', () => {
         Boolean(host.querySelector(`[aria-label="${expectedMarker}"]`));
       expect(hasMarker, `node type ${node.type} missing "${expectedMarker}"`).toBe(true);
     }
+  });
+
+  it('renders and edits standalone llm node fields cleanly without allowedTools or mutable sideEffects', async () => {
+    let latest: StudioNode = {
+      id: 'summarize',
+      type: 'llm',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      instructions: 'Summarize the incoming event and return structured JSON.',
+      maxTokens: 1024,
+      temperature: 0.2,
+      sideEffects: 'none',
+    };
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    mounted.push({ root, host });
+    const dataSource = createStandaloneDataSource();
+    const palette = buildNodePalette(DEFAULT_STUDIO_MANIFESTS, []);
+    const connectedAccounts = [
+      {
+        profileSlug: 'store-primary',
+        displayName: 'OpenAI Key',
+        url: 'https://connect.example.com/openai',
+        authKind: 'api_key',
+        enabled: true,
+        status: 'connected',
+        credentialRef: 'connect:store-primary/openai_api_key',
+      },
+    ];
+
+    const rerender = async (nextNode: StudioNode) => {
+      latest = nextNode;
+      await act(async () => {
+        root.render(
+          <NodeInspector
+            node={latest}
+            flow={makeFlow({ id: 'start', type: 'manual' }, [latest])}
+            dataSource={dataSource}
+            manifests={DEFAULT_STUDIO_MANIFESTS}
+            runSteps={[]}
+            commitFlow={vi.fn()}
+            isTrigger={false}
+            palette={palette}
+            pickers={[]}
+            findings={[]}
+            disabled={false}
+            connectProfileSlug="store-primary"
+            connectedAccounts={connectedAccounts}
+            onChange={updated => {
+              void rerender(updated);
+            }}
+          />,
+        );
+      });
+    };
+
+    await rerender(latest);
+
+    expect(host.textContent).not.toContain('Allowed tools');
+    expect(host.querySelector('[aria-label="Custom tool name"]')).toBeNull();
+    expect(host.textContent).not.toContain('mutationPolicy');
+    expect(host.textContent).toContain('Pure LLM calls have no side effects');
+    expect(host.textContent).toContain('openai · gpt-4o-mini');
+
+    // Switch provider to gateway -> reveals endpointUrl, then switch to anthropic -> clears endpointUrl
+    await selectEditorOption(host.querySelector('[aria-label="LLM provider"]'), 'gateway');
+    expect(latest.provider).toBe('gateway');
+    const gatewayInput = host.querySelector<HTMLInputElement>('[aria-label="LLM gateway URL"]')!;
+    expect(gatewayInput).not.toBeNull();
+    await setInputValue(gatewayInput, 'https://gateway.example.com/v1');
+    expect(latest.endpointUrl).toBe('https://gateway.example.com/v1');
+
+    await selectEditorOption(host.querySelector('[aria-label="LLM provider"]'), 'anthropic');
+    expect(latest.provider).toBe('anthropic');
+    expect(latest.endpointUrl).toBeUndefined();
+    expect(host.querySelector('[aria-label="LLM gateway URL"]')).toBeNull();
+
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="LLM model"]')!, 'claude-sonnet-4-20250514');
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="LLM credential reference"]')!, 'connect:store-primary/anthropic_api_key');
+    await setInputValue(host.querySelector<HTMLTextAreaElement>('[aria-label="System prompt"]')!, 'Return compact JSON only.');
+    await setInputValue(host.querySelector<HTMLTextAreaElement>('[aria-label="LLM instructions"]')!, 'Classify ticket urgency.');
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="Max tokens"]')!, '2048');
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="Temperature"]')!, '0');
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="Max cost (USD)"]')!, '0.75');
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="LLM timeout in milliseconds"]')!, '45000');
+
+    // Edit input expression mode
+    const exprBtn = Array.from(host.querySelectorAll('[aria-label="Input format"] button')).find(
+      b => b.textContent === 'Expression',
+    );
+    await click(exprBtn);
+    expect(latest.input).toEqual({ $expr: 'trigger' });
+
+    // Edit outputSchema with invalid JSON first, then non-object JSON, then valid schema object
+    const schemaArea = host.querySelector<HTMLTextAreaElement>('[aria-label="Output schema JSON"]')!;
+    await setInputValue(schemaArea, '{bad json');
+    expect(host.textContent).toContain('Enter valid JSON for the output schema.');
+    expect(latest.outputSchema).toBeUndefined();
+
+    await setInputValue(schemaArea, '["not-an-object"]');
+    expect(host.textContent).toContain('Output schema must be a JSON object.');
+    expect(latest.outputSchema).toBeUndefined();
+
+    await setInputValue(
+      schemaArea,
+      JSON.stringify({ type: 'object', properties: { urgency: { type: 'string' } }, required: ['urgency'] }),
+    );
+    expect(host.textContent).not.toContain('Enter valid JSON for the output schema.');
+
+    expect(latest).toEqual({
+      id: 'summarize',
+      type: 'llm',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-20250514',
+      credentialRef: 'connect:store-primary/anthropic_api_key',
+      system: 'Return compact JSON only.',
+      instructions: 'Classify ticket urgency.',
+      input: { $expr: 'trigger' },
+      maxTokens: 2048,
+      temperature: 0,
+      maxCostUsd: 0.75,
+      timeoutMs: 45000,
+      outputSchema: {
+        type: 'object',
+        properties: { urgency: { type: 'string' } },
+        required: ['urgency'],
+      },
+      sideEffects: 'none',
+    });
+    expect(Object.hasOwn(latest, 'allowedTools')).toBe(false);
+    expect(Object.hasOwn(latest, 'mutationPolicy')).toBe(false);
+  });
+
+  it('gracefully reads legacy nested node.llm fields and normalizes them to top-level fields on edit', async () => {
+    const legacyNode: StudioNode = {
+      id: 'imported_llm',
+      type: 'llm',
+      instructions: 'Extract order tags.',
+      timeoutMs: 25000,
+      llm: {
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        credentialRef: 'connect:store-primary/gemini_api_key',
+        systemPrompt: 'Follow taxonomy rules.',
+        maxTokens: 512,
+        temperature: 0.3,
+        maxCostUsd: 0.25,
+        responseSchema: {
+          type: 'object',
+          properties: { tags: { type: 'array' } },
+        },
+      },
+    };
+    let latest: StudioNode = legacyNode;
+    const onChange = vi.fn((next: StudioNode) => {
+      latest = next;
+    });
+
+    const host = await renderInspector(legacyNode, { onChange }).mountInspector();
+
+    // Reading legacy nested fields must not fire onChange on mount
+    expect(onChange).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label="LLM provider"]')?.textContent).toContain('gemini');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="LLM model"]')?.value).toBe('gemini-2.5-pro');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="LLM credential reference"]')?.value).toBe(
+      'connect:store-primary/gemini_api_key',
+    );
+    expect(host.querySelector<HTMLTextAreaElement>('[aria-label="System prompt"]')?.value).toBe('Follow taxonomy rules.');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Max tokens"]')?.value).toBe('512');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Temperature"]')?.value).toBe('0.3');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Max cost (USD)"]')?.value).toBe('0.25');
+    expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Output schema JSON"]')?.value).toContain('"tags"');
+
+    // Editing one field normalizes all nested llm properties to top-level without data loss
+    await setInputValue(host.querySelector<HTMLInputElement>('[aria-label="LLM model"]')!, 'gemini-2.5-flash');
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(latest).toEqual({
+      id: 'imported_llm',
+      type: 'llm',
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      credentialRef: 'connect:store-primary/gemini_api_key',
+      system: 'Follow taxonomy rules.',
+      instructions: 'Extract order tags.',
+      maxTokens: 512,
+      temperature: 0.3,
+      maxCostUsd: 0.25,
+      timeoutMs: 25000,
+      outputSchema: {
+        type: 'object',
+        properties: { tags: { type: 'array' } },
+      },
+      sideEffects: 'none',
+    });
+    expect(Object.hasOwn(latest, 'llm')).toBe(false);
+    expect(Object.hasOwn(latest, 'systemPrompt')).toBe(false);
+    expect(Object.hasOwn(latest, 'allowedTools')).toBe(false);
   });
 
   it('aligns AggregateNodeFields with Rust AggregateSpec (op, field, skipNulls, aggregations) and flags legacy groupBy', async () => {

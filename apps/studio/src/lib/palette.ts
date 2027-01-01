@@ -11,7 +11,7 @@ const core: [PaletteCategory, string, string][] = [
   ['Triggers', 'manual', 'Manual trigger'], ['Triggers', 'webhook', 'Webhook trigger'], ['Triggers', 'schedule', 'Schedule trigger'], ['Triggers', 'poll', 'Polling trigger'], ['Triggers', 'form', 'Form trigger'], ['Triggers', 'chat', 'Chat trigger'], ['Triggers', 'email', 'Email trigger'], ['Triggers', 'connections_event', 'Connections event'], ['Triggers', 'subflow', 'Run by another automation'], ['Triggers', 'mcp_tool', 'MCP tool trigger'],
   ['Control flow', 'branch', 'Check'], ['Control flow', 'switch', 'Switch'], ['Control flow', 'wait', 'Wait'], ['Control flow', 'hold_until', 'Hold until'], ['Control flow', 'for_each', 'For each'], ['Control flow', 'parallel', 'Parallel'], ['Control flow', 'merge', 'Merge'], ['Control flow', 'subflow', 'Run another automation'], ['Control flow', 'stop_and_error', 'Stop with error'], ['Control flow', 'noop', 'No operation'],
   ['Data shaping', 'transform', 'Transform'], ['Data shaping', 'split_out', 'Split out'], ['Data shaping', 'aggregate', 'Aggregate'], ['Data shaping', 'sort', 'Sort'], ['Data shaping', 'limit', 'Limit'], ['Data shaping', 'dedupe', 'Deduplicate'], ['Data shaping', 'compare_datasets', 'Compare datasets'],
-  ['Governance', 'approval', 'Ask for approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'agent_loop', 'Agent loop'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
+  ['Governance', 'approval', 'Ask for approval'], ['HTTP & webhooks', 'http_request', 'HTTP request'], ['HTTP & webhooks', 'respond_to_webhook', 'Respond to webhook'], ['AI & compute', 'llm', 'LLM call'], ['AI & compute', 'agent', 'Agent'], ['AI & compute', 'agent_loop', 'Agent loop'], ['AI & compute', 'code', 'Code'], ['AI & compute', 'cli', 'CLI'],
 ];
 export function generateDefaultsFromSchema(schema: JsonSchema | undefined): unknown {
   if (!schema || typeof schema !== 'object') return undefined;
@@ -68,6 +68,7 @@ const coreDefaults: Record<string, Record<string, unknown>> = {
   merge: { mode: 'wait_all_reachable' },
   approval: { ledgerAction: 'org.action.review', risk: 'high', expiresInSec: 86400 },
   http_request: { method: 'GET', url: 'https://example.com', sideEffects: 'none' },
+  llm: { provider: 'openai', model: 'gpt-4o-mini', instructions: 'Summarize the incoming event and return structured JSON.', maxTokens: 1024, temperature: 0.2, sideEffects: 'none' },
   agent: { allowedTools: ['commerce_get_order'], maxSteps: 6, timeoutMs: 30000, outputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   agent_loop: { instructions: 'Review the incoming data and summarize the next action.', allowedTools: ['commerce_get_order'], maxTurns: 4, maxTokens: 4096, timeoutMs: 60000, mutationPolicy: 'read_only', sideEffects: 'none' },
   code: { language: 'javascript', code: 'export default function run(input) {\n  return input;\n}', input: { $expr: 'trigger' } },
@@ -288,7 +289,7 @@ const APP_RANK = new Map<string, number>([...ARCHWAY_APP_LABELS, ...EXTERNAL_APP
 const FLOW_TYPES = new Set(['branch', 'switch', 'wait', 'hold_until', 'for_each', 'parallel', 'merge', 'subflow', 'stop_and_error']);
 const DATA_TYPES = new Set(['transform', 'split_out', 'aggregate', 'sort', 'limit', 'dedupe', 'compare_datasets']);
 const CORE_TYPES = new Set(['code', 'http_request', 'respond_to_webhook', 'cli', 'noop']);
-const AI_TYPES = new Set(['agent', 'agent_loop']);
+const AI_TYPES = new Set(['llm', 'agent', 'agent_loop']);
 
 function humanizeSlug(slug: string): string {
   return slug.split(/[_.-]+/).filter(Boolean).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');

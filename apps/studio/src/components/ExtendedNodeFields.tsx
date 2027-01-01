@@ -1,7 +1,7 @@
 'use client';
 
 import { Checkbox, Disclosure } from '@archwayai/ui/ui';
-import { LLM_PROVIDERS } from '@archwayai/flows-config';
+import { LLM_MAX_COST_USD, LLM_MAX_TOKENS, LLM_PROVIDERS } from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { useState } from 'react';
 import type { StudioNode } from '../lib/types';
@@ -2194,6 +2194,503 @@ function AgentNodeFields({
   );
 }
 
+const LLM_MAX_TIMEOUT_MS = 120_000;
+
+interface LlmNodeValues {
+  readonly provider: string;
+  readonly model: string;
+  readonly system: string;
+  readonly instructions: string;
+  readonly credentialRef: string;
+  readonly endpointUrl: string;
+  readonly maxTokens: number | undefined;
+  readonly temperature: number | undefined;
+  readonly maxCostUsd: number | undefined;
+  readonly timeoutMs: number | undefined;
+  readonly outputSchema: unknown;
+}
+
+function readLlmNodeValues(node: StudioNode): LlmNodeValues {
+  const nested = isRecord(node.llm) ? node.llm : null;
+  const provider =
+    typeof node.provider === 'string' && node.provider.trim()
+      ? node.provider.trim()
+      : typeof nested?.provider === 'string' && nested.provider.trim()
+        ? nested.provider.trim()
+        : 'openai';
+  const model =
+    typeof node.model === 'string'
+      ? node.model
+      : typeof nested?.model === 'string'
+        ? nested.model
+        : '';
+  const system =
+    typeof node.system === 'string'
+      ? node.system
+      : typeof node.systemPrompt === 'string'
+        ? node.systemPrompt
+        : typeof nested?.system === 'string'
+          ? nested.system
+          : typeof nested?.systemPrompt === 'string'
+            ? nested.systemPrompt
+            : '';
+  const instructions = typeof node.instructions === 'string' ? node.instructions : '';
+  const credentialRef =
+    typeof node.credentialRef === 'string'
+      ? node.credentialRef
+      : typeof nested?.credentialRef === 'string'
+        ? nested.credentialRef
+        : '';
+  const endpointUrl =
+    typeof node.endpointUrl === 'string'
+      ? node.endpointUrl
+      : typeof nested?.endpointUrl === 'string'
+        ? nested.endpointUrl
+        : '';
+  const maxTokens =
+    typeof node.maxTokens === 'number' && Number.isFinite(node.maxTokens)
+      ? node.maxTokens
+      : typeof nested?.maxTokens === 'number' && Number.isFinite(nested.maxTokens)
+        ? nested.maxTokens
+        : undefined;
+  const temperature =
+    typeof node.temperature === 'number' && Number.isFinite(node.temperature)
+      ? node.temperature
+      : typeof nested?.temperature === 'number' && Number.isFinite(nested.temperature)
+        ? nested.temperature
+        : undefined;
+  const maxCostUsd =
+    typeof node.maxCostUsd === 'number' && Number.isFinite(node.maxCostUsd)
+      ? node.maxCostUsd
+      : typeof nested?.maxCostUsd === 'number' && Number.isFinite(nested.maxCostUsd)
+        ? nested.maxCostUsd
+        : undefined;
+  const timeoutMs =
+    typeof node.timeoutMs === 'number' && Number.isFinite(node.timeoutMs)
+      ? node.timeoutMs
+      : undefined;
+  const outputSchema =
+    node.outputSchema !== undefined
+      ? node.outputSchema
+      : nested?.responseSchema !== undefined
+        ? nested.responseSchema
+        : nested?.outputSchema;
+  return {
+    provider,
+    model,
+    system,
+    instructions,
+    credentialRef,
+    endpointUrl,
+    maxTokens,
+    temperature,
+    maxCostUsd,
+    timeoutMs,
+    outputSchema,
+  };
+}
+
+function LlmNodeFields({
+  node,
+  disabled,
+  connectProfileSlug,
+  connectedAccounts,
+  onChange,
+  exprCtx,
+}: CoreNodeFieldsProps) {
+  const values = readLlmNodeValues(node);
+  const profileSlug = connectProfileSlug?.trim() || 'default';
+  const secretOptions = (connectedAccounts ?? []).filter(acc => acc.enabled && acc.credentialRef);
+
+  const [maxTokensDraft, setMaxTokensDraft] = useState(() =>
+    values.maxTokens !== undefined ? String(values.maxTokens) : '',
+  );
+  const [syncedMaxTokens, setSyncedMaxTokens] = useState<number | undefined>(values.maxTokens);
+  if (syncedMaxTokens !== values.maxTokens) {
+    setSyncedMaxTokens(values.maxTokens);
+    setMaxTokensDraft(values.maxTokens !== undefined ? String(values.maxTokens) : '');
+  }
+
+  const [temperatureDraft, setTemperatureDraft] = useState(() =>
+    values.temperature !== undefined ? String(values.temperature) : '',
+  );
+  const [syncedTemperature, setSyncedTemperature] = useState<number | undefined>(values.temperature);
+  if (syncedTemperature !== values.temperature) {
+    setSyncedTemperature(values.temperature);
+    setTemperatureDraft(values.temperature !== undefined ? String(values.temperature) : '');
+  }
+
+  const [maxCostDraft, setMaxCostDraft] = useState(() =>
+    values.maxCostUsd !== undefined ? String(values.maxCostUsd) : '',
+  );
+  const [syncedMaxCost, setSyncedMaxCost] = useState<number | undefined>(values.maxCostUsd);
+  if (syncedMaxCost !== values.maxCostUsd) {
+    setSyncedMaxCost(values.maxCostUsd);
+    setMaxCostDraft(values.maxCostUsd !== undefined ? String(values.maxCostUsd) : '');
+  }
+
+  const [timeoutDraft, setTimeoutDraft] = useState(() =>
+    values.timeoutMs !== undefined ? String(values.timeoutMs) : '',
+  );
+  const [syncedTimeout, setSyncedTimeout] = useState<number | undefined>(values.timeoutMs);
+  if (syncedTimeout !== values.timeoutMs) {
+    setSyncedTimeout(values.timeoutMs);
+    setTimeoutDraft(values.timeoutMs !== undefined ? String(values.timeoutMs) : '');
+  }
+
+  const externalSchemaSig = values.outputSchema === undefined ? '' : JSON.stringify(values.outputSchema);
+  const [schemaDraft, setSchemaDraft] = useState(() =>
+    values.outputSchema === undefined ? '' : JSON.stringify(values.outputSchema, null, 2),
+  );
+  const [syncedSchemaSig, setSyncedSchemaSig] = useState<string>(externalSchemaSig);
+  const [schemaError, setSchemaError] = useState('');
+  if (syncedSchemaSig !== externalSchemaSig) {
+    setSyncedSchemaSig(externalSchemaSig);
+    setSchemaDraft(values.outputSchema === undefined ? '' : JSON.stringify(values.outputSchema, null, 2));
+    setSchemaError('');
+  }
+
+  const commitLlmPatch = (
+    patch: Partial<{
+      provider: string;
+      model: string;
+      system: string | undefined;
+      instructions: string | undefined;
+      input: unknown;
+      maxTokens: number | undefined;
+      temperature: number | undefined;
+      maxCostUsd: number | undefined;
+      credentialRef: string | undefined;
+      endpointUrl: string | undefined;
+      timeoutMs: number | undefined;
+      outputSchema: unknown;
+    }>,
+  ) => {
+    const current = readLlmNodeValues(node);
+    const merged = {
+      provider: Object.hasOwn(patch, 'provider') ? patch.provider : current.provider,
+      model: Object.hasOwn(patch, 'model') ? patch.model : current.model,
+      system: Object.hasOwn(patch, 'system') ? patch.system : current.system,
+      instructions: Object.hasOwn(patch, 'instructions') ? patch.instructions : current.instructions,
+      credentialRef: Object.hasOwn(patch, 'credentialRef') ? patch.credentialRef : current.credentialRef,
+      endpointUrl: Object.hasOwn(patch, 'endpointUrl') ? patch.endpointUrl : current.endpointUrl,
+      maxTokens: Object.hasOwn(patch, 'maxTokens') ? patch.maxTokens : current.maxTokens,
+      temperature: Object.hasOwn(patch, 'temperature') ? patch.temperature : current.temperature,
+      maxCostUsd: Object.hasOwn(patch, 'maxCostUsd') ? patch.maxCostUsd : current.maxCostUsd,
+      timeoutMs: Object.hasOwn(patch, 'timeoutMs') ? patch.timeoutMs : current.timeoutMs,
+      outputSchema: Object.hasOwn(patch, 'outputSchema') ? patch.outputSchema : current.outputSchema,
+    };
+
+    const next: StudioNode = { ...node };
+    delete next.llm;
+    delete next.systemPrompt;
+    delete next.allowedTools;
+    delete next.mutationPolicy;
+    next.sideEffects = 'none';
+
+    const setOrDelete = (key: string, value: unknown) => {
+      if (value === undefined || value === '') delete next[key];
+      else next[key] = value;
+    };
+
+    setOrDelete('provider', merged.provider);
+    setOrDelete('model', merged.model);
+    setOrDelete('system', merged.system);
+    setOrDelete('instructions', merged.instructions);
+    setOrDelete('credentialRef', merged.credentialRef);
+    setOrDelete('endpointUrl', merged.provider === 'gateway' ? merged.endpointUrl : undefined);
+    setOrDelete('maxTokens', merged.maxTokens);
+    setOrDelete('temperature', merged.temperature);
+    setOrDelete('maxCostUsd', merged.maxCostUsd);
+    setOrDelete('timeoutMs', merged.timeoutMs);
+    if (merged.outputSchema === undefined) delete next.outputSchema;
+    else next.outputSchema = merged.outputSchema;
+    if (Object.hasOwn(patch, 'input')) {
+      if (patch.input === undefined) delete next.input;
+      else next.input = patch.input;
+    }
+
+    onChange(next);
+  };
+
+  const providerOptions = [
+    ...((LLM_PROVIDERS as readonly string[]).includes(values.provider)
+      ? []
+      : [{ value: values.provider, label: values.provider }]),
+    ...LLM_PROVIDERS.map(provider => ({ value: provider, label: provider })),
+  ];
+
+  return (
+    <section className="studio-inspector-section" aria-label="LLM call settings">
+      <div className="grid grid-cols-2 gap-2">
+        <label className="studio-field">
+          <span className="studio-field-label">Provider</span>
+          <EditorSelect
+            aria-label="LLM provider"
+            disabled={disabled}
+            value={values.provider}
+            options={providerOptions}
+            onValueChange={selected => commitLlmPatch({ provider: selected })}
+          />
+        </label>
+
+        <label className="studio-field">
+          <span className="studio-field-label">Model</span>
+          <input
+            aria-label="LLM model"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="gpt-4o-mini"
+            value={values.model}
+            onChange={event => commitLlmPatch({ model: event.target.value })}
+          />
+        </label>
+      </div>
+
+      {values.provider === 'gateway' && (
+        <label className="studio-field">
+          <span className="studio-field-label">Gateway endpoint URL</span>
+          <input
+            aria-label="LLM gateway URL"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="https://gateway.example.com/v1"
+            value={values.endpointUrl}
+            onChange={event => commitLlmPatch({ endpointUrl: event.target.value })}
+          />
+        </label>
+      )}
+
+      <label className="studio-field">
+        <span className="studio-field-label">Credential reference</span>
+        <input
+          aria-label="LLM credential reference"
+          className="studio-input mono"
+          disabled={disabled}
+          placeholder={`connect:${profileSlug}/openai_api_key`}
+          value={values.credentialRef}
+          onChange={event => commitLlmPatch({ credentialRef: event.target.value })}
+        />
+        <span className="studio-help">Format: connect:{profileSlug}/&lt;key&gt;. Raw API keys are blocked.</span>
+      </label>
+
+      {secretOptions.length > 0 && (
+        <EditorSelect
+          aria-label="Pick LLM credential"
+          disabled={disabled}
+          value={values.credentialRef}
+          onValueChange={selected => {
+            if (selected) commitLlmPatch({ credentialRef: selected });
+          }}
+          options={[
+            { value: '', label: 'Use a connected account credential' },
+            ...secretOptions.map(acc => ({
+              value: acc.credentialRef!,
+              label: `${acc.displayName} (${acc.credentialRef})`,
+            })),
+          ]}
+        />
+      )}
+
+      <label className="studio-field">
+        <span className="studio-field-label">System prompt</span>
+        <textarea
+          aria-label="System prompt"
+          className="studio-textarea"
+          rows={3}
+          disabled={disabled}
+          placeholder="Optional system guidance for role, tone, or rules."
+          value={values.system}
+          onChange={event => commitLlmPatch({ system: event.target.value })}
+        />
+      </label>
+
+      <label className="studio-field">
+        <span className="studio-field-label">Instructions</span>
+        <textarea
+          aria-label="LLM instructions"
+          className="studio-textarea"
+          rows={4}
+          disabled={disabled}
+          placeholder="Summarize the incoming event and return structured JSON."
+          value={values.instructions}
+          onChange={event => commitLlmPatch({ instructions: event.target.value })}
+        />
+      </label>
+
+      <BodyEditor
+        label="Input"
+        value={node.input}
+        disabled={disabled}
+        exprCtx={exprCtx}
+        onChange={nextInput => commitLlmPatch({ input: nextInput })}
+      />
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="studio-field">
+          <span className="studio-field-label">Max tokens</span>
+          <input
+            type="number"
+            min={1}
+            max={LLM_MAX_TOKENS}
+            aria-label="Max tokens"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="1024"
+            value={maxTokensDraft}
+            onChange={event => {
+              const raw = event.target.value;
+              setMaxTokensDraft(raw);
+              if (!raw.trim()) {
+                setSyncedMaxTokens(undefined);
+                commitLlmPatch({ maxTokens: undefined });
+                return;
+              }
+              const parsed = Number(raw);
+              if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= LLM_MAX_TOKENS) {
+                setSyncedMaxTokens(parsed);
+                commitLlmPatch({ maxTokens: parsed });
+              }
+            }}
+          />
+        </label>
+
+        <label className="studio-field">
+          <span className="studio-field-label">Temperature</span>
+          <input
+            type="number"
+            min={0}
+            max={2}
+            step="0.1"
+            aria-label="Temperature"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="0.2"
+            value={temperatureDraft}
+            onChange={event => {
+              const raw = event.target.value;
+              setTemperatureDraft(raw);
+              if (!raw.trim()) {
+                setSyncedTemperature(undefined);
+                commitLlmPatch({ temperature: undefined });
+                return;
+              }
+              const parsed = Number(raw);
+              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                setSyncedTemperature(parsed);
+                commitLlmPatch({ temperature: parsed });
+              }
+            }}
+          />
+        </label>
+
+        <label className="studio-field">
+          <span className="studio-field-label">Max cost (USD)</span>
+          <input
+            type="number"
+            min={0.0001}
+            max={LLM_MAX_COST_USD}
+            step="0.01"
+            aria-label="Max cost (USD)"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="0.50"
+            value={maxCostDraft}
+            onChange={event => {
+              const raw = event.target.value;
+              setMaxCostDraft(raw);
+              if (!raw.trim()) {
+                setSyncedMaxCost(undefined);
+                commitLlmPatch({ maxCostUsd: undefined });
+                return;
+              }
+              const parsed = Number(raw);
+              if (Number.isFinite(parsed) && parsed > 0 && parsed <= LLM_MAX_COST_USD) {
+                setSyncedMaxCost(parsed);
+                commitLlmPatch({ maxCostUsd: parsed });
+              }
+            }}
+          />
+        </label>
+
+        <label className="studio-field">
+          <span className="studio-field-label">Timeout (ms)</span>
+          <input
+            type="number"
+            min={1000}
+            max={LLM_MAX_TIMEOUT_MS}
+            aria-label="LLM timeout in milliseconds"
+            className="studio-input mono"
+            disabled={disabled}
+            placeholder="30000"
+            value={timeoutDraft}
+            onChange={event => {
+              const raw = event.target.value;
+              setTimeoutDraft(raw);
+              if (!raw.trim()) {
+                setSyncedTimeout(undefined);
+                commitLlmPatch({ timeoutMs: undefined });
+                return;
+              }
+              const parsed = Number(raw);
+              if (Number.isSafeInteger(parsed) && parsed >= 1000 && parsed <= LLM_MAX_TIMEOUT_MS) {
+                setSyncedTimeout(parsed);
+                commitLlmPatch({ timeoutMs: parsed });
+              }
+            }}
+          />
+        </label>
+      </div>
+
+      <div className="studio-field">
+        <label className="studio-field">
+          <span className="studio-field-label">Output schema (JSON)</span>
+          <textarea
+            aria-label="Output schema JSON"
+            className="studio-textarea mono"
+            rows={5}
+            spellCheck={false}
+            disabled={disabled}
+            placeholder={'{\n  "type": "object",\n  "properties": { "summary": { "type": "string" } }\n}'}
+            value={schemaDraft}
+            onChange={event => {
+              const raw = event.target.value;
+              setSchemaDraft(raw);
+              if (!raw.trim()) {
+                setSchemaError('');
+                setSyncedSchemaSig('');
+                commitLlmPatch({ outputSchema: undefined });
+                return;
+              }
+              try {
+                const parsed: unknown = JSON.parse(raw);
+                if (!isRecord(parsed)) {
+                  setSchemaError('Output schema must be a JSON object.');
+                  return;
+                }
+                setSchemaError('');
+                setSyncedSchemaSig(JSON.stringify(parsed));
+                commitLlmPatch({ outputSchema: parsed });
+              } catch {
+                setSchemaError('Enter valid JSON for the output schema.');
+              }
+            }}
+          />
+        </label>
+        {schemaError && (
+          <p className="studio-error" role="alert">
+            {schemaError}
+          </p>
+        )}
+      </div>
+
+      <p className="studio-help">
+        Side effects are fixed to none (read-only). Pure LLM calls have no side effects — use Agent or Agent loop for tool use.
+      </p>
+    </section>
+  );
+}
+
 export function DataAndCoreNodeFields(props: CoreNodeFieldsProps) {
   switch (props.node.type) {
     case 'transform':
@@ -2216,6 +2713,8 @@ export function DataAndCoreNodeFields(props: CoreNodeFieldsProps) {
       return <DedupeNodeFields {...props} />;
     case 'compare_datasets':
       return <CompareDatasetsNodeFields {...props} />;
+    case 'llm':
+      return <LlmNodeFields {...props} />;
     case 'agent':
     case 'agent_loop':
       return <AgentNodeFields {...props} />;

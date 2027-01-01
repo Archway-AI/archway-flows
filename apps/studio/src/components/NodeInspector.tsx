@@ -566,7 +566,7 @@ export function NodeInspector({
   const readOnlyMethod = hasExplicitLiteralMethod && isReadOnlyHttpMethod(currentMethod);
   const requiresHttpKey = node.type === 'http_request' && !readOnlyMethod &&
     !(node.sideEffects === 'idempotent' && (currentMethod === 'PUT' || currentMethod === 'DELETE'));
-  const requiresKey = requiresHttpKey || node.sideEffects === 'non_idempotent';
+  const requiresKey = requiresHttpKey || (node.type !== 'llm' && node.sideEffects === 'non_idempotent');
   const keyExpression = node.idempotencyKey && typeof node.idempotencyKey === 'object' && '$expr' in node.idempotencyKey
     ? node.idempotencyKey.$expr : undefined;
   const keyIssue = typeof keyExpression === 'string' ? validateExpressionPreview(keyExpression, allowedIds).error
@@ -596,7 +596,7 @@ export function NodeInspector({
     {!isTrigger && <div className="empty:hidden" ref={setRepairTarget} />}
     {showStepJson && stepJson}
   </>;
-  const keyField = !isTrigger && node.type !== 'http_request' && <div>
+  const keyField = !isTrigger && node.type !== 'http_request' && node.type !== 'llm' && <div>
     <SchemaForm
       key={`${node.id}-idempotency`}
       expressionPaths={expressionPaths}
@@ -709,27 +709,35 @@ export function NodeInspector({
         </dl>
         {!isTrigger && (
           <>
-          <label className="studio-field">
-            <span className="studio-field-label">Side effects</span>
-            <EditorSelect
-              value={String(node.sideEffects ?? 'none')}
-              disabled={disabled}
-              onValueChange={selected => {
-                const nextEffects = selected;
-                const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
-                if (node.type === 'http_request' && nextEffects !== 'none') {
-                  delete nextNode.paginate;
-                  delete nextNode.pagination;
-                }
-                onChange(nextNode);
-              }}
-              options={[
-                { value: "none", label: "None (read-only)" },
-                { value: "idempotent", label: "Idempotent write" },
-                { value: "non_idempotent", label: "Non-idempotent write" },
-              ]}
-            />
-          </label>
+          {node.type === 'llm' ? (
+            <div className="studio-field">
+              <span className="studio-field-label">Side effects</span>
+              <p className="studio-muted">None (read-only)</p>
+              <span className="studio-help">Pure LLM calls have no side effects. Use Agent or Agent loop for tool use.</span>
+            </div>
+          ) : (
+            <label className="studio-field">
+              <span className="studio-field-label">Side effects</span>
+              <EditorSelect
+                value={String(node.sideEffects ?? 'none')}
+                disabled={disabled}
+                onValueChange={selected => {
+                  const nextEffects = selected;
+                  const nextNode: StudioNode = { ...node, sideEffects: nextEffects };
+                  if (node.type === 'http_request' && nextEffects !== 'none') {
+                    delete nextNode.paginate;
+                    delete nextNode.pagination;
+                  }
+                  onChange(nextNode);
+                }}
+                options={[
+                  { value: "none", label: "None (read-only)" },
+                  { value: "idempotent", label: "Idempotent write" },
+                  { value: "non_idempotent", label: "Non-idempotent write" },
+                ]}
+              />
+            </label>
+          )}
 
           {node.sideEffects !== 'non_idempotent' && keyField}
 
@@ -805,7 +813,7 @@ export function NodeInspector({
         <div className="studio-panel-header studio-inspector-header">
           <span className="studio-small-icon">{app?.appSlug ? <AppIcon slug={app.appSlug} size="sm" /> : simpleHead ? <Workflow size={16} /> : <StepIcon visual={classifyFlowStep(isTrigger ? 'trigger' : 'node', node, false)} nodeType={node.type} />}</span>
           <div className="studio-inspector-title">
-            <h2 tabIndex={-1} data-panel-title>{webhookStart ? 'Start from a webhook' : (isTrigger && stepTitle === 'Start' ? describeFlowStep('trigger', node).title : stepTitle) || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type.replaceAll('_', ' '))}</h2>
+            <h2 tabIndex={-1} data-panel-title>{webhookStart ? 'Start from a webhook' : (isTrigger && stepTitle === 'Start' ? describeFlowStep('trigger', node).title : stepTitle) || (typeof node.title === 'string' && node.title) || (isTrigger ? 'Start' : node.type === 'llm' ? 'LLM call' : node.type.replaceAll('_', ' '))}</h2>
             {isTrigger && node.type === 'chat' && typeof node.title === 'string' && node.title.trim() && node.title !== 'Chat' && <p className="studio-muted">Chat</p>}
             {isTrigger && node.type === 'form' && <p className="studio-muted">Form</p>}
             {app && <p className="studio-muted">{app.title}</p>}

@@ -26,6 +26,7 @@ import {
   Play,
   Reply,
   Sigma,
+  Sparkles,
   Split,
   Terminal,
   Workflow,
@@ -175,12 +176,36 @@ const ACRONYMS: Record<string, string> = {
   api: 'API',
   crm: 'CRM',
   http: 'HTTP',
+  llm: 'LLM',
   sku: 'SKU',
   sla: 'SLA',
   sms: 'SMS',
   url: 'URL',
   vip: 'VIP',
 };
+
+function formatLlmSubtitle(def: Record<string, unknown>): string {
+  const nested =
+    def.llm && typeof def.llm === 'object' && !Array.isArray(def.llm)
+      ? (def.llm as Record<string, unknown>)
+      : undefined;
+  const provider =
+    typeof def.provider === 'string' && def.provider.trim()
+      ? def.provider.trim()
+      : typeof nested?.provider === 'string' && nested.provider.trim()
+        ? nested.provider.trim()
+        : '';
+  const model =
+    typeof def.model === 'string' && def.model.trim()
+      ? def.model.trim()
+      : typeof nested?.model === 'string' && nested.model.trim()
+        ? nested.model.trim()
+        : '';
+  if (provider && model) return `${provider} · ${model}`;
+  if (model) return `LLM · ${model}`;
+  if (provider) return `LLM · ${provider}`;
+  return 'LLM call';
+}
 
 export function humanizeSlug(slug: string): string {
   const spaced = slug
@@ -282,17 +307,21 @@ export function classifyFlowStep(
       ? 'HTTP request'
       : nodeType === 'code'
         ? 'Code'
-        : nodeType === 'agent'
-          ? 'Agent'
-          : nodeType === 'cli'
-            ? 'CLI command'
-            : nodeType === 'respond_to_webhook'
-              ? 'Webhook reply'
-              : nodeType === 'noop'
-                ? 'No-op'
-                : toolName
-                  ? 'Connected app'
-                  : humanizeSlug(nodeType);
+        : nodeType === 'llm'
+          ? formatLlmSubtitle(def)
+          : nodeType === 'agent'
+            ? 'Agent'
+            : nodeType === 'agent_loop'
+              ? 'Agent loop'
+              : nodeType === 'cli'
+                ? 'CLI command'
+                : nodeType === 'respond_to_webhook'
+                  ? 'Webhook reply'
+                  : nodeType === 'noop'
+                    ? 'No-op'
+                    : toolName
+                      ? 'Connected app'
+                      : humanizeSlug(nodeType);
 
   return { shape: 'action', subtitle: fallbackLabel };
 }
@@ -388,7 +417,9 @@ const BUILT_IN_TITLES: Record<string, string> = {
   code: 'Run code',
   transform: 'Shape data',
   http_request: 'Call a web address',
+  llm: 'LLM call',
   agent: 'Ask an agent',
+  agent_loop: 'Agent loop',
   cli: 'Run a command',
   respond_to_webhook: 'Reply to webhook',
   stop_and_error: 'Exit',
@@ -586,7 +617,10 @@ function BuiltInIcon({ nodeType }: { nodeType: string }) {
     case 'code':
     case 'transform':
       return <Code2 {...props} />;
+    case 'llm':
+      return <Sparkles {...props} />;
     case 'agent':
+    case 'agent_loop':
       return <Bot {...props} />;
     case 'cli':
       return <Terminal {...props} />;

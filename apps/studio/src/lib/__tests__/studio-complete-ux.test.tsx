@@ -1,9 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ReactFlowProvider, type Node, type NodeProps } from '@xyflow/react';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELETE, GET, PATCH, POST, PUT } from '../../app/api/flows/[...path]/route';
 import { SettingsPanel } from '../../app/_components/SettingsPanel';
 import { CopilotPanel } from '../../components/CopilotPanel';
+import { classifyFlowStep, describeFlowStep, FlowNodeCard } from '../../components/FlowNodeCard';
 import { buildHostedTriggerUrl } from '../../components/TriggerEndpointShare';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import { flowState, isPausedFlowStatus, matchesFlowStatus, normalizeFlowStatusFilter } from '../automations';
@@ -11,12 +13,20 @@ import { DEFAULT_STUDIO_MANIFESTS } from '../capabilities';
 import { buildShopifyImportToolDescriptors, previewStudioImport } from '../import-flow';
 import { blankAutomation } from '../new-automation';
 import { TRIGGER_CHOICES } from '../../app/_components/NewAutomationDialog';
-import { buildNodePalette } from '../palette';
+import {
+  buildNodePalette,
+  buildPaletteTaxonomy,
+  classifyPaletteItem,
+  createNodeFromPaletteItem,
+} from '../palette';
 import { buildPickerQueryFlow, extractPickerOptions } from '../picker-options';
 import { isSingleTenantLoopbackProxyAllowed } from '../public-proxy';
 import { createPublicHandler } from '../public-route-handler';
+import { shouldShowRunMode } from '../run-mode';
 import { readStudioRuntimeConfig } from '../runtime-config';
 import { createStandaloneDataSource } from '../standalone-catalog';
+import { computeUpstreamPaths } from '../upstream-schema';
+import { buildPreviewContext } from '../wasm-preview';
 import type { StudioFlow } from '../types';
 
 vi.mock('next/navigation', () => ({
@@ -468,7 +478,7 @@ describe('Extension picker options, Shopify import descriptors, palette, Setting
     }
   });
 
-  it('exposes email trigger and agent_loop in palette and NewAutomationDialog trigger choices', () => {
+  it('exposes email trigger, standalone llm call, and agent_loop in palette and NewAutomationDialog trigger choices', () => {
     const palette = buildNodePalette(DEFAULT_STUDIO_MANIFESTS, []);
     expect(palette.some(item => item.type === 'email' && item.category === 'Triggers')).toBe(true);
     expect(palette.some(item => item.type === 'agent_loop')).toBe(true);
@@ -476,6 +486,127 @@ describe('Extension picker options, Shopify import descriptors, palette, Setting
     const emailFlow = blankAutomation('Inbound email triage', 'inbound-email-triage', 'email');
     expect(emailFlow.trigger.type).toBe('email');
     expect(emailFlow.trigger.includeAttachments).toBe(true);
+
+    const llmIdx = palette.findIndex(item => item.type === 'llm' && item.category === 'AI & compute');
+    const agentIdx = palette.findIndex(item => item.type === 'agent' && item.category === 'AI & compute');
+    const agentLoopIdx = palette.findIndex(item => item.type === 'agent_loop' && item.category === 'AI & compute');
+    expect(llmIdx).toBeGreaterThanOrEqual(0);
+    expect(llmIdx).toBeLessThan(agentIdx);
+    expect(agentIdx).toBeLessThan(agentLoopIdx);
+
+    const llmItem = palette[llmIdx]!;
+    expect(llmItem.title).toBe('LLM call');
+    expect(classifyPaletteItem(llmItem)).toBe('ai');
+    const aiCategory = buildPaletteTaxonomy(palette).find(cat => cat.id === 'ai')!;
+    expect(aiCategory.items.map(item => item.type)).toEqual(['llm', 'agent', 'agent_loop']);
+
+    const created = createNodeFromPaletteItem(llmItem, 'summarize');
+    expect(created).toEqual({
+      id: 'summarize',
+      type: 'llm',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      instructions: 'Summarize the incoming event and return structured JSON.',
+      maxTokens: 1024,
+      temperature: 0.2,
+      sideEffects: 'none',
+    });
+    expect(Object.hasOwn(created, 'allowedTools')).toBe(false);
+    expect(Object.hasOwn(created, 'mutationPolicy')).toBe(false);
+    expect(shouldShowRunMode(created)).toBe(true);
+  });
+
+  it('renders FlowNodeCard cleanly for standalone llm nodes with top-level and nested provider/model summary', () => {
+    type CardData = Record<string, unknown> & { definition: Record<string, unknown>; kind: string; ports: string[] };
+    const renderLlmCard = (definition: Record<string, unknown>) => {
+      const props = {
+        id: String(definition.id),
+        data: { definition, kind: 'node', ports: ['out'], isTerminal: false },
+        selected: false,
+      } as unknown as NodeProps<Node<CardData>>;
+      return renderToStaticMarkup(
+        <ReactFlowProvider>
+          <FlowNodeCard {...props} />
+        </ReactFlowProvider>,
+      );
+    };
+
+    const topLevelDef = {
+      id: 'summarize',
+      type: 'llm',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      sideEffects: 'none',
+    };
+    expect(classifyFlowStep('node', topLevelDef)).toEqual({
+      shape: 'action',
+      subtitle: 'openai · gpt-4o-mini',
+    });
+    expect(describeFlowStep('node', topLevelDef)).toEqual({
+      title: 'LLM call',
+      subtitle: 'openai · gpt-4o-mini',
+    });
+    const topHtml = renderLlmCard(topLevelDef);
+    expect(topHtml).toContain('data-step-shape="action"');
+    expect(topHtml).toContain('lucide-sparkles');
+    expect(topHtml).toContain('<div class="studio-step-title">LLM call</div>');
+    expect(topHtml).toContain('<div class="studio-step-subtitle">openai · gpt-4o-mini</div>');
+
+    const nestedDef = {
+      id: 'classify',
+      type: 'llm',
+      title: 'Classify ticket',
+      llm: { provider: 'anthropic', model: 'claude-sonnet-4-20250514' },
+    };
+    expect(describeFlowStep('node', nestedDef)).toEqual({
+      title: 'Classify ticket',
+      subtitle: 'anthropic · claude-sonnet-4-20250514',
+    });
+    const nestedHtml = renderLlmCard(nestedDef);
+    expect(nestedHtml).toContain('<div class="studio-step-title">Classify ticket</div>');
+    expect(nestedHtml).toContain('<div class="studio-step-subtitle">anthropic · claude-sonnet-4-20250514</div>');
+
+    expect(describeFlowStep('node', { id: 'bare', type: 'llm' })).toEqual({
+      title: 'LLM call',
+      subtitle: 'LLM call',
+    });
+    expect(describeFlowStep('node', { id: 'only_model', type: 'llm', model: 'gpt-4o' }).subtitle).toBe('LLM · gpt-4o');
+    expect(describeFlowStep('node', { id: 'only_provider', type: 'llm', provider: 'gemini' }).subtitle).toBe('LLM · gemini');
+
+    const flowWithLlm: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'llm-schema-test',
+      title: 'LLM schema test',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'classify',
+          type: 'llm',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          outputSchema: {
+            type: 'object',
+            properties: {
+              sentiment: { type: 'string' },
+              confidence: { type: 'number' },
+            },
+          },
+        },
+        { id: 'done', type: 'noop' },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'classify' },
+        { from: 'classify', port: 'out', to: 'done' },
+      ],
+    };
+    const upstreamPaths = computeUpstreamPaths(flowWithLlm, 'done', DEFAULT_STUDIO_MANIFESTS, [], []);
+    expect(upstreamPaths.some(entry => entry.path === 'steps.classify.output.sentiment')).toBe(true);
+    expect(upstreamPaths.some(entry => entry.path === 'steps.classify.output.confidence')).toBe(true);
+    const preview = buildPreviewContext(flowWithLlm, 'done', DEFAULT_STUDIO_MANIFESTS, [], []);
+    expect((preview.context.steps as Record<string, { output?: Record<string, unknown> }>).classify?.output).toEqual({
+      sentiment: 'sample',
+      confidence: 1,
+    });
   });
 
   it('shows Self-hosted workspace in SettingsPanel when API is enabled without Console and hides empty Action Ledger card', () => {
