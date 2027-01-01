@@ -695,6 +695,13 @@ pub struct HttpAgentExecutor {
     secret: String,
 }
 
+fn is_private_agent_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if v4.octets()[0] == 169 && v4.octets()[1] == 254 {
+        return false;
+    }
+    v4.is_loopback() || v4.is_private()
+}
+
 fn is_private_agent_http_host(host: &str) -> bool {
     const AWS_IPV6_METADATA: std::net::Ipv6Addr =
         std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -705,13 +712,11 @@ fn is_private_agent_http_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                if v4.octets()[0] == 169 && v4.octets()[1] == 254 {
-                    return false;
-                }
-                v4.is_loopback() || v4.is_private()
-            }
+            std::net::IpAddr::V4(v4) => is_private_agent_ipv4(v4),
             std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_private_agent_ipv4(v4);
+                }
                 if v6 == AWS_IPV6_METADATA || (v6.segments()[0] & 0xffc0) == 0xfe80 {
                     return false;
                 }
@@ -1256,6 +1261,46 @@ mod tests {
                 "{blocked}"
             );
         }
+    }
+
+    #[test]
+    fn http_agent_executor_handles_ipv4_mapped_ipv6_addresses() {
+        for blocked in [
+            "http://[::ffff:169.254.169.254]:8080",
+            "http://[::ffff:169.254.0.1]:8080",
+            "http://[::ffff:8.8.8.8]:8080",
+            "http://[::ffff:192.0.2.1]:8080",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", true).is_err(),
+                "expected blocked with allow_private_http=true: {blocked}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(blocked, "test", false).is_err(),
+                "expected blocked with allow_private_http=false: {blocked}"
+            );
+        }
+        for allowed in [
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:10.0.0.5]:8080",
+            "http://[::ffff:172.18.0.4]:8080",
+            "http://[::ffff:192.168.1.20]:8080",
+        ] {
+            assert!(
+                HttpAgentExecutor::new_with_private_http(allowed, "test", true).is_ok(),
+                "expected allowed with allow_private_http=true: {allowed}"
+            );
+            assert!(
+                HttpAgentExecutor::new_with_private_http(allowed, "test", false).is_err(),
+                "expected rejected with allow_private_http=false: {allowed}"
+            );
+        }
+        assert!(!is_private_agent_http_host("[::ffff:169.254.169.254]"));
+        assert!(!is_private_agent_http_host("[::ffff:a9fe:a9fe]"));
+        assert!(is_private_agent_http_host("[::ffff:127.0.0.1]"));
+        assert!(is_private_agent_http_host("[::ffff:7f00:1]"));
+        assert!(is_private_agent_http_host("[::ffff:10.0.0.5]"));
+        assert!(is_private_agent_http_host("[::ffff:a00:5]"));
     }
 
     #[tokio::test]
