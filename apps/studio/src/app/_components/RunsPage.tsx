@@ -558,9 +558,13 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const missingRun = !notice && !!wanted && linked.state !== 'loading' && !opened && !loaded?.some(run => run.id === wanted);
   const now = new Date();
 
-  const clearRunApprovalSelection = useCallback((runId: string) => {
-    setSelectedApproval(prev => (prev?.runId === runId ? null : prev));
-    setSelectedInspection(prev => (prev?.runId === runId ? null : prev));
+  const clearRunApprovalSelection = useCallback((runId: string, completedActionId: string) => {
+    setSelectedApproval(prev =>
+      prev?.runId === runId && prev.actionId === completedActionId ? null : prev,
+    );
+    setSelectedInspection(prev =>
+      prev?.runId === runId && prev.ledgerActionId === completedActionId ? null : prev,
+    );
     setLoadedStepsByRunId(prev => {
       if (!prev.has(runId)) return prev;
       const next = new Map(prev);
@@ -581,7 +585,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       });
       setDeclineTarget(null);
       setDeclineReason('');
-      clearRunApprovalSelection(run.id);
+      clearRunApprovalSelection(run.id, actionId);
       setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
       refreshAll();
     } catch (reason) {
@@ -693,8 +697,8 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
             });
           }}
           onStepsLoaded={handleRunStepsLoaded}
-          onApprovalDecided={decision => {
-            clearRunApprovalSelection(run.id);
+          onApprovalDecided={(decision, completedActionId) => {
+            clearRunApprovalSelection(run.id, completedActionId);
             setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
             refreshAll();
           }}
@@ -1098,7 +1102,7 @@ function RunDetail({
   onSelectApprovalOption?: (option: PendingApprovalOption) => void;
   showSubject: (order?: string) => void;
   onStepsLoaded?: (runId: string, steps: readonly StudioRunStep[]) => void;
-  onApprovalDecided?: (decision: 'approved' | 'declined') => void;
+  onApprovalDecided?: (decision: 'approved' | 'declined', completedActionId: string) => void;
   onRunAgain: (nodeId: string, from: HTMLElement, snapshot: Again['snapshot']) => void;
 }) {
   const snapshot = useReplayVersion(dataSource, run);
@@ -1147,9 +1151,9 @@ function RunDetail({
           pendingApprovals[0];
 
         const actionableApprovalId = activePendingApproval?.actionId;
-        const actionId =
-          actionableApprovalId ??
+        const inspectionLedgerActionId =
           selectedInspectionActionId ??
+          actionableApprovalId ??
           stopped?.actionId ??
           steps.findLast(step => step.actionId)?.actionId;
         const activeApprovalStepLabel = activePendingApproval?.nodeId
@@ -1159,7 +1163,7 @@ function RunDetail({
           ? [activeApprovalStepLabel, activePendingApproval.targetLabel].filter(Boolean).join(' · ') ||
             activePendingApproval.actionId
           : undefined;
-        const action = ledgerHref(actionLedgerUrl, actionId);
+        const inspectionLedgerHref = ledgerHref(actionLedgerUrl, inspectionLedgerActionId);
         const code = run.errorSummary ?? stopped?.error;
         const input = (
           steps.some(step => step.input !== undefined) && (
@@ -1231,7 +1235,7 @@ function RunDetail({
                 </div>
               </div>
             )}
-            {(state.filter === 'failed' || action || inlineApproval) && <div className="runs-overview">
+            {(state.filter === 'failed' || inspectionLedgerHref || inlineApproval) && <div className="runs-overview">
             {state.filter === 'failed' && (
               <div className="runs-stopped">
                 <TriangleAlert size={18} aria-hidden="true" />
@@ -1293,11 +1297,21 @@ function RunDetail({
                     actionId={actionableApprovalId}
                     targetLabel={activeApprovalTargetLabel}
                     dataSource={dataSource}
-                    onDecided={decision => onApprovalDecided?.(decision)}
+                    onDecided={(decision, completedActionId) => onApprovalDecided?.(decision, completedActionId)}
                   />
                 </div>
               )}
-              {action && <LedgerLink href={action}>Open in Action Ledger</LedgerLink>}
+              {inspectionLedgerHref && (
+                <LedgerLink href={inspectionLedgerHref}>
+                  {inspectingDifferentAction ? (
+                    <>
+                      Open in Action Ledger <code className="mono">({inspectionLedgerActionId})</code>
+                    </>
+                  ) : (
+                    'Open in Action Ledger'
+                  )}
+                </LedgerLink>
+              )}
             </div>
             </div>}
             {restartable && !mayRunAgain && <p className="studio-muted">An owner or admin can run this again.</p>}
@@ -1487,7 +1501,7 @@ function RunDetail({
                   ['Run ID', run.id],
                   ['Version ID', run.flowVersionId],
                   ['Step ID', stopped?.nodeId],
-                  ['Action ID', actionId],
+                  ['Action ID', inspectionLedgerActionId],
                   ['Error code', code],
                 ].map(([label, value]) => value && (
                   <div key={label}>
