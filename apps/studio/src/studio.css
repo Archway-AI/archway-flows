@@ -3558,6 +3558,45 @@ button.studio-inline-link {
   color: var(--ds-muted);
 }
 
+.studio-node-status.is-provenance-simulated,
+.studio-node-status.is-provenance-pinned {
+  color: var(--ds-info);
+}
+
+.studio-node-status.is-provenance-suppressed {
+  color: var(--ds-warning);
+}
+
+.studio-node-status.is-provenance-skipped {
+  color: var(--ds-muted);
+}
+
+.studio-provenance-summary {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.studio-provenance-badge {
+  flex: 0 0 auto;
+}
+
+.studio-test-provenance-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: 0.8125rem;
+}
+
+.studio-template-readiness {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
 .studio-menu-reason {
   display: block;
   color: var(--ds-muted);

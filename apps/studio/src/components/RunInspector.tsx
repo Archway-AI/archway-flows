@@ -2,7 +2,7 @@
 
 import { SlowRetry } from './SlowRetry';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
-import { flattenResultRows } from '../lib/test-results';
+import { classifyDryRunStepProvenance, flattenResultRows } from '../lib/test-results';
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
 import { InlineApprovalControls } from './InlineApprovalControls';
@@ -12,7 +12,7 @@ import { StopRun } from './StopRun';
 import { EditorSelect } from './EditorSelect';
 
 import { ReplayDialog, canRepeat, useReplayVersion } from './ReplayDialog';
-import { Disclosure, Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@archwayai/ui/ui';
+import { Badge, Disclosure, Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, DialogTrigger } from '@archwayai/ui/ui';
 import { createPortal } from 'react-dom';
 import { StatusMark } from './list-parts';
 import { startsWhen } from '../lib/automations';
@@ -799,6 +799,12 @@ export function RunInspector({
             </div>
             {!stepsFailed && !loading && <div><dt>Steps done</dt><dd>{completed.length}{stepTotal !== undefined && ` of ${stepTotal}`}</dd></div>}
             <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}</div>
+            {activeRun.dryRun && (
+              <div>
+                <dt>Dry run</dt>
+                <dd>{activeRun.executedExternalWrites === 0 ? 'No external writes performed' : `${activeRun.executedExternalWrites ?? 'Unknown'} external writes`}</dd>
+              </div>
+            )}
           </dl>
 
         </div>}
@@ -1119,12 +1125,17 @@ export function RunInspector({
                   <StepIcon visual={classifyFlowStep(kind, node, false)} nodeType={node.type} />
                 </span> : <Clock3 size={14} aria-hidden />;
                 const key = stepSelectionKey(entry, index);
+                const dryRunProvenance =
+                  activeRun?.dryRun && (entry.status === 'succeeded' || entry.status === 'skipped')
+                    ? classifyDryRunStepProvenance(entry)
+                    : null;
                 return (
                   <li key={key} className="studio-step-row">
                     <button
                       type="button"
                       className="studio-step-btn"
                       aria-pressed={key === selectedStepKey}
+                      data-provenance={dryRunProvenance?.kind}
                       onClick={() => {
                         setSelectedStepKey(key);
                         onNodeChange(entry.nodeId);
@@ -1140,7 +1151,17 @@ export function RunInspector({
                         </strong>
                       </span>
                       <span className="studio-step-meta">
-                        <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
+                        {dryRunProvenance ? (
+                          <Badge
+                            tone={dryRunProvenance.tone}
+                            className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                            title={dryRunProvenance.description}
+                          >
+                            {dryRunProvenance.label}
+                          </Badge>
+                        ) : (
+                          <StatusMark tone={runState(entry).tone}>{entry.status === 'waiting_approval' ? 'Waiting' : stepState(entry.status)}</StatusMark>
+                        )}
                       </span>
                       <span className="studio-step-meta">
                         {entry.durationMs != null ? durationText(entry.durationMs) : '—'}
@@ -1154,7 +1175,7 @@ export function RunInspector({
             <p className="studio-muted">No steps recorded for this run yet.</p>
           )}
           {missingSteps?.map((node, index) => (
-            <div className="studio-step-row" key={node.id}>
+            <div className="studio-step-row" key={node.id} data-provenance={activeRun?.dryRun ? 'skipped' : undefined}>
               <div className="studio-step-btn">
                 <span className="studio-step-name">
                   <span>{steps.length + index + 1}</span>
@@ -1163,9 +1184,17 @@ export function RunInspector({
                     <span className="block font-normal studio-muted">{describeFlowStep('node', node).subtitle || classifyFlowStep('node', node, false).subtitle}</span>
                   </strong>
                 </span>
-                <span className="studio-step-meta"><StatusMark tone="neutral">
-                  {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
-                </StatusMark></span>
+                <span className="studio-step-meta">
+                  {activeRun?.dryRun ? (
+                    <Badge tone="idle" className="studio-provenance-badge is-skipped" title="Step was not reached along the dry-run path.">
+                      Skipped
+                    </Badge>
+                  ) : (
+                    <StatusMark tone="neutral">
+                      {activeRun?.awaitingApproval ? 'Not reached' : 'No recorded result'}
+                    </StatusMark>
+                  )}
+                </span>
                 <span className="studio-step-meta">—</span>
               </div>
             </div>
@@ -1193,6 +1222,18 @@ export function RunInspector({
               </Button>
             )}
           </div>
+
+          {activeRun?.dryRun && (step.status === 'succeeded' || step.status === 'skipped') && (() => {
+            const provenance = classifyDryRunStepProvenance(step);
+            return (
+              <p className="studio-test-provenance-detail" data-provenance={provenance.kind}>
+                <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
+                  {provenance.label}
+                </Badge>
+                <span className="studio-muted">{provenance.description}</span>
+              </p>
+            );
+          })()}
 
 
           {step.error && (

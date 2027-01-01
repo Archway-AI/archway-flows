@@ -2,7 +2,7 @@
 
 import { startsWhen } from '../../lib/automations';
 import { recordedOrder } from '../../lib/display-values';
-import { Disclosure, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
+import { Badge, Disclosure, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState } from '@archwayai/ui/ui';
 import { InlineApprovalControls, describeApprovalError } from '../../components/InlineApprovalControls';
 import { ReplayDialog, useReplayVersion } from '../../components/ReplayDialog';
 import { Clock, Search, Check, TriangleAlert, ExternalLink } from 'lucide-react';
@@ -17,6 +17,7 @@ import { ensureBrowserBuffer } from '../../lib/browser-shims/ensure-buffer';
 import { createReplayAttempt, replayMayHaveStarted, replayMessage, UNCERTAIN_REPLAY } from '../../lib/run-replay';
 import { loadRuns, readRuns, type RunList } from '../../lib/run-list';
 import { stepName as readableName, durationText, RUN_FILTERS, runAgainProblem, runState, stepState, stoppedBecause, whenText } from '../../lib/run-words';
+import { classifyDryRunStepProvenance } from '../../lib/test-results';
 import { useStudioDataSource } from '../../lib/studio-session';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../../lib/types';
 import { ResourceView, useResource, useUrlFilters } from './resource';
@@ -543,6 +544,7 @@ function RunDetail({
             <div className="runs-facts">
               <span>Started {run.startedAt ? whenText(run.startedAt) : 'Not known'}</span>
               <span>Duration {run.durationMs !== undefined ? durationText(run.durationMs) : 'Not known'}</span>
+              {run.dryRun && run.executedExternalWrites === 0 && <span>No external writes performed</span>}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="runs-steps-title">Steps in this run</h3>
@@ -555,15 +557,31 @@ function RunDetail({
                   const trigger = definition?.trigger.id === step.nodeId;
                   const node = trigger ? definition.trigger : definition?.nodes.find(entry => entry.id === step.nodeId);
                   const receipt = step.receiptId ? ledgerHref(actionLedgerUrl, step.actionId) : null;
+                  const dryRunProvenance =
+                    run.dryRun && (step.status === 'succeeded' || step.status === 'skipped')
+                      ? classifyDryRunStepProvenance(step)
+                      : null;
                   return (
-                    <li key={step.nodeId} data-status={step.status}>
+                    <li key={step.nodeId} data-status={step.status} data-provenance={dryRunProvenance?.kind}>
                       <span>{index + 1}</span>
                       {stopped && (node ? <span className="studio-small-icon"><StepIcon visual={classifyFlowStep(trigger ? 'trigger' : 'node', node, false)} nodeType={node.type} /></span> : <Clock size={16} />)}
                       <div>
                         <span>{typeof node?.title === 'string' ? node.title : stepName(step.nodeId)}</span>
                         <span className="runs-step-result">
-                          {stepState(step.status)}
-                          {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                          {dryRunProvenance ? (
+                            <Badge
+                              tone={dryRunProvenance.tone}
+                              className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                              title={dryRunProvenance.description}
+                            >
+                              {dryRunProvenance.label}
+                            </Badge>
+                          ) : (
+                            <>
+                              {stepState(step.status)}
+                              {step.attempt && step.attempt > 1 ? ` after ${step.attempt} tries` : ''}
+                            </>
+                          )}
                         </span>
                         {step.outputCleared && <p>Output removed.</p>}
                         {step.outputTruncated && <p>Only part of the output is available.</p>}

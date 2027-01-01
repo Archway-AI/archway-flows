@@ -85,6 +85,7 @@ import { buildConditionFields, buildHoldUntilFields, buildTriggerFilterFields, t
 import { Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 import { ScheduleFields } from './ScheduleFields';
 import { ResultView } from './TestResultsPanel';
+import { classifyDryRunStepProvenance } from '../lib/test-results';
 import { computeStepTestSignature, latestStepByNode, resolveStepTestView, resolveTestResultsView, runStepTest, type StepTestPlan } from '../lib/test-path';
 import { reportPinPersistence } from '../lib/pin-sync';
 import { isDropAnomaly, type NumbersState } from '../lib/flow-analytics';
@@ -924,19 +925,58 @@ export function NodeInspector({
               {visibleStepTest.error}
             </p>
           )}
-          {stepTestView === 'stale' && visibleStepTest?.result && (
+          {stepTestView === 'stale' && visibleStepTest?.result && (() => {
+            const staleProvenance =
+              visibleStepTest.result.status !== 'failed'
+                ? classifyDryRunStepProvenance({
+                    status: visibleStepTest.result.status,
+                    type: visibleStepTest.result.type ?? node.type,
+                    usedPinData: visibleStepTest.result.usedPinData,
+                    skippedWrite: visibleStepTest.result.skippedWrite,
+                    output: visibleStepTest.result?.output,
+                  })
+                : null;
+            return (
             <div className="studio-step-result">
+              {staleProvenance && (
+                <p className="studio-test-provenance-detail" data-provenance={staleProvenance.kind}>
+                  <Badge tone={staleProvenance.tone} className={`studio-provenance-badge is-${staleProvenance.kind}`}>
+                    {staleProvenance.label}
+                  </Badge>
+                  <span className="studio-muted">{staleProvenance.description}</span>
+                </p>
+              )}
               {visibleStepTest.result.skippedWrite && <p className="studio-would-run">Would run</p>}
               {visibleStepTest.result.error && <p role="alert">{visibleStepTest.result.error}</p>}
               <ResultView value={visibleStepTest.result?.output} skippedWrite={Boolean(visibleStepTest.result.skippedWrite)} />
               {!disabled && <Button disabled title="Test the current draft before saving its output">Save output as test data</Button>}
             </div>
-          )}
-          {currentStepResult && (
+            );
+          })()}
+          {currentStepResult && (() => {
+            const stepProvenance =
+              currentStepResult.status !== 'failed'
+                ? classifyDryRunStepProvenance({
+                    status: currentStepResult.status,
+                    type: currentStepResult.type ?? node.type,
+                    usedPinData: currentStepResult.usedPinData,
+                    skippedWrite: currentStepResult.skippedWrite,
+                    output: currentStepResult.output,
+                  })
+                : null;
+            return (
             <div className="studio-step-result">
               {currentStepResult.error && (
                 <p className="studio-error" role="alert">
                   {currentStepResult.error}
+                </p>
+              )}
+              {stepProvenance && (
+                <p className="studio-test-provenance-detail" data-provenance={stepProvenance.kind}>
+                  <Badge tone={stepProvenance.tone} className={`studio-provenance-badge is-${stepProvenance.kind}`}>
+                    {stepProvenance.label}
+                  </Badge>
+                  <span className="studio-muted">{stepProvenance.description}</span>
                 </p>
               )}
               {currentStepResult.skippedWrite && (
@@ -975,7 +1015,8 @@ export function NodeInspector({
                 </>
               )}
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 

@@ -7,12 +7,13 @@ import { Disclosure, Button, DataTable, Badge, Card, CardHeader, CardTitle, Card
 import type { N8nCredentialMapping } from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { OpenApiAuthKind } from '@archwayai/flows-extensions/openapi-pack';
-import { AlertCircle, CheckCircle2, ExternalLink, RefreshCw, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, ExternalLink, RefreshCw, ShieldCheck, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   applyImportAccounts,
   chooseImportAccount,
   describeImportIssue,
+  formatMigrationAssessmentSummary,
   importNotices,
   commitImportedStudioFlow,
   formatConnectPackJson,
@@ -35,6 +36,7 @@ import {
   type ImportPlaceholderWarning,
   type ImportReachSummary,
   type LiquidTranslationPreviewRow,
+  type MigrationAssessment,
   type StudioImportTab,
 } from '../lib/import-flow';
 import { isSlugConflictError } from '../lib/overview';
@@ -424,6 +426,108 @@ export function PlaceholderStepList({ warnings }: { warnings: readonly ImportPla
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+function formatTranslatedStepType(translatedType: string): string {
+  if (translatedType.startsWith('connect_tool:')) {
+    return `${importedStepName('connect_tool')} · ${stepName(translatedType.slice('connect_tool:'.length))}`;
+  }
+  return importedStepName(translatedType);
+}
+
+export function MigrationAssessmentCard({
+  assessment,
+  sourceLabel,
+  accountsNeeded,
+  executedExternalWrites = 0,
+}: {
+  assessment: MigrationAssessment;
+  sourceLabel: string;
+  accountsNeeded?: number;
+  executedExternalWrites?: number;
+}) {
+  const effectiveAccountsNeeded = accountsNeeded ?? assessment.accountsRequiredCount;
+  const summaryLine = formatMigrationAssessmentSummary(assessment, { accountsNeeded: effectiveAccountsNeeded });
+  const badgeTone =
+    assessment.status === 'blocked' ? 'bad' : assessment.status === 'needs_review' ? 'warn' : 'ok';
+  const badgeLabel =
+    assessment.status === 'blocked'
+      ? 'Activation blocked'
+      : assessment.status === 'needs_review'
+        ? 'Needs review'
+        : 'Ready to activate';
+
+  return (
+    <section
+      className={`w5c-import-section w5c-migration-card is-${assessment.status}`}
+      aria-label="Migration assessment"
+    >
+      <div className="w5c-migration-head">
+        <span className="studio-field-label">Migration assessment</span>
+        <Badge tone={badgeTone}>{badgeLabel}</Badge>
+      </div>
+      <p className="w5c-migration-summary">{summaryLine}</p>
+      <p className="w5c-migration-dryrun">
+        <ShieldCheck size={14} aria-hidden="true" />
+        <span>
+          {executedExternalWrites === 0
+            ? 'No external writes performed'
+            : `${executedExternalWrites} external ${executedExternalWrites === 1 ? 'write' : 'writes'} performed`}
+        </span>
+      </p>
+      {assessment.stepDiffs.length > 0 && (
+        <Disclosure
+          className="w5c-migration-map"
+          open={assessment.activationBlocked ? true : undefined}
+          summary={`Step-by-step migration map (${assessment.stepDiffs.length})`}
+        >
+          <div className="w5c-import-table-wrap">
+            <table className="w5c-import-liquid w5c-migration-table" aria-label="Step-by-step migration map">
+              <thead>
+                <tr>
+                  <th scope="col">{`In ${sourceLabel}`}</th>
+                  <th scope="col" aria-hidden="true" />
+                  <th scope="col">In Archway</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {assessment.stepDiffs.map((diff, index) => {
+                  const statusTone =
+                    diff.status === 'placeholder' ? 'bad' : diff.status === 'manual_review' ? 'warn' : 'ok';
+                  const statusText =
+                    diff.status === 'placeholder'
+                      ? 'Placeholder'
+                      : diff.status === 'manual_review'
+                        ? 'Needs adaptation'
+                        : 'Translated';
+                  return (
+                    <tr key={`${diff.translatedId}-${index}`}>
+                      <td>
+                        <strong>{diff.sourceName}</strong>
+                        <span className="block studio-muted mono">{diff.sourceType}</span>
+                      </td>
+                      <td className="w5c-migration-arrow" aria-hidden="true">
+                        <ArrowRight size={13} />
+                      </td>
+                      <td>
+                        <span>{formatTranslatedStepType(diff.translatedType)}</span>
+                        <span className="block studio-muted mono">{diff.translatedId}</span>
+                      </td>
+                      <td>
+                        <Badge tone={statusTone}>{statusText}</Badge>
+                        {diff.note && <p className="w5c-migration-note studio-muted">{diff.note}</p>}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Disclosure>
+      )}
     </section>
   );
 }
@@ -1098,6 +1202,19 @@ export function ImportFlowModal({
                     <div><dt>Accounts chosen</dt><dd>{`${accountState.rows.filter(row => row.chosen).length} of ${accountState.rows.length}`}</dd></div>
                     <div><dt>Saved passwords</dt><dd>0</dd><span>{preview.strippedCredentials} left out</span></div>
                   </dl>
+                )}
+
+                {preview.kind === 'flow' && preview.migrationAssessment.totalSteps > 0 && (
+                  <MigrationAssessmentCard
+                    assessment={preview.migrationAssessment}
+                    sourceLabel={TAB_LABELS[tab]}
+                    accountsNeeded={
+                      preview.ok && accountState.rows.length > 0
+                        ? accountState.rows.filter(row => row.chosen === '' || row.needsSignIn).length
+                        : preview.migrationAssessment.accountsRequiredCount
+                    }
+                    executedExternalWrites={0}
+                  />
                 )}
 
                 {preview.kind === 'openapi' && preview.ok && (

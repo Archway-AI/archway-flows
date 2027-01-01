@@ -76,6 +76,132 @@ export function stepStateWord(status: string): string {
   return STEP_WORDS[status] ?? status.replaceAll('_', ' ');
 }
 
+export type DryRunStepProvenance = 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped';
+
+export interface DryRunProvenanceInfo {
+  readonly kind: DryRunStepProvenance;
+  readonly label: 'Executed' | 'Simulated' | 'Pinned' | 'Suppressed' | 'Skipped';
+  readonly description: string;
+  readonly tone: 'ok' | 'info' | 'warn' | 'idle';
+}
+
+export interface DryRunProvenanceCounts {
+  readonly executed: number;
+  readonly simulated: number;
+  readonly pinned: number;
+  readonly suppressed: number;
+  readonly skipped: number;
+}
+
+const SIMULATED_STEP_TYPES = new Set([
+  'query',
+  'refresh_entity',
+  'connect_tool',
+  'http_request',
+  'file_transform',
+  'wait',
+  'hold_until',
+  'llm',
+  'agent',
+  'agent_loop',
+]);
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function classifyDryRunStepProvenance(
+  step: Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'output'>,
+): DryRunProvenanceInfo {
+  if (step.usedPinData === true) {
+    return {
+      kind: 'pinned',
+      label: 'Pinned',
+      description: 'Used saved pinData fixture instead of running live.',
+      tone: 'info',
+    };
+  }
+  const output = isRecordObject(step.output) ? step.output : null;
+  if (
+    step.status === 'skipped' ||
+    step.status === 'not_reached' ||
+    output?.skipped === true ||
+    output?.runMode === 'draft'
+  ) {
+    return {
+      kind: 'skipped',
+      label: 'Skipped',
+      description: 'Skipped because the step is in draft mode or was not reached.',
+      tone: 'idle',
+    };
+  }
+  if (
+    step.skippedWrite === true ||
+    step.paused === true ||
+    output?.skippedWrite === true ||
+    output?.paused === true ||
+    output?.pendingApproval === true ||
+    step.type === 'approval'
+  ) {
+    return {
+      kind: 'suppressed',
+      label: 'Suppressed',
+      description: 'External write or approval was safely suppressed in dry run.',
+      tone: 'warn',
+    };
+  }
+  if (
+    output?.simulated === true ||
+    (output?.dryRun === true && typeof step.type === 'string' && SIMULATED_STEP_TYPES.has(step.type))
+  ) {
+    return {
+      kind: 'simulated',
+      label: 'Simulated',
+      description: 'Returned synthetic connector or timer output without live I/O.',
+      tone: 'info',
+    };
+  }
+  return {
+    kind: 'executed',
+    label: 'Executed',
+    description: 'Ran locally in the deterministic workflow kernel.',
+    tone: 'ok',
+  };
+}
+
+export function summarizeDryRunProvenance(
+  steps: readonly Pick<StudioRunStep, 'status' | 'type' | 'usedPinData' | 'skippedWrite' | 'paused' | 'output'>[],
+  notReachedCount = 0,
+): DryRunProvenanceCounts {
+  let executed = 0;
+  let simulated = 0;
+  let pinned = 0;
+  let suppressed = 0;
+  let skipped = Math.max(0, notReachedCount);
+
+  for (const step of steps) {
+    if (step.status === 'failed' || step.status === 'cancelled') continue;
+    const { kind } = classifyDryRunStepProvenance(step);
+    if (kind === 'executed') executed += 1;
+    else if (kind === 'simulated') simulated += 1;
+    else if (kind === 'pinned') pinned += 1;
+    else if (kind === 'suppressed') suppressed += 1;
+    else skipped += 1;
+  }
+
+  return { executed, simulated, pinned, suppressed, skipped };
+}
+
+export function formatDryRunProvenanceSummary(counts: DryRunProvenanceCounts): string {
+  const parts: string[] = [];
+  if (counts.executed > 0) parts.push(`${counts.executed} executed`);
+  if (counts.simulated > 0) parts.push(`${counts.simulated} simulated`);
+  if (counts.pinned > 0) parts.push(`${counts.pinned} pinned`);
+  if (counts.suppressed > 0) parts.push(`${counts.suppressed} suppressed`);
+  if (counts.skipped > 0) parts.push(`${counts.skipped} skipped`);
+  return parts.join(' · ');
+}
+
 export type StepOwner = (nodeId: string) => string;
 
 const selfOwner: StepOwner = nodeId => nodeId;

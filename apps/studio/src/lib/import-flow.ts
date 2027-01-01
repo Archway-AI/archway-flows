@@ -60,6 +60,30 @@ export interface OpenApiToolPreviewItem {
   readonly schemaHash: string;
 }
 
+export type MigrationStepStatus = 'translated' | 'placeholder' | 'manual_review';
+
+export interface MigrationStepDiff {
+  readonly sourceName: string;
+  readonly sourceType: string;
+  readonly translatedId: string;
+  readonly translatedType: string;
+  readonly status: MigrationStepStatus;
+  readonly note?: string;
+}
+
+export type MigrationAssessmentStatus = 'ready' | 'needs_review' | 'blocked';
+
+export interface MigrationAssessment {
+  readonly totalSteps: number;
+  readonly translatedSteps: number;
+  readonly unresolvedPlaceholderCount: number;
+  readonly manualReviewCount: number;
+  readonly accountsRequiredCount: number;
+  readonly activationBlocked: boolean;
+  readonly status: MigrationAssessmentStatus;
+  readonly stepDiffs: readonly MigrationStepDiff[];
+}
+
 export interface StudioFlowImportSuccessOrBlocked {
   readonly kind: 'flow';
   readonly source: 'n8n' | 'shopify';
@@ -77,6 +101,7 @@ export interface StudioFlowImportSuccessOrBlocked {
   readonly placeholderWarnings: readonly ImportPlaceholderWarning[];
   readonly credentialMappings: readonly N8nCredentialMapping[];
   readonly graph: ImportGraphPreview | null;
+  readonly migrationAssessment: MigrationAssessment;
 }
 
 export interface LiquidTranslationPreviewRow {
@@ -321,6 +346,16 @@ function blockedFlowPreview(
     placeholderWarnings: [],
     credentialMappings: [],
     graph: null,
+    migrationAssessment: {
+      totalSteps: 0,
+      translatedSteps: 0,
+      unresolvedPlaceholderCount: 0,
+      manualReviewCount: 0,
+      accountsRequiredCount: 0,
+      activationBlocked: true,
+      status: 'blocked',
+      stepDiffs: [],
+    },
   };
 }
 
@@ -343,6 +378,397 @@ function blockedOpenApiPreview(code: string, message: string): StudioOpenApiImpo
   };
 }
 
+interface SourceStepHint {
+  readonly sourceName: string;
+  readonly sourceType: string;
+}
+
+const NON_ADAPTATION_WARNING_CODES = new Set([
+  'N8N_CREDENTIALS_STRIPPED',
+]);
+
+function normalizeHintKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function addSourceHint(map: Map<string, SourceStepHint>, keys: readonly string[], hint: SourceStepHint): void {
+  if (scanRawSecrets(hint).length > 0) return;
+  for (const rawKey of keys) {
+    const trimmed = rawKey.trim();
+    if (!trimmed) continue;
+    if (!map.has(trimmed)) map.set(trimmed, hint);
+    const normalized = normalizeHintKey(trimmed);
+    if (normalized && !map.has(normalized)) map.set(normalized, hint);
+  }
+}
+
+function extractN8nSourceHints(parsed: unknown): ReadonlyMap<string, SourceStepHint> {
+  const hints = new Map<string, SourceStepHint>();
+  if (!isRecordValue(parsed) || !Array.isArray(parsed.nodes)) return hints;
+  for (const rawNode of parsed.nodes) {
+    if (!isRecordValue(rawNode)) continue;
+    const sourceType = typeof rawNode.type === 'string' ? rawNode.type.trim() : '';
+    if (sourceType.toLowerCase().includes('stickynote')) continue;
+    const sourceName =
+      typeof rawNode.name === 'string' && rawNode.name.trim()
+        ? rawNode.name.trim()
+        : typeof rawNode.id === 'string'
+          ? rawNode.id.trim()
+          : '';
+    if (!sourceName && !sourceType) continue;
+    const id = typeof rawNode.id === 'string' ? rawNode.id : '';
+    addSourceHint(hints, [id, sourceName], {
+      sourceName: sourceName || sourceType,
+      sourceType: sourceType || 'n8n:step',
+    });
+  }
+  return hints;
+}
+
+function extractShopifySourceHints(rawText: string): ReadonlyMap<string, SourceStepHint> {
+  const hints = new Map<string, SourceStepHint>();
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return hints;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return hints;
+  }
+  if (!isRecordValue(parsed)) return hints;
+  const rawSteps = Array.isArray(parsed.steps)
+    ? parsed.steps
+    : Array.isArray(parsed.nodes)
+      ? parsed.nodes
+      : [];
+  const visit = (list: readonly unknown[], depth: number): void => {
+    if (depth > 8) return;
+    for (const rawStep of list) {
+      if (!isRecordValue(rawStep)) continue;
+      const id = typeof rawStep.id === 'string' ? rawStep.id : '';
+      const rawTitle =
+        typeof rawStep.title === 'string' && rawStep.title.trim()
+          ? rawStep.title.trim()
+          : typeof rawStep.name === 'string' && rawStep.name.trim()
+            ? rawStep.name.trim()
+            : '';
+      const actionOrTrigger =
+        typeof rawStep.action === 'string' && rawStep.action.trim()
+          ? rawStep.action.trim()
+          : typeof rawStep.trigger === 'string' && rawStep.trigger.trim()
+            ? rawStep.trigger.trim()
+            : typeof rawStep.type === 'string' && rawStep.type.trim()
+              ? rawStep.type.trim()
+              : 'shopify:step';
+      addSourceHint(hints, [id, rawTitle, actionOrTrigger], {
+        sourceName: rawTitle || stepName(actionOrTrigger) || id || 'Step',
+        sourceType: actionOrTrigger,
+      });
+      if (Array.isArray(rawStep.then)) visit(rawStep.then, depth + 1);
+      if (Array.isArray(rawStep.else)) visit(rawStep.else, depth + 1);
+      if (Array.isArray(rawStep.body)) visit(rawStep.body, depth + 1);
+      if (Array.isArray(rawStep.steps)) visit(rawStep.steps, depth + 1);
+    }
+  };
+  visit(rawSteps, 0);
+  return hints;
+}
+
+function countDefinitionAccountNeeds(definition: Record<string, unknown> | null): number {
+  if (!definition) return 0;
+  const providers = new Set<string>();
+  const recordToolProvider = (toolName: string) => {
+    const trimmed = toolName.trim();
+    if (!trimmed) return;
+    const prefix = trimmed.split(/[._:-]/)[0]?.toLowerCase() ?? '';
+    if (prefix) providers.add(`tool:${prefix}`);
+  };
+  const walkSecretRefs = (value: unknown, depth: number): void => {
+    if (depth > 20 || !value || typeof value !== 'object') return;
+    if (!Array.isArray(value) && typeof (value as Record<string, unknown>).$secretRef === 'string') {
+      const ref = (value as Record<string, unknown>).$secretRef as string;
+      const connectMatch = /^connect:([^/]+)\//.exec(ref);
+      if (connectMatch?.[1]) providers.add(`connect:${connectMatch[1]}`);
+      else providers.add(`secret:${ref.split(':')[0] ?? 'vault'}`);
+    }
+    for (const child of Object.values(value)) walkSecretRefs(child, depth + 1);
+  };
+  if (isRecordValue(definition.trigger)) {
+    const trigger = definition.trigger;
+    if (isRecordValue(trigger.source) && trigger.source.kind === 'connect_tool' && typeof trigger.source.tool === 'string') {
+      recordToolProvider(trigger.source.tool);
+    }
+    walkSecretRefs(trigger, 0);
+  }
+  const nodes = Array.isArray(definition.nodes) ? collectAllNodes(definition.nodes) : [];
+  for (const node of nodes) {
+    if (isMigrationPlaceholderNode(node)) continue;
+    if ((node.type === 'connect_tool' || node.type === 'query' || node.type === 'refresh_entity') && typeof node.tool === 'string') {
+      recordToolProvider(node.tool);
+    }
+    if (Array.isArray(node.allowedTools)) {
+      for (const tool of node.allowedTools) {
+        if (typeof tool === 'string') recordToolProvider(tool);
+      }
+    }
+    const { body: _b, definition: _d, nodes: _n, branches: _br, ...own } = node;
+    walkSecretRefs(own, 0);
+  }
+  return providers.size;
+}
+
+function normalizeSuppliedStepDiff(raw: unknown): MigrationStepDiff | null {
+  if (!isRecordValue(raw) || scanRawSecrets(raw).length > 0) return null;
+  const status = raw.status;
+  if (status !== 'translated' && status !== 'placeholder' && status !== 'manual_review') return null;
+  const sourceName = typeof raw.sourceName === 'string' && raw.sourceName.trim() ? raw.sourceName.trim() : '';
+  const sourceType = typeof raw.sourceType === 'string' && raw.sourceType.trim() ? raw.sourceType.trim() : '';
+  const translatedId = typeof raw.translatedId === 'string' && raw.translatedId.trim() ? raw.translatedId.trim() : '';
+  const translatedType = typeof raw.translatedType === 'string' && raw.translatedType.trim() ? raw.translatedType.trim() : '';
+  if (!sourceName || !translatedId || !translatedType) return null;
+  const note = typeof raw.note === 'string' && raw.note.trim() ? raw.note.trim() : undefined;
+  return {
+    sourceName,
+    sourceType: sourceType || translatedType,
+    translatedId,
+    translatedType,
+    status,
+    ...(note ? { note } : {}),
+  };
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+export interface ComputeMigrationAssessmentInput {
+  readonly source: 'n8n' | 'shopify';
+  readonly ok: boolean;
+  readonly definition: Record<string, unknown> | null;
+  readonly report: {
+    readonly mappedNodes: number;
+    readonly fallbackNodes: number;
+    readonly warnings: readonly {
+      readonly code: string;
+      readonly message: string;
+      readonly nodeId?: string;
+      readonly nodeName?: string;
+      readonly suggestedConnectTool?: string;
+    }[];
+    readonly migrationAssessment?: unknown;
+  };
+  readonly placeholderWarnings?: readonly ImportPlaceholderWarning[];
+  readonly credentialMappings?: readonly N8nCredentialMapping[];
+  readonly sourceHints?: ReadonlyMap<string, SourceStepHint>;
+}
+
+export function computeMigrationAssessment(input: ComputeMigrationAssessmentInput): MigrationAssessment {
+  const placeholderWarnings = input.placeholderWarnings ?? [];
+  const credentialMappings = input.credentialMappings ?? [];
+  const placeholderById = new Map(placeholderWarnings.map(item => [item.nodeId, item]));
+  const warningsByNodeId = new Map<string, typeof input.report.warnings[number][]>();
+  for (const warning of input.report.warnings) {
+    if (!warning.nodeId) continue;
+    const list = warningsByNodeId.get(warning.nodeId) ?? [];
+    list.push(warning);
+    warningsByNodeId.set(warning.nodeId, list);
+  }
+  const credByNodeId = new Map<string, N8nCredentialMapping>();
+  for (const mapping of credentialMappings) {
+    if (mapping.targetFlowNodeId && !credByNodeId.has(mapping.targetFlowNodeId)) {
+      credByNodeId.set(mapping.targetFlowNodeId, mapping);
+    }
+  }
+
+  const trigger = input.definition && isRecordValue(input.definition.trigger) ? input.definition.trigger : null;
+  const triggerId = trigger && typeof trigger.id === 'string' ? trigger.id : undefined;
+  const nodeTypes = importNodeTypes(input.definition);
+  const unbroughtNodeIds = new Set(
+    groupImportAccountNeeds(credentialMappings, triggerId, nodeTypes)
+      .filter(need => need.kind === 'unbrought')
+      .flatMap(need => need.steps.map(step => step.nodeId)),
+  );
+
+  const orderedNodes: Array<{ readonly node: Record<string, unknown>; readonly isTrigger: boolean }> = [];
+  if (trigger && typeof trigger.id === 'string') {
+    orderedNodes.push({ node: trigger, isTrigger: true });
+  }
+  if (input.definition && Array.isArray(input.definition.nodes)) {
+    const seen = new Set<string>(triggerId ? [triggerId] : []);
+    for (const node of collectAllNodes(input.definition.nodes)) {
+      if (typeof node.id !== 'string' || seen.has(node.id)) continue;
+      seen.add(node.id);
+      orderedNodes.push({ node, isTrigger: false });
+    }
+  }
+
+  const lookupHint = (node: Record<string, unknown>, nodeId: string): SourceStepHint | undefined => {
+    const hints = input.sourceHints;
+    if (!hints || hints.size === 0) return undefined;
+    const rawTitle = typeof node.title === 'string' ? node.title.trim() : '';
+    const candidates = [nodeId, rawTitle, normalizeHintKey(nodeId), normalizeHintKey(rawTitle)].filter(Boolean);
+    for (const key of candidates) {
+      const hit = hints.get(key);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const computedDiffs: MigrationStepDiff[] = orderedNodes.map(({ node, isTrigger }) => {
+    const nodeId = String(node.id);
+    const rawType = typeof node.type === 'string' && node.type.trim() ? node.type.trim() : 'unknown';
+    const translatedType =
+      rawType === 'connect_tool' && typeof node.tool === 'string' && node.tool.trim()
+        ? `connect_tool:${node.tool.trim()}`
+        : rawType;
+    const hint = lookupHint(node, nodeId);
+    const cred = credByNodeId.get(nodeId);
+    const nodeWarnings = warningsByNodeId.get(nodeId) ?? [];
+    const warningNodeName = nodeWarnings.find(w => typeof w.nodeName === 'string' && w.nodeName.trim())?.nodeName?.trim();
+    const rawTitle = typeof node.title === 'string' && node.title.trim() ? node.title.trim() : '';
+    const sourceName = withoutRawSecrets(
+      hint?.sourceName || cred?.n8nNodeName || warningNodeName || rawTitle || stepName(nodeId),
+      stepName(nodeId),
+    );
+    const defaultSourceType = `${input.source === 'n8n' ? 'n8n' : 'shopify'}:${isTrigger ? 'trigger' : rawType}`;
+    const sourceType = withoutRawSecrets(
+      hint?.sourceType || cred?.n8nNodeType || defaultSourceType,
+      defaultSourceType,
+    );
+
+    const placeholder = placeholderById.get(nodeId);
+    const isPlaceholder = Boolean(placeholder) || isMigrationPlaceholderNode(node);
+    const adaptationWarnings = nodeWarnings.filter(
+      warning => !PLACEHOLDER_WARNING_CODES.has(warning.code) && !NON_ADAPTATION_WARNING_CODES.has(warning.code),
+    );
+    const needsAdaptation = !isPlaceholder && (adaptationWarnings.length > 0 || unbroughtNodeIds.has(nodeId));
+
+    const status: MigrationStepStatus = isPlaceholder
+      ? 'placeholder'
+      : needsAdaptation
+        ? 'manual_review'
+        : 'translated';
+
+    let note: string | undefined;
+    if (status === 'placeholder') {
+      const suggested = placeholder?.suggestedConnectTool ?? suggestedMigrationConnectTool(node);
+      note = suggested
+        ? `Unresolved placeholder — replace with ${suggested} or remove before publishing.`
+        : placeholder?.message || PLACEHOLDER_DEFAULT_MESSAGE;
+    } else if (status === 'manual_review') {
+      const firstWarning = adaptationWarnings[0];
+      note = firstWarning
+        ? describeImportIssue({ code: firstWarning.code, message: firstWarning.message }, 'warning')
+        : 'Review sign-in and step settings before publishing.';
+    } else if (rawType === 'connect_tool' && typeof node.tool === 'string' && node.tool.trim()) {
+      note = withoutRawSecrets(`Mapped to ${node.tool.trim()}`, undefined);
+    }
+
+    return {
+      sourceName,
+      sourceType,
+      translatedId: nodeId,
+      translatedType,
+      status,
+      ...(note ? { note } : {}),
+    };
+  });
+
+  const computedPlaceholders =
+    computedDiffs.length > 0
+      ? computedDiffs.filter(item => item.status === 'placeholder').length
+      : placeholderWarnings.length;
+  const computedManualReview = computedDiffs.filter(item => item.status === 'manual_review').length;
+  const computedTotal =
+    computedDiffs.length > 0
+      ? computedDiffs.length
+      : Math.max(0, input.report.mappedNodes + input.report.fallbackNodes);
+  const computedTranslated =
+    computedDiffs.length > 0
+      ? computedDiffs.filter(item => item.status === 'translated').length
+      : Math.max(0, input.report.mappedNodes);
+  const requiredAccountGroups = groupImportAccountNeeds(credentialMappings, triggerId, nodeTypes).filter(
+    need => need.required && need.kind !== 'unused',
+  ).length;
+  const computedAccounts =
+    credentialMappings.length > 0
+      ? requiredAccountGroups
+      : countDefinitionAccountNeeds(input.definition);
+
+  const rawSupplied =
+    isRecordValue(input.report.migrationAssessment) && scanRawSecrets(input.report.migrationAssessment).length === 0
+      ? input.report.migrationAssessment
+      : null;
+
+  const suppliedDiffs =
+    rawSupplied && Array.isArray(rawSupplied.stepDiffs)
+      ? rawSupplied.stepDiffs
+          .map(normalizeSuppliedStepDiff)
+          .filter((item): item is MigrationStepDiff => item !== null)
+      : [];
+  const stepDiffs = suppliedDiffs.length > 0 ? suppliedDiffs : computedDiffs;
+  const unresolvedPlaceholderCount = Math.max(
+    nonNegativeInt(rawSupplied?.unresolvedPlaceholderCount) ?? computedPlaceholders,
+    computedPlaceholders,
+  );
+  const manualReviewCount = nonNegativeInt(rawSupplied?.manualReviewCount) ?? computedManualReview;
+  const totalSteps = nonNegativeInt(rawSupplied?.totalSteps) ?? computedTotal;
+  const translatedSteps = nonNegativeInt(rawSupplied?.translatedSteps) ?? computedTranslated;
+  const accountsRequiredCount = nonNegativeInt(rawSupplied?.accountsRequiredCount) ?? computedAccounts;
+  const activationBlocked = Boolean(
+    !input.ok ||
+      unresolvedPlaceholderCount > 0 ||
+      rawSupplied?.activationBlocked === true ||
+      rawSupplied?.status === 'blocked',
+  );
+  const status: MigrationAssessmentStatus = activationBlocked
+    ? 'blocked'
+    : rawSupplied?.status === 'needs_review' ||
+        manualReviewCount > 0 ||
+        accountsRequiredCount > 0 ||
+        input.report.warnings.length > 0
+      ? 'needs_review'
+      : rawSupplied?.status === 'ready'
+        ? 'ready'
+        : 'ready';
+
+  return {
+    totalSteps,
+    translatedSteps,
+    unresolvedPlaceholderCount,
+    manualReviewCount,
+    accountsRequiredCount,
+    activationBlocked,
+    status,
+    stepDiffs,
+  };
+}
+
+export function formatMigrationAssessmentSummary(
+  assessment: MigrationAssessment,
+  options?: { readonly accountsNeeded?: number },
+): string {
+  const accountsNeeded = options?.accountsNeeded ?? assessment.accountsRequiredCount;
+  const parts: string[] = [
+    `${assessment.translatedSteps} of ${assessment.totalSteps} ${assessment.totalSteps === 1 ? 'step' : 'steps'} translated`,
+  ];
+  if (accountsNeeded > 0) {
+    parts.push(`${accountsNeeded} ${accountsNeeded === 1 ? 'account' : 'accounts'} needed`);
+  }
+  if (assessment.manualReviewCount > 0) {
+    parts.push(
+      `${assessment.manualReviewCount} ${assessment.manualReviewCount === 1 ? 'step requires' : 'steps require'} adaptation`,
+    );
+  }
+  if (assessment.activationBlocked) {
+    parts.push('Activation blocked until unresolved steps are fixed.');
+  }
+  return parts.join(' · ');
+}
+
 function finalizeFlowImport(
   source: 'n8n' | 'shopify',
   result: {
@@ -358,16 +784,19 @@ function finalizeFlowImport(
         readonly code: string;
         readonly message: string;
         readonly nodeId?: string;
+        readonly nodeName?: string;
         readonly suggestedConnectTool?: string;
       }[];
       readonly validation: {
         readonly ok: boolean;
         readonly findings: readonly { readonly severity: string; readonly rule: string; readonly message: string }[];
       };
+      readonly migrationAssessment?: unknown;
     };
     readonly liquidTranslations?: ShopifyFlowImportResult['liquidTranslations'];
     readonly credentialMappings?: readonly N8nCredentialMapping[];
   },
+  sourceHints?: ReadonlyMap<string, SourceStepHint>,
 ): StudioFlowImportSuccessOrBlocked {
   const errors: StudioImportIssue[] = [];
   const warnings: StudioImportIssue[] = result.report.warnings.map(warning => ({
@@ -418,6 +847,18 @@ function finalizeFlowImport(
   if (clonedDefinition && placeholders.length > 0) {
     stampMigrationPlaceholders(clonedDefinition, new Map(placeholders.map(item => [item.nodeId, item])));
   }
+  const safeCredentialMappings = withoutRawSecrets(result.credentialMappings ?? [], []);
+  const assessmentDefinition =
+    clonedDefinition ?? (secretFindings.length === 0 ? result.definition : null);
+  const migrationAssessment = computeMigrationAssessment({
+    source,
+    ok,
+    definition: assessmentDefinition,
+    report: result.report,
+    placeholderWarnings: placeholders,
+    credentialMappings: safeCredentialMappings,
+    sourceHints,
+  });
 
   return {
     kind: 'flow',
@@ -434,8 +875,9 @@ function finalizeFlowImport(
     warnings,
     liquidTranslations: (result.liquidTranslations ?? []).map(toLiquidPreviewRow),
     placeholderWarnings: placeholders,
-    credentialMappings: withoutRawSecrets(result.credentialMappings ?? [], []),
+    credentialMappings: safeCredentialMappings,
     graph: ok ? withoutRawSecrets(buildImportGraphPreview(clonedDefinition, new Set(placeholders.map(item => item.nodeId))), null) : null,
+    migrationAssessment,
   };
 }
 
@@ -1429,7 +1871,7 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
         toolDescriptors,
       };
       const result = importN8nWorkflow(parsed, n8nOptions);
-      return finalizeFlowImport('n8n', result);
+      return finalizeFlowImport('n8n', result, extractN8nSourceHints(parsed));
     } catch (reason) {
       return blockedFlowPreview(
         'n8n',
@@ -1446,7 +1888,7 @@ export function previewStudioImport(input: PreviewStudioImportInput): StudioImpo
         ...(slug ? { slug } : {}),
         toolDescriptors,
       });
-      return finalizeFlowImport('shopify', result);
+      return finalizeFlowImport('shopify', result, extractShopifySourceHints(rawText));
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : 'Unable to parse Shopify Flow export.';
       if (/forbidden key/i.test(message)) {

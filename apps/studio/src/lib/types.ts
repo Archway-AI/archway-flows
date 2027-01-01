@@ -66,6 +66,7 @@ export interface StudioRunStep {
   schemaHash?: string;
   usedPinData?: boolean;
   skippedWrite?: boolean;
+  paused?: boolean;
   outputTruncated?: boolean;
   outputCleared?: boolean;
   status: StudioRunStatus;
