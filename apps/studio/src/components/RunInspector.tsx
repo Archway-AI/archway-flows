@@ -13,6 +13,7 @@ import {
 import { displayField, displayValue, recordedOrder, recordedOrderTotal } from '../lib/display-values';
 import { ProvenanceDrawer } from './ProvenanceDrawer';
 import { InlineApprovalControls } from './InlineApprovalControls';
+import { ExecutionDebuggerPanel } from './ExecutionDebuggerPanel';
 import { JsonTreeDiff } from './JsonTreeDiff';
 import { ResultView } from './TestResultsPanel';
 import { StopRun } from './StopRun';
@@ -55,6 +56,7 @@ import {
   type PendingReplayOverride,
   type ReplayAttemptOutcome,
 } from '../lib/run-replay';
+import { buildExecutionDebuggerTrace } from '../lib/execution-debugger';
 import type { StudioDataSource, StudioRun, StudioRunStep } from '../lib/types';
 
 interface RunInspectorProps {
@@ -79,6 +81,7 @@ interface RunInspectorProps {
   simulationDisabled?: boolean;
   onPinOutput?: (nodeId: string, output: unknown) => Promise<void> | void;
   actionLedgerUrl?: string;
+  defaultDebuggerOpen?: boolean;
 }
 
 const EMPTY_DIFF_MAP: ReadonlyMap<string, RunStepDiffKind> = new Map();
@@ -196,9 +199,11 @@ export function RunInspector({
   simulationDisabled = false,
   onPinOutput,
   actionLedgerUrl,
+  defaultDebuggerOpen = false,
 }: RunInspectorProps) {
   const [proof, setProof] = useState('');
   const [besideCanvas, setBesideCanvas] = useState(false);
+  const [debuggerOpen, setDebuggerOpen] = useState(defaultDebuggerOpen);
   const [runs, setRuns] = useState<StudioRun[]>([]);
   const [steps, setSteps] = useState<StudioRunStep[]>([]);
   const [verifiedRunId, setVerifiedRunId] = useState('');
@@ -449,6 +454,15 @@ export function RunInspector({
     runVerified && activeRun && canRepeat(activeRun),
   );
   const snapshot = useReplayVersion(dataSource, activeRun);
+  const debuggerTrace = useMemo(() => {
+    if (!runVerified || !activeRun) return null;
+    return buildExecutionDebuggerTrace({
+      run: activeRun,
+      steps,
+      pinnedVersion: snapshot.version ?? null,
+      ...(snapshot.live !== undefined ? { currentPublishedVersion: snapshot.live } : {}),
+    });
+  }, [runVerified, activeRun, steps, snapshot.version, snapshot.live]);
   const comparableRuns = useMemo(
     () => runs.filter(item => item.id !== runId),
     [runs, runId],
@@ -853,7 +867,7 @@ export function RunInspector({
               {(order || activeRun.trigger) && activeRun.durationMs !== undefined && <span>{durationText(activeRun.durationMs)}</span>}
             </div>
             {!stepsFailed && !loading && <div><dt>Steps done</dt><dd>{completed.length}{stepTotal !== undefined && ` of ${stepTotal}`}</dd></div>}
-            <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}</div>
+            <div><dt>Version</dt><dd>{snapshot.version?.version ?? '—'}</dd>{snapshot.live && snapshot.live === snapshot.version?.version && <span>The live one</span>}{snapshot.live && snapshot.version && snapshot.live !== snapshot.version.version && <Badge tone="warn" className="studio-version-mismatch-badge">Pinned · v{snapshot.live} live</Badge>}</div>
             {activeRun.dryRun && (
               <div>
                 <dt>Dry run</dt>
@@ -931,7 +945,15 @@ export function RunInspector({
         <div className="studio-inspector-section studio-recorded-steps">
           <div className="studio-field-heading">
             <h3>Steps</h3>
-            {comparableRuns.length > 0 && (
+            <div className="studio-toolbar-group">
+              <Button
+                type="button"
+                aria-pressed={debuggerOpen}
+                onClick={() => setDebuggerOpen(open => !open)}
+              >
+                {debuggerOpen ? 'Hide step debugger' : 'Step debugger'}
+              </Button>
+              {comparableRuns.length > 0 && (
               <Dialog open={comparing} onOpenChange={setComparing}>
                 <DialogTrigger asChild><Button>Compare with another run</Button></DialogTrigger>
                 <DialogContent className="studio-run-dialog max-h-[85dvh] overflow-auto sm:max-w-3xl">
@@ -1162,8 +1184,19 @@ export function RunInspector({
                 </DialogContent>
               </Dialog>
             )}
+            </div>
           </div>
-          {steps.length ? (
+          {debuggerOpen && debuggerTrace ? (
+            <ExecutionDebuggerPanel
+              trace={debuggerTrace}
+              selectedSelectionKey={selectedStepKey}
+              onSelectStep={(key, nodeId) => {
+                setSelectedStepKey(key);
+                onNodeChange(nodeId);
+              }}
+              actionLedgerUrl={actionLedgerUrl}
+            />
+          ) : steps.length ? (
             <ol className="studio-timeline">
               {steps.map((entry, index) => {
                 const definition = snapshot.version?.definition;
@@ -1252,7 +1285,7 @@ export function RunInspector({
           ) : (
             <p className="studio-muted">No steps recorded for this run yet.</p>
           )}
-          {missingSteps?.map((node, index) => (
+          {!debuggerOpen && missingSteps?.map((node, index) => (
             <div className="studio-step-row" key={node.id} data-provenance={activeRun?.dryRun ? 'skipped' : undefined}>
               <div className="studio-step-btn">
                 <span className="studio-step-name">

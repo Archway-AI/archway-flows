@@ -1,0 +1,192 @@
+'use client';
+
+import { Badge } from '@archwayai/ui/ui';
+import { ArrowRight, Info, ShieldAlert, TriangleAlert } from 'lucide-react';
+import Link from 'next/link';
+import { useState } from 'react';
+import type {
+  ReconciliationCategory,
+  ReconciliationItem,
+  ReconciliationQueueSummary,
+  ReconciliationSeverity,
+} from '../lib/reconciliation-queue';
+import { stepName } from '../lib/run-words';
+
+export interface ReconciliationQueueBannerProps {
+  readonly queue: ReconciliationQueueSummary;
+  readonly activeCategory: ReconciliationCategory | null;
+  readonly onSelectCategory: (category: ReconciliationCategory | null) => void;
+  readonly onInspectItem?: (item: ReconciliationItem) => void;
+  readonly buildInspectHref?: (item: ReconciliationItem) => string | null;
+}
+
+const DEFAULT_VISIBLE_ITEMS = 3;
+
+function severityTone(severity: ReconciliationSeverity): 'bad' | 'warn' | 'info' {
+  if (severity === 'critical') return 'bad';
+  if (severity === 'attention') return 'warn';
+  return 'info';
+}
+
+function SeverityIcon({ severity }: { severity: ReconciliationSeverity }) {
+  if (severity === 'critical') return <TriangleAlert size={14} aria-hidden="true" />;
+  if (severity === 'attention') return <ShieldAlert size={14} aria-hidden="true" />;
+  return <Info size={14} aria-hidden="true" />;
+}
+
+export function ReconciliationQueueBanner({
+  queue,
+  activeCategory,
+  onSelectCategory,
+  onInspectItem,
+  buildInspectHref,
+}: ReconciliationQueueBannerProps) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (queue.isHealthy) return null;
+
+  const matchingItems = activeCategory
+    ? queue.items.filter(item => item.category === activeCategory)
+    : queue.items;
+
+  const visibleItems =
+    expanded || activeCategory !== null
+      ? matchingItems
+      : matchingItems.slice(0, DEFAULT_VISIBLE_ITEMS);
+  const hiddenCount = matchingItems.length - visibleItems.length;
+
+  return (
+    <section
+      className="studio-reconciliation-banner"
+      data-reconciliation-queue="active"
+      aria-label="Operator reconciliation queue"
+    >
+      <div className="studio-reconciliation-head">
+        <div className="studio-reconciliation-title">
+          <TriangleAlert size={16} aria-hidden="true" />
+          <strong>Reconciliation &amp; recovery queue</strong>
+          <span className="studio-muted">
+            {queue.affectedRunIds.length}{' '}
+            {queue.affectedRunIds.length === 1 ? 'run needs' : 'runs need'} operator attention
+          </span>
+        </div>
+        <div className="studio-reconciliation-counts">
+          {queue.criticalCount > 0 && <Badge tone="bad">{queue.criticalCount} critical</Badge>}
+          {queue.attentionCount > 0 && <Badge tone="warn">{queue.attentionCount} attention</Badge>}
+          {queue.infoCount > 0 && <Badge tone="info">{queue.infoCount} info</Badge>}
+          {activeCategory !== null && (
+            <button
+              type="button"
+              className="studio-link-btn"
+              onClick={() => onSelectCategory(null)}
+            >
+              Show all runs
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        className="studio-reconciliation-chips"
+        role="group"
+        aria-label="Filter runs by reconciliation category"
+      >
+        {queue.activeCategories.map(category => {
+          const pressed = activeCategory === category.category;
+          return (
+            <button
+              key={category.category}
+              type="button"
+              className={`studio-reconciliation-chip${pressed ? ' is-active' : ''}`}
+              aria-pressed={pressed}
+              data-reconciliation-chip={category.category}
+              data-severity={category.severity}
+              onClick={() => onSelectCategory(pressed ? null : category.category)}
+            >
+              <span>{category.chipLabel}</span>
+              <span className="studio-reconciliation-chip-count">({category.count})</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {visibleItems.length > 0 && (
+        <ul className="studio-reconciliation-list" aria-label="Prioritized reconciliation items">
+          {visibleItems.map(item => {
+            const href = buildInspectHref ? buildInspectHref(item) : null;
+            return (
+              <li
+                key={item.id}
+                className="studio-reconciliation-item"
+                data-reconciliation-item={item.category}
+                data-severity={item.severity}
+              >
+                <div className="studio-reconciliation-item-body">
+                  <div className="studio-reconciliation-item-head">
+                    <Badge tone={severityTone(item.severity)}>
+                      <SeverityIcon severity={item.severity} />
+                      <span>{item.categoryLabel}</span>
+                    </Badge>
+                    <strong>{item.title}</strong>
+                  </div>
+                  <p className="studio-reconciliation-reason">{item.reason}</p>
+                  <p className="studio-reconciliation-next">
+                    <span className="studio-field-label">Next step: </span>
+                    {item.recoveryNextStep}
+                  </p>
+                </div>
+                <div className="studio-reconciliation-item-actions">
+                  {onInspectItem && (
+                    <button
+                      type="button"
+                      className="studio-button studio-reconciliation-focus"
+                      onClick={() => onInspectItem(item)}
+                    >
+                      Review run
+                    </button>
+                  )}
+                  {href && (
+                    <Link
+                      className="studio-button studio-reconciliation-jump"
+                      href={href}
+                    >
+                      <span>
+                        {item.focusStepId
+                          ? `Inspect ${stepName(item.focusStepId)}`
+                          : 'Inspect trace'}
+                      </span>
+                      <ArrowRight size={13} aria-hidden="true" />
+                    </Link>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {hiddenCount > 0 && (
+        <div className="studio-reconciliation-foot">
+          <button
+            type="button"
+            className="studio-link-btn"
+            onClick={() => setExpanded(true)}
+          >
+            Show {hiddenCount} more {hiddenCount === 1 ? 'item' : 'items'}
+          </button>
+        </div>
+      )}
+      {expanded && activeCategory === null && matchingItems.length > DEFAULT_VISIBLE_ITEMS && (
+        <div className="studio-reconciliation-foot">
+          <button
+            type="button"
+            className="studio-link-btn"
+            onClick={() => setExpanded(false)}
+          >
+            Show fewer items
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}

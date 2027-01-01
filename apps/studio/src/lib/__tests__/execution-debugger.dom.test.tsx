@@ -1,0 +1,413 @@
+import { act, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RunsPage } from '../../app/_components/RunsPage';
+import { RunInspector } from '../../components/RunInspector';
+import { StudioSessionContext } from '../studio-session';
+import type { Wave5cClient } from '../wave5c-api';
+import type { StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from '../types';
+
+vi.mock('next/navigation', () => ({
+  usePathname: () => '/runs',
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let active: { root: Root; host: HTMLElement } | null = null;
+
+afterEach(async () => {
+  if (active) {
+    const current = active;
+    active = null;
+    await act(async () => current.root.unmount());
+    current.host.remove();
+  }
+  vi.restoreAllMocks();
+});
+
+async function mount(element: ReactElement): Promise<HTMLElement> {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  active = { root, host };
+  await act(async () => {
+    root.render(element);
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  return host;
+}
+
+describe('ExecutionDebuggerPanel in RunInspector', () => {
+  it('toggles the visual step debugger, selects steps, shows pinned version mismatch, receipts, and Input vs Output JsonTreeDiff', async () => {
+    const pinnedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'capture-flow',
+      title: 'High-risk capture',
+      trigger: { id: 'on_order', type: 'webhook', title: 'Order webhook' },
+      nodes: [
+        { id: 'check_risk', type: 'branch', title: 'High risk check' },
+        {
+          id: 'notify_slack',
+          type: 'connect_tool',
+          title: 'Alert Slack',
+          tool: 'slack_post_message',
+          onError: { strategy: 'route' },
+        },
+        {
+          id: 'approve_capture',
+          type: 'approval',
+          title: 'Approve payment capture',
+          ledgerAction: 'shopify.payment.capture',
+          risk: 'high',
+          expiresInSec: 3600,
+        },
+        {
+          id: 'capture_payment',
+          type: 'connect_tool',
+          title: 'Capture payment',
+          tool: 'shopify_capture_payment',
+        },
+        { id: 'skip_low_risk', type: 'noop', title: 'Skip low risk' },
+      ],
+      edges: [
+        { from: 'on_order', port: 'out', to: 'check_risk' },
+        { from: 'check_risk', port: 'true', to: 'notify_slack' },
+        { from: 'check_risk', port: 'false', to: 'skip_low_risk' },
+        { from: 'notify_slack', port: 'out', to: 'approve_capture' },
+        { from: 'notify_slack', port: 'error', to: 'approve_capture' },
+        { from: 'approve_capture', port: 'approved', to: 'capture_payment' },
+      ],
+    };
+
+    const pinnedVersion: StudioFlowVersion = {
+      id: 'fv_2',
+      version: 2,
+      createdAt: '2026-12-20T00:00:00Z',
+      contentSha256: 'sha256_v2',
+      definition: pinnedFlow,
+      published: false,
+    };
+
+    const run: StudioRun = {
+      id: 'run_dbg_1',
+      flowSlug: 'capture-flow',
+      flowTitle: 'High-risk capture',
+      flowVersionId: 'fv_2',
+      status: 'succeeded',
+      startedAt: '2026-12-27T12:00:00Z',
+      durationMs: 250,
+    };
+
+    const steps: StudioRunStep[] = [
+      {
+        nodeId: 'check_risk',
+        status: 'succeeded',
+        durationMs: 0,
+        input: { risk_score: 0, amount_cents: 80000 },
+        output: { result: true, risk_score: 92 },
+      },
+      {
+        nodeId: 'notify_slack',
+        status: 'failed',
+        error: 'CONNECT_TRANSPORT',
+        durationMs: 45,
+        input: { channel: '#ops-orders' },
+      },
+      {
+        nodeId: 'approve_capture',
+        type: 'approval',
+        status: 'succeeded',
+        actionId: 'act_warrant_9',
+        durationMs: 12,
+        input: { amount_cents: 80000, currency: 'USD' },
+        output: {
+          decision: 'approved',
+          approvedBy: 'cfo@merchant.example',
+          warrant: {
+            actionId: 'act_warrant_9',
+            warrantId: 'war_9',
+            signer: 'ledger-key-9',
+            expiresAt: '2026-12-27T13:00:00Z',
+            amountCents: 80000,
+            currency: 'USD',
+          },
+        },
+      },
+      {
+        nodeId: 'capture_payment',
+        type: 'connect_tool',
+        toolName: 'shopify_capture_payment',
+        status: 'succeeded',
+        durationMs: 193,
+        input: { amount: '800.00', currency: 'USD' },
+        output: {
+          order_id: '5091',
+          transaction_id: 'tx_5091',
+          status: 'success',
+          captured: true,
+        },
+      },
+    ];
+
+    const onNodeChange = vi.fn();
+    const dataSource: StudioDataSource = {
+      listFlowSummaries: async () => [
+        { slug: 'capture-flow', title: 'High-risk capture', status: 'active', activeVersionNum: 4 },
+      ],
+      listFlows: async () => [pinnedFlow],
+      getFlow: async () => pinnedFlow,
+      listVersions: async () => [pinnedVersion],
+      saveDraft: async flow => flow,
+      publishFlow: async () => {},
+      listRuns: async () => [run],
+      getRun: async () => run,
+      getRunSteps: async () => steps,
+      replayRun: async () => ({}),
+      simulateFlow: async () => run,
+      listExtensions: async () => [],
+    };
+
+    const host = await mount(
+      <RunInspector
+        dataSource={dataSource}
+        flowSlug="capture-flow"
+        runId="run_dbg_1"
+        actionLedgerUrl="https://ledger.example.test"
+        onRunChange={vi.fn()}
+        onNodeChange={onNodeChange}
+      />,
+    );
+
+    // Pinned version mismatch badge appears in run summary even before opening debugger
+    expect(host.querySelector('.studio-version-mismatch-badge')?.textContent).toContain('Pinned · v4 live');
+
+    // Toggle Step debugger open
+    const toggleBtn = Array.from(host.querySelectorAll('button')).find(
+      btn => btn.textContent?.trim() === 'Step debugger',
+    );
+    expect(toggleBtn).toBeDefined();
+    await act(async () => {
+      toggleBtn!.click();
+    });
+
+    const panel = host.querySelector('[data-execution-debugger="open"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.querySelector('[data-version-mismatch="true"]')?.textContent).toContain('Pinned v2 (v4 live)');
+
+    // Timeline shows Branch taken, Error routed, and Not taken badges
+    expect(panel?.querySelector('[data-debugger-step="check_risk"]')?.getAttribute('data-routing-outcome')).toBe(
+      'branch_taken',
+    );
+    expect(panel?.querySelector('[data-debugger-step="notify_slack"]')?.getAttribute('data-routing-outcome')).toBe(
+      'error_routed',
+    );
+    expect(panel?.querySelector('[data-debugger-step="skip_low_risk"]')?.getAttribute('data-routing-outcome')).toBe(
+      'not_taken',
+    );
+
+    // Select approval step and inspect warrant receipt
+    const approvalBtn = panel?.querySelector<HTMLButtonElement>('[data-debugger-step="approve_capture"]');
+    expect(approvalBtn).not.toBeNull();
+    await act(async () => {
+      approvalBtn!.click();
+    });
+    expect(onNodeChange).toHaveBeenCalledWith('approve_capture');
+    const receipt = panel?.querySelector('[data-approval-receipt="approved"]');
+    expect(receipt).not.toBeNull();
+    expect(receipt?.textContent).toContain('act_warrant_9');
+    expect(receipt?.textContent).toContain('war_9');
+    expect(receipt?.textContent).toContain('cfo@merchant.example');
+    expect(receipt?.textContent).toContain('ledger-key-9');
+    expect(receipt?.textContent).toContain('$800.00');
+
+    // Select branch step with 0 ms duration and switch to Input vs output diff (JsonTreeDiff)
+    const branchBtn = panel?.querySelector<HTMLButtonElement>('[data-debugger-step="check_risk"]');
+    await act(async () => {
+      branchBtn!.click();
+    });
+    expect(branchBtn?.textContent).toContain('0 ms');
+
+    const diffBtn = Array.from(panel!.querySelectorAll('button')).find(
+      btn => btn.textContent?.trim() === 'Input vs output diff',
+    );
+    expect(diffBtn).toBeDefined();
+    await act(async () => {
+      diffBtn!.click();
+    });
+    const diffTree = panel?.querySelector('[role="tree"]');
+    expect(diffTree).not.toBeNull();
+    expect(diffTree?.textContent).toContain('risk_score');
+    expect(diffTree?.textContent).toContain('0');
+    expect(diffTree?.textContent).toContain('92');
+
+    // Select failed step with missing output and verify missing output stays explicit
+    const slackBtn = panel?.querySelector<HTMLButtonElement>('[data-debugger-step="notify_slack"]');
+    await act(async () => {
+      slackBtn!.click();
+    });
+    const snapshotBtn = Array.from(panel!.querySelectorAll('button')).find(
+      btn => btn.textContent?.trim() === 'Snapshot',
+    );
+    await act(async () => {
+      snapshotBtn!.click();
+    });
+    expect(panel?.querySelector('[data-io-side="output"]')?.getAttribute('data-io-state')).toBe('missing');
+    expect(panel?.querySelector('[data-io-side="output"]')?.textContent).toContain('No output recorded');
+  });
+});
+
+describe('ReconciliationQueueBanner on RunsPage', () => {
+  function makeDataSource(runs: StudioRun[], stepsByRunId: Record<string, StudioRunStep[]> = {}): StudioDataSource {
+    return {
+      listFlowSummaries: async () => [
+        { slug: 'high-risk-capture', title: 'High-risk capture', status: 'active' },
+        { slug: 'high-value-hold', title: 'High-value hold', status: 'active' },
+      ],
+      listFlows: async () => [],
+      getFlow: async () => {
+        throw new Error('unused');
+      },
+      saveDraft: async flow => flow,
+      publishFlow: async () => {},
+      listRuns: async () => runs,
+      getRun: async id => runs.find(r => r.id === id)!,
+      getRunSteps: async id => stepsByRunId[id] ?? [],
+      replayRun: async () => ({}),
+      simulateFlow: async () => runs[0]!,
+      listExtensions: async () => [],
+    };
+  }
+
+  it('hides the reconciliation queue completely when all loaded runs are healthy', async () => {
+    const ds = makeDataSource([
+      {
+        id: 'run_ok_1',
+        flowSlug: 'high-value-hold',
+        flowTitle: 'High-value hold',
+        status: 'succeeded',
+        has_simulated_steps: false,
+        startedAt: '2026-12-27T12:00:00Z',
+      },
+    ]);
+
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    expect(host.querySelector('[data-reconciliation-queue="active"]')).toBeNull();
+    expect(host.querySelectorAll('li.runs-item')).toHaveLength(1);
+  });
+
+  it('filters runs via 1-click reconciliation chips and links directly to focusStepId in RunInspector', async () => {
+    const runs: StudioRun[] = [
+      {
+        id: 'run_cap_1',
+        flowSlug: 'high-risk-capture',
+        flowTitle: 'High-risk capture',
+        status: 'succeeded',
+        startedAt: '2026-12-27T12:15:00Z',
+        steps: [
+          {
+            nodeId: 'capture_payment',
+            type: 'connect_tool',
+            status: 'succeeded',
+            output: {
+              order_number: '#5095',
+              status: 'reconciliation_required',
+              captured: false,
+              amount: '20.00',
+              currency: 'CAD',
+            },
+          },
+        ],
+      },
+      {
+        id: 'run_wait_1',
+        flowSlug: 'high-value-hold',
+        flowTitle: 'High-value hold',
+        status: 'running',
+        awaitingApproval: true,
+        pendingActionId: 'act_88',
+        startedAt: '2026-12-27T12:10:00Z',
+        steps: [
+          { nodeId: 'approve_hold', type: 'approval', status: 'waiting_approval', actionId: 'act_88' },
+        ],
+      },
+      {
+        id: 'run_sim_1',
+        flowSlug: 'high-value-hold',
+        flowTitle: 'High-value hold',
+        status: 'succeeded',
+        has_simulated_steps: true,
+        startedAt: '2026-12-27T12:05:00Z',
+      },
+      {
+        id: 'run_clean_1',
+        flowSlug: 'high-value-hold',
+        flowTitle: 'High-value hold',
+        status: 'succeeded',
+        has_simulated_steps: false,
+        startedAt: '2026-12-27T12:00:00Z',
+      },
+    ];
+
+    const ds = makeDataSource(runs, {
+      run_cap_1: runs[0]!.steps!,
+      run_wait_1: runs[1]!.steps!,
+    });
+
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    const banner = host.querySelector('[data-reconciliation-queue="active"]');
+    expect(banner).not.toBeNull();
+    expect(host.querySelectorAll('li.runs-item')).toHaveLength(4);
+
+    // Category filter chips show exact counts
+    const reconciliationChip = banner?.querySelector<HTMLButtonElement>('[data-reconciliation-chip="capture_reconciliation"]');
+    const approvalChip = banner?.querySelector<HTMLButtonElement>('[data-reconciliation-chip="approval_attention"]');
+    const simulatedChip = banner?.querySelector<HTMLButtonElement>('[data-reconciliation-chip="simulated_demo_run"]');
+    expect(reconciliationChip?.textContent).toContain('Needs reconciliation');
+    expect(reconciliationChip?.textContent).toContain('(1)');
+    expect(approvalChip?.textContent).toContain('Waiting approval');
+    expect(approvalChip?.textContent).toContain('(1)');
+    expect(simulatedChip?.textContent).toContain('Simulated');
+    expect(simulatedChip?.textContent).toContain('(1)');
+
+    // Direct jump link targets the exact focusStepId in RunInspector
+    const jumpLink = banner?.querySelector<HTMLAnchorElement>(
+      '[data-reconciliation-item="capture_reconciliation"] a.studio-reconciliation-jump',
+    );
+    expect(jumpLink?.getAttribute('href')).toBe(
+      '/flows/high-risk-capture?tab=runs&run=run_cap_1&node=capture_payment',
+    );
+
+    // 1-click filtering narrows the runs list to only the matching run
+    await act(async () => {
+      reconciliationChip!.click();
+    });
+    expect(reconciliationChip?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelectorAll('li.runs-item')).toHaveLength(1);
+    expect(host.querySelector('li.runs-item')?.textContent).toContain('High-risk capture');
+
+    // Clicking the active chip again clears the filter and restores all 4 runs
+    await act(async () => {
+      reconciliationChip!.click();
+    });
+    expect(reconciliationChip?.getAttribute('aria-pressed')).toBe('false');
+    expect(host.querySelectorAll('li.runs-item')).toHaveLength(4);
+  });
+});
