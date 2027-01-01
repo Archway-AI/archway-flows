@@ -540,6 +540,7 @@ interface LiveMerchantHarness {
   readonly resend: MockServerHandle;
   readonly outage: {
     shopify: boolean;
+    shopifyOrderTags: boolean;
     slack: boolean;
     klaviyo: boolean;
     gorgias: boolean;
@@ -576,6 +577,7 @@ interface LiveMerchantHarness {
 async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
   const outage = {
     shopify: false,
+    shopifyOrderTags: false,
     slack: false,
     klaviyo: false,
     gorgias: false,
@@ -1061,6 +1063,9 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
 
     if (query.includes('mutation TagsAdd')) {
       const rawId = String(variables.id);
+      if (outage.shopifyOrderTags && rawId.includes('/Order/')) {
+        return { status: 503, body: { errors: [{ message: 'Shopify order tagging temporarily unavailable' }] } };
+      }
       const id = strip(rawId);
       const newTags = (variables.tags as string[]) ?? [];
       if (rawId.includes('/Order/')) {
@@ -2215,6 +2220,56 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   assert.ok(h.state.orders.get('5060')!.tags.includes('high-value-routing-manual-review'));
   assert.equal(h.state.orders.get('5060')!.fulfillmentOrders.filter(fo => fo.status === 'ON_HOLD').length, 250);
 
+  // Workflow-driven E2E (a7): P1-3 injected failure on tag_truncated_high_value_review routes via error port into notify_slack AND hold_each_fulfillment_order -> approve_hold -> hold_fulfillment
+  h.state.orders.set('5061', {
+    id: 'gid://shopify/Order/5061',
+    name: '#5061',
+    email: 'truncated-tag-fail@merchant.test',
+    amount: '1500.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/8001',
+    closedAt: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    fulfillmentOrders: Array.from({ length: 260 }, (_, idx) => ({
+      id: `gid://shopify/FulfillmentOrder/${995000 + idx}`,
+      status: 'OPEN',
+    })),
+  });
+  const slackCountBeforeTagFail = h.state.slackMessages.length;
+  h.outage.shopifyOrderTags = true;
+  try {
+    const truncatedTagFailFlow = await executeStandaloneFlowAgainstMcp(
+      'shopify-webhook-high-value-hold-slack.flow.json',
+      h.mcp.url,
+      {
+        provider: 'shopify',
+        eventType: 'orders/create',
+        deliveryId: 'del_e2e_wf3_truncated_tag_fail_5061',
+        verified: true,
+        payload: { id: 5061, admin_graphql_api_id: 'gid://shopify/Order/5061', name: '#5061' },
+      },
+      { approvalDecision: 'approved' },
+    );
+    assert.equal(truncatedTagFailFlow.ok, true, JSON.stringify(truncatedTagFailFlow));
+    assert.ok(truncatedTagFailFlow.executedNodes.includes('tag_truncated_high_value_review'));
+    assert.ok(truncatedTagFailFlow.executedNodes.includes('notify_slack'));
+    assert.ok(truncatedTagFailFlow.executedNodes.includes('approve_hold'));
+    assert.ok(truncatedTagFailFlow.executedNodes.includes('hold_fulfillment'));
+    assert.equal(h.state.orders.get('5061')!.tags.includes('high-value-routing-manual-review'), false);
+    assert.equal(h.state.slackMessages.length, slackCountBeforeTagFail + 1);
+    assert.match(
+      h.state.slackMessages.at(-1)!.text,
+      /fulfillment_orders_truncated=true, truncation_review_tag_applied=false/,
+    );
+    assert.equal(h.state.orders.get('5061')!.fulfillmentOrders.filter(fo => fo.status === 'ON_HOLD').length, 250);
+  } finally {
+    h.outage.shopifyOrderTags = false;
+  }
+
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json
   // First rejected -> tags capture-review-declined with zero capture; then approved -> captures payment + tags payment-captured-approved
   const capRejected = await executeStandaloneFlowAgainstMcp(
@@ -2512,6 +2567,84 @@ test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positi
   assert.equal(vipMissingEmailFlow.executedNodes.includes('track_klaviyo'), false);
   assert.ok(h.state.orders.get('5112')!.tags.includes('vip-klaviyo-email-missing-review'));
   assert.ok(h.state.customers.get('111')!.tags.includes('vip'));
+
+  // P2-2 live E2E: malformed emails route to tag_vip_missing_email_review (0 Klaviyo calls), while valid buyer@shop.test routes to track_klaviyo
+  const malformedEmails = ['@', 'a@', '@b.com', 'user@localhost', 'bad email@shop.test'] as const;
+  for (let i = 0; i < malformedEmails.length; i += 1) {
+    const badEmail = malformedEmails[i]!;
+    const orderId = String(5120 + i);
+    h.state.orders.set(orderId, {
+      id: `gid://shopify/Order/${orderId}`,
+      name: `#${orderId}`,
+      email: badEmail,
+      amount: '170.00',
+      currencyCode: 'USD',
+      displayFulfillmentStatus: 'UNFULFILLED',
+      displayFinancialStatus: 'PAID',
+      tags: [],
+      note: null,
+      customerId: 'gid://shopify/Customer/111',
+      fulfillmentOrders: [],
+      closedAt: null,
+      createdAt: '2026-01-01T12:10:00Z',
+    });
+    const klaviyoBeforeBad: number = h.state.klaviyoEvents.size;
+    const badFlow = await executeStandaloneFlowAgainstMcp(
+      'shopify-webhook-customer-vip-klaviyo.flow.json',
+      h.mcp.url,
+      {
+        provider: 'shopify',
+        eventType: 'orders/paid',
+        deliveryId: `del_e2e_wf4_bad_email_${orderId}`,
+        verified: true,
+        payload: {
+          id: Number(orderId),
+          admin_graphql_api_id: `gid://shopify/Order/${orderId}`,
+          email: badEmail,
+          customer: { id: 111, email: badEmail },
+        },
+      },
+    );
+    assert.equal(badFlow.ok, true, `${badEmail}: ${JSON.stringify(badFlow)}`);
+    assert.equal(h.state.klaviyoEvents.size, klaviyoBeforeBad, `${badEmail} must not emit Klaviyo event`);
+    assert.equal(badFlow.executedNodes.includes('track_klaviyo'), false, badEmail);
+    assert.ok(h.state.orders.get(orderId)!.tags.includes('vip-klaviyo-email-missing-review'), badEmail);
+  }
+
+  h.state.orders.set('5130', {
+    id: 'gid://shopify/Order/5130',
+    name: '#5130',
+    email: 'buyer@shop.test',
+    amount: '170.00',
+    currencyCode: 'USD',
+    displayFulfillmentStatus: 'UNFULFILLED',
+    displayFinancialStatus: 'PAID',
+    tags: [],
+    note: null,
+    customerId: 'gid://shopify/Customer/111',
+    fulfillmentOrders: [],
+    closedAt: null,
+    createdAt: '2026-01-01T12:15:00Z',
+  });
+  const validEmailFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-customer-vip-klaviyo.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf4_valid_email_5130',
+      verified: true,
+      payload: {
+        id: 5130,
+        admin_graphql_api_id: 'gid://shopify/Order/5130',
+        email: 'buyer@shop.test',
+        customer: { id: 111, email: 'buyer@shop.test' },
+      },
+    },
+  );
+  assert.equal(validEmailFlow.ok, true, JSON.stringify(validEmailFlow));
+  assert.equal(validEmailFlow.executedNodes.includes('track_klaviyo'), true);
+  assert.equal(h.state.klaviyoEvents.get('vip-order:gid://shopify/Order/5130')?.profile, 'buyer@shop.test');
 
   // Workflow-driven E2E (b): execute real examples/standalone/shopify-vip-order-thank-you-email.flow.json (Shopify + Resend)
   const vipEmailFlow = await executeStandaloneFlowAgainstMcp(

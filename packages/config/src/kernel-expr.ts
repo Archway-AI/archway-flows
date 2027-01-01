@@ -17,16 +17,24 @@ export const KERNEL_EXPR_FUNCTIONS = [
   'upper',
   'str',
   'int',
+  'trim',
+  'split',
+  'contains',
+  'starts_with',
+  'ends_with',
+  'at',
 ] as const;
 
-type UnaryFn = 'len' | 'lower' | 'upper' | 'str' | 'int';
+type UnaryFn = 'len' | 'lower' | 'upper' | 'str' | 'int' | 'trim';
+type BinaryBuiltinFn = 'split' | 'contains' | 'starts_with' | 'ends_with' | 'at';
 
 export type KernelExprTerm =
   | { kind: 'literal'; value: unknown; rawNumber?: string }
   | { kind: 'path'; segments: string[] }
   | { kind: 'concat'; args: KernelExprTerm[] }
   | { kind: 'coalesce'; args: KernelExprTerm[] }
-  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm };
+  | { kind: 'unary'; fn: UnaryFn; arg: KernelExprTerm }
+  | { kind: 'call'; fn: BinaryBuiltinFn; args: KernelExprTerm[] };
 
 type Term = KernelExprTerm;
 
@@ -173,8 +181,15 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
           args.push(parseTerm(depth + 1));
         }
         term = { kind: token, args };
-      } else if (token === 'len' || token === 'lower' || token === 'upper' || token === 'str' || token === 'int') {
+      } else if (token === 'len' || token === 'lower' || token === 'upper' || token === 'str' || token === 'int' || token === 'trim') {
         term = { kind: 'unary', fn: token, arg: firstArg };
+      } else if (token === 'split' || token === 'contains' || token === 'starts_with' || token === 'ends_with' || token === 'at') {
+        const args = [firstArg];
+        while (consume(',')) {
+          args.push(parseTerm(depth + 1));
+        }
+        if (args.length !== 2) throw new Error('invalid expression: expected 2 arguments');
+        term = { kind: 'call', fn: token, args };
       } else {
         throw new Error('invalid expression: unknown function');
       }
@@ -215,6 +230,9 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
         return;
       case 'unary':
         collectStepRefs(term.arg, false);
+        return;
+      case 'call':
+        for (const arg of term.args) collectStepRefs(arg, false);
         return;
       case 'literal':
         return;
@@ -314,6 +332,86 @@ interface RawEvalResult {
   readonly rawInt?: string;
 }
 
+const KERNEL_MAX_SPLIT_PARTS = 10_000;
+
+function kernelValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return Number.isFinite(a) && Number.isFinite(b) && a === b;
+  }
+  try {
+    return canonicalizeJson(a) === canonicalizeJson(b);
+  } catch {
+    return false;
+  }
+}
+
+function applyBinaryBuiltin(fn: BinaryBuiltinFn, evaluated: readonly RawEvalResult[]): unknown {
+  const first = evaluated[0]!;
+  const second = evaluated[1]!;
+  switch (fn) {
+    case 'split': {
+      if (typeof first.value !== 'string' || typeof second.value !== 'string') {
+        throw new Error('invalid argument: split requires two strings');
+      }
+      const encoder = new TextEncoder();
+      const rawParts = second.value === '' ? [...first.value] : first.value.split(second.value);
+      if (rawParts.length > KERNEL_MAX_SPLIT_PARTS) {
+        throw new Error('expression exceeds the array output limit');
+      }
+      let totalBytes = 0;
+      for (const piece of rawParts) {
+        totalBytes += encoder.encode(piece).byteLength;
+        if (totalBytes > KERNEL_CANONICAL_MAX_BYTES) {
+          throw new Error('expression exceeds the string output limit');
+        }
+      }
+      return rawParts;
+    }
+    case 'contains': {
+      if (typeof first.value === 'string') {
+        if (typeof second.value !== 'string') {
+          throw new Error('invalid argument: contains on string requires a string needle');
+        }
+        return first.value.includes(second.value);
+      }
+      if (Array.isArray(first.value)) {
+        return first.value.some(item => kernelValuesEqual(item, second.value));
+      }
+      throw new Error('invalid argument: contains requires a string or array haystack');
+    }
+    case 'starts_with': {
+      if (typeof first.value !== 'string' || typeof second.value !== 'string') {
+        throw new Error('invalid argument: starts_with requires two strings');
+      }
+      return first.value.startsWith(second.value);
+    }
+    case 'ends_with': {
+      if (typeof first.value !== 'string' || typeof second.value !== 'string') {
+        throw new Error('invalid argument: ends_with requires two strings');
+      }
+      return first.value.endsWith(second.value);
+    }
+    case 'at': {
+      let idx: bigint;
+      try {
+        idx = kernelIntegerBigInt(second.value, second.rawInt);
+      } catch {
+        throw new Error('invalid argument: at index must be an integer');
+      }
+      if (first.value === null || first.value === undefined) return null;
+      if (!Array.isArray(first.value)) {
+        throw new Error('invalid argument: at requires an array or null');
+      }
+      const len = BigInt(first.value.length);
+      const pos = idx < 0n ? len + idx : idx;
+      if (pos < 0n || pos >= len) return null;
+      const item = first.value[Number(pos)];
+      return item === undefined ? null : item;
+    }
+  }
+}
+
 function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
   switch (term.kind) {
     case 'literal':
@@ -361,11 +459,18 @@ function evalTermRaw(term: Term, ctx: unknown): RawEvalResult {
         case 'upper':
           if (typeof argRes.value !== 'string') throw new Error('invalid argument: lower and upper require a string');
           return { value: argRes.value.toUpperCase() };
+        case 'trim':
+          if (typeof argRes.value !== 'string') throw new Error('invalid argument: trim requires a string');
+          return { value: argRes.value.trim() };
         case 'int': {
           const bi = kernelIntegerBigInt(argRes.value, argRes.rawInt);
           return { value: Number(bi), rawInt: bi.toString() };
         }
       }
+    }
+    case 'call': {
+      const evaluated = term.args.map(arg => evalTermRaw(arg, ctx));
+      return { value: applyBinaryBuiltin(term.fn, evaluated) };
     }
   }
 }
@@ -653,6 +758,10 @@ function evalTermRuntimeIdentity(
             if (typeof child.value !== 'string') return null;
             value = child.value.toUpperCase();
             break;
+          case 'trim':
+            if (typeof child.value !== 'string') return null;
+            value = child.value.trim();
+            break;
           case 'len':
             if (typeof child.value === 'string') value = [...child.value].length;
             else if (Array.isArray(child.value)) value = child.value.length;
@@ -690,6 +799,31 @@ function evalTermRuntimeIdentity(
         allDynamicResolved: child.allDynamicResolved && (!child.hasDynamic || keepsIdentity),
         hasLocalLoop: child.hasLocalLoop && keepsIdentity,
         usedSyntheticStub: child.usedSyntheticStub,
+      };
+    }
+    case 'call': {
+      const evaluated: RawEvalResult[] = [];
+      let anyUnresolved = false;
+      for (const arg of term.args) {
+        const child = evalTermRuntimeIdentity(arg, context, syntheticStepIds);
+        if (!child) return null;
+        if (child.hasDynamic && !child.allDynamicResolved) {
+          anyUnresolved = true;
+        }
+        evaluated.push({ value: child.value });
+      }
+      let value: unknown;
+      try {
+        value = applyBinaryBuiltin(term.fn, evaluated);
+      } catch {
+        return null;
+      }
+      return {
+        value,
+        hasDynamic: anyUnresolved,
+        allDynamicResolved: !anyUnresolved,
+        hasLocalLoop: false,
+        usedSyntheticStub: false,
       };
     }
   }

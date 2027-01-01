@@ -93,12 +93,27 @@
       "type": "transform",
       "output": {
         "resolved_email": {
-          "$expr": "str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))"
+          "$expr": "trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email)))"
+        },
+        "at_parts_count": {
+          "$expr": "len(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"))"
+        },
+        "local_part": {
+          "$expr": "str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 0))"
+        },
+        "local_len": {
+          "$expr": "len(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 0)))"
+        },
+        "domain_part": {
+          "$expr": "str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 1))"
+        },
+        "tld_len": {
+          "$expr": "len(str(at(split(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), \"@\"), 1)), \".\"), -1)))"
         }
       }
     },
     {
-      "id": "has_verified_email",
+      "id": "has_valid_email_format",
       "type": "branch",
       "condition": {
         "op": "and",
@@ -109,9 +124,104 @@
             "value": ""
           },
           {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": " "
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\t"
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\n"
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.resolved_email",
+              "value": "\r"
+            }
+          },
+          {
+            "op": "eq",
+            "path": "steps.resolve_vip_email.output.at_parts_count",
+            "value": 2
+          },
+          {
+            "op": "gte",
+            "path": "steps.resolve_vip_email.output.local_len",
+            "value": 1
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "starts_with",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "ends_with",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.local_part",
+              "value": ".."
+            }
+          },
+          {
             "op": "contains",
-            "path": "steps.resolve_vip_email.output.resolved_email",
-            "value": "@"
+            "path": "steps.resolve_vip_email.output.domain_part",
+            "value": "."
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "starts_with",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "ends_with",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": "."
+            }
+          },
+          {
+            "op": "not",
+            "child": {
+              "op": "contains",
+              "path": "steps.resolve_vip_email.output.domain_part",
+              "value": ".."
+            }
+          },
+          {
+            "op": "gte",
+            "path": "steps.resolve_vip_email.output.tld_len",
+            "value": 2
           }
         ]
       }
@@ -205,10 +315,10 @@
     {
       "from": "resolve_vip_email",
       "port": "out",
-      "to": "has_verified_email"
+      "to": "has_valid_email_format"
     },
     {
-      "from": "has_verified_email",
+      "from": "has_valid_email_format",
       "port": "true",
       "to": "track_klaviyo"
     },
@@ -218,7 +328,7 @@
       "to": "notify_vip_slack"
     },
     {
-      "from": "has_verified_email",
+      "from": "has_valid_email_format",
       "port": "false",
       "to": "tag_vip_missing_email_review"
     },

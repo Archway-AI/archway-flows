@@ -167,6 +167,9 @@
       "tool": "shopify_add_order_tag",
       "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
       "sideEffects": "idempotent",
+      "onError": {
+        "strategy": "route"
+      },
       "args": {
         "order_id": {
           "$expr": "steps.get_order.output.order_id"
@@ -189,7 +192,7 @@
       "args": {
         "channel": "#ops-orders",
         "text": {
-          "$expr": "concat(\"High-value Shopify order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \") queued for fulfillment hold approval across \", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), \" eligible fulfillment order(s).\")"
+          "$expr": "concat(\"High-value Shopify order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \") queued for fulfillment hold approval across \", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), \" eligible fulfillment order(s) (fulfillment_orders_truncated=\", str(steps.check_fulfillment_truncation.output.truncated), \", truncation_review_tag_applied=\", str(coalesce(steps.tag_truncated_high_value_review.output.applied, false)), \").\")"
         }
       }
     },
@@ -397,6 +400,11 @@
     {
       "from": "tag_truncated_high_value_review",
       "port": "out",
+      "to": "notify_slack"
+    },
+    {
+      "from": "tag_truncated_high_value_review",
+      "port": "error",
       "to": "notify_slack"
     },
     {

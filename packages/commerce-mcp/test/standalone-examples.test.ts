@@ -895,10 +895,12 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   assert.equal(unroutedAlertArgs.channel, '#ops-orders');
   assert.match(String(unroutedAlertArgs.text), /#5056/);
 
-  // (c) P1-7: Truncated fulfillment orders (>250) tag high-value-routing-manual-review AND still proceed to holds;
-  // notify_slack declares onError: { strategy: 'route' } -> hold_each_fulfillment_order
+  // (c) P1-7 / P1-3: Truncated fulfillment orders (>250) tag high-value-routing-manual-review AND still proceed to holds;
+  // BOTH tag_truncated_high_value_review and notify_slack declare onError: { strategy: 'route' } so outages never block holds
   const holdNodes = holdSlack.nodes as Array<Record<string, unknown>>;
   const holdEdges = holdSlack.edges as Array<Record<string, unknown>>;
+  assert.deepEqual(holdNodes.find(n => n.id === 'tag_truncated_high_value_review')!.onError, { strategy: 'route' });
+  assert.ok(holdEdges.some(e => e.from === 'tag_truncated_high_value_review' && e.port === 'error' && e.to === 'notify_slack'));
   assert.deepEqual(holdNodes.find(n => n.id === 'notify_slack')!.onError, { strategy: 'route' });
   assert.ok(holdEdges.some(e => e.from === 'notify_slack' && e.port === 'error' && e.to === 'hold_each_fulfillment_order'));
 
@@ -1034,6 +1036,68 @@ test('all 6 new standalone workflows dry-run cleanly unpinned across positive an
   assert.deepEqual(
     (vipBothNullEmailRun.steps.find(s => s.nodeId === 'tag_vip_missing_email_review')!.output as { args: Record<string, unknown> }).args,
     { order_id: 'gid://shopify/Order/6112', tag: 'vip-klaviyo-email-missing-review' },
+  );
+
+  // Case 3 (P2-2): Malformed emails route to tag_vip_missing_email_review while valid buyer@shop.test routes to track_klaviyo
+  assert.ok((vipKlaviyoFlow.nodes as Array<Record<string, unknown>>).some(n => n.id === 'has_valid_email_format'));
+  assert.equal((vipKlaviyoFlow.nodes as Array<Record<string, unknown>>).some(n => n.id === 'has_verified_email'), false);
+  for (const badEmail of ['@', 'a@', '@b.com', 'user@localhost', 'bad email@shop.test', 'a@b@shop.test', 'a@shop..test', 'a@shop.c']) {
+    const badRun = await simulateFlowDryRun(vipKlaviyoFlow, {
+      strictKernelExpr: true,
+      triggerPayload: makeShopifyEnvelope('orders/paid', {
+        id: 6113,
+        admin_graphql_api_id: 'gid://shopify/Order/6113',
+        email: badEmail,
+        customer: { id: 111, email: badEmail },
+      }),
+      onReadOnlyTool: () => ({
+        customer_id: '111',
+        email: badEmail,
+        first_name: 'Malformed',
+        last_name: 'Buyer',
+        state: 'enabled',
+        tags: [],
+        orders_count: 4,
+        total_spent: '500.00',
+        currency: 'USD',
+        email_marketing_consent: null,
+      }),
+    });
+    assert.equal(badRun.ok, true, `${badEmail}: ${JSON.stringify(badRun)}`);
+    assert.equal(badRun.steps.some(s => s.nodeId === 'track_klaviyo'), false, `${badEmail} must be rejected before track_klaviyo`);
+    assert.equal(badRun.steps.some(s => s.nodeId === 'tag_vip_missing_email_review'), true, `${badEmail} must tag vip-klaviyo-email-missing-review`);
+  }
+
+  const validBuyerRun = await simulateFlowDryRun(vipKlaviyoFlow, {
+    strictKernelExpr: true,
+    triggerPayload: makeShopifyEnvelope('orders/paid', {
+      id: 6114,
+      admin_graphql_api_id: 'gid://shopify/Order/6114',
+      email: 'buyer@shop.test',
+      customer: { id: 111, email: 'buyer@shop.test' },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: 'buyer@shop.test',
+      first_name: 'Valid',
+      last_name: 'Buyer',
+      state: 'enabled',
+      tags: [],
+      orders_count: 4,
+      total_spent: '500.00',
+      currency: 'USD',
+      email_marketing_consent: 'subscribed',
+    }),
+  });
+  assert.equal(validBuyerRun.ok, true, JSON.stringify(validBuyerRun));
+  assert.equal(validBuyerRun.steps.some(s => s.nodeId === 'tag_vip_missing_email_review'), false);
+  assert.deepEqual(
+    (validBuyerRun.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: Record<string, unknown> }).args,
+    {
+      profile_id: 'buyer@shop.test',
+      metric_name: 'VIP Order Placed',
+      event_id: 'vip-order:gid://shopify/Order/6114',
+    },
   );
 });
 

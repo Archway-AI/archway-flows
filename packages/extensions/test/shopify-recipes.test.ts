@@ -307,7 +307,13 @@ test('standalone Shopify webhook recipes expose all 10 workflows with native pro
     assert.match(String(alertArgs.text), /#101/);
   }
 
-  // 2e. P1-7: notify_slack routes errors to hold_each_fulfillment_order, maxItems is 250, and truncated fulfillment orders tag manual review before holds
+  // 2e. P1-7 / P1-3: tag_truncated_high_value_review and notify_slack both route errors into protective holds, maxItems is 250, and truncated fulfillment orders tag manual review before holds
+  const truncTagNode = holdSlack.nodes.find(n => n.id === 'tag_truncated_high_value_review') as Record<string, unknown>;
+  assert.deepEqual(truncTagNode.onError, { strategy: 'route' });
+  assert.ok(
+    holdSlack.edges.some(e => e.from === 'tag_truncated_high_value_review' && e.port === 'error' && e.to === 'notify_slack'),
+    'tag_truncated_high_value_review error port must route to notify_slack',
+  );
   const notifySlackNode = holdSlack.nodes.find(n => n.id === 'notify_slack') as Record<string, unknown>;
   assert.deepEqual(notifySlackNode.onError, { strategy: 'route' });
   assert.ok(
@@ -477,7 +483,7 @@ test('standalone Shopify webhook recipes expose all 10 workflows with native pro
     'is_repeat_vip',
     'tag_vip_customer',
     'resolve_vip_email',
-    'has_verified_email',
+    'has_valid_email_format',
     'track_klaviyo',
     'notify_vip_slack',
   ]);
@@ -544,6 +550,64 @@ test('standalone Shopify webhook recipes expose all 10 workflows with native pro
   assert.deepEqual(
     (vipMissingBothEmails.steps.find(s => s.nodeId === 'tag_vip_missing_email_review')!.output as { args: unknown }).args,
     { order_id: '103', tag: 'vip-klaviyo-email-missing-review' },
+  );
+
+  // 3d. P2-2: Malformed email strings route to tag_vip_missing_email_review; trimmed valid email routes to track_klaviyo
+  for (const badEmail of ['@', 'a@', '@b.com', 'user@localhost', 'user.name@localhost', 'bad email@shop.test', 'a@b@shop.test', 'a@shop..test', 'a@.shop.test', 'a@shop.test.', 'a@shop.c']) {
+    const badRun = await simulateFlowDryRun(vipKlaviyo, {
+      strictKernelExpr: true,
+      triggerPayload: makeEnvelope('orders/paid', {
+        id: 104,
+        email: badEmail,
+        customer: { id: 111 },
+      }),
+      onReadOnlyTool: () => ({
+        customer_id: '111',
+        email: badEmail,
+        first_name: 'Bad',
+        last_name: 'Email',
+        state: 'enabled',
+        tags: [],
+        orders_count: 4,
+        total_spent: '600.00',
+        currency: 'USD',
+        email_marketing_consent: null,
+      }),
+    });
+    assert.equal(badRun.ok, true, `${badEmail}: ${JSON.stringify(badRun)}`);
+    assert.equal(badRun.steps.some(s => s.nodeId === 'track_klaviyo'), false, `${badEmail} must not route to track_klaviyo`);
+    assert.equal(badRun.steps.some(s => s.nodeId === 'tag_vip_missing_email_review'), true, `${badEmail} must route to tag_vip_missing_email_review`);
+  }
+
+  const validTrimmedRun = await simulateFlowDryRun(vipKlaviyo, {
+    strictKernelExpr: true,
+    triggerPayload: makeEnvelope('orders/paid', {
+      id: 105,
+      email: '  buyer@shop.test  ',
+      customer: { id: 111 },
+    }),
+    onReadOnlyTool: () => ({
+      customer_id: '111',
+      email: '  buyer@shop.test  ',
+      first_name: 'Good',
+      last_name: 'Buyer',
+      state: 'enabled',
+      tags: [],
+      orders_count: 4,
+      total_spent: '600.00',
+      currency: 'USD',
+      email_marketing_consent: 'subscribed',
+    }),
+  });
+  assert.equal(validTrimmedRun.ok, true, JSON.stringify(validTrimmedRun));
+  assert.equal(validTrimmedRun.steps.some(s => s.nodeId === 'tag_vip_missing_email_review'), false);
+  assert.deepEqual(
+    (validTrimmedRun.steps.find(s => s.nodeId === 'track_klaviyo')!.output as { args: unknown }).args,
+    {
+      profile_id: 'buyer@shop.test',
+      metric_name: 'VIP Order Placed',
+      event_id: 'vip-order:105',
+    },
   );
 
   // 4. shopify-webhook-order-cancel-triage (unpinned, exact API envelope & no fake fallback email)

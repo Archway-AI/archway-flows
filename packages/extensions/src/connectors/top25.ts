@@ -2005,6 +2005,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           tool: 'shopify_add_order_tag',
           schemaHash: pinFor('shopify_add_order_tag'),
           sideEffects: 'idempotent',
+          onError: { strategy: 'route' },
           args: {
             order_id: { $expr: 'steps.get_order.output.order_id' },
             tag: 'high-value-routing-manual-review',
@@ -2020,7 +2021,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           idempotencyKey: { $expr: 'concat("shopify-hold-review:", steps.get_order.output.order_id)' },
           args: {
             channel: '#ops-orders',
-            text: { $expr: 'concat("High-value Shopify order ", steps.get_order.output.order_number, " ($", steps.get_order.output.total_price, " ", steps.get_order.output.currency, ") queued for fulfillment hold approval across ", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), " eligible fulfillment order(s).")' },
+            text: { $expr: 'concat("High-value Shopify order ", steps.get_order.output.order_number, " ($", steps.get_order.output.total_price, " ", steps.get_order.output.currency, ") queued for fulfillment hold approval across ", str(coalesce(steps.count_refreshed_holdable_fulfillment_orders.output.count, steps.count_holdable_fulfillment_orders.output.count)), " eligible fulfillment order(s) (fulfillment_orders_truncated=", str(steps.check_fulfillment_truncation.output.truncated), ", truncation_review_tag_applied=", str(coalesce(steps.tag_truncated_high_value_review.output.applied, false)), ").")' },
           },
         },
         {
@@ -2110,6 +2111,7 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         { from: 'check_fulfillment_truncation', port: 'out', to: 'is_fulfillment_orders_truncated' },
         { from: 'is_fulfillment_orders_truncated', port: 'true', to: 'tag_truncated_high_value_review' },
         { from: 'tag_truncated_high_value_review', port: 'out', to: 'notify_slack' },
+        { from: 'tag_truncated_high_value_review', port: 'error', to: 'notify_slack' },
         { from: 'is_fulfillment_orders_truncated', port: 'false', to: 'notify_slack' },
         { from: 'notify_slack', port: 'out', to: 'hold_each_fulfillment_order' },
         { from: 'notify_slack', port: 'error', to: 'hold_each_fulfillment_order' },
@@ -2218,18 +2220,46 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
           type: 'transform',
           output: {
             resolved_email: {
-              $expr: 'str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))',
+              $expr: 'trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email)))',
+            },
+            at_parts_count: {
+              $expr: 'len(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), "@"))',
+            },
+            local_part: {
+              $expr: 'str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), "@"), 0))',
+            },
+            local_len: {
+              $expr: 'len(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), "@"), 0)))',
+            },
+            domain_part: {
+              $expr: 'str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), "@"), 1))',
+            },
+            tld_len: {
+              $expr: 'len(str(at(split(str(at(split(trim(str(coalesce(steps.get_customer.output.email, steps.extract_customer.output.email))), "@"), 1)), "."), -1)))',
             },
           },
         },
         {
-          id: 'has_verified_email',
+          id: 'has_valid_email_format',
           type: 'branch',
           condition: {
             op: 'and',
             children: [
               { op: 'neq', path: 'steps.resolve_vip_email.output.resolved_email', value: '' },
-              { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: '@' },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: ' ' } },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: '\t' } },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: '\n' } },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.resolved_email', value: '\r' } },
+              { op: 'eq', path: 'steps.resolve_vip_email.output.at_parts_count', value: 2 },
+              { op: 'gte', path: 'steps.resolve_vip_email.output.local_len', value: 1 },
+              { op: 'not', child: { op: 'starts_with', path: 'steps.resolve_vip_email.output.local_part', value: '.' } },
+              { op: 'not', child: { op: 'ends_with', path: 'steps.resolve_vip_email.output.local_part', value: '.' } },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.local_part', value: '..' } },
+              { op: 'contains', path: 'steps.resolve_vip_email.output.domain_part', value: '.' },
+              { op: 'not', child: { op: 'starts_with', path: 'steps.resolve_vip_email.output.domain_part', value: '.' } },
+              { op: 'not', child: { op: 'ends_with', path: 'steps.resolve_vip_email.output.domain_part', value: '.' } },
+              { op: 'not', child: { op: 'contains', path: 'steps.resolve_vip_email.output.domain_part', value: '..' } },
+              { op: 'gte', path: 'steps.resolve_vip_email.output.tld_len', value: 2 },
             ],
           },
         },
@@ -2281,10 +2311,10 @@ const RAW_STARTER_TEMPLATES: readonly ConnectorStarterTemplate[] = [
         { from: 'get_customer', port: 'out', to: 'is_repeat_vip' },
         { from: 'is_repeat_vip', port: 'true', to: 'tag_vip_customer' },
         { from: 'tag_vip_customer', port: 'out', to: 'resolve_vip_email' },
-        { from: 'resolve_vip_email', port: 'out', to: 'has_verified_email' },
-        { from: 'has_verified_email', port: 'true', to: 'track_klaviyo' },
+        { from: 'resolve_vip_email', port: 'out', to: 'has_valid_email_format' },
+        { from: 'has_valid_email_format', port: 'true', to: 'track_klaviyo' },
         { from: 'track_klaviyo', port: 'out', to: 'notify_vip_slack' },
-        { from: 'has_verified_email', port: 'false', to: 'tag_vip_missing_email_review' },
+        { from: 'has_valid_email_format', port: 'false', to: 'tag_vip_missing_email_review' },
         { from: 'tag_vip_missing_email_review', port: 'out', to: 'notify_vip_slack' },
         { from: 'is_repeat_vip', port: 'false', to: 'skip_non_vip' },
       ],

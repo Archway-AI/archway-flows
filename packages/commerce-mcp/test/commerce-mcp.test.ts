@@ -402,6 +402,10 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
                 presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
                 shopMoney: { amount: '199.95', currencyCode: 'USD' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
+                shopMoney: { amount: '199.95', currencyCode: 'USD' },
+              },
               transactionsCount: { count: 1, precision: 'EXACT' },
               transactions: [
                 {
@@ -1779,6 +1783,10 @@ test('new Shopify Admin 2026-10 mutations fail closed on userErrors at every ste
                 presentmentMoney: { amount: '50.00', currencyCode: 'USD' },
                 shopMoney: { amount: '50.00', currencyCode: 'USD' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '50.00', currencyCode: 'USD' },
+                shopMoney: { amount: '50.00', currencyCode: 'USD' },
+              },
               transactionsCount: { count: 1, precision: 'EXACT' },
               transactions: [{ id: 'gid://shopify/OrderTransaction/8101', kind: 'AUTHORIZATION', status: 'SUCCESS', amountSet: { shopMoney: { amount: '50.00', currencyCode: 'USD' } } }],
             },
@@ -2053,6 +2061,10 @@ test('Shopify mutation outcomes fail closed on capture failure, report pending c
               currencyCode: 'USD',
               presentmentCurrencyCode: 'USD',
               totalCapturableSet: {
+                presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
+                shopMoney: { amount: '199.95', currencyCode: 'USD' },
+              },
+              totalOutstandingSet: {
                 presentmentMoney: { amount: '199.95', currencyCode: 'USD' },
                 shopMoney: { amount: '199.95', currencyCode: 'USD' },
               },
@@ -2506,6 +2518,10 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
                   presentmentMoney: { amount: '90.00', currencyCode: 'USD' },
                   shopMoney: { amount: '90.00', currencyCode: 'USD' },
                 },
+                totalOutstandingSet: {
+                  presentmentMoney: { amount: '90.00', currencyCode: 'USD' },
+                  shopMoney: { amount: '90.00', currencyCode: 'USD' },
+                },
                 transactionsCount: { count: 4, precision: 'EXACT' },
                 transactions: [
                   {
@@ -2595,6 +2611,10 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
                   presentmentMoney: { amount: '89.50', currencyCode: 'EUR' },
                   shopMoney: { amount: '97.25', currencyCode: 'USD' },
                 },
+                totalOutstandingSet: {
+                  presentmentMoney: { amount: '89.50', currencyCode: 'EUR' },
+                  shopMoney: { amount: '97.25', currencyCode: 'USD' },
+                },
                 transactionsCount: { count: 1, precision: 'EXACT' },
                 transactions: [
                   {
@@ -2621,6 +2641,10 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
                 currencyCode: 'USD',
                 presentmentCurrencyCode: 'JPY',
                 totalCapturableSet: {
+                  presentmentMoney: { amount: '1500', currencyCode: 'JPY' },
+                  shopMoney: { amount: '10.00', currencyCode: 'USD' },
+                },
+                totalOutstandingSet: {
                   presentmentMoney: { amount: '1500', currencyCode: 'JPY' },
                   shopMoney: { amount: '10.00', currencyCode: 'USD' },
                 },
@@ -2653,6 +2677,10 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
                   presentmentMoney: { amount: '25000', currencyCode: 'KRW' },
                   shopMoney: { amount: '18.50', currencyCode: 'USD' },
                 },
+                totalOutstandingSet: {
+                  presentmentMoney: { amount: '25000', currencyCode: 'KRW' },
+                  shopMoney: { amount: '18.50', currencyCode: 'USD' },
+                },
                 transactionsCount: { count: 1, precision: 'EXACT' },
                 transactions: [
                   {
@@ -2678,6 +2706,10 @@ test('shopify_capture_payment selects exact parent_transaction_id, fails closed 
               currencyCode: 'USD',
               presentmentCurrencyCode: 'EUR',
               totalCapturableSet: {
+                presentmentMoney: { amount: '40.50', currencyCode: 'EUR' },
+                shopMoney: { amount: '44.00', currencyCode: 'USD' },
+              },
+              totalOutstandingSet: {
                 presentmentMoney: { amount: '40.50', currencyCode: 'EUR' },
                 shopMoney: { amount: '44.00', currencyCode: 'USD' },
               },
@@ -3297,6 +3329,10 @@ test('shopify_capture_payment rejects conflicting currency and pending/exhausted
                 presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
                 shopMoney: { amount: '650.00', currencyCode: 'USD' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '600.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '650.00', currencyCode: 'USD' },
+              },
               transactionsCount: { count: 1, precision: 'EXACT' },
               transactions: [authTx],
             },
@@ -3369,6 +3405,10 @@ test('shopify_capture_payment rejects conflicting currency and pending/exhausted
             order: {
               ...baseOrder,
               totalCapturableSet: {
+                presentmentMoney: { amount: '200.00', currencyCode: 'EUR' },
+                shopMoney: { amount: '216.00', currencyCode: 'USD' },
+              },
+              totalOutstandingSet: {
                 presentmentMoney: { amount: '200.00', currencyCode: 'EUR' },
                 shopMoney: { amount: '216.00', currencyCode: 'USD' },
               },
@@ -3651,6 +3691,10 @@ test('shopify_capture_payment enforces selected parent authorization remaining b
         presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
       },
       totalCapturableSet: {
+        presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
+        shopMoney: { amount: '65.00', currencyCode: 'USD' },
+      },
+      totalOutstandingSet: {
         presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
         shopMoney: { amount: '65.00', currencyCode: 'USD' },
       },
@@ -4020,6 +4064,7 @@ test('shopify_capture_payment rejects excess currency decimal precision without 
             currencyCode: orderCurrency,
             presentmentCurrencyCode: orderCurrency,
             totalCapturableSet: { presentmentMoney: { amount: cap, currencyCode: orderCurrency } },
+            totalOutstandingSet: { presentmentMoney: { amount: cap, currencyCode: orderCurrency } },
             transactionsCount: { count: 1, precision: 'EXACT' },
             transactions: [
               {
@@ -4161,6 +4206,10 @@ test('shopify_capture_payment fails closed when parent totalUnsettledSet is null
                 presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
                 shopMoney: { amount: '100.00', currencyCode: 'USD' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+                shopMoney: { amount: '100.00', currencyCode: 'USD' },
+              },
               customer: { id: 'gid://shopify/Customer/930' },
               fulfillmentOrders: { nodes: [] },
               transactionsCount: { count: 3, precision: 'EXACT' },
@@ -4230,6 +4279,10 @@ test('shopify_capture_payment fails closed when parent totalUnsettledSet is null
                 presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' },
                 shopMoney: { amount: '5000.0', currencyCode: 'JPY' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '5000.0', currencyCode: 'JPY' },
+                shopMoney: { amount: '5000.0', currencyCode: 'JPY' },
+              },
               customer: { id: 'gid://shopify/Customer/931' },
               fulfillmentOrders: { nodes: [] },
               transactionsCount: { count: 1, precision: 'EXACT' },
@@ -4274,6 +4327,10 @@ test('shopify_capture_payment fails closed when parent totalUnsettledSet is null
                 presentmentMoney: { amount: '12.3', currencyCode: 'EUR' },
                 shopMoney: { amount: '12.3', currencyCode: 'EUR' },
               },
+              totalOutstandingSet: {
+                presentmentMoney: { amount: '12.3', currencyCode: 'EUR' },
+                shopMoney: { amount: '12.3', currencyCode: 'EUR' },
+              },
               customer: { id: 'gid://shopify/Customer/932' },
               fulfillmentOrders: { nodes: [] },
               transactionsCount: { count: 1, precision: 'EXACT' },
@@ -4314,6 +4371,10 @@ test('shopify_capture_payment fails closed when parent totalUnsettledSet is null
               presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
             },
             totalCapturableSet: {
+              presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
+              shopMoney: { amount: '499.999', currencyCode: 'KWD' },
+            },
+            totalOutstandingSet: {
               presentmentMoney: { amount: '499.999', currencyCode: 'KWD' },
               shopMoney: { amount: '499.999', currencyCode: 'KWD' },
             },
@@ -4982,6 +5043,7 @@ test('Canonical 166 active ISO-4217 Table A.1 currencies: rejects retired BGN/HR
             currencyCode: orderCurrency,
             presentmentCurrencyCode: orderCurrency,
             totalCapturableSet: { presentmentMoney: { amount, currencyCode: orderCurrency } },
+            totalOutstandingSet: { presentmentMoney: { amount, currencyCode: orderCurrency } },
             transactionsCount: { count: 1, precision: 'EXACT' },
             transactions: [
               {
@@ -5082,4 +5144,284 @@ test('Canonical 166 active ISO-4217 Table A.1 currencies: rejects retired BGN/HR
   });
   assert.equal(liveClfTooPrecise.json.result.isError, true);
   assert.equal(JSON.parse(liveClfTooPrecise.json.result.content[0].text).code, 'INVALID_ARGUMENTS');
+});
+
+test('Astra 6.3 v9 P1-1: shopify_capture_payment fails closed with 0 mutations on null, missing, or currency-incompatible totalOutstandingSet', async (t) => {
+  type Scenario = 'null_outstanding' | 'missing_outstanding' | 'cad_only_outstanding' | 'matching_usd_outstanding';
+  let scenario: Scenario = 'null_outstanding';
+  let orderCaptureCalls = 0;
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    if (body.query.includes('mutation OrderCapture')) {
+      orderCaptureCalls += 1;
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: 'gid://shopify/OrderTransaction/9991',
+                status: 'SUCCESS',
+                amountSet: { presentmentMoney: { amount: '100.00', currencyCode: 'USD' } },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    const baseOrder: Record<string, unknown> = {
+      id: 'gid://shopify/Order/6701',
+      currencyCode: 'USD',
+      presentmentCurrencyCode: 'USD',
+      totalCapturableSet: {
+        presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+        shopMoney: { amount: '100.00', currencyCode: 'USD' },
+      },
+      transactionsCount: { count: 1, precision: 'EXACT' },
+      transactions: [
+        {
+          id: 'gid://shopify/OrderTransaction/8701',
+          kind: 'AUTHORIZATION',
+          status: 'SUCCESS',
+          amountSet: {
+            presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+            shopMoney: { amount: '100.00', currencyCode: 'USD' },
+          },
+          totalUnsettledSet: {
+            presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+            shopMoney: { amount: '100.00', currencyCode: 'USD' },
+          },
+        },
+      ],
+    };
+
+    if (scenario === 'null_outstanding') {
+      baseOrder.totalOutstandingSet = null;
+    } else if (scenario === 'cad_only_outstanding') {
+      baseOrder.totalOutstandingSet = {
+        presentmentMoney: { amount: '1.00', currencyCode: 'CAD' },
+        shopMoney: { amount: '1.00', currencyCode: 'CAD' },
+      };
+    } else if (scenario === 'matching_usd_outstanding') {
+      baseOrder.totalOutstandingSet = {
+        presentmentMoney: { amount: '100.00', currencyCode: 'USD' },
+        shopMoney: { amount: '100.00', currencyCode: 'USD' },
+      };
+    }
+
+    return { body: { data: { order: baseOrder } } };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'astra-v9-p1-1-outstanding-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  // (a) Null or missing totalOutstandingSet -> BLOCKED (CAPTURE_EXCEEDS_CAPTURABLE, 0 mutations)
+  for (const sc of ['null_outstanding', 'missing_outstanding'] as const) {
+    scenario = sc;
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v9-p11-${sc}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: { order_id: '6701', amount: '100.00', currency: 'USD' } },
+    });
+    assert.equal(res.json.result.isError, true, sc);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'CAPTURE_EXCEEDS_CAPTURABLE', sc);
+    assert.equal(err.provider, 'shopify', sc);
+  }
+
+  // (b) Currency-incompatible totalOutstandingSet (only CAD 1.00 outstanding for USD 100.00 request) -> BLOCKED (CAPTURE_EXCEEDS_CAPTURABLE, 0 mutations)
+  scenario = 'cad_only_outstanding';
+  const cadRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'v9-p11-cad-only',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6701', amount: '100.00', currency: 'USD' } },
+  });
+  assert.equal(cadRes.json.result.isError, true);
+  const cadErr = JSON.parse(cadRes.json.result.content[0].text) as { code: string; provider: string };
+  assert.equal(cadErr.code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  assert.equal(cadErr.provider, 'shopify');
+  assert.equal(orderCaptureCalls, 0, 'invalid or currency-incompatible totalOutstandingSet must issue 0 mutations');
+
+  // Matching USD 100.00 outstanding succeeds
+  scenario = 'matching_usd_outstanding';
+  const okRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'v9-p11-ok',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6701', amount: '100.00', currency: 'USD' } },
+  });
+  assert.equal(okRes.json.result.isError, false, JSON.stringify(okRes.json.result));
+  assert.equal(orderCaptureCalls, 1);
+});
+
+test('Astra 6.3 v9 P1-2: Shopify single-resource lookups and capture fail closed with UPSTREAM_ERROR on returned ID mismatch', async (t) => {
+  let returnedOrderId: unknown = 'gid://shopify/Order/999';
+  let returnedCustomerId: unknown = 'gid://shopify/Customer/999';
+  let returnedProductId: unknown = 'gid://shopify/Product/999';
+  let orderCaptureCalls = 0;
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    if (body.query.includes('mutation OrderCapture')) {
+      orderCaptureCalls += 1;
+      return { body: { data: { orderCapture: { transaction: { id: 'gid://shopify/OrderTransaction/1', status: 'SUCCESS' }, userErrors: [] } } } };
+    }
+    if (body.query.includes('query GetOrder(')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: returnedOrderId,
+              name: '#999',
+              email: 'wrong@shop.test',
+              note: null,
+              tags: [],
+              displayFulfillmentStatus: 'UNFULFILLED',
+              displayFinancialStatus: 'PAID',
+              currentTotalPriceSet: { shopMoney: { amount: '100.00', currencyCode: 'USD' } },
+              totalPriceSet: { shopMoney: { amount: '100.00', currencyCode: 'USD' } },
+              customer: { id: 'gid://shopify/Customer/999' },
+              fulfillmentOrders: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+              transactionsCount: { count: 0, precision: 'EXACT' },
+              transactions: [],
+            },
+          },
+        },
+      };
+    }
+    if (body.query.includes('query GetCustomer')) {
+      return {
+        body: {
+          data: {
+            customer: {
+              id: returnedCustomerId,
+              email: 'wrong-customer@shop.test',
+              firstName: 'Wrong',
+              lastName: 'Customer',
+              state: 'ENABLED',
+              numberOfOrders: '5',
+              tags: [],
+              amountSpent: { amount: '500.00', currencyCode: 'USD' },
+              emailMarketingConsent: { marketingState: 'SUBSCRIBED' },
+            },
+          },
+        },
+      };
+    }
+    if (body.query.includes('query GetProduct(')) {
+      return {
+        body: {
+          data: {
+            product: {
+              id: returnedProductId,
+              title: 'Wrong Product',
+              handle: 'wrong-product',
+              status: 'ACTIVE',
+              tags: [],
+            },
+          },
+        },
+      };
+    }
+    if (body.query.includes('query GetOrderTransactions')) {
+      return {
+        body: {
+          data: {
+            order: {
+              id: returnedOrderId,
+              currencyCode: 'USD',
+              presentmentCurrencyCode: 'USD',
+              totalCapturableSet: { presentmentMoney: { amount: '100.00', currencyCode: 'USD' } },
+              totalOutstandingSet: { presentmentMoney: { amount: '100.00', currencyCode: 'USD' } },
+              transactionsCount: { count: 1, precision: 'EXACT' },
+              transactions: [
+                {
+                  id: 'gid://shopify/OrderTransaction/8101',
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: { presentmentMoney: { amount: '100.00', currencyCode: 'USD' } },
+                  totalUnsettledSet: { presentmentMoney: { amount: '100.00', currencyCode: 'USD' } },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+    return { body: { data: {} } };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'astra-v9-p1-2-shopify-id-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  // Astra v9 case 2: Requested Shopify customer 88001234 -> returned 999 / wrong type / empty -> throws UPSTREAM_ERROR
+  for (const badCustId of ['gid://shopify/Customer/999', '999', 'gid://shopify/Order/88001234', '', null]) {
+    returnedCustomerId = badCustId;
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v9-p12-cust-${String(badCustId)}`,
+      method: 'tools/call',
+      params: { name: 'shopify_get_customer', arguments: { customer_id: '88001234' } },
+    });
+    assert.equal(res.json.result.isError, true, String(badCustId));
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'UPSTREAM_ERROR', String(badCustId));
+    assert.equal(err.provider, 'shopify', String(badCustId));
+  }
+
+  // Astra v9 case 3: Requested Shopify order 5678904821 -> returned 999 / wrong type / empty -> throws UPSTREAM_ERROR on both get_order and capture_payment (0 mutations)
+  for (const badOrdId of ['gid://shopify/Order/999', '999', 'gid://shopify/Customer/5678904821', '', null]) {
+    returnedOrderId = badOrdId;
+    const getRes = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v9-p12-order-get-${String(badOrdId)}`,
+      method: 'tools/call',
+      params: { name: 'shopify_get_order', arguments: { order_id: '5678904821' } },
+    });
+    assert.equal(getRes.json.result.isError, true, String(badOrdId));
+    assert.equal(JSON.parse(getRes.json.result.content[0].text).code, 'UPSTREAM_ERROR', String(badOrdId));
+
+    const capRes = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v9-p12-order-cap-${String(badOrdId)}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: { order_id: '5678904821', amount: '100.00', currency: 'USD' } },
+    });
+    assert.equal(capRes.json.result.isError, true, String(badOrdId));
+    assert.equal(JSON.parse(capRes.json.result.content[0].text).code, 'UPSTREAM_ERROR', String(badOrdId));
+  }
+  assert.equal(orderCaptureCalls, 0, 'mismatched order id on capture lookup must never mutate');
+
+  // Product lookup mismatch also fails closed with UPSTREAM_ERROR
+  returnedProductId = 'gid://shopify/Product/999';
+  const prodRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'v9-p12-product-mismatch',
+    method: 'tools/call',
+    params: { name: 'shopify_get_product', arguments: { product_id: '77001001' } },
+  });
+  assert.equal(prodRes.json.result.isError, true);
+  assert.equal(JSON.parse(prodRes.json.result.content[0].text).code, 'UPSTREAM_ERROR');
 });

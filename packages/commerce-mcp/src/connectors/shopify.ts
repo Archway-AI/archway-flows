@@ -241,11 +241,13 @@ function selectMoneyFromBag(bag: unknown): { readonly amount?: unknown; readonly
 function selectMoneyMatchingCurrency(
   bag: unknown,
   targetCurrency?: string,
+  options?: { readonly requireCurrencyCode?: boolean },
 ): { readonly amount: unknown; readonly currencyCode?: string } | undefined {
   if (!isObject(bag)) return undefined;
   const target = typeof targetCurrency === 'string' && targetCurrency.trim()
     ? targetCurrency.trim().toUpperCase()
     : undefined;
+  const requireCode = options?.requireCurrencyCode === true && target !== undefined;
   const presentment = isObject(bag.presentmentMoney) ? bag.presentmentMoney : undefined;
   const shop = isObject(bag.shopMoney) ? bag.shopMoney : undefined;
   const presentmentCurrency = typeof presentment?.currencyCode === 'string' && presentment.currencyCode.trim()
@@ -256,12 +258,12 @@ function selectMoneyMatchingCurrency(
     : undefined;
 
   if (presentment && presentment.amount !== undefined && presentment.amount !== null) {
-    if (!target || !presentmentCurrency || presentmentCurrency === target) {
+    if (!target || (requireCode ? presentmentCurrency === target : !presentmentCurrency || presentmentCurrency === target)) {
       return { amount: presentment.amount, currencyCode: presentmentCurrency ?? target };
     }
   }
   if (shop && shop.amount !== undefined && shop.amount !== null) {
-    if (!target || !shopCurrency || shopCurrency === target) {
+    if (!target || (requireCode ? shopCurrency === target : !shopCurrency || shopCurrency === target)) {
       return { amount: shop.amount, currencyCode: shopCurrency ?? target };
     }
   }
@@ -485,6 +487,47 @@ function mapDraftOrderLineItems(raw: unknown): Array<Record<string, unknown>> | 
 function stripGid(rawId: string): string {
   const match = /^gid:\/\/shopify\/[^/]+\/(.+)$/.exec(rawId);
   return match ? match[1]! : rawId;
+}
+
+function normalizeShopifyResourceId(
+  rawId: unknown,
+  resourceType: 'Order' | 'Customer' | 'Product',
+): string | undefined {
+  let text: string;
+  if (typeof rawId === 'string') {
+    text = rawId.trim();
+  } else if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+    text = String(rawId);
+  } else {
+    return undefined;
+  }
+  if (!text) return undefined;
+  if (text.startsWith('gid://shopify/')) {
+    const prefix = `gid://shopify/${resourceType}/`;
+    if (!text.startsWith(prefix)) return undefined;
+    const suffix = text.slice(prefix.length).trim();
+    return suffix.length > 0 ? suffix : undefined;
+  }
+  return text;
+}
+
+function assertMatchingShopifyResourceId(
+  requestedId: string,
+  returnedId: unknown,
+  resourceType: 'Order' | 'Customer' | 'Product',
+  toolName: string,
+): string {
+  const expected = normalizeShopifyResourceId(requestedId, resourceType);
+  const actual = normalizeShopifyResourceId(returnedId, resourceType);
+  if (!expected || !actual || actual !== expected) {
+    const rawActual = typeof returnedId === 'string' || typeof returnedId === 'number' ? String(returnedId) : '';
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      `shopify ${toolName}: upstream returned mismatched ${resourceType.toLowerCase()} id "${rawActual}" for requested "${requestedId}"`,
+      { provider: 'shopify' },
+    );
+  }
+  return actual;
 }
 
 function moneyAmountToCents(raw: unknown): number {
@@ -853,6 +896,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (!isObject(order)) {
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
       }
+      const verifiedOrderId = assertMatchingShopifyResourceId(
+        String(args.order_id),
+        order.id,
+        'Order',
+        'shopify_get_order',
+      );
       const currentPriceSet = isObject(order.currentTotalPriceSet) ? order.currentTotalPriceSet : undefined;
       const totalPriceSet = isObject(order.totalPriceSet) ? order.totalPriceSet : undefined;
       const shopMoney =
@@ -890,8 +939,9 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         selectPresentmentMoneyFromBag(order.totalOutstandingSet) ??
         selectMoneyFromBag(order.totalOutstandingSet);
       const orderHasNoOutstandingBalance =
-        orderOutstandingMoney !== undefined &&
-        (compareDecimalAmounts(orderOutstandingMoney.amount, '0') ?? 0) <= 0;
+        order.totalOutstandingSet === null ||
+        (orderOutstandingMoney !== undefined &&
+          (compareDecimalAmounts(orderOutstandingMoney.amount, '0') ?? -1) <= 0);
       let authorizationTransactionId: string | null = null;
       let capturableAmount: string | null = null;
       let capturableCurrency: string | null = null;
@@ -922,15 +972,20 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           chosenAmount = orderCapturableMoney.amount;
           chosenCurrency = orderCapturableMoney.currencyCode ?? authMoney.currencyCode;
         }
-        if (
-          chosenAmount !== undefined &&
-          chosenCurrency &&
-          orderOutstandingMoney &&
-          orderOutstandingMoney.amount !== undefined &&
-          (!orderOutstandingMoney.currencyCode || orderOutstandingMoney.currencyCode === chosenCurrency) &&
-          (compareDecimalAmounts(chosenAmount, orderOutstandingMoney.amount) ?? 0) > 0
-        ) {
-          chosenAmount = orderOutstandingMoney.amount;
+        if (chosenAmount !== undefined && chosenCurrency && order.totalOutstandingSet !== undefined) {
+          const matchingOutstanding = selectMoneyMatchingCurrency(order.totalOutstandingSet, chosenCurrency, {
+            requireCurrencyCode: true,
+          });
+          if (
+            !matchingOutstanding ||
+            matchingOutstanding.amount === undefined ||
+            matchingOutstanding.amount === null ||
+            (compareDecimalAmounts(matchingOutstanding.amount, '0') ?? -1) <= 0
+          ) {
+            chosenAmount = undefined;
+          } else if ((compareDecimalAmounts(chosenAmount, matchingOutstanding.amount) ?? 0) > 0) {
+            chosenAmount = matchingOutstanding.amount;
+          }
         }
         if (chosenAmount !== undefined && chosenCurrency && (compareDecimalAmounts(chosenAmount, '0') ?? 0) > 0) {
           authorizationTransactionId = stripGid(String(authTx.id).trim());
@@ -1017,7 +1072,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       const orderNumber = String(order.name ?? args.order_id);
 
       return {
-        order_id: stripGid(String(order.id ?? args.order_id)),
+        order_id: verifiedOrderId,
         order_number: orderNumber,
         name: orderNumber,
         total_cents: totalCents,
@@ -1383,6 +1438,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (!isObject(customer)) {
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify customer not found', { provider: 'shopify', status: 404 });
       }
+      const verifiedCustomerId = assertMatchingShopifyResourceId(
+        String(args.customer_id),
+        customer.id,
+        'Customer',
+        'shopify_get_customer',
+      );
       const ordersCount = Number(customer.numberOfOrders ?? 0);
       const amountSpent = isObject(customer.amountSpent) ? customer.amountSpent : {};
       const rawSpentAmount = amountSpent.amount ?? customer.totalSpent ?? '0.00';
@@ -1393,7 +1454,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         ? consentObj.marketingState.trim().toLowerCase()
         : null;
       return {
-        customer_id: stripGid(String(customer.id ?? args.customer_id)),
+        customer_id: verifiedCustomerId,
         email: typeof customer.email === 'string' && customer.email.trim() ? customer.email.trim() : null,
         first_name: typeof customer.firstName === 'string' && customer.firstName.trim() ? customer.firstName.trim() : null,
         last_name: typeof customer.lastName === 'string' && customer.lastName.trim() ? customer.lastName.trim() : null,
@@ -1454,9 +1515,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (!isObject(product)) {
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify product not found', { provider: 'shopify', status: 404 });
       }
+      const verifiedProductId = assertMatchingShopifyResourceId(
+        String(args.product_id),
+        product.id,
+        'Product',
+        'shopify_get_product',
+      );
       const tags = normalizeTagsCsv(product.tags);
       return {
-        product_id: stripGid(String(product.id ?? args.product_id)),
+        product_id: verifiedProductId,
         title: String(product.title ?? ''),
         ...(typeof product.handle === 'string' && product.handle ? { handle: product.handle } : {}),
         status: String(product.status ?? 'ACTIVE').toLowerCase(),
@@ -1674,6 +1741,12 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
       if (!isObject(order)) {
         throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', 'Shopify order not found', { provider: 'shopify', status: 404 });
       }
+      assertMatchingShopifyResourceId(
+        String(args.order_id),
+        order.id,
+        'Order',
+        'shopify_capture_payment',
+      );
       const rawTxs = Array.isArray(order.transactions)
         ? order.transactions.filter(isObject)
         : extractConnectionNodes(order.transactions);
@@ -1813,18 +1886,48 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         );
       }
 
-      const orderOutstandingMoney =
-        selectPresentmentMoneyFromBag(order.totalOutstandingSet) ??
-        selectMoneyFromBag(order.totalOutstandingSet);
-      const orderOutstandingMatchingMoney =
-        selectMoneyMatchingCurrency(order.totalOutstandingSet, captureCurrency) ??
-        orderOutstandingMoney;
+      const orderOutstandingMatchingMoney = selectMoneyMatchingCurrency(
+        order.totalOutstandingSet,
+        captureCurrency,
+        { requireCurrencyCode: Boolean(captureCurrency) },
+      );
       if (
-        orderOutstandingMatchingMoney !== undefined &&
-        orderOutstandingMatchingMoney.amount !== undefined &&
-        orderOutstandingMatchingMoney.amount !== null &&
-        (compareDecimalAmounts(orderOutstandingMatchingMoney.amount, '0') ?? 0) <= 0
+        order.totalOutstandingSet === null ||
+        order.totalOutstandingSet === undefined ||
+        orderOutstandingMatchingMoney === undefined ||
+        orderOutstandingMatchingMoney.amount === undefined ||
+        orderOutstandingMatchingMoney.amount === null
       ) {
+        const fallbackOutstanding =
+          selectPresentmentMoneyFromBag(order.totalOutstandingSet) ??
+          selectMoneyFromBag(order.totalOutstandingSet);
+        const detail =
+          fallbackOutstanding?.currencyCode &&
+          captureCurrency &&
+          fallbackOutstanding.currencyCode !== captureCurrency
+            ? `order outstanding currency "${fallbackOutstanding.currencyCode}" does not match capture currency "${captureCurrency}"`
+            : 'order totalOutstandingSet is null, missing, or currency-incompatible; refusing capture';
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          `shopify shopify_capture_payment: ${detail}`,
+          { provider: 'shopify' },
+        );
+      }
+
+      if (
+        orderOutstandingMatchingMoney.currencyCode &&
+        captureCurrency &&
+        orderOutstandingMatchingMoney.currencyCode !== captureCurrency
+      ) {
+        throw new CommerceMcpError(
+          'CAPTURE_EXCEEDS_CAPTURABLE',
+          `shopify shopify_capture_payment: order outstanding currency "${orderOutstandingMatchingMoney.currencyCode}" does not match capture currency "${captureCurrency}"`,
+          { provider: 'shopify' },
+        );
+      }
+
+      const outstandingVsZero = compareDecimalAmounts(orderOutstandingMatchingMoney.amount, '0');
+      if (outstandingVsZero === undefined || outstandingVsZero <= 0) {
         throw new CommerceMcpError(
           'CAPTURE_EXCEEDS_CAPTURABLE',
           'shopify shopify_capture_payment: order has no remaining outstanding balance',
@@ -1876,13 +1979,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         );
       }
 
-      if (
-        orderOutstandingMatchingMoney !== undefined &&
-        orderOutstandingMatchingMoney.amount !== undefined &&
-        orderOutstandingMatchingMoney.amount !== null &&
-        (!orderOutstandingMatchingMoney.currencyCode || !captureCurrency || orderOutstandingMatchingMoney.currencyCode === captureCurrency) &&
-        (compareDecimalAmounts(captureAmount, orderOutstandingMatchingMoney.amount) ?? 0) > 0
-      ) {
+      const captureVsOutstanding = compareDecimalAmounts(captureAmount, orderOutstandingMatchingMoney.amount);
+      if (captureVsOutstanding === undefined || captureVsOutstanding > 0) {
         throw new CommerceMcpError(
           'CAPTURE_EXCEEDS_CAPTURABLE',
           `shopify shopify_capture_payment: requested capture amount ${captureAmount} ${captureCurrency ?? ''} exceeds order outstanding balance ${orderOutstandingMatchingMoney.amount} ${orderOutstandingMatchingMoney.currencyCode ?? ''}`.trim(),

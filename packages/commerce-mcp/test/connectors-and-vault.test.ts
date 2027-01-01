@@ -1466,6 +1466,9 @@ test('recharge_skip_charge fails closed with UPSTREAM_ERROR on empty, refused, m
     chg_unrecognized: { foo: 'bar' },
     chg_status_unknown: { status: 'unknown' },
     '42_id_mismatch': { charge: { id: 999, status: 'queued' } },
+    '42_charge_id_top_mismatch': { charge_id: 999, status: 'skipped' },
+    '42_charge_id_nested_mismatch': { charge: { charge_id: 999, status: 'skipped' } },
+    '42_contradictory_charge_id': { id: '42_contradictory_charge_id', charge_id: 999, status: 'skipped' },
     '42': { charge: { id: 42, status: 'queued' } },
     '43': { charge: { id: 43, status: 'skipped' } },
     '44': { charge: { id: 44, status: 'queued', skipped_purchase_item_ids: [456] } },
@@ -1505,6 +1508,9 @@ test('recharge_skip_charge fails closed with UPSTREAM_ERROR on empty, refused, m
     'chg_unrecognized',
     'chg_status_unknown',
     '42_id_mismatch',
+    '42_charge_id_top_mismatch',
+    '42_charge_id_nested_mismatch',
+    '42_contradictory_charge_id',
   ]) {
     const res = await mcpRpc(started.url, token, {
       jsonrpc: '2.0',
@@ -1543,6 +1549,64 @@ test('recharge_skip_charge fails closed with UPSTREAM_ERROR on empty, refused, m
     assert.equal(res.json.result.isError, false, `${chargeId}: ${JSON.stringify(res.json.result)}`);
     assert.deepEqual(res.json.result.structuredContent, { charge_id: chargeId, skipped: true }, chargeId);
   }
+});
+
+test('Astra 6.3 v9 P1-2: recharge_get_subscription and recharge_skip_charge reject mismatched id/subscription_id/charge_id with UPSTREAM_ERROR', async (t) => {
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    if (call.method === 'GET' && parsed.pathname === '/subscriptions/rc_sub_801') {
+      return { status: 200, body: { subscription: { id: 999, status: 'active' } } };
+    }
+    if (call.method === 'GET' && parsed.pathname === '/subscriptions/801_sub_id_mismatch') {
+      return { status: 200, body: { subscription: { subscription_id: 999, status: 'active' } } };
+    }
+    if (call.method === 'GET' && parsed.pathname === '/subscriptions/801_top_id_mismatch') {
+      return { status: 200, body: { id: 999, subscription: { id: '801_top_id_mismatch', status: 'active' } } };
+    }
+    if (call.method === 'GET' && parsed.pathname === '/subscriptions/801_missing_id') {
+      return { status: 200, body: { subscription: { status: 'active' } } };
+    }
+    if (call.method === 'POST' && parsed.pathname === '/charges/42/skip') {
+      return { status: 200, body: { charge_id: 999, status: 'skipped' } };
+    }
+    throw new Error(`unexpected Recharge request: ${call.method} ${call.url}`);
+  });
+
+  const token = 'astra-v9-p1-2-recharge-id-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    RECHARGE_API_TOKEN: 'rc_v9_p12_test',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  // Astra v9 case 1: Requested Recharge subscription rc_sub_801 -> returned 999 (and subscription_id / top-level / missing id) -> throws UPSTREAM_ERROR
+  for (const subId of ['rc_sub_801', '801_sub_id_mismatch', '801_top_id_mismatch', '801_missing_id']) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `v9-p12-sub-${subId}`,
+      method: 'tools/call',
+      params: { name: 'recharge_get_subscription', arguments: { subscription_id: subId } },
+    });
+    assert.equal(res.json.result.isError, true, subId);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; provider: string };
+    assert.equal(err.code, 'UPSTREAM_ERROR', subId);
+    assert.equal(err.provider, 'recharge', subId);
+  }
+
+  // Astra v9 case 4: Requested Recharge charge 42 -> returned { charge_id: 999, status: "skipped" } -> throws UPSTREAM_ERROR
+  const skipRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'v9-p12-charge-42',
+    method: 'tools/call',
+    params: { name: 'recharge_skip_charge', arguments: { charge_id: '42', subscription_id: 'rc_sub_801' } },
+  });
+  assert.equal(skipRes.json.result.isError, true);
+  const skipErr = JSON.parse(skipRes.json.result.content[0].text) as { code: string; provider: string };
+  assert.equal(skipErr.code, 'UPSTREAM_ERROR');
+  assert.equal(skipErr.provider, 'recharge');
 });
 
 test('gorgias_create_ticket sends messages[0].sender.email and fails closed with UPSTREAM_ERROR when response omits ticket id', async (t) => {

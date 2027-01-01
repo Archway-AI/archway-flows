@@ -91,6 +91,37 @@ function extractRechargeErrorDetail(raw: unknown): string | undefined {
   return undefined;
 }
 
+function assertMatchingRechargeResourceId(
+  requestedId: string,
+  candidates: readonly unknown[],
+  resourceLabel: string,
+  toolName: string,
+  options: { readonly status?: number; readonly requirePresent?: boolean } = {},
+): string {
+  let matched = false;
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const returnedId = nonEmptyId(candidate);
+    if (!returnedId || returnedId !== requestedId) {
+      const rawActual = typeof candidate === 'string' || typeof candidate === 'number' ? String(candidate) : '';
+      throw new CommerceMcpError(
+        'UPSTREAM_ERROR',
+        `${toolName}: upstream returned mismatched ${resourceLabel} "${rawActual}" for requested "${requestedId}"`,
+        { provider: 'recharge', ...(options.status !== undefined ? { status: options.status } : {}) },
+      );
+    }
+    matched = true;
+  }
+  if (options.requirePresent && !matched) {
+    throw new CommerceMcpError(
+      'UPSTREAM_ERROR',
+      `${toolName}: upstream response is missing ${resourceLabel} for requested "${requestedId}"`,
+      { provider: 'recharge', ...(options.status !== undefined ? { status: options.status } : {}) },
+    );
+  }
+  return requestedId;
+}
+
 /**
  * Serialize canonical unsigned base-10 integers (including 64-bit IDs > Number.MAX_SAFE_INTEGER)
  * as exact RFC 8259 JSON integer literals without IEEE-754 Number() precision loss, while
@@ -125,7 +156,18 @@ export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<stri
         });
       }
       const sub = isObject(response.json.subscription) ? response.json.subscription : response.json;
-      const subscriptionId = sub.id !== undefined && sub.id !== null ? String(sub.id) : rawId;
+      const subIdCandidates = [
+        response.json.id,
+        response.json.subscription_id,
+        ...(sub !== response.json ? [sub.id, sub.subscription_id] : []),
+      ];
+      const subscriptionId = assertMatchingRechargeResourceId(
+        rawId,
+        subIdCandidates,
+        'subscription_id',
+        'recharge_get_subscription',
+        { status: response.status, requirePresent: true },
+      );
       const status = nonEmptyStr(sub.status) ?? 'unknown';
       const nextChargeAt = nonEmptyStr(sub.next_charge_scheduled_at) ?? nonEmptyStr(sub.next_charge_at);
       return {
@@ -218,18 +260,13 @@ export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<stri
         }
       }
 
-      for (const container of containers) {
-        if (container.id !== undefined && container.id !== null) {
-          const returnedId = nonEmptyId(container.id);
-          if (!returnedId || returnedId !== rawChargeId) {
-            throw new CommerceMcpError(
-              'UPSTREAM_ERROR',
-              `recharge_skip_charge: upstream returned mismatched charge_id "${returnedId ?? ''}" for requested "${rawChargeId}"`,
-              { provider: 'recharge', status: response.status },
-            );
-          }
-        }
-      }
+      assertMatchingRechargeResourceId(
+        rawChargeId,
+        containers.flatMap(container => [container.id, container.charge_id]),
+        'charge_id',
+        'recharge_skip_charge',
+        { status: response.status },
+      );
 
       const rawStatus =
         nonEmptyStr(chargeObj?.status) ??
