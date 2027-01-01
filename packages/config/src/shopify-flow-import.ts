@@ -832,9 +832,113 @@ function rejectSecretPrefix(prefix: string): void {
   }
 }
 
+const MAX_SAFE_INTEGER_DIGITS = String(Number.MAX_SAFE_INTEGER);
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isUnsafeIntegerDigits(digits: string): boolean {
+  if (digits.length !== MAX_SAFE_INTEGER_DIGITS.length) {
+    return digits.length > MAX_SAFE_INTEGER_DIGITS.length;
+  }
+  return digits > MAX_SAFE_INTEGER_DIGITS;
+}
+
+function quoteUnsafeJsonIntegers(text: string): string | null {
+  const len = text.length;
+  let i = 0;
+  let lastCopy = 0;
+  let chunks: string[] | null = null;
+
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22) {
+      i += 1;
+      while (i < len) {
+        const sc = text.charCodeAt(i);
+        if (sc === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (sc === 0x22) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (code === 0x2d || isAsciiDigit(code)) {
+      const start = i;
+      if (code === 0x2d) i += 1;
+      if (i >= len || !isAsciiDigit(text.charCodeAt(i))) {
+        continue;
+      }
+
+      const intStart = i;
+      if (text.charCodeAt(i) === 0x30) {
+        i += 1;
+        if (i < len && isAsciiDigit(text.charCodeAt(i))) {
+          while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+          continue;
+        }
+      } else {
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+      const intEnd = i;
+
+      let hasFracOrExp = false;
+      if (i < len && text.charCodeAt(i) === 0x2e) {
+        hasFracOrExp = true;
+        i += 1;
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+      if (i < len && (text.charCodeAt(i) === 0x65 || text.charCodeAt(i) === 0x45)) {
+        hasFracOrExp = true;
+        i += 1;
+        if (i < len && (text.charCodeAt(i) === 0x2b || text.charCodeAt(i) === 0x2d)) {
+          i += 1;
+        }
+        while (i < len && isAsciiDigit(text.charCodeAt(i))) i += 1;
+      }
+
+      if (!hasFracOrExp) {
+        const digitCount = intEnd - intStart;
+        if (
+          digitCount > MAX_SAFE_INTEGER_DIGITS.length ||
+          (digitCount === MAX_SAFE_INTEGER_DIGITS.length &&
+            isUnsafeIntegerDigits(text.slice(intStart, intEnd)))
+        ) {
+          if (chunks === null) chunks = [];
+          chunks.push(text.slice(lastCopy, start), '"', text.slice(start, intEnd), '"');
+          lastCopy = intEnd;
+        }
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (chunks === null) return null;
+  chunks.push(text.slice(lastCopy));
+  return chunks.join('');
+}
+
+export function parseJsonPreservingUnsafeIds(text: string): unknown {
+  const rewritten = quoteUnsafeJsonIntegers(text);
+  if (rewritten === null) {
+    return JSON.parse(text);
+  }
+  JSON.parse(text);
+  return JSON.parse(rewritten);
+}
+
 function parseAfterPrefix(rest: string): unknown {
   try {
-    return JSON.parse(rest);
+    return parseJsonPreservingUnsafeIds(rest);
   } catch {
     throw new Error('Shopify Flow document is not valid JSON.');
   }
@@ -842,7 +946,7 @@ function parseAfterPrefix(rest: string): unknown {
 
 function parseTextBody(text: string): unknown {
   try {
-    return JSON.parse(text);
+    return parseJsonPreservingUnsafeIds(text);
   } catch {
     let brace = text.indexOf('{');
     while (brace > 0) {
@@ -1428,7 +1532,7 @@ function decodeConfigFieldValue(key: string, value: unknown): unknown {
   if (trimmed.length === 0) return value;
   if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
+      const parsed: unknown = parseJsonPreservingUnsafeIds(trimmed);
       if (Array.isArray(parsed) || isRecord(parsed)) {
         assertSafeTree(parsed, 0);
         return parsed;
@@ -4798,7 +4902,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
         let parsed: unknown;
         let parsedOk = false;
         try {
-          parsed = JSON.parse(sentinelized);
+          parsed = parseJsonPreservingUnsafeIds(sentinelized);
           parsedOk = true;
         } catch {
           parsedOk = false;
@@ -4899,7 +5003,7 @@ export function importShopifyFlow(input: unknown, options: ShopifyFlowImportOpti
     ].find(v => v !== undefined);
     if (typeof source === 'string' && /^[\[{]/.test(source.trim())) {
       try {
-        const parsed: unknown = JSON.parse(source.trim());
+        const parsed: unknown = parseJsonPreservingUnsafeIds(source.trim());
         assertSafeTree(parsed, 0);
         source = parsed;
       } catch {

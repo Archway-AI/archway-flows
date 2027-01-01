@@ -8,6 +8,7 @@ import {
   SHOPIFY_TRIGGER_MAPPINGS,
   evaluateKernelExpr,
   importShopifyFlow,
+  parseJsonPreservingUnsafeIds,
   scanRawSecrets,
   sha256Hex,
   simulateFlowDryRun,
@@ -1281,7 +1282,7 @@ function buildCanonicalShopify26Descriptors() {
     schemaHash: `sha256:${sha256Hex(JSON.stringify({ name, sideEffects, inputSchema }))}`,
   });
 
-  // 18 existing Shopify Admin tools (matching PR #91 top25.ts strict closed schemas)
+  // 18 existing Shopify Admin tools with strict closed input schemas
   const existing18Shopify = [
     makeTop25StyleDescriptor('shopify_get_order', 'none', strictObj({ order_id: str(64) }, ['order_id'])),
     makeTop25StyleDescriptor('shopify_list_orders', 'none', strictObj({ cursor: str(256), limit: int(1), status: str(32) }, [])),
@@ -1372,7 +1373,7 @@ function buildCanonicalShopify26Descriptors() {
     makeTop25StyleDescriptor('shopify_graphql_request', 'non_idempotent', strictObj({ query: str(16000), variables: { type: 'object', additionalProperties: true } }, ['query'])),
   ];
 
-  // 8 new Shopify Admin tools (being added on PR #91)
+  // 8 additional Shopify Admin tools
   const new8Shopify = [
     makeTop25StyleDescriptor('shopify_get_order_data', 'none', strictObj({ query: str(2000), limit: int(1), sort_by: str(64), reverse: bool() }, [])),
     makeTop25StyleDescriptor('shopify_capture_payment', 'non_idempotent', strictObj({ order_id: str(64), amount: str(32), currency: str(8) }, ['order_id'])),
@@ -1756,7 +1757,7 @@ test('derived Shopify trigger probes emit SHOPIFY_TRIGGER_APPROXIMATION, block a
     }
   }
 
-  // Astra 6.3 v2 exact 3 trigger probes (plus additional derived substitutions)
+  // Derived Shopify trigger probes mapped to broader webhook topics
   const derivedProbes = [
     { taskId: 'shopify::admin::order_risk_analyzed', name: 'Order risk analyzed', expectedTopic: 'orders/updated' },
     { taskId: 'shopify::admin::order_ready_to_fulfill', name: 'Order ready to fulfill', expectedTopic: 'orders/updated' },
@@ -2059,7 +2060,7 @@ test('release_fulfillment_order_hold maps explicit hold_id/hold_ids and upstream
   assert.deepEqual(wasmUnscoped.errors, []);
 });
 
-test('P0-6: post-wait refresh_entity and Shopify actions prefer admin_graphql_api_id across order, customer, product, fulfillment_order, and nested customer events while preserving explicit GIDs and upstream step IDs', async () => {
+test('post-wait refresh_entity and Shopify actions prefer admin_graphql_api_id across order, customer, product, fulfillment_order, and nested customer events while preserving explicit GIDs and upstream step IDs', async () => {
   const { allWithCompanions } = buildCanonicalShopify26Descriptors();
   const fulfillmentRefreshSchema = {
     type: 'object',
@@ -2301,7 +2302,7 @@ test('P0-6: post-wait refresh_entity and Shopify actions prefer admin_graphql_ap
   }
 });
 
-test('P0-6: dry-run preserves two distinct >53-bit order IDs losslessly via admin_graphql_api_id and falls back to str(id) when absent', async () => {
+test('dry-run preserves two distinct >53-bit order IDs losslessly via admin_graphql_api_id and falls back to str(id) when absent', async () => {
   const { allWithCompanions } = buildCanonicalShopify26Descriptors();
   const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
 
@@ -2436,7 +2437,7 @@ test('P0-6: dry-run preserves two distinct >53-bit order IDs losslessly via admi
   assert.ok(key2.endsWith(`:${gid2}`));
 });
 
-test('P0-3 Defect A: capture_payment durably flags shop-money / non-presentment currency imports for activation-blocking review while keeping omitted and presentment-money captures ready', async () => {
+test('capture_payment durably flags shop-money / non-presentment currency imports for activation-blocking review while keeping omitted and presentment-money captures ready', async () => {
   const { allWithCompanions } = buildCanonicalShopify26Descriptors();
   const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
 
@@ -2668,5 +2669,129 @@ test('P0-3 Defect A: capture_payment durably flags shop-money / non-presentment 
     const wasm = await wasmValidateFlow(res.definition);
     assert.equal(wasm.valid, true, `${tc.label}: ${JSON.stringify(wasm.errors)}`);
     assert.deepEqual(wasm.errors, [], tc.label);
+  }
+});
+
+test('lossless 64-bit JSON scanner preserves unquoted >53-bit integer IDs in .flow exports without IEEE 754 rounding', async () => {
+  const { allWithCompanions } = buildCanonicalShopify26Descriptors();
+  const toolSchemasByProfile = toValidatorSchemasByProfile(allWithCompanions);
+
+  // Direct RFC 8259 scanner checks: safe boundaries stay numbers, unsafe integers become exact strings,
+  // floats/exponents/strings remain intact, and malformed JSON is rejected identically to native JSON.parse.
+  const scanned = parseJsonPreservingUnsafeIds(
+    '{"maxSafe":9007199254740991,"minSafe":-9007199254740991,"plusTwo":9007199254740993,"minusTwo":-9007199254740993,"i64Max":9223372036854775807,"u64Max":18446744073709551615,"floatVal":0.12345678901234567890,"expVal":1e-9007199254740993,"quoted":"id=\\"9007199254740993\\" \\\\ 9007199254740993","escapedSlash":"\\\\","afterSlash":9007199254740993}',
+  );
+  assert.equal(scanned.maxSafe, 9007199254740991);
+  assert.equal(scanned.minSafe, -9007199254740991);
+  assert.equal(scanned.plusTwo, '9007199254740993');
+  assert.notEqual(scanned.plusTwo, '9007199254740992');
+  assert.equal(scanned.minusTwo, '-9007199254740993');
+  assert.equal(scanned.i64Max, '9223372036854775807');
+  assert.equal(scanned.u64Max, '18446744073709551615');
+  assert.equal(typeof scanned.floatVal, 'number');
+  assert.equal(scanned.expVal, 0);
+  assert.equal(scanned.quoted, 'id="9007199254740993" \\ 9007199254740993');
+  assert.equal(scanned.escapedSlash, '\\');
+  assert.equal(scanned.afterSlash, '9007199254740993');
+
+  for (const malformed of [
+    '{9007199254740993: 1}',
+    '{"a": 1, 9007199254740993: 2}',
+    '{"id": 09007199254740993}',
+    '{"id": +9007199254740993}',
+    '{"id": -}',
+    '{"s": "unterminated 9007199254740993',
+  ]) {
+    assert.throws(() => parseJsonPreservingUnsafeIds(malformed), SyntaxError, malformed);
+  }
+
+  // Raw .flow JSON string with unquoted 9007199254740993 in top-level config_field_values,
+  // nested JSON-encoded line_items, and an HTTP action JSON body.
+  const rawFlowJson = `{
+    "__metadata": { "version": 0.1, "name": "Lossless 64-bit ID Export" },
+    "root": {
+      "steps": [
+        {
+          "step_id": "t1",
+          "task_id": "shopify::admin::order_created",
+          "task_type": "TRIGGER",
+          "name": "Order created",
+          "config_field_values": []
+        },
+        {
+          "step_id": "tag_step",
+          "task_id": "shopify::admin::add_order_tags",
+          "task_type": "ACTION",
+          "name": "Tag exact 64-bit order",
+          "config_field_values": [
+            { "config_field_id": "order_id", "value": 9007199254740993 },
+            { "config_field_id": "tags", "value": "[\\"vip\\"]" }
+          ]
+        },
+        {
+          "step_id": "draft_step",
+          "task_id": "shopify::admin::create_draft_order",
+          "task_type": "ACTION",
+          "name": "Create draft order with 64-bit variant",
+          "config_field_values": [
+            { "config_field_id": "customer_id", "value": 9007199254740993 },
+            { "config_field_id": "line_items", "value": "[{\\"variant_id\\": 9007199254740993, \\"quantity\\": 1}]" }
+          ]
+        },
+        {
+          "step_id": "webhook_step",
+          "task_id": "shopify::flow::send_http_request",
+          "task_type": "ACTION",
+          "name": "Notify ERP with exact order ID",
+          "config_field_values": [
+            { "config_field_id": "method", "value": "POST" },
+            { "config_field_id": "url", "value": "https://erp.example.com/hooks/orders" },
+            { "config_field_id": "body", "value": "{\\"order_id\\": 9007199254740993, \\"note\\": \\"literal 9007199254740993\\"}" }
+          ]
+        }
+      ],
+      "links": [
+        { "from_step_id": "t1", "from_port_id": "output", "to_step_id": "tag_step", "to_port_id": "input" },
+        { "from_step_id": "tag_step", "from_port_id": "output", "to_step_id": "draft_step", "to_port_id": "input" },
+        { "from_step_id": "draft_step", "from_port_id": "output", "to_step_id": "webhook_step", "to_port_id": "input" }
+      ]
+    }
+  }`;
+
+  const checksum = sha256Hex(rawFlowJson);
+  const rawBinaryPrefix = Uint8Array.from({ length: 32 }, (_, idx) => (idx * 17 + 3) % 256);
+  const rawBytes = new Uint8Array(rawBinaryPrefix.length + Buffer.byteLength(rawFlowJson, 'utf8'));
+  rawBytes.set(rawBinaryPrefix, 0);
+  rawBytes.set(Buffer.from(rawFlowJson, 'utf8'), rawBinaryPrefix.length);
+
+  for (const [label, input] of [
+    ['raw JSON string', rawFlowJson],
+    ['checksum-prefixed .flow text', `sha256:${checksum}:\n${rawFlowJson}`],
+    ['binary-digest-prefixed .flow bytes', rawBytes],
+  ]) {
+    const result = importShopifyFlow(input, { toolDescriptors: allWithCompanions });
+    assert.equal(result.ok, true, `${label}: ${JSON.stringify(result.report.validation.findings)}`);
+    assert.equal(result.report.migrationStatus, 'complete', label);
+
+    const tagNode = result.definition.nodes.find(n => n.id === 'tag_step');
+    const draftNode = result.definition.nodes.find(n => n.id === 'draft_step');
+    const httpNode = result.definition.nodes.find(n => n.id === 'webhook_step');
+    assert.ok(tagNode && draftNode && httpNode, label);
+
+    assert.equal(tagNode.args.order_id, '9007199254740993', label);
+    assert.equal(draftNode.args.customer_id, '9007199254740993', label);
+    assert.deepEqual(draftNode.args.line_items, [{ variant_id: '9007199254740993', quantity: 1 }], label);
+    assert.deepEqual(httpNode.body, { order_id: '9007199254740993', note: 'literal 9007199254740993' }, label);
+
+    const serialized = JSON.stringify(result.definition);
+    assert.equal(serialized.includes('9007199254740993'), true, label);
+    assert.equal(serialized.includes('9007199254740992'), false, `${label}: must never round to 9007199254740992`);
+
+    assert.deepEqual(scanRawSecrets(result.definition), [], label);
+    const ts = validateFlowDefinition(result.definition, { strict: true, toolSchemasByProfile });
+    assert.deepEqual(ts.findings.filter(f => f.severity === 'error'), [], `${label}: ${JSON.stringify(ts.findings)}`);
+    const wasm = await wasmValidateFlow(result.definition);
+    assert.equal(wasm.valid, true, `${label}: ${JSON.stringify(wasm.errors)}`);
+    assert.deepEqual(wasm.errors, [], label);
   }
 });
