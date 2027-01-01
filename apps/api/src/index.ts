@@ -222,6 +222,8 @@ import {
   HttpWorkflowStarter,
   WorkflowBridgeError,
   definitionRequiresV2Bridge,
+  extractDiscoveryRuntimeMode,
+  type DiscoveryRuntimeModeMetadata,
   type HttpWorkflowStarterOptions,
 } from './starter-http.js';
 import {
@@ -433,6 +435,8 @@ export interface ConnectToolsDiscoveryResult {
   readonly skippedCount: number;
   readonly truncated: boolean;
   readonly reason?: string;
+  readonly demoMode?: boolean;
+  readonly runtimeMode?: 'demo' | 'live' | string;
 }
 export interface WorkflowStarter {
   signalDecision?(req: DecisionSignalRequest): Promise<void>;
@@ -3454,8 +3458,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         readonly truncated: boolean;
         readonly skippedCount: number;
         readonly fingerprint: string;
+        readonly demoMode?: boolean;
+        readonly runtimeMode?: 'demo' | 'live' | string;
       }
-    | { readonly liveAvailable: false; readonly reason?: string; readonly fingerprint?: string };
+    | {
+        readonly liveAvailable: false;
+        readonly reason?: string;
+        readonly fingerprint?: string;
+        readonly demoMode?: boolean;
+        readonly runtimeMode?: 'demo' | 'live' | string;
+      };
   type LiveDiscoveryResult = {
     readonly snapshot: LiveDiscoverySnapshot;
     readonly gen: number;
@@ -3634,10 +3646,32 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     liveToolSchemaCache.set(key, entry);
     return entry;
   };
+  const resolveDiscoveryRuntimeMode = (
+    discovery: Pick<ConnectToolsDiscoveryResult, 'liveAvailable' | 'demoMode' | 'runtimeMode'>,
+  ): DiscoveryRuntimeModeMetadata => {
+    const fromBridge = extractDiscoveryRuntimeMode(discovery as unknown as Record<string, unknown>);
+    if (fromBridge.demoMode !== undefined || fromBridge.runtimeMode !== undefined) {
+      return fromBridge;
+    }
+    if (
+      discovery.liveAvailable &&
+      (process.env.COMMERCE_MCP_DEMO_MODE?.trim() === '1' ||
+        process.env.COMMERCE_MCP_MODE?.trim().toLowerCase() === 'demo')
+    ) {
+      return { demoMode: true, runtimeMode: 'demo' };
+    }
+    return {};
+  };
   const cacheLiveDiscovery = (
     orgId: string,
     profile: string,
-    discovery: { readonly tools: readonly DiscoveredConnectTool[]; readonly truncated: boolean; readonly skippedCount: number },
+    discovery: {
+      readonly tools: readonly DiscoveredConnectTool[];
+      readonly truncated: boolean;
+      readonly skippedCount: number;
+      readonly demoMode?: boolean;
+      readonly runtimeMode?: 'demo' | 'live' | string;
+    },
     seq: number,
   ): LiveDiscoveryResult => {
     const key = `${orgId}\0${profile}`;
@@ -3648,6 +3682,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         liveAvailable: true,
         truncated: discovery.truncated,
         skippedCount: totalSkipped,
+        ...(discovery.demoMode !== undefined ? { demoMode: discovery.demoMode } : {}),
+        ...(discovery.runtimeMode !== undefined ? { runtimeMode: discovery.runtimeMode } : {}),
         tools: [...overlaid.schemas.entries()]
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([name, desc]) => [name, desc.schemaHash, desc.readOnly, desc.idempotent, desc.nonIdempotent]),
@@ -3660,6 +3696,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       truncated: discovery.truncated,
       skippedCount: totalSkipped,
       fingerprint,
+      ...(discovery.demoMode !== undefined ? { demoMode: discovery.demoMode } : {}),
+      ...(discovery.runtimeMode !== undefined ? { runtimeMode: discovery.runtimeMode } : {}),
     };
     const existing = liveToolSchemaCache.get(key);
     const now = currentTimeMs();
@@ -3686,12 +3724,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     profile: string,
     seq: number,
     reason?: string,
+    mode?: DiscoveryRuntimeModeMetadata,
   ): LiveDiscoveryResult => {
     const key = `${orgId}\0${profile}`;
     recordCompletedDiscoveryGen(key, seq);
     return setLiveToolCacheEntry(
       key,
-      { liveAvailable: false, ...(reason ? { reason } : {}) },
+      {
+        liveAvailable: false,
+        ...(reason ? { reason } : {}),
+        ...(mode?.demoMode !== undefined ? { demoMode: mode.demoMode } : {}),
+        ...(mode?.runtimeMode !== undefined ? { runtimeMode: mode.runtimeMode } : {}),
+      },
       NEGATIVE_LIVE_TOOL_SCHEMA_TTL_MS,
       seq,
     );
@@ -3712,10 +3756,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               expiresAtMs: 0,
             };
           }
+          const runtimeModeMeta = resolveDiscoveryRuntimeMode(discovery);
           if (!discovery.liveAvailable) {
-            return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason);
+            return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason, runtimeModeMeta);
           }
-          return cacheLiveDiscovery(orgId, profile, discovery, seq);
+          return cacheLiveDiscovery(orgId, profile, { ...discovery, ...runtimeModeMeta }, seq);
         } catch (err) {
           if (err instanceof DiscoveryBusyError) throw err;
           const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;
@@ -4809,6 +4854,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             tools: snap.tools,
             skippedCount: snap.skippedCount,
             truncated: snap.truncated,
+            ...(snap.demoMode !== undefined ? { demoMode: snap.demoMode } : {}),
+            ...(snap.runtimeMode !== undefined ? { runtimeMode: snap.runtimeMode } : {}),
           })
         : c.json({
             ok: true,
@@ -4818,6 +4865,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
             skippedCount: 0,
             truncated: false,
             ...(snap.reason ? { reason: snap.reason } : {}),
+            ...(snap.demoMode !== undefined ? { demoMode: snap.demoMode } : {}),
+            ...(snap.runtimeMode !== undefined ? { runtimeMode: snap.runtimeMode } : {}),
           });
     if (!forceRefresh) {
       const cached = liveToolSchemaCache.get(key);

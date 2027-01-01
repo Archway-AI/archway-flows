@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_API_CODE_EVALUATOR_MAX_OUTPUT_BYTES,
   DEFAULT_API_CODE_EVALUATOR_TIMEOUT_MS,
+  HttpWorkflowStarter,
   SHOPIFY_ADMIN_API_VERSION,
   TenantRateLimiter,
   VENDOR_WEBHOOK_VENDORS,
@@ -4284,4 +4285,272 @@ test('Astra 6.3 v4 P0-1: n8n node manualReviewRequired (top-level, config, for_e
   assert.equal(pubOk.status, 200, await pubOk.clone().text());
   assert.equal(((await pubOk.json()) as Json).ok, true);
   assert.equal(flowsBySlug.get(slug)!.status, 'active');
+});
+
+test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMode intact through HttpWorkflowStarter, discovery cache, refresh, and env fallback', async () => {
+  const makeTools = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      name: `${prefix}_tool_${idx + 1}`,
+      title: `${prefix} Tool ${idx + 1}`,
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      schemaHash: `sha256:${String(idx + 1).padStart(64, '0')}`,
+    }));
+
+  const demo60Tools = makeTools('commerce_demo', 60);
+  const live26ShopifyTools = makeTools('shopify', 26);
+
+  const callsByProfile = new Map<string, number>();
+  const responsesByProfile = new Map<string, Record<string, unknown>>([
+    [
+      'demo-explicit',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'demo-explicit',
+        tools: demo60Tools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: true,
+        runtimeMode: 'demo',
+      },
+    ],
+    [
+      'demo-meta',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'demo-meta',
+        tools: demo60Tools,
+        skippedCount: 0,
+        truncated: false,
+        _meta: { mode: 'demo', simulated: true },
+      },
+    ],
+    [
+      'demo-snake',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'demo-snake',
+        tools: demo60Tools,
+        skippedCount: 0,
+        truncated: false,
+        demo_mode: true,
+        runtime_mode: 'demo',
+      },
+    ],
+    [
+      'shopify-live',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'shopify-live',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: false,
+        runtimeMode: 'live',
+      },
+    ],
+    [
+      'omitted-mode',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'omitted-mode',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+      },
+    ],
+    [
+      'omitted-mode-env-demo',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'omitted-mode-env-demo',
+        tools: demo60Tools,
+        skippedCount: 0,
+        truncated: false,
+      },
+    ],
+    [
+      'omitted-mode-env-mode',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'omitted-mode-env-mode',
+        tools: demo60Tools,
+        skippedCount: 0,
+        truncated: false,
+      },
+    ],
+    [
+      'live-overrides-env',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'live-overrides-env',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: false,
+        runtimeMode: 'live',
+      },
+    ],
+  ]);
+
+  const starter = new HttpWorkflowStarter({
+    url: 'http://bridge.example.test:7234',
+    authSecret: 'bridge-secret-p0-4-test-000001',
+    fetch: async (_input, init) => {
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { connectProfileSlug?: string };
+      const profile = reqBody.connectProfileSlug ?? '';
+      callsByProfile.set(profile, (callsByProfile.get(profile) ?? 0) + 1);
+      const payload = responsesByProfile.get(profile);
+      assert.ok(payload, `unexpected profile requested: ${profile}`);
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  const app = createApp({
+    pool: { connect: async () => { throw new Error('unused'); } } as unknown as Pool,
+    authResolver: createStaticTokenAuthResolver({
+      editor: { orgId: 'org_p0_4', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-secret-p0-4-0000000001',
+    workflowStarter: starter,
+  });
+
+  const prevDemoMode = process.env.COMMERCE_MCP_DEMO_MODE;
+  const prevMode = process.env.COMMERCE_MCP_MODE;
+  delete process.env.COMMERCE_MCP_DEMO_MODE;
+  delete process.env.COMMERCE_MCP_MODE;
+
+  try {
+    // 1. Bridge returning 60 tools with explicit { demoMode: true, runtimeMode: 'demo' } -> first fetch AND cached fetch
+    const demoFirstRes = await app.request('/v1/connect/tools?profile=demo-explicit', { headers: bearer('editor') });
+    assert.equal(demoFirstRes.status, 200);
+    const demoFirst = (await demoFirstRes.json()) as Json;
+    assert.equal(demoFirst.ok, true);
+    assert.equal(demoFirst.liveAvailable, true);
+    assert.equal(demoFirst.tools.length, 60);
+    assert.equal(demoFirst.demoMode, true);
+    assert.equal(demoFirst.runtimeMode, 'demo');
+    assert.equal(callsByProfile.get('demo-explicit'), 1);
+
+    const demoCachedRes = await app.request('/v1/connect/tools?profile=demo-explicit', { headers: bearer('editor') });
+    assert.equal(demoCachedRes.status, 200);
+    const demoCached = (await demoCachedRes.json()) as Json;
+    assert.equal(demoCached.tools.length, 60);
+    assert.equal(demoCached.demoMode, true);
+    assert.equal(demoCached.runtimeMode, 'demo');
+    assert.equal(callsByProfile.get('demo-explicit'), 1, 'second request must be served from discovery snapshot cache');
+
+    // 2. Bridge returning 60 tools with _meta: { mode: 'demo', simulated: true } -> first fetch AND cached fetch
+    const metaFirstRes = await app.request('/v1/connect/tools?profile=demo-meta', { headers: bearer('editor') });
+    assert.equal(metaFirstRes.status, 200);
+    const metaFirst = (await metaFirstRes.json()) as Json;
+    assert.equal(metaFirst.tools.length, 60);
+    assert.equal(metaFirst.demoMode, true);
+    assert.equal(metaFirst.runtimeMode, 'demo');
+    assert.equal(callsByProfile.get('demo-meta'), 1);
+
+    const metaCachedRes = await app.request('/v1/connect/tools?profile=demo-meta', { headers: bearer('editor') });
+    assert.equal(metaCachedRes.status, 200);
+    const metaCached = (await metaCachedRes.json()) as Json;
+    assert.equal(metaCached.tools.length, 60);
+    assert.equal(metaCached.demoMode, true);
+    assert.equal(metaCached.runtimeMode, 'demo');
+    assert.equal(callsByProfile.get('demo-meta'), 1);
+
+    // 3. Snake-case demo_mode / runtime_mode markers propagate identically
+    const snakeRes = await app.request('/v1/connect/tools?profile=demo-snake', { headers: bearer('editor') });
+    assert.equal(snakeRes.status, 200);
+    const snakeBody = (await snakeRes.json()) as Json;
+    assert.equal(snakeBody.demoMode, true);
+    assert.equal(snakeBody.runtimeMode, 'demo');
+
+    // 4. Bridge returning 26 Shopify tools with { demoMode: false, runtimeMode: 'live' } -> first fetch AND cached fetch
+    const liveFirstRes = await app.request('/v1/connect/tools?profile=shopify-live', { headers: bearer('editor') });
+    assert.equal(liveFirstRes.status, 200);
+    const liveFirst = (await liveFirstRes.json()) as Json;
+    assert.equal(liveFirst.ok, true);
+    assert.equal(liveFirst.liveAvailable, true);
+    assert.equal(liveFirst.tools.length, 26);
+    assert.equal(liveFirst.demoMode, false);
+    assert.equal(liveFirst.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('shopify-live'), 1);
+
+    const liveCachedRes = await app.request('/v1/connect/tools?profile=shopify-live', { headers: bearer('editor') });
+    assert.equal(liveCachedRes.status, 200);
+    const liveCached = (await liveCachedRes.json()) as Json;
+    assert.equal(liveCached.tools.length, 26);
+    assert.equal(liveCached.demoMode, false);
+    assert.equal(liveCached.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('shopify-live'), 1);
+
+    // 5. Refreshing a profile from demo -> live updates both refresh response and subsequent cached reads
+    responsesByProfile.set('demo-explicit', {
+      ok: true,
+      liveAvailable: true,
+      profile: 'demo-explicit',
+      tools: live26ShopifyTools,
+      skippedCount: 0,
+      truncated: false,
+      demoMode: false,
+      runtimeMode: 'live',
+    });
+    const refreshedRes = await app.request('/v1/connect/tools?profile=demo-explicit&refresh=1', { headers: bearer('editor') });
+    assert.equal(refreshedRes.status, 200);
+    const refreshed = (await refreshedRes.json()) as Json;
+    assert.equal(refreshed.tools.length, 26);
+    assert.equal(refreshed.demoMode, false);
+    assert.equal(refreshed.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('demo-explicit'), 2);
+
+    const postRefreshCachedRes = await app.request('/v1/connect/tools?profile=demo-explicit', { headers: bearer('editor') });
+    assert.equal(postRefreshCachedRes.status, 200);
+    const postRefreshCached = (await postRefreshCachedRes.json()) as Json;
+    assert.equal(postRefreshCached.demoMode, false);
+    assert.equal(postRefreshCached.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('demo-explicit'), 2);
+
+    // 6. Bridge omitting mode markers with no API env demo flags leaves demoMode/runtimeMode omitted
+    const omittedRes = await app.request('/v1/connect/tools?profile=omitted-mode', { headers: bearer('editor') });
+    assert.equal(omittedRes.status, 200);
+    const omitted = (await omittedRes.json()) as Json;
+    assert.equal('demoMode' in omitted, false);
+    assert.equal('runtimeMode' in omitted, false);
+
+    // 7. API env fallback applies ONLY when bridge omits mode markers, never overriding explicit bridge demoMode: false
+    process.env.COMMERCE_MCP_DEMO_MODE = '1';
+    const envDemoFirst = (await (await app.request('/v1/connect/tools?profile=omitted-mode-env-demo', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(envDemoFirst.demoMode, true);
+    assert.equal(envDemoFirst.runtimeMode, 'demo');
+    const envDemoCached = (await (await app.request('/v1/connect/tools?profile=omitted-mode-env-demo', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(envDemoCached.demoMode, true);
+    assert.equal(envDemoCached.runtimeMode, 'demo');
+    assert.equal(callsByProfile.get('omitted-mode-env-demo'), 1);
+
+    const liveNotOverridden = (await (await app.request('/v1/connect/tools?profile=live-overrides-env', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(liveNotOverridden.demoMode, false);
+    assert.equal(liveNotOverridden.runtimeMode, 'live');
+
+    delete process.env.COMMERCE_MCP_DEMO_MODE;
+    process.env.COMMERCE_MCP_MODE = 'demo';
+    const envModeDemo = (await (await app.request('/v1/connect/tools?profile=omitted-mode-env-mode', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(envModeDemo.demoMode, true);
+    assert.equal(envModeDemo.runtimeMode, 'demo');
+  } finally {
+    if (prevDemoMode === undefined) delete process.env.COMMERCE_MCP_DEMO_MODE;
+    else process.env.COMMERCE_MCP_DEMO_MODE = prevDemoMode;
+    if (prevMode === undefined) delete process.env.COMMERCE_MCP_MODE;
+    else process.env.COMMERCE_MCP_MODE = prevMode;
+  }
 });
