@@ -377,7 +377,7 @@ export interface StudioDataSource {
   }): Promise<StudioReconciliationPage>;
   resolveReconciliation?(
     runId: string,
-    input?: { note?: string; stepId?: string; category?: string; evidenceDigest?: string },
+    input?: { note?: string; stepId?: string; category?: string; evidenceDigest?: string; issueKey?: string },
   ): Promise<StudioRunReconciliationResolution>;
   loadRunRecord?(id: string): Promise<import('./wave5c-api').ProvenanceView>;
   stopRun?(id: string): Promise<{ ok: boolean; error?: string }>;

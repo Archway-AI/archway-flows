@@ -27,40 +27,51 @@ export function describeApprovalError(reason: unknown): string {
 export interface InlineApprovalControlsProps {
   runId: string;
   actionId: string;
+  targetLabel?: string;
   dataSource: StudioDataSource;
   disabled?: boolean;
-  onDecided: (decision: 'approved' | 'declined') => void;
+  onDecided: (decision: 'approved' | 'declined', actionId: string) => void;
   onError?: (message: string) => void;
 }
 
 export function InlineApprovalControls({
   runId,
   actionId,
+  targetLabel,
   dataSource,
   disabled = false,
   onDecided,
   onError,
 }: InlineApprovalControlsProps) {
   const [busy, setBusy] = useState<'approved' | 'declined' | null>(null);
+  const [trackedActionId, setTrackedActionId] = useState(actionId);
   const [confirmDecline, setConfirmDecline] = useState(false);
   const [reason, setReason] = useState('');
   const [localError, setLocalError] = useState('');
+
+  if (trackedActionId !== actionId) {
+    setTrackedActionId(actionId);
+    setConfirmDecline(false);
+    setReason('');
+    setLocalError('');
+  }
 
   if (!dataSource.submitApproval) return null;
 
   async function submit(decision: 'approved' | 'declined', note?: string) {
     if (!dataSource.submitApproval || busy) return;
+    const targetActionId = actionId;
     setBusy(decision);
     setLocalError('');
     try {
       await dataSource.submitApproval(runId, {
-        actionId,
+        actionId: targetActionId,
         decision,
         ...(note && note.trim() ? { reason: note.trim() } : {}),
       });
       setConfirmDecline(false);
       setReason('');
-      onDecided(decision);
+      onDecided(decision, targetActionId);
     } catch (err) {
       const msg = describeApprovalError(err);
       setLocalError(msg);
@@ -72,7 +83,12 @@ export function InlineApprovalControls({
 
   return (
     <>
-      <div className="studio-toolbar-group" role="group" aria-label="Approval decision">
+      <div
+        className="studio-toolbar-group"
+        role="group"
+        aria-label={targetLabel ? `Approval decision for ${targetLabel}` : 'Approval decision'}
+        data-approval-action-id={actionId}
+      >
         <Button
           type="button"
           variant="primary"
@@ -103,7 +119,11 @@ export function InlineApprovalControls({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Decline this approval?</DialogTitle>
-            <DialogDescription>The waiting run will follow its rejected path or stop.</DialogDescription>
+            <DialogDescription>
+              {targetLabel
+                ? `Declining ${targetLabel} (${actionId}). The waiting run will follow its rejected path or stop.`
+                : 'The waiting run will follow its rejected path or stop.'}
+            </DialogDescription>
           </DialogHeader>
           <div className="studio-frame-body">
             <label className="studio-field">

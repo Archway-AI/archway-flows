@@ -9,6 +9,7 @@ import {
   createApp,
   createStaticTokenAuthResolver,
   signInternalRequest,
+  summarizeRunReconciliation,
 } from '../dist/index.js';
 
 type Json = Record<string, unknown>;
@@ -1566,6 +1567,531 @@ test('P1-14-01, P1-14-02, P1-14-03, P2-14-01, P2-14-03: per-issue resolution ide
       [...collectedIds].sort(),
       ['run_fo_app_exp', 'run_fo_exp_app', 'run_fo_exp_rej', 'run_fo_page_5', 'run_fo_rej_app'],
     );
+  } finally {
+    await close();
+  }
+});
+
+test('Astra v15 P1-14-01 Residuals A & B, P1-15-02, and P2-14-01/P2-15-04: legacy v1 suppression bounds, immutable resolution retries, active financial priority ranking, equal-microsecond cursors, and bounded scan truncation on Postgres 18 FORCE RLS', async t => {
+  const opened = await openIsolatedPools(t);
+  if (!opened) return;
+  const { pool, close } = opened;
+
+  try {
+    const orgA = `org_v15_a_${randomUUID().slice(0, 8)}`;
+    const fixedNowSec = 1_800_005_000;
+    const baseAppDeps = {
+      pool,
+      authResolver: createStaticTokenAuthResolver({
+        orgA: { orgId: orgA, actorId: 'op_admin_v15', orgRole: 'admin', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      ledgerWebhookResolver: () => null,
+      internalAuthSecret: `v15_secret_${randomUUID()}`,
+      nowSec: () => fixedNowSec,
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+        async signalDecision() {
+          throw new Error('unused');
+        },
+      },
+    };
+    const app = createApp(baseAppDeps);
+
+    const holdFlowDef = JSON.parse(
+      readFileSync(
+        new URL('../../../examples/standalone/shopify-webhook-high-value-hold-slack.flow.json', import.meta.url),
+        'utf8',
+      ),
+    ) as Json;
+    const paymentAndApprovalDef = {
+      schemaVersion: '1.0',
+      slug: 'commerce-v15-recon',
+      title: 'Commerce v15 Reconciliation',
+      trigger: { id: 'trig', type: 'webhook' },
+      nodes: [
+        { id: 'approve_hold', type: 'approval', tool: 'shopify.hold_order' },
+        { id: 'capture_payment', type: 'connect_tool', tool: 'shopify_capture_order_payment' },
+      ],
+      edges: [
+        { from: 'trig', to: 'approve_hold' },
+        { from: 'approve_hold', to: 'capture_payment' },
+      ],
+    };
+
+    const flowHoldId = `flow_v15_hold_${randomUUID().slice(0, 8)}`;
+    const verHoldId = `ver_v15_hold_${randomUUID().slice(0, 8)}`;
+    const flowPayId = `flow_v15_pay_${randomUUID().slice(0, 8)}`;
+    const verPayId = `ver_v15_pay_${randomUUID().slice(0, 8)}`;
+    const flowTieId = `flow_v15_tie_${randomUUID().slice(0, 8)}`;
+    const verTieId = `ver_v15_tie_${randomUUID().slice(0, 8)}`;
+    const flowTruncId = `flow_v15_trunc_${randomUUID().slice(0, 8)}`;
+    const verTruncId = `ver_v15_trunc_${randomUUID().slice(0, 8)}`;
+
+    await withOrgTx(pool, orgA, async client => {
+      const pairs = [
+        [flowHoldId, verHoldId, 'v15-hold-multi', 'v15 Hold Multi', holdFlowDef],
+        [flowPayId, verPayId, 'v15-pay-rank', 'v15 Pay Rank', paymentAndApprovalDef],
+        [flowTieId, verTieId, 'v15-tie-micros', 'v15 Tie Micros', paymentAndApprovalDef],
+        [flowTruncId, verTruncId, 'v15-bounded-scan', 'v15 Bounded Scan', paymentAndApprovalDef],
+      ] as const;
+      for (const [fId, vId, slug, title, def] of pairs) {
+        await client.query(
+          `INSERT INTO fl_flows (id, org_id, slug, title, status) VALUES ($1, $2, $3, $4, 'active')`,
+          [fId, orgA, slug, title],
+        );
+        await client.query(
+          `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+           VALUES ($1, $2, $3, 1, $4::jsonb, $5, 'tester')`,
+          [vId, orgA, fId, JSON.stringify(def), `sha_${vId}`],
+        );
+      }
+    });
+
+    const insertRunAt = async (
+      client: PoolClient,
+      id: string,
+      flowId: string,
+      verId: string,
+      status: string,
+      startedAtIso: string,
+      finishedAtIso: string | null = startedAtIso,
+    ) => {
+      await client.query(
+        `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)`,
+        [id, orgA, flowId, verId, `wf_${id}`, `tr_${id}`, status, startedAtIso, finishedAtIso],
+      );
+    };
+
+    // =========================================================================
+    // 1. P1-14-01 Residual A — Legacy v1 acknowledgements MUST NOT suppress new
+    //    evidence (tx_2 after tx_1), missing timestamps, or multi-approval runs
+    // =========================================================================
+    const legacyResolvedAt = '2027-01-15T12:00:00.000000Z';
+
+    // Direct behavioral check: digest-less legacy v1 without step timestamps NEVER suppresses
+    const missingTsProbe = summarizeRunReconciliation({
+      flow_definition_json: paymentAndApprovalDef,
+      reconciliation_resolution_json: {
+        category: 'capture_reconciliation',
+        step_id: 'capture_payment',
+        resolved_at: legacyResolvedAt,
+        resolved_by: 'legacy_op',
+      },
+      step_facts: [
+        {
+          id: 'step_no_ts',
+          node_id: 'capture_payment',
+          attempt: 1,
+          status: 'succeeded',
+          has_output_json: true,
+          out_status: 'reconciliation_required',
+          out_receipt_id: 'tx_no_ts',
+        },
+      ],
+    });
+    assert.equal(missingTsProbe.summary.resolved, false);
+    assert.equal(missingTsProbe.summary.unresolved_count, 1);
+    assert.equal(missingTsProbe.summary.unresolved_items[0]?.category, 'capture_reconciliation');
+
+    // PG18 check 1A: Legacy v1 on capture_payment (tx_1 at 11:55 <= 12:00) binds ONLY while tx_1 is sole attempt,
+    // then new capture attempt tx_2 at 12:05 (> 12:00) MUST stay UNRESOLVED and active!
+    await withOrgTx(pool, orgA, async client => {
+      await insertRunAt(client, 'run_v15_legacy_cap', flowPayId, verPayId, 'succeeded', '2027-01-15T11:54:00.000000Z', '2027-01-15T11:55:00.000000Z');
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, output_json, started_at, finished_at)
+         VALUES ('step_v15_tx1', $1, 'run_v15_legacy_cap', 'capture_payment', 1, 'succeeded', $2::jsonb, '2027-01-15T11:54:30.000000Z'::timestamptz, '2027-01-15T11:55:00.000000Z'::timestamptz)`,
+        [orgA, JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_1', captured: false })],
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v15_legacy_cap', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'capture_reconciliation',
+            step_id: 'capture_payment',
+            resolved_at: legacyResolvedAt,
+            resolved_by: 'legacy_op',
+            note: 'Legacy v1 ack of tx_1',
+          }),
+        ],
+      );
+    });
+
+    // While tx_1 is the sole attempt and finished_at <= legacy.resolved_at, legacy v1 binds cleanly
+    const legacyBeforeTx2 = (await (await app.request('/v1/runs/run_v15_legacy_cap', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal((legacyBeforeTx2.reconciliation_summary as Json).resolved, true);
+    assert.equal((legacyBeforeTx2.reconciliation_summary as Json).unresolved_count, 0);
+
+    // Now insert new capture attempt tx_2 after legacy.resolved_at -> tx_2 MUST stay UNRESOLVED and active!
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, output_json, started_at, finished_at)
+         VALUES ('step_v15_tx2', $1, 'run_v15_legacy_cap', 'capture_payment', 2, 'succeeded', $2::jsonb, '2027-01-15T12:04:30.000000Z'::timestamptz, '2027-01-15T12:05:00.000000Z'::timestamptz)`,
+        [orgA, JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_2', captured: false })],
+      );
+    });
+
+    const legacyAfterTx2 = (await (await app.request('/v1/runs/run_v15_legacy_cap', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const legacyAfterTx2Summary = legacyAfterTx2.reconciliation_summary as Json;
+    assert.equal(legacyAfterTx2Summary.resolved, false, 'legacy v1 ack must NEVER suppress newer tx_2 attempt');
+    assert.equal(legacyAfterTx2Summary.unresolved_count, 1);
+    assert.equal((legacyAfterTx2Summary.unresolved_items as Json[])[0]?.receipt_id, 'tx_2');
+
+    const reconWithTx2 = (await (await app.request('/v1/runs/reconciliation?flow=v15-pay-rank', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    assert.equal(
+      reconWithTx2.runs.some(r => r.id === 'run_v15_legacy_cap'),
+      true,
+      'run with tx_2 after legacy v1 ack must appear active in /v1/runs/reconciliation',
+    );
+
+    // PG18 check 1B: Legacy v1 resolution on approve_hold with 2 independent approval decisions -> NEITHER suppressed!
+    await withOrgTx(pool, orgA, async client => {
+      await insertRunAt(client, 'run_v15_legacy_multi_app', flowHoldId, verHoldId, 'succeeded', '2027-01-15T11:50:00.000000Z', '2027-01-15T11:52:00.000000Z');
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, ledger_action_id, output_json, started_at, finished_at)
+         VALUES
+           ('step_v15_la_1', $1, 'run_v15_legacy_multi_app', 'approve_hold', 1, 'succeeded', 'act_legacy_1', $2::jsonb, '2027-01-15T11:50:30.000000Z'::timestamptz, '2027-01-15T11:51:00.000000Z'::timestamptz),
+           ('step_v15_la_2', $1, 'run_v15_legacy_multi_app', 'approve_hold', 2, 'succeeded', 'act_legacy_2', $3::jsonb, '2027-01-15T11:51:10.000000Z'::timestamptz, '2027-01-15T11:51:30.000000Z'::timestamptz)`,
+        [
+          orgA,
+          JSON.stringify({ decision: 'expired', actionId: 'act_legacy_1' }),
+          JSON.stringify({ decision: 'rejected', actionId: 'act_legacy_2' }),
+        ],
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_reconciliation_resolutions', 'run_v15_legacy_multi_app', $2::jsonb)`,
+        [
+          orgA,
+          JSON.stringify({
+            category: 'approval_attention',
+            step_id: 'approve_hold',
+            resolved_at: legacyResolvedAt,
+            resolved_by: 'legacy_op',
+            note: 'Legacy v1 ack on shared approve_hold alias',
+          }),
+        ],
+      );
+    });
+
+    const legacyMultiApp = (await (await app.request('/v1/runs/run_v15_legacy_multi_app', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const legacyMultiAppSummary = legacyMultiApp.reconciliation_summary as Json;
+    assert.equal(legacyMultiAppSummary.resolved, false);
+    assert.equal(
+      legacyMultiAppSummary.unresolved_count,
+      2,
+      'legacy v1 ack on shared approve_hold must suppress NEITHER of 2 independent approvals',
+    );
+    assert.equal(legacyMultiAppSummary.resolved_count, 0);
+
+    // =========================================================================
+    // 2. P1-14-01 Residual B / P1-15-02 — Immutable issue identity on retries:
+    //    Issue A resolved + Issue B unresolved sharing node_id = approve_hold
+    // =========================================================================
+    const multiAppItems = legacyMultiAppSummary.unresolved_items as Json[];
+    const issueA = multiAppItems.find(i => i.ledger_action_id === 'act_legacy_1')!;
+    const issueB = multiAppItems.find(i => i.ledger_action_id === 'act_legacy_2')!;
+    assert.ok(issueA && issueB);
+
+    // Resolve Issue A explicitly by evidence_digest
+    const resolveARes = await app.request('/v1/runs/run_v15_legacy_multi_app/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'approval_attention',
+        stepId: 'approve_hold',
+        evidenceDigest: issueA.evidence_digest,
+        note: 'Resolved Issue A only',
+      }),
+    });
+    assert.equal(resolveARes.status, 200);
+    assert.equal(((await resolveARes.json()) as Json).already_resolved, false);
+
+    // Bare retry WITHOUT evidence_digest or issue_key MUST fail closed with HTTP 409 AMBIGUOUS_RECONCILIATION_ISSUE
+    // and MUST NOT resolve Issue B!
+    const bareRetryRes = await app.request('/v1/runs/run_v15_legacy_multi_app/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'approval_attention',
+        stepId: 'approve_hold',
+        note: 'Bare retry of Issue A must not hit Issue B',
+      }),
+    });
+    assert.equal(bareRetryRes.status, 409);
+    const bareRetryBody = (await bareRetryRes.json()) as Json;
+    assert.equal(bareRetryBody.error, 'AMBIGUOUS_RECONCILIATION_ISSUE');
+    assert.equal(bareRetryBody.code, 'AMBIGUOUS_RECONCILIATION_ISSUE');
+
+    // Verify Issue B is STILL unresolved!
+    const afterBareRetry = (await (await app.request('/v1/runs/run_v15_legacy_multi_app', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const afterBareRetrySummary = afterBareRetry.reconciliation_summary as Json;
+    assert.equal(afterBareRetrySummary.unresolved_count, 1);
+    assert.equal((afterBareRetrySummary.unresolved_items as Json[])[0]?.ledger_action_id, 'act_legacy_2');
+
+    // Retry WITH Issue A's evidence_digest -> HTTP 200 already_resolved: true, Issue B STILL unresolved!
+    const digestRetryRes = await app.request('/v1/runs/run_v15_legacy_multi_app/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'approval_attention',
+        stepId: 'approve_hold',
+        evidenceDigest: issueA.evidence_digest,
+      }),
+    });
+    assert.equal(digestRetryRes.status, 200);
+    const digestRetryBody = (await digestRetryRes.json()) as Json;
+    assert.equal(digestRetryBody.already_resolved, true);
+    assert.equal(digestRetryBody.issue_key, issueA.issue_key);
+
+    // Retry WITH Issue A's explicit issue_key alone -> HTTP 200 already_resolved: true, Issue B STILL unresolved!
+    const issueKeyRetryRes = await app.request('/v1/runs/run_v15_legacy_multi_app/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        issue_key: issueA.issue_key,
+      }),
+    });
+    assert.equal(issueKeyRetryRes.status, 200);
+    assert.equal(((await issueKeyRetryRes.json()) as Json).already_resolved, true);
+
+    const afterDigestRetries = (await (await app.request('/v1/runs/run_v15_legacy_multi_app', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal((afterDigestRetries.reconciliation_summary as Json).unresolved_count, 1);
+    assert.equal(
+      ((afterDigestRetries.reconciliation_summary as Json).unresolved_items as Json[])[0]?.ledger_action_id,
+      'act_legacy_2',
+    );
+
+    // =========================================================================
+    // 3. P2-14-01 / P2-15-04 — Active unresolved financial issues rank strictly
+    //    ahead of newer runs with RESOLVED financial history + active approval
+    // =========================================================================
+    // Clean up run_v15_legacy_cap on flow v15-pay-rank first by resolving tx_2 so v15-pay-rank only has our 3 ranking runs
+    const tx2Item = (legacyAfterTx2Summary.unresolved_items as Json[])[0]!;
+    const clearLegacyCapRes = await app.request('/v1/runs/run_v15_legacy_cap/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({ issue_key: tx2Item.issue_key }),
+    });
+    assert.equal(clearLegacyCapRes.status, 200);
+
+    await withOrgTx(pool, orgA, async client => {
+      // Newer Run A (T=12:30): payment capture RESOLVED + declined approval ACTIVE
+      await insertRunAt(client, 'run_v15_rank_A_resolved_pay', flowPayId, verPayId, 'succeeded', '2027-01-15T12:30:00.000000Z');
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, ledger_action_id, output_json, started_at, finished_at)
+         VALUES
+           ('step_rankA_cap', $1, 'run_v15_rank_A_resolved_pay', 'capture_payment', 1, 'succeeded', NULL, $2::jsonb, '2027-01-15T12:30:01Z'::timestamptz, '2027-01-15T12:30:02Z'::timestamptz),
+           ('step_rankA_app', $1, 'run_v15_rank_A_resolved_pay', 'approve_hold', 1, 'succeeded', 'act_rankA', $3::jsonb, '2027-01-15T12:30:03Z'::timestamptz, '2027-01-15T12:30:04Z'::timestamptz)`,
+        [
+          orgA,
+          JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_rankA', captured: false }),
+          JSON.stringify({ decision: 'rejected', actionId: 'act_rankA' }),
+        ],
+      );
+
+      // Middle Run C (T=12:20): pure non-financial declined approval ACTIVE
+      await insertRunAt(client, 'run_v15_rank_C_nonfin', flowPayId, verPayId, 'succeeded', '2027-01-15T12:20:00.000000Z');
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, ledger_action_id, output_json, started_at, finished_at)
+         VALUES ('step_rankC_app', $1, 'run_v15_rank_C_nonfin', 'approve_hold', 1, 'succeeded', 'act_rankC', $2::jsonb, '2027-01-15T12:20:01Z'::timestamptz, '2027-01-15T12:20:02Z'::timestamptz)`,
+        [orgA, JSON.stringify({ decision: 'rejected', actionId: 'act_rankC' })],
+      );
+
+      // Older Run B (T=12:10): payment capture ACTIVE UNRESOLVED!
+      await insertRunAt(client, 'run_v15_rank_B_active_pay', flowPayId, verPayId, 'succeeded', '2027-01-15T12:10:00.000000Z');
+      await client.query(
+        `INSERT INTO fl_run_steps (id, org_id, run_record_id, node_id, attempt, status, output_json, started_at, finished_at)
+         VALUES ('step_rankB_cap', $1, 'run_v15_rank_B_active_pay', 'capture_payment', 1, 'succeeded', $2::jsonb, '2027-01-15T12:10:01Z'::timestamptz, '2027-01-15T12:10:02Z'::timestamptz)`,
+        [orgA, JSON.stringify({ status: 'reconciliation_required', captureId: 'tx_rankB', captured: false })],
+      );
+    });
+
+    // Resolve ONLY the payment capture on Run A (leaving its declined approval active)
+    const runABefore = (await (await app.request('/v1/runs/run_v15_rank_A_resolved_pay', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    const runACaptureItem = ((runABefore.reconciliation_summary as Json).unresolved_items as Json[]).find(
+      item => item.category === 'capture_reconciliation',
+    )!;
+    assert.ok(runACaptureItem);
+    const resolveRunACap = await app.request('/v1/runs/run_v15_rank_A_resolved_pay/reconciliation/resolve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        category: 'capture_reconciliation',
+        stepId: 'capture_payment',
+        evidenceDigest: runACaptureItem.evidence_digest,
+        note: 'Capture verified, approval still pending review',
+      }),
+    });
+    assert.equal(resolveRunACap.status, 200);
+
+    // Full page under priority=financial MUST rank:
+    //   1. run_v15_rank_B_active_pay (oldest, ACTIVE unresolved payment capture -> rank 0)
+    //   2. run_v15_rank_A_resolved_pay (newest, RESOLVED payment + active approval -> rank 1, T=12:30)
+    //   3. run_v15_rank_C_nonfin (middle, active approval -> rank 1, T=12:20)
+    const rankedFull = (await (await app.request('/v1/runs/reconciliation?flow=v15-pay-rank&priority=financial&limit=10', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[]; has_more: boolean; next_cursor: string | null };
+    assert.deepEqual(
+      rankedFull.runs.map(r => r.id),
+      ['run_v15_rank_B_active_pay', 'run_v15_rank_A_resolved_pay', 'run_v15_rank_C_nonfin'],
+      'older Run B with ACTIVE unresolved payment capture must rank strictly ahead of newer Run A with resolved payment history',
+    );
+    assert.equal(rankedFull.has_more, false);
+    assert.equal(rankedFull.next_cursor, null);
+
+    // Paginate limit=1 across the exact same 3 runs -> preserves exact rank order with zero duplicates/drops
+    const pagedRankOrder: string[] = [];
+    let rankCursor: string | null = null;
+    for (let i = 0; i < 6; i += 1) {
+      const res = await app.request(
+        `/v1/runs/reconciliation?flow=v15-pay-rank&priority=financial&limit=1${
+          rankCursor ? `&cursor=${encodeURIComponent(rankCursor)}` : ''
+        }`,
+        { headers: { authorization: 'Bearer orgA' } },
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { runs: Json[]; has_more: boolean; scan_truncated: boolean; next_cursor: string | null };
+      assert.equal(body.scan_truncated, false);
+      pagedRankOrder.push(...body.runs.map(r => String(r.id)));
+      rankCursor = body.next_cursor;
+      if (!body.has_more) break;
+      assert.ok(rankCursor);
+    }
+    assert.deepEqual(pagedRankOrder, [
+      'run_v15_rank_B_active_pay',
+      'run_v15_rank_A_resolved_pay',
+      'run_v15_rank_C_nonfin',
+    ]);
+
+    // =========================================================================
+    // 4. Equal-microsecond timestamp cursor traversal -> zero duplicates / gaps
+    // =========================================================================
+    const sharedMicrosTs = '2027-01-15T14:00:00.123456Z';
+    const tieRunIds = ['run_tie_01', 'run_tie_02', 'run_tie_03', 'run_tie_04', 'run_tie_05'];
+    await withOrgTx(pool, orgA, async client => {
+      for (const id of tieRunIds) {
+        await insertRunAt(client, id, flowTieId, verTieId, 'failed', sharedMicrosTs, sharedMicrosTs);
+        await client.query(
+          `UPDATE fl_runs SET error_summary = 'TIE_FAILURE' WHERE id = $1`,
+          [id],
+        );
+      }
+    });
+
+    const tieCollected: string[] = [];
+    let tieCursor: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const res = await app.request(
+        `/v1/runs/reconciliation?flow=v15-tie-micros&priority=financial&limit=2${
+          tieCursor ? `&cursor=${encodeURIComponent(tieCursor)}` : ''
+        }`,
+        { headers: { authorization: 'Bearer orgA' } },
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { runs: Json[]; has_more: boolean; scan_truncated: boolean; next_cursor: string | null };
+      assert.equal(body.scan_truncated, false);
+      tieCollected.push(...body.runs.map(r => String(r.id)));
+      tieCursor = body.next_cursor;
+      if (!body.has_more) {
+        assert.equal(tieCursor, null);
+        break;
+      }
+      assert.ok(tieCursor);
+    }
+    assert.deepEqual(
+      tieCollected,
+      ['run_tie_05', 'run_tie_04', 'run_tie_03', 'run_tie_02', 'run_tie_01'],
+      'equal-microsecond timestamps must traverse deterministically by id DESC with zero duplicates or gaps',
+    );
+
+    // =========================================================================
+    // 5. Bounded incomplete scan test -> scan_truncated: true, has_more: true,
+    //    valid next_cursor, and continuation reaches older unresolved runs!
+    // =========================================================================
+    await withOrgTx(pool, orgA, async client => {
+      for (let i = 1; i <= 10; i += 1) {
+        const id = `run_trunc_${String(i).padStart(2, '0')}`;
+        const ts = `2027-01-15T15:00:${String(i).padStart(2, '0')}.000000Z`;
+        await insertRunAt(client, id, flowTruncId, verTruncId, 'failed', ts, ts);
+        await client.query(`UPDATE fl_runs SET error_summary = 'TRUNC_ERR' WHERE id = $1`, [id]);
+      }
+    });
+
+    // Resolve the newest 8 runs (03..10), leaving ONLY the oldest 2 runs (01, 02) unresolved
+    for (let i = 3; i <= 10; i += 1) {
+      const id = `run_trunc_${String(i).padStart(2, '0')}`;
+      const r = await app.request(`/v1/runs/${id}/reconciliation/resolve`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer orgA', 'content-type': 'application/json' },
+        body: JSON.stringify({ category: 'failed_run', stepId: '__run__' }),
+      });
+      assert.equal(r.status, 200);
+    }
+
+    // Bounded scan app: batchSize=3, maxBatches=2 -> scans 6 resolved runs and stops with scan_truncated=true!
+    const boundedApp = createApp({
+      ...baseAppDeps,
+      reconciliationScanBatchSize: 3,
+      reconciliationScanMaxBatches: 2,
+    });
+
+    const page1Res = await boundedApp.request('/v1/runs/reconciliation?flow=v15-bounded-scan&priority=financial&limit=5', {
+      headers: { authorization: 'Bearer orgA' },
+    });
+    assert.equal(page1Res.status, 200);
+    const page1 = (await page1Res.json()) as {
+      runs: Json[];
+      has_more: boolean;
+      scan_truncated: boolean;
+      next_cursor: string | null;
+    };
+    assert.equal(page1.runs.length, 0);
+    assert.equal(page1.scan_truncated, true, 'exhausted scan batch budget must report scan_truncated: true');
+    assert.equal(page1.has_more, true, 'truncated scan must report has_more: true');
+    assert.ok(
+      typeof page1.next_cursor === 'string' && page1.next_cursor.length > 0,
+      'truncated scan must emit a valid non-empty next_cursor',
+    );
+
+    // Resuming from next_cursor finishes the scan and returns the 2 remaining unresolved runs!
+    const page2Res = await boundedApp.request(
+      `/v1/runs/reconciliation?flow=v15-bounded-scan&priority=financial&limit=5&cursor=${encodeURIComponent(page1.next_cursor!)}`,
+      { headers: { authorization: 'Bearer orgA' } },
+    );
+    assert.equal(page2Res.status, 200);
+    const page2 = (await page2Res.json()) as {
+      runs: Json[];
+      has_more: boolean;
+      scan_truncated: boolean;
+      next_cursor: string | null;
+    };
+    assert.deepEqual(
+      page2.runs.map(r => r.id),
+      ['run_trunc_02', 'run_trunc_01'],
+    );
+    assert.equal(page2.scan_truncated, false);
+    assert.equal(page2.has_more, false);
+    assert.equal(page2.next_cursor, null);
   } finally {
     await close();
   }

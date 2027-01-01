@@ -368,6 +368,55 @@ function apiStep(row: ApiRecord): StudioRunStep {
     ...(str(row.error_summary) ? { error: String(row.error_summary) } : {}),
   };
 }
+export interface ReconciliationRunsEnvelope {
+  runs: ApiRecord[];
+  include_resolved?: boolean;
+  priority?: ReconciliationPriority;
+  has_more: boolean;
+  scan_truncated: boolean;
+  next_cursor: string | null;
+}
+
+function parseReconciliationRunsEnvelope(value: unknown): ReconciliationRunsEnvelope {
+  if (!object(value)) {
+    throw new FlowsApiError('Reconciliation discovery returned an unexpected response.', 502, null);
+  }
+  if (!Array.isArray(value.runs) || !value.runs.every(item => object(item))) {
+    throw new FlowsApiError('Reconciliation discovery response is missing a valid runs list.', 502, null);
+  }
+  if (typeof value.has_more !== 'boolean') {
+    throw new FlowsApiError('Reconciliation discovery response is missing pagination status.', 502, null);
+  }
+  if (typeof value.scan_truncated !== 'boolean') {
+    throw new FlowsApiError('Reconciliation discovery response is missing scan completion status.', 502, null);
+  }
+  if (value.next_cursor !== null && typeof value.next_cursor !== 'string') {
+    throw new FlowsApiError('Reconciliation discovery response has an invalid pagination cursor.', 502, null);
+  }
+  if (value.has_more && (typeof value.next_cursor !== 'string' || value.next_cursor.trim().length === 0)) {
+    throw new FlowsApiError(
+      'Reconciliation discovery indicated more results without a valid pagination cursor.',
+      502,
+      null,
+    );
+  }
+  if (
+    value.priority !== undefined &&
+    value.priority !== 'financial' &&
+    value.priority !== 'recent'
+  ) {
+    throw new FlowsApiError('Reconciliation discovery response has an invalid priority mode.', 502, null);
+  }
+  return {
+    runs: value.runs,
+    ...(typeof value.include_resolved === 'boolean' ? { include_resolved: value.include_resolved } : {}),
+    ...(value.priority ? { priority: value.priority } : {}),
+    has_more: value.has_more,
+    scan_truncated: value.scan_truncated,
+    next_cursor: value.next_cursor,
+  };
+}
+
 export interface FlowsApiClientOptions { baseUrl: string; token?: string | (() => string | Promise<string>); fetch?: Fetch }
 export class FlowsApiClient {
   private readonly baseUrl: string;
@@ -408,6 +457,9 @@ export class FlowsApiClient {
       }
       throw new FlowsApiError(errorMessage(response.status, readable ? result : null), response.status, result);
     }
+    if (!readable) {
+      throw new FlowsApiError('The server returned an unreadable response.', response.status, null);
+    }
     return result as T;
   }
   listFlows() { return this.request<{ flows: ApiRecord[] }>('/v1/flows'); }
@@ -438,7 +490,7 @@ export class FlowsApiClient {
   setPinData(slug: string, nodeId: string, payload: unknown | null) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'PUT', payload); }
   deletePinData(slug: string, nodeId: string) { return this.request<ApiRecord>(`/v1/flows/${safeSegment(slug, 'slug')}/pin-data/${safeSegment(nodeId, 'nodeId')}`, 'DELETE'); }
   listRuns(filters: { flow?: string; status?: string } = {}) { const query = new URLSearchParams(); if (filters.flow) query.set('flow', filters.flow); if (filters.status) query.set('status', filters.status); return this.request<{ runs: ApiRecord[] }>(`/v1/runs${query.toString().length > 0 ? `?${query}` : ''}`); }
-  listReconciliationRuns(
+  async listReconciliationRuns(
     filters: {
       flow?: string;
       limit?: number;
@@ -446,7 +498,7 @@ export class FlowsApiClient {
       cursor?: string;
       priority?: ReconciliationPriority;
     } = {},
-  ) {
+  ): Promise<ReconciliationRunsEnvelope> {
     const query = new URLSearchParams();
     if (filters.flow) query.set('flow', filters.flow);
     if (typeof filters.limit === 'number' && Number.isInteger(filters.limit) && filters.limit > 0) {
@@ -455,20 +507,14 @@ export class FlowsApiClient {
     if (filters.includeResolved === true) query.set('include_resolved', 'true');
     if (filters.priority) query.set('priority', filters.priority);
     if (filters.cursor) query.set('cursor', filters.cursor);
-    return this.request<{
-      runs: ApiRecord[];
-      include_resolved?: boolean;
-      priority?: ReconciliationPriority;
-      has_more?: boolean;
-      scan_truncated?: boolean;
-      next_cursor?: string | null;
-    }>(
+    const raw = await this.request<unknown>(
       `/v1/runs/reconciliation${query.toString().length > 0 ? `?${query}` : ''}`,
     );
+    return parseReconciliationRunsEnvelope(raw);
   }
   resolveRunReconciliation(
     id: string,
-    body: { note?: string; stepId?: string; category?: string; evidenceDigest?: string } = {},
+    body: { note?: string; stepId?: string; category?: string; evidenceDigest?: string; issueKey?: string } = {},
   ) {
     return this.request<ApiRecord>(
       `/v1/runs/${safeSegment(id, 'runId')}/reconciliation/resolve`,
@@ -478,6 +524,7 @@ export class FlowsApiClient {
         ...(body.stepId ? { stepId: body.stepId } : {}),
         ...(body.category ? { category: body.category } : {}),
         ...(body.evidenceDigest ? { evidenceDigest: body.evidenceDigest } : {}),
+        ...(body.issueKey ? { issueKey: body.issueKey } : {}),
       },
     );
   }
@@ -928,11 +975,11 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async listReconciliationRunsPage(filters = {}): Promise<StudioReconciliationPage> {
       const res = await client.listReconciliationRuns(filters);
       return {
-        runs: Array.isArray(res.runs) ? res.runs.map(apiRun) : [],
-        hasMore: res.has_more === true,
-        scanTruncated: res.scan_truncated === true,
+        runs: res.runs.map(apiRun),
+        hasMore: res.has_more,
+        scanTruncated: res.scan_truncated,
         nextCursor: nullableStr(res.next_cursor),
-        priority: res.priority === 'recent' ? 'recent' : 'financial',
+        priority: res.priority ?? 'financial',
       };
     },
     async listReconciliationRuns(filters = {}) {
