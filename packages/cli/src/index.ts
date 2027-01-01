@@ -5,7 +5,7 @@ import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, canonicalizeJson, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
@@ -1280,8 +1280,25 @@ async function runCliDryRun(
     executionKind: step.executionKind ?? provenance.steps[index]?.provenance ?? 'simulated',
   }));
 
+  const isCanonicalEqual = (a: unknown, b: unknown): boolean => {
+    try {
+      return canonicalizeJson(a) === canonicalizeJson(b);
+    } catch {
+      try {
+        return JSON.stringify(a) === JSON.stringify(b);
+      } catch {
+        return Object.is(a, b);
+      }
+    }
+  };
+  const hasCustomTriggerInput =
+    triggerPayload !== undefined &&
+    (triggerId === undefined ||
+      !rawPinData ||
+      !Object.hasOwn(rawPinData, triggerId) ||
+      !isCanonicalEqual(triggerPayload, rawPinData[triggerId]));
   const pinWarnings: string[] = [];
-  if (triggerPayload !== undefined && !options.ignorePins && nonTriggerPinIds.length > 0) {
+  if (hasCustomTriggerInput && !options.ignorePins && nonTriggerPinIds.length > 0) {
     const nonTriggerPinSet = new Set(nonTriggerPinIds);
     const shadowedSteps: string[] = [];
     const seenShadowed = new Set<string>();
@@ -1294,10 +1311,6 @@ async function runCliDryRun(
     if (shadowedSteps.length > 0) {
       pinWarnings.push(
         `Static pinData shadowed custom trigger input on step(s): ${shadowedSteps.join(', ')}. Re-run with --ignore-pins to bypass static step pins.`,
-      );
-    } else {
-      pinWarnings.push(
-        `Flow defines static non-trigger pinData on step(s): ${nonTriggerPinIds.join(', ')} alongside custom trigger input. Re-run with --ignore-pins to bypass static step pins.`,
       );
     }
   }

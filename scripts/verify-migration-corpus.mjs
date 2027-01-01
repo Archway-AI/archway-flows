@@ -17,6 +17,7 @@
  *                        to <path> for consumption by scripts/generate-compatibility-matrix.mjs.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,25 +33,7 @@ const CLI_DIST = path.join(ROOT, 'packages', 'cli', 'dist', 'index.js');
 
 export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
-export function resolveCommitSha({ explicitCommit, env = process.env, root = ROOT } = {}) {
-  if (explicitCommit !== undefined && explicitCommit !== null) {
-    const normalized = String(explicitCommit).trim().toLowerCase();
-    if (!COMMIT_SHA_RE.test(normalized)) {
-      throw new Error(
-        `Invalid --commit SHA "${explicitCommit}": expected a 40-character hexadecimal git commit SHA.`,
-      );
-    }
-    return normalized;
-  }
-  if (typeof env?.GITHUB_SHA === 'string' && env.GITHUB_SHA.trim().length > 0) {
-    const normalized = env.GITHUB_SHA.trim().toLowerCase();
-    if (!COMMIT_SHA_RE.test(normalized)) {
-      throw new Error(
-        `Invalid GITHUB_SHA "${env.GITHUB_SHA}": expected a 40-character hexadecimal git commit SHA.`,
-      );
-    }
-    return normalized;
-  }
+export function resolveGitHeadSha(root = ROOT) {
   try {
     const gitSha = execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: root,
@@ -63,9 +46,68 @@ export function resolveCommitSha({ explicitCommit, env = process.env, root = ROO
       return gitSha;
     }
   } catch {
-    // Handled below via fail-closed check when a release report is requested.
+    // Not inside a git checkout.
   }
   return null;
+}
+
+export function resolveCommitBinding({
+  explicitCommit,
+  allowCommitOverride = false,
+  env = process.env,
+  root = ROOT,
+} = {}) {
+  const gitHeadSha = resolveGitHeadSha(root);
+  let normalizedEnvSha = null;
+  if (typeof env?.GITHUB_SHA === 'string' && env.GITHUB_SHA.trim().length > 0) {
+    normalizedEnvSha = env.GITHUB_SHA.trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(normalizedEnvSha)) {
+      throw new Error(
+        `Invalid GITHUB_SHA "${env.GITHUB_SHA}": expected a 40-character hexadecimal git commit SHA.`,
+      );
+    }
+  }
+
+  if (explicitCommit !== undefined && explicitCommit !== null) {
+    const normalized = String(explicitCommit).trim().toLowerCase();
+    if (!COMMIT_SHA_RE.test(normalized)) {
+      throw new Error(
+        `Invalid --commit SHA "${explicitCommit}": expected a 40-character hexadecimal git commit SHA.`,
+      );
+    }
+    if (gitHeadSha !== null && normalized !== gitHeadSha) {
+      if (!allowCommitOverride) {
+        throw new Error(
+          `Explicit --commit SHA "${normalized}" does not match Git HEAD "${gitHeadSha}". Pass --allow-commit-override to override revision binding explicitly.`,
+        );
+      }
+      return { commitSha: normalized, commitSource: 'explicit_override', gitHeadSha };
+    }
+    return {
+      commitSha: normalized,
+      commitSource: gitHeadSha !== null ? 'git_head' : 'explicit_override',
+      gitHeadSha,
+    };
+  }
+
+  if (gitHeadSha !== null) {
+    return { commitSha: gitHeadSha, commitSource: 'git_head', gitHeadSha };
+  }
+
+  if (normalizedEnvSha !== null) {
+    return { commitSha: normalizedEnvSha, commitSource: 'explicit_override', gitHeadSha: null };
+  }
+
+  return { commitSha: null, commitSource: null, gitHeadSha: null };
+}
+
+export function resolveCommitSha({
+  explicitCommit,
+  allowCommitOverride = false,
+  env = process.env,
+  root = ROOT,
+} = {}) {
+  return resolveCommitBinding({ explicitCommit, allowCommitOverride, env, root }).commitSha;
 }
 
 function buildPinnedDescriptors(exportTop25ConnectTools) {
@@ -111,12 +153,19 @@ function collectNodeList(definition) {
 export async function verifyMigrationCorpus({
   requireWasm = process.env.FLOWS_REQUIRE_WASM === '1',
   commitSha: explicitCommit,
+  allowCommitOverride = false,
   requireCommitSha = false,
   env = process.env,
   root = ROOT,
 } = {}) {
-  const resolvedCommitSha = resolveCommitSha({ explicitCommit, env, root });
-  if (requireCommitSha && (!resolvedCommitSha || !COMMIT_SHA_RE.test(resolvedCommitSha))) {
+  const effectiveRequireWasm = Boolean(requireWasm || requireCommitSha);
+  const { commitSha: resolvedCommitSha, commitSource } = resolveCommitBinding({
+    explicitCommit,
+    allowCommitOverride,
+    env,
+    root,
+  });
+  if (requireCommitSha && (!resolvedCommitSha || !COMMIT_SHA_RE.test(resolvedCommitSha) || !commitSource)) {
     throw new Error(
       'Cannot emit measured corpus report: unable to resolve a valid 40-character hex commitSha. Pass --commit <sha>, set GITHUB_SHA, or run inside a git checkout.',
     );
@@ -155,14 +204,16 @@ export async function verifyMigrationCorpus({
     await loaded.initKernel();
     wasmMod = loaded;
   } catch (error) {
-    if (requireWasm) {
+    if (effectiveRequireWasm) {
       throw new Error(
-        `FLOWS_REQUIRE_WASM=1 but Rust WASM kernel failed to load: ${error instanceof Error ? error.message : String(error)}`,
+        `FLOWS_REQUIRE_WASM=1 (or --json-out) requires the Rust WASM kernel, but it failed to load: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
 
-  const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+  const manifestRawBytes = readFileSync(MANIFEST_PATH);
+  const manifestSha256 = createHash('sha256').update(manifestRawBytes).digest('hex');
+  const manifest = JSON.parse(manifestRawBytes.toString('utf8'));
   if (!manifest || manifest.schema !== 'archway.flows.migration-corpus.v1' || !Array.isArray(manifest.fixtures)) {
     throw new Error('Invalid migration corpus manifest schema.');
   }
@@ -181,6 +232,14 @@ export async function verifyMigrationCorpus({
           source: fixture.source,
           file: fixture.file,
           expectDryRunStrict: Boolean(fixture.expectDryRunStrict),
+          migrationStatus: 'missing',
+          blockers: 0,
+          postWaitRefresh: false,
+          wasmValidated: false,
+          secrets: 0,
+          secretsClean: false,
+          strictDryRunExecuted: false,
+          strictDryRunPassed: false,
           dryRunOutcome: 'failed',
           dryRun: 'FAIL',
           passed: false,
@@ -296,7 +355,10 @@ export async function verifyMigrationCorpus({
 
       let dryRunStatus = 'skipped (blocker fixture)';
       let dryRunOutcome = 'expected_activation_blocker';
+      let strictDryRunExecuted = false;
+      let strictDryRunPassed = false;
       if (fixture.expectDryRunStrict) {
+        strictDryRunExecuted = true;
         const flowFile = path.join(tmpRoot, `${fixture.id}.flow.json`);
         const cliArgs = [CLI_DIST, 'test', flowFile, '--dry-run', '--strict'];
         let dryRunDef = def;
@@ -339,6 +401,7 @@ export async function verifyMigrationCorpus({
             dryRunStatus = 'FAIL';
             dryRunOutcome = 'failed';
           } else {
+            strictDryRunPassed = true;
             dryRunStatus = 'PASS (0 writes)';
             dryRunOutcome = 'passed_zero_writes';
           }
@@ -352,6 +415,7 @@ export async function verifyMigrationCorpus({
       }
 
       const passed = errors.length === 0;
+      const totalSecretFindings = rawSecrets.length + defSecrets.length;
       results.push({
         id: fixture.id,
         source: fixture.source,
@@ -360,8 +424,11 @@ export async function verifyMigrationCorpus({
         migrationStatus: report.migrationStatus ?? 'unknown',
         blockers: blockers.length,
         postWaitRefresh: hasPostWaitRefresh,
-        wasmValidated: wasmValid,
-        secrets: defSecrets.length,
+        wasmValidated: wasmValid === true,
+        secrets: totalSecretFindings,
+        secretsClean: totalSecretFindings === 0,
+        strictDryRunExecuted,
+        strictDryRunPassed,
         dryRun: dryRunStatus,
         dryRunOutcome: passed ? dryRunOutcome : 'failed',
         passed,
@@ -386,6 +453,9 @@ export async function verifyMigrationCorpus({
     schema: 'archway.flows.migration-corpus-report.v1',
     generatedAt: new Date().toISOString(),
     commitSha: resolvedCommitSha,
+    commitSource,
+    manifestSha256,
+    wasmRequired: effectiveRequireWasm,
     wasmVerified: wasmMod !== null,
     totalFixtures: results.length,
     total: results.length,
@@ -403,6 +473,7 @@ function parseCliArgs(argv) {
   let jsonOutput = false;
   let jsonOutPath = null;
   let commitSha;
+  let allowCommitOverride = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') {
@@ -417,18 +488,21 @@ function parseCliArgs(argv) {
       if (!commitSha) {
         throw new Error('--commit requires a 40-character hexadecimal git commit SHA');
       }
+    } else if (arg === '--allow-commit-override') {
+      allowCommitOverride = true;
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
-  return { jsonOutput, jsonOutPath, commitSha };
+  return { jsonOutput, jsonOutPath, commitSha, allowCommitOverride };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { jsonOutput, jsonOutPath, commitSha } = parseCliArgs(process.argv.slice(2));
+  const { jsonOutput, jsonOutPath, commitSha, allowCommitOverride } = parseCliArgs(process.argv.slice(2));
   const report = await verifyMigrationCorpus({
     commitSha,
+    allowCommitOverride,
     requireCommitSha: Boolean(jsonOutPath),
   });
   if (jsonOutPath) {

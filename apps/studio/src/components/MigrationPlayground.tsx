@@ -111,6 +111,7 @@ export function MigrationPlayground({
   const [format, setFormat] = useState<PlaygroundFormat>('auto');
   const [source, setSource] = useState<string>(defaultSample.source);
   const [stagedFile, setStagedFile] = useState<{
+    readonly fileId: number;
     readonly filename: string;
     readonly byteLength: number;
     readonly isBinary: boolean;
@@ -132,6 +133,8 @@ export function MigrationPlayground({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const requestSeqRef = useRef(0);
+  const fileIdSeqRef = useRef(0);
+  const activeFileIdRef = useRef<number | null>(null);
   const formatSelectId = useId();
   const sourceTextareaId = useId();
   const triggerTextareaId = useId();
@@ -157,12 +160,18 @@ export function MigrationPlayground({
     const nextTrigger = overrides?.triggerInputJson ?? triggerInputJson;
     const nextIgnorePins = overrides?.ignorePins ?? ignorePins;
 
-    const isSubmittingStagedFile = overrides?.source === undefined && stagedFile !== null;
+    const submittedFile =
+      overrides?.source === undefined && stagedFile !== null ? stagedFile : null;
+    const submittedFileId = submittedFile?.fileId ?? null;
     const seq = ++requestSeqRef.current;
     setLoading(true);
-    if (isSubmittingStagedFile) {
-      setStagedFile(prev => (prev ? { ...prev, submissionState: 'submitting' } : null));
-      setUploadNotice(`Submitting ${stagedFile.filename} to /api/playground/evaluate...`);
+    if (submittedFile !== null && submittedFileId !== null) {
+      setStagedFile(prev =>
+        prev && prev.fileId === submittedFileId
+          ? { ...prev, submissionState: 'submitting' }
+          : prev,
+      );
+      setUploadNotice(`Submitting ${submittedFile.filename} to /api/playground/evaluate...`);
     }
     try {
       const payload: Record<string, unknown> = {
@@ -190,22 +199,32 @@ export function MigrationPlayground({
         };
       }
       if (seq !== requestSeqRef.current) return;
+      if (submittedFileId !== null && activeFileIdRef.current !== submittedFileId) return;
       setResult(data);
-      if (isSubmittingStagedFile) {
+      if (submittedFile !== null && submittedFileId !== null) {
         const nextSubmissionState = data.ok ? 'submitted' : 'error';
-        setStagedFile(prev => (prev ? { ...prev, submissionState: nextSubmissionState } : null));
+        setStagedFile(prev =>
+          prev && prev.fileId === submittedFileId
+            ? { ...prev, submissionState: nextSubmissionState }
+            : prev,
+        );
         setUploadNotice(
           data.ok
-            ? `Submitted ${stagedFile.filename} (${formatKiB(stagedFile.byteLength)} decoded) to /api/playground/evaluate (stateless, no database storage).`
-            : `Submission of ${stagedFile.filename} to /api/playground/evaluate returned an error (stateless, no database storage).`,
+            ? `Submitted ${submittedFile.filename} (${formatKiB(submittedFile.byteLength)} decoded) to /api/playground/evaluate (stateless, no database storage).`
+            : `Submission of ${submittedFile.filename} to /api/playground/evaluate returned an error (stateless, no database storage).`,
         );
       }
     } catch {
       if (seq !== requestSeqRef.current) return;
-      if (isSubmittingStagedFile) {
-        setStagedFile(prev => (prev ? { ...prev, submissionState: 'error' } : null));
+      if (submittedFileId !== null && activeFileIdRef.current !== submittedFileId) return;
+      if (submittedFile !== null && submittedFileId !== null) {
+        setStagedFile(prev =>
+          prev && prev.fileId === submittedFileId
+            ? { ...prev, submissionState: 'error' }
+            : prev,
+        );
         setUploadNotice(
-          `Submission of ${stagedFile.filename} to /api/playground/evaluate failed. Retry in a moment.`,
+          `Submission of ${submittedFile.filename} to /api/playground/evaluate failed. Retry in a moment.`,
         );
       }
       setResult({
@@ -224,6 +243,8 @@ export function MigrationPlayground({
   }
 
   function handleSelectSample(sample: PlaygroundSample): void {
+    requestSeqRef.current += 1;
+    activeFileIdRef.current = null;
     setSelectedSampleId(sample.id);
     setFormat('auto');
     setSource(sample.source);
@@ -241,8 +262,13 @@ export function MigrationPlayground({
   }
 
   async function ingestFile(file: File): Promise<void> {
+    const ingestSeq = ++requestSeqRef.current;
+    setLoading(false);
+
     if (file.size > MAX_PLAYGROUND_DECODED_SOURCE_BYTES) {
+      activeFileIdRef.current = null;
       setStagedFile(null);
+      setBinaryUpload(null);
       setUploadNotice(
         `${file.name} is ${formatKiB(file.size)}, which exceeds the 512 KiB decoded source limit.`,
       );
@@ -258,7 +284,10 @@ export function MigrationPlayground({
     }
 
     const buffer = await file.arrayBuffer();
+    if (ingestSeq !== requestSeqRef.current) return;
     const bytes = new Uint8Array(buffer);
+    const fileId = ++fileIdSeqRef.current;
+    activeFileIdRef.current = fileId;
     setSelectedSampleId(null);
 
     // Stage locally without auto-submitting; submission happens only on explicit Import & Simulate click.
@@ -266,7 +295,13 @@ export function MigrationPlayground({
       const decodedText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       setBinaryUpload(null);
       setSource(decodedText);
-      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: false, submissionState: 'staged' });
+      setStagedFile({
+        fileId,
+        filename: file.name,
+        byteLength: bytes.byteLength,
+        isBinary: false,
+        submissionState: 'staged',
+      });
       setUploadNotice(
         `Staged ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Review the server-side notice and click Import & Simulate to evaluate.`,
       );
@@ -275,7 +310,13 @@ export function MigrationPlayground({
       setFormat('shopify_flow');
       setBinaryUpload({ filename: file.name, base64, byteLength: bytes.byteLength });
       setSource(`[Staged binary .flow file: ${file.name}, ${formatKiB(bytes.byteLength)} decoded]`);
-      setStagedFile({ filename: file.name, byteLength: bytes.byteLength, isBinary: true, submissionState: 'staged' });
+      setStagedFile({
+        fileId,
+        filename: file.name,
+        byteLength: bytes.byteLength,
+        isBinary: true,
+        submissionState: 'staged',
+      });
       setUploadNotice(
         `Staged binary Shopify .flow export ${file.name} (${formatKiB(bytes.byteLength)} decoded) locally. Click Import & Simulate to evaluate.`,
       );
@@ -521,6 +562,9 @@ export function MigrationPlayground({
               spellCheck={false}
               value={source}
               onChange={event => {
+                requestSeqRef.current += 1;
+                activeFileIdRef.current = null;
+                setLoading(false);
                 setSelectedSampleId(null);
                 setStagedFile(null);
                 setBinaryUpload(null);
