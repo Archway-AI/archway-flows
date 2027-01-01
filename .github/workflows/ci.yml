@@ -166,6 +166,9 @@ jobs:
           FLOWS_REQUIRE_WASM: "1"
           FLOWS_TEST_BOOTSTRAP: "1"
         run: pnpm -r --workspace-concurrency=1 test
+      - name: Run commerce-mcp typecheck and tests (when present)
+        run: |
+          if [ -d packages/commerce-mcp ]; then pnpm --filter @archwayai/flows-commerce-mcp run typecheck && pnpm --filter @archwayai/flows-commerce-mcp test; fi
       - name: Run all 15 CLI starter dry-runs and Phase 2 soak script
         run: |
           for flow in \

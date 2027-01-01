@@ -29,6 +29,7 @@ use flows_worker::{
 use ledger::Ledger;
 use serde_json::{Value, json};
 use temporalio_client::{Connection, ConnectionOptions, Url};
+use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use tokio::{
     net::TcpListener,
@@ -214,6 +215,29 @@ async fn wait_for_pending_action(records: &Records, node_id: &str) -> Result<Str
                 }
             }) {
                 return Result::Ok(action_id);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+async fn wait_for_approval_timer_started(
+    client: &temporalio_client::Client,
+    workflow_id: &str,
+) -> Result<()> {
+    let handle = client.get_workflow_handle::<FlowRun>(workflow_id.to_owned());
+    timeout(DEADLINE, async {
+        loop {
+            if let Ok(events) = handle.fetch_history(Default::default()).into_events().await
+                && events.iter().any(|e| {
+                    matches!(
+                        e.attributes,
+                        Some(Attributes::TimerStartedEventAttributes(_))
+                    )
+                })
+            {
+                return Result::Ok(());
             }
             sleep(Duration::from_millis(50)).await;
         }
@@ -498,6 +522,198 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
 
     ledger_worker.shutdown().await?;
     ledger_srv.abort();
+    cp_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_approval_worker_restart_durability_e2e() -> Result<()> {
+    let (_temporal, temporal_address) = Temporal::start().await?;
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
+    let task_queue = format!("standalone-approval-restart-e2e-{run_tag}");
+    let connect = Connect::start(ORG).await;
+    let pins = connect.pins().await;
+    let write_hash = pins[WRITE].clone();
+    let definition = governed_flow(&write_hash);
+    let report = flows_kernel::validate_flow_value(&definition);
+    assert!(report.valid, "definition invalid: {:?}", report.errors);
+
+    let (control_plane_url, records, cp_handle) = start_control_plane().await?;
+    let http = reqwest::Client::new();
+
+    // 1. Start Worker #1 in standalone mode (ledger = None, standalone_approval_secret = Some(...)).
+    let resolver_1 = ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+        url: connect.url.clone(),
+        bearer: connect::BEARER.into(),
+    })
+    .with_loopback_endpoints(true);
+    let worker1 = start_worker_and_bridge(WorkerConfig {
+        services: WorkerServices {
+            standalone_approval_secret: Some(derive_standalone_approval_secret(INTERNAL)),
+            ..WorkerServices::default()
+        },
+        temporal_address: temporal_address.clone(),
+        namespace: "default".into(),
+        task_queue: task_queue.clone(),
+        bind: "127.0.0.1:0".parse()?,
+        bridge_secret: BRIDGE.into(),
+        control_plane_url: control_plane_url.clone(),
+        internal_secret: INTERNAL.into(),
+        connect_url: connect.url.clone(),
+        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(resolver_1),
+        ledger_url: String::new(),
+        ledger_token: String::new(),
+        poll_interval_sec: Some(1),
+        activity_timeout_sec: Some(30),
+    })
+    .await?;
+
+    // 2. Start approval -> governed connect_tool workflow and wait until it pauses in waiting_approval.
+    let restart_wf = format!("wf-standalone-restart-{run_tag}");
+    post_bridge(
+        &http,
+        worker1.addr,
+        "/workflows/start",
+        &json!({
+            "workflowId": restart_wf,
+            "orgId": ORG,
+            "flowSlug": "standalone-approval-flow",
+            "flowVersionId": "v1",
+            "runRecordId": "run-restart-1",
+            "definition": definition,
+            "event": { "event_id": "evt_restart_1" }
+        }),
+    )
+    .await?;
+    let action_id = wait_for_pending_action(&records, "approve").await?;
+    assert!(
+        action_id.starts_with("local_act_"),
+        "expected local_act_ action id, got {action_id}"
+    );
+    wait_for_approval_timer_started(&worker1.client, &restart_wf).await?;
+    assert_eq!(
+        connect.count(WRITE),
+        0,
+        "governed Connect tool must not execute before approval"
+    );
+
+    // 3. Shut down Worker #1 completely to simulate a full worker restart mid-approval.
+    worker1.shutdown().await?;
+    assert_eq!(
+        connect.count(WRITE),
+        0,
+        "governed Connect tool must not execute during worker shutdown"
+    );
+
+    // 4. Start brand-new Worker #2 on the same task queue with the same standalone_approval_secret
+    // and zero shared in-memory state.
+    let resolver_2 = ConnectEndpointResolver::single_tenant_dev(ConnectEndpoint {
+        url: connect.url.clone(),
+        bearer: connect::BEARER.into(),
+    })
+    .with_loopback_endpoints(true);
+    let worker2 = start_worker_and_bridge(WorkerConfig {
+        services: WorkerServices {
+            standalone_approval_secret: Some(derive_standalone_approval_secret(INTERNAL)),
+            ..WorkerServices::default()
+        },
+        temporal_address,
+        namespace: "default".into(),
+        task_queue,
+        bind: "127.0.0.1:0".parse()?,
+        bridge_secret: BRIDGE.into(),
+        control_plane_url,
+        internal_secret: INTERNAL.into(),
+        connect_url: connect.url.clone(),
+        connect_token: connect::BEARER.into(),
+        connect_resolver: Some(resolver_2),
+        ledger_url: String::new(),
+        ledger_token: String::new(),
+        poll_interval_sec: Some(1),
+        activity_timeout_sec: Some(30),
+    })
+    .await?;
+
+    // 5. Send the Approved decision signal (warrant: null) to Worker #2's bridge.
+    post_bridge(
+        &http,
+        worker2.addr,
+        &format!("/workflows/{restart_wf}/signal/decision"),
+        &json!({
+            "orgId": ORG,
+            "actionId": action_id,
+            "decision": "approved",
+            "warrant": null
+        }),
+    )
+    .await?;
+
+    // 6. Assert Worker #2 replays without NDE, issues & verifies the stateless HMAC standalone
+    // warrant, executes the governed Connect tool exactly once, and completes cleanly.
+    let handle = worker2
+        .client
+        .get_workflow_handle::<FlowRun>(restart_wf.clone());
+    let result = timeout(DEADLINE, handle.get_result(Default::default())).await??;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(
+        connect.count(WRITE),
+        1,
+        "governed Connect tool must execute exactly once across worker restart"
+    );
+    assert!(
+        records.lock().unwrap().iter().any(|rec| {
+            rec.get("status").and_then(Value::as_str) == Some("succeeded")
+                && rec
+                    .get("nodeId")
+                    .or_else(|| rec.get("node_id"))
+                    .and_then(Value::as_str)
+                    == Some("add_note")
+        }),
+        "expected succeeded control-plane record for governed step add_note"
+    );
+
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<FlowRun>()?
+            .build(),
+    )?;
+    let replay = replayer
+        .replay_workflows([handle.fetch_history(Default::default())])
+        .await?
+        .pop()
+        .expect("single replay result");
+    assert_eq!(
+        replay.replay_failure, None,
+        "post-restart standalone approval history failed deterministic replay"
+    );
+    assert!(
+        !replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::WorkflowTaskFailedEventAttributes(_))
+        )),
+        "Worker #2 must replay workflow history without any WorkflowTaskFailed / NDE events"
+    );
+    assert!(
+        replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::TimerStartedEventAttributes(_))
+        )) && replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::WorkflowExecutionSignaledEventAttributes(_))
+        )) && replay.history.events().iter().any(|e| matches!(
+            e.attributes,
+            Some(Attributes::TimerCanceledEventAttributes(_))
+        )),
+        "expected approval timer start, decision signal, and timer cancel in replayed history"
+    );
+    let history_debug = format!("{:?}", replay.history.events());
+    assert!(
+        !history_debug.contains("war_v1."),
+        "raw warrant token leaked into Temporal history"
+    );
+
+    worker2.shutdown().await?;
     cp_handle.abort();
     Ok(())
 }
