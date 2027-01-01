@@ -149,7 +149,7 @@ describe('Provider webhook Studio integration', () => {
   });
 
   it('validates every declared provider in the catalog, aligns sampleEventType, and rejects invalid triggers', () => {
-    expect(WEBHOOK_PROVIDERS.length).toBe(15);
+    expect(WEBHOOK_PROVIDERS.length).toBe(17);
     for (const provider of WEBHOOK_PROVIDERS) {
       expect(getWebhookProvider(provider.id)?.id).toBe(provider.id);
       const envelope = buildWebhookProviderSampleEnvelope(provider);

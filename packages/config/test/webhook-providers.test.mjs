@@ -23,9 +23,9 @@ function webhookFlow(triggerExtra = {}, triggerType = 'webhook') {
   };
 }
 
-test('webhook provider catalog exposes all 15 providers with complete metadata', () => {
-  assert.equal(WEBHOOK_PROVIDER_IDS.length, 15);
-  assert.equal(WEBHOOK_PROVIDERS.length, 15);
+test('webhook provider catalog exposes all 17 providers with complete metadata', () => {
+  assert.equal(WEBHOOK_PROVIDER_IDS.length, 17);
+  assert.equal(WEBHOOK_PROVIDERS.length, 17);
   const seen = new Set();
   for (const id of WEBHOOK_PROVIDER_IDS) {
     assert.equal(isWebhookProviderId(id), true);
@@ -44,6 +44,13 @@ test('webhook provider catalog exposes all 15 providers with complete metadata',
   }
   const hubspot = getWebhookProvider('hubspot');
   assert.ok(Array.isArray(hubspot?.samplePayload.items));
+  const loopReturns = getWebhookProvider('loop_returns');
+  assert.equal(loopReturns?.signatureHeader, 'X-Loop-Signature');
+  assert.equal(loopReturns?.requiresSecretRef, true);
+  const recharge = getWebhookProvider('recharge');
+  assert.equal(recharge?.signatureHeader, 'X-Recharge-Hmac-Sha256');
+  assert.equal(recharge?.eventTypeHeader, 'X-Recharge-Topic');
+  assert.equal(recharge?.requiresSecretRef, true);
   assert.equal(isWebhookProviderId('unknown_vendor'), false);
   assert.equal(getWebhookProvider('unknown_vendor'), undefined);
 });

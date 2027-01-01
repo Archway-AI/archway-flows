@@ -7,16 +7,6 @@ const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const FORBIDDEN_FORM_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-const NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS = ['loop_returns', 'recharge'] as const;
-const NATIVE_EXTENDED_WEBHOOK_PROVIDER_SET: ReadonlySet<string> = new Set(NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS);
-
-export type NativeWebhookProviderId =
-  | WebhookProviderId
-  | (typeof NATIVE_EXTENDED_WEBHOOK_PROVIDER_IDS)[number];
-
-function isSupportedWebhookProviderId(value: unknown): value is NativeWebhookProviderId {
-  return isWebhookProviderId(value) || (typeof value === 'string' && NATIVE_EXTENDED_WEBHOOK_PROVIDER_SET.has(value));
-}
 
 function isJsonWhitespace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13;
@@ -122,7 +112,7 @@ export function parseJsonPreservingUnsafeIds(rawText: string): unknown {
 }
 
 export interface ProviderWebhookInput {
-  readonly provider: NativeWebhookProviderId;
+  readonly provider: WebhookProviderId;
   readonly rawBody: Buffer;
   readonly headers: Headers;
   readonly secret: string | null;
@@ -144,7 +134,7 @@ export type ProviderWebhookVerification =
   | {
       readonly ok: true;
       readonly kind: 'event';
-      readonly provider: NativeWebhookProviderId;
+      readonly provider: WebhookProviderId;
       readonly eventType: string;
       readonly eventTypes?: readonly string[];
       readonly deliveryId: string | null;
@@ -283,13 +273,13 @@ function normalizeHubspotUri(uri: string): string {
 
 export function resolveTriggerWebhookProvider(definition: Record<string, unknown>): {
   readonly explicit: boolean;
-  readonly provider: NativeWebhookProviderId;
+  readonly provider: WebhookProviderId;
   readonly eventTypes: readonly string[] | null;
 } {
   const trigger = isPlainObject(definition.trigger) ? definition.trigger : null;
   const rawProvider = trigger?.provider;
   const explicit = rawProvider !== undefined;
-  const provider: NativeWebhookProviderId = isSupportedWebhookProviderId(rawProvider) ? rawProvider : 'archway';
+  const provider: WebhookProviderId = isWebhookProviderId(rawProvider) ? rawProvider : 'archway';
   const eventTypes =
     Array.isArray(trigger?.eventTypes) && trigger.eventTypes.every(v => typeof v === 'string')
       ? (trigger.eventTypes as string[])
