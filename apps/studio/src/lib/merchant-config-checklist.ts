@@ -159,6 +159,7 @@ const SKIPPED_NODE_KEYS: ReadonlySet<string> = new Set([
 
 const URL_KEY_RE = /(?:^|[_-])(?:url|uri|endpoint|webhook|href)(?:$|[_-])|Url$|Uri$/i;
 const CHANNEL_KEY_RE = /(?:^|[_-])channel(?:$|[_-]|id$|name$)|Channel(?:Id|Name)?$/i;
+const SAMPLE_OPS_SLACK_CHANNEL_RE = /^#ops-[a-z0-9][a-z0-9_-]*$/i;
 const EMAIL_CANDIDATE_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
 const READ_ONLY_TOOL_VERB_RE =
@@ -275,12 +276,16 @@ function isPlaceholderEmailDomain(domain: string): boolean {
   return false;
 }
 
+function isSampleSlackChannelName(normalizedWithHash: string): boolean {
+  return SAMPLE_SLACK_CHANNELS.has(normalizedWithHash) || SAMPLE_OPS_SLACK_CHANNEL_RE.test(normalizedWithHash);
+}
+
 function detectSampleSlackChannel(raw: string, leafKey: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
-  if (SAMPLE_SLACK_CHANNELS.has(lower)) return trimmed;
-  if (CHANNEL_KEY_RE.test(leafKey) && !lower.startsWith('#') && SAMPLE_SLACK_CHANNELS.has(`#${lower}`)) {
+  if (isSampleSlackChannelName(lower)) return trimmed;
+  if (CHANNEL_KEY_RE.test(leafKey) && !lower.startsWith('#') && isSampleSlackChannelName(`#${lower}`)) {
     return trimmed;
   }
   return null;
@@ -415,9 +420,9 @@ function walkFlowNodes(
 /**
  * Walks every step in a workflow (including `for_each.body`, `parallel.branches`,
  * and embedded `subflow` definitions) and detects sample merchant configuration
- * defaults such as sample Slack channels (`#ops-orders`, `#ops-fulfillment`,
- * `#ops-inventory`, `#alerts`, `#ops`) and `.example` / `@example.com` email
- * addresses (`billing@store.example`, `concierge@store.example`, etc.).
+ * defaults such as sample Slack channels (`#ops-*`, `#alerts`, `#ops`) and
+ * `.example` / `@example.com` email addresses (`billing@store.example`,
+ * `concierge@store.example`, etc.).
  */
 export function scanMerchantPlaceholderDefaults(
   flow: Pick<StudioFlow, 'trigger' | 'nodes'> | { readonly trigger?: unknown; readonly nodes?: unknown } | null | undefined,
