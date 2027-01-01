@@ -44,6 +44,15 @@ test('webhook provider catalog exposes all 15 providers with complete metadata',
   }
   const hubspot = getWebhookProvider('hubspot');
   assert.ok(Array.isArray(hubspot?.samplePayload.items));
+  const linear = getWebhookProvider('linear');
+  assert.equal(linear?.samplePayload?.data?.identifier, 'DEMO-101');
+  for (const provider of WEBHOOK_PROVIDERS) {
+    assert.doesNotMatch(
+      JSON.stringify(provider.samplePayload),
+      /\bARC-\d+\b/,
+      `${provider.id} samplePayload must not embed internal ARC-* ticket prefixes`,
+    );
+  }
   assert.equal(isWebhookProviderId('unknown_vendor'), false);
   assert.equal(getWebhookProvider('unknown_vendor'), undefined);
 });
