@@ -99,7 +99,7 @@ export const GATE_A_QUALIFICATION_PLAN = {
     },
   ],
   receiptSchema: {
-    schema: 'archway.flows.live-shopify-qualification-receipt.v1',
+    schema: 'archway.flows.live-shopify-qualification-receipt.v2',
     fields: {
       qualifiedAt: 'ISO-8601 UTC timestamp',
       qualificationScope: '"connectivity_and_read_only_prerequisite"',
@@ -508,7 +508,7 @@ export async function runLiveShopifyQualification({
       observedList.length === 0 ? 'unobserved' : observedList.length === 1 ? observedList[0] : observedList.join(',');
 
     const receipt = {
-      schema: 'archway.flows.live-shopify-qualification-receipt.v1',
+      schema: 'archway.flows.live-shopify-qualification-receipt.v2',
       ok: true,
       qualifiedAt: new Date().toISOString(),
       qualificationScope: 'connectivity_and_read_only_prerequisite',

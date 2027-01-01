@@ -1,3 +1,7 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { POST } from '../../app/api/playground/evaluate/route';
@@ -13,9 +17,11 @@ import {
 } from '../playground-engine';
 import {
   configurePlaygroundRouteLimitsForTest,
+  getPlaygroundInFlightCountForTest,
   resetPlaygroundRouteLimitsForTest,
   tryAcquirePlaygroundSlot,
 } from '../playground-route-guard';
+import { setPlaygroundWorkerScriptOverrideForTest } from '../playground-worker-runner';
 import { getPlaygroundSample, PLAYGROUND_SAMPLES } from '../playground-samples';
 
 afterEach(() => {
@@ -42,6 +48,12 @@ describe('Migration Playground engine — 4 realistic samples', () => {
     // Sample 1 compiles Liquid/tag helpers into code nodes; public mode disables node:vm fail-closed.
     expect(outcome.body.codeExecutionDisabled).toBe(true);
     expect(outcome.body.simulatedDecisionPathVerified).toBe(false);
+    expect(outcome.body.simulation.codeExecutionWarning).toContain(
+      'archway-flows test <file> --dry-run --strict',
+    );
+    expect(outcome.body.simulation.codeExecutionWarning).not.toMatch(/\bflows\s+dry-run\b/);
+    expect(outcome.body.localCliExecutionNote).toContain('archway-flows test <file> --dry-run --strict');
+    expect(outcome.body.localCliExecutionNote).toContain('local bounded JS evaluator');
     expect(outcome.body.validation.ok).toBe(true);
     expect(outcome.body.assessment.status).toBe('ready');
     expect(outcome.body.assessment.label).toBe('Migration complete');
@@ -726,5 +738,447 @@ describe('POST /api/playground/evaluate route boundary & proxy exclusion', () =>
     expect(matcherRegex.test('/chat/abc')).toBe(false);
     expect(matcherRegex.test('/')).toBe(true);
     expect(matcherRegex.test('/flows/order-hold')).toBe(true);
+  });
+
+  it('hard-terminates a synchronous infinite CPU loop in the isolated worker at timeout, releases capacity only after settlement, and recovers cleanly (P1)', async () => {
+    const sample = getPlaygroundSample('shopify-vip-order-tag')!;
+    const makeReq = () =>
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'auto',
+          source: sample.source,
+          triggerInputJson: sample.triggerInputJson,
+        }),
+      });
+
+    configurePlaygroundRouteLimitsForTest({
+      maxInFlight: 1,
+      maxRequestsPerWindow: 20,
+      timeoutMs: 180,
+    });
+    setPlaygroundWorkerScriptOverrideForTest('while (true) {}');
+
+    const startedAt = performance.now();
+    const hungPromise = POST(makeReq());
+
+    // While the infinite CPU loop runs inside the worker, the single evaluation slot is held (HTTP 503 for concurrent callers).
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(getPlaygroundInFlightCountForTest()).toBe(1);
+    const busyRes = await POST(makeReq());
+    expect(busyRes.status).toBe(503);
+    expect(busyRes.headers.get('retry-after')).toBe('2');
+
+    // Timeout hard-terminates the worker thread and returns HTTP 504 EVALUATION_TIMEOUT.
+    const timedOutRes = await hungPromise;
+    const elapsedMs = performance.now() - startedAt;
+    expect(timedOutRes.status).toBe(504);
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(timedOutRes.headers.get('cache-control')).toBe('no-store');
+    expect(timedOutRes.headers.get('x-content-type-options')).toBe('nosniff');
+    const timedOutBody = (await timedOutRes.json()) as Record<string, unknown>;
+    expect(timedOutBody.ok).toBe(false);
+    expect(timedOutBody.errorCode).toBe('EVALUATION_TIMEOUT');
+
+    // Concurrency slot is cleanly back at 0 after worker.terminate() settles.
+    expect(getPlaygroundInFlightCountForTest()).toBe(0);
+
+    // Restore real evaluator and confirm immediate recovery with HTTP 200.
+    setPlaygroundWorkerScriptOverrideForTest(null);
+    configurePlaygroundRouteLimitsForTest({
+      maxInFlight: 1,
+      maxRequestsPerWindow: 20,
+      timeoutMs: 5_000,
+    });
+    const recoveredRes = await POST(makeReq());
+    expect(recoveredRes.status).toBe(200);
+    const recoveredBody = (await recoveredRes.json()) as {
+      ok: boolean;
+      executedExternalWrites: number;
+      validation?: { wasm?: { available: boolean; valid: boolean | null } };
+    };
+    expect(recoveredBody.ok).toBe(true);
+    expect(recoveredBody.executedExternalWrites).toBe(0);
+    expect(recoveredBody.validation?.wasm?.available).toBe(true);
+    expect(recoveredBody.validation?.wasm?.valid).toBe(true);
+    expect(getPlaygroundInFlightCountForTest()).toBe(0);
+  });
+
+  it('reads and times out stalled HTTP request bodies BEFORE acquiring an evaluation concurrency slot (P1)', async () => {
+    const sample = getPlaygroundSample('shopify-vip-order-tag')!;
+    configurePlaygroundRouteLimitsForTest({
+      maxInFlight: 1,
+      maxRequestsPerWindow: 20,
+      bodyReadTimeoutMs: 160,
+      timeoutMs: 5_000,
+    });
+
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"format":"auto","source":"'));
+        // Deliberately never close or enqueue further bytes.
+      },
+    });
+    const slowReq = new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: stalledStream,
+      duplex: 'half',
+    } as ConstructorParameters<typeof NextRequest>[1]);
+
+    const slowPromise = POST(slowReq);
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // Stalled HTTP body read MUST NOT hold an evaluation slot, so a concurrent valid request succeeds even with maxInFlight=1.
+    expect(getPlaygroundInFlightCountForTest()).toBe(0);
+    const fastReq = new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        format: 'auto',
+        source: sample.source,
+        triggerInputJson: sample.triggerInputJson,
+      }),
+    });
+    const fastRes = await POST(fastReq);
+    expect(fastRes.status).toBe(200);
+    const fastBody = (await fastRes.json()) as Record<string, unknown>;
+    expect(fastBody.ok).toBe(true);
+
+    // The stalled body fails closed with HTTP 408 REQUEST_TIMEOUT and zero leaked slots.
+    const slowRes = await slowPromise;
+    expect(slowRes.status).toBe(408);
+    expect(slowRes.headers.get('cache-control')).toBe('no-store');
+    expect(slowRes.headers.get('x-content-type-options')).toBe('nosniff');
+    const slowBody = (await slowRes.json()) as Record<string, unknown>;
+    expect(slowBody.ok).toBe(false);
+    expect(slowBody.errorCode).toBe('REQUEST_TIMEOUT');
+    expect(getPlaygroundInFlightCountForTest()).toBe(0);
+  });
+
+  it('accepts an exact 524,288-byte decoded binary .flow combined with a 128,010-byte quote-heavy trigger JSON while failing closed at 524,289 source or 131,073 trigger bytes (P2-08)', async () => {
+    const sample = getPlaygroundSample('shopify-vip-order-tag')!;
+    const jsonStart = sample.source.indexOf('{');
+    const jsonBytes = new TextEncoder().encode(sample.source.slice(jsonStart));
+    const binaryHeader = new Uint8Array(32);
+    for (let i = 0; i < binaryHeader.length; i += 1) {
+      binaryHeader[i] = 0x80 + (i % 64);
+    }
+
+    const exact512KiB = new Uint8Array(MAX_PLAYGROUND_DECODED_SOURCE_BYTES); // 524,288 bytes
+    exact512KiB.set(binaryHeader, 0);
+    exact512KiB.set(jsonBytes, binaryHeader.byteLength);
+    exact512KiB.fill(0x20, binaryHeader.byteLength + jsonBytes.byteLength);
+
+    // Build a quote-heavy trigger JSON of ~128,010 bytes whose outer JSON escaping expands well past the old 862,891-byte cap.
+    const baseTriggerObj = {
+      deliveryId: 'deliv-boundary-512k-128k',
+      receivedAt: '2026-12-27T14:00:00.000Z',
+      payload: {
+        id: 9007199254740993,
+        name: '#5001',
+        total_price: '349.50',
+        currency: 'USD',
+        items: Array.from({ length: 31_950 }, () => 'a'),
+      },
+    };
+    const triggerJson = JSON.stringify(baseTriggerObj);
+    const triggerBytes = Buffer.byteLength(triggerJson, 'utf8');
+    expect(triggerBytes).toBeGreaterThanOrEqual(127_500);
+    expect(triggerBytes).toBeLessThanOrEqual(MAX_PLAYGROUND_TRIGGER_BYTES);
+
+    const combinedBody = JSON.stringify({
+      format: 'auto',
+      sourceBase64: Buffer.from(exact512KiB).toString('base64'),
+      triggerInputJson: triggerJson,
+    });
+    const serializedHttpBytes = Buffer.byteLength(combinedBody, 'utf8');
+    // Reproduces Astra's exact combined payload (> old 862,891 cap, <= new transport cap).
+    expect(serializedHttpBytes).toBeGreaterThan(862_891);
+    expect(serializedHttpBytes).toBeLessThanOrEqual(MAX_PLAYGROUND_HTTP_BODY_BYTES);
+
+    const okRes = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: combinedBody,
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as Record<string, unknown>;
+    expect(okJson.ok).toBe(true);
+    expect(okJson.executedExternalWrites).toBe(0);
+
+    // 524,289 decoded source bytes (512 KiB + 1) -> HTTP 413 PAYLOAD_TOO_LARGE
+    const overSource = new Uint8Array(MAX_PLAYGROUND_DECODED_SOURCE_BYTES + 1);
+    overSource.set(exact512KiB, 0);
+    overSource[MAX_PLAYGROUND_DECODED_SOURCE_BYTES] = 0x20;
+    const overSourceRes = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'auto',
+          sourceBase64: Buffer.from(overSource).toString('base64'),
+        }),
+      }),
+    );
+    expect(overSourceRes.status).toBe(413);
+    expect(((await overSourceRes.json()) as Record<string, unknown>).errorCode).toBe('PAYLOAD_TOO_LARGE');
+
+    // 131,073 trigger bytes (128 KiB + 1) -> HTTP 413 PAYLOAD_TOO_LARGE
+    const prefix = '{"pad":"';
+    const suffix = '"}';
+    const overTriggerJson =
+      prefix + 'x'.repeat(MAX_PLAYGROUND_TRIGGER_BYTES + 1 - prefix.length - suffix.length) + suffix;
+    expect(Buffer.byteLength(overTriggerJson, 'utf8')).toBe(MAX_PLAYGROUND_TRIGGER_BYTES + 1);
+    const overTriggerRes = await POST(
+      new NextRequest('http://127.0.0.1:4102/api/playground/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: 'auto',
+          source: sample.source,
+          triggerInputJson: overTriggerJson,
+        }),
+      }),
+    );
+    expect(overTriggerRes.status).toBe(413);
+    expect(((await overTriggerRes.json()) as Record<string, unknown>).errorCode).toBe('PAYLOAD_TOO_LARGE');
+  });
+
+  it('exports effective simulated pinData in definitionJson and round-trips through the real built CLI binary with matching outcomes (P2-09)', async () => {
+    const repoRoot = path.resolve(process.cwd(), '../..');
+    const cliDist = path.join(repoRoot, 'packages', 'cli', 'dist', 'index.js');
+    const workDir = mkdtempSync(path.join(tmpdir(), 'archway-pg-cli-roundtrip-'));
+
+    try {
+      const lookupFlow = JSON.stringify({
+        name: 'Order Lookup and Slack Alert',
+        nodes: [
+          {
+            id: 't1',
+            name: 'Shopify Order Created',
+            type: 'n8n-nodes-base.shopifyTrigger',
+            typeVersion: 1,
+            parameters: { topic: 'orders/create' },
+          },
+          {
+            id: 'h1',
+            name: 'Fetch Order Details',
+            type: 'n8n-nodes-base.httpRequest',
+            typeVersion: 4,
+            parameters: {
+              method: 'GET',
+              url: 'https://ops.store.example/orders/lookup',
+            },
+          },
+          {
+            id: 's1',
+            name: 'Notify Ops Slack',
+            type: 'n8n-nodes-base.slack',
+            typeVersion: 2,
+            parameters: {
+              channelId: '#ops-orders',
+              text: 'Order {{ $json.name }} checked',
+            },
+          },
+        ],
+        connections: {
+          'Shopify Order Created': {
+            main: [[{ node: 'Fetch Order Details', type: 'main', index: 0 }]],
+          },
+          'Fetch Order Details': {
+            main: [[{ node: 'Notify Ops Slack', type: 'main', index: 0 }]],
+          },
+        },
+      });
+      const triggerJson = JSON.stringify({
+        deliveryId: 'deliv-roundtrip-9001',
+        receivedAt: '2026-12-27T14:15:00.000Z',
+        payload: { id: '9007199254740995', name: '#9001', total_price: '725.00' },
+      });
+
+      // Discover trigger & lookup node IDs once.
+      const base = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: lookupFlow,
+        triggerInputJson: triggerJson,
+      });
+      expect(base.body.ok).toBe(true);
+      if (!base.body.ok) return;
+      const triggerId = (base.body.definition.trigger as { id?: string } | undefined)?.id;
+      const lookupId = base.body.graph.nodes.find(n => n.type === 'http_request')?.id;
+      expect(triggerId).toBeTruthy();
+      expect(lookupId).toBeTruthy();
+
+      // 1. Custom pinData (consistent trigger + lookup pin bundle, ignorePins: false) MUST appear in
+      //    exported definitionJson and round-trip cleanly through the real built CLI with exit code 0
+      //    and matching pinned step output.
+      const parsedTrigger = JSON.parse(triggerJson) as Record<string, unknown>;
+      const pinnedOutput = {
+        order_id: '9007199254740995',
+        tier: 'platinum',
+        total_price: '725.00',
+      };
+      const pinnedEval = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: lookupFlow,
+        triggerInputJson: triggerJson,
+        pinData: {
+          [triggerId!]: parsedTrigger,
+          [lookupId!]: pinnedOutput,
+        },
+        ignorePins: false,
+      });
+      expect(pinnedEval.body.ok).toBe(true);
+      if (!pinnedEval.body.ok) return;
+      expect(pinnedEval.body.simulatedDecisionPathVerified).toBe(true);
+      expect(pinnedEval.body.localCliExecutionNote).toBeUndefined();
+      const exportedPinnedDef = JSON.parse(pinnedEval.body.definitionJson) as {
+        pinData?: Record<string, unknown>;
+      };
+      expect(exportedPinnedDef.pinData?.[lookupId!]).toEqual(pinnedOutput);
+
+      const pinnedFlowPath = path.join(workDir, pinnedEval.body.exportFilename);
+      writeFileSync(pinnedFlowPath, pinnedEval.body.definitionJson, 'utf8');
+
+      expect(pinnedEval.body.cliCommand).toBe(
+        `node packages/cli/dist/index.js test ${pinnedEval.body.exportFilename} --dry-run --strict`,
+      );
+      const pinnedCli = spawnSync(
+        process.execPath,
+        [cliDist, 'test', pinnedFlowPath, '--dry-run', '--strict'],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(pinnedCli.status, pinnedCli.stderr || pinnedCli.stdout).toBe(0);
+      const pinnedCliJson = JSON.parse(pinnedCli.stdout) as {
+        ok: boolean;
+        executedExternalWrites: number;
+        liveProviderVerified: boolean;
+        simulatedDecisionPathVerified: boolean;
+        steps: Array<{ nodeId: string; usedPinData?: boolean; output?: unknown }>;
+      };
+      expect(pinnedCliJson.ok).toBe(true);
+      expect(pinnedCliJson.executedExternalWrites).toBe(0);
+      expect(pinnedCliJson.liveProviderVerified).toBe(false);
+      expect(pinnedCliJson.simulatedDecisionPathVerified).toBe(true);
+      const cliPinnedStep = pinnedCliJson.steps.find(s => s.nodeId === lookupId);
+      expect(cliPinnedStep?.usedPinData).toBe(true);
+      expect(cliPinnedStep?.output).toEqual(pinnedOutput);
+
+      // 1b. Shadowed custom pinData with ignorePins: false is preserved in exported definitionJson,
+      //     so the real CLI reproduces the exact same pin-shadowing failure under --strict.
+      const shadowedEval = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: lookupFlow,
+        triggerInputJson: triggerJson,
+        pinData: { [lookupId!]: { order_id: 'gid://shopify/Order/123456', tier: 'stale' } },
+        ignorePins: false,
+      });
+      expect(shadowedEval.body.ok).toBe(true);
+      if (!shadowedEval.body.ok) return;
+      expect(shadowedEval.body.simulatedDecisionPathVerified).toBe(false);
+      expect(shadowedEval.body.simulation.pinWarnings.length).toBeGreaterThan(0);
+      const shadowedFlowPath = path.join(workDir, 'shadowed-pins.flow.json');
+      const shadowedTriggerPath = path.join(workDir, 'shadowed-pins.trigger.json');
+      writeFileSync(shadowedFlowPath, shadowedEval.body.definitionJson, 'utf8');
+      writeFileSync(shadowedTriggerPath, shadowedEval.body.triggerFixtureJson!, 'utf8');
+      const shadowedCli = spawnSync(
+        process.execPath,
+        [cliDist, 'test', shadowedFlowPath, '--dry-run', '--strict', '--trigger', shadowedTriggerPath],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(shadowedCli.status).not.toBe(0);
+      const shadowedCliJson = JSON.parse(shadowedCli.stdout) as {
+        simulatedDecisionPathVerified: boolean;
+        pinWarnings?: string[];
+      };
+      expect(shadowedCliJson.simulatedDecisionPathVerified).toBe(false);
+      expect((shadowedCliJson.pinWarnings ?? []).length).toBeGreaterThan(0);
+
+      // 2. Shadowed pinData with ignorePins: true exports the effective pinData + --ignore-pins CLI flag,
+      //    and running the real CLI with --ignore-pins exits 0 with simulated provenance matching the playground.
+      const ignoredEval = await evaluatePlaygroundWorkflow({
+        format: 'n8n',
+        source: lookupFlow,
+        triggerInputJson: triggerJson,
+        pinData: { [lookupId!]: { order_id: 'gid://shopify/Order/123456', tier: 'stale' } },
+        ignorePins: true,
+      });
+      expect(ignoredEval.body.ok).toBe(true);
+      if (!ignoredEval.body.ok) return;
+      expect(ignoredEval.body.cliCommand).toContain('--ignore-pins');
+      expect(ignoredEval.body.simulatedDecisionPathVerified).toBe(true);
+
+      const ignoredFlowPath = path.join(workDir, 'ignored-pins.flow.json');
+      const ignoredTriggerPath = path.join(workDir, 'ignored-pins.trigger.json');
+      writeFileSync(ignoredFlowPath, ignoredEval.body.definitionJson, 'utf8');
+      writeFileSync(ignoredTriggerPath, ignoredEval.body.triggerFixtureJson!, 'utf8');
+
+      const ignoredCli = spawnSync(
+        process.execPath,
+        [
+          cliDist,
+          'test',
+          ignoredFlowPath,
+          '--dry-run',
+          '--strict',
+          '--trigger',
+          ignoredTriggerPath,
+          '--ignore-pins',
+        ],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(ignoredCli.status, ignoredCli.stderr || ignoredCli.stdout).toBe(0);
+      const ignoredCliJson = JSON.parse(ignoredCli.stdout) as {
+        ok: boolean;
+        executedExternalWrites: number;
+        simulatedDecisionPathVerified: boolean;
+        pinWarnings?: string[];
+        steps: Array<{ nodeId: string; usedPinData?: boolean }>;
+      };
+      expect(ignoredCliJson.ok).toBe(true);
+      expect(ignoredCliJson.executedExternalWrites).toBe(0);
+      expect(ignoredCliJson.simulatedDecisionPathVerified).toBe(true);
+      expect(ignoredCliJson.pinWarnings ?? []).toEqual([]);
+      expect(ignoredCliJson.steps.find(s => s.nodeId === lookupId)?.usedPinData).not.toBe(true);
+
+      // 3. Code-node workflow (Sample 4) emits explicit localCliExecutionNote and succeeds under local CLI bounded JS evaluation.
+      const codeSample = getPlaygroundSample('n8n-order-paid-code-slack-klaviyo')!;
+      const codeEval = await evaluatePlaygroundWorkflow({
+        format: 'auto',
+        source: codeSample.source,
+        triggerInputJson: codeSample.triggerInputJson,
+      });
+      expect(codeEval.body.ok).toBe(true);
+      if (!codeEval.body.ok) return;
+      expect(codeEval.body.codeExecutionDisabled).toBe(true);
+      expect(codeEval.body.simulatedDecisionPathVerified).toBe(false);
+      expect(codeEval.body.localCliExecutionNote).toContain('local bounded JS evaluator');
+
+      const codeFlowPath = path.join(workDir, codeEval.body.exportFilename);
+      const codeTriggerPath = path.join(workDir, 'code-sample.trigger.json');
+      writeFileSync(codeFlowPath, codeEval.body.definitionJson, 'utf8');
+      writeFileSync(codeTriggerPath, codeEval.body.triggerFixtureJson!, 'utf8');
+
+      const codeCli = spawnSync(
+        process.execPath,
+        [cliDist, 'test', codeFlowPath, '--dry-run', '--strict', '--trigger', codeTriggerPath],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      expect(codeCli.status, codeCli.stderr || codeCli.stdout).toBe(0);
+      const codeCliJson = JSON.parse(codeCli.stdout) as {
+        ok: boolean;
+        executedExternalWrites: number;
+        simulatedDecisionPathVerified: boolean;
+      };
+      expect(codeCliJson.ok).toBe(true);
+      expect(codeCliJson.executedExternalWrites).toBe(0);
+      expect(codeCliJson.simulatedDecisionPathVerified).toBe(true);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 });

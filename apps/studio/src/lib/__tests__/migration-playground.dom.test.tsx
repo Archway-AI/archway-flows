@@ -8,24 +8,46 @@ import { getPlaygroundSample, type PlaygroundEvaluationResponse } from '../playg
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let active: { root: Root; host: HTMLElement } | null = null;
+const pendingFetches = new Set<Promise<unknown>>();
 
-function installLivePlaygroundFetch() {
-  const fetchSpy = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const parsed = JSON.parse(String(init?.body ?? '{}')) as Parameters<
-      typeof evaluatePlaygroundWorkflow
-    >[0];
-    const outcome = await evaluatePlaygroundWorkflow(parsed);
-    return new Response(JSON.stringify(outcome.body), {
-      status: outcome.httpStatus,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    });
+function installLivePlaygroundFetch(options?: { readonly defer?: () => Promise<void> }) {
+  pendingFetches.clear();
+  const fetchSpy = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+    const task = (async () => {
+      if (options?.defer) {
+        await options.defer();
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Parameters<
+        typeof evaluatePlaygroundWorkflow
+      >[0];
+      const outcome = await evaluatePlaygroundWorkflow(parsed);
+      return new Response(JSON.stringify(outcome.body), {
+        status: outcome.httpStatus,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    })();
+    pendingFetches.add(task);
+    void task.finally(() => pendingFetches.delete(task));
+    return task;
   });
   vi.stubGlobal('fetch', fetchSpy);
   return fetchSpy;
+}
+
+async function flushPendingFetches(): Promise<void> {
+  while (pendingFetches.size > 0) {
+    await act(async () => {
+      await Promise.all([...pendingFetches]);
+      await Promise.resolve();
+    });
+  }
+  await act(async () => {
+    await Promise.resolve();
+  });
 }
 
 async function mountPlayground(initialResult?: PlaygroundEvaluationResponse | null) {
@@ -39,14 +61,18 @@ async function mountPlayground(initialResult?: PlaygroundEvaluationResponse | nu
   return host;
 }
 
-async function click(element: Element | null | undefined) {
+async function click(element: Element | null | undefined, waitForFetches = true) {
   if (!element) throw new Error('Expected clickable element');
   await act(async () => {
     (element as HTMLElement).click();
   });
-  await act(async () => {
-    await Promise.resolve();
-  });
+  if (waitForFetches) {
+    await flushPendingFetches();
+  } else {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
 }
 
 function findButtonByText(host: HTMLElement, text: string): HTMLButtonElement | undefined {
@@ -60,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  await flushPendingFetches();
   if (active) {
     const current = active;
     active = null;
@@ -90,6 +117,10 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent?.toLowerCase()).not.toContain('in your browser');
     expect(host.querySelector('[data-privacy-disclosure="true"]')?.textContent).toContain('/api/playground/evaluate');
     expect(host.querySelector('[data-privacy-disclosure="true"]')?.textContent).toContain('Cache-Control: no-store');
+    expect(host.querySelector('[data-code-execution-disabled="true"]')?.textContent).toContain(
+      'archway-flows test <file> --dry-run --strict',
+    );
+    expect(host.textContent).not.toMatch(/\bflows\s+dry-run\b/);
 
     // 2. Click Sample 2 (High-Value Hold + 60m Wait) -> auto-inserted post-wait refresh highlighted & helper steps reported separately
     const holdSampleBtn = findButtonByText(host, 'High-Value Hold + 60m Wait');
@@ -111,6 +142,7 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent).toContain('Activation blocked');
     expect(host.textContent).toContain('SHOPIFY_CAPTURE_SHOP_CURRENCY_REVIEW');
     expect(host.textContent).toContain('Manual review required');
+    expect(host.textContent).toContain('Translated source steps');
     expect(host.textContent).toContain('3 / 4');
 
     // 4. Click Sample 4 (n8n Order Paid + Code) -> public code execution disabled cleanly
@@ -121,7 +153,7 @@ describe('MigrationPlayground interactive UI', () => {
     expect(host.textContent).toContain('Order Paid -> Code Transform -> Slack + Klaviyo');
     expect(host.querySelector('[data-role="code"]')?.textContent).toBe('Code');
     expect(host.querySelector('[data-code-execution-disabled="true"]')?.textContent).toContain(
-      'Custom JavaScript',
+      'archway-flows test <file> --dry-run --strict',
     );
     expect(host.textContent).toContain('Simulated decision path: Unverified');
 
@@ -139,21 +171,29 @@ describe('MigrationPlayground interactive UI', () => {
     expect(checklistTab).toBeDefined();
     await click(checklistTab);
 
+    expect(host.textContent).toContain('Required provider accounts');
     expect(host.textContent).toContain('#ops-orders');
     expect(host.textContent).toContain('Klaviyo');
     expect(host.textContent).toContain('Slack');
+    expect(host.textContent).toContain('External write steps');
 
-    // Inspect Export & Run Locally tab and exercise Download (.flow.json + trigger.json) + Copy CLI actions
+    // Inspect Export & Run Locally tab and verify local CLI note, CLI copy, and flow+trigger downloads
     const exportTab = findButtonByText(host, 'Export & Run Locally');
     expect(exportTab).toBeDefined();
     await click(exportTab);
 
-    const writeText = vi.fn(async () => undefined);
+    expect(host.textContent).toContain('node packages/cli/dist/index.js test');
+    expect(host.textContent).toContain('--trigger ./trigger.json');
+    expect(host.textContent).toContain('--dry-run --strict');
+    expect(host.querySelector('[data-local-cli-note="true"]')?.textContent).toContain(
+      'local bounded JS evaluator',
+    );
+
+    const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText },
     });
-
     const copyCliBtn = findButtonByText(host, 'Copy CLI command');
     expect(copyCliBtn).toBeDefined();
     await click(copyCliBtn);
@@ -219,8 +259,12 @@ describe('MigrationPlayground interactive UI', () => {
     expect(alertBanner?.textContent).not.toContain(secretLiteral);
   });
 
-  it('stages a chosen .flow file locally WITHOUT auto-submitting, and only submits after explicit Import & Simulate click', async () => {
-    const fetchSpy = installLivePlaygroundFetch();
+  it('stages a chosen .flow file locally WITHOUT auto-submitting, transitions through submitting, and clears "Not yet submitted" after evaluation completes', async () => {
+    let releaseFetch!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseFetch = resolve;
+    });
+    const fetchSpy = installLivePlaygroundFetch({ defer: () => gate });
     const host = await mountPlayground(null);
     const holdSample = getPlaygroundSample('shopify-high-value-hold-wait')!;
     const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement;
@@ -242,19 +286,39 @@ describe('MigrationPlayground interactive UI', () => {
       await Promise.resolve();
     });
 
-    // Must NOT have auto-submitted to /api/playground/evaluate
+    // 1. Staged locally: must NOT have auto-submitted, and MUST show "Not yet submitted."
     expect(fetchSpy).not.toHaveBeenCalled();
     const stagedNotice = host.querySelector('[data-staged-file="true"]');
     expect(stagedNotice).not.toBeNull();
+    expect(stagedNotice?.getAttribute('data-submission-state')).toBe('staged');
     expect(stagedNotice?.textContent).toContain(holdSample.filename);
-    expect(stagedNotice?.textContent).toContain('Not yet submitted');
+    expect(stagedNotice?.textContent).toContain('Not yet submitted.');
 
-    // Now deliberately click Import & Simulate
+    // 2. Deliberately click Import & Simulate -> transitions immediately to submitting (clearing "Not yet submitted.")
     const submitBtn = findButtonByText(host, 'Import & Simulate (0 external writes)');
     expect(submitBtn).toBeDefined();
-    await click(submitBtn);
+    await click(submitBtn, false);
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-staged-file="true"]')?.getAttribute('data-submission-state')).toBe(
+      'submitting',
+    );
+    expect(host.querySelector('[data-staged-file="true"]')?.textContent).toContain(
+      'Submitting to /api/playground/evaluate...',
+    );
+    expect(host.textContent).not.toContain('Not yet submitted');
+
+    // 3. Complete submission -> transitions to submitted disclosure and NEVER shows stale "Not yet submitted."
+    releaseFetch();
+    await flushPendingFetches();
+
+    const submittedNotice = host.querySelector('[data-staged-file="true"]');
+    expect(submittedNotice).not.toBeNull();
+    expect(submittedNotice?.getAttribute('data-submission-state')).toBe('submitted');
+    expect(submittedNotice?.textContent).toContain(
+      'Submitted to /api/playground/evaluate (stateless, no database storage).',
+    );
+    expect(host.textContent).not.toContain('Not yet submitted');
     expect(host.textContent).toContain('High-Value Order Hold + 60m Wait');
     expect(host.textContent).toContain('Automatic post-wait refresh inserted');
     expect(host.textContent).toContain('0 external writes performed');

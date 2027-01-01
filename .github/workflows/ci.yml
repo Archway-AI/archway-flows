@@ -228,7 +228,7 @@ jobs:
         run: node scripts/verify-migration-corpus.mjs
       - name: Verify connector scaffolder, durable recovery demo, qualification plan, matrix parity, and doc drift
         run: |
-          node --test scripts/scaffold-connector.test.mjs scripts/demo-durable-recovery.test.mjs scripts/qualify-live-shopify.test.mjs
+          node --test scripts/scaffold-connector.test.mjs scripts/demo-durable-recovery.test.mjs scripts/qualify-live-shopify.test.mjs scripts/generate-compatibility-matrix.test.mjs
           node scripts/demo-durable-recovery.mjs --offline
           node scripts/qualify-live-shopify.mjs --plan
           node scripts/generate-compatibility-matrix.mjs --check
