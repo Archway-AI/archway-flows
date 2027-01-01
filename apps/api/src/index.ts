@@ -3760,7 +3760,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           if (!discovery.liveAvailable) {
             return cacheUnavailableDiscovery(orgId, profile, seq, discovery.reason, runtimeModeMeta);
           }
-          return cacheLiveDiscovery(orgId, profile, { ...discovery, ...runtimeModeMeta }, seq);
+          return cacheLiveDiscovery(
+            orgId,
+            profile,
+            {
+              tools: discovery.tools,
+              truncated: discovery.truncated,
+              skippedCount: discovery.skippedCount,
+              ...(runtimeModeMeta.demoMode !== undefined ? { demoMode: runtimeModeMeta.demoMode } : {}),
+              ...(runtimeModeMeta.runtimeMode !== undefined ? { runtimeMode: runtimeModeMeta.runtimeMode } : {}),
+            },
+            seq,
+          );
         } catch (err) {
           if (err instanceof DiscoveryBusyError) throw err;
           const completedGen = latestCompletedDiscoveryGen.get(key) ?? 0;

@@ -1558,7 +1558,7 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   });
   assert.equal(migPubOk.status, 200);
 
-  // Real PG18 Astra 6.3 v4 P0-1: trigger.manualReviewRequired blocks publish & PATCH active until resolved
+  // Real PG18: trigger.manualReviewRequired blocks publish & PATCH active until resolved
   const reviewSlug = `mig-review-${suffix}`;
   const reviewBlockedDef = {
     schema: SCHEMA,
@@ -2478,7 +2478,7 @@ test('POST /v1/flows/:slug/simulate evaluates deterministic JS code nodes so $78
   const shopifyAddTag = top25.find(t => t.name === 'shopify_add_order_tag');
   assert.ok(shopifyAddTag, 'shopify_add_order_tag descriptor must exist');
 
-  // Reproduces Astra 6.3 v2 VIP order repro: Shopify Flow generated JS code parser + branch -> VIP vs Standard
+  // Shopify Flow generated JS code parser + branch -> VIP vs Standard routing
   const vipOrderFlowDef = {
     schema: SCHEMA,
     slug: 'shopify-vip-order-repro',
@@ -3105,7 +3105,7 @@ test('parseJsonPreservingUnsafeIds and signed Shopify webhooks decode 64-bit int
     assert.throws(() => parseJsonPreservingUnsafeIds(invalidJson), SyntaxError, `must reject: ${invalidJson}`);
   }
 
-  // 2. Astra 6.3 v3 exact signed Shopify webhooks with 820982911946154501 and 820982911946154502
+  // 2. Signed Shopify webhooks with 64-bit IDs 820982911946154501 and 820982911946154502
   const secret = 'shopify-64bit-webhook-secret-0123456789';
   const rawOrder1 = Buffer.from(
     '{"id":820982911946154501,"name":"#5501","total_price":"199.00","note":"Order 820982911946154501 ref \\"820982911946154502\\"","customer":{"id":820982911946154502},"line_items":[{"id":820982911946154501,"sku":"VIP-1","quantity":101}]}',
@@ -3789,7 +3789,7 @@ function createMigrationBlockerMockPool() {
   return { mockPool, flowsBySlug, versionsByFlowId };
 }
 
-test('Astra 6.3 v4 P0-1: Shopify Flow derived trigger (trigger.manualReviewRequired) allows draft save/validate/simulate but blocks publish, PATCH active/resume, config/plan, and config/apply with 422 until resolved', async () => {
+test('Shopify Flow derived trigger with manualReviewRequired allows draft save/validate/simulate but blocks publish, PATCH active/resume, config/plan, and config/apply with 422 until resolved', async () => {
   const { mockPool, flowsBySlug } = createMigrationBlockerMockPool();
 
   const app = createApp({
@@ -4006,7 +4006,7 @@ test('Astra 6.3 v4 P0-1: Shopify Flow derived trigger (trigger.manualReviewRequi
   assert.equal(((await planOk.json()) as Json).ok, true);
 });
 
-test('Astra 6.3 v4 P0-1: n8n node manualReviewRequired (top-level, config, for_each.body.nodes, embedded subflow, and external subflow) allows draft save & simulate but blocks activation with 422 until resolved', async () => {
+test('n8n node manualReviewRequired (top-level, config, for_each.body.nodes, embedded subflow, and external subflow) allows draft save and simulate but blocks activation with 422 until resolved', async () => {
   const { mockPool, flowsBySlug } = createMigrationBlockerMockPool();
 
   const app = createApp({
@@ -4287,7 +4287,7 @@ test('Astra 6.3 v4 P0-1: n8n node manualReviewRequired (top-level, config, for_e
   assert.equal(flowsBySlug.get(slug)!.status, 'active');
 });
 
-test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMode intact through HttpWorkflowStarter, discovery cache, refresh, and env fallback', async () => {
+test('GET /v1/connect/tools propagates demoMode and runtimeMode intact through HttpWorkflowStarter, discovery cache, refresh, and env fallback without fabricating live mode', async () => {
   const makeTools = (prefix: string, count: number) =>
     Array.from({ length: count }, (_, idx) => ({
       name: `${prefix}_tool_${idx + 1}`,
@@ -4351,6 +4351,55 @@ test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMo
         truncated: false,
         demoMode: false,
         runtimeMode: 'live',
+      },
+    ],
+    [
+      'shopify-live-meta',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'shopify-live-meta',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        _meta: { mode: 'live' },
+      },
+    ],
+    [
+      'unattested-demo-false',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'unattested-demo-false',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: false,
+      },
+    ],
+    [
+      'unattested-blank-mode',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'unattested-blank-mode',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: false,
+        runtimeMode: '   ',
+      },
+    ],
+    [
+      'unattested-overrides-env',
+      {
+        ok: true,
+        liveAvailable: true,
+        profile: 'unattested-overrides-env',
+        tools: live26ShopifyTools,
+        skippedCount: 0,
+        truncated: false,
+        demoMode: false,
       },
     ],
     [
@@ -4476,7 +4525,7 @@ test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMo
     assert.equal(snakeBody.demoMode, true);
     assert.equal(snakeBody.runtimeMode, 'demo');
 
-    // 4. Bridge returning 26 Shopify tools with { demoMode: false, runtimeMode: 'live' } -> first fetch AND cached fetch
+    // 4. Bridge returning 26 Shopify tools with explicit { demoMode: false, runtimeMode: 'live' } or _meta.mode: 'live' -> first fetch AND cached fetch
     const liveFirstRes = await app.request('/v1/connect/tools?profile=shopify-live', { headers: bearer('editor') });
     assert.equal(liveFirstRes.status, 200);
     const liveFirst = (await liveFirstRes.json()) as Json;
@@ -4494,6 +4543,67 @@ test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMo
     assert.equal(liveCached.demoMode, false);
     assert.equal(liveCached.runtimeMode, 'live');
     assert.equal(callsByProfile.get('shopify-live'), 1);
+
+    const liveMetaFirstRes = await app.request('/v1/connect/tools?profile=shopify-live-meta', { headers: bearer('editor') });
+    assert.equal(liveMetaFirstRes.status, 200);
+    const liveMetaFirst = (await liveMetaFirstRes.json()) as Json;
+    assert.equal(liveMetaFirst.tools.length, 26);
+    assert.equal(liveMetaFirst.demoMode, false);
+    assert.equal(liveMetaFirst.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('shopify-live-meta'), 1);
+
+    const liveMetaCachedRes = await app.request('/v1/connect/tools?profile=shopify-live-meta', { headers: bearer('editor') });
+    assert.equal(liveMetaCachedRes.status, 200);
+    const liveMetaCached = (await liveMetaCachedRes.json()) as Json;
+    assert.equal(liveMetaCached.demoMode, false);
+    assert.equal(liveMetaCached.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('shopify-live-meta'), 1);
+
+    // 4b. Bridge returning { demoMode: false } WITHOUT explicit runtimeMode / _meta.mode preserves demoMode: false and runtimeMode === undefined (never fabricates 'live')
+    const unattestedFirstRes = await app.request('/v1/connect/tools?profile=unattested-demo-false', { headers: bearer('editor') });
+    assert.equal(unattestedFirstRes.status, 200);
+    const unattestedFirst = (await unattestedFirstRes.json()) as Json;
+    assert.equal(unattestedFirst.ok, true);
+    assert.equal(unattestedFirst.liveAvailable, true);
+    assert.equal(unattestedFirst.tools.length, 26);
+    assert.equal(unattestedFirst.demoMode, false);
+    assert.equal('runtimeMode' in unattestedFirst, false);
+    assert.equal(unattestedFirst.runtimeMode, undefined);
+    assert.equal(callsByProfile.get('unattested-demo-false'), 1);
+
+    const unattestedCachedRes = await app.request('/v1/connect/tools?profile=unattested-demo-false', { headers: bearer('editor') });
+    assert.equal(unattestedCachedRes.status, 200);
+    const unattestedCached = (await unattestedCachedRes.json()) as Json;
+    assert.equal(unattestedCached.demoMode, false);
+    assert.equal('runtimeMode' in unattestedCached, false);
+    assert.equal(unattestedCached.runtimeMode, undefined);
+    assert.equal(callsByProfile.get('unattested-demo-false'), 1);
+
+    const blankModeRes = await app.request('/v1/connect/tools?profile=unattested-blank-mode', { headers: bearer('editor') });
+    assert.equal(blankModeRes.status, 200);
+    const blankMode = (await blankModeRes.json()) as Json;
+    assert.equal(blankMode.demoMode, false);
+    assert.equal('runtimeMode' in blankMode, false);
+    assert.equal(blankMode.runtimeMode, undefined);
+
+    // Refreshing an unattested { demoMode: false } profile to explicit { demoMode: false, runtimeMode: 'live' } updates cache fingerprint and cached reads
+    responsesByProfile.set('unattested-demo-false', {
+      ok: true,
+      liveAvailable: true,
+      profile: 'unattested-demo-false',
+      tools: live26ShopifyTools,
+      skippedCount: 0,
+      truncated: false,
+      demoMode: false,
+      runtimeMode: 'live',
+    });
+    const unattestedRefreshed = (await (await app.request('/v1/connect/tools?profile=unattested-demo-false&refresh=1', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(unattestedRefreshed.demoMode, false);
+    assert.equal(unattestedRefreshed.runtimeMode, 'live');
+    const unattestedPostRefreshCached = (await (await app.request('/v1/connect/tools?profile=unattested-demo-false', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(unattestedPostRefreshCached.demoMode, false);
+    assert.equal(unattestedPostRefreshCached.runtimeMode, 'live');
+    assert.equal(callsByProfile.get('unattested-demo-false'), 2);
 
     // 5. Refreshing a profile from demo -> live updates both refresh response and subsequent cached reads
     responsesByProfile.set('demo-explicit', {
@@ -4542,11 +4652,46 @@ test('Astra 6.3 v5 P0-4: GET /v1/connect/tools propagates demoMode and runtimeMo
     assert.equal(liveNotOverridden.demoMode, false);
     assert.equal(liveNotOverridden.runtimeMode, 'live');
 
+    const unattestedNotOverridden = (await (await app.request('/v1/connect/tools?profile=unattested-overrides-env', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(unattestedNotOverridden.demoMode, false);
+    assert.equal('runtimeMode' in unattestedNotOverridden, false);
+    assert.equal(unattestedNotOverridden.runtimeMode, undefined);
+
     delete process.env.COMMERCE_MCP_DEMO_MODE;
     process.env.COMMERCE_MCP_MODE = 'demo';
     const envModeDemo = (await (await app.request('/v1/connect/tools?profile=omitted-mode-env-mode', { headers: bearer('editor') })).json()) as Json;
     assert.equal(envModeDemo.demoMode, true);
     assert.equal(envModeDemo.runtimeMode, 'demo');
+
+    // 8. Direct WorkflowStarter returning { demoMode: false, runtimeMode: '   ' } also normalizes to runtimeMode === undefined in snapshot formatting
+    delete process.env.COMMERCE_MCP_MODE;
+    const directStarterApp = createApp({
+      pool: { connect: async () => { throw new Error('unused'); } } as unknown as Pool,
+      authResolver: createStaticTokenAuthResolver({
+        editor: { orgId: 'org_direct_mode', actorId: 'ed_1', orgRole: 'editor', scopes: ['flows:read', 'flows:write'] },
+      }),
+      ingressResolver: () => null,
+      internalAuthSecret: 'internal-secret-direct-mode-0001',
+      workflowStarter: {
+        async startWorkflow() {
+          throw new Error('unused');
+        },
+        async listConnectTools() {
+          return {
+            liveAvailable: true,
+            tools: live26ShopifyTools,
+            skippedCount: 0,
+            truncated: false,
+            demoMode: false,
+            runtimeMode: '   ',
+          };
+        },
+      },
+    });
+    const directRes = (await (await directStarterApp.request('/v1/connect/tools?profile=direct-unattested', { headers: bearer('editor') })).json()) as Json;
+    assert.equal(directRes.demoMode, false);
+    assert.equal('runtimeMode' in directRes, false);
+    assert.equal(directRes.runtimeMode, undefined);
   } finally {
     if (prevDemoMode === undefined) delete process.env.COMMERCE_MCP_DEMO_MODE;
     else process.env.COMMERCE_MCP_DEMO_MODE = prevDemoMode;

@@ -190,12 +190,18 @@ export function extractDiscoveryRuntimeMode(envelope: Record<string, unknown>): 
     return { demoMode: true, runtimeMode };
   }
 
-  if (anyBooleanDemoFalse || anyStringLive) {
+  if (anyStringLive) {
     const runtimeMode =
       firstStringMode && firstStringMode.toLowerCase() !== 'live'
         ? firstStringMode
         : 'live';
     return { demoMode: false, runtimeMode };
+  }
+
+  if (anyBooleanDemoFalse) {
+    return firstStringMode !== undefined
+      ? { demoMode: false, runtimeMode: firstStringMode }
+      : { demoMode: false };
   }
 
   if (firstStringMode !== undefined) {
