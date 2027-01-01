@@ -6,7 +6,9 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { runCli, type CliIo } from '../dist/index.js';
+import { importN8nWorkflow } from '@archwayai/flows-config';
+import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
+import { runCli, type CliIo, type N8nImportOptionsWithDescriptors } from '../dist/index.js';
 
 const example = fileURLToPath(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url));
 let dir = '';
@@ -213,6 +215,123 @@ test('import-n8n converts an n8n workflow file into a validated Archway Flow JSO
   assert.equal(written.tenant.connectProfileSlug, 'billing');
 });
 
+test('import-n8n wires bundled TOP25_CONNECTOR_PACK toolDescriptors by default and supports --descriptors overrides', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'flows-cli-n8n-desc-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const inputPath = join(dir, 'slack-order.n8n.json');
+  await writeFile(inputPath, JSON.stringify({
+    name: 'Order Alert',
+    nodes: [
+      { name: 'Webhook', type: 'n8n-nodes-base.webhook', parameters: { path: 'order-alert', httpMethod: 'POST' }, position: [0, 0] },
+      { name: 'Slack', type: 'n8n-nodes-base.slack', parameters: { channel: '#ops', text: 'New order' }, position: [220, 0] },
+    ],
+    connections: { Webhook: { main: [[{ node: 'Slack', type: 'main', index: 0 }]] } },
+  }));
+
+  // Default run passes the full bundled TOP25_CONNECTOR_PACK descriptor Map cleanly to importN8nWorkflow.
+  let capturedOptions: N8nImportOptionsWithDescriptors | undefined;
+  const withBundled = capture();
+  withBundled.io.importN8n = (raw, opts) => {
+    capturedOptions = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--slug', 'order-alert', '--profile', 'store-primary'], withBundled.io), 0);
+  const bundledPayload = JSON.parse(withBundled.out()) as { ok: boolean; definition: { slug: string } };
+  assert.equal(bundledPayload.ok, true);
+  assert.equal(bundledPayload.definition.slug, 'order-alert');
+  assert.ok(capturedOptions?.toolDescriptors instanceof Map);
+  const bundledTools = exportTop25ConnectTools();
+  assert.equal(capturedOptions.toolDescriptors.size, bundledTools.length);
+  const slackBundled = capturedOptions.toolDescriptors.get('slack_post_message');
+  assert.ok(slackBundled);
+  assert.match(slackBundled.schemaHash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(slackBundled.readOnly, false);
+  assert.equal(slackBundled.idempotent, false);
+  assert.equal(slackBundled.nonIdempotent, true);
+  const shopifyTagBundled = capturedOptions.toolDescriptors.get('shopify_add_order_tag');
+  assert.ok(shopifyTagBundled);
+  assert.equal(shopifyTagBundled.readOnly, false);
+  assert.equal(shopifyTagBundled.idempotent, true);
+  assert.equal(shopifyTagBundled.nonIdempotent, false);
+  const shopifyGetOrder = capturedOptions.toolDescriptors.get('shopify_get_order');
+  assert.ok(shopifyGetOrder);
+  assert.equal(shopifyGetOrder.readOnly, true);
+  assert.equal(shopifyGetOrder.idempotent, true);
+  assert.equal(shopifyGetOrder.nonIdempotent, false);
+
+  // Override via --descriptors accepts discover-tools envelope ({ tools: [...] }), flat arrays, and tool-keyed maps.
+  const liveHash = `sha256:${'a'.repeat(64)}`;
+  const envelopePath = join(dir, 'discover-tools.json');
+  await writeFile(envelopePath, JSON.stringify({
+    ok: true,
+    profile: 'store-primary',
+    liveAvailable: true,
+    tools: [
+      {
+        name: 'slack_post_message',
+        schemaHash: liveHash,
+        inputSchema: { type: 'object', properties: { channel: { type: 'string' }, text: { type: 'string' } } },
+        annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+      },
+    ],
+  }));
+  let envelopeOpts: N8nImportOptionsWithDescriptors | undefined;
+  const fromEnvelope = capture();
+  fromEnvelope.io.importN8n = (raw, opts) => {
+    envelopeOpts = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', envelopePath], fromEnvelope.io), 0);
+  assert.equal(envelopeOpts?.toolDescriptors?.size, 1);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.schemaHash, liveHash);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.idempotent, true);
+  assert.equal(envelopeOpts?.toolDescriptors?.get('slack_post_message')?.readOnly, false);
+
+  const arrayHash = `sha256:${'b'.repeat(64)}`;
+  const arrayPath = join(dir, 'descriptors-array.json');
+  await writeFile(arrayPath, JSON.stringify([
+    { name: 'slack_post_message', schemaHash: arrayHash, inputSchema: { type: 'object' }, sideEffects: 'idempotent' },
+  ]));
+  const standaloneArray = capture();
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', arrayPath], standaloneArray.io), 0);
+  assert.equal(JSON.parse(standaloneArray.out()).ok, true);
+
+  const mapHash = `sha256:${'c'.repeat(64)}`;
+  const mapPath = join(dir, 'descriptors-map.json');
+  await writeFile(mapPath, JSON.stringify({
+    slack_post_message: { schemaHash: mapHash, inputSchema: { type: 'object' }, nonIdempotent: true },
+  }));
+  let mapOpts: N8nImportOptionsWithDescriptors | undefined;
+  const fromMap = capture();
+  fromMap.io.importN8n = (raw, opts) => {
+    mapOpts = opts;
+    return importN8nWorkflow(raw, opts);
+  };
+  assert.equal(await runCli(['import-n8n', inputPath, '--descriptors', mapPath], fromMap.io), 0);
+  assert.equal(mapOpts?.toolDescriptors?.size, 1);
+  assert.equal(mapOpts?.toolDescriptors?.get('slack_post_message')?.schemaHash, mapHash);
+  assert.equal(mapOpts?.toolDescriptors?.get('slack_post_message')?.nonIdempotent, true);
+
+  // Invalid --descriptors files and unsupported commands fail closed.
+  const badJsonPath = join(dir, 'bad.json');
+  await writeFile(badJsonPath, '{invalid');
+  const badHashPath = join(dir, 'bad-hash.json');
+  await writeFile(badHashPath, JSON.stringify([{ name: 'slack_post_message', schemaHash: 'not-a-hash', inputSchema: {} }]));
+  for (const [argv, pattern] of [
+    [['import-n8n', inputPath, '--descriptors', join(dir, 'missing.json')], /ENOENT/],
+    [['import-n8n', inputPath, '--descriptors', dir], /Descriptors path must be a file/],
+    [['import-n8n', inputPath, '--descriptors', badJsonPath], /Descriptors file is not valid JSON/],
+    [['import-n8n', inputPath, '--descriptors', badHashPath], /schemaHash must match/],
+    [['validate', example, '--descriptors', arrayPath], /--descriptors is only supported by import-n8n and import-shopify-flow/],
+    [['runs', '--descriptors', arrayPath, '--api', 'https://example.test'], /--descriptors is only supported by import-n8n and import-shopify-flow/],
+  ] as Array<[string[], RegExp]>) {
+    const failed = capture();
+    assert.equal(await runCli(argv, failed.io), 1, argv.join(' '));
+    assert.equal(failed.out(), '', argv.join(' '));
+    assert.match(JSON.parse(failed.err()).error, pattern, argv.join(' '));
+  }
+});
+
 const shopifyFlowExport = {
   name: 'Tag high value orders',
   steps: [
@@ -269,6 +388,35 @@ test('import-shopify-flow writes a validated, hash-pinned definition with --out 
   const noOverwrite = capture();
   assert.equal(await runCli(['import-shopify-flow', inputPath, '--out', jsonOut], noOverwrite.io), 1);
   assert.match(JSON.parse(noOverwrite.err()).error, /EEXIST/);
+
+  const customTagHash = `sha256:${'d'.repeat(64)}`;
+  const descriptorsPath = join(dir, 'shopify-live-descriptors.json');
+  await writeFile(descriptorsPath, JSON.stringify({
+    ok: true,
+    profile: 'store-primary',
+    tools: [
+      {
+        name: 'shopify_add_order_tag',
+        schemaHash: customTagHash,
+        inputSchema: { type: 'object', properties: { order_id: { type: 'string' }, tag: { type: 'string' } } },
+        annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+      },
+    ],
+  }));
+  const overridden = capture();
+  assert.equal(await runCli(['import-shopify-flow', inputPath, '--descriptors', descriptorsPath, '--json'], overridden.io), 0);
+  const overriddenPayload = JSON.parse(overridden.out()) as {
+    ok: boolean;
+    definition: { nodes: Array<{ id: string; type: string; tool?: string; schemaHash?: string }> };
+    report: { warnings: Array<{ code: string; suggestedConnectTool?: string }> };
+  };
+  assert.equal(overriddenPayload.ok, true);
+  const overriddenTagNode = overriddenPayload.definition.nodes.find(node => node.id === 'tag_order');
+  assert.equal(overriddenTagNode?.type, 'connect_tool');
+  assert.equal(overriddenTagNode?.schemaHash, customTagHash);
+  const omittedSlackNode = overriddenPayload.definition.nodes.find(node => node.id === 'notify');
+  assert.equal(omittedSlackNode?.type, 'noop');
+  assert.ok(overriddenPayload.report.warnings.some(w => w.code === 'SHOPIFY_CONNECT_TOOL_PIN_REQUIRED' && w.suggestedConnectTool === 'slack_post_message'));
 });
 
 test('import-shopify-flow accepts exported .flow files with a checksum prefix or a binary digest prefix', async (t) => {
@@ -1144,8 +1292,13 @@ test('help, version, subcommand help, and no-args usage exit cleanly with readab
     assert.equal(res.err(), '');
     assert.match(res.out(), /archway-flows import-shopify-flow <file>/);
     assert.match(res.out(), /--timezone <tz>/);
+    assert.match(res.out(), /--descriptors <path>/);
     assert.match(res.out(), /Examples:/);
   }
+
+  const n8nHelp = capture();
+  assert.equal(await runCli(['import-n8n', '--help'], n8nHelp.io), 0);
+  assert.match(n8nHelp.out(), /--descriptors <path>/);
 
   const badHelp = capture();
   assert.equal(await runCli(['help', 'unknown-cmd'], badHelp.io), 1);

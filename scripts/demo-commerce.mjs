@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-Docker 3-second interactive proof for Archway Flows.
+ * Zero-Docker interactive proof for Archway Flows (~3 s warm after build).
  * Imports a Shopify Flow workflow, imports an n8n workflow, validates both in
  * TypeScript and the compiled Rust WASM kernel (when built), and runs a
  * deterministic zero-write dry-run simulation.
@@ -226,7 +226,7 @@ export async function runCommerceDemo({ quiet = false } = {}) {
     onReadOnlyTool: async () => ({
       id: 5001,
       name: '#5001',
-      fulfillment_status: null,
+      fulfillment_status: 'unfulfilled',
       total_price: '349.50',
       tags: 'VIP',
       note: 'Priority shipment',

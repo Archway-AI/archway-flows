@@ -3,14 +3,19 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
+
+export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
+  readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
+};
 
 export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
+  importN8n?: (rawWorkflow: unknown, options?: N8nImportOptionsWithDescriptors) => N8nImportResult;
 }
 
 type Options = {
@@ -37,6 +42,7 @@ type Options = {
   hmacKeyEnv?: string;
   expectedKeyId?: string;
   timezone?: string;
+  descriptors?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
@@ -104,36 +110,40 @@ const COMMANDS: readonly CommandHelp[] = [
   {
     name: 'import-n8n',
     group: 'importers',
-    usage: 'archway-flows import-n8n <file> [--slug <slug>] [--profile <profile>] [--out <path>] [--stdout]',
+    usage: 'archway-flows import-n8n <file> [--slug <slug>] [--profile <profile>] [--descriptors <path>] [--out <path>] [--stdout]',
     summary: 'Convert an n8n workflow JSON export into a validated Archway Flow definition.',
     options: [
       ['<file>', 'Path to an n8n workflow JSON export'],
       ['--slug <slug>', 'Override the generated flow slug'],
       ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
+      ['--descriptors <path>', 'JSON file of Connect tool descriptors overriding the bundled TOP25 catalog'],
       ['--out <path>', 'Write the validated flow JSON to a new file'],
       ['--stdout', 'Print only the converted flow definition JSON'],
     ],
     examples: [
       'archway-flows import-n8n workflow.n8n.json --out converted.flow.json',
       'archway-flows import-n8n workflow.n8n.json --slug stripe-alert --profile billing --out stripe.flow.json',
+      'archway-flows import-n8n workflow.n8n.json --descriptors tools.json --out converted.flow.json',
     ],
   },
   {
     name: 'import-shopify-flow',
     group: 'importers',
-    usage: 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--out <path>] [--json]',
+    usage: 'archway-flows import-shopify-flow <file> [--slug <slug>] [--profile <profile>] [--timezone <tz>] [--descriptors <path>] [--out <path>] [--json]',
     summary: 'Convert a Shopify Flow .flow or JSON export into a hash-pinned Archway Flow definition.',
     options: [
       ['<file>', 'Path to a Shopify Flow .flow or JSON export (max 2 MiB)'],
       ['--slug <slug>', 'Override the generated flow slug'],
       ['--profile <profile>', 'Set tenant.connectProfileSlug on the imported flow'],
       ['--timezone <tz>', 'IANA time zone for schedule triggers (for example America/New_York)'],
+      ['--descriptors <path>', 'JSON file of Connect tool descriptors overriding the bundled TOP25 catalog'],
       ['--out <path>', 'Write the validated flow JSON to a new file'],
       ['--json', 'Emit machine-readable JSON output'],
     ],
     examples: [
       'archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
       'archway-flows import-shopify-flow order-tag.flow --slug tag-orders --profile store-primary --json',
+      'archway-flows import-shopify-flow order-tag.flow --descriptors tools.json --out order-tag.flow.json',
     ],
   },
   {
@@ -412,7 +422,7 @@ async function readCliVersion(): Promise<string> {
   return cachedCliVersion;
 }
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
   ['--trigger', 'trigger'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
@@ -420,6 +430,7 @@ const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' 
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
   ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
+  ['--descriptors', 'descriptors'],
 ] as const);
 const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'refresh' | 'json' | 'allowUnsigned'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
@@ -528,8 +539,11 @@ async function importOpenApi(options: Options, io: CliIo): Promise<number> {
   return 0;
 }
 
+const DESCRIPTORS_MAX_FILE_BYTES = 5 * 1024 * 1024;
+const DESCRIPTOR_SCHEMA_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const FORBIDDEN_DESCRIPTOR_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SHOPIFY_FLOW_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'out', 'json']);
+const SHOPIFY_FLOW_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'slug', 'profile', 'timezone', 'descriptors', 'out', 'json']);
 const SHOPIFY_FLOW_USAGE = COMMAND_HELP.get('import-shopify-flow')!.usage;
 
 function isIanaTimeZone(value: string): boolean {
@@ -542,15 +556,128 @@ function isIanaTimeZone(value: string): boolean {
   }
 }
 
-function shopifyToolDescriptors() {
-  return exportTop25ConnectTools().map(tool => ({
-    name: tool.name,
-    schemaHash: tool.schemaHash,
-    inputSchema: tool.inputSchema as Record<string, unknown>,
-    readOnly: tool.sideEffects === 'none',
-    idempotent: tool.sideEffects === 'idempotent',
-    nonIdempotent: tool.sideEffects === 'non_idempotent',
-  }));
+export function buildBundledToolDescriptors(): Map<string, ToolSchemaPinDescriptor> {
+  const descriptors = new Map<string, ToolSchemaPinDescriptor>();
+  for (const tool of exportTop25ConnectTools()) {
+    const readOnly = tool.sideEffects === 'none';
+    const idempotent = tool.sideEffects === 'idempotent' || readOnly;
+    descriptors.set(tool.name, {
+      name: tool.name,
+      schemaHash: tool.schemaHash,
+      inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : {},
+      ...(isRecord(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
+      readOnly,
+      idempotent,
+      nonIdempotent: tool.sideEffects === 'non_idempotent',
+    });
+  }
+  return descriptors;
+}
+
+function normalizeDescriptorEntry(raw: unknown, fallbackName?: string): ToolSchemaPinDescriptor {
+  if (!isRecord(raw)) {
+    throw new Error(`Invalid tool descriptor${fallbackName ? ` "${fallbackName}"` : ''}: expected a JSON object`);
+  }
+  let name: string;
+  if (raw.name !== undefined) {
+    if (typeof raw.name !== 'string' || !raw.name.trim()) {
+      throw new Error('Tool descriptor is missing a valid string "name"');
+    }
+    name = raw.name.trim();
+    if (fallbackName !== undefined && name !== fallbackName) {
+      throw new Error(`Tool descriptor name "${name}" does not match key "${fallbackName}"`);
+    }
+  } else if (fallbackName !== undefined && fallbackName.trim()) {
+    name = fallbackName.trim();
+  } else {
+    throw new Error('Tool descriptor is missing a valid string "name"');
+  }
+  if (typeof raw.schemaHash !== 'string' || !DESCRIPTOR_SCHEMA_HASH_RE.test(raw.schemaHash)) {
+    throw new Error(`Invalid tool descriptor "${name}": schemaHash must match sha256:<64 hex chars>`);
+  }
+  if (raw.inputSchema !== undefined && typeof raw.inputSchema !== 'boolean' && !isRecord(raw.inputSchema)) {
+    throw new Error(`Invalid tool descriptor "${name}": inputSchema must be a JSON object`);
+  }
+  if (raw.outputSchema !== undefined && !isRecord(raw.outputSchema)) {
+    throw new Error(`Invalid tool descriptor "${name}": outputSchema must be a JSON object`);
+  }
+  const inputSchema: Record<string, unknown> = isRecord(raw.inputSchema) ? raw.inputSchema : {};
+  let readOnly: boolean | undefined;
+  let idempotent: boolean | undefined;
+  let nonIdempotent: boolean | undefined;
+  if (raw.readOnly !== undefined || raw.idempotent !== undefined || raw.nonIdempotent !== undefined) {
+    if (raw.readOnly !== undefined && typeof raw.readOnly !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": readOnly must be a boolean`);
+    }
+    if (raw.idempotent !== undefined && typeof raw.idempotent !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": idempotent must be a boolean`);
+    }
+    if (raw.nonIdempotent !== undefined && typeof raw.nonIdempotent !== 'boolean') {
+      throw new Error(`Invalid tool descriptor "${name}": nonIdempotent must be a boolean`);
+    }
+    readOnly = raw.readOnly;
+    idempotent = raw.idempotent;
+    nonIdempotent = raw.nonIdempotent;
+  } else if (raw.sideEffects === 'none' || raw.sideEffects === 'idempotent' || raw.sideEffects === 'non_idempotent') {
+    readOnly = raw.sideEffects === 'none';
+    idempotent = raw.sideEffects === 'idempotent' || readOnly;
+    nonIdempotent = raw.sideEffects === 'non_idempotent';
+  } else if (isRecord(raw.annotations)) {
+    const ro = raw.annotations.readOnlyHint === true;
+    const nonIdem = !ro && (raw.annotations.destructiveHint === true || raw.annotations.idempotentHint === false);
+    const idem = ro || (raw.annotations.idempotentHint === true && !nonIdem);
+    readOnly = ro;
+    idempotent = idem;
+    nonIdempotent = nonIdem;
+  }
+  return {
+    name,
+    schemaHash: raw.schemaHash,
+    inputSchema,
+    ...(isRecord(raw.outputSchema) ? { outputSchema: raw.outputSchema } : {}),
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(idempotent !== undefined ? { idempotent } : {}),
+    ...(nonIdempotent !== undefined ? { nonIdempotent } : {}),
+  };
+}
+
+export async function loadToolDescriptors(path: string | undefined): Promise<Map<string, ToolSchemaPinDescriptor>> {
+  if (path === undefined) return buildBundledToolDescriptors();
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error('Descriptors path must be a file');
+  if (info.size > DESCRIPTORS_MAX_FILE_BYTES) throw new Error(`Descriptors file exceeds ${DESCRIPTORS_MAX_FILE_BYTES} bytes`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+  } catch {
+    throw new Error('Descriptors file is not valid JSON');
+  }
+  const descriptors = new Map<string, ToolSchemaPinDescriptor>();
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) {
+      const normalized = normalizeDescriptorEntry(entry);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  if (isRecord(parsed) && Array.isArray(parsed.tools)) {
+    for (const entry of parsed.tools) {
+      const normalized = normalizeDescriptorEntry(entry);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  if (isRecord(parsed)) {
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (FORBIDDEN_DESCRIPTOR_KEYS.has(key)) {
+        throw new Error(`Invalid tool descriptor key "${key}"`);
+      }
+      const normalized = normalizeDescriptorEntry(entry, key);
+      descriptors.set(normalized.name, normalized);
+    }
+    return descriptors;
+  }
+  throw new Error('--descriptors file must contain a JSON array, a { tools: [...] } object, or a map of tool descriptors');
 }
 
 async function importShopifyFlowFile(options: Options, io: CliIo): Promise<number> {
@@ -564,12 +691,13 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
   const info = await stat(options.path);
   if (!info.isFile()) throw new Error('Shopify Flow path must be a file');
   if (info.size > SHOPIFY_FLOW_MAX_FILE_BYTES) throw new Error(`Shopify Flow file exceeds ${SHOPIFY_FLOW_MAX_FILE_BYTES} bytes`);
+  const toolDescriptors = await loadToolDescriptors(options.descriptors);
   const raw = new Uint8Array(await readFile(options.path));
   const imported = importShopifyFlow(raw, {
     ...(options.slug ? { slug: options.slug } : {}),
     ...(options.profile ? { connectProfileSlug: options.profile } : {}),
     ...(options.timezone ? { timezone: options.timezone } : {}),
-    toolDescriptors: shopifyToolDescriptors(),
+    toolDescriptors,
   });
   const leakedSecrets = scanRawSecrets(imported.definition).length + scanRawSecrets(imported.report).length;
   const ok = imported.ok && leakedSecrets === 0;
@@ -928,6 +1056,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {
       throw new Error('--hmac-key-env, --expected-key-id and --allow-unsigned are only supported by verify-bundle');
     }
     if (options.timezone !== undefined && command !== 'import-shopify-flow') throw new Error('--timezone is only supported by import-shopify-flow');
+    if (options.descriptors !== undefined && command !== 'import-n8n' && command !== 'import-shopify-flow') {
+      throw new Error('--descriptors is only supported by import-n8n and import-shopify-flow');
+    }
     if (command === 'import-openapi') return await importOpenApi(options, io);
     if (command === 'import-shopify-flow') return await importShopifyFlowFile(options, io);
     if (command === 'verify-bundle') return await verifyBundleFile(options, io);
@@ -958,10 +1089,13 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     }
     if (command === 'import-n8n') {
       const raw = await readJson(options.path);
-      const imported = importN8nWorkflow(raw, {
+      const toolDescriptors = await loadToolDescriptors(options.descriptors);
+      const importOptions: N8nImportOptionsWithDescriptors = {
         ...(options.slug ? { slug: options.slug } : {}),
         ...(options.profile ? { connectProfileSlug: options.profile } : {}),
-      });
+        toolDescriptors,
+      };
+      const imported = (io.importN8n ?? importN8nWorkflow)(raw, importOptions);
       if (options.out) {
         if (imported.ok) {
           await writeFile(options.out, json(imported.definition), { flag: 'wx' });

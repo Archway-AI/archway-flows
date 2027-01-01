@@ -11,19 +11,27 @@ Archway Flows is an Apache-2.0 durable workflow engine for Shopify merchants, co
 
 ![Flows Studio editing an imported Shopify Flow export with a 48-hour durable wait, auto-inserted post-wait Shopify order refresh, Liquid compilation, and Slack escalation](docs/assets/studio-shopify-flow-editor.png)
 
-*An imported Shopify `.flow` export running in Flows Studio. After the 48-hour durable wait, the importer automatically inserts a `refresh_entity` (`shopify_get_order`) step so downstream conditions read live order state instead of a stale webhook snapshot.*
+*An imported Shopify `.flow` export running in Flows Studio. Every run pins an immutable `flow_version_id` snapshot on Temporal, and after the 48-hour durable wait the importer automatically inserts an explicit `refresh_entity` (`shopify_get_order`) step to fetch live order state before downstream conditions run.*
 
-## Try it in 3 seconds (zero Docker)
+## Try it locally (zero Docker)
 
-Import a Shopify Flow workflow and an n8n workflow, validate them, and run a deterministic zero-write dry-run locally without starting Postgres, Temporal, or Docker:
+Import a Shopify Flow workflow and an n8n workflow, validate them, and run a deterministic zero-write dry-run locally without starting Postgres, Temporal, or Docker.
+
+One-time setup on a fresh clone (installs workspace dependencies and builds TypeScript + Rust WASM):
 
 ```sh
-pnpm install && pnpm build && pnpm demo
+pnpm install && pnpm build
+```
+
+Run the zero-Docker import and dry-run demo (~3 s warm / ~16 s cold on Linux x86_64):
+
+```sh
+pnpm demo
 ```
 
 ## Self-hosted quickstart (one command)
 
-Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), Temporal, the bundled Commerce MCP sidecar (38 commerce tools with demo fixtures enabled until real provider keys are added), `flows-api`, `flows-worker`, and `flows-studio` in one command. The script generates a mode-600 `.env` with strong local secrets on first run and preserves your existing `.env` on reruns.
+Start PostgreSQL 18 (`FORCE ROW LEVEL SECURITY`), schema bootstrap (`db-init`), Temporal, the bundled Commerce MCP sidecar (52 executable tools across 12 commerce providers with demo fixtures enabled until real provider keys are added, plus an OpenAPI pack runtime and an AES-256-GCM encrypted sidecar credentials vault), `flows-api`, `flows-worker`, and `flows-studio` in one command. The script generates a mode-600 `.env` with strong local secrets on first run and preserves your existing `.env` on reruns.
 
 ```sh
 ./deploy/single-host/up.sh
@@ -49,19 +57,29 @@ See the [database guide](docs/database.md#privilege-manifest-and-timing) for pri
 | --- | --- | --- | --- |
 | License | Proprietary (Shopify only) | Sustainable Use License (source-available) | **Apache-2.0** (OSI open source) |
 | Durable waits and crash recovery | Shopify managed | DB polling / Redis queue mode | **Temporal (MIT)** event-sourced replay with pinned `flow_version_id` |
-| Post-wait stale webhook data | Silent stale read unless manually refetched | Manual HTTP refetch | **Auto-inserted `refresh_entity`** on `.flow` import |
+| Mid-wait edits & version pinning | Resumes waiting runs using subsequently edited workflow logic | DB-persisted execution snapshot (no event-sourced replay) | **Pinned immutable `flow_version_id` snapshot** with Temporal replay safety and explicit `refresh_entity` steps |
 | Code execution sandbox | Restricted Run Code | Node VM / task runners | **Isolated QuickJS-NG process + `wasmi` WASM** (`0.56 ms` warm median) |
 | Multi-tenant isolation | Single store | Enterprise RBAC / separate instances | **PostgreSQL 18 `FORCE ROW LEVEL SECURITY`** + per-tenant fair queuing |
-| Credential custody | Shopify app OAuth | Encrypted in n8n database | **Zero credentials in Flows DB** (external MCP sidecar / Archway Connect) |
-| Commerce connectors | Shopify ecosystem | 400+ generic nodes | **38 commerce MCP tools** (Shopify Admin GraphQL `2026-10`, Slack, Stripe, Klaviyo, Gorgias, Zendesk, Resend) + OpenAPI pack runtime |
-| Migration importers | Native `.flow` | Native JSON | **Real Shopify `.flow` + Liquid compiler** and **n8n JSON importer** |
+| Credential custody | Shopify app OAuth | Encrypted in n8n database | **Zero credentials in Flows DB** (AES-256-GCM encrypted MCP sidecar vault / Archway Connect) |
+| Commerce connectors | Shopify ecosystem | 400+ generic nodes | **52 executable tools across 12 commerce providers** (Shopify 18, HubSpot 6, Zendesk 5, Stripe 4, Gorgias 4, Klaviyo 3, Slack 2, Resend 2, Google Sheets 2, ShipStation 2, Recharge 2, Loop Returns 2) + OpenAPI pack runtime + AES-256-GCM encrypted sidecar credentials vault |
+| Migration importers | Native `.flow` | Native JSON | **Shopify `.flow` + Liquid compiler** and **n8n JSON importer** |
 
 ### Honest trade-offs and current non-goals
 
-- **Smaller built-in connector count than n8n.** We prioritize core commerce connectors (Shopify, Stripe, Slack, Klaviyo, Gorgias, Zendesk, Resend) plus an OpenAPI-to-MCP pack importer rather than maintaining 400+ generic SaaS wrappers.
+- **Strong durable engine paired with a growing commerce connector suite.** Archway Flows ships 52 executable tools across 12 commerce providers (Shopify 18, HubSpot 6, Zendesk 5, Stripe 4, Gorgias 4, Klaviyo 3, Slack 2, Resend 2, Google Sheets 2, ShipStation 2, Recharge 2, Loop Returns 2), an OpenAPI-to-MCP pack runtime, and an AES-256-GCM encrypted sidecar credentials vault rather than maintaining 400+ generic SaaS wrappers like n8n. Always test imported workflows and live credentials against a Shopify development store and sandbox provider accounts before production cutover.
 - **Heavier footprint than a single SQLite container.** Durability and multi-tenant isolation come from PostgreSQL 18 (`FORCE RLS`) and Temporal, which adds moving parts compared to an in-process scheduler.
 - **Explicit data context by design.** There is no implicit `items[]` auto-fan-out; workflows pass data explicitly through `trigger`, `steps.<id>.output`, `vars`, `split_out`, `aggregate`, and `for_each` (`loop.item`).
 - **Governed approvals pair with Action Ledger.** Standalone quickstart boots without an external Action Ledger for authoring, simulation, and non-warranted execution; cryptographic approval warrants for governed live writes require Action Ledger.
+
+### Compatibility status legend
+
+| Status | Meaning | Current coverage in this release |
+| --- | --- | --- |
+| **Verified** | Tested end-to-end in CI and live-harness runs | Temporal durable replay with pinned `flow_version_id`, PostgreSQL 18 `FORCE RLS`, Rust kernel & WASM validator, QuickJS-NG & `wasmi` sandboxes, Shopify `.flow` & n8n JSON import + zero-write dry-runs, offline provenance bundle verification |
+| **Supported** | Implemented with contract tests and demo fixtures; validate on a Shopify dev store / sandbox before production cutover | 52 executable commerce MCP tools across 12 providers, AES-256-GCM encrypted sidecar credentials vault, OpenAPI 3.x pack runtime, declarative Shopify `2026-10` webhook lifecycle registration |
+| **Partial** | Core subset converted automatically; unmapped steps emit explicit fallback placeholders and warnings | Shopify Flow actions/triggers outside the bundled catalog, n8n SaaS nodes without matching Connect descriptors, Liquid constructs beyond the 47 supported filters |
+| **Manual** | Requires explicit operator setup before live writes | Action Ledger deployment for cryptographically warranted approvals, sealing live provider credentials or pairing Archway Connect, replacing fallback `noop` steps with live Connect/OpenAPI tools |
+| **Unsupported** | Out of scope by architectural boundary | Storing third-party OAuth/API credentials in Flows Postgres, implicit n8n `items[]` auto-fan-out, outbound network calls from inside `code` nodes, arbitrary non-`for_each` cyclic graphs |
 
 ## Visual tour
 
@@ -116,7 +134,7 @@ Every figure below comes from release builds on one 12-core Apple M6 arm64 machi
 - **Flows Studio (`apps/studio`).** Visual editor with orthogonal edges, horizontal and vertical layouts, structured condition editing, inline step numbers and anomaly sparklines, an inline JavaScript and TypeScript code editor with isolated preview, past-run shadow comparison, provenance inspection, hosted form and chat pages (`/forms/[token]` and `/chat/[token]`), Connect binding management, and an interactive trigger tester.
 - **Triggers and runtime.** Supports `connections_event`, `webhook` (including declarative lifecycle management for Shopify `2026-10`, Stripe, GitHub, Linear, and Zendesk), `schedule`, `poll`, `form`, `chat`, `email`, `manual`, `subflow`, and `mcp_tool`. Also supports `file_transform`, native multi-provider `llm` steps, `agent`, `agent_loop`, mid-flow human input resume, and `runMode` (`live`, `manual`, `draft`).
 - **Public forms and chat.** Per-link run and paid-answer limits, synchronous concurrency caps, idempotency conflict checks, and trusted proxy caller-address rules are documented in [docs/PUBLIC-FORMS-AND-CHAT.md](docs/PUBLIC-FORMS-AND-CHAT.md).
-- **Importers.** Import automations from Shopify Flow (`.flow` files with checksum verification, post-wait `refresh_entity` auto-insertion, `run_code`, Admin GraphQL, and Liquid-to-`$expr` translation via `archway-flows import-shopify-flow` or Flows Studio) and n8n JSON exports (via `archway-flows import-n8n`, `archway_flows_import_n8n`, or Flows Studio) with pre-publish account and credential checks.
+- **Importers.** Import automations from Shopify Flow (checksum-prefixed `.flow` export parsing, post-wait `refresh_entity` auto-insertion, `run_code`, Admin GraphQL, and Liquid-to-`$expr` translation via `archway-flows import-shopify-flow` or Flows Studio) and n8n JSON exports (via `archway-flows import-n8n`, `archway_flows_import_n8n`, or Flows Studio) with bundled `TOP25_CONNECTOR_PACK` tool descriptors (overridable via `--descriptors <path>`) and pre-publish account and credential checks.
 
 ## Documentation
 
@@ -149,7 +167,7 @@ Every figure below comes from release builds on one 12-core Apple M6 arm64 machi
 - `packages/db` provides the PostgreSQL 18 `FORCE ROW LEVEL SECURITY` schema driven by `sql/migrations.json` (9 transactional migrations, `sql/setup-app-role.sql`, `sql/setup-backup-role.sql`, and 4 concurrent index migrations), bootstrap helpers, and typed repositories across all 12 `fl_*` tables.
 - `packages/config` implements the `archway.flows.config.v1` config-as-code engine with `diff`, `plan`, `apply`, `$secretRef` handling, a raw-secret scanner, Shopify Flow and n8n importers, and `simulateFlowDryRun`.
 - `packages/extensions` provides the `archway.flow-extension.v1` registry, all 7 estate manifests (`commerce`, `subscriptions`, `reviews`, `campaigns`, `convert`, `crm`, and `helpdesk`), the curated Top-25 connector pack, 18 validated starter templates in `examples/templates/` and `packages/extensions/src/templates/`, the `mcp_tool` JSON-RPC 2.0 bridge, 24 `archway_flows_*` control-plane MCP tools, and the Archway Console OAuth 2.1 JWKS verifier.
-- `packages/commerce-mcp` provides an Apache-2.0 standalone MCP sidecar with 38 commerce tools (18 Shopify Admin GraphQL `2026-10` tools plus Slack, Stripe, Klaviyo, Gorgias, Zendesk, Resend) and an OpenAPI pack runtime so third-party tokens stay outside Flows Postgres.
+- `packages/commerce-mcp` provides an Apache-2.0 standalone MCP sidecar with 52 executable tools across 12 commerce providers (Shopify 18, HubSpot 6, Zendesk 5, Stripe 4, Gorgias 4, Klaviyo 3, Slack 2, Resend 2, Google Sheets 2, ShipStation 2, Recharge 2, Loop Returns 2), an OpenAPI pack runtime, and an AES-256-GCM encrypted sidecar credentials vault so third-party tokens stay outside Flows Postgres.
 - `packages/agent-worker` runs bounded TypeScript agent tasks on the `flows-agent` queue or over a signed HTTP activity endpoint. It enforces `allowedTools`, defaults to read-only Connect tools, blocks self-approval, validates `outputSchema`, and emits Langfuse-compatible OpenTelemetry GenAI traces.
 - `packages/cli` ships the `archway-flows` CLI (`--help`, `--version`, `init`, `validate`, `test`, `import-n8n`, `import-shopify-flow`, `import-openapi`, `verify-bundle`, `plan`, `apply`, `export`, `runs`, `replay`, `discover-tools`, `trigger`, `watch`, `mint-token`, and `approvals`).
 - `apps/api` is the Hono HTTP control plane for flow versions, three-tier Console RBAC (`owner`/`admin`, `editor`, `viewer`), per-org run and step quotas (`GET/PUT /v1/quotas`, `GET /v1/usage`), immutable audit export (`GET /v1/audit/export`), Connections and Action Ledger `v0.2` HMAC ingress, signed webhooks, `POST /v1/mcp`, `POST /v1/mcp/control-plane`, `POST /v1/mcp/agent`, `GET /v1/extensions`, route-class tenant rate limiting, safe step replay, and run projections.
@@ -159,7 +177,7 @@ Every figure below comes from release builds on one 12-core Apple M6 arm64 machi
 ## Local development and verification
 
 ```sh
-# Zero-Docker 3-second import and dry-run demo
+# Zero-Docker import and dry-run demo (~3 s warm / ~16 s cold on Linux x86_64, after one-time `pnpm install && pnpm build`)
 pnpm demo
 
 # Start local Postgres 18 (127.0.0.1:5439) and Temporal development server (127.0.0.1:7233, UI :8233)
