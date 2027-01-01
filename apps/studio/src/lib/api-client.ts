@@ -377,13 +377,104 @@ export interface ReconciliationRunsEnvelope {
   next_cursor: string | null;
 }
 
+function validateReconciliationIssueItem(item: unknown): void {
+  if (!object(item)) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains an invalid reconciliation issue.',
+      502,
+      null,
+    );
+  }
+  const issueKey = nullableStr(item.issue_key ?? item.issueKey);
+  const category = nullableStr(item.category);
+  const stepId = nullableStr(item.step_id ?? item.stepId);
+  const evidenceDigest = nullableStr(item.evidence_digest ?? item.evidenceDigest);
+  if (!issueKey || !category || !stepId || !evidenceDigest || typeof item.resolved !== 'boolean') {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains a malformed reconciliation issue.',
+      502,
+      null,
+    );
+  }
+  if (item.resolution !== undefined && item.resolution !== null) {
+    if (
+      !object(item.resolution) ||
+      !nullableStr(item.resolution.resolved_at ?? item.resolution.resolvedAt) ||
+      !nullableStr(item.resolution.resolved_by ?? item.resolution.resolvedBy)
+    ) {
+      throw new FlowsApiError(
+        'Reconciliation discovery response contains a malformed reconciliation resolution.',
+        502,
+        null,
+      );
+    }
+  }
+}
+
+function validateReconciliationIssueList(list: unknown): void {
+  if (list === undefined) return;
+  if (!Array.isArray(list)) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains an invalid reconciliation issue list.',
+      502,
+      null,
+    );
+  }
+  for (const item of list) {
+    validateReconciliationIssueItem(item);
+  }
+}
+
+function validateReconciliationDiscoveryRun(run: unknown): ApiRecord {
+  if (!object(run)) {
+    throw new FlowsApiError('Reconciliation discovery response is missing a valid runs list.', 502, null);
+  }
+  const runId = nullableStr(run.id);
+  const status = nullableStr(run.status);
+  if (!runId || !status) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains a run without valid identity or status.',
+      502,
+      null,
+    );
+  }
+  const hasSnakeSummary = 'reconciliation_summary' in run && run.reconciliation_summary !== undefined;
+  const hasCamelSummary = 'reconciliationSummary' in run && run.reconciliationSummary !== undefined;
+  if (hasSnakeSummary && !object(run.reconciliation_summary)) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains an invalid reconciliation summary.',
+      502,
+      null,
+    );
+  }
+  if (hasCamelSummary && !object(run.reconciliationSummary)) {
+    throw new FlowsApiError(
+      'Reconciliation discovery response contains an invalid reconciliation summary.',
+      502,
+      null,
+    );
+  }
+  for (const summary of [
+    ...(hasSnakeSummary ? [run.reconciliation_summary as ApiRecord] : []),
+    ...(hasCamelSummary ? [run.reconciliationSummary as ApiRecord] : []),
+  ]) {
+    validateReconciliationIssueList(summary.items);
+    validateReconciliationIssueList(summary.unresolved_items);
+    validateReconciliationIssueList(summary.unresolvedItems);
+    validateReconciliationIssueList(summary.resolved_items);
+    validateReconciliationIssueList(summary.resolvedItems);
+  }
+  return run;
+}
+
 function parseReconciliationRunsEnvelope(value: unknown): ReconciliationRunsEnvelope {
   if (!object(value)) {
     throw new FlowsApiError('Reconciliation discovery returned an unexpected response.', 502, null);
   }
-  if (!Array.isArray(value.runs) || !value.runs.every(item => object(item))) {
+  if (!Array.isArray(value.runs)) {
     throw new FlowsApiError('Reconciliation discovery response is missing a valid runs list.', 502, null);
   }
+  const runs = value.runs.map(validateReconciliationDiscoveryRun);
   if (typeof value.has_more !== 'boolean') {
     throw new FlowsApiError('Reconciliation discovery response is missing pagination status.', 502, null);
   }
@@ -393,9 +484,24 @@ function parseReconciliationRunsEnvelope(value: unknown): ReconciliationRunsEnve
   if (value.next_cursor !== null && typeof value.next_cursor !== 'string') {
     throw new FlowsApiError('Reconciliation discovery response has an invalid pagination cursor.', 502, null);
   }
-  if (value.has_more && (typeof value.next_cursor !== 'string' || value.next_cursor.trim().length === 0)) {
+  const hasUsableCursor = typeof value.next_cursor === 'string' && value.next_cursor.trim().length > 0;
+  if (value.has_more && !hasUsableCursor) {
     throw new FlowsApiError(
       'Reconciliation discovery indicated more results without a valid pagination cursor.',
+      502,
+      null,
+    );
+  }
+  if (value.scan_truncated && !value.has_more) {
+    throw new FlowsApiError(
+      'Reconciliation discovery reported a truncated scan with contradictory pagination status.',
+      502,
+      null,
+    );
+  }
+  if (value.scan_truncated && !hasUsableCursor) {
+    throw new FlowsApiError(
+      'Reconciliation discovery reported a truncated scan without a valid pagination cursor.',
       502,
       null,
     );
@@ -408,7 +514,7 @@ function parseReconciliationRunsEnvelope(value: unknown): ReconciliationRunsEnve
     throw new FlowsApiError('Reconciliation discovery response has an invalid priority mode.', 502, null);
   }
   return {
-    runs: value.runs,
+    runs,
     ...(typeof value.include_resolved === 'boolean' ? { include_resolved: value.include_resolved } : {}),
     ...(value.priority ? { priority: value.priority } : {}),
     has_more: value.has_more,

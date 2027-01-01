@@ -50,11 +50,16 @@ ensureBrowserBuffer();
 
 const EVERY_AUTOMATION = '*';
 
-interface SelectedReviewTarget {
+interface SelectedInspectionTarget {
   readonly runId: string;
   readonly ledgerActionId?: string;
   readonly focusStepId?: string;
   readonly stepRecordId?: string;
+}
+
+interface SelectedApprovalTarget {
+  readonly runId: string;
+  readonly actionId: string;
 }
 
 interface PendingApprovalOption {
@@ -121,15 +126,20 @@ function collectPendingApprovals(
   rows: readonly StudioRunStep[] = [],
 ): readonly PendingApprovalOption[] {
   const byActionId = new Map<string, PendingApprovalOption>();
+  const nonWaitingActionIds = new Set<string>();
 
   for (const step of rows) {
-    if (step.status !== 'waiting_approval' || !step.actionId) continue;
-    byActionId.set(step.actionId, {
-      actionId: step.actionId,
-      nodeId: step.nodeId || null,
-      stepRecordId: step.id ?? null,
-      targetLabel: extractApprovalTargetLabel(step),
-    });
+    if (!step.actionId) continue;
+    if (step.status === 'waiting_approval') {
+      byActionId.set(step.actionId, {
+        actionId: step.actionId,
+        nodeId: step.nodeId || null,
+        stepRecordId: step.id ?? null,
+        targetLabel: extractApprovalTargetLabel(step),
+      });
+    } else {
+      nonWaitingActionIds.add(step.actionId);
+    }
   }
 
   const summaryItems = run.reconciliationSummary?.items ?? run.reconciliation_summary?.items ?? [];
@@ -140,6 +150,9 @@ function collectPendingApprovals(
       item.resolved ||
       !item.ledgerActionId
     ) {
+      continue;
+    }
+    if (nonWaitingActionIds.has(item.ledgerActionId) && !byActionId.has(item.ledgerActionId)) {
       continue;
     }
     const existing = byActionId.get(item.ledgerActionId);
@@ -158,7 +171,12 @@ function collectPendingApprovals(
     }
   }
 
-  if (byActionId.size === 0 && run.pendingActionId) {
+  if (
+    byActionId.size === 0 &&
+    run.pendingActionId &&
+    runState(run).filter === 'waiting_approval' &&
+    !nonWaitingActionIds.has(run.pendingActionId)
+  ) {
     byActionId.set(run.pendingActionId, {
       actionId: run.pendingActionId,
       nodeId: null,
@@ -256,6 +274,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
     extraReconciliationState.basePage === baseReconciliationPage
       ? extraReconciliationState
       : null;
+  const [stepsRefreshVersion, setStepsRefreshVersion] = useState(0);
   const refreshAll = useCallback(() => {
     setExtraReconciliationState({
       basePage: undefined,
@@ -265,6 +284,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       nextCursor: null,
       error: null,
     });
+    setStepsRefreshVersion(version => version + 1);
     retry();
     retryReconciliation();
   }, [retry, retryReconciliation]);
@@ -273,13 +293,15 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const [last, setLast] = useState<RunList>();
   if (resource.state === 'ready' && resource.data !== last) setLast(resource.data);
   const [chosen, setChosen] = useState<string>();
-  const [selectedReviewTarget, setSelectedReviewTarget] = useState<SelectedReviewTarget | null>(null);
+  const [selectedInspection, setSelectedInspection] = useState<SelectedInspectionTarget | null>(null);
+  const [selectedApproval, setSelectedApproval] = useState<SelectedApprovalTarget | null>(null);
   // Another link opens its own run, whatever was opened or hidden before.
   const [followed, setFollowed] = useState(wanted);
   if (followed !== wanted) {
     setFollowed(wanted);
     setChosen(undefined);
-    setSelectedReviewTarget(null);
+    setSelectedInspection(null);
+    setSelectedApproval(null);
   }
   const [again, setAgain] = useState<Again>();
   const [busy, setBusy] = useState(false);
@@ -536,6 +558,17 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const missingRun = !notice && !!wanted && linked.state !== 'loading' && !opened && !loaded?.some(run => run.id === wanted);
   const now = new Date();
 
+  const clearRunApprovalSelection = useCallback((runId: string) => {
+    setSelectedApproval(prev => (prev?.runId === runId ? null : prev));
+    setSelectedInspection(prev => (prev?.runId === runId ? null : prev));
+    setLoadedStepsByRunId(prev => {
+      if (!prev.has(runId)) return prev;
+      const next = new Map(prev);
+      next.delete(runId);
+      return next;
+    });
+  }, []);
+
   async function decideApproval(run: StudioRun, actionId: string, decision: 'approved' | 'declined', reasonText?: string) {
     if (!dataSource.submitApproval || approvalBusyRunId) return;
     setApprovalBusyRunId(run.id);
@@ -548,6 +581,7 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
       });
       setDeclineTarget(null);
       setDeclineReason('');
+      clearRunApprovalSelection(run.id);
       setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
       refreshAll();
     } catch (reason) {
@@ -586,17 +620,17 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
   const featured = shown?.find(run => run.id === openId && runState(run).filter === 'failed');
   const remaining = shown?.filter(run => run !== featured) ?? [];
   const renderRun = (run: StudioRun) => {
-    const runTarget =
-      selectedReviewTarget && selectedReviewTarget.runId === run.id ? selectedReviewTarget : null;
+    const runInspection =
+      selectedInspection && selectedInspection.runId === run.id ? selectedInspection : null;
     const loadedStepsForRun = loadedStepsByRunId.get(run.id);
     const pendingApprovalsForRow = collectPendingApprovals(run, loadedStepsForRun);
+    const selectedPendingForRow =
+      selectedApproval && selectedApproval.runId === run.id
+        ? pendingApprovalsForRow.find(opt => opt.actionId === selectedApproval.actionId)
+        : undefined;
     const effectiveRowActionId =
-      runTarget?.ledgerActionId ??
-      (pendingApprovalsForRow.length === 1
-        ? pendingApprovalsForRow[0]!.actionId
-        : pendingApprovalsForRow.length === 0
-          ? run.pendingActionId
-          : undefined);
+      selectedPendingForRow?.actionId ??
+      (pendingApprovalsForRow.length === 1 ? pendingApprovalsForRow[0]!.actionId : undefined);
     const hasMultiplePendingApprovals = pendingApprovalsForRow.length > 1;
     return (
       <RunRow
@@ -611,8 +645,11 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
             if (openId !== run.id && runState(run).filter === 'failed') setParam({ run: run.id, status: 'failed' });
             const nextId = openId === run.id ? '' : run.id;
             setChosen(nextId);
-            if (!nextId || selectedReviewTarget?.runId !== nextId) {
-              setSelectedReviewTarget(null);
+            if (!nextId || selectedInspection?.runId !== nextId) {
+              setSelectedInspection(null);
+            }
+            if (!nextId || selectedApproval?.runId !== nextId) {
+              setSelectedApproval(null);
             }
           }}
         actionLedgerUrl={actionLedgerUrl}
@@ -639,18 +676,25 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
           dataSource={dataSource}
           actionLedgerUrl={actionLedgerUrl}
           mayRunAgain={mayRunAgain}
-          selectedLedgerActionId={runTarget?.ledgerActionId}
-          selectedFocusStepId={runTarget?.focusStepId}
-          selectedStepRecordId={runTarget?.stepRecordId}
-          onSelectActionId={actionId => {
-            setSelectedReviewTarget(prev => ({
+          stepsRefreshVersion={stepsRefreshVersion}
+          selectedApprovalActionId={
+            selectedApproval && selectedApproval.runId === run.id ? selectedApproval.actionId : undefined
+          }
+          selectedInspectionActionId={runInspection?.ledgerActionId}
+          selectedFocusStepId={runInspection?.focusStepId}
+          selectedStepRecordId={runInspection?.stepRecordId}
+          onSelectApprovalOption={option => {
+            setSelectedApproval({ runId: run.id, actionId: option.actionId });
+            setSelectedInspection({
               runId: run.id,
-              ledgerActionId: actionId,
-              ...(prev && prev.runId === run.id && prev.focusStepId ? { focusStepId: prev.focusStepId } : {}),
-            }));
+              ledgerActionId: option.actionId,
+              ...(option.nodeId ? { focusStepId: option.nodeId } : {}),
+              ...(option.stepRecordId ? { stepRecordId: option.stepRecordId } : {}),
+            });
           }}
           onStepsLoaded={handleRunStepsLoaded}
           onApprovalDecided={decision => {
+            clearRunApprovalSelection(run.id);
             setNotice(decision === 'approved' ? 'Approval submitted. The run is resuming.' : 'Approval declined.');
             refreshAll();
           }}
@@ -708,12 +752,22 @@ function RunsForSource({ dataSource, replay, actionLedgerUrl }: {
           onSelectCategory={setQueueCategory}
           onInspectItem={item => {
             setChosen(item.runId);
-            setSelectedReviewTarget({
+            setSelectedInspection({
               runId: item.runId,
               ...(item.ledgerActionId ? { ledgerActionId: item.ledgerActionId } : {}),
               ...(item.focusStepId ? { focusStepId: item.focusStepId } : {}),
               ...(item.stepRecordId ? { stepRecordId: item.stepRecordId } : {}),
             });
+            if (
+              item.category === 'approval_attention' &&
+              item.detailKind === 'waiting_approval' &&
+              !item.resolved &&
+              item.ledgerActionId
+            ) {
+              setSelectedApproval({ runId: item.runId, actionId: item.ledgerActionId });
+            } else {
+              setSelectedApproval(prev => (prev?.runId === item.runId ? null : prev));
+            }
           }}
           buildInspectHref={item =>
             item.flowSlug
@@ -889,7 +943,14 @@ export function RunRow({
       : runUnknownProvenance
         ? 'unknown'
         : undefined;
-  const rowActionId = selectedActionId ?? (pendingApprovalCount <= 1 ? run.pendingActionId : undefined);
+  const pendingApprovals = collectPendingApprovals(run, loadedSteps);
+  const rowActionId =
+    selectedActionId && pendingApprovals.some(opt => opt.actionId === selectedActionId)
+      ? selectedActionId
+      : pendingApprovals.length === 1
+        ? pendingApprovals[0]!.actionId
+        : undefined;
+  const effectivePendingCount = pendingApprovalCount > 0 ? pendingApprovalCount : pendingApprovals.length;
   const review = state.filter === 'waiting_approval' && ledgerHref(actionLedgerUrl, rowActionId);
   const ongoing = state.filter === 'running' || state.filter === 'waiting_approval';
   const openFor = ongoing && run.startedAt ? now.getTime() - Date.parse(run.startedAt) : 0;
@@ -963,7 +1024,7 @@ export function RunRow({
           )}
         </div>
         <div className="runs-next">
-          {state.filter === 'waiting_approval' && onApprovalDecision && rowActionId && pendingApprovalCount <= 1 && (
+          {state.filter === 'waiting_approval' && onApprovalDecision && rowActionId && effectivePendingCount <= 1 && (
             <>
               <button
                 type="button"
@@ -983,8 +1044,8 @@ export function RunRow({
               </button>
             </>
           )}
-          {state.filter === 'waiting_approval' && pendingApprovalCount > 1 && !open && (
-            <Badge tone="warn">{pendingApprovalCount} approvals waiting</Badge>
+          {state.filter === 'waiting_approval' && effectivePendingCount > 1 && !open && (
+            <Badge tone="warn">{effectivePendingCount} approvals waiting</Badge>
           )}
           {review && (
             <LedgerLink href={review} icon={false}>
@@ -1015,10 +1076,12 @@ function RunDetail({
   dataSource,
   actionLedgerUrl,
   mayRunAgain,
-  selectedLedgerActionId,
+  stepsRefreshVersion = 0,
+  selectedApprovalActionId,
+  selectedInspectionActionId,
   selectedFocusStepId,
   selectedStepRecordId,
-  onSelectActionId,
+  onSelectApprovalOption,
   onStepsLoaded,
   onApprovalDecided,
   onRunAgain,
@@ -1027,10 +1090,12 @@ function RunDetail({
   dataSource: StudioDataSource;
   actionLedgerUrl?: string;
   mayRunAgain: boolean;
-  selectedLedgerActionId?: string;
+  stepsRefreshVersion?: number;
+  selectedApprovalActionId?: string;
+  selectedInspectionActionId?: string;
   selectedFocusStepId?: string;
   selectedStepRecordId?: string;
-  onSelectActionId?: (actionId: string) => void;
+  onSelectApprovalOption?: (option: PendingApprovalOption) => void;
   showSubject: (order?: string) => void;
   onStepsLoaded?: (runId: string, steps: readonly StudioRunStep[]) => void;
   onApprovalDecided?: (decision: 'approved' | 'declined') => void;
@@ -1040,13 +1105,16 @@ function RunDetail({
   const stepName = snapshot.name;
 
   const [resource, retry] = useResource(useCallback(() => dataSource.getRunSteps(run.id), [dataSource, run.id]));
-  const currentPropKey = `${run.id}:${selectedLedgerActionId ?? ''}:${selectedStepRecordId ?? ''}`;
-  const [selectionState, setSelectionState] = useState<{
-    readonly propKey: string;
-    readonly actionId: string | undefined;
-  }>({ propKey: currentPropKey, actionId: undefined });
-  const manualActionId =
-    selectionState.propKey === currentPropKey ? selectionState.actionId : undefined;
+  const retryRef = useRef(retry);
+  useEffect(() => {
+    retryRef.current = retry;
+  });
+  const lastRefreshVersion = useRef(stepsRefreshVersion);
+  useEffect(() => {
+    if (lastRefreshVersion.current === stepsRefreshVersion) return;
+    lastRefreshVersion.current = stepsRefreshVersion;
+    retryRef.current();
+  }, [stepsRefreshVersion]);
   useEffect(() => {
     showSubject(resource.state === 'ready' ? recordedOrder(resource.data) : undefined);
     if (resource.state === 'ready') onStepsLoaded?.(run.id, resource.data);
@@ -1071,40 +1139,22 @@ function RunDetail({
         const stopped = steps[stoppedAt];
 
         const pendingApprovals = collectPendingApprovals(run, rows);
-        const propMatchedActionId =
-          selectedLedgerActionId ??
-          (selectedStepRecordId
-            ? pendingApprovals.find(opt => opt.stepRecordId === selectedStepRecordId)?.actionId
-            : undefined);
-        const desiredActionId = manualActionId ?? propMatchedActionId;
-        const activePendingApproval =
-          (desiredActionId
-            ? pendingApprovals.find(opt => opt.actionId === desiredActionId) ?? {
-                actionId: desiredActionId,
-                nodeId: selectedFocusStepId ?? null,
-                stepRecordId: selectedStepRecordId ?? null,
-                targetLabel: extractApprovalTargetLabel(
-                  rows.find(
-                    step =>
-                      step.actionId === desiredActionId ||
-                      (selectedStepRecordId !== undefined && step.id === selectedStepRecordId),
-                  ),
-                ),
-              }
+        const activePendingApproval: PendingApprovalOption | undefined =
+          (selectedApprovalActionId
+            ? pendingApprovals.find(opt => opt.actionId === selectedApprovalActionId)
             : undefined) ??
           pendingApprovals.find(opt => opt.actionId === run.pendingActionId) ??
           pendingApprovals[0];
 
+        const actionableApprovalId = activePendingApproval?.actionId;
         const actionId =
-          activePendingApproval?.actionId ??
-          run.pendingActionId ??
+          actionableApprovalId ??
+          selectedInspectionActionId ??
           stopped?.actionId ??
           steps.findLast(step => step.actionId)?.actionId;
         const activeApprovalStepLabel = activePendingApproval?.nodeId
           ? stepName(activePendingApproval.nodeId)
-          : selectedFocusStepId
-            ? stepName(selectedFocusStepId)
-            : null;
+          : null;
         const activeApprovalTargetLabel = activePendingApproval
           ? [activeApprovalStepLabel, activePendingApproval.targetLabel].filter(Boolean).join(' · ') ||
             activePendingApproval.actionId
@@ -1123,7 +1173,14 @@ function RunDetail({
         );
         const restartable = stopped && !run.dryRun && !run.isEmbeddedChild && run.trigger?.type !== 'subflow';
 
-        const inlineApproval = state.filter === 'waiting_approval' && mayRunAgain && Boolean(dataSource.submitApproval) && Boolean(actionId);
+        const inlineApproval =
+          state.filter === 'waiting_approval' &&
+          mayRunAgain &&
+          Boolean(dataSource.submitApproval) &&
+          Boolean(actionableApprovalId);
+        const inspectingDifferentAction = Boolean(
+          selectedInspectionActionId && actionableApprovalId && selectedInspectionActionId !== actionableApprovalId,
+        );
         const resolvedEvidence =
           run.reconciliationResolution ??
           (run.reconciliationSummary?.resolved
@@ -1190,10 +1247,10 @@ function RunDetail({
                   Run again from step {stoppedAt + 1}
                 </Button>
               )}
-              {inlineApproval && actionId && (
+              {inlineApproval && actionableApprovalId && (
                 <div
                   className="runs-approval-targeting"
-                  data-selected-approval-action={actionId}
+                  data-selected-approval-action={actionableApprovalId}
                 >
                   {pendingApprovals.length > 1 && (
                     <div
@@ -1203,7 +1260,7 @@ function RunDetail({
                       data-approval-picker="true"
                     >
                       {pendingApprovals.map(opt => {
-                        const isSelected = opt.actionId === actionId;
+                        const isSelected = opt.actionId === actionableApprovalId;
                         const optStepLabel = opt.nodeId ? stepName(opt.nodeId) : 'Approval';
                         const optLabel = opt.targetLabel
                           ? `${optStepLabel} · ${opt.targetLabel}`
@@ -1215,10 +1272,7 @@ function RunDetail({
                             className={`studio-button${isSelected ? ' is-active' : ''}`}
                             aria-pressed={isSelected}
                             data-approval-option={opt.actionId}
-                            onClick={() => {
-                              setSelectionState({ propKey: currentPropKey, actionId: opt.actionId });
-                              onSelectActionId?.(opt.actionId);
-                            }}
+                            onClick={() => onSelectApprovalOption?.(opt)}
                           >
                             <span>{optLabel}</span>{' '}
                             <code className="mono">{opt.actionId}</code>
@@ -1227,16 +1281,16 @@ function RunDetail({
                       })}
                     </div>
                   )}
-                  {(pendingApprovals.length > 1 || Boolean(selectedLedgerActionId)) && (
+                  {(pendingApprovals.length > 1 || Boolean(selectedApprovalActionId) || inspectingDifferentAction) && (
                     <p className="studio-muted" data-approval-target-summary="true">
-                      Targeted approval: <strong>{activeApprovalTargetLabel ?? actionId}</strong>{' '}
-                      <code className="mono">({actionId})</code>
+                      Targeted approval: <strong>{activeApprovalTargetLabel ?? actionableApprovalId}</strong>{' '}
+                      <code className="mono">({actionableApprovalId})</code>
                     </p>
                   )}
                   <InlineApprovalControls
-                    key={actionId}
+                    key={actionableApprovalId}
                     runId={run.id}
-                    actionId={actionId}
+                    actionId={actionableApprovalId}
                     targetLabel={activeApprovalTargetLabel}
                     dataSource={dataSource}
                     onDecided={decision => onApprovalDecided?.(decision)}
@@ -1285,7 +1339,17 @@ function RunDetail({
                   const stepKey = step.id ?? (step.actionId ? `${step.nodeId}:${step.actionId}` : step.nodeId);
                   const isFocusedStep = Boolean(
                     (selectedStepRecordId && step.id === selectedStepRecordId) ||
-                      (actionId && step.actionId === actionId && step.status === 'waiting_approval'),
+                      (selectedInspectionActionId && step.actionId === selectedInspectionActionId) ||
+                      (!selectedStepRecordId &&
+                        !selectedInspectionActionId &&
+                        selectedFocusStepId &&
+                        step.nodeId === selectedFocusStepId) ||
+                      (!selectedStepRecordId &&
+                        !selectedInspectionActionId &&
+                        !selectedFocusStepId &&
+                        actionableApprovalId &&
+                        step.actionId === actionableApprovalId &&
+                        step.status === 'waiting_approval'),
                   );
                   const stepTargetLabel =
                     step.status === 'waiting_approval' ? extractApprovalTargetLabel(step) : null;

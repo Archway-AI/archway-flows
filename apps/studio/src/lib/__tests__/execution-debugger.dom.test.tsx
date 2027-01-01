@@ -1835,4 +1835,596 @@ describe('ReconciliationQueueBanner on RunsPage', () => {
     expect(host.querySelector('[data-reconciliation-queue="unavailable"]')).toBeNull();
     expect(host.querySelector('[data-reconciliation-queue="active"]')).toBeNull();
   });
+
+  it('P1-16-01: keeps single authoritative approval selection across Review A -> select B -> Review A -> Approve and Decline', async () => {
+    const runId = 'run_v16_repeated_select';
+    const submittedApprovals: Array<{ url: string; body: unknown }> = [];
+    let stepsFetchCount = 0;
+    let actionADecided: 'approved' | 'declined' | null = null;
+
+    const buildRunPayload = () => ({
+      id: runId,
+      flow_slug: 'shopify-webhook-high-value-hold-slack',
+      flow_title: 'Shopify High-Value Hold',
+      status: 'waiting_approval',
+      started_at: '2027-01-15T12:00:00.000Z',
+      awaiting_approval: true,
+      pending_action_id: 'act_hold_2',
+      has_simulated_steps: false,
+      provenance_mode: 'fully_live',
+      reconciliation_summary: {
+        payment_reconciliation_count: 0,
+        first_payment_step_id: null,
+        first_payment_settlement_status: null,
+        first_payment_receipt_id: null,
+        truncated_fulfillment_count: 0,
+        first_truncated_step_id: null,
+        routed_error_count: 0,
+        first_routed_error_step_id: null,
+        first_routed_error_tool_name: null,
+        recorded_step_count: 2,
+        simulated_step_count: 0,
+        live_step_count: 2,
+        unattested_external_step_count: 0,
+        provenance_mode: 'fully_live',
+        items: [
+          ...(actionADecided
+            ? []
+            : [
+                {
+                  issue_key: 'approval_attention:act_hold_1:1111aaaa2222bbbb',
+                  category: 'approval_attention',
+                  step_id: 'act_hold_1',
+                  node_id: 'approve_hold',
+                  step_record_id: 'step_hold_1',
+                  ledger_action_id: 'act_hold_1',
+                  evidence_digest: '1111aaaa2222bbbb',
+                  detail_kind: 'waiting_approval',
+                  resolved: false,
+                  resolution: null,
+                },
+              ]),
+          {
+            issue_key: 'approval_attention:act_hold_2:3333cccc4444dddd',
+            category: 'approval_attention',
+            step_id: 'act_hold_2',
+            node_id: 'approve_hold',
+            step_record_id: 'step_hold_2',
+            ledger_action_id: 'act_hold_2',
+            evidence_digest: '3333cccc4444dddd',
+            detail_kind: 'waiting_approval',
+            resolved: false,
+            resolution: null,
+          },
+        ],
+        resolved: false,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_note: null,
+      },
+    });
+
+    const buildStepsPayload = () => [
+      {
+        id: 'step_hold_1',
+        node_id: 'approve_hold',
+        attempt: 1,
+        status: actionADecided ? 'succeeded' : 'waiting_approval',
+        ledger_action_id: 'act_hold_1',
+        input_json: { order_id: 'ord_9101', order_number: '#9101', fulfillment_order_id: 'fo_1' },
+        ...(actionADecided
+          ? { output_json: { decision: actionADecided === 'approved' ? 'approved' : 'rejected', actionId: 'act_hold_1' } }
+          : {}),
+      },
+      {
+        id: 'step_hold_2',
+        node_id: 'approve_hold',
+        attempt: 2,
+        status: 'waiting_approval',
+        ledger_action_id: 'act_hold_2',
+        input_json: { order_id: 'ord_9101', order_number: '#9101', fulfillment_order_id: 'fo_2' },
+      },
+    ];
+
+    const runScenario = async (mode: 'approved' | 'declined') => {
+      submittedApprovals.length = 0;
+      stepsFetchCount = 0;
+      actionADecided = null;
+
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/v1/flows')) {
+          return new Response(
+            JSON.stringify({
+              flows: [{ slug: 'shopify-webhook-high-value-hold-slack', title: 'Shopify High-Value Hold', status: 'active' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes(`/v1/runs/${runId}/steps`)) {
+          stepsFetchCount += 1;
+          return new Response(JSON.stringify({ steps: buildStepsPayload() }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes(`/v1/runs/${runId}/human-input`) && init?.method === 'POST') {
+          const parsedBody = init.body ? JSON.parse(String(init.body)) : null;
+          submittedApprovals.push({ url, body: parsedBody });
+          if (parsedBody?.actionId === 'act_hold_1') {
+            actionADecided = mode;
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/v1/runs/reconciliation')) {
+          return new Response(
+            JSON.stringify({
+              runs: [buildRunPayload()],
+              include_resolved: false,
+              priority: 'financial',
+              has_more: false,
+              scan_truncated: false,
+              next_cursor: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/v1/runs')) {
+          return new Response(JSON.stringify({ runs: [buildRunPayload()] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+
+      const ds = createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows', fetch: fetchSpy }));
+      const host = await mount(
+        <StudioSessionContext.Provider
+          value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+        >
+          <RunsPage apiEnabled />
+        </StudioSessionContext.Provider>,
+      );
+
+      // 1. Click Review on A (act_hold_1)
+      const reviewA1 = host.querySelector<HTMLButtonElement>('[data-reconciliation-focus-action="act_hold_1"]')!;
+      expect(reviewA1).not.toBeNull();
+      await act(async () => {
+        reviewA1.click();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(host.querySelector('[data-selected-approval-action]')?.getAttribute('data-selected-approval-action')).toBe(
+        'act_hold_1',
+      );
+
+      // 2. Select B (act_hold_2) in picker
+      const pickB = host.querySelector<HTMLButtonElement>('[data-approval-option="act_hold_2"]')!;
+      expect(pickB).not.toBeNull();
+      await act(async () => {
+        pickB.click();
+      });
+      expect(host.querySelector('[data-selected-approval-action]')?.getAttribute('data-selected-approval-action')).toBe(
+        'act_hold_2',
+      );
+
+      // 3. Click Review on A (act_hold_1) AGAIN -> MUST target act_hold_1, NEVER revert to act_hold_2!
+      const reviewA2 = host.querySelector<HTMLButtonElement>('[data-reconciliation-focus-action="act_hold_1"]')!;
+      expect(reviewA2).not.toBeNull();
+      await act(async () => {
+        reviewA2.click();
+      });
+      expect(host.querySelector('[data-selected-approval-action]')?.getAttribute('data-selected-approval-action')).toBe(
+        'act_hold_1',
+      );
+      expect(host.querySelector('[data-approval-target-summary="true"]')?.textContent).toContain('fo_1');
+
+      const stepsBeforeDecision = stepsFetchCount;
+
+      if (mode === 'approved') {
+        const approveBtn = Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-approval-action-id="act_hold_1"] button'),
+        ).find(btn => btn.textContent?.trim() === 'Approve');
+        expect(approveBtn).not.toBeNull();
+        await act(async () => {
+          approveBtn!.click();
+        });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(submittedApprovals).toEqual([
+          {
+            url: `/api/flows/v1/runs/${runId}/human-input`,
+            body: {
+              kind: 'approval',
+              actionId: 'act_hold_1',
+              decision: 'approved',
+            },
+          },
+        ]);
+      } else {
+        const declineBtn = Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-approval-action-id="act_hold_1"] button'),
+        ).find(btn => btn.textContent?.trim() === 'Decline');
+        expect(declineBtn).not.toBeNull();
+        await act(async () => {
+          declineBtn!.click();
+        });
+        const reasonInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Decline reason"]')!;
+        expect(reasonInput).not.toBeNull();
+        await act(async () => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+          setter.call(reasonInput, 'Decline reason strictly for hold A');
+          reasonInput.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        const confirmBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find(
+          btn => btn.textContent?.trim() === 'Decline approval',
+        );
+        expect(confirmBtn).not.toBeNull();
+        await act(async () => {
+          confirmBtn!.click();
+        });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(submittedApprovals).toEqual([
+          {
+            url: `/api/flows/v1/runs/${runId}/human-input`,
+            body: {
+              kind: 'approval',
+              actionId: 'act_hold_1',
+              decision: 'declined',
+              reason: 'Decline reason strictly for hold A',
+            },
+          },
+        ]);
+      }
+
+      // After decision, step evidence MUST refresh and act_hold_1 is cleared from active selection!
+      expect(stepsFetchCount).toBeGreaterThan(stepsBeforeDecision);
+      expect(host.querySelector('[data-selected-approval-action]')?.getAttribute('data-selected-approval-action')).toBe(
+        'act_hold_2',
+      );
+      expect(host.querySelector('[data-approval-action-id="act_hold_1"]')).toBeNull();
+
+      host.remove();
+    };
+
+    await runScenario('approved');
+    await runScenario('declined');
+  });
+
+  it('P2-16-01: reviewing a historical expired_approval focuses that step without offering actionable controls for act_expired_1', async () => {
+    const runId = 'run_v16_expired_and_pending';
+    const submittedApprovals: Array<{ url: string; body: unknown }> = [];
+
+    const mixedApprovalRun = {
+      id: runId,
+      flow_slug: 'shopify-webhook-high-value-hold-slack',
+      flow_title: 'Shopify High-Value Hold',
+      status: 'waiting_approval',
+      started_at: '2027-01-15T12:00:00.000Z',
+      awaiting_approval: true,
+      pending_action_id: 'act_pending_2',
+      has_simulated_steps: false,
+      provenance_mode: 'fully_live',
+      reconciliation_summary: {
+        payment_reconciliation_count: 0,
+        first_payment_step_id: null,
+        first_payment_settlement_status: null,
+        first_payment_receipt_id: null,
+        truncated_fulfillment_count: 0,
+        first_truncated_step_id: null,
+        expired_approval_count: 1,
+        first_expired_approval_step_id: 'approve_hold',
+        routed_error_count: 0,
+        first_routed_error_step_id: null,
+        first_routed_error_tool_name: null,
+        recorded_step_count: 2,
+        simulated_step_count: 0,
+        live_step_count: 2,
+        unattested_external_step_count: 0,
+        provenance_mode: 'fully_live',
+        items: [
+          {
+            issue_key: 'approval_attention:act_expired_1:aaaa1111bbbb2222',
+            category: 'approval_attention',
+            step_id: 'act_expired_1',
+            node_id: 'approve_hold',
+            step_record_id: 'step_expired_1',
+            ledger_action_id: 'act_expired_1',
+            evidence_digest: 'aaaa1111bbbb2222',
+            detail_kind: 'expired_approval',
+            resolved: false,
+            resolution: null,
+          },
+          {
+            issue_key: 'approval_attention:act_pending_2:cccc3333dddd4444',
+            category: 'approval_attention',
+            step_id: 'act_pending_2',
+            node_id: 'approve_hold',
+            step_record_id: 'step_pending_2',
+            ledger_action_id: 'act_pending_2',
+            evidence_digest: 'cccc3333dddd4444',
+            detail_kind: 'waiting_approval',
+            resolved: false,
+            resolution: null,
+          },
+        ],
+        resolved: false,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_note: null,
+      },
+    };
+
+    const mixedApprovalSteps = [
+      {
+        id: 'step_expired_1',
+        node_id: 'approve_hold',
+        attempt: 1,
+        status: 'succeeded',
+        ledger_action_id: 'act_expired_1',
+        input_json: { order_id: 'ord_9201', order_number: '#9201', fulfillment_order_id: 'fo_expired_1' },
+        output_json: { decision: 'expired', actionId: 'act_expired_1' },
+      },
+      {
+        id: 'step_pending_2',
+        node_id: 'approve_hold',
+        attempt: 2,
+        status: 'waiting_approval',
+        ledger_action_id: 'act_pending_2',
+        input_json: { order_id: 'ord_9201', order_number: '#9201', fulfillment_order_id: 'fo_pending_2' },
+      },
+    ];
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/flows')) {
+        return new Response(
+          JSON.stringify({
+            flows: [{ slug: 'shopify-webhook-high-value-hold-slack', title: 'Shopify High-Value Hold', status: 'active' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes(`/v1/runs/${runId}/steps`)) {
+        return new Response(JSON.stringify({ steps: mixedApprovalSteps }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes(`/v1/runs/${runId}/human-input`) && init?.method === 'POST') {
+        submittedApprovals.push({
+          url,
+          body: init.body ? JSON.parse(String(init.body)) : null,
+        });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/runs/reconciliation')) {
+        return new Response(
+          JSON.stringify({
+            runs: [mixedApprovalRun],
+            include_resolved: false,
+            priority: 'financial',
+            has_more: false,
+            scan_truncated: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/runs')) {
+        return new Response(JSON.stringify({ runs: [mixedApprovalRun] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+
+    const ds = createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows', fetch: fetchSpy }));
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    // Click Review specifically on the historical expired_approval (act_expired_1)
+    const reviewExpiredBtn = host.querySelector<HTMLButtonElement>(
+      '[data-reconciliation-focus-action="act_expired_1"]',
+    )!;
+    expect(reviewExpiredBtn).not.toBeNull();
+    await act(async () => {
+      reviewExpiredBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Historical expired step IS focused for inspection
+    const expiredStepRow = host.querySelector('[data-step-action-id="act_expired_1"]');
+    expect(expiredStepRow?.getAttribute('data-focused-step')).toBe('true');
+
+    // act_expired_1 MUST NEVER be offered as an actionable approval target!
+    expect(host.querySelector('[data-approval-action-id="act_expired_1"]')).toBeNull();
+    expect(host.querySelector('[data-approval-option="act_expired_1"]')).toBeNull();
+    expect(host.querySelector('[data-selected-approval-action]')?.getAttribute('data-selected-approval-action')).toBe(
+      'act_pending_2',
+    );
+    expect(host.querySelector('[data-approval-action-id="act_pending_2"]')).not.toBeNull();
+
+    // Clicking the row-level Approve button MUST target act_pending_2, NEVER act_expired_1
+    const rowApproveBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('.runs-next button')).find(btn =>
+      btn.textContent?.startsWith('Approve'),
+    );
+    expect(rowApproveBtn).not.toBeNull();
+    await act(async () => {
+      rowApproveBtn!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(submittedApprovals).toEqual([
+      {
+        url: `/api/flows/v1/runs/${runId}/human-input`,
+        body: {
+          kind: 'approval',
+          actionId: 'act_pending_2',
+          decision: 'approved',
+        },
+      },
+    ]);
+  });
+
+  it('P2-16-04: shows Reconciliation discovery unavailable with Retry for malformed nested financial items and contradictory scan_truncated pagination', async () => {
+    const healthyRun = {
+      id: 'run_healthy_v16_discovery',
+      flow_slug: 'high-risk-capture',
+      flow_title: 'High-risk capture',
+      status: 'succeeded',
+      started_at: '2027-01-15T12:00:00.000Z',
+      finished_at: '2027-01-15T12:00:01.000Z',
+      awaiting_approval: false,
+      pending_action_id: null,
+      has_simulated_steps: false,
+      provenance_mode: 'fully_live',
+      reconciliation_summary: {
+        payment_reconciliation_count: 0,
+        first_payment_step_id: null,
+        first_payment_settlement_status: null,
+        first_payment_receipt_id: null,
+        truncated_fulfillment_count: 0,
+        first_truncated_step_id: null,
+        routed_error_count: 0,
+        first_routed_error_step_id: null,
+        first_routed_error_tool_name: null,
+        recorded_step_count: 1,
+        simulated_step_count: 0,
+        live_step_count: 1,
+        unattested_external_step_count: 0,
+        provenance_mode: 'fully_live',
+        items: [],
+        unresolved_items: [],
+        resolved_items: [],
+        unresolved_count: 0,
+        resolved_count: 0,
+        resolved: false,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_note: null,
+      },
+    };
+
+    const responses: Array<() => Response> = [
+      () =>
+        new Response(
+          JSON.stringify({
+            runs: [
+              {
+                id: 'run_1',
+                status: 'succeeded',
+                reconciliation_summary: {
+                  items: [{ category: 'capture_reconciliation' }],
+                },
+              },
+            ],
+            has_more: false,
+            scan_truncated: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      () =>
+        new Response(
+          JSON.stringify({
+            runs: [],
+            has_more: false,
+            scan_truncated: true,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      () =>
+        new Response(
+          JSON.stringify({
+            runs: [],
+            include_resolved: false,
+            priority: 'financial',
+            has_more: false,
+            scan_truncated: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    ];
+    let reconCallIndex = 0;
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/flows')) {
+        return new Response(
+          JSON.stringify({ flows: [{ slug: 'high-risk-capture', title: 'High-risk capture', status: 'active' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/runs/reconciliation')) {
+        const factory = responses[Math.min(reconCallIndex, responses.length - 1)]!;
+        reconCallIndex += 1;
+        return factory();
+      }
+      if (url.includes('/v1/runs')) {
+        return new Response(JSON.stringify({ runs: [healthyRun] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+
+    const ds = createApiDataSource(new FlowsApiClient({ baseUrl: '/api/flows', fetch: fetchSpy }));
+    const host = await mount(
+      <StudioSessionContext.Provider
+        value={{ apiEnabled: true, dataSource: ds, bindings: {} as never, operations: {} as Wave5cClient }}
+      >
+        <RunsPage apiEnabled />
+      </StudioSessionContext.Provider>,
+    );
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const banner = host.querySelector('[data-reconciliation-queue="unavailable"]');
+      expect(banner, `v16 malformed discovery payload #${attempt + 1} must show unavailable banner`).not.toBeNull();
+      expect(banner?.textContent).toContain('Reconciliation discovery unavailable');
+      const retryBtn = banner?.querySelector<HTMLButtonElement>('[data-reconciliation-retry="true"]');
+      expect(retryBtn).not.toBeNull();
+
+      await act(async () => {
+        retryBtn!.click();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
+
+    // Recovers cleanly to healthy on valid envelope
+    expect(host.querySelector('[data-reconciliation-queue="unavailable"]')).toBeNull();
+    expect(host.querySelector('[data-reconciliation-queue="active"]')).toBeNull();
+  });
 });
