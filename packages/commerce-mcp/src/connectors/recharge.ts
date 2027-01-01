@@ -14,6 +14,15 @@ function nonEmptyStr(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/**
+ * Serialize canonical unsigned base-10 integers (including 64-bit IDs > Number.MAX_SAFE_INTEGER)
+ * as exact RFC 8259 JSON integer literals without IEEE-754 Number() precision loss, while
+ * JSON-escaping non-numeric or leading-zero identifiers safely as strings.
+ */
+function serializeJsonIntegerOrString(value: string): string {
+  return /^(?:0|[1-9]\d*)$/.test(value) ? value : JSON.stringify(value);
+}
+
 export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<string, ToolHandler> {
   const headers = (withBody = false): Record<string, string> => ({
     'x-recharge-access-token': cfg.apiToken,
@@ -58,14 +67,13 @@ export function createRechargeHandlers(cfg: RechargeProviderConfig): Record<stri
       const url = new URL(`${cfg.baseUrl}/charges/${encodedChargeId}/skip`);
       assertUrlWithinBase('recharge', cfg.baseUrl, url);
 
-      const purchaseItemId: number | string = /^\d+$/.test(rawSubId) ? Number(rawSubId) : rawSubId;
       const response = await boundedHttpFetch(
         'recharge',
         url.toString(),
         {
           method: 'POST',
           headers: headers(true),
-          body: JSON.stringify({ purchase_item_ids: [purchaseItemId] }),
+          body: `{"purchase_item_ids":[${serializeJsonIntegerOrString(rawSubId)}]}`,
         },
         ctx,
       );

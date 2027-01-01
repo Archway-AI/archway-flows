@@ -828,7 +828,7 @@ test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Re
   });
   const klaviyoStub = await startStubHttpServer(req => {
     assert.equal(req.headers.authorization, 'Klaviyo-API-Key pk_stub_123');
-    assert.equal(req.headers.revision, '2024-10-15');
+    assert.equal(req.headers.revision, '2026-07-15');
     const parsedUrl = new URL(req.url, 'http://localhost');
     const hasSubscriptionsField = parsedUrl.searchParams.get('additional-fields[profile]') === 'subscriptions';
     if (req.method === 'GET' && parsedUrl.searchParams.has('filter')) {
@@ -870,6 +870,11 @@ test('Slack (with idempotency dedupe), Stripe, Klaviyo, Gorgias, Zendesk, and Re
     if (req.url === '/api/tickets/42/messages') {
       return { body: { id: 901 } };
     }
+    const createdPayload = JSON.parse(req.body) as {
+      customer?: { email?: string };
+      messages?: Array<{ sender?: { email?: string } }>;
+    };
+    assert.equal(createdPayload.messages?.[0]?.sender?.email, createdPayload.customer?.email);
     return { status: 201, body: { id: 43, subject: 'Cancelled order', status: 'open' } };
   });
   const zendeskStub = await startStubHttpServer(req => {
@@ -1840,7 +1845,7 @@ test('new Shopify Admin 2026-10 mutations fail closed on userErrors at every ste
   await expectGqlError('shopify_publish_product', { product_id: '778', publication_id: '1' }, /Publication denied/);
 });
 
-test('P0.4 safe fulfillment hold ownership: returns newly created fulfillmentHold.id, releases only specified holdIds, and fails closed without hold_id or release_all', async (t) => {
+test('shopify_hold_fulfillment_order and release_fulfillment_order_hold preserve hold ownership and fail closed without hold_id or release_all', async (t) => {
   const existingFraudHold = 'gid://shopify/FulfillmentHold/1';
   const newlyCreatedHold = 'gid://shopify/FulfillmentHold/2';
   const releaseCalls: Array<{ query: string; variables: Record<string, unknown> }> = [];
@@ -2014,7 +2019,7 @@ test('P0.4 safe fulfillment hold ownership: returns newly created fulfillmentHol
   });
 });
 
-test('P0.5 fail-closed Shopify mutation outcomes: capture failure throws SHOPIFY_PAYMENT_FAILED, pending returns pending:true/captured:false, and null mutation payloads throw SHOPIFY_MUTATION_EMPTY_PAYLOAD', async (t) => {
+test('Shopify mutation outcomes fail closed on capture failure, report pending captures honestly, and reject null mutation payloads', async (t) => {
   let captureStatus: 'FAILURE' | 'ERROR' | 'PENDING' | 'NULL_TX' = 'FAILURE';
   const shopifyStub = await startStubHttpServer(req => {
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
@@ -2179,7 +2184,7 @@ test('P0.5 fail-closed Shopify mutation outcomes: capture failure throws SHOPIFY
   }
 });
 
-test('P0.6 Shopify 2026 OAuth client-credentials token manager: initial exchange, cached & concurrent reuse, proactive 5-minute buffer refresh, and single 401 retry', async (t) => {
+test('Shopify 2026 OAuth client-credentials token manager supports initial exchange, cached concurrent reuse, proactive 5-minute buffer refresh, and single 401 retry', async (t) => {
   let tokenIssueCount = 0;
   let activeToken = '';
   let forceNextGraphql401 = false;
@@ -2343,7 +2348,7 @@ test('P0.6 Shopify 2026 OAuth client-credentials token manager: initial exchange
   assert.equal(exchangeErrText.includes('shpss_super_secret_never_leak'), false);
 });
 
-test('§5.5 klaviyo_get_profile requests additional-fields[profile]=subscriptions and returns subscribed:null + subscription_status:unknown when subscriptions are absent', async (t) => {
+test('klaviyo_get_profile requests additional-fields[profile]=subscriptions and returns subscribed:null + subscription_status:unknown when subscriptions are absent', async (t) => {
   const seenUrls: string[] = [];
   const klaviyoStub = await startStubHttpServer(req => {
     seenUrls.push(req.url);
@@ -2457,7 +2462,7 @@ test('§5.5 klaviyo_get_profile requests additional-fields[profile]=subscription
   }
 });
 
-test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails closed on ambiguity/missing auth, and preserves presentmentMoney + zero-decimal currencies', async (t) => {
+test('shopify_capture_payment selects exact parent_transaction_id, fails closed on ambiguity/missing auth, and preserves presentmentMoney + zero-decimal currencies', async (t) => {
   type TxScenario = 'two_auths' | 'no_auths' | 'eur_presentment' | 'jpy_presentment' | 'krw_presentment' | 'unsettled_partial';
   let scenario: TxScenario = 'two_auths';
   const captureInputs: Array<Record<string, unknown>> = [];
@@ -2698,7 +2703,8 @@ test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails cl
   assert.equal(tx2Res.json.result.structuredContent.amount, '81.00');
   assert.equal(tx2Res.json.result.structuredContent.currency, 'USD');
   assert.equal(matchesJsonSchema(tx2Res.json.result.structuredContent, schema), true);
-  assert.match(sawTransactionsQuery, /transactions\(first: 20\)/);
+  assert.match(sawTransactionsQuery, /transactions\(first: 250\)/);
+  assert.match(sawTransactionsQuery, /transactionsCount\s*\{\s*count\s+precision\s*\}/);
   assert.match(sawTransactionsQuery, /presentmentMoney/);
   assert.match(sawTransactionsQuery, /totalUnsettledSet/);
 
@@ -2817,7 +2823,7 @@ test('P0-1 shopify_capture_payment selects exact parent_transaction_id, fails cl
   assert.equal(captureInputs.at(-1)!.currency, 'EUR');
 });
 
-test('P0-2 shopify_list_orders translates financial_status, fulfillment_status, status, query, and honors limit up to 250 while failing closed above 250', async (t) => {
+test('shopify_list_orders translates financial_status, fulfillment_status, status, query, and honors limit up to 250 while failing closed above 250', async (t) => {
   const seenVariables: Array<Record<string, unknown>> = [];
   const shopifyStub = await startStubHttpServer(req => {
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
@@ -2914,7 +2920,7 @@ test('P0-2 shopify_list_orders translates financial_status, fulfillment_status, 
   assert.equal(seenVariables.length, countBeforeBad);
 });
 
-test('P0-3 & P0-5 shopify_get_order returns name, queries fulfillmentOrders(first: 50), and filters holdable_fulfillment_orders strictly to OPEN/IN_PROGRESS/SCHEDULED', async (t) => {
+test('shopify_get_order returns name, queries fulfillmentOrders(first: 50), and filters holdable_fulfillment_orders strictly to OPEN/IN_PROGRESS/SCHEDULED', async (t) => {
   let seenQuery = '';
   const shopifyStub = await startStubHttpServer(req => {
     const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
@@ -2981,7 +2987,7 @@ test('P0-3 & P0-5 shopify_get_order returns name, queries fulfillmentOrders(firs
   ]);
 });
 
-test('Astra 6.3 v4 P0-4 shopify_get_order returns presentment money and binds authorization_transaction_id only when single unambiguous AUTHORIZATION exists', async (t) => {
+test('shopify_get_order returns presentment money and binds authorization_transaction_id only when single unambiguous AUTHORIZATION exists', async (t) => {
   let scenario: 'single_eur' | 'multi_auth' | 'no_auth' = 'single_eur';
   let seenQuery = '';
   const shopifyStub = await startStubHttpServer(req => {
@@ -3106,7 +3112,8 @@ test('Astra 6.3 v4 P0-4 shopify_get_order returns presentment money and binds au
   assert.equal(singleRes.json.result.isError, false, JSON.stringify(singleRes.json.result));
   assert.match(seenQuery, /totalPriceSet/);
   assert.match(seenQuery, /presentmentMoney/);
-  assert.match(seenQuery, /transactions\(first: 20\)/);
+  assert.match(seenQuery, /transactionsCount\s*\{\s*count\s+precision\s*\}/);
+  assert.match(seenQuery, /transactions\(first: 250\)/);
   assert.match(seenQuery, /totalUnsettledSet/);
   const singleOut = singleRes.json.result.structuredContent;
   assert.equal(matchesJsonSchema(singleOut, schema), true);
@@ -3151,7 +3158,7 @@ test('Astra 6.3 v4 P0-4 shopify_get_order returns presentment money and binds au
   assert.equal(noneOut.capturable_currency, null);
 });
 
-test('Astra 6.3 v5 P0-3 shopify_capture_payment rejects conflicting currency and pending/exhausted capture balances before orderCapture', async (t) => {
+test('shopify_capture_payment rejects conflicting currency and pending/exhausted capture balances before orderCapture', async (t) => {
   type Scenario = 'eur_auth' | 'pending_capture_zero_capturable' | 'awaiting_response_capture' | 'partial_capturable_200' | 'zero_capturable_no_pending';
   let scenario: Scenario = 'eur_auth';
   let orderCaptureCalls = 0;
@@ -3459,7 +3466,7 @@ test('Astra 6.3 v5 P0-3 shopify_capture_payment rejects conflicting currency and
   assert.equal(exactCapRes.json.result.structuredContent.currency, 'EUR');
 });
 
-test('Astra 6.3 v5 P0-2 parseJsonPreservingUnsafeIds preserves 64-bit integer literals without altering strings, floats, booleans, or safe integers', () => {
+test('parseJsonPreservingUnsafeIds preserves 64-bit integer literals without altering strings, floats, booleans, or safe integers', () => {
   const parsed = parseJsonPreservingUnsafeIds(
     '{"provider_order_id":9007199254740993,"shopify_id":820982911946154501,"neg_unsafe":-9007199254740993,"safe_max":9007199254740991,"safe_min":-9007199254740991,"order_id":3838173,"price":9007199254740993.5,"sci":1e20,"flag":true,"empty":null,"note":"literal 9007199254740993 \\"820982911946154501\\" unchanged","arr":[9007199254740992,42,-9007199254740992]}',
   ) as Record<string, unknown>;
@@ -3492,5 +3499,432 @@ test('Astra 6.3 v5 P0-2 parseJsonPreservingUnsafeIds preserves 64-bit integer li
     '"unterminated\\',
   ]) {
     assert.throws(() => parseJsonPreservingUnsafeIds(invalid), SyntaxError, invalid);
+  }
+});
+
+test('shopify_capture_payment enforces selected parent authorization remaining balance and transaction history completeness', async (t) => {
+  type Scenario =
+    | 'split_auths_unsettled'
+    | 'split_auths_amount_fallback'
+    | 'twenty_without_count'
+    | 'count_exceeds_returned'
+    | 'page_limit_250'
+    | 'complete_25_exact';
+  let scenario: Scenario = 'split_auths_unsettled';
+  let orderCaptureCalls = 0;
+
+  const makeAuthTx = (id: number, amount: string, includeUnsettled = true) => ({
+    id: `gid://shopify/OrderTransaction/${id}`,
+    kind: 'AUTHORIZATION',
+    status: 'SUCCESS',
+    amountSet: {
+      presentmentMoney: { amount, currencyCode: 'EUR' },
+      shopMoney: { amount, currencyCode: 'USD' },
+    },
+    ...(includeUnsettled
+      ? {
+          totalUnsettledSet: {
+            presentmentMoney: { amount, currencyCode: 'EUR' },
+            shopMoney: { amount, currencyCode: 'USD' },
+          },
+        }
+      : {}),
+  });
+
+  const makeFillerTx = (id: number) => ({
+    id: `gid://shopify/OrderTransaction/${id}`,
+    kind: 'AUTHORIZATION',
+    status: 'FAILURE',
+    amountSet: { presentmentMoney: { amount: '10.00', currencyCode: 'EUR' } },
+  });
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    const q = body.query;
+    if (q.includes('mutation OrderCapture')) {
+      orderCaptureCalls += 1;
+      const input = body.variables.input as { amount: string; currency?: string };
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: `gid://shopify/OrderTransaction/98${orderCaptureCalls}`,
+                status: 'SUCCESS',
+                amountSet: {
+                  presentmentMoney: { amount: input.amount, currencyCode: input.currency ?? 'EUR' },
+                },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    const baseOrder = {
+      id: 'gid://shopify/Order/6010',
+      name: '#6010',
+      email: 'split@example.com',
+      note: null,
+      tags: [],
+      currencyCode: 'USD',
+      presentmentCurrencyCode: 'EUR',
+      displayFulfillmentStatus: 'UNFULFILLED',
+      displayFinancialStatus: 'AUTHORIZED',
+      currentTotalPriceSet: {
+        shopMoney: { amount: '65.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
+      },
+      totalPriceSet: {
+        shopMoney: { amount: '65.00', currencyCode: 'USD' },
+        presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
+      },
+      totalCapturableSet: {
+        presentmentMoney: { amount: '60.00', currencyCode: 'EUR' },
+        shopMoney: { amount: '65.00', currencyCode: 'USD' },
+      },
+      customer: { id: 'gid://shopify/Customer/900' },
+      fulfillmentOrders: { nodes: [] },
+    };
+
+    if (scenario === 'split_auths_unsettled') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 2, precision: 'EXACT' },
+              transactions: [makeAuthTx(8801, '30.00', true), makeAuthTx(8802, '30.00', true)],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'split_auths_amount_fallback') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 2, precision: 'EXACT' },
+              transactions: [makeAuthTx(8801, '30.00', false), makeAuthTx(8802, '30.00', false)],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'twenty_without_count') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactions: [
+                makeAuthTx(8801, '60.00', true),
+                ...Array.from({ length: 19 }, (_, idx) => makeFillerTx(9000 + idx)),
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'count_exceeds_returned') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 25, precision: 'EXACT' },
+              transactions: [
+                makeAuthTx(8801, '60.00', true),
+                ...Array.from({ length: 19 }, (_, idx) => makeFillerTx(9100 + idx)),
+              ],
+            },
+          },
+        },
+      };
+    }
+    if (scenario === 'page_limit_250') {
+      return {
+        body: {
+          data: {
+            order: {
+              ...baseOrder,
+              transactionsCount: { count: 250, precision: 'EXACT' },
+              transactions: [
+                makeAuthTx(8801, '60.00', true),
+                ...Array.from({ length: 249 }, (_, idx) => makeFillerTx(9200 + idx)),
+              ],
+            },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        data: {
+          order: {
+            ...baseOrder,
+            transactionsCount: { count: 25, precision: 'EXACT' },
+            transactions: [
+              makeAuthTx(8801, '60.00', true),
+              ...Array.from({ length: 24 }, (_, idx) => makeFillerTx(9500 + idx)),
+            ],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'parent-auth-and-completeness-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  // 1. Auth 1 unsettled €30 + Auth 2 unsettled €30, order totalCapturableSet €60 -> requesting €50 on Auth 1 fails closed with 0 mutations
+  scenario = 'split_auths_unsettled';
+  const overAuth1 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'over-auth1',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: { order_id: '6010', parent_transaction_id: '8801', amount: '50.00', currency: 'EUR' },
+    },
+  });
+  assert.equal(overAuth1.json.result.isError, true);
+  assert.equal(JSON.parse(overAuth1.json.result.content[0].text).code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  assert.equal(orderCaptureCalls, 0);
+
+  // Fallback to amountSet when totalUnsettledSet is omitted also blocks €50 against Auth 1 (€30)
+  scenario = 'split_auths_amount_fallback';
+  const overAuth1Fallback = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'over-auth1-fallback',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: { order_id: '6010', parent_transaction_id: '8801', amount: '50.00', currency: 'EUR' },
+    },
+  });
+  assert.equal(overAuth1Fallback.json.result.isError, true);
+  assert.equal(JSON.parse(overAuth1Fallback.json.result.content[0].text).code, 'CAPTURE_EXCEEDS_CAPTURABLE');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 2. Twenty transactions returned without transactionsCount -> shopify_get_order nulls auth/capturable and capture throws CAPTURE_INCOMPLETE_HISTORY
+  scenario = 'twenty_without_count';
+  const incompleteOrder20 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-20-no-count',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(incompleteOrder20.json.result.isError, false);
+  assert.equal(incompleteOrder20.json.result.structuredContent.authorization_transaction_id, null);
+  assert.equal(incompleteOrder20.json.result.structuredContent.capturable_amount, null);
+  assert.equal(incompleteOrder20.json.result.structuredContent.capturable_currency, null);
+
+  const incompleteCap20 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-20-no-count',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010', parent_transaction_id: '8801', amount: '30.00', currency: 'EUR' } },
+  });
+  assert.equal(incompleteCap20.json.result.isError, true);
+  assert.equal(JSON.parse(incompleteCap20.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 3. transactionsCount.count = 25 with only 20 returned -> fails closed with CAPTURE_INCOMPLETE_HISTORY and 0 mutations
+  scenario = 'count_exceeds_returned';
+  const truncatedOrder = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-25-count-20-returned',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(truncatedOrder.json.result.structuredContent.authorization_transaction_id, null);
+  assert.equal(truncatedOrder.json.result.structuredContent.capturable_amount, null);
+
+  const truncatedCap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-25-count-20-returned',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010' } },
+  });
+  assert.equal(truncatedCap.json.result.isError, true);
+  assert.equal(JSON.parse(truncatedCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 4. Page ceiling (250 transactions) fails closed with CAPTURE_INCOMPLETE_HISTORY and 0 mutations
+  scenario = 'page_limit_250';
+  const ceilingCap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-250-ceiling',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010' } },
+  });
+  assert.equal(ceilingCap.json.result.isError, true);
+  assert.equal(JSON.parse(ceilingCap.json.result.content[0].text).code, 'CAPTURE_INCOMPLETE_HISTORY');
+  assert.equal(orderCaptureCalls, 0);
+
+  // 5. Complete 25-transaction history (count === 25, EXACT) succeeds cleanly, as does €30 on Auth 1
+  scenario = 'complete_25_exact';
+  const completeOrder = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'get-25-complete',
+    method: 'tools/call',
+    params: { name: 'shopify_get_order', arguments: { order_id: '6010' } },
+  });
+  assert.equal(completeOrder.json.result.structuredContent.authorization_transaction_id, '8801');
+  assert.equal(completeOrder.json.result.structuredContent.capturable_amount, '60.00');
+
+  const completeCap = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'cap-25-complete',
+    method: 'tools/call',
+    params: { name: 'shopify_capture_payment', arguments: { order_id: '6010', amount: '60.00', currency: 'EUR' } },
+  });
+  assert.equal(completeCap.json.result.isError, false, JSON.stringify(completeCap.json.result));
+  assert.equal(orderCaptureCalls, 1);
+
+  scenario = 'split_auths_unsettled';
+  const exactAuth1 = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'exact-auth1',
+    method: 'tools/call',
+    params: {
+      name: 'shopify_capture_payment',
+      arguments: { order_id: '6010', parent_transaction_id: '8801', amount: '30.00', currency: 'EUR' },
+    },
+  });
+  assert.equal(exactAuth1.json.result.isError, false, JSON.stringify(exactAuth1.json.result));
+  assert.equal(exactAuth1.json.result.structuredContent.amount, '30.00');
+  assert.equal(orderCaptureCalls, 2);
+});
+
+test('shopify_capture_payment rejects excess currency decimal precision without silent rounding and zero-pads exact amounts', async (t) => {
+  let orderCurrency: 'EUR' | 'JPY' | 'USD' | 'KWD' = 'EUR';
+  const sentCaptures: Array<{ amount: string; currency?: string }> = [];
+
+  const shopifyStub = await startStubHttpServer(req => {
+    const body = JSON.parse(req.body) as { query: string; variables: Record<string, unknown> };
+    if (body.query.includes('mutation OrderCapture')) {
+      const input = body.variables.input as { amount: string; currency?: string };
+      sentCaptures.push({ amount: input.amount, currency: input.currency });
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: `gid://shopify/OrderTransaction/99${sentCaptures.length}`,
+                status: 'SUCCESS',
+                amountSet: {
+                  presentmentMoney: { amount: input.amount, currencyCode: input.currency ?? orderCurrency },
+                },
+              },
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    const cap = orderCurrency === 'JPY' ? '5000' : orderCurrency === 'KWD' ? '50.000' : '50.00';
+    return {
+      body: {
+        data: {
+          order: {
+            id: 'gid://shopify/Order/6020',
+            currencyCode: orderCurrency,
+            presentmentCurrencyCode: orderCurrency,
+            totalCapturableSet: { presentmentMoney: { amount: cap, currencyCode: orderCurrency } },
+            transactionsCount: { count: 1, precision: 'EXACT' },
+            transactions: [
+              {
+                id: 'gid://shopify/OrderTransaction/7020',
+                kind: 'AUTHORIZATION',
+                status: 'SUCCESS',
+                amountSet: { presentmentMoney: { amount: cap, currencyCode: orderCurrency } },
+                totalUnsettledSet: { presentmentMoney: { amount: cap, currencyCode: orderCurrency } },
+              },
+            ],
+          },
+        },
+      },
+    };
+  });
+  t.after(() => shopifyStub.close());
+
+  const token = 'strict-currency-precision-token-0123456789';
+  const started = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'stub-shop.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_stub_token',
+    SHOPIFY_API_BASE_URL: shopifyStub.url,
+  }));
+  t.after(() => started.close());
+
+  // Excess precision inputs MUST fail closed with INVALID_ARGUMENTS and 0 mutations
+  const rejectedCases: Array<{
+    readonly orderCur: 'EUR' | 'JPY' | 'USD' | 'KWD';
+    readonly args: Record<string, unknown>;
+  }> = [
+    { orderCur: 'EUR', args: { order_id: '6020', amount: 0.009, currency: 'EUR' } },
+    { orderCur: 'EUR', args: { order_id: '6020', amount: 1.999, currency: 'EUR' } },
+    { orderCur: 'JPY', args: { order_id: '6020', amount: 0.5, currency: 'JPY' } },
+    { orderCur: 'JPY', args: { order_id: '6020', amount: 1.6, currency: 'JPY' } },
+    { orderCur: 'JPY', args: { order_id: '6020', amount: 0.5 } },
+    { orderCur: 'USD', args: { order_id: '6020', amount: '12.345', currency: 'USD' } },
+    { orderCur: 'KWD', args: { order_id: '6020', amount: '1.2345', currency: 'KWD' } },
+  ];
+  for (const tc of rejectedCases) {
+    orderCurrency = tc.orderCur;
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `reject-${tc.orderCur}-${String(tc.args.amount)}-${String(tc.args.currency ?? 'inferred')}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: tc.args },
+    });
+    assert.equal(res.json.result.isError, true, JSON.stringify(tc));
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; message: string };
+    assert.equal(err.code, 'INVALID_ARGUMENTS', JSON.stringify(tc));
+    assert.match(err.message, /minor-unit precision/i, JSON.stringify(tc));
+  }
+  assert.equal(sentCaptures.length, 0, 'excess-precision amounts must never send orderCapture');
+
+  // Valid exact amounts zero-pad cleanly via string/BigInt formatting
+  const validCases: Array<{
+    readonly orderCur: 'EUR' | 'JPY' | 'KWD';
+    readonly args: Record<string, unknown>;
+    readonly expectedAmount: string;
+  }> = [
+    { orderCur: 'EUR', args: { order_id: '6020', amount: '12.3', currency: 'EUR' }, expectedAmount: '12.30' },
+    { orderCur: 'EUR', args: { order_id: '6020', amount: '0.01', currency: 'EUR' }, expectedAmount: '0.01' },
+    { orderCur: 'JPY', args: { order_id: '6020', amount: '1500', currency: 'JPY' }, expectedAmount: '1500' },
+    { orderCur: 'JPY', args: { order_id: '6020', amount: 1500, currency: 'JPY' }, expectedAmount: '1500' },
+    { orderCur: 'KWD', args: { order_id: '6020', amount: '1.2', currency: 'KWD' }, expectedAmount: '1.200' },
+    { orderCur: 'KWD', args: { order_id: '6020', amount: '1.234' }, expectedAmount: '1.234' },
+  ];
+  for (const tc of validCases) {
+    orderCurrency = tc.orderCur;
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `valid-${tc.orderCur}-${String(tc.args.amount)}`,
+      method: 'tools/call',
+      params: { name: 'shopify_capture_payment', arguments: tc.args },
+    });
+    assert.equal(res.json.result.isError, false, `${JSON.stringify(tc)}: ${JSON.stringify(res.json.result)}`);
+    assert.equal(sentCaptures.at(-1)!.amount, tc.expectedAmount, JSON.stringify(tc));
+    assert.equal(res.json.result.structuredContent.amount, tc.expectedAmount, JSON.stringify(tc));
   }
 });

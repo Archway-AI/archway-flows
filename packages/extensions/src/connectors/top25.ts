@@ -1344,7 +1344,7 @@ const RAW_CONNECTOR_PACK: readonly CuratedConnectorPackEntry[] = [
       sideEffects: 'non_idempotent',
       defaultRisk: 'high',
       inputSchema: obj({ return_id: str(64), reason: str(256) }, ['return_id']),
-      outputSchema: obj({ return_id: str(64), approved: bool() }, ['return_id', 'approved']),
+      outputSchema: obj({ return_id: str(64), approved: bool(), status: str(32) }, ['return_id', 'approved']),
     },
   ]),
   connector('attentive', 'Attentive', 'marketing', 'api_key', 'Check SMS subscriber opt-in status and trigger compliant events.', false, [

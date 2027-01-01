@@ -22,6 +22,7 @@ export type CommerceMcpErrorCode =
   | 'INVALID_ARGUMENTS'
   | 'HOLD_ID_REQUIRED'
   | 'TOOL_NOT_FOUND'
+  | 'UPSTREAM_ERROR'
   | 'UPSTREAM_HTTP_ERROR'
   | 'UPSTREAM_GRAPHQL_ERROR'
   | 'SHOPIFY_USER_ERRORS'
@@ -31,6 +32,7 @@ export type CommerceMcpErrorCode =
   | 'CAPTURE_CURRENCY_MISMATCH'
   | 'CAPTURE_PENDING_EXISTS'
   | 'CAPTURE_EXCEEDS_CAPTURABLE'
+  | 'CAPTURE_INCOMPLETE_HISTORY'
   | 'SHOPIFY_MUTATION_EMPTY_PAYLOAD'
   | 'UPSTREAM_TIMEOUT'
   | 'UPSTREAM_NETWORK_ERROR'
@@ -124,6 +126,7 @@ export interface RechargeProviderConfig {
 
 export interface LoopReturnsProviderConfig {
   readonly apiKey: string;
+  readonly apiVersion?: string;
   readonly baseUrl: string;
 }
 

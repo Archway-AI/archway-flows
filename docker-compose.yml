@@ -14,7 +14,7 @@ services:
       retries: 15
 
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.10.2
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233"]
     ports:
       - "127.0.0.1:7233:7233"

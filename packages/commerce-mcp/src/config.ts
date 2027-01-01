@@ -15,8 +15,11 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES = 1024 * 1024;
 const DEFAULT_SHOPIFY_API_VERSION = '2026-10';
-const DEFAULT_KLAVIYO_REVISION = '2024-10-15';
+const DEFAULT_KLAVIYO_REVISION = '2026-07-15';
 const DEFAULT_RECHARGE_API_VERSION = '2021-11';
+// Loop Returns publishes date-based YYYY-MM path versions (https://api.loopreturns.com/api/{version}/...);
+// default baseUrl remains /api/v1 unless LOOP_RETURNS_API_VERSION or LOOP_RETURNS_API_BASE_URL is set.
+const DEFAULT_LOOP_RETURNS_API_VERSION = '2026-07';
 
 function nonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -363,10 +366,15 @@ export function loadCommerceMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     : undefined;
 
   const loopReturnsKey = nonEmpty(resolvedEnv.LOOP_RETURNS_API_KEY);
+  const explicitLoopReturnsApiVersion = nonEmpty(resolvedEnv.LOOP_RETURNS_API_VERSION);
+  const defaultLoopReturnsBaseUrl = explicitLoopReturnsApiVersion
+    ? `https://api.loopreturns.com/api/${encodeURIComponent(explicitLoopReturnsApiVersion)}`
+    : 'https://api.loopreturns.com/api/v1';
   const loop_returns = loopReturnsKey
     ? {
         apiKey: loopReturnsKey,
-        baseUrl: (nonEmpty(resolvedEnv.LOOP_RETURNS_API_BASE_URL) ?? 'https://api.loopreturns.com/api/v1').replace(/\/+$/, ''),
+        apiVersion: explicitLoopReturnsApiVersion ?? DEFAULT_LOOP_RETURNS_API_VERSION,
+        baseUrl: (nonEmpty(resolvedEnv.LOOP_RETURNS_API_BASE_URL) ?? defaultLoopReturnsBaseUrl).replace(/\/+$/, ''),
       }
     : undefined;
 

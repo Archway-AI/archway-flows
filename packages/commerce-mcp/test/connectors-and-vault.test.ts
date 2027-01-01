@@ -256,7 +256,7 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
       if (call.method === 'POST' && parsed.pathname === '/api/v1/warehouse/return/ret_501/process') {
         const reqBody = JSON.parse(call.body ?? '{}') as { note?: string };
         assert.equal(reqBody.note, 'Inspected and verified');
-        return { body: true };
+        return { body: { id: 'ret_501', state: 'approved' } };
       }
     }
 
@@ -405,7 +405,7 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
   });
 
   const lrApprove = await invoke('loop_returns_approve_return', { return_id: 'ret_501', reason: 'Inspected and verified' });
-  assert.deepEqual(lrApprove, { return_id: 'ret_501', approved: true });
+  assert.deepEqual(lrApprove, { return_id: 'ret_501', approved: true, status: 'approved' });
 
   // Path traversal / injection checks across all 5 connectors produce zero extra upstream calls
   const countBeforeBad = calls.length;
@@ -853,7 +853,7 @@ test('AES-256-GCM credentials vault loads SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SEC
   assert.equal(calls.length, 2);
 });
 
-test('P0-7 & Astra 6.3 v5 P0-2 loop_returns_get_return separates Loop internal order_id from Shopify provider_order_id and preserves 64-bit numeric IDs losslessly', async (t) => {
+test('loop_returns_get_return separates Loop internal order_id from Shopify provider_order_id and preserves 64-bit numeric IDs losslessly', async (t) => {
   const { fetchImpl } = makeMockFetch(call => {
     const parsed = new URL(call.url);
     assert.equal(parsed.pathname, '/api/v1/warehouse/return/details');
@@ -966,7 +966,7 @@ test('P0-7 & Astra 6.3 v5 P0-2 loop_returns_get_return separates Loop internal o
   });
 });
 
-test('Astra 6.3 §7.1 shopify_get_inventory_data paginates inventoryLevels across 25+ locations and flags cap truncation', async (t) => {
+test('shopify_get_inventory_data paginates inventoryLevels across 25+ locations and flags cap truncation', async (t) => {
   const schema = top25ByName.get('shopify_get_inventory_data')!.outputSchema as JsonSchema;
 
   // Case 1: 2-page fixture where page 1 has 30 locations with 0 stock (hasNextPage: true)
@@ -1143,7 +1143,7 @@ test('Astra 6.3 §7.1 shopify_get_inventory_data paginates inventoryLevels acros
   assert.equal(capOut.truncated, true);
 });
 
-test('Astra 6.3 §7.2 slack_post_message coalesces concurrent duplicate deliveries into one upstream HTTP call and cleans up failed in-flight entries', async (t) => {
+test('slack_post_message coalesces concurrent duplicate deliveries into one upstream HTTP call and cleans up failed in-flight entries', async (t) => {
   let upstreamCalls = 0;
   let failNext = false;
 
@@ -1217,4 +1217,257 @@ test('Astra 6.3 §7.2 slack_post_message coalesces concurrent duplicate deliveri
   assert.equal(recovered.json.result.isError, false, JSON.stringify(recovered.json.result));
   assert.equal(upstreamCalls, 3);
   assert.equal(recovered.json.result.structuredContent.ok, true);
+});
+
+test('loop_returns_approve_return fails closed with UPSTREAM_ERROR on HTTP 200 refusals and accepts explicit approval statuses', async (t) => {
+  const responsesById: Record<string, unknown> = {
+    ret_flagged_err: {
+      errors: {
+        message: 'Return is open and therefore cannot be processed.',
+        code: 'UNPROCESSABLE_FLAGGED_RETURN',
+      },
+    },
+    ret_false: false,
+    ret_success_false: { success: false, message: 'Cannot process return' },
+    ret_approved_false: { approved: false },
+    ret_error_str: { error: 'Return already closed' },
+    ret_status_refused: { status: 'refused' },
+    ret_state_rejected: { state: 'rejected' },
+    ret_empty_obj: {},
+    ret_null: null,
+    ret_array: ['ok'],
+    ret_state_open: { id: 'ret_state_open', state: 'open' },
+    ret_ok_approved: { id: 'ret_ok_approved', state: 'approved' },
+    ret_ok_closed: { id: 'ret_ok_closed', state: 'closed' },
+    ret_ok_processing: { id: 'ret_ok_processing', state: 'processing' },
+    ret_ok_queued: { id: 'ret_ok_queued', state: 'queued' },
+    ret_ok_flag: { approved: true },
+    ret_ok_status: { status: 'ok' },
+  };
+
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    const match = /^\/api\/v1\/warehouse\/return\/([^/]+)\/process$/.exec(parsed.pathname);
+    assert.ok(match, `unexpected Loop URL: ${call.url}`);
+    const returnId = decodeURIComponent(match[1]!);
+    assert.ok(Object.prototype.hasOwnProperty.call(responsesById, returnId), `unexpected return_id: ${returnId}`);
+    return { status: 200, body: responsesById[returnId] };
+  });
+
+  const token = 'loop-approve-refusal-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    LOOP_RETURNS_API_KEY: 'loop_key_refusal',
+    KLAVIYO_API_KEY: 'pk_default_rev_check',
+  });
+  assert.equal(cfg.providers.klaviyo?.revision, '2026-07-15');
+  assert.equal(cfg.providers.loop_returns?.apiVersion, '2026-07');
+  assert.equal(cfg.providers.loop_returns?.baseUrl, 'https://api.loopreturns.com/api/v1');
+
+  const versionedLoopCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    LOOP_RETURNS_API_KEY: 'loop_key_versioned',
+    LOOP_RETURNS_API_VERSION: '2026-07',
+  });
+  assert.equal(versionedLoopCfg.providers.loop_returns?.apiVersion, '2026-07');
+  assert.equal(versionedLoopCfg.providers.loop_returns?.baseUrl, 'https://api.loopreturns.com/api/2026-07');
+
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const schema = top25ByName.get('loop_returns_approve_return')!.outputSchema as JsonSchema;
+
+  // Refusals delivered with HTTP 200 MUST throw UPSTREAM_ERROR and NEVER fabricate approved: true
+  const refusalIds = [
+    'ret_flagged_err',
+    'ret_false',
+    'ret_success_false',
+    'ret_approved_false',
+    'ret_error_str',
+    'ret_status_refused',
+    'ret_state_rejected',
+    'ret_empty_obj',
+    'ret_null',
+    'ret_array',
+    'ret_state_open',
+  ];
+  for (const returnId of refusalIds) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `refuse-${returnId}`,
+      method: 'tools/call',
+      params: { name: 'loop_returns_approve_return', arguments: { return_id: returnId } },
+    });
+    assert.equal(res.status, 200, returnId);
+    assert.equal(res.json.result.isError, true, `expected UPSTREAM_ERROR for ${returnId}`);
+    const err = JSON.parse(res.json.result.content[0].text) as { code: string; message: string; provider: string };
+    assert.equal(err.code, 'UPSTREAM_ERROR', returnId);
+    assert.equal(err.provider, 'loop_returns', returnId);
+    if (returnId === 'ret_flagged_err') {
+      assert.match(err.message, /UNPROCESSABLE_FLAGGED_RETURN/);
+      assert.match(err.message, /Return is open and therefore cannot be processed/);
+    }
+  }
+
+  // Accepted approval responses succeed cleanly with honest optional status matching outputSchema
+  const acceptedCases: Array<[string, Record<string, unknown>]> = [
+    ['ret_ok_approved', { return_id: 'ret_ok_approved', approved: true, status: 'approved' }],
+    ['ret_ok_closed', { return_id: 'ret_ok_closed', approved: true, status: 'closed' }],
+    ['ret_ok_processing', { return_id: 'ret_ok_processing', approved: true, status: 'processing' }],
+    ['ret_ok_queued', { return_id: 'ret_ok_queued', approved: true, status: 'queued' }],
+    ['ret_ok_flag', { return_id: 'ret_ok_flag', approved: true }],
+    ['ret_ok_status', { return_id: 'ret_ok_status', approved: true, status: 'ok' }],
+  ];
+  for (const [returnId, expected] of acceptedCases) {
+    const res = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `accept-${returnId}`,
+      method: 'tools/call',
+      params: { name: 'loop_returns_approve_return', arguments: { return_id: returnId } },
+    });
+    assert.equal(res.json.result.isError, false, `${returnId}: ${JSON.stringify(res.json.result)}`);
+    assert.deepEqual(res.json.result.structuredContent, expected, returnId);
+    assert.equal(matchesJsonSchema(res.json.result.structuredContent, schema), true, returnId);
+  }
+});
+
+test('recharge_skip_charge serializes 64-bit integer subscription_id losslessly without Number precision loss', async (t) => {
+  const rawBodies: string[] = [];
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    assert.equal(call.method, 'POST');
+    assert.equal(parsed.pathname, '/charges/123/skip');
+    rawBodies.push(call.body ?? '');
+    return { body: '{"charge":{"id":123,"status":"SKIPPED"}}' };
+  });
+
+  const token = 'recharge-64bit-skip-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    RECHARGE_API_TOKEN: 'rc_64bit_test',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const bigRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'rc-big64',
+    method: 'tools/call',
+    params: {
+      name: 'recharge_skip_charge',
+      arguments: { charge_id: '123', subscription_id: '9007199254740993' },
+    },
+  });
+  assert.equal(bigRes.json.result.isError, false, JSON.stringify(bigRes.json.result));
+  assert.deepEqual(bigRes.json.result.structuredContent, { charge_id: '123', skipped: true });
+  assert.equal(rawBodies[0], '{"purchase_item_ids":[9007199254740993]}');
+  assert.equal(rawBodies[0]!.includes('9007199254740992'), false);
+
+  // Non-numeric and leading-zero IDs serialize as safely JSON-escaped strings
+  const strRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'rc-str',
+    method: 'tools/call',
+    params: {
+      name: 'recharge_skip_charge',
+      arguments: { charge_id: '123', subscription_id: 'sub_"alpha"' },
+    },
+  });
+  assert.equal(strRes.json.result.isError, false, JSON.stringify(strRes.json.result));
+  assert.equal(rawBodies[1], '{"purchase_item_ids":["sub_\\"alpha\\""]}');
+
+  const leadingZeroRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'rc-leading-zero',
+    method: 'tools/call',
+    params: {
+      name: 'recharge_skip_charge',
+      arguments: { charge_id: '123', subscription_id: '00123' },
+    },
+  });
+  assert.equal(leadingZeroRes.json.result.isError, false, JSON.stringify(leadingZeroRes.json.result));
+  assert.equal(rawBodies[2], '{"purchase_item_ids":["00123"]}');
+});
+
+test('gorgias_create_ticket sends messages[0].sender.email and fails closed with UPSTREAM_ERROR when response omits ticket id', async (t) => {
+  const receivedBodies: Array<Record<string, unknown>> = [];
+  let responseBody: unknown = { id: 551, subject: 'Return inquiry', status: 'open' };
+
+  const { fetchImpl } = makeMockFetch(call => {
+    const parsed = new URL(call.url);
+    assert.equal(call.method, 'POST');
+    assert.equal(parsed.pathname, '/api/tickets');
+    receivedBodies.push(JSON.parse(call.body ?? '{}') as Record<string, unknown>);
+    return { status: 200, body: responseBody };
+  });
+
+  const token = 'gorgias-sender-and-id-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    GORGIAS_DOMAIN: 'acme-help',
+    GORGIAS_EMAIL: 'ops@acme.test',
+    GORGIAS_API_KEY: 'gorgias_test_key',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const okRes = await mcpRpc(started.url, token, {
+    jsonrpc: '2.0',
+    id: 'gorgias-ok',
+    method: 'tools/call',
+    params: {
+      name: 'gorgias_create_ticket',
+      arguments: {
+        customer_email: 'shopper@example.com',
+        subject: 'Return inquiry',
+        body: 'Please help with my return.',
+      },
+    },
+  });
+  assert.equal(okRes.json.result.isError, false, JSON.stringify(okRes.json.result));
+  assert.deepEqual(okRes.json.result.structuredContent, {
+    ticket_id: '551',
+    subject: 'Return inquiry',
+    status: 'open',
+  });
+
+  const outbound = receivedBodies[0] as {
+    customer: { email: string };
+    messages: Array<{ from_agent: boolean; sender?: { email?: string }; source?: { from?: { address?: string } } }>;
+  };
+  assert.equal(outbound.customer.email, 'shopper@example.com');
+  assert.equal(outbound.messages[0]!.from_agent, false);
+  assert.deepEqual(outbound.messages[0]!.sender, { email: 'shopper@example.com' });
+  assert.deepEqual(outbound.messages[0]!.source, { from: { address: 'shopper@example.com' } });
+
+  // Missing or blank ticket id on HTTP 200 MUST throw UPSTREAM_ERROR instead of returning "ticket_new"
+  for (const badBody of [{}, { id: '' }, { id: '   ' }, { id: null }]) {
+    responseBody = badBody;
+    const badRes = await mcpRpc(started.url, token, {
+      jsonrpc: '2.0',
+      id: `gorgias-bad-${JSON.stringify(badBody)}`,
+      method: 'tools/call',
+      params: {
+        name: 'gorgias_create_ticket',
+        arguments: {
+          customer_email: 'shopper@example.com',
+          subject: 'Return inquiry',
+          body: 'Please help with my return.',
+        },
+      },
+    });
+    assert.equal(badRes.json.result.isError, true, JSON.stringify(badBody));
+    const err = JSON.parse(badRes.json.result.content[0].text) as { code: string; message: string; provider: string };
+    assert.equal(err.code, 'UPSTREAM_ERROR', JSON.stringify(badBody));
+    assert.equal(err.provider, 'gorgias', JSON.stringify(badBody));
+    assert.match(err.message, /missing ticket id/i);
+  }
 });

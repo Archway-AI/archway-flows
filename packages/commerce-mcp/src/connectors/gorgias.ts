@@ -118,6 +118,7 @@ export function createGorgiasHandlers(cfg: GorgiasProviderConfig): Record<string
                 channel,
                 via: 'api',
                 from_agent: false,
+                sender: { email: customerEmail },
                 body_text: bodyText,
                 source: { from: { address: customerEmail } },
               },
@@ -127,11 +128,25 @@ export function createGorgiasHandlers(cfg: GorgiasProviderConfig): Record<string
         ctx,
       );
       assertUpstreamOk('gorgias', response, 'gorgias_create_ticket');
-      const ticket = isObject(response.json) ? response.json : {};
+      const ticket = isObject(response.json) ? response.json : undefined;
+      const rawId = ticket?.id;
+      const ticketId =
+        typeof rawId === 'string'
+          ? rawId.trim()
+          : typeof rawId === 'number' && Number.isFinite(rawId)
+            ? String(rawId)
+            : '';
+      if (!ticketId) {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          'gorgias_create_ticket: upstream response missing ticket id',
+          { provider: 'gorgias', status: response.status },
+        );
+      }
       return {
-        ticket_id: String(ticket.id ?? 'ticket_new'),
-        subject: String(ticket.subject ?? subject),
-        status: String(ticket.status ?? 'open'),
+        ticket_id: ticketId,
+        subject: String(ticket?.subject ?? subject),
+        status: String(ticket?.status ?? 'open'),
       };
     },
   };

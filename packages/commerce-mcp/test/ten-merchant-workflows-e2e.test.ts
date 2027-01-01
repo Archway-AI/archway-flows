@@ -1308,7 +1308,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
 
   const klaviyo = await startUpstreamServer(req => {
     assert.equal(req.headers.authorization, 'Klaviyo-API-Key pk_live_e2e_klaviyo');
-    assert.equal(req.headers.revision, '2024-10-15');
+    assert.equal(req.headers.revision, '2026-07-15');
     if (outage.klaviyo) return { status: 503, body: { errors: [{ detail: 'Klaviyo temporarily unavailable' }] } };
     if (req.method === 'GET' && req.url.startsWith('/api/profiles/')) {
       const parsedUrl = new URL(req.url, 'http://localhost');
@@ -1369,7 +1369,13 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
       };
     }
     if (req.method === 'POST' && req.url === '/api/tickets') {
-      const parsed = JSON.parse(req.body) as { subject: string; priority?: string; customer: { email: string } };
+      const parsed = JSON.parse(req.body) as {
+        subject: string;
+        priority?: string;
+        customer: { email: string };
+        messages?: Array<{ sender?: { email?: string } }>;
+      };
+      assert.equal(parsed.messages?.[0]?.sender?.email, parsed.customer.email);
       const id = String(100 + state.gorgiasTickets.length + 1);
       state.gorgiasTickets.push({
         id,

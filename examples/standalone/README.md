@@ -23,7 +23,14 @@ Every file in this directory mirrors `STANDALONE_SHOPIFY_RECIPE_CATALOG` (`@arch
 
 ## Webhook Ingress & Merchant Configuration Notes
 
-- **Signed webhook ingress for Loop Returns (`#8`) and Recharge (`#9`):** Shopify recipes (`#1`–`#7`, `#10`) use `provider: "shopify"` with Shopify's native `X-Shopify-Hmac-Sha256` verification. Generic third-party webhook recipes (`#8` Loop Returns and `#9` Recharge) do **not** terminate provider-specific webhook signatures inside the workflow definition — authenticate ingress with Archway's signed webhook header (`X-Archway-Signature` via `ARCHWAY_FLOWS_WEBHOOK_SECRET`) or a verified upstream relay/normalized ingress that validates Loop/Recharge webhook signatures before forwarding the raw or wrapped JSON payload.
+- **Signed webhook ingress for Loop Returns (`#8`) and Recharge (`#9`):** Shopify recipes (`#1`–`#7`, `#10`) use `provider: "shopify"` with Shopify's native `X-Shopify-Hmac-Sha256` verification. Generic third-party webhook recipes (`#8` Loop Returns and `#9` Recharge) do **not** terminate provider-specific webhook signatures inside the workflow definition — authenticate ingress with a token-bound `env:ARCHWAY_FLOWS_WH_*` secret reference (matching `^ARCHWAY_FLOWS_WH_[A-Z0-9_]{1,64}$` in `apps/api/src/server.ts`) and verify `X-Archway-Signature` (`HMAC-SHA256` formatted `t=<unix>,v1=<hex>` over `"<ts>.<body>"`), or run a verified upstream relay that validates Loop/Recharge signatures before forwarding the raw or wrapped JSON payload. Mint and bind each signed webhook token via CLI:
+  ```sh
+  export ARCHWAY_FLOWS_WH_LOOP_RETURNS='<high-entropy-signing-secret>'
+  archway-flows mint-token shopify-loop-return-triage --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_LOOP_RETURNS
+
+  export ARCHWAY_FLOWS_WH_RECHARGE='<high-entropy-signing-secret>'
+  archway-flows mint-token shopify-recharge-failed-charge-recovery --kind webhook --secret-ref env:ARCHWAY_FLOWS_WH_RECHARGE
+  ```
 - **Configurable merchant placeholders:** Before activating any workflow in production, replace the starter placeholder values to match your store:
   - **Sender email addresses:** `billing@store.example` (`#9`) and `concierge@store.example` (`#10`) must be updated to a verified Resend sending domain.
   - **Slack channels:** `#ops-orders`, `#ops-vip`, `#ops-support`, `#ops-fulfillment`, and `#ops-inventory` should be updated to your workspace channels (and the Slack app invited to each channel).

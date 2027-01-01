@@ -90,7 +90,7 @@ function makeOrderOutput(
   };
 }
 
-test('P0-4 all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) against bundled 60-tool commerce-mcp registry with zero UNKNOWN_TOOL findings', async () => {
+test('all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) against bundled 60-tool commerce-mcp registry with zero UNKNOWN_TOOL findings', async () => {
   const registry = buildCommerceToolRegistry({
     host: '127.0.0.1',
     port: 0,
@@ -196,7 +196,7 @@ test('P0-4 all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) 
   }
 });
 
-test('P0-4 all 6 new standalone workflows dry-run cleanly unpinned across positive and safety-guard branches', async () => {
+test('all 6 new standalone workflows dry-run cleanly unpinned across positive and safety-guard branches', async () => {
   // 5. shopify-webhook-48h-unfulfilled-alert: unfulfilled -> Slack + metafield; fulfilled -> skip
   const unfulfilled48h = stripPins(loadStandaloneFlow('shopify-webhook-48h-unfulfilled-alert.flow.json'));
   const unfulfilledPos = await simulateFlowDryRun(unfulfilled48h, {
