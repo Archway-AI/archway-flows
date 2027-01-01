@@ -244,7 +244,7 @@ test('agent-pack/mcp.json uses ARCHWAY_FLOWS_API_URL placeholder and agent-pack 
     schema: string;
     files: Record<string, { sha256: string; bytes: number }>;
   };
-  assert.equal(packManifest.schema, 'archway.agent_pack.v1');
+  assert.equal(packManifest.schema, 'archway.agent-pack.v1');
   const actualFiles: string[] = [];
   const walk = (dir: string, prefix = '') => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {

@@ -1384,7 +1384,7 @@ test('Wave 5.3 polling auto-schedules, internal poll HMAC, form/chat ingress, an
     );
 
     // Tampered token rejected with opaque 401 + Referrer-Policy: no-referrer
-    const tamperedRes = await app.request(`/v1/ingress/human-input/${resumeToken.slice(0, -2)}ff`, {
+    const tamperedRes = await app.request(`/v1/ingress/human-input/${resumeToken.slice(0, -2)}${resumeToken.endsWith('ff') ? 'ee' : 'ff'}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'acknowledged' }),

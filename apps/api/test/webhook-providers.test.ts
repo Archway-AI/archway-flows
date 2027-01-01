@@ -21,7 +21,7 @@ function h(entries: Record<string, string>): Headers {
   return new Headers(entries);
 }
 
-test('all 15 SaaS webhook providers verify authentic signatures and reject tampering/replays', () => {
+test('all 17 SaaS webhook providers verify authentic signatures and reject tampering/replays', () => {
   {
     const raw = Buffer.from(JSON.stringify({ event_id: 'arch_1', type: 'custom.ping' }));
     const sig = signWebhookBody(raw, SECRET, NOW);
@@ -377,6 +377,88 @@ test('all 15 SaaS webhook providers verify authentic signatures and reject tampe
     }
   }
 
+  {
+    const raw = Buffer.from(JSON.stringify({ id: '9007199254740993', trigger: 'return.created', topic: 'return' }));
+    const sig = createHmac('sha256', SECRET).update(raw).digest('base64');
+    const ok = verifyProviderWebhook({
+      provider: 'loop_returns',
+      rawBody: raw,
+      headers: h({ 'x-loop-signature': sig, 'x-loop-delivery-id': 'loop_del_1' }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(ok.ok, true);
+    if (ok.ok && ok.kind === 'event') {
+      assert.equal(ok.eventType, 'return.created');
+      assert.equal(ok.deliveryId, 'loop_del_1');
+    }
+  }
+
+  {
+    const raw = Buffer.from(JSON.stringify({ topic: 'charge/failed', charge: { id: '9007199254740993' } }));
+    const v2Sig = signWebhookBody(raw, SECRET, NOW);
+    const okV2 = verifyProviderWebhook({
+      provider: 'recharge',
+      rawBody: raw,
+      headers: h({
+        'x-recharge-webhook-signature': v2Sig,
+        'x-recharge-webhook-timestamp': String(NOW),
+        'x-recharge-topic': 'charge/failed',
+        'x-recharge-delivery-id': 'rch_del_1',
+      }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(okV2.ok, true);
+    if (okV2.ok && okV2.kind === 'event') {
+      assert.equal(okV2.eventType, 'charge/failed');
+      assert.equal(okV2.deliveryId, 'rch_del_1');
+      assert.equal(okV2.timestamp, NOW);
+    }
+
+    const expiredV2 = verifyProviderWebhook({
+      provider: 'recharge',
+      rawBody: raw,
+      headers: h({
+        'x-recharge-webhook-signature': v2Sig,
+        'x-recharge-webhook-timestamp': String(NOW),
+        'x-recharge-topic': 'charge/failed',
+      }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW + 301,
+    });
+    assert.equal(expiredV2.ok, false);
+
+    const legacySig = createHash('sha256').update(Buffer.from(SECRET, 'utf8')).update(raw).digest('hex');
+    const okLegacy = verifyProviderWebhook({
+      provider: 'recharge',
+      rawBody: raw,
+      headers: h({ 'x-recharge-hmac-sha256': legacySig, 'x-recharge-topic': 'charge/failed' }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(okLegacy.ok, true);
+    if (okLegacy.ok && okLegacy.kind === 'event') {
+      assert.equal(okLegacy.eventType, 'charge/failed');
+      assert.equal(okLegacy.deliveryId, null);
+    }
+
+    const wrongHmacLegacy = createHmac('sha256', SECRET).update(raw).digest('hex');
+    const badLegacy = verifyProviderWebhook({
+      provider: 'recharge',
+      rawBody: raw,
+      headers: h({ 'x-recharge-hmac-sha256': wrongHmacLegacy, 'x-recharge-topic': 'charge/failed' }),
+      secret: SECRET,
+      canonicalUrl: BASE_URL,
+      nowSec: NOW,
+    });
+    assert.equal(badLegacy.ok, false);
+  }
+
   for (const provider of WEBHOOK_PROVIDER_IDS) {
     if (provider === 'archway') continue;
     const res = verifyProviderWebhook({
@@ -457,7 +539,7 @@ test('Postgres 18 provider webhook ingress: catalog, secret enforcement, topic/f
   assert.equal(catalogRes.status, 200);
   const catalogJson = (await catalogRes.json()) as { ok: boolean; providers: Array<{ id: string }> };
   assert.equal(catalogJson.ok, true);
-  assert.equal(catalogJson.providers.length, 15);
+  assert.equal(catalogJson.providers.length, 17);
 
   const shopifySlug = `shopify-orders-${randomUUID().slice(0, 6)}`;
   const shopifyDef = {
