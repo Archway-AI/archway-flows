@@ -32,7 +32,7 @@ Never test a new automation directly against a production storefront. Create an 
 1. Sign in to [Shopify Partners](https://partners.shopify.com/) and open **Stores -> Add store -> Create development store**.
 2. Choose **Create a store to test and build**, select the option to **start with test data** (so you have sample products and can place test orders immediately), and note your store domain (for example, `my-dev-store.myshopify.com`).
 3. Open the **[Shopify Dev Dashboard](https://dev.shopify.com/)** and click **Apps -> Create app** (for example, `Archway Flows Dev`).
-4. Under **Versions -> Access** (or your app's `shopify.app.toml` configuration), pin the Admin GraphQL API & webhook version to **`2026-10`** and request **only** these 11 minimal scopes:
+4. Under **Versions -> Access** (or your app's `shopify.app.toml` configuration), pin the Admin GraphQL API & webhook version to **`2026-10`** and request **only** these 13 minimal scopes:
 
 | Scope | Used by |
 | --- | --- |
@@ -46,7 +46,11 @@ Never test a new automation directly against a production storefront. Create an 
 | `write_products` | Adding or removing product tags, hiding or publishing products, and setting product metafields (`shopify_add_product_tags`, `shopify_remove_product_tags`, `shopify_hide_product`, `shopify_publish_product`, `shopify_set_metafield`) |
 | `read_inventory` | Checking inventory levels and restock thresholds (`shopify_get_inventory_data`) |
 | `read_fulfillments` | Inspecting fulfillment and fulfillment-order state |
-| `write_assigned_fulfillment_orders` | Placing and releasing fulfillment holds (`shopify_hold_fulfillment_order`, `shopify_release_fulfillment_order_hold`) |
+| `write_merchant_managed_fulfillment_orders` | Placing and releasing fulfillment holds on merchant-managed fulfillment orders — required for standard Shopify dev-store locations (`shopify_hold_fulfillment_order`, `shopify_release_fulfillment_order_hold`) |
+| `write_assigned_fulfillment_orders` | Placing and releasing fulfillment holds on app-assigned fulfillment orders (`shopify_hold_fulfillment_order`, `shopify_release_fulfillment_order_hold`) |
+| `write_third_party_fulfillment_orders` | Placing and releasing fulfillment holds on third-party fulfillment service orders (`shopify_hold_fulfillment_order`, `shopify_release_fulfillment_order_hold`) |
+
+> **Fulfillment hold scopes note:** Shopify's `fulfillmentOrderHold` and `fulfillmentOrderReleaseHold` mutations check the write scope matching the location that owns each fulfillment order. Standard Shopify Partners development stores use merchant-managed locations (`write_merchant_managed_fulfillment_orders`); include `write_assigned_fulfillment_orders` and `write_third_party_fulfillment_orders` when your store also routes orders through app-assigned or third-party fulfillment services.
 
 5. Release the app version in the Dev Dashboard, then click **Install app** and select your Partners development store (`my-dev-store.myshopify.com`).
 6. Open **Settings** for your app in the Shopify Dev Dashboard and copy these values into your password manager (never commit them to Git):
@@ -445,20 +449,22 @@ ARCHWAY_FLOWS_STANDALONE_APPROVALS=1
 
 When `ACTION_LEDGER_URL` is empty and `ARCHWAY_FLOWS_STANDALONE_APPROVALS=1`, `flows-worker` activates built-in standalone approvals and mints HMAC-SHA256-signed local warrants derived from `ARCHWAY_FLOWS_INTERNAL_SECRET`.
 
-2. **Deploy and trigger an approval-gated template** (for example, `examples/templates/commerce-high-value-order-hold.flow.json`):
+2. **Deploy and trigger the standalone approval-gated Shopify recipe** (`examples/standalone/shopify-high-value-hold-slack.flow.json`, slug `shopify-webhook-high-value-hold-slack`), which executes directly against bundled `commerce-mcp` tools (`shopify_get_order`, `shopify_hold_fulfillment_order`, `shopify_add_order_tag`, and `slack_post_message`):
 
 ```sh
 set -a && . ./.env && set +a
 pnpm --filter @archwayai/flows-cli exec archway-flows apply \
-  examples/templates/commerce-high-value-order-hold.flow.json \
+  examples/standalone/shopify-high-value-hold-slack.flow.json \
   --live --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 ```
+
+> **Standalone OSS vs paired Archway Estate templates:** `examples/standalone/` contains standalone OSS templates executable directly with the bundled `commerce-mcp` sidecar (`shopify_*`, `slack_*`, `klaviyo_*`, `gorgias_*`, etc.). `examples/templates/` contains paired Archway Estate templates (using `commerce_*`, `crm_*`, `helpdesk_*`, and other estate tools) documented in [Standalone and paired deployments](ESTATE-COMPATIBILITY.md).
 
 3. **List runs waiting for approval** via the CLI or Flows Studio (`http://127.0.0.1:4102`):
 
 ```sh
 pnpm --filter @archwayai/flows-cli exec archway-flows approvals \
-  --flow commerce-high-value-order-hold \
+  --flow shopify-webhook-high-value-hold-slack \
   --api http://127.0.0.1:4101 --token "$ARCHWAY_FLOWS_TOKEN"
 ```
 
@@ -471,13 +477,14 @@ curl -fsS -X POST "http://127.0.0.1:4101/v1/runs/<run-id>/human-input" \
   -d '{"kind":"approval","actionId":"<action-id>","decision":"approved","reason":"Verified buyer in Shopify Admin"}'
 ```
 
-`flows-worker` verifies the local HMAC-signed warrant, executes the governed Shopify action (`shopify_hold_fulfillment_order` / `shopify_update_order_note`), and records the full step receipt in PostgreSQL 18. When you later need centralized cross-service policy or separation of duties across multiple apps, set `ACTION_LEDGER_URL` and `ACTION_LEDGER_API_KEY` to hand approval governance off to an external Action Ledger (which automatically disables standalone local warrants).
+`flows-worker` verifies the local HMAC-signed warrant, executes the governed Shopify action (`shopify_hold_fulfillment_order` when approved, or `shopify_add_order_tag` if declined), and records the full step receipt in PostgreSQL 18. When you later need centralized cross-service policy or separation of duties across multiple apps, set `ACTION_LEDGER_URL` and `ACTION_LEDGER_API_KEY` to hand approval governance off to an external Action Ledger (which automatically disables standalone local warrants).
 
 ---
 
 ## Next Steps
 
-- Review all 18 validated starter templates in `examples/templates/` (including `commerce-high-value-order-hold.flow.json`, `commerce-unfulfilled-sla-escalation.flow.json`, `commerce-vip-tier-tag.flow.json`, and `commerce-inventory-low-restock.flow.json`).
+- Start with the 4 standalone OSS Shopify recipes in `examples/standalone/` (`shopify-webhook-high-value-hold-slack` in `examples/standalone/shopify-high-value-hold-slack.flow.json`, `shopify-webhook-vip-order-tag`, `shopify-webhook-customer-vip-klaviyo`, and `shopify-webhook-order-cancel-triage`), which execute directly with the bundled `commerce-mcp` sidecar.
+- Deploying alongside Archway Connect and estate modules? Review the 18 paired Archway Estate templates in `examples/templates/` and [Standalone and paired deployments](ESTATE-COMPATIBILITY.md).
 - Read [Migrating from Shopify Flow](MIGRATING-FROM-SHOPIFY-FLOW.md) for the complete trigger, Liquid filter, loop, and action mapping reference.
 - Set up automated backups and rehearse disaster recovery using the [Backup and Restore Runbook](BACKUP-AND-RESTORE.md).
 - Need a provider beyond the 12 bundled commerce connectors? Follow the [Connector Authoring Guide](CONNECTOR-AUTHORING.md).
