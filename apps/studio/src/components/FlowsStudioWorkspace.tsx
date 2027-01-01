@@ -101,7 +101,7 @@ import type {
 } from '../lib/types';
 import { validateStudioFlow } from '../lib/validation';
 import { DEFAULT_STUDIO_MANIFESTS } from '../lib/capabilities';
-import { findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
+import { findManualReviewItems, findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { prepareAuditDraft } from '../lib/audit-draft';
 import { createBackGuard, type BackGuard } from '../lib/back-guard';
 import { friendlyStepText } from '../lib/friendly-text';
@@ -220,7 +220,7 @@ const TRIGGER_SPECIFIC_KEYS = [
   'eventName', 'cron', 'intervalSec', 'timezone', 'source', 'itemsPath', 'cursorPath',
   'dedupeKeyPath', 'maxItemsPerPoll', 'authMode', 'title', 'submitLabel', 'fields', 'inputSchema',
   'sessionKeyPath', 'welcomeMessage', 'maxMessageBytes', 'toolName', 'webhookSecretRef', 'filter',
-  'provider', 'eventTypes',
+  'provider', 'eventTypes', 'manualReviewRequired', 'manualReviewReasons', 'manualReviewReason',
 ] as const;
 
 export function applyTriggerUpdate(flow: StudioFlow, nextTrigger: StudioNode): StudioFlow {
@@ -416,6 +416,7 @@ export function FlowsStudioWorkspace({
   const sessionApiEnabled = useStudioApiEnabled(Boolean(dataSource.listConnectTools));
   const liveApiEnabled = apiEnabled ?? sessionApiEnabled;
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
+  const [liveConnectDemoMode, setLiveConnectDemoMode] = useState(false);
   const [discovery, setDiscovery] = useState<'unknown' | 'partial' | 'complete'>('unknown');
   const liveConnectAvailable = discovery !== 'unknown';
   const partialDiscovery = discovery === 'partial';
@@ -684,6 +685,7 @@ export function FlowsStudioWorkspace({
     const forceRefresh = manualRefreshRequestedRef.current;
     manualRefreshRequestedRef.current = false;
     setLiveConnectTools([]);
+    setLiveConnectDemoMode(false);
     setDiscovery('unknown');
     if (!dataSource.listConnectTools || !profile) {
       return;
@@ -693,14 +695,17 @@ export function FlowsStudioWorkspace({
       .then(result => {
         if (active) {
           const partial = result.truncated || result.skippedCount > 0;
+          const demo = result.demoMode === true || result.simulated === true || result.mode === 'demo';
           setDiscovery(result.liveAvailable ? (partial ? 'partial' : 'complete') : 'unknown');
           setLiveConnectTools(result.liveAvailable ? result.tools : []);
+          setLiveConnectDemoMode(Boolean(result.liveAvailable && demo));
         }
       })
       .catch(() => {
         if (active) {
           setDiscovery('unknown');
           setLiveConnectTools([]);
+          setLiveConnectDemoMode(false);
         }
       });
     return () => {
@@ -1578,6 +1583,15 @@ export function FlowsStudioWorkspace({
       );
       return;
     }
+    const unresolvedManualReviews = findManualReviewItems(latestFlowRef.current);
+    if (unresolvedManualReviews.length > 0) {
+      setErrorMessage(
+        unresolvedManualReviews.length === 1
+          ? `Inspect and mark "${unresolvedManualReviews[0]!.title}" as reviewed before publishing.`
+          : `Inspect and mark ${unresolvedManualReviews.length} migration items as reviewed before publishing.`,
+      );
+      return;
+    }
     const lockToken = acquireMutationLock('publish');
     if (!lockToken) return;
     const initiatingSlug = latestFlowRef.current.slug;
@@ -2243,6 +2257,7 @@ export function FlowsStudioWorkspace({
   const [runActions, setRunActions] = useState<HTMLDivElement | null>(null);
   const [runTime, setRunTime] = useState('');
   const sourceTemplate = dataSource.copiedFrom?.(flow.slug);
+  const unresolvedManualReviews = useMemo(() => findManualReviewItems(flow), [flow]);
   const [confirmedChannels, setConfirmedChannels] = useState(new Set<string>());
   const channelStep = editable && sourceTemplate && flow.nodes.find(node => {
     if (typeof node.tool !== 'string' || !/slack/i.test(node.tool)) return false;
@@ -2747,6 +2762,19 @@ export function FlowsStudioWorkspace({
             {showCheck && checkReport.mustFix.length > 0 && <p className="runs-notice channel-notice" role="status">
               <TriangleAlert size={16} aria-hidden />Fix the problems before publishing.
             </p>}
+            {unresolvedManualReviews.length > 0 && (
+              <div className="runs-notice channel-notice" role="alert" data-migration-review-banner>
+                <TriangleAlert size={16} aria-hidden />
+                <span>
+                  {unresolvedManualReviews.length === 1
+                    ? `Manual review required on "${unresolvedManualReviews[0]!.title}" before publishing: ${unresolvedManualReviews[0]!.reasons[0]}`
+                    : `${unresolvedManualReviews.length} migration items require manual review before publishing.`}
+                </span>
+                <Button onClick={() => handleCanvasSelect(unresolvedManualReviews[0]!.ownerId)}>
+                  Review step
+                </Button>
+              </div>
+            )}
             {channelStep && <div className="runs-notice channel-notice">
               <TriangleAlert size={16} aria-hidden />Choose where to post before you publish. <span className="studio-muted">The copy is a draft.</span>
               {channelStep.args != null && typeof channelStep.args === 'object' && 'channel' in channelStep.args &&
@@ -2933,6 +2961,7 @@ export function FlowsStudioWorkspace({
             connectTools={effectiveConnectTools}
             liveConnectTools={liveConnectTools}
             liveConnectToolNames={liveConnectToolNames}
+            liveConnectDemoMode={liveConnectDemoMode}
             observedSchemas={observedSchemas}
             onRefreshConnectTools={
               dataSource.listConnectTools

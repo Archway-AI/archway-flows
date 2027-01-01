@@ -6,6 +6,7 @@ import { simulateFlowDryRun } from '@archwayai/flows-config';
 import {
   BUILTIN_ESTATE_MANIFESTS,
   PROVIDER_MANIFESTS,
+  exportTop25ConnectTools,
   type ExtensionManifest,
   type PinnedConnectToolDescriptor,
 } from '@archwayai/flows-extensions';
@@ -15,7 +16,7 @@ const routerPush = vi.fn();
 const routerReplace = vi.fn();
 const mockApiDataSource = {
   listExtensions: vi.fn<() => Promise<ExtensionManifest[]>>(),
-  listConnectTools: vi.fn<() => Promise<{ liveAvailable: boolean; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean }>>(),
+  listConnectTools: vi.fn<() => Promise<{ liveAvailable: boolean; tools: PinnedConnectToolDescriptor[]; skippedCount: number; truncated: boolean; demoMode?: boolean; simulated?: boolean; mode?: string; reason?: string }>>(),
   listFlowSummaries: vi.fn<() => Promise<Array<{ slug: string; title: string; status: string }>>>(async () => []),
   createFlowFromTemplate: vi.fn(),
   listRuns: vi.fn<() => Promise<StudioRun[]>>(async () => []),
@@ -43,29 +44,45 @@ vi.mock('../studio-data-source', async () => {
 
 import { RunsPage } from '../../app/_components/RunsPage';
 import { TemplatesPage, TemplateRows } from '../../app/_components/TemplatesPage';
+import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
 import { ImportFlowModal, MigrationAssessmentCard } from '../../components/ImportFlowModal';
 import { RunInspector } from '../../components/RunInspector';
 import { TestResultsPanel } from '../../components/TestResultsPanel';
 import { createApiDataSource, FlowsApiClient } from '../api-client';
 import {
+  classifyProviderCapability,
   classifyTemplateReadiness,
   DEFAULT_STUDIO_MANIFESTS,
+  normalizeConnectDiscovery,
+  PROVIDER_CAPABILITY_LABELS,
   sortTemplatesByReadiness,
   TEMPLATE_READINESS_LABELS,
 } from '../capabilities';
+import { buildCheckReport, publishBlocked } from '../check-findings';
 import {
   computeMigrationAssessment,
   formatMigrationAssessmentSummary,
   previewStudioImport,
   type MigrationAssessment,
 } from '../import-flow';
+import {
+  clearManualReviewAtPath,
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+} from '../migration-placeholders';
 import { extractOperationReceipt, isRunSimulated, isStepSimulated } from '../run-provenance';
-import { createStandaloneDataSource, getStudioTemplate, listAllStudioTemplates } from '../standalone-catalog';
+import {
+  createStandaloneDataSource,
+  getStudioTemplate,
+  listAllStudioTemplates,
+  readStandaloneShopifyRecipeTemplates,
+} from '../standalone-catalog';
 import {
   classifyDryRunStepProvenance,
   formatDryRunProvenanceSummary,
   summarizeDryRunProvenance,
 } from '../test-results';
+import { validateStudioFlow } from '../validation';
 import type { StudioDataSource, StudioFlow, StudioRun, StudioRunStep } from '../types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -1124,5 +1141,493 @@ describe('Live-Run Simulated Provenance and Operation Receipts (P0-8 / Feature 4
     expect(runsReceipt?.textContent).toContain('v4');
     expect(runsReceipt?.textContent).toContain('#1042');
     expect(runsReceipt?.textContent).toContain('gid://shopify/FulfillmentHold/95003');
+  });
+});
+
+describe('Astra 6.3 v4 P0-1: MIGRATION_REVIEW_REQUIRED publish guard and editable review surfacing', () => {
+  function flowWithAllManualReviewLocations(): StudioFlow {
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-migrated-review',
+      title: 'Migrated Shopify workflow',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'start',
+        type: 'webhook',
+        title: 'Shopify order created',
+        manualReviewRequired: true,
+        manualReviewReasons: ['Shopify Flow trigger was approximated as a webhook; verify event payload mapping.'],
+      },
+      nodes: [
+        {
+          id: 'check_total',
+          type: 'branch',
+          title: 'High value order',
+          condition: { op: 'gte', path: 'trigger.total', value: 500 },
+          manualReviewRequired: true,
+          manualReviewReasons: ['Condition path was inferred from Shopify Flow Liquid template.'],
+        },
+        {
+          id: 'config_reviewed_step',
+          type: 'noop',
+          title: 'Prepare tag update',
+          config: {
+            manualReviewRequired: true,
+            manualReviewReasons: ['Verify order tag list format before activating.'],
+          },
+        },
+        {
+          id: 'each_line_item',
+          type: 'for_each',
+          title: 'Each line item',
+          items: { $expr: 'trigger.line_items' },
+          body: {
+            nodes: [
+              {
+                id: 'inner_tag',
+                type: 'noop',
+                title: 'Inspect SKU',
+                config: {
+                  manualReviewRequired: true,
+                  manualReviewReasons: ['Loop item expression needs verification.'],
+                },
+              },
+            ],
+            edges: [],
+          },
+        },
+        {
+          id: 'embedded_child',
+          type: 'subflow',
+          title: 'Embedded enrichment',
+          flowSlug: 'child-enrichment',
+          definition: {
+            schema: 'archway.flows.definition.v1',
+            slug: 'child-enrichment',
+            title: 'Child enrichment',
+            trigger: {
+              id: 'sub_start',
+              type: 'subflow',
+              title: 'Subflow start',
+              manualReviewRequired: true,
+              manualReviewReasons: ['Subflow input schema requires confirmation.'],
+            },
+            nodes: [
+              {
+                id: 'sub_step',
+                type: 'noop',
+                title: 'Subflow check',
+                manualReviewRequired: true,
+                manualReviewReasons: ['Subflow fallback behavior requires review.'],
+              },
+            ],
+            edges: [{ from: 'sub_start', port: 'out', to: 'sub_step' }],
+          },
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'check_total' },
+        { from: 'check_total', port: 'true', to: 'config_reviewed_step' },
+        { from: 'config_reviewed_step', port: 'out', to: 'each_line_item' },
+        { from: 'each_line_item', port: 'done', to: 'embedded_child' },
+      ],
+    };
+  }
+
+  it('detects manualReviewRequired across trigger, top-level, node.config, for_each.body.nodes, and embedded subflows and blocks Publish until resolved', async () => {
+    const flow = flowWithAllManualReviewLocations();
+
+    const items = findManualReviewItems(flow);
+    expect(items.map(item => ({ path: item.path, nodeId: item.nodeId, ownerId: item.ownerId }))).toEqual([
+      { path: '$.trigger', nodeId: 'start', ownerId: 'start' },
+      { path: '$.nodes.0', nodeId: 'check_total', ownerId: 'check_total' },
+      { path: '$.nodes.1', nodeId: 'config_reviewed_step', ownerId: 'config_reviewed_step' },
+      { path: '$.nodes.2.body.nodes.0', nodeId: 'inner_tag', ownerId: 'each_line_item' },
+      { path: '$.nodes.3.definition.trigger', nodeId: 'sub_start', ownerId: 'embedded_child' },
+      { path: '$.nodes.3.definition.nodes.0', nodeId: 'sub_step', ownerId: 'embedded_child' },
+    ]);
+
+    const validation = validateStudioFlow(flow);
+    expect(validation.ok).toBe(false);
+    const reviewFindings = validation.findings.filter(f => f.rule === 'MIGRATION_REVIEW_REQUIRED');
+    expect(reviewFindings).toHaveLength(6);
+    expect(reviewFindings.every(f => f.severity === 'error')).toBe(true);
+    expect(validation.findingsByNode.get('start')?.some(f => f.rule === 'MIGRATION_REVIEW_REQUIRED')).toBe(true);
+    expect(validation.findingsByNode.get('config_reviewed_step')?.some(f => f.rule === 'MIGRATION_REVIEW_REQUIRED')).toBe(true);
+    expect(validation.findingsByNode.get('each_line_item')?.some(f => f.rule === 'MIGRATION_REVIEW_REQUIRED')).toBe(true);
+    expect(validation.findingsByNode.get('embedded_child')?.filter(f => f.rule === 'MIGRATION_REVIEW_REQUIRED')).toHaveLength(2);
+
+    const checkReport = buildCheckReport({ flow, validation });
+    expect(publishBlocked(checkReport)).toBe(true);
+    expect(checkReport.mustFix.filter(f => f.code === 'MIGRATION_REVIEW_REQUIRED')).toHaveLength(6);
+
+    // Even when Check receives a clean validation summary, unresolved manualReviewRequired still blocks publish.
+    const rawReport = buildCheckReport({
+      flow,
+      validation: { ok: true, errorCount: 0, warningCount: 0, findings: [], findingsByNode: new Map(), globalFindings: [] },
+    });
+    expect(publishBlocked(rawReport)).toBe(true);
+    expect(rawReport.mustFix.filter(f => f.code === 'MIGRATION_REVIEW_REQUIRED')).toHaveLength(6);
+
+    // Standalone publish refuses flows with unresolved manualReviewRequired.
+    const ds = createStandaloneDataSource();
+    await ds.createNewFlow!(flow);
+    await expect(ds.publishFlow(flow.slug)).rejects.toThrow(/mark migration items as reviewed/i);
+
+    // Clearing all 6 paths one by one leaves zero MIGRATION_REVIEW_REQUIRED items and preserves migrationPlaceholder if present.
+    let cleared = flow;
+    for (const item of items) {
+      cleared = clearManualReviewAtPath(cleared, item.path);
+    }
+    expect(findManualReviewItems(cleared)).toEqual([]);
+    const clearedValidation = validateStudioFlow(cleared);
+    expect(clearedValidation.findings.filter(f => f.rule === 'MIGRATION_REVIEW_REQUIRED')).toEqual([]);
+
+    // Clearing manualReviewRequired never clears migrationPlaceholder on a dual-stamped node.
+    const dualFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'dual-marker-flow',
+      title: 'Dual marker flow',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'stub',
+          type: 'noop',
+          title: 'Legacy placeholder',
+          config: {
+            migrationPlaceholder: true,
+            manualReviewRequired: true,
+            manualReviewReasons: ['Needs replacement'],
+          },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'stub' }],
+    };
+    const afterReviewClear = clearManualReviewAtPath(dualFlow, '$.nodes.0');
+    expect(findManualReviewItems(afterReviewClear)).toEqual([]);
+    expect(findMigrationPlaceholderNodes(afterReviewClear)).toHaveLength(1);
+    expect(publishBlocked(buildCheckReport({ flow: afterReviewClear, validation: validateStudioFlow(afterReviewClear) }))).toBe(true);
+  });
+
+  it('blocks Publish in FlowsStudioWorkspace until the developer inspects manualReviewReasons and clicks Mark reviewed', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
+    try {
+      const reviewFlow: StudioFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'review-guard-dom',
+        title: 'Review guard DOM',
+        tenant: { connectProfileSlug: 'default' },
+        trigger: {
+          id: 'start',
+          type: 'manual',
+          title: 'Approximated start',
+          manualReviewRequired: true,
+          manualReviewReasons: ['Shopify Flow trigger was approximated as manual; verify event mapping.'],
+        },
+        nodes: [
+          {
+            id: 'step_one',
+            type: 'noop',
+            title: 'Migrated step',
+            config: {
+              manualReviewRequired: true,
+              manualReviewReasons: ['Verify Liquid-to-expression conversion on order tags.'],
+            },
+          },
+        ],
+        edges: [{ from: 'start', port: 'out', to: 'step_one' }],
+      };
+
+      const saveDraft = vi.fn(async (next: StudioFlow) => next);
+      const publishFlow = vi.fn(async () => undefined);
+      const ds: StudioDataSource = {
+        listFlowSummaries: async () => [{ slug: reviewFlow.slug, title: reviewFlow.title, status: 'draft' }],
+        listFlows: async () => [reviewFlow],
+        getFlow: async () => reviewFlow,
+        saveDraft,
+        publishFlow,
+        listRuns: async () => [],
+        getRun: async () => {
+          throw new Error('unused');
+        },
+        getRunSteps: async () => [],
+        replayRun: async () => ({}),
+        simulateFlow: async () => ({ id: 'dry-1', flowSlug: reviewFlow.slug, status: 'succeeded', dryRun: true, steps: [] }),
+        listExtensions: async () => [],
+      };
+
+      const host = await renderDom(
+        <FlowsStudioWorkspace initialFlow={reviewFlow} dataSource={ds} initialQuery={{ mode: 'edit' }} />,
+      );
+
+      // Banner surfaces the blocking manual review items.
+      const banner = host.querySelector('[data-migration-review-banner]');
+      expect(banner).not.toBeNull();
+      expect(banner?.textContent).toContain('2 migration items require manual review before publishing.');
+
+      // Pressing Publish opens Check with MIGRATION_REVIEW_REQUIRED under Must fix and does NOT publish.
+      const publishBtn = Array.from(host.querySelectorAll('button')).find(btn => btn.textContent?.trim() === 'Publish')!;
+      expect(publishBtn).toBeDefined();
+      await act(async () => publishBtn.click());
+      const mustFixSection = host.querySelector('[aria-label="Must fix"]');
+      expect(mustFixSection).not.toBeNull();
+      expect(mustFixSection?.textContent).toContain('Shopify Flow trigger was approximated as manual; verify event mapping.');
+      expect(mustFixSection?.textContent).toContain('Verify Liquid-to-expression conversion on order tags.');
+      expect(publishFlow).not.toHaveBeenCalled();
+
+      // Open trigger via the banner's Review step button, verify exact reasons, and click Mark reviewed.
+      const reviewBtn = Array.from(banner!.querySelectorAll('button')).find(btn => btn.textContent?.trim() === 'Review step')!;
+      await act(async () => reviewBtn.click());
+      const triggerReviewBox = host.querySelector('[data-migration-review="required"]');
+      expect(triggerReviewBox).not.toBeNull();
+      expect(triggerReviewBox?.textContent).toContain('Shopify Flow trigger was approximated as manual; verify event mapping.');
+      const markTriggerReviewed = Array.from(triggerReviewBox!.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Mark reviewed',
+      )!;
+      await act(async () => markTriggerReviewed.click());
+
+      // One item remains: Publish is still blocked!
+      const remainingBanner = host.querySelector('[data-migration-review-banner]');
+      expect(remainingBanner).not.toBeNull();
+      expect(remainingBanner?.textContent).toContain('Verify Liquid-to-expression conversion on order tags.');
+      await act(async () => publishBtn.click());
+      expect(publishFlow).not.toHaveBeenCalled();
+
+      // Open the remaining step via Review step, verify its reason, and click Mark reviewed.
+      const reviewStepBtn = Array.from(host.querySelector('[data-migration-review-banner]')!.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Review step',
+      )!;
+      await act(async () => reviewStepBtn.click());
+      const stepReviewBox = host.querySelector('[data-migration-review="required"]');
+      expect(stepReviewBox?.textContent).toContain('Verify Liquid-to-expression conversion on order tags.');
+      const markStepReviewed = Array.from(stepReviewBox!.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Mark reviewed',
+      )!;
+      await act(async () => markStepReviewed.click());
+
+      // All review markers cleared -> banner disappears and Publish confirmation opens and publishes cleanly.
+      expect(host.querySelector('[data-migration-review-banner]')).toBeNull();
+      expect(host.querySelector('[data-migration-review="required"]')).toBeNull();
+
+      await act(async () => publishBtn.click());
+      const confirmDialog = document.querySelector('[role="dialog"], [role="alertdialog"]');
+      expect(confirmDialog).not.toBeNull();
+      const confirmPublishBtn = Array.from(confirmDialog!.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Publish',
+      )!;
+      await act(async () => confirmPublishBtn.click());
+      expect(publishFlow).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Astra 6.3 v4 §5.3B: Distinguish Catalog-only vs Demo vs Connected provider states', () => {
+  it('never treats an unconfigured curated catalog fallback as Connected when live discovery is empty or fails', () => {
+    const emptyDiscovery = normalizeConnectDiscovery({
+      liveAvailable: true,
+      tools: [],
+      skippedCount: 0,
+      truncated: false,
+    });
+    expect(emptyDiscovery.status).toBe('empty');
+
+    const failedDiscovery = normalizeConnectDiscovery({
+      liveAvailable: false,
+      tools: [],
+      skippedCount: 0,
+      truncated: false,
+      reason: 'connect_discovery_unavailable',
+    });
+    expect(failedDiscovery.status).toBe('failed');
+
+    const catalogCount = exportTop25ConnectTools().length;
+    expect(catalogCount).toBeGreaterThanOrEqual(60);
+
+    // Workspace-level capability with empty or failed discovery NEVER claims Connected.
+    const emptyWorkspaceCap = classifyProviderCapability({ liveDiscovery: emptyDiscovery });
+    expect(emptyWorkspaceCap.state).toBe('configuration_required');
+    expect(emptyWorkspaceCap.label).toBe(PROVIDER_CAPABILITY_LABELS.configuration_required);
+    expect(emptyWorkspaceCap.label).toBe('Configuration required');
+    expect(emptyWorkspaceCap.label).not.toBe('Connected');
+    expect(emptyWorkspaceCap.liveToolCount).toBe(0);
+    expect(emptyWorkspaceCap.catalogToolCount).toBe(catalogCount);
+
+    const failedWorkspaceCap = classifyProviderCapability({ liveDiscovery: failedDiscovery });
+    expect(failedWorkspaceCap.state).toBe('configuration_required');
+    expect(failedWorkspaceCap.label).toBe('Configuration required');
+
+    // Catalog-only template (Stripe dispute triage) with empty discovery -> Configuration required + needs_account.
+    const stripeTpl = getStudioTemplate('stripe-dispute-poll-triage')!;
+    const emptyAssessment = classifyTemplateReadiness(stripeTpl, {
+      standaloneMode: true,
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(emptyAssessment.state).toBe('needs_account');
+    expect(emptyAssessment.providerCapability.state).toBe('configuration_required');
+    expect(emptyAssessment.providerCapability.label).toBe('Configuration required');
+
+    // Estate-only template -> Requires paired Connect / external service.
+    const commerceTpl = getStudioTemplate('commerce-high-value-order-hold')!;
+    const estateAssessment = classifyTemplateReadiness(commerceTpl, {
+      standaloneMode: true,
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(estateAssessment.state).toBe('needs_integration');
+    expect(estateAssessment.providerCapability.state).toBe('unsupported');
+    expect(estateAssessment.providerCapability.label).toBe('Requires paired Connect / external service');
+
+    // Demo-mode discovery returning the template's required tools -> Demo mode (NOT Connected).
+    const stripeRequired = stripeTpl.definition.nodes
+      .map(n => (typeof (n as Record<string, unknown>).tool === 'string' ? String((n as Record<string, unknown>).tool) : ''))
+      .filter(Boolean);
+    const triggerSource = (stripeTpl.definition.trigger as Record<string, unknown>).source as Record<string, unknown> | undefined;
+    if (typeof triggerSource?.tool === 'string') stripeRequired.push(triggerSource.tool);
+    const discoveredTools: PinnedConnectToolDescriptor[] = [...new Set(stripeRequired)].map(name => ({
+      name,
+      description: `Tool ${name}`,
+      inputSchema: { type: 'object', properties: {} },
+    }));
+
+    const demoDiscovery = normalizeConnectDiscovery({
+      liveAvailable: true,
+      demoMode: true,
+      tools: discoveredTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+    expect(demoDiscovery.status).toBe('demo');
+    const demoAssessment = classifyTemplateReadiness(stripeTpl, {
+      standaloneMode: true,
+      liveDiscovery: demoDiscovery,
+    });
+    expect(demoAssessment.state).toBe('ready');
+    expect(demoAssessment.providerCapability.state).toBe('demo');
+    expect(demoAssessment.providerCapability.label).toBe('Demo mode');
+
+    // Live discovery returning the template's required tools -> Connected, while unreturned catalog templates stay Configuration required.
+    const liveDiscovery = normalizeConnectDiscovery({
+      liveAvailable: true,
+      tools: discoveredTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+    expect(liveDiscovery.status).toBe('live');
+    const connectedAssessment = classifyTemplateReadiness(stripeTpl, {
+      standaloneMode: true,
+      liveDiscovery,
+    });
+    expect(connectedAssessment.state).toBe('ready');
+    expect(connectedAssessment.providerCapability.state).toBe('connected');
+    expect(connectedAssessment.providerCapability.label).toBe('Connected');
+
+    const linearTpl = getStudioTemplate('support-intake-form-routing')!;
+    const unconfiguredSibling = classifyTemplateReadiness(linearTpl, {
+      standaloneMode: true,
+      liveDiscovery,
+    });
+    expect(unconfiguredSibling.state).toBe('needs_account');
+    expect(unconfiguredSibling.providerCapability.state).toBe('configuration_required');
+    expect(unconfiguredSibling.providerCapability.label).toBe('Configuration required');
+  });
+
+  it('renders Configuration required (never Connected) in TemplatesPage when live Connect discovery returns zero tools or fails, and renders Demo mode / Connected accurately', async () => {
+    mockApiDataSource.listExtensions.mockResolvedValue(PROVIDER_MANIFESTS as unknown as ExtensionManifest[]);
+    mockApiDataSource.listConnectTools.mockResolvedValue({
+      liveAvailable: true,
+      tools: [],
+      skippedCount: 0,
+      truncated: false,
+    });
+
+    const emptyHost = await renderDom(<TemplatesPage apiEnabled />);
+    const emptyBanner = emptyHost.querySelector('[data-workspace-provider-state]');
+    expect(emptyBanner?.getAttribute('data-workspace-provider-state')).toBe('configuration_required');
+    expect(emptyBanner?.textContent).toContain('Configuration required');
+    expect(emptyBanner?.textContent).not.toContain('Connected');
+
+    // Unconfigured live discovery should NOT show any Connected badge and should NOT trap user on an empty Ready tab.
+    const emptyRows = Array.from(emptyHost.querySelectorAll('[role="row"] [role="cell"]:first-child'));
+    expect(emptyRows.length).toBeGreaterThan(0);
+    expect(emptyHost.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
+    expect(emptyHost.querySelectorAll('[data-provider-state="configuration_required"]').length).toBeGreaterThan(0);
+    expect(emptyRows[0]!.textContent).toContain('Configuration required');
+    expect(emptyRows[0]!.textContent).not.toContain('Connected');
+
+    // Unmount and verify Demo mode discovery.
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    const stripeTpl = getStudioTemplate('stripe-dispute-poll-triage')!;
+    const stripeTools: PinnedConnectToolDescriptor[] = exportTop25ConnectTools()
+      .filter(tool => tool.connectorSlug === 'stripe' || tool.connectorSlug === 'slack')
+      .map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        schemaHash: tool.schemaHash,
+      }));
+    mockApiDataSource.listConnectTools.mockResolvedValue({
+      liveAvailable: true,
+      demoMode: true,
+      tools: stripeTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+
+    const demoHost = await renderDom(<TemplatesPage apiEnabled />);
+    expect(demoHost.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('demo');
+    expect(demoHost.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Demo mode');
+    expect(demoHost.querySelectorAll('[data-provider-state="demo"]').length).toBeGreaterThan(0);
+    expect(demoHost.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
+    expect(demoHost.textContent).toContain(stripeTpl.title);
+
+    // Unmount and verify Live Connected discovery.
+    await act(async () => active!.root.unmount());
+    active!.host.remove();
+    active = null;
+
+    mockApiDataSource.listConnectTools.mockResolvedValue({
+      liveAvailable: true,
+      tools: stripeTools,
+      skippedCount: 0,
+      truncated: false,
+    });
+
+    const liveHost = await renderDom(<TemplatesPage apiEnabled />);
+    expect(liveHost.querySelector('[data-workspace-provider-state]')?.getAttribute('data-workspace-provider-state')).toBe('connected');
+    expect(liveHost.querySelector('[data-workspace-provider-state]')?.textContent).toContain('Connected');
+    expect(liveHost.querySelectorAll('[data-provider-state="connected"]').length).toBeGreaterThan(0);
+  });
+
+  it('gracefully consumes STANDALONE_SHOPIFY_RECIPE_CATALOG whether absent, 4 entries, or 10 entries', () => {
+    expect(readStandaloneShopifyRecipeTemplates({})).toEqual([]);
+
+    const makeRecipes = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        slug: `shopify-standalone-recipe-${idx + 1}`,
+        title: `Shopify Recipe ${idx + 1}`,
+        summary: `Automated Shopify workflow ${idx + 1}`,
+        category: 'orders',
+        connectors: ['shopify'],
+        buildDefinition: () => ({
+          schema: 'archway.flows.definition.v1',
+          slug: `shopify-standalone-recipe-${idx + 1}`,
+          title: `Shopify Recipe ${idx + 1}`,
+          trigger: { id: 'start', type: 'webhook', provider: 'shopify' },
+          nodes: [{ id: 'done', type: 'noop', title: 'Done' }],
+          edges: [{ from: 'start', port: 'out', to: 'done' }],
+        }),
+      }));
+
+    const four = readStandaloneShopifyRecipeTemplates({ STANDALONE_SHOPIFY_RECIPE_CATALOG: makeRecipes(4) });
+    expect(four).toHaveLength(4);
+    expect(four[0]?.slug).toBe('shopify-standalone-recipe-1');
+
+    const ten = readStandaloneShopifyRecipeTemplates({ STANDALONE_SHOPIFY_RECIPE_CATALOG: makeRecipes(10) });
+    expect(ten).toHaveLength(10);
+    expect(ten[9]?.slug).toBe('shopify-standalone-recipe-10');
   });
 });

@@ -23,6 +23,7 @@ import { TriggerEndpointShare } from './TriggerEndpointShare';
 import { buildPreviewInput } from '../lib/code-editor-utils';
 
 import { clearInlineUnbroughtForNode } from '../lib/import-flow';
+import { clearManualReviewAtPath, findManualReviewItems } from '../lib/migration-placeholders';
 import { handlePanelEscape } from '../lib/menu-keys';
 import { createPortal } from 'react-dom';
 import { AlertCircle, AlertTriangle, ExternalLink, RefreshCw, Workflow, X } from 'lucide-react';
@@ -115,6 +116,7 @@ interface NodeInspectorProps {
   connectTools?: readonly PinnedConnectToolDescriptor[];
   liveConnectTools?: readonly PinnedConnectToolDescriptor[];
   liveConnectToolNames?: ReadonlySet<string>;
+  liveConnectDemoMode?: boolean;
   observedSchemas?: StudioObservedSchemas | null;
   onRefreshConnectTools?: () => void;
   runSteps: readonly StudioRunStep[];
@@ -178,7 +180,7 @@ export type InspectorTab = 'setup' | 'input' | 'results' | 'test';
 export function NodeInspector({
   hidden = false,
   node,
-  flow, dataSource, manifests, connectTools = [], liveConnectTools = [], liveConnectToolNames, observedSchemas, onRefreshConnectTools, runSteps, commitFlow,
+  flow, dataSource, manifests, connectTools = [], liveConnectTools = [], liveConnectToolNames, liveConnectDemoMode = false, observedSchemas, onRefreshConnectTools, runSteps, commitFlow,
   isTrigger,
   palette,
   pickers,
@@ -253,6 +255,10 @@ export function NodeInspector({
   const skippable = !isTrigger && canSkipStep(flow, node);
   const offerRunMode = !isTrigger && shouldShowRunMode(node) && (skippable || node.type !== 'merge');
   const goesToRows = useMemo(() => buildGoesToRows(flow, node.id), [flow, node.id]);
+  const manualReviewItemsForStep = useMemo(
+    () => findManualReviewItems(flow).filter(item => item.ownerId === node.id),
+    [flow, node.id],
+  );
   const [loadedChoices, setLoadedChoices] = useState<Record<string, LoadOptionChoice[]>>({});
   const [loadingPickerId, setLoadingPickerId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string>('');
@@ -1043,6 +1049,40 @@ export function NodeInspector({
           </Disclosure>
         )}
 
+        {manualReviewItemsForStep.length > 0 && (
+          <section
+            className="studio-migration-review"
+            aria-label="Migration manual review"
+            data-migration-review="required"
+          >
+            {manualReviewItemsForStep.map(item => (
+              <div key={item.path} className="studio-migration-review-item" data-review-path={item.path}>
+                <div className="studio-migration-review-head">
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <strong>
+                    {item.nodeId !== node.id
+                      ? `Manual review required · ${item.title}`
+                      : 'Manual review required before publishing'}
+                  </strong>
+                </div>
+                <ul className="studio-migration-review-reasons">
+                  {item.reasons.map((reason, idx) => (
+                    <li key={`${item.path}:reason:${idx}`}>{reason}</li>
+                  ))}
+                </ul>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={disabled}
+                  onClick={() => commitFlow(clearManualReviewAtPath(flow, item.path))}
+                >
+                  Mark reviewed
+                </Button>
+              </div>
+            ))}
+          </section>
+        )}
+
         {!isTrigger && isStepDisabled(node) && (
           <div className="studio-marked-off" role="alert">
             <p>{MARKED_OFF_WARNING}</p>
@@ -1153,7 +1193,7 @@ export function NodeInspector({
             </button>
           );
           if (!hashDrifted && isLive && observationTarget) return createPortal(<>
-            <p>Live tool</p>
+            <p>{liveConnectDemoMode ? 'Demo mode tool' : 'Live tool'}</p>
             {observedEntry && <p className="studio-muted">Observed output schema from {observedEntry.sampleCount} sample{observedEntry.sampleCount === 1 ? '' : 's'}</p>}
             {refresh}
           </>, observationTarget);
@@ -1174,7 +1214,7 @@ export function NodeInspector({
                 {refresh}
                 <p className="text-ds-danger">This tool has changed.</p>
               </>}
-              {!hashDrifted && isLive && <p>Live tool</p>}
+              {!hashDrifted && isLive && <p>{liveConnectDemoMode ? 'Demo mode tool' : 'Live tool'}</p>}
               <div className="studio-toolbar-group">
                 {!hashDrifted && refresh}
                 {hashDrifted && !disabled && liveMatch?.schemaHash && !confirmingRepin && (

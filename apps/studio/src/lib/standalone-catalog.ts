@@ -1,13 +1,76 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
+import * as flowsExtensions from '@archwayai/flows-extensions';
 import { TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
-import { findMigrationPlaceholderNodes } from './migration-placeholders';
+import { findManualReviewItems, findMigrationPlaceholderNodes } from './migration-placeholders';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
 
 ensureBrowserBuffer();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Gracefully reads `STANDALONE_SHOPIFY_RECIPE_CATALOG` when exported by
+ * `@archwayai/flows-extensions` (whether absent, 4 entries, or 10 entries)
+ * without depending on unmerged package exports.
+ */
+export function readStandaloneShopifyRecipeTemplates(
+  extensionsModule: Record<string, unknown> = flowsExtensions as unknown as Record<string, unknown>,
+): FlowTemplateDescriptor[] {
+  const rawCatalog = extensionsModule.STANDALONE_SHOPIFY_RECIPE_CATALOG;
+  if (!Array.isArray(rawCatalog)) return [];
+  const results: FlowTemplateDescriptor[] = [];
+  for (const entry of rawCatalog) {
+    if (!isRecord(entry) || typeof entry.slug !== 'string' || !entry.slug.trim()) continue;
+    const slug = entry.slug.trim();
+    const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : slug;
+    const description =
+      typeof entry.description === 'string' && entry.description.trim()
+        ? entry.description.trim()
+        : typeof entry.summary === 'string' && entry.summary.trim()
+          ? entry.summary.trim()
+          : '';
+    const category =
+      typeof entry.category === 'string' && entry.category.trim() ? entry.category.trim() : 'orders';
+    const rawApps = Array.isArray(entry.apps)
+      ? entry.apps
+      : Array.isArray(entry.connectors)
+        ? entry.connectors
+        : ['shopify'];
+    const apps = rawApps.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    const rawTags = Array.isArray(entry.tags)
+      ? entry.tags.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [category, 'shopify-standalone'];
+    let definition: unknown = null;
+    if (typeof entry.buildDefinition === 'function') {
+      try {
+        definition = (entry.buildDefinition as () => unknown)();
+      } catch {
+        continue;
+      }
+    } else if (isRecord(entry.definition)) {
+      definition = entry.definition;
+    }
+    if (!isRecord(definition)) continue;
+    results.push({
+      id: typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : slug,
+      slug,
+      title,
+      description,
+      category,
+      apps: apps.length > 0 ? apps : ['shopify'],
+      tags: rawTags,
+      definition: structuredClone(definition) as unknown as FlowTemplateDescriptor['definition'],
+    });
+  }
+  return results;
+}
+
 const coreTemplates = listFlowTemplates();
 const connectorTemplates: FlowTemplateDescriptor[] = TOP25_STARTER_TEMPLATES.map(tpl => ({
   id: tpl.slug,
@@ -19,7 +82,14 @@ const connectorTemplates: FlowTemplateDescriptor[] = TOP25_STARTER_TEMPLATES.map
   tags: [tpl.category, 'connector-pack'],
   definition: structuredClone(tpl.definition),
 }));
-const templates: readonly FlowTemplateDescriptor[] = [...coreTemplates, ...connectorTemplates];
+const standaloneShopifyTemplates = readStandaloneShopifyRecipeTemplates();
+const templatesBySlug = new Map<string, FlowTemplateDescriptor>();
+for (const template of [...coreTemplates, ...connectorTemplates, ...standaloneShopifyTemplates]) {
+  if (!templatesBySlug.has(template.slug)) {
+    templatesBySlug.set(template.slug, template);
+  }
+}
+const templates: readonly FlowTemplateDescriptor[] = [...templatesBySlug.values()];
 export const STANDALONE_FLOWS: readonly StudioFlow[] = templates.map(template => template.definition as unknown as StudioFlow);
 export function listAllStudioTemplates(): FlowTemplateDescriptor[] {
   return structuredClone([...templates]);
@@ -109,6 +179,11 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (placeholders.length > 0) {
         const names = placeholders.map(step => step.title).join(', ');
         throw new Error(`Replace or remove unresolved migration placeholders before publishing: ${names}.`);
+      }
+      const manualReviews = findManualReviewItems(definition);
+      if (manualReviews.length > 0) {
+        const names = manualReviews.map(item => item.title).join(', ');
+        throw new Error(`Review and mark migration items as reviewed before publishing: ${names}.`);
       }
       const validation = validateFlowDefinition(definition, { strict: true, toolSchemas: buildStudioToolSchemas() });
       if (!validation.ok) throw new Error(`Cannot publish invalid automation: ${validation.findings.map(f => f.message).join('; ')}`);

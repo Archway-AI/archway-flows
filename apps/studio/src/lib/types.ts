@@ -165,6 +165,9 @@ export interface StudioConnectToolsDiscovery {
   skippedCount: number;
   truncated: boolean;
   reason?: string;
+  demoMode?: boolean;
+  simulated?: boolean;
+  mode?: 'live' | 'demo' | 'catalog' | string;
 }
 export interface StudioObservedNodeMetadata {
   type: string;

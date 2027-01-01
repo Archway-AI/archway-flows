@@ -11,11 +11,15 @@ import { FlowsApiError, REQUEST_REFUSED } from '../../lib/api-client';
 import { appName, purposeName } from '../../lib/app-names';
 import { problemText } from '../../lib/automations';
 import {
+  classifyProviderCapability,
   classifyTemplateReadiness,
   DEFAULT_STUDIO_MANIFESTS,
   inspectTemplateCapabilities,
+  normalizeConnectDiscovery,
   sortTemplatesByReadiness,
   TEMPLATE_READINESS_LABELS,
+  type LiveConnectDiscoveryInfo,
+  type ProviderCapabilityState,
   type TemplateReadinessAssessment,
   type TemplateReadinessState,
 } from '../../lib/capabilities';
@@ -37,6 +41,12 @@ function readinessTone(state: TemplateReadinessState): 'ok' | 'warn' | 'idle' {
   return 'idle';
 }
 
+function providerCapabilityTone(state: ProviderCapabilityState): 'ok' | 'warn' | 'idle' {
+  if (state === 'connected') return 'ok';
+  if (state === 'demo' || state === 'configuration_required') return 'warn';
+  return 'idle';
+}
+
 export function TemplateRows({
   templates,
   apiEnabled,
@@ -44,6 +54,7 @@ export function TemplateRows({
   heading: Heading,
   manifests = DEFAULT_STUDIO_MANIFESTS,
   liveConnectTools = [],
+  liveDiscovery = null,
   standaloneMode = true,
   readinessBySlug,
 }: {
@@ -53,6 +64,7 @@ export function TemplateRows({
   heading: 'h2' | 'h3';
   manifests?: readonly ExtensionManifest[];
   liveConnectTools?: readonly PinnedConnectToolDescriptor[];
+  liveDiscovery?: LiveConnectDiscoveryInfo | null;
   standaloneMode?: boolean;
   readinessBySlug?: ReadonlyMap<string, TemplateReadinessAssessment>;
 }) {
@@ -87,12 +99,21 @@ export function TemplateRows({
       classifyTemplateReadiness(template, {
         availableManifests: manifests,
         liveConnectTools,
+        liveDiscovery,
         standaloneMode,
       });
+    const provider = assessment.providerCapability;
     return (
       <div className="studio-template-readiness whitespace-normal font-normal">
         <Badge tone={readinessTone(assessment.state)} title={assessment.reason}>
           {assessment.label}
+        </Badge>
+        <Badge
+          tone={providerCapabilityTone(provider.state)}
+          title={provider.reason}
+          data-provider-state={provider.state}
+        >
+          {provider.label}
         </Badge>
         {assessment.state !== 'ready' && assessment.unavailableOptionalSteps.length === 0 && (
           <span className="studio-muted text-xs">{assessment.reason}</span>
@@ -166,17 +187,14 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   const query = search.get('q') ?? '';
   const app = search.get('app') ?? '';
   const purpose = search.get('purpose') ?? '';
-  const defaultReadiness: ReadinessFilterValue = standaloneMode ? 'ready' : 'all';
   const [localReadiness, setLocalReadiness] = useState<ReadinessFilterValue | null>(null);
   const urlReadiness = search.get('readiness');
-  const readiness: ReadinessFilterValue = urlReadiness
-    ? parseReadinessFilter(urlReadiness, defaultReadiness)
-    : localReadiness ?? defaultReadiness;
   const [limit, setLimit] = useState(PAGE_SIZE);
   const templates = useMemo(() => listAllStudioTemplates(), []);
   const dataSource = useStudioDataSource(apiEnabled);
   const [manifests, setManifests] = useState<readonly ExtensionManifest[]>(DEFAULT_STUDIO_MANIFESTS);
   const [liveConnectTools, setLiveConnectTools] = useState<readonly PinnedConnectToolDescriptor[]>([]);
+  const [liveDiscovery, setLiveDiscovery] = useState<LiveConnectDiscoveryInfo | null>(null);
   const [extensionsUnavailable, setExtensionsUnavailable] = useState(false);
 
   useEffect(() => {
@@ -204,18 +222,36 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
       dataSource
         .listConnectTools('default')
         .then(discovery => {
-          if (active) setLiveConnectTools(discovery.tools ?? []);
+          if (active) {
+            const normalized = normalizeConnectDiscovery(discovery);
+            setLiveDiscovery(normalized);
+            setLiveConnectTools(normalized.tools);
+          }
         })
         .catch(() => {
-          if (active) setLiveConnectTools([]);
+          if (active) {
+            setLiveDiscovery({ status: 'failed', tools: [] });
+            setLiveConnectTools([]);
+          }
         });
     } else {
+      setLiveDiscovery(null);
       setLiveConnectTools([]);
     }
     return () => {
       active = false;
     };
   }, [apiEnabled, dataSource]);
+
+  const workspaceCapability = useMemo(
+    () =>
+      classifyProviderCapability({
+        liveDiscovery,
+        liveConnectTools,
+        standaloneMode,
+      }),
+    [liveDiscovery, liveConnectTools, standaloneMode],
+  );
 
   const readinessBySlug = useMemo(() => {
     const map = new Map<string, TemplateReadinessAssessment>();
@@ -225,12 +261,13 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
         classifyTemplateReadiness(template, {
           availableManifests: manifests,
           liveConnectTools,
+          liveDiscovery,
           standaloneMode,
         }),
       );
     }
     return map;
-  }, [templates, manifests, liveConnectTools, standaloneMode]);
+  }, [templates, manifests, liveConnectTools, liveDiscovery, standaloneMode]);
 
   const readinessCounts = useMemo(() => {
     let ready = 0;
@@ -243,6 +280,12 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
     }
     return { ready, needs_account: needsAccount, needs_integration: needsIntegration };
   }, [readinessBySlug]);
+
+  const defaultReadiness: ReadinessFilterValue =
+    standaloneMode && readinessCounts.ready > 0 ? 'ready' : 'all';
+  const readiness: ReadinessFilterValue = urlReadiness
+    ? parseReadinessFilter(urlReadiness, defaultReadiness)
+    : localReadiness ?? defaultReadiness;
 
   function selectReadiness(next: ReadinessFilterValue) {
     setLocalReadiness(next);
@@ -272,6 +315,18 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
   return (
     <div className="studio-page studio-auto studio-templates">
       {canCreate && <p className="studio-muted">Each saved copy opens as a draft.</p>}
+      {liveDiscovery !== null && (
+        <div
+          className="studio-provider-capability-note"
+          role="status"
+          data-workspace-provider-state={workspaceCapability.state}
+        >
+          <Badge tone={providerCapabilityTone(workspaceCapability.state)}>
+            {workspaceCapability.label}
+          </Badge>
+          <span className="studio-muted text-sm">{workspaceCapability.reason}</span>
+        </div>
+      )}
       {extensionsUnavailable && (
         <p className="studio-auto-capability-note" role="status">
           Live app capabilities could not be loaded. Showing standard provider steps.
@@ -311,6 +366,7 @@ export function TemplatesPage({ apiEnabled = false }: { apiEnabled?: boolean }) 
             heading="h2"
             manifests={manifests}
             liveConnectTools={liveConnectTools}
+            liveDiscovery={liveDiscovery}
             standaloneMode={standaloneMode}
             readinessBySlug={readinessBySlug}
           />

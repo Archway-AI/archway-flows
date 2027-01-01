@@ -8,7 +8,11 @@ import {
 } from '@archwayai/flows-config';
 import { computeToolDigest, exportTop25ConnectTools, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
-import { findMigrationPlaceholderNodes } from './migration-placeholders';
+import {
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+  formatManualReviewFindingMessage,
+} from './migration-placeholders';
 import type { StudioFlow, ValidationSummary } from './types';
 ensureBrowserBuffer();
 
@@ -308,6 +312,15 @@ function collectMigrationPlaceholderFindings(flow: StudioFlow): FlowValidationFi
   }));
 }
 
+function collectManualReviewFindings(flow: StudioFlow): FlowValidationFinding[] {
+  return findManualReviewItems(flow).map(entry => ({
+    rule: 'MIGRATION_REVIEW_REQUIRED',
+    severity: 'error',
+    path: entry.path,
+    message: formatManualReviewFindingMessage(entry),
+  }));
+}
+
 export function validateStudioFlow(
   flow: StudioFlow,
   connectTools?: readonly PinnedConnectToolDescriptor[],
@@ -353,6 +366,13 @@ export function validateStudioFlow(
     }
   }
   for (const finding of collectMigrationPlaceholderFindings(flow)) {
+    const key = `${finding.rule}:${finding.path}:${finding.message}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(finding);
+    }
+  }
+  for (const finding of collectManualReviewFindings(flow)) {
     const key = `${finding.rule}:${finding.path}:${finding.message}`;
     if (!seen.has(key)) {
       seen.add(key);

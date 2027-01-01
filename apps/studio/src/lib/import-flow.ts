@@ -28,7 +28,11 @@ import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { DEFAULT_STUDIO_MANIFESTS } from './capabilities';
 import { validateStudioUiMetadata } from './graph';
 import {
+  clearManualReviewAtPath,
+  extractManualReviewReasons,
+  findManualReviewItems,
   findMigrationPlaceholderNodes,
+  isManualReviewRequired,
   isMigrationPlaceholderNode,
   suggestedMigrationConnectTool,
 } from './migration-placeholders';
@@ -38,7 +42,15 @@ import { hasForbiddenKeys } from './trigger-tester';
 import type { StudioDataSource, StudioFlow, StudioNode } from './types';
 import type { ConnectedAccount } from './wave5c-api';
 
-export { findMigrationPlaceholderNodes, isMigrationPlaceholderNode, suggestedMigrationConnectTool };
+export {
+  clearManualReviewAtPath,
+  extractManualReviewReasons,
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+  isManualReviewRequired,
+  isMigrationPlaceholderNode,
+  suggestedMigrationConnectTool,
+};
 
 ensureBrowserBuffer();
 
@@ -641,10 +653,13 @@ export function computeMigrationAssessment(input: ComputeMigrationAssessmentInpu
 
     const placeholder = placeholderById.get(nodeId);
     const isPlaceholder = Boolean(placeholder) || isMigrationPlaceholderNode(node);
+    const hasExplicitManualReview = isManualReviewRequired(node);
     const adaptationWarnings = nodeWarnings.filter(
       warning => !PLACEHOLDER_WARNING_CODES.has(warning.code) && !NON_ADAPTATION_WARNING_CODES.has(warning.code),
     );
-    const needsAdaptation = !isPlaceholder && (adaptationWarnings.length > 0 || unbroughtNodeIds.has(nodeId));
+    const needsAdaptation =
+      !isPlaceholder &&
+      (hasExplicitManualReview || adaptationWarnings.length > 0 || unbroughtNodeIds.has(nodeId));
 
     const status: MigrationStepStatus = isPlaceholder
       ? 'placeholder'
@@ -659,10 +674,15 @@ export function computeMigrationAssessment(input: ComputeMigrationAssessmentInpu
         ? `Unresolved placeholder — replace with ${suggested} or remove before publishing.`
         : placeholder?.message || PLACEHOLDER_DEFAULT_MESSAGE;
     } else if (status === 'manual_review') {
-      const firstWarning = adaptationWarnings[0];
-      note = firstWarning
-        ? describeImportIssue({ code: firstWarning.code, message: firstWarning.message }, 'warning')
-        : 'Review sign-in and step settings before publishing.';
+      if (hasExplicitManualReview) {
+        const reviewReasons = extractManualReviewReasons(node, isTrigger ? 'trigger' : 'node');
+        note = withoutRawSecrets(reviewReasons.join(' '), 'Review this migrated step before publishing.');
+      } else {
+        const firstWarning = adaptationWarnings[0];
+        note = firstWarning
+          ? describeImportIssue({ code: firstWarning.code, message: firstWarning.message }, 'warning')
+          : 'Review sign-in and step settings before publishing.';
+      }
     } else if (rawType === 'connect_tool' && typeof node.tool === 'string' && node.tool.trim()) {
       note = withoutRawSecrets(`Mapped to ${node.tool.trim()}`, undefined);
     }
@@ -710,17 +730,22 @@ export function computeMigrationAssessment(input: ComputeMigrationAssessmentInpu
           .filter((item): item is MigrationStepDiff => item !== null)
       : [];
   const stepDiffs = suppliedDiffs.length > 0 ? suppliedDiffs : computedDiffs;
+  const explicitManualReviewCount = input.definition ? findManualReviewItems(input.definition).length : 0;
   const unresolvedPlaceholderCount = Math.max(
     nonNegativeInt(rawSupplied?.unresolvedPlaceholderCount) ?? computedPlaceholders,
     computedPlaceholders,
   );
-  const manualReviewCount = nonNegativeInt(rawSupplied?.manualReviewCount) ?? computedManualReview;
+  const manualReviewCount = Math.max(
+    nonNegativeInt(rawSupplied?.manualReviewCount) ?? computedManualReview,
+    explicitManualReviewCount,
+  );
   const totalSteps = nonNegativeInt(rawSupplied?.totalSteps) ?? computedTotal;
   const translatedSteps = nonNegativeInt(rawSupplied?.translatedSteps) ?? computedTranslated;
   const accountsRequiredCount = nonNegativeInt(rawSupplied?.accountsRequiredCount) ?? computedAccounts;
   const activationBlocked = Boolean(
     !input.ok ||
       unresolvedPlaceholderCount > 0 ||
+      explicitManualReviewCount > 0 ||
       rawSupplied?.activationBlocked === true ||
       rawSupplied?.status === 'blocked',
   );
@@ -1004,6 +1029,7 @@ const PLAIN_ISSUES: Readonly<Record<string, string>> = {
   N8N_SAAS_DESCRIPTOR_REQUIRED: 'This step needs a matching app tool before it can be brought in. Connect the app or replace the step.',
   SHOPIFY_ACTION_UNSUPPORTED: 'This step became a placeholder and blocks publishing until you replace or remove it.',
   MIGRATION_PLACEHOLDER_UNRESOLVED: 'This unresolved migration placeholder blocks publishing until you replace or remove it.',
+  MIGRATION_REVIEW_REQUIRED: 'This migrated step requires manual review and blocks publishing until you inspect its reasons and mark it reviewed.',
   N8N_SECRET_REDACTED: 'Content that could not be checked or might contain a password or key was replaced. Review the imported text.',
   N8N_TRIGGER_FALLBACK: 'The original start was replaced by a webhook. Review how this automation starts.',
   IMPORT_FILE_TOO_LARGE: 'This file is larger than 1 MB, which is too big to bring in.',

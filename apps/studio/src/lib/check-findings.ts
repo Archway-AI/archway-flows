@@ -4,7 +4,11 @@ import { isStepDisabled } from '../components/FlowNodeCard';
 import { canSkipStep, MARKED_OFF_WARNING, ROUTING_ADVICE, findSkippedStepReferences, isDirectMessageTool, readRunMode } from './run-mode';
 import type { ExtensionManifest, PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
-import { findMigrationPlaceholderNodes } from './migration-placeholders';
+import {
+  findManualReviewItems,
+  findMigrationPlaceholderNodes,
+  formatManualReviewFindingMessage,
+} from './migration-placeholders';
 import type { StudioFlow, StudioNode, ValidationSummary } from './types';
 import type { OverlapsResult, ServerAuditResult } from './insights-api';
 import { friendlyStepText } from './friendly-text';
@@ -109,6 +113,9 @@ export function adviceForFinding(finding: { readonly rule: string; readonly path
   }
   if (rule === 'MIGRATION_PLACEHOLDER_UNRESOLVED') {
     return 'Replace this unresolved migration placeholder with a supported step, or remove it before publishing.';
+  }
+  if (rule === 'MIGRATION_REVIEW_REQUIRED') {
+    return 'Inspect the migration review reasons on this step and select Mark reviewed before publishing.';
   }
   if (/^\$\.trigger\.cron\b/.test(path)) return 'Fix the schedule expression on the start step. It needs five parts, such as 0 9 * * 1.';
   if (/^\$\.trigger\.timezone\b/.test(path)) return 'Choose a time zone for the schedule on the start step.';
@@ -235,7 +242,10 @@ export function resolveFindingNodes(flow: StudioFlow, path: string): { readonly 
     const value = container[part];
     list = undefined;
     if (Array.isArray(value)) list = value;
-    else if (isRecordValue(value)) container = value;
+    else if (isRecordValue(value)) {
+      container = value;
+      if (typeof value.id === 'string') innerId = value.id;
+    }
   }
   return { ownerId: owner.id, innerId };
 }
@@ -499,6 +509,31 @@ function migrationPlaceholderFindings(flow: StudioFlow, existing: readonly Check
   return findings;
 }
 
+function manualReviewFindings(flow: StudioFlow, existing: readonly CheckFinding[]): CheckFinding[] {
+  const covered = new Set(
+    existing
+      .filter(finding => finding.code === 'MIGRATION_REVIEW_REQUIRED')
+      .map(finding => `${finding.nodeId ?? ''}\u0000${finding.innerNodeId ?? ''}`),
+  );
+  const findings: CheckFinding[] = [];
+  for (const entry of findManualReviewItems(flow)) {
+    const innerNodeId = entry.nodeId !== entry.ownerId ? entry.nodeId : undefined;
+    const key = `${entry.ownerId}\u0000${innerNodeId ?? ''}`;
+    if (covered.has(key)) continue;
+    covered.add(key);
+    findings.push({
+      id: `manual-review:${entry.ownerId}:${entry.nodeId}:${entry.path}`,
+      section: 'must-fix',
+      code: 'MIGRATION_REVIEW_REQUIRED',
+      nodeId: entry.ownerId,
+      ...(innerNodeId ? { innerNodeId } : {}),
+      message: formatManualReviewFindingMessage(entry),
+      suggestion: 'Inspect the migration review reasons on this step and select Mark reviewed before publishing.',
+    });
+  }
+  return findings;
+}
+
 export function buildCheckReport(input: CheckInput): CheckReport {
   const auditList = input.audit && input.audit !== 'unavailable' ? input.audit.findings : [];
   const sameStart = fromOverlaps(input.overlaps ?? [], input.flow.slug);
@@ -528,6 +563,7 @@ export function buildCheckReport(input: CheckInput): CheckReport {
     ...pending,
     ...local,
     ...migrationPlaceholderFindings(input.flow, local),
+    ...manualReviewFindings(input.flow, local),
     ...rawSecretFindings(input.rawSecretPaths ?? []),
     ...flowWarnings,
     ...(state === 'ready' ? declinedPaths(input.flow) : []),

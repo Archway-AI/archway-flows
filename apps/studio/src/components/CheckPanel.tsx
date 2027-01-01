@@ -70,6 +70,7 @@ function FindingItem({
   const label = extend ? 'Add step'
     : finding.code === 'NAME_STEP' && onAddStep ? 'Name it'
     : finding.code === 'ACCOUNT_REQUIRED' && onAddStep ? 'Connect'
+    : finding.code === 'MIGRATION_REVIEW_REQUIRED' ? 'Review step'
     : finding.code === 'MISSING_ACTION' ? 'Set action'
     : finding.code === 'MISSING_TARGET' ? 'Set target'
     : 'Show step';

@@ -11,7 +11,7 @@ import { isPausedFlowStatus } from '../lib/automations';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { planStudioConfig, exportStudioConfig } from '../lib/gitops';
 import { diffStudioFlowVersions } from '../lib/version-diff';
-import { findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
+import { findManualReviewItems, findMigrationPlaceholderNodes } from '../lib/migration-placeholders';
 import { mutateServerThenReload } from '../lib/test-path';
 import type { StudioDataSource, StudioFlow, StudioFlowVersion } from '../lib/types';
 
@@ -147,6 +147,15 @@ export function GitOpsPanel({ onImportView, actionsTarget, flow, baseline = flow
         placeholders.length === 1
           ? `Cannot publish version ${version}: replace or remove the unresolved migration placeholder "${placeholders[0]!.title}" first.`
           : `Cannot publish version ${version}: replace or remove ${placeholders.length} unresolved migration placeholders first.`,
+      );
+      return;
+    }
+    const manualReviews = findManualReviewItems(definition);
+    if (manualReviews.length > 0) {
+      setError(
+        manualReviews.length === 1
+          ? `Cannot publish version ${version}: inspect and mark "${manualReviews[0]!.title}" as reviewed first.`
+          : `Cannot publish version ${version}: inspect and mark ${manualReviews.length} migration items as reviewed first.`,
       );
       return;
     }

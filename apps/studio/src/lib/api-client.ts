@@ -757,12 +757,20 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
     async listExtensions() { return (await client.listExtensions()).extensions; },
     async listConnectTools(profileSlug, options) {
       const res = await client.listConnectTools(profileSlug, options);
+      const demoMode =
+        res.demoMode === true ||
+        res.simulated === true ||
+        res.mode === 'demo' ||
+        (typeof res.reason === 'string' && /\bdemo\b/i.test(res.reason));
       return {
         liveAvailable: Boolean(res.liveAvailable),
         tools: Array.isArray(res.tools) ? res.tools : [],
         skippedCount: typeof res.skippedCount === 'number' ? res.skippedCount : 0,
         truncated: res.truncated === true,
         ...(typeof res.reason === 'string' ? { reason: res.reason } : {}),
+        ...(demoMode ? { demoMode: true } : {}),
+        ...(res.simulated === true ? { simulated: true } : {}),
+        ...(typeof res.mode === 'string' ? { mode: res.mode } : {}),
       };
     },
     async getObservedSchemas(slug) {
