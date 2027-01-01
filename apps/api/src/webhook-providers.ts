@@ -832,9 +832,11 @@ export function verifyProviderWebhook(input: ProviderWebhookInput): ProviderWebh
 
   const dedupeDigest = deliveryId
     ? `delivery:${deliveryId}`
-    : hasProviderTimestamp
-      ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`
-      : `sig:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`;
+    : provider === 'loop_returns' || provider === 'recharge'
+      ? `body:${provider}:${eventType}:${sha256Hex(rawBody)}`
+      : hasProviderTimestamp
+        ? `sig:${verifiedTimestamp}:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`
+        : `sig:${verifiedSigHex}:${eventType}:${sha256Hex(rawBody)}`;
 
   return {
     ok: true,

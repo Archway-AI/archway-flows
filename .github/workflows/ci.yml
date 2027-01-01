@@ -182,6 +182,7 @@ jobs:
             cli_flags+=(--strict)
           fi
           flows=(
+            examples/*.flow.json
             examples/extensions/*.flow.json
             examples/templates/*.flow.json
             examples/standalone/*.flow.json
@@ -211,9 +212,9 @@ jobs:
             ' "$flow"
             count=$((count + 1))
           done
-          min_expected=21
+          min_expected=22
           if [ -d examples/standalone ]; then
-            min_expected=31
+            min_expected=32
           fi
           echo "Passed ${count} CLI example dry-runs (strict=${strict_mode}, min_expected=${min_expected})"
           if [ "$count" -lt "$min_expected" ]; then
