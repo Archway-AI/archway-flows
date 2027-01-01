@@ -1021,3 +1021,39 @@ fn merging_thousands_of_compensation_records_seals_into_bounded_evidence_with_an
         );
     }
 }
+
+#[test]
+fn connect_tool_error_preserves_safe_and_redacted_details_while_keeping_code() {
+    use temporalio_common::error::ApplicationFailure;
+    let input = serde_json::from_value::<FlowRunInput>(json!({
+        "org_id": "org", "flow_slug": "f", "flow_version_id": "v1",
+        "run_record_id": "r1", "definition": {}, "trigger_event": {}
+    }))
+    .unwrap();
+
+    for (message, expected_detail) in [
+        ("CONNECT_TOOL_ERROR", None),
+        (
+            "PROVIDER_UNCONFIGURED: Slack token not set",
+            Some("PROVIDER_UNCONFIGURED: Slack token not set"),
+        ),
+        ("PROVIDER_UNCONFIGURED", Some("PROVIDER_UNCONFIGURED")),
+        (
+            "connect tool error (redacted)",
+            Some("connect tool error (redacted)"),
+        ),
+    ] {
+        let err = surfaced(
+            ApplicationFailure::builder(message)
+                .type_name("CONNECT_TOOL_ERROR".to_owned())
+                .build()
+                .into(),
+        );
+        let mut step = Step::new(&input, "slack_post", WorkflowCancellationToken::new());
+        assert_eq!(
+            step.decode_activity_error(&err, false, false, || true),
+            "CONNECT_TOOL_ERROR"
+        );
+        assert_eq!(step.error_detail.as_deref(), expected_detail, "{message}");
+    }
+}

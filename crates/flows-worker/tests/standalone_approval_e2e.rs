@@ -54,22 +54,46 @@ impl Drop for Temporal {
 }
 
 impl Temporal {
-    async fn start() -> Result<(Self, String)> {
+    fn spawn_dev(port: &str) -> std::io::Result<Child> {
+        let args = [
+            "server",
+            "start-dev",
+            "--headless",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            port,
+        ];
+        match Command::new("temporal").args(args).spawn() {
+            Ok(child) => Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let fallback = std::path::PathBuf::from(home).join(".temporalio/bin/temporal");
+                    if fallback.is_file() {
+                        return Command::new(fallback).args(args).spawn();
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn start() -> Result<(Option<Self>, String)> {
         flows_worker::init_crypto_provider();
+        if let Ok(addr) = std::env::var("TEMPORAL_ADDRESS") {
+            let addr = addr.trim();
+            if !addr.is_empty() {
+                return Ok((
+                    None,
+                    addr.trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_owned(),
+                ));
+            }
+        }
         let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
-        let mut server = Self(
-            Command::new("temporal")
-                .args([
-                    "server",
-                    "start-dev",
-                    "--headless",
-                    "--ip",
-                    "127.0.0.1",
-                    "--port",
-                    &addr.port().to_string(),
-                ])
-                .spawn()?,
-        );
+        let mut server = Self(Self::spawn_dev(&addr.port().to_string())?);
         let url = Url::parse(&format!("http://{addr}"))?;
         timeout(DEADLINE, async {
             loop {
@@ -86,7 +110,7 @@ impl Temporal {
             }
         })
         .await??;
-        Ok((server, addr.to_string()))
+        Ok((Some(server), addr.to_string()))
     }
 }
 
@@ -244,6 +268,7 @@ fn governed_flow(schema_hash: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Result<()> {
     let (_temporal, temporal_address) = Temporal::start().await?;
+    let run_tag = uuid::Uuid::new_v4().simple().to_string();
     let connect = Connect::start(ORG).await;
     let pins = connect.pins().await;
     let write_hash = pins[WRITE].clone();
@@ -266,7 +291,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
         services,
         temporal_address: temporal_address.clone(),
         namespace: "default".into(),
-        task_queue: "standalone-approval-e2e".into(),
+        task_queue: format!("standalone-approval-e2e-{run_tag}"),
         bind: "127.0.0.1:0".parse()?,
         bridge_secret: BRIDGE.into(),
         control_plane_url: control_plane_url.clone(),
@@ -285,7 +310,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
 
     // 1. Standalone approve path: pauses in waiting_approval, receives Approved with warrant=null,
     // issues & verifies HMAC standalone warrant, and executes the governed Connect tool once.
-    let approve_wf = "wf-standalone-approve-1";
+    let approve_wf = format!("wf-standalone-approve-{run_tag}");
     post_bridge(
         &http,
         worker.addr,
@@ -321,7 +346,9 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
     )
     .await?;
 
-    let approve_handle = worker.client.get_workflow_handle::<FlowRun>(approve_wf);
+    let approve_handle = worker
+        .client
+        .get_workflow_handle::<FlowRun>(approve_wf.clone());
     let approve_result = timeout(DEADLINE, approve_handle.get_result(Default::default())).await??;
     assert_eq!(approve_result["status"], "succeeded", "{approve_result}");
     assert_eq!(connect.count(WRITE), 1);
@@ -350,7 +377,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
     // 2. Standalone "declined" path: pauses, receives "declined", routes to rejected port,
     // and never executes the governed Connect tool.
     records.lock().unwrap().clear();
-    let decline_wf = "wf-standalone-decline-1";
+    let decline_wf = format!("wf-standalone-decline-{run_tag}");
     post_bridge(
         &http,
         worker.addr,
@@ -383,7 +410,9 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
     )
     .await?;
 
-    let decline_handle = worker.client.get_workflow_handle::<FlowRun>(decline_wf);
+    let decline_handle = worker
+        .client
+        .get_workflow_handle::<FlowRun>(decline_wf.clone());
     let decline_result = timeout(DEADLINE, decline_handle.get_result(Default::default())).await??;
     assert_eq!(decline_result["status"], "succeeded", "{decline_result}");
     assert_eq!(
@@ -412,7 +441,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
         },
         temporal_address,
         namespace: "default".into(),
-        task_queue: "standalone-ledger-failclosed-e2e".into(),
+        task_queue: format!("standalone-ledger-failclosed-e2e-{run_tag}"),
         bind: "127.0.0.1:0".parse()?,
         bridge_secret: BRIDGE.into(),
         control_plane_url,
@@ -427,7 +456,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
     })
     .await?;
 
-    let ledger_wf = "wf-ledger-failclosed-1";
+    let ledger_wf = format!("wf-ledger-failclosed-{run_tag}");
     post_bridge(
         &http,
         ledger_worker.addr,
@@ -462,7 +491,7 @@ async fn standalone_approval_approve_decline_and_ledger_fail_closed_e2e() -> Res
     .await?;
     let ledger_handle = ledger_worker
         .client
-        .get_workflow_handle::<FlowRun>(ledger_wf);
+        .get_workflow_handle::<FlowRun>(ledger_wf.clone());
     let ledger_result = timeout(DEADLINE, ledger_handle.get_result(Default::default())).await??;
     assert_eq!(ledger_result["status"], "succeeded", "{ledger_result}");
     assert_eq!(connect.count(WRITE), 1);

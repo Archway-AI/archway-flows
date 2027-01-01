@@ -456,10 +456,11 @@ impl<'a> Step<'a> {
         } else {
             None
         };
+        self.error_detail = None;
         if let (Some(c), Some(msg)) = (code, raw_detail.as_deref())
             && !msg.is_empty()
             && msg != c
-            && !is_bare_error_code(msg)
+            && (!is_bare_error_code(msg) || c == "CONNECT_TOOL_ERROR")
         {
             self.error_detail = flows_sandbox::sanitize_diagnostic(msg);
         }

@@ -30,6 +30,7 @@ struct Log {
     tools: Option<Vec<Value>>,
     fail_next: Option<&'static str>,
     rpc_error: bool,
+    tool_result: Option<Value>,
     require_input: bool,
     keys: BTreeMap<u64, (Option<String>, Option<String>)>,
 }
@@ -116,7 +117,9 @@ async fn rpc(
             if let Some(index) = request["params"]["arguments"]["index"].as_u64() {
                 log.keys.insert(index, (key, meta));
             }
-            if log.require_input {
+            if let Some(custom) = log.tool_result.clone() {
+                custom
+            } else if log.require_input {
                 json!({"resultType":"input_required","requestState":"next"})
             } else {
                 json!({"content":[], "structuredContent":request["params"]["arguments"]})
@@ -299,7 +302,9 @@ async fn rpc_tool_error_keeps_the_session_for_the_next_call() {
     let mock = MockConnect::start_server(Some(("org", "primary")), "dev", true).await;
     let client = ConnectClient::new(&mock.endpoint.url, "dev");
     mock.log.lock().unwrap().rpc_error = true;
-    assert!(matches!(echo(&client).await, Err(ConnectError::ToolError)));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert_eq!(err.detail(), Some("Invalid arguments"));
     mock.log.lock().unwrap().rpc_error = false;
     assert_eq!(echo(&client).await.unwrap(), json!({}));
     let log = mock.log.lock().unwrap();
@@ -812,4 +817,132 @@ async fn dynamic_store_outage_falls_back_only_in_single_tenant_dev() {
             .code(),
         "CONNECT_TRANSPORT"
     );
+}
+
+#[tokio::test]
+async fn mcp_tool_error_preserves_safe_structured_provider_detail() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    // Structured JSON payload in structuredContent.
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [],
+        "structuredContent": {
+            "code": "PROVIDER_UNCONFIGURED",
+            "message": "Slack token not set"
+        }
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert!(!err.is_provably_pre_send());
+    assert_eq!(
+        err.detail(),
+        Some("PROVIDER_UNCONFIGURED: Slack token not set")
+    );
+    assert_eq!(
+        err.to_string(),
+        "CONNECT_TOOL_ERROR: PROVIDER_UNCONFIGURED: Slack token not set"
+    );
+
+    // Structured JSON encoded inside MCP text content block (e.g. Shopify userErrors).
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&json!({
+                "code": "SHOPIFY_USER_ERRORS",
+                "userErrors": [{"field": ["id"], "message": "Order already refunded"}]
+            })).unwrap()
+        }]
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    assert_eq!(
+        err.detail(),
+        Some("SHOPIFY_USER_ERRORS: Order already refunded")
+    );
+
+    // Plain multi-line text content block is collapsed to a single line and bounded to 300 chars.
+    let long_tail = "x".repeat(350);
+    mock.log.lock().unwrap().tool_result = Some(json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": format!("PROVIDER_UNCONFIGURED:\n\tSlack token not set {long_tail}")
+        }]
+    }));
+    let err = echo(&client).await.unwrap_err();
+    assert_eq!(err.code(), "CONNECT_TOOL_ERROR");
+    let detail = err.detail().expect("bounded detail");
+    assert!(detail.starts_with("PROVIDER_UNCONFIGURED: Slack token not set "));
+    assert!(!detail.contains('\n'));
+    assert!(!detail.contains('\t'));
+    assert_eq!(detail.chars().count(), MAX_TOOL_ERROR_DETAIL_CHARS);
+}
+
+#[tokio::test]
+async fn mcp_tool_error_redacts_raw_secrets_fail_closed() {
+    let mock = MockConnect::start("org", "primary", "dev").await;
+    let client = ConnectClient::new(&mock.endpoint.url, "dev");
+
+    let shpat = format!("{}{}", "shpat_", "0123456789abcdef".repeat(2));
+    let sk_proj = format!("{}{}", "sk-proj-", "a".repeat(30));
+    let late_secret_padding = "a".repeat(320);
+
+    for (label, payload) in [
+        (
+            "shopify_admin_token_in_text",
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("Shopify auth failed for token {shpat}")
+                }]
+            }),
+        ),
+        (
+            "openai_project_key_in_structured_json",
+            json!({
+                "isError": true,
+                "content": [],
+                "structuredContent": {
+                    "code": "INVALID_API_KEY",
+                    "message": format!("Rejected key {sk_proj}")
+                }
+            }),
+        ),
+        (
+            "secret_past_truncation_boundary",
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("Upstream error {late_secret_padding} {shpat}")
+                }]
+            }),
+        ),
+        (
+            "raw_json_fallback_with_sensitive_key",
+            json!({
+                "isError": true,
+                "content": [],
+                "structuredContent": {
+                    "apiKey": "raw-unprefixed-secret-value"
+                }
+            }),
+        ),
+    ] {
+        mock.log.lock().unwrap().tool_result = Some(payload);
+        let err = echo(&client).await.unwrap_err();
+        assert_eq!(err.code(), "CONNECT_TOOL_ERROR", "{label}");
+        assert_eq!(err.detail(), Some(REDACTED_TOOL_ERROR_DETAIL), "{label}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("shpat_"), "{label}: {rendered}");
+        assert!(!rendered.contains("sk-proj-"), "{label}: {rendered}");
+        assert!(
+            !rendered.contains("raw-unprefixed-secret-value"),
+            "{label}: {rendered}"
+        );
+    }
 }

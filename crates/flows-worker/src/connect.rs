@@ -13,7 +13,7 @@ use reqwest::header::HeaderValue;
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, PaginatedRequestParams,
         ProtocolVersion, RequestMetaObject,
     },
     service::{ClientCacheConfig, RunningService, ServiceError},
@@ -22,7 +22,7 @@ use rmcp::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex as AsyncMutex, OnceCell},
@@ -39,6 +39,8 @@ const MAX_SESSIONS: usize = 128;
 const MAX_DISCOVERED_TOOLS: usize = 500;
 const MAX_DISCOVERY_BYTES: usize = 1_500_000;
 const MAX_DISCOVERY_PAGES: usize = 20;
+const MAX_TOOL_ERROR_DETAIL_CHARS: usize = 300;
+pub(crate) const REDACTED_TOOL_ERROR_DETAIL: &str = "connect tool error (redacted)";
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -75,7 +77,7 @@ pub enum ConnectError {
     InvalidArgs,
     Transport,
     Timeout,
-    ToolError,
+    ToolError(Option<String>),
 }
 
 impl ConnectError {
@@ -88,7 +90,21 @@ impl ConnectError {
             Self::InvalidArgs => "INVALID_ARGS",
             Self::Transport => "CONNECT_TRANSPORT",
             Self::Timeout => "CONNECT_TIMEOUT",
-            Self::ToolError => "CONNECT_TOOL_ERROR",
+            Self::ToolError(_) => "CONNECT_TOOL_ERROR",
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::ToolError(detail) => detail.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn into_detail(self) -> Option<String> {
+        match self {
+            Self::ToolError(detail) => detail,
+            _ => None,
         }
     }
 
@@ -106,7 +122,10 @@ impl ConnectError {
 
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code())
+        match self.detail() {
+            Some(detail) => write!(f, "{}: {detail}", self.code()),
+            None => f.write_str(self.code()),
+        }
     }
 }
 
@@ -949,7 +968,9 @@ impl PreparedCall {
         // RunningService::call_tool may send another tools/call for input_required.
         let result = match timeout(TIMEOUT, self.client.call_tool_once(self.params)).await {
             Ok(Ok(CallToolResponse::Complete(result))) => output(result),
-            Ok(Err(ServiceError::McpError(_))) => Err(ConnectError::ToolError),
+            Ok(Err(ServiceError::McpError(err))) => {
+                Err(ConnectError::ToolError(extract_mcp_error(&err)))
+            }
             Ok(Err(ServiceError::Timeout { .. })) | Err(_) => Err(ConnectError::Timeout),
             Ok(_) => Err(ConnectError::Transport),
         };
@@ -962,7 +983,7 @@ impl PreparedCall {
 
 fn output(result: CallToolResult) -> Result<Value, ConnectError> {
     if result.is_error == Some(true) {
-        return Err(ConnectError::ToolError);
+        return Err(ConnectError::ToolError(extract_call_tool_error(&result)));
     }
     if let Some(value) = result.structured_content {
         return Ok(value);
@@ -971,8 +992,235 @@ fn output(result: CallToolResult) -> Result<Value, ConnectError> {
         .content
         .iter()
         .find_map(|block| block.as_text())
-        .ok_or(ConnectError::ToolError)?;
+        .ok_or(ConnectError::ToolError(None))?;
     Ok(serde_json::from_str(&text.text).unwrap_or_else(|_| Value::String(text.text.clone())))
+}
+
+fn is_bidi_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn normalize_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_TOOL_ERROR_DETAIL_CHARS * 2));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !is_bidi_or_control(ch) {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn sanitize_tool_error_detail(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let single_line = normalize_single_line(raw);
+    if flows_kernel::validate::secrets::inspect(&json!(raw)).is_err()
+        || flows_kernel::validate::secrets::inspect(&json!(&single_line)).is_err()
+    {
+        return Some(REDACTED_TOOL_ERROR_DETAIL.to_owned());
+    }
+    if single_line.is_empty() {
+        return None;
+    }
+    let bounded = single_line
+        .chars()
+        .take(MAX_TOOL_ERROR_DETAIL_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    if bounded.is_empty() {
+        return None;
+    }
+    if flows_kernel::validate::secrets::inspect(&json!(&bounded)).is_err() {
+        return Some(REDACTED_TOOL_ERROR_DETAIL.to_owned());
+    }
+    Some(bounded)
+}
+
+fn non_empty_str(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn combine_code_and_message(code: Option<&str>, message: Option<&str>) -> Option<String> {
+    match (code, message) {
+        (Some(code), Some(message)) => {
+            if message == code || message.starts_with(&format!("{code}:")) {
+                Some(message.to_owned())
+            } else {
+                Some(format!("{code}: {message}"))
+            }
+        }
+        (Some(code), None) => Some(code.to_owned()),
+        (None, Some(message)) => Some(message.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn extract_object_message(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in [
+        "message",
+        "detail",
+        "reason",
+        "description",
+        "errorMessage",
+        "error_message",
+    ] {
+        if let Some(msg) = obj.get(key).and_then(non_empty_str) {
+            return Some(msg.to_owned());
+        }
+    }
+    for list_key in ["userErrors", "user_errors", "errors"] {
+        if let Some(items) = obj.get(list_key).and_then(Value::as_array) {
+            let msgs: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    non_empty_str(item).or_else(|| {
+                        item.as_object()
+                            .and_then(|o| o.get("message").or_else(|| o.get("detail")))
+                            .and_then(non_empty_str)
+                    })
+                })
+                .take(3)
+                .collect();
+            if !msgs.is_empty() {
+                return Some(msgs.join("; "));
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_error_detail(value: &Value, depth: usize) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    match value {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && parsed.is_object()
+            {
+                extract_json_error_detail(&parsed, depth + 1)
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(nested) = obj.get("error").filter(|v| v.is_object())
+                && let Some(detail) = extract_json_error_detail(nested, depth + 1)
+            {
+                return Some(detail);
+            }
+            let code = ["code", "errorCode", "error_code", "type"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(non_empty_str))
+                .map(str::to_owned)
+                .or_else(|| {
+                    obj.get("code")
+                        .and_then(Value::as_i64)
+                        .map(|n| n.to_string())
+                });
+            let message = extract_object_message(obj);
+            let error_str = obj.get("error").and_then(non_empty_str);
+            let combined = match (code.as_deref(), message.as_deref(), error_str) {
+                (Some(c), Some(m), _) => combine_code_and_message(Some(c), Some(m)),
+                (Some(c), None, Some(e)) => combine_code_and_message(Some(c), Some(e)),
+                (Some(c), None, None) => Some(c.to_owned()),
+                (None, Some(m), Some(e)) => combine_code_and_message(Some(e), Some(m)),
+                (None, Some(m), None) => Some(m.to_owned()),
+                (None, None, Some(e)) => Some(e.to_owned()),
+                (None, None, None) => None,
+            };
+            if combined.is_some() {
+                return combined;
+            }
+            if flows_kernel::validate::secrets::inspect(value).is_err() {
+                return Some(REDACTED_TOOL_ERROR_DETAIL.to_owned());
+            }
+            Some(value.to_string())
+        }
+        _ => {
+            if flows_kernel::validate::secrets::inspect(value).is_err() {
+                return Some(REDACTED_TOOL_ERROR_DETAIL.to_owned());
+            }
+            Some(value.to_string())
+        }
+    }
+}
+
+fn extract_text_error_detail(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && (parsed.is_object() || parsed.is_string() || parsed.is_array())
+    {
+        return extract_json_error_detail(&parsed, 0);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_call_tool_error(result: &CallToolResult) -> Option<String> {
+    if let Some(structured) = result.structured_content.as_ref()
+        && let Some(raw) = extract_json_error_detail(structured, 0)
+        && let Some(detail) = sanitize_tool_error_detail(&raw)
+    {
+        return Some(detail);
+    }
+    let parts: Vec<String> = result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text())
+        .filter_map(|block| extract_text_error_detail(&block.text))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    sanitize_tool_error_detail(&parts.join("; "))
+}
+
+fn extract_mcp_error(err: &ErrorData) -> Option<String> {
+    let msg = extract_text_error_detail(err.message.as_ref());
+    let data = err
+        .data
+        .as_ref()
+        .and_then(|value| extract_json_error_detail(value, 0));
+    let combined = match (data.as_deref(), msg.as_deref()) {
+        (Some(d), Some(m)) => {
+            if d == REDACTED_TOOL_ERROR_DETAIL {
+                Some(REDACTED_TOOL_ERROR_DETAIL.to_owned())
+            } else if d.contains(m) {
+                Some(d.to_owned())
+            } else if m.contains(d) {
+                Some(m.to_owned())
+            } else {
+                combine_code_and_message(Some(d), Some(m))
+            }
+        }
+        (Some(d), None) => Some(d.to_owned()),
+        (None, Some(m)) => Some(m.to_owned()),
+        (None, None) => None,
+    }?;
+    sanitize_tool_error_detail(&combined)
 }
 
 #[cfg(test)]

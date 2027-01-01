@@ -350,7 +350,12 @@ fn failure_with_message(
 }
 
 fn connect_error(error: ConnectError) -> ActivityError {
-    failure(error.code(), error.is_provably_pre_send())
+    let code = error.code();
+    let permanent = error.is_provably_pre_send();
+    match error.into_detail() {
+        Some(detail) => failure_with_message(code, detail, permanent),
+        None => failure(code, permanent),
+    }
 }
 
 fn transient(error: &LedgerError) -> bool {
@@ -639,7 +644,7 @@ async fn execute_standalone_governed_tool(
             .await
         {
             Ok(output) => ("succeeded", Ok(output)),
-            Err(_) => ("failed", Err("SHADOW_SINK_ERROR")),
+            Err(_) => ("failed", Err(("SHADOW_SINK_ERROR", None))),
         }
     } else {
         let policy = CallPolicy {
@@ -662,15 +667,15 @@ async fn execute_standalone_governed_tool(
             )
             .await;
         match prepared {
-            Err(error) => ("failed", Err(error.code())),
+            Err(error) => ("failed", Err((error.code(), error.into_detail()))),
             Ok(prepared) => match verify_standalone_warrant(secret, &warrant, &call.org_id) {
                 Err(code) => {
                     drop(prepared);
-                    ("failed", Err(code))
+                    ("failed", Err((code, None)))
                 }
                 Ok(_) => match prepared.invoke().await {
                     Ok(output) => ("succeeded", Ok(output)),
-                    Err(error) => ("unknown", Err(error.code())),
+                    Err(error) => ("unknown", Err((error.code(), error.into_detail()))),
                 },
             },
         }
@@ -682,19 +687,21 @@ async fn execute_standalone_governed_tool(
             action_id: warrant.action_id,
             receipt_id,
         }),
-        Err(code) => Err(ApplicationFailure::builder(code)
-            .type_name(
-                if outcome == "unknown" {
-                    "GOVERNED_OUTCOME_UNKNOWN"
-                } else {
-                    code
-                }
-                .to_owned(),
-            )
-            .non_retryable(true)
-            .details(receipt_id)
-            .build()
-            .into()),
+        Err((code, detail)) => Err(ApplicationFailure::builder(
+            detail.unwrap_or_else(|| code.to_owned()),
+        )
+        .type_name(
+            if outcome == "unknown" {
+                "GOVERNED_OUTCOME_UNKNOWN"
+            } else {
+                code
+            }
+            .to_owned(),
+        )
+        .non_retryable(true)
+        .details(receipt_id)
+        .build()
+        .into()),
     }
 }
 
@@ -767,7 +774,7 @@ async fn execute_governed_tool_with_shadow(
             .await
         {
             Ok(output) => ("succeeded", Ok(output)),
-            Err(_) => ("failed", Err("SHADOW_SINK_ERROR")),
+            Err(_) => ("failed", Err(("SHADOW_SINK_ERROR", None))),
         }
     } else {
         let policy = CallPolicy {
@@ -790,33 +797,39 @@ async fn execute_governed_tool_with_shadow(
             )
             .await;
         match prepared {
-            Err(error) => ("failed", Err(error.code())),
+            Err(error) => ("failed", Err((error.code(), error.into_detail()))),
             Ok(prepared) => match verify(ledger, &warrant).await {
                 Err(code) => {
                     drop(prepared);
-                    ("failed", Err(code))
+                    ("failed", Err((code, None)))
                 }
                 Ok(()) => match prepared.invoke().await {
                     Ok(output) => ("succeeded", Ok(output)),
-                    Err(error) => ("unknown", Err(error.code())),
+                    Err(error) => ("unknown", Err((error.code(), error.into_detail()))),
                 },
             },
         }
     };
-    let completion = CompleteAction::new(warrant, outcome, result.as_ref().err().copied());
+    let completion = CompleteAction::new(
+        warrant,
+        outcome,
+        result.as_ref().err().map(|(code, _)| *code),
+    );
     match (result, completion.seal(ledger, &[100, 200, 400, 800]).await) {
         (Ok(output), Ok(sealed)) => Ok(GovernedResult {
             output,
             action_id: sealed.action_id,
             receipt_id: sealed.receipt_id,
         }),
-        (Err(code), Ok(sealed)) => Err(ApplicationFailure::builder(code)
-            .type_name(sealed.error_code(code).to_owned())
-            .non_retryable(true)
-            .details(sealed.receipt_id)
-            .build()
-            .into()),
-        (Err(code @ ("WARRANT_INVALID" | "WARRANT_ORG_MISMATCH")), Err(_)) => {
+        (Err((code, detail)), Ok(sealed)) => Err(ApplicationFailure::builder(
+            detail.unwrap_or_else(|| code.to_owned()),
+        )
+        .type_name(sealed.error_code(code).to_owned())
+        .non_retryable(true)
+        .details(sealed.receipt_id)
+        .build()
+        .into()),
+        (Err((code @ ("WARRANT_INVALID" | "WARRANT_ORG_MISMATCH"), _)), Err(_)) => {
             Err(failure(code, true))
         }
         (_, Err(LedgerError::Response)) => Err(failure("ACTION_MISMATCH", true)),

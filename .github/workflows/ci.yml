@@ -48,7 +48,7 @@ jobs:
           cargo build --locked -p flows-js-runner --bin flows-js-runner
           cargo test --workspace --exclude flows-worker
           (umask 077 && cargo test --locked -p flows-data --lib)
-          cargo test -p flows-worker --lib --bins --test ledger_conformance
+          cargo test -p flows-worker --lib --bins --test ledger_conformance --test replay_origin_main_compat
       - name: Run cargo-deny license, advisory, and source audit
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -256,6 +256,7 @@ jobs:
           cargo test -p flows-worker --test wave1_3_worker -- --nocapture
           cargo test -p flows-worker --test wave2_4_phase2_e2e -- --nocapture
           cargo test -p flows-worker --test wave5_3_triggers -- --nocapture
+          cargo test -p flows-worker --test standalone_approval_e2e -- --nocapture
           cargo build --locked -p flows-worker --bin flows-worker
           FLOWS_REQUIRE_TEMPORAL=1 node --test apps/api/test/bridge-contract.test.mjs
 
