@@ -5,7 +5,7 @@ import { scanRawSecrets, sha256Hex, type RecentTriggerEventSample } from '@archw
 import { canonicalShopifyShopId } from '@archwayai/flows-extensions';
 import { recordAuditEvent } from './governance.js';
 import { isValidBlobDigest } from './blobs.js';
-import { resolveTriggerWebhookProvider } from './webhook-providers.js';
+import { parseJsonPreservingUnsafeIds, resolveTriggerWebhookProvider } from './webhook-providers.js';
 import { reentryKeysForEntity } from './wave4-analytics.js';
 import { removeOrgBlob } from './wave4-blobs-email.js';
 import {
@@ -334,7 +334,7 @@ async function rewriteRecentSamples(client: PoolClient, keep: (sample: StoredSam
 
 function parseBody(rawBody: Uint8Array): JsonObject | null {
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));
+    const parsed: unknown = parseJsonPreservingUnsafeIds(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));
     return isObject(parsed) ? parsed : null;
   } catch {
     return null;

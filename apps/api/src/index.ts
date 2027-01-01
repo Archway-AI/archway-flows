@@ -77,6 +77,7 @@ import {
   verifyWebhookSignatureDetailed,
 } from './webhook-signature.js';
 import {
+  parseJsonPreservingUnsafeIds,
   resolveTriggerWebhookProvider,
   verifyProviderWebhook,
   type ProviderWebhookInput,
@@ -290,6 +291,7 @@ export {
   verifyWebhookSignature,
 } from './webhook-signature.js';
 export {
+  parseJsonPreservingUnsafeIds,
   resolveTriggerWebhookProvider,
   verifyProviderWebhook,
   type ProviderWebhookInput,
@@ -559,6 +561,7 @@ const CHILD_SUBFLOW_RUN_NAMESPACE = '_child_subflow_run';
 const STRICT_HTTP_VERSIONS_NAMESPACE = '_strict_http_v1_versions';
 const ACTIVATED_VERSIONS_NAMESPACE = '_activated_versions';
 const SYNC_OUTPUT_VALIDATION_NAMESPACE = '_sync_output_validation';
+const SIMULATED_STEPS_NAMESPACE = '_simulated_steps';
 const AGENT_KV_NAMESPACE_RE = /^agent:[a-z0-9][a-z0-9._-]{0,63}$/;
 const AGENT_KV_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const AGENT_KV_MAX_VALUE_BYTES = 65_536;
@@ -1846,17 +1849,79 @@ function buildSyncHttpResponse(response: SyncWebhookResult): Response {
   const body = response.body === null || response.body === undefined ? null : typeof response.body === 'string' ? response.body : JSON.stringify(response.body);
   return new Response(body, { status: response.status, headers });
 }
-function normalizeStepRow(row: ObjectValue): ObjectValue {
+function isSimulatedStepOutput(value: unknown): boolean {
+  return (
+    object(value) &&
+    value.simulated === true &&
+    (value.shadow === true || value.dryRun === true)
+  );
+}
+
+function extractSimulatedStepIds(value: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!object(value) || !object(value.step_ids)) return ids;
+  for (const [stepId, flag] of Object.entries(value.step_ids)) {
+    if (flag === true) ids.add(stepId);
+  }
+  return ids;
+}
+
+async function loadSimulatedStepIdsInTx(client: PoolClient, runRecordId: string): Promise<Set<string>> {
+  const row = await client.query<{ value_json: unknown }>(
+    'SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2',
+    [SIMULATED_STEPS_NAMESPACE, runRecordId],
+  );
+  return extractSimulatedStepIds(row.rows[0]?.value_json);
+}
+
+async function persistSimulatedStepIdsInTx(
+  client: PoolClient,
+  orgId: string,
+  runRecordId: string,
+  stepIds: readonly string[],
+): Promise<void> {
+  const unique = [...new Set(stepIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (unique.length === 0) return;
+  const patch: Record<string, true> = {};
+  for (const id of unique) patch[id] = true;
+  await client.query(
+    `INSERT INTO fl_state_kv (org_id,namespace,key,value_json,expires_at)
+     VALUES ($1,$2,$3,jsonb_build_object('step_ids', $4::jsonb),NULL)
+     ON CONFLICT (org_id,namespace,key) DO UPDATE
+       SET value_json = jsonb_build_object(
+             'step_ids',
+             COALESCE(fl_state_kv.value_json->'step_ids', '{}'::jsonb) || (EXCLUDED.value_json->'step_ids')
+           ),
+           updated_at = now()`,
+    [orgId, SIMULATED_STEPS_NAMESPACE, runRecordId, JSON.stringify(patch)],
+  );
+}
+
+function normalizeStepRow(row: ObjectValue, simulatedOverride?: boolean): ObjectValue {
   let clean = row;
-  if (Object.hasOwn(clean, 'is_new') || Object.hasOwn(clean, 'prev_status')) {
-    const { is_new: _ignoredNew, prev_status: _ignoredPrev, ...rest } = clean;
+  if (
+    Object.hasOwn(clean, 'is_new') ||
+    Object.hasOwn(clean, 'prev_status') ||
+    Object.hasOwn(clean, 'output_simulated')
+  ) {
+    const {
+      is_new: _ignoredNew,
+      prev_status: _ignoredPrev,
+      output_simulated: _ignoredOutSim,
+      ...rest
+    } = clean;
     clean = rest;
   }
+  const simulated =
+    simulatedOverride === true ||
+    row.simulated === true ||
+    row.output_simulated === true ||
+    isSimulatedStepOutput(clean.output_json);
   if (typeof clean.duration_ms === 'string' && /^-?\d+$/.test(clean.duration_ms)) {
     const parsed = Number(clean.duration_ms);
-    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed };
+    if (Number.isSafeInteger(parsed)) return { ...clean, duration_ms: parsed, simulated };
   }
-  return clean;
+  return { ...clean, simulated };
 }
 function isPinCleared(value: unknown): boolean {
   return object(value) && value[PIN_CLEARED_MARKER] === true && Object.keys(value).length === 1;
@@ -2940,7 +3005,7 @@ async function lookupRunSummary(client: PoolClient, id: string, abortSignal?: Ab
 }
 
 function sanitizeSseRun(row: ObjectValue): ObjectValue {
-  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary', 'is_embedded_child'] as const;
+  const keys = ['id', 'org_id', 'flow_id', 'flow_slug', 'flow_version_id', 'workflow_id', 'run_id', 'status', 'trigger_event_id', 'started_at', 'finished_at', 'error_summary', 'is_embedded_child', 'has_simulated_steps'] as const;
   const out: ObjectValue = {};
   for (const key of keys) {
     if (Object.hasOwn(row, key) && row[key] !== undefined) {
@@ -5064,11 +5129,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       if (expired()) return null;
       const run = await lookupRunSummary(client, runIdOrRecordId, abortSignal, deadlineMs);
       if (!run.rows[0] || expired()) return null;
-      return client.query<ObjectValue>(
+      const stepsRes = await client.query<ObjectValue>(
         `WITH sized AS (
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                   CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                   CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1
          ),
@@ -5080,12 +5146,15 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
          )
          SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                 output_bytes,
+                output_simulated,
                 CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                 CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                 ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
          FROM budgeted ORDER BY started_at,node_id,attempt`,
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
+      const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.rows[0].id));
+      return { rows: stepsRes.rows, simulatedStepIds };
     });
     if (!result || expired()) return null;
     const stepsEncoder = new TextEncoder();
@@ -5093,7 +5162,8 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const steps: ObjectValue[] = [];
     for (const row of result.rows) {
       const sqlTruncated = row.sql_truncated === true;
-      const clean = normalizeStepRow(row);
+      const stepId = typeof row.id === 'string' ? row.id : '';
+      const clean = normalizeStepRow(row, result.simulatedStepIds.has(stepId));
       const rawBytes = typeof clean.output_bytes === 'number'
         ? clean.output_bytes
         : typeof clean.output_bytes === 'string' && /^\d+$/.test(clean.output_bytes)
@@ -5475,12 +5545,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         `SELECT r.id, f.title AS flow_title, ${triggerColumns('v.definition_json')}, EXISTS (${waitingStepsSql('r.org_id', 'r.id')}) AS waiting_step,
                 (SELECT s.ledger_action_id FROM fl_run_steps s
                  WHERE s.org_id = r.org_id AND s.run_record_id = r.id AND s.status = 'waiting_approval' AND s.ledger_action_id IS NOT NULL
-                 ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id
+                 ORDER BY s.started_at DESC NULLS LAST, s.attempt DESC, s.node_id LIMIT 1) AS pending_action_id,
+                (
+                  EXISTS (
+                    SELECT 1 FROM fl_state_kv sk
+                    WHERE sk.org_id = r.org_id AND sk.namespace = $2 AND sk.key = r.id
+                      AND jsonb_typeof(sk.value_json->'step_ids') = 'object'
+                      AND sk.value_json->'step_ids' <> '{}'::jsonb
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM fl_run_steps s
+                    WHERE s.org_id = r.org_id AND s.run_record_id = r.id
+                      AND jsonb_typeof(s.output_json) = 'object'
+                      AND s.output_json->'simulated' = 'true'::jsonb
+                      AND (s.output_json->'shadow' = 'true'::jsonb OR s.output_json->'dryRun' = 'true'::jsonb)
+                  )
+                ) AS has_simulated_steps
          FROM fl_runs r
          JOIN fl_flows f ON f.org_id = r.org_id AND f.id = r.flow_id
          LEFT JOIN fl_flow_versions v ON v.org_id = r.org_id AND v.flow_id = r.flow_id AND v.id = r.flow_version_id
          WHERE r.id = ANY($1::text[])`,
-        [runs.map(run => run.id)],
+        [runs.map(run => run.id), SIMULATED_STEPS_NAMESPACE],
       ),
     );
     const facts = new Map(found.rows.map(row => [row.id, row]));
@@ -5493,6 +5578,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         trigger: triggerSummary(fact),
         awaiting_approval: waits,
         pending_action_id: waits ? fact.pending_action_id ?? null : null,
+        has_simulated_steps: fact.has_simulated_steps === true,
       };
     });
   };
@@ -7430,9 +7516,27 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const row = applySyncValidationMask(rawRow, deps.nowSec?.() ?? Math.floor(Date.now() / 1000));
         const includeSteps = args.includeSteps !== false;
         const steps = includeSteps ? ((await loadBudgetedRunSteps(identity.orgId, String(row.id))) ?? []) : undefined;
+        const hasSimulatedSteps =
+          steps !== undefined
+            ? steps.some(step => step.simulated === true)
+            : (await withOrgTx(deps.pool, identity.orgId, async (client) => {
+                const simIds = await loadSimulatedStepIdsInTx(client, String(row.id));
+                if (simIds.size > 0) return true;
+                const shadowRes = await client.query<{ found: boolean }>(
+                  `SELECT EXISTS (
+                     SELECT 1 FROM fl_run_steps
+                     WHERE run_record_id=$1
+                       AND jsonb_typeof(output_json) = 'object'
+                       AND output_json->'simulated' = 'true'::jsonb
+                       AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)
+                   ) AS found`,
+                  [row.id],
+                );
+                return shadowRes.rows[0]?.found === true;
+              }, { readOnly: true }));
         return {
           ok: true,
-          run: sanitizeSseRun(row),
+          run: sanitizeSseRun({ ...row, has_simulated_steps: hasSimulatedSteps }),
           ...(includeSteps ? { steps } : {}),
         };
       },
@@ -13006,7 +13110,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!ingress || !isTenantOrgId(ingress.orgId) || !verifyWebhookSignature(rawBody, c.req.header('x-archway-signature'), ingress.webhookSecret, { nowSec: deps.nowSec?.() })) return unauthorized();
     const limited = rateLimit('connections', ingress.orgId); if (limited) return limited;
     let event: unknown;
-    try { event = JSON.parse(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
+    try { event = parseJsonPreservingUnsafeIds(rawBody.toString('utf8')); } catch { return invalid('Invalid JSON'); }
     if (!object(event) || (typeof event.event_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(event.event_id)) || !nonempty(event.event_name) || scanRawSecrets(event).length) return invalid('Invalid event');
     const eventId = event.event_id;
     const eventName = event.event_name;
@@ -13127,6 +13231,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE run_record_id=$1
            ),
@@ -13137,14 +13242,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              FROM sized
            )
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  has_output, output_bytes,
+                  has_output, output_bytes, output_simulated,
                   CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                   CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [run.id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        return { run: sanitizeSseRun(run), steps: stepsRes.rows };
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.id));
+        const steps: ObjectValue[] = stepsRes.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
+          return { ...row, simulated };
+        });
+        const hasSimulatedSteps = simulatedStepIds.size > 0 || steps.some(row => row.simulated === true);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), steps };
       });
 
     const loadStepMetadata = async (runRecordId: string) =>
@@ -13156,14 +13268,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const metaRes = await client.query<ObjectValue>(
           `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
                   (output_json IS NOT NULL) AS has_output,
+                  (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt`,
           [runRecordId],
         );
-        return { run: sanitizeSseRun(run), meta: metaRes.rows };
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
+        const meta: ObjectValue[] = metaRes.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true };
+        });
+        const hasSimulatedSteps = simulatedStepIds.size > 0 || meta.some(row => row.simulated === true);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), meta };
       });
 
-    const loadChangedStepsByIds = async (stepIds: readonly string[]) =>
+    const loadChangedStepsByIds = async (stepIds: readonly string[], runRecordId: string) =>
       withOrgTx(deps.pool, identity.orgId, async client => {
         const res = await client.query<ObjectValue>(
           `WITH sized AS (
@@ -13171,6 +13290,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                     (output_json IS NOT NULL) AS has_output,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
+                    (jsonb_typeof(output_json) = 'object' AND output_json->'simulated' = 'true'::jsonb AND (output_json->'shadow' = 'true'::jsonb OR output_json->'dryRun' = 'true'::jsonb)) AS output_simulated,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE id = ANY($1::text[])
            ),
@@ -13181,14 +13301,18 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              FROM sized
            )
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  has_output, output_bytes,
+                  has_output, output_bytes, output_simulated,
                   CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                   CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [stepIds, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        return res.rows;
+        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
+        return res.rows.map((row): ObjectValue => {
+          const stepId = typeof row.id === 'string' ? row.id : '';
+          return { ...row, simulated: simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json) };
+        });
       });
 
     const seqBeforeSnapshot = runUpdateSeq;
@@ -13222,11 +13346,12 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         row.output_sha256 ?? null,
         row.output_blob_ref ?? null,
         Boolean(row.has_output),
+        row.simulated === true,
       ]);
     const stepOutputKey = (row: ObjectValue) =>
       JSON.stringify([row.output_sha256 ?? null, Boolean(row.has_output)]);
     const runDigest = (row: ObjectValue) =>
-      JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null]);
+      JSON.stringify([row.status ?? null, row.finished_at ?? null, row.error_summary ?? null, row.has_simulated_steps === true]);
 
     let closed = false;
     let pendingWake = false;
@@ -13417,7 +13542,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
           if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
             const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
-            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id));
+            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id), runRecordId);
             let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
             for (const fullRow of fullRows) {
               if (closed || signal.aborted) break;
@@ -17021,7 +17146,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const orgId = c.req.param('orgId'); const orgHeader = c.req.header('x-archway-org-id');
     if (!isTenantOrgId(orgId) || (orgHeader !== undefined && orgHeader !== orgId) || !verifyAnyInternalSignature(c.req.method, c.req.path, raw, c.req.header('x-archway-internal-signature'))) return unauthorized();
     const namespace = c.req.param('namespace'); const key = c.req.param('key');
-    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
+    if (namespace === 'poll_cursor' || namespace === SCHEDULE_OUTBOX_NAMESPACE || namespace === SCHEDULE_OUTBOX_LEASE_NAMESPACE || namespace === HUMAN_INPUT_TOKEN_NAMESPACE || namespace === CHILD_SUBFLOW_RUN_NAMESPACE || namespace === REPLAY_SEEDS_NAMESPACE || namespace === STRICT_HTTP_VERSIONS_NAMESPACE || namespace === ACTIVATED_VERSIONS_NAMESPACE || namespace === SYNC_OUTPUT_VALIDATION_NAMESPACE || namespace === SIMULATED_STEPS_NAMESPACE || namespace === AGENT_CALLBACKS_NAMESPACE || namespace === AGENT_CALLBACK_OUTBOX_NAMESPACE || namespace === AGENT_CALLBACK_CURSOR_NAMESPACE || namespace === AGENT_CALLBACK_APPROVAL_TS_NAMESPACE || namespace === AGENT_CALLBACK_PENDING_TX_NAMESPACE || namespace === SYSTEM_CALLBACK_REGISTRY_NAMESPACE || WAVE4_RESERVED_NAMESPACES.has(namespace)) return c.json({ ok: false, error: 'forbidden' }, 403);
     if (!nonempty(namespace) || !nonempty(key) || namespace.length > 128 || key.length > 128) return invalid('Invalid state key');
     const now = deps.nowSec?.() ?? Math.floor(Date.now() / 1000);
     if (c.req.method === 'GET') {
@@ -17179,14 +17304,16 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     if (!Array.isArray(steps) || steps.length === 0 || steps.length > 64 || !steps.every(object)) return invalid('Invalid steps');
     const allowedRunStatuses = new Set(['pending', 'queued', 'running', 'waiting', 'waiting_approval', 'succeeded', 'failed', 'cancelled']);
     const allowedStepStatuses = new Set([...allowedRunStatuses, 'skipped']);
-    const records: { body: ObjectValue; nodeId: string; attempt: number }[] = [];
+    const records: { body: ObjectValue; nodeId: string; attempt: number; simulated: boolean }[] = [];
     for (const step of steps) {
       if ((step.org_id !== undefined && step.org_id !== orgId) || (step.run_id !== undefined && step.run_id !== body.run_id)) return unauthorized();
       if (!nonempty(step.node_id) || step.node_id.length > 128 || typeof step.status !== 'string' || !allowedStepStatuses.has(step.status)) return invalid('Invalid step');
       if (step.run_status !== undefined && (typeof step.run_status !== 'string' || !allowedRunStatuses.has(step.run_status))) return invalid('Invalid run_status');
       const attempt = step.attempt ?? 1;
       if (!Number.isSafeInteger(attempt) || typeof attempt !== 'number' || attempt < 1) return invalid('Invalid attempt');
-      records.push({ body: step, nodeId: step.node_id, attempt });
+      if (step.simulated !== undefined && typeof step.simulated !== 'boolean') return invalid('Invalid simulated');
+      const simulated = step.simulated === true || (step.simulated !== false && isSimulatedStepOutput(step.output_json));
+      records.push({ body: step, nodeId: step.node_id, attempt, simulated });
     }
     const result = await withCallbackCommitTx(orgId, async (client) => {
       const run = await lookupRun(client, c.req.param('runId'));
@@ -17328,6 +17455,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
       };
+      const simulatedStepIdsToPersist: string[] = [];
       const hasMixedApprovalTransitions =
         records.some(r => r.body.status === 'waiting_approval') &&
         records.some(r => r.body.status !== 'waiting_approval' && r.body.run_status === 'waiting_approval');
@@ -17394,9 +17522,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           }
         }
         let bulkEnteredStepApproval = false;
-        for (const { body: record, nodeId, attempt } of records) {
+        for (const { body: record, nodeId, attempt, simulated } of records) {
           const hit = appliedByKey.get(`${nodeId}\0${attempt}`);
           if (!hit) continue;
+          if (simulated) simulatedStepIdsToPersist.push(hit.id);
           if (record.status === 'waiting_approval' && hit.prev_status !== 'waiting_approval') {
             await stampApprovalEnteredInTx(hit.id);
             bulkEnteredStepApproval = true;
@@ -17411,7 +17540,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           await applyRunTransition(record, nodeId);
         }
       } else {
-        for (const { body: record, nodeId, attempt } of records) {
+        for (const { body: record, nodeId, attempt, simulated } of records) {
           const step = await client.query<ObjectValue>(
             `INSERT INTO fl_run_steps (id,org_id,run_record_id,node_id,attempt,status,input_sha256,output_sha256,output_blob_ref,output_json,ledger_action_id,ledger_receipt_id,duration_ms,error_summary,started_at,finished_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::timestamptz,${batch ? 'clock_timestamp()' : 'now()'}),$16)
@@ -17429,10 +17558,21 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           );
           if (!step.rows[0]) {
             if (batch) continue;
-            const existing = await client.query('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
-            return { terminal: true as const, step: existing.rows[0] };
+            const existing = await client.query<ObjectValue>('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3', [runRow.id, nodeId, attempt]);
+            const existingRow = existing.rows[0];
+            const simIds = existingRow && typeof existingRow.id === 'string'
+              ? await loadSimulatedStepIdsInTx(client, String(runRow.id))
+              : null;
+            return {
+              terminal: true as const,
+              step: existingRow,
+              stepSimulated: Boolean(existingRow && typeof existingRow.id === 'string' && simIds?.has(existingRow.id)),
+            };
           }
           savedStep = step.rows[0];
+          if (simulated && typeof step.rows[0].id === 'string') {
+            simulatedStepIdsToPersist.push(step.rows[0].id);
+          }
           const enteredStepApproval =
             record.status === 'waiting_approval' &&
             step.rows[0].prev_status !== 'waiting_approval' &&
@@ -17447,6 +17587,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           if (enteredStepApproval && records.length > 1) {
             await flushBatchApprovalEnqueueInTx();
           }
+        }
+      }
+      if (simulatedStepIdsToPersist.length > 0) {
+        await persistSimulatedStepIdsInTx(client, orgId, String(runRow.id), simulatedStepIdsToPersist);
+      }
+      let savedStepSimulated = false;
+      if (!batch && savedStep) {
+        const savedId = typeof savedStep.id === 'string' ? savedStep.id : '';
+        if (savedId && simulatedStepIdsToPersist.includes(savedId)) {
+          savedStepSimulated = true;
+        } else if (savedId && savedStep.is_new === false) {
+          const simIds = await loadSimulatedStepIdsInTx(client, String(runRow.id));
+          savedStepSimulated = simIds.has(savedId);
         }
       }
       if (newStepsCount > 0) {
@@ -17524,9 +17677,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const enq = await safeEnqueueAgentCallbacksInTx(client, orgId, [String(runRow.id)], callbackNowSec());
         if (enq > 0) queueDrainOnCommit(client, orgId);
       }
-      return { terminal: false as const, runRecordId: String(runRow.id), step: savedStep, errorLaunch };
+      return { terminal: false as const, runRecordId: String(runRow.id), step: savedStep, stepSimulated: savedStepSimulated, errorLaunch };
     });
-    if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step ? normalizeStepRow(result.step) : result.step }, 409);
+    if (result?.terminal) return c.json({ ok: false, error: 'step_already_terminal', step: result.step ? normalizeStepRow(result.step, result.stepSimulated) : result.step }, 409);
     if (!result) return c.json({ ok: false, error: 'not_found' }, 404);
     notifyRunUpdate(orgId, result.runRecordId);
     if (result.errorLaunch) {
@@ -17554,7 +17707,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         }
       }
     }
-    return batch ? c.json({ ok: true }) : c.json(result.step ? normalizeStepRow(result.step) : result.step);
+    return batch ? c.json({ ok: true }) : c.json(result.step ? normalizeStepRow(result.step, result.stepSimulated) : result.step);
   });
   return app;
 }

@@ -33,6 +33,7 @@ import {
   listRemoteVendorWebhooks,
   normalizeShopifyEventPayload,
   parseConnectBindingInput,
+  parseJsonPreservingUnsafeIds,
   probeConnectBindingHealth,
   resolveShopifyEventName,
   signInternalOrgRequest,
@@ -1135,6 +1136,74 @@ test('Postgres 18 FORCE RLS: internal secret rotation, REST flow lifecycle (runs
   assert.equal(directStarted.event.shopDomain, shopDomain);
   assert.equal(directStarted.event.apiVersion, '2026-10');
   assert.equal(directStarted.event.triggeredAt, '2026-04-01T15:00:00Z');
+
+  // P0-6 (Postgres 18): 64-bit Shopify IDs > Number.MAX_SAFE_INTEGER stay exact distinct strings end-to-end
+  for (const [orderId, customerId, lineItemId] of [
+    ['820982911946154501', '820982911946154502', '820982911946154501'],
+    ['820982911946154502', '820982911946154501', '820982911946154502'],
+  ] as const) {
+    const raw64 = `{"id":${orderId},"name":"#64","total_price":"199.00","quantity":101,"customer":{"id":${customerId}},"line_items":[{"id":${lineItemId},"quantity":101}]}`;
+    const sig64 = createHmac('sha256', shopifyWebhookSecret).update(raw64).digest('base64');
+    const res64 = await app.request(mintedHook.ingress_path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-shopify-hmac-sha256': sig64,
+        'x-shopify-topic': 'orders/create',
+        'x-shopify-shop-domain': shopDomain,
+      },
+      body: raw64,
+    });
+    assert.equal(res64.status, 202);
+    const started64: StartWorkflowRequest = startedRuns[startedRuns.length - 1]!;
+    const payload64 = started64.event.payload as Json;
+    assert.equal(payload64.id, orderId);
+    assert.notEqual(payload64.id, '820982911946154500');
+    assert.equal(payload64.customer.id, customerId);
+    assert.equal(payload64.line_items[0].id, lineItemId);
+    assert.equal(payload64.quantity, 101);
+    assert.equal(started64.event.deliveryId, orderId);
+  }
+
+  // P0-8 (Postgres 18): worker step simulated: true provenance persists and surfaces cleanly on GET /v1/runs/:runId & /steps
+  const pgSimStepRes = await signedInternal(
+    'POST',
+    `/internal/runs/${run1.run_record_id}/steps`,
+    {
+      org_id: orgId,
+      run_id: run1.run_record_id,
+      node_id: 'sim_demo_step',
+      status: 'succeeded',
+      simulated: true,
+      output_json: { demo: 'receipt_1' },
+    },
+    currentInternal,
+  );
+  assert.equal(pgSimStepRes.status, 200);
+  assert.equal(((await pgSimStepRes.json()) as Json).simulated, true);
+
+  const pgBatchStepRes = await signedInternal(
+    'POST',
+    `/internal/runs/${run1.run_record_id}/steps/batch`,
+    {
+      org_id: orgId,
+      run_id: run1.run_record_id,
+      steps: [
+        { node_id: 'sim_batch_step', status: 'succeeded', simulated: true, output_json: null },
+        { node_id: 'live_batch_step', status: 'succeeded', simulated: false, output_json: { ok: true } },
+      ],
+    },
+    currentInternal,
+  );
+  assert.equal(pgBatchStepRes.status, 200);
+
+  const pgRunDetail = (await (await app.request(`/v1/runs/${run1.run_record_id}`, { headers: bearer(tokViewer) })).json()) as Json;
+  assert.equal(pgRunDetail.has_simulated_steps, true);
+  const pgRunSteps = ((await (await app.request(`/v1/runs/${run1.run_record_id}/steps`, { headers: bearer(tokViewer) })).json()) as Json).steps as Json[];
+  assert.equal(pgRunSteps.find(s => s.node_id === 'sim_demo_step')?.simulated, true);
+  assert.deepEqual(pgRunSteps.find(s => s.node_id === 'sim_demo_step')?.output_json, { demo: 'receipt_1' });
+  assert.equal(pgRunSteps.find(s => s.node_id === 'sim_batch_step')?.simulated, true);
+  assert.equal(pgRunSteps.find(s => s.node_id === 'live_batch_step')?.simulated, false);
 
   const withSchedule = buildFlowsConfigEnvelope({
     flows: [manualDef, shopifyHookDef],
@@ -2908,4 +2977,618 @@ test('POST /v1/flows/:slug/simulate times out runaway while(true){} code nodes s
       ),
     /CODE_COMPILATION_FAILED/,
   );
+});
+
+test('parseJsonPreservingUnsafeIds and signed Shopify webhooks decode 64-bit integer IDs losslessly without rounding', async () => {
+  // 1. Direct lexical scanner: 64-bit IDs > MAX_SAFE_INTEGER become exact strings, safe ints stay numbers, strings untouched
+  const rawScannerJson = [
+    '{',
+    '  "id": 820982911946154501,',
+    '  "sibling_id": 820982911946154502,',
+    '  "max_safe": 9007199254740991,',
+    '  "just_unsafe": 9007199254740992,',
+    '  "min_safe": -9007199254740991,',
+    '  "neg_unsafe": -9007199254740992,',
+    '  "quantity": 101,',
+    '  "zero": 0,',
+    '  "decimal": 123456789012345678.5,',
+    '  "sci": 1e20,',
+    '  "note": "literal 820982911946154501 \\"820982911946154502\\" \\\\ trailing",',
+    '  "customer": { "id": 820982911946154502 },',
+    '  "line_items": [',
+    '    { "id": 820982911946154501, "variant_id": 820982911946154502, "quantity": 101 }',
+    '  ],',
+    '  "ids": [101, 820982911946154501, 820982911946154502]',
+    '}',
+  ].join('\n');
+
+  const decoded = parseJsonPreservingUnsafeIds(rawScannerJson) as Json;
+  assert.equal(decoded.id, '820982911946154501');
+  assert.equal(decoded.sibling_id, '820982911946154502');
+  assert.notEqual(decoded.id, '820982911946154500');
+  assert.notEqual(decoded.sibling_id, '820982911946154500');
+  assert.equal(decoded.max_safe, 9007199254740991);
+  assert.equal(typeof decoded.max_safe, 'number');
+  assert.equal(decoded.just_unsafe, '9007199254740992');
+  assert.equal(decoded.min_safe, -9007199254740991);
+  assert.equal(typeof decoded.min_safe, 'number');
+  assert.equal(decoded.neg_unsafe, '-9007199254740992');
+  assert.equal(decoded.quantity, 101);
+  assert.equal(typeof decoded.quantity, 'number');
+  assert.equal(decoded.zero, 0);
+  assert.equal(typeof decoded.decimal, 'number');
+  assert.equal(typeof decoded.sci, 'number');
+  assert.equal(decoded.note, 'literal 820982911946154501 "820982911946154502" \\ trailing');
+  assert.equal(decoded.customer.id, '820982911946154502');
+  assert.equal(decoded.line_items[0].id, '820982911946154501');
+  assert.equal(decoded.line_items[0].variant_id, '820982911946154502');
+  assert.equal(decoded.line_items[0].quantity, 101);
+  assert.deepEqual(decoded.ids, [101, '820982911946154501', '820982911946154502']);
+
+  // Malformed JSON containing 16+ digit tokens must still fail SyntaxError rather than being turned into valid JSON
+  for (const invalidJson of [
+    '{820982911946154501: 1}',
+    '{"a": 1, 820982911946154501: 2}',
+    '{"a": 0820982911946154501}',
+    '{"a": -0820982911946154501}',
+    '{"a": - 820982911946154501}',
+    '{"a": 820982911946154501foo}',
+    '{"a": "unterminated 820982911946154501',
+  ]) {
+    assert.throws(() => parseJsonPreservingUnsafeIds(invalidJson), SyntaxError, `must reject: ${invalidJson}`);
+  }
+
+  // 2. Astra 6.3 v3 exact signed Shopify webhooks with 820982911946154501 and 820982911946154502
+  const secret = 'shopify-64bit-webhook-secret-0123456789';
+  const rawOrder1 = Buffer.from(
+    '{"id":820982911946154501,"name":"#5501","total_price":"199.00","note":"Order 820982911946154501 ref \\"820982911946154502\\"","customer":{"id":820982911946154502},"line_items":[{"id":820982911946154501,"sku":"VIP-1","quantity":101}]}',
+    'utf8',
+  );
+  const rawOrder2 = Buffer.from(
+    '{"id":820982911946154502,"name":"#5502","total_price":"249.00","note":"Order 820982911946154502","customer":{"id":820982911946154501},"line_items":[{"id":820982911946154502,"sku":"VIP-2","quantity":101}]}',
+    'utf8',
+  );
+
+  const verifySigned = (raw: Buffer) =>
+    verifyProviderWebhook({
+      provider: 'shopify',
+      rawBody: raw,
+      headers: new Headers({
+        'x-shopify-hmac-sha256': createHmac('sha256', secret).update(raw).digest('base64'),
+        'x-shopify-topic': 'orders/create',
+        'x-shopify-shop-domain': 'astra-store.myshopify.com',
+        'x-shopify-api-version': '2026-10',
+      }),
+      secret,
+      canonicalUrl: 'https://flows.example.com/v1/ingress/webhooks/flw_tok64',
+      nowSec: NOW,
+    });
+
+  const v1 = verifySigned(rawOrder1);
+  const v2 = verifySigned(rawOrder2);
+  assert.equal(v1.ok && v1.kind === 'event', true);
+  assert.equal(v2.ok && v2.kind === 'event', true);
+  if (v1.ok && v1.kind === 'event' && v2.ok && v2.kind === 'event') {
+    assert.equal(v1.payload.id, '820982911946154501');
+    assert.equal(v2.payload.id, '820982911946154502');
+    assert.notEqual(v1.payload.id, v2.payload.id);
+    assert.notEqual(String(v1.payload.id), '820982911946154500');
+    assert.notEqual(String(v2.payload.id), '820982911946154500');
+    assert.equal((v1.payload.customer as Json).id, '820982911946154502');
+    assert.equal((v2.payload.customer as Json).id, '820982911946154501');
+    assert.equal((v1.payload.line_items as Json[])[0]?.id, '820982911946154501');
+    assert.equal((v2.payload.line_items as Json[])[0]?.id, '820982911946154502');
+    assert.equal((v1.payload.line_items as Json[])[0]?.quantity, 101);
+    assert.equal(v1.payload.note, 'Order 820982911946154501 ref "820982911946154502"');
+    assert.equal(v1.deliveryId, '820982911946154501');
+    assert.equal(v2.deliveryId, '820982911946154502');
+    assert.notEqual(v1.dedupeDigest, v2.dedupeDigest);
+
+    const normalized1 = normalizeShopifyEventPayload('orders/create', v1.payload);
+    const normalized2 = normalizeShopifyEventPayload('orders/create', v2.payload);
+    assert.equal(normalized1.order_id, '820982911946154501');
+    assert.equal(normalized1.customer_id, '820982911946154502');
+    assert.equal(normalized2.order_id, '820982911946154502');
+    assert.equal(normalized2.customer_id, '820982911946154501');
+  }
+
+  // 3. Shopify bridge route POST /v1/ingress/shopify/events also parses 64-bit IDs losslessly
+  const bridgeSecret = 'shopify-bridge-64bit-secret-0123456789';
+  const shopDomain = 'astra-bridge.myshopify.com';
+  const shopId = '820982911946154509';
+  const startedFromBridge: StartWorkflowRequest[] = [];
+  const bridgeFlowDef = {
+    schema: SCHEMA,
+    slug: 'shopify-bridge-64bit',
+    title: 'Shopify Bridge 64-bit Order Flow',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order', type: 'connections_event', eventName: 'order_created' },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'on_order', port: 'out', to: 'done' }],
+  };
+  const bridgePool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('INSERT INTO fl_dedupe_keys')) return { rows: [{ dedupe_key: params?.[2] ?? 'k' }], rowCount: 1 };
+        if (sql.includes('FROM fl_trigger_subscriptions') && sql.includes('candidates')) {
+          return { rows: [{ flow_id: 'flow_bridge_64' }] };
+        }
+        if (sql.includes('SELECT id,slug,active_version_id,status FROM fl_flows WHERE id=$1 FOR SHARE')) {
+          return { rows: [{ id: 'flow_bridge_64', slug: bridgeFlowDef.slug, active_version_id: 'ver_bridge_64', status: 'active' }] };
+        }
+        if (sql.includes('SELECT definition_json,published_at FROM fl_flow_versions WHERE flow_id=$1 AND id=$2')) {
+          return { rows: [{ definition_json: bridgeFlowDef, published_at: '2026-04-01T00:00:00.000Z' }] };
+        }
+        if (sql.includes('SELECT filter_ast FROM fl_trigger_subscriptions')) {
+          return { rows: [{ filter_ast: null }] };
+        }
+        if (sql.includes('fl_consume_run_quota')) {
+          return { rows: [{ exceeded_metric: null, quota_limit: 0, current_usage: 0 }] };
+        }
+        if (sql.includes('INSERT INTO fl_runs')) {
+          return {
+            rows: [
+              {
+                id: String(params?.[0] ?? 'run_bridge_64'),
+                flow_version_id: 'ver_bridge_64',
+                trigger_payload_json: JSON.parse(String(params?.[7] ?? '{}')),
+                person_key: params?.[8] ?? null,
+                cancel_on_withdrawal: false,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const bridgeApp = createApp({
+    pool: bridgePool,
+    authResolver: () => null,
+    ingressResolver: () => null,
+    internalAuthSecret: 'internal-bridge-64-secret-00000001',
+    shopifyBridgeSecret: bridgeSecret,
+    shopifyOrgResolver: ({ shopId: s }) => (s === shopId ? 'org_bridge_64' : null),
+    nowSec: () => NOW,
+    workflowStarter: {
+      async startWorkflow(req) {
+        startedFromBridge.push(req);
+        return { workflowId: req.workflowId, runId: `run_${startedFromBridge.length}`, alreadyExists: false };
+      },
+    },
+  });
+
+  const bridgeRaw1 =
+    `{"eventId":"sh_evt_64bit_0001","topic":"orders/create","shopDomain":"${shopDomain}","shopId":"${shopId}","payload":{"id":820982911946154501,"name":"#5501","total_price":"199.00","customer":{"id":820982911946154502},"line_items":[{"id":820982911946154501,"sku":"VIP-1","quantity":101}]}}`;
+  const bridgeRaw2 =
+    `{"eventId":"sh_evt_64bit_0002","topic":"orders/create","shopDomain":"${shopDomain}","shopId":"${shopId}","payload":{"id":820982911946154502,"name":"#5502","total_price":"249.00","customer":{"id":820982911946154501},"line_items":[{"id":820982911946154502,"sku":"VIP-2","quantity":101}]}}`;
+
+  for (const [idx, [raw, expectedOrderId, expectedCustomerId]] of ([
+    [bridgeRaw1, '820982911946154501', '820982911946154502'],
+    [bridgeRaw2, '820982911946154502', '820982911946154501'],
+  ] as const).entries()) {
+    const pathname = '/v1/ingress/shopify/events';
+    const timestamp = String(NOW);
+    const nonce = `nonce_64bit_000000000000000${idx + 1}`;
+    const sig = signShopifyFlowsBridgeRequest({
+      secret: bridgeSecret,
+      method: 'POST',
+      pathname,
+      shopDomain,
+      shopId,
+      timestamp,
+      nonce,
+      rawBody: raw,
+    });
+    const res = await bridgeApp.request(pathname, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-shop': shopDomain,
+        'x-archway-shop-id': shopId,
+        'x-archway-timestamp': timestamp,
+        'x-archway-nonce': nonce,
+        'x-archway-signature': sig,
+      },
+      body: raw,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const started = startedFromBridge[startedFromBridge.length - 1]!;
+    const props = started.event.properties as Json;
+    assert.equal(props.id, expectedOrderId);
+    assert.equal(props.order_id, expectedOrderId);
+    assert.equal(props.customer.id, expectedCustomerId);
+    assert.equal(props.customer_id, expectedCustomerId);
+    assert.equal(props.line_items[0].id, expectedOrderId);
+    assert.equal(props.line_items[0].quantity, 101);
+    assert.equal(started.personKey, `shopify:${shopId}:customer:${expectedCustomerId}`);
+  }
+});
+
+test('worker step callbacks persist simulated: true provenance and expose simulated on steps and has_simulated_steps on runs', async () => {
+  const orgId = 'org_sim_prov';
+  const internalSecret = 'internal-sim-prov-secret-000000001';
+
+  interface StoredRun {
+    id: string;
+    org_id: string;
+    flow_id: string;
+    flow_slug: string;
+    flow_title: string;
+    flow_version_id: string;
+    workflow_id: string;
+    run_id: string;
+    status: string;
+    trigger_event_id: string;
+    trigger_payload_json: Json;
+    started_at: string;
+    finished_at: string | null;
+    error_summary: string | null;
+    is_embedded_child: boolean;
+    is_error_handler: boolean;
+  }
+  interface StoredStep {
+    id: string;
+    org_id: string;
+    run_record_id: string;
+    node_id: string;
+    attempt: number;
+    status: string;
+    input_sha256: string | null;
+    output_sha256: string | null;
+    output_blob_ref: string | null;
+    output_json: unknown;
+    ledger_action_id: string | null;
+    ledger_receipt_id: string | null;
+    duration_ms: number | null;
+    error_summary: string | null;
+    started_at: string;
+    finished_at: string | null;
+  }
+
+  const runs = new Map<string, StoredRun>([
+    [
+      'run_sim',
+      {
+        id: 'run_sim',
+        org_id: orgId,
+        flow_id: 'flow_1',
+        flow_slug: 'demo-flow',
+        flow_title: 'Demo Flow',
+        flow_version_id: 'ver_1',
+        workflow_id: `${orgId}:demo-flow:1`,
+        run_id: 'temporal_run_sim',
+        status: 'running',
+        trigger_event_id: 'evt_sim_1',
+        trigger_payload_json: { order_id: 'ord_1' },
+        started_at: '2026-04-01T10:00:00.000Z',
+        finished_at: null,
+        error_summary: null,
+        is_embedded_child: false,
+        is_error_handler: false,
+      },
+    ],
+    [
+      'run_live',
+      {
+        id: 'run_live',
+        org_id: orgId,
+        flow_id: 'flow_1',
+        flow_slug: 'demo-flow',
+        flow_title: 'Demo Flow',
+        flow_version_id: 'ver_1',
+        workflow_id: `${orgId}:demo-flow:2`,
+        run_id: 'temporal_run_live',
+        status: 'running',
+        trigger_event_id: 'evt_live_1',
+        trigger_payload_json: { order_id: 'ord_2' },
+        started_at: '2026-04-01T10:05:00.000Z',
+        finished_at: null,
+        error_summary: null,
+        is_embedded_child: false,
+        is_error_handler: false,
+      },
+    ],
+  ]);
+  const steps: StoredStep[] = [];
+  const kv = new Map<string, Json>();
+  const kvKey = (ns: string, key: string) => `${ns}\0${key}`;
+  const isTerminalStep = (status: string) => status === 'succeeded' || status === 'failed' || status === 'cancelled';
+  const isShadowOut = (out: unknown) =>
+    out !== null && typeof out === 'object' && !Array.isArray(out) && (out as Json).simulated === true && ((out as Json).shadow === true || (out as Json).dryRun === true);
+
+  const mockPool = {
+    connect: async () => ({
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT r.*,f.slug AS flow_slug') && sql.includes('WHERE r.id=$1')) {
+          const hit = runs.get(String(params[0]));
+          return { rows: hit ? [{ ...hit, sync_validation_marker: null }] : [] };
+        }
+        if (sql.includes('SELECT r.*,f.slug AS flow_slug') && sql.includes('WHERE r.run_id=$1')) {
+          const hit = [...runs.values()].find(r => r.run_id === String(params[0]));
+          return { rows: hit ? [{ ...hit, sync_validation_marker: null }] : [] };
+        }
+        if (sql.includes('SELECT r.id,r.org_id,r.flow_id,f.slug AS flow_slug') && sql.includes('WHERE r.id=$1')) {
+          const hit = runs.get(String(params[0]));
+          return { rows: hit ? [{ ...hit, sync_validation_marker: null }] : [] };
+        }
+        if (sql.includes('SELECT trigger_payload_json FROM fl_runs WHERE id=$1 FOR UPDATE')) {
+          const hit = runs.get(String(params[0]));
+          return { rows: hit ? [{ trigger_payload_json: hit.trigger_payload_json }] : [] };
+        }
+        if (sql.includes('AS has_simulated_steps') && sql.includes('WHERE r.id = ANY($1::text[])')) {
+          const ids = (params[0] as string[]) ?? [];
+          const simNs = String(params[1]);
+          return {
+            rows: ids.flatMap(id => {
+              const hit = runs.get(id);
+              if (!hit) return [];
+              const simEntry = kv.get(kvKey(simNs, id));
+              const stepIdsObj = simEntry && typeof simEntry.step_ids === 'object' && simEntry.step_ids !== null ? (simEntry.step_ids as Json) : null;
+              const hasKvSim = stepIdsObj !== null && Object.values(stepIdsObj).some(v => v === true);
+              const hasOutSim = steps.some(s => s.run_record_id === id && isShadowOut(s.output_json));
+              return [{
+                id,
+                flow_title: hit.flow_title,
+                trigger_type: 'manual',
+                trigger_event_name: null,
+                trigger_provider: null,
+                trigger_cron: null,
+                trigger_timezone: null,
+                waiting_step: false,
+                pending_action_id: null,
+                has_simulated_steps: hasKvSim || hasOutSim,
+              }];
+            }),
+          };
+        }
+        if (sql.includes('INSERT INTO fl_run_steps') && sql.includes('FROM UNNEST')) {
+          const runRecordId = String(params[1]);
+          const ids = params[2] as string[];
+          const nodeIds = params[3] as string[];
+          const attempts = params[4] as number[];
+          const statuses = params[5] as string[];
+          const inputShas = params[6] as Array<string | null>;
+          const outputShas = params[7] as Array<string | null>;
+          const blobRefs = params[8] as Array<string | null>;
+          const outputJsons = params[9] as Array<string | null>;
+          const actionIds = params[10] as Array<string | null>;
+          const receiptIds = params[11] as Array<string | null>;
+          const durations = params[12] as Array<number | null>;
+          const errorSummaries = params[13] as Array<string | null>;
+          const returned: Json[] = [];
+          for (let i = 0; i < ids.length; i++) {
+            const existing = steps.find(
+              s => s.run_record_id === runRecordId && s.node_id === nodeIds[i] && s.attempt === attempts[i],
+            );
+            const parsedOut = outputJsons[i] === null ? null : JSON.parse(outputJsons[i]!);
+            if (!existing) {
+              const row: StoredStep = {
+                id: ids[i]!,
+                org_id: String(params[0]),
+                run_record_id: runRecordId,
+                node_id: nodeIds[i]!,
+                attempt: attempts[i]!,
+                status: statuses[i]!,
+                input_sha256: inputShas[i] ?? null,
+                output_sha256: outputShas[i] ?? null,
+                output_blob_ref: blobRefs[i] ?? null,
+                output_json: parsedOut,
+                ledger_action_id: actionIds[i] ?? null,
+                ledger_receipt_id: receiptIds[i] ?? null,
+                duration_ms: durations[i] ?? null,
+                error_summary: errorSummaries[i] ?? null,
+                started_at: '2026-04-01T10:00:01.000Z',
+                finished_at: isTerminalStep(statuses[i]!) ? '2026-04-01T10:00:02.000Z' : null,
+              };
+              steps.push(row);
+              returned.push({ id: row.id, node_id: row.node_id, attempt: row.attempt, is_new: true, prev_status: null });
+            } else if (!isTerminalStep(existing.status)) {
+              const prev = existing.status;
+              existing.status = statuses[i]!;
+              existing.output_json = parsedOut;
+              returned.push({ id: existing.id, node_id: existing.node_id, attempt: existing.attempt, is_new: false, prev_status: prev });
+            }
+          }
+          return { rows: returned };
+        }
+        if (sql.includes('INSERT INTO fl_run_steps')) {
+          const id = String(params[0]);
+          const runRecordId = String(params[2]);
+          const nodeId = String(params[3]);
+          const attempt = Number(params[4]);
+          const status = String(params[5]);
+          const parsedOut = params[9] === null ? null : JSON.parse(String(params[9]));
+          const existing = steps.find(s => s.run_record_id === runRecordId && s.node_id === nodeId && s.attempt === attempt);
+          if (!existing) {
+            const row: StoredStep = {
+              id,
+              org_id: String(params[1]),
+              run_record_id: runRecordId,
+              node_id: nodeId,
+              attempt,
+              status,
+              input_sha256: (params[6] as string | null) ?? null,
+              output_sha256: (params[7] as string | null) ?? null,
+              output_blob_ref: (params[8] as string | null) ?? null,
+              output_json: parsedOut,
+              ledger_action_id: (params[10] as string | null) ?? null,
+              ledger_receipt_id: (params[11] as string | null) ?? null,
+              duration_ms: (params[12] as number | null) ?? null,
+              error_summary: (params[13] as string | null) ?? null,
+              started_at: '2026-04-01T10:00:01.000Z',
+              finished_at: isTerminalStep(status) ? '2026-04-01T10:00:02.000Z' : null,
+            };
+            steps.push(row);
+            return { rows: [{ ...row, is_new: true, prev_status: null }] };
+          }
+          if (isTerminalStep(existing.status)) return { rows: [] };
+          const prev = existing.status;
+          existing.status = status;
+          existing.output_json = parsedOut;
+          existing.finished_at = isTerminalStep(status) ? '2026-04-01T10:00:02.000Z' : existing.finished_at;
+          return { rows: [{ ...existing, is_new: false, prev_status: prev }] };
+        }
+        if (sql.includes('SELECT * FROM fl_run_steps WHERE run_record_id=$1 AND node_id=$2 AND attempt=$3')) {
+          const hit = steps.find(
+            s => s.run_record_id === String(params[0]) && s.node_id === String(params[1]) && s.attempt === Number(params[2]),
+          );
+          return { rows: hit ? [{ ...hit }] : [] };
+        }
+        if (sql.includes('FROM fl_run_steps WHERE run_record_id=$1')) {
+          const runRecordId = String(params[0]);
+          return {
+            rows: steps
+              .filter(s => s.run_record_id === runRecordId)
+              .map(s => ({
+                ...s,
+                output_bytes: s.output_json === null ? null : Buffer.byteLength(JSON.stringify(s.output_json), 'utf8'),
+                output_simulated: isShadowOut(s.output_json),
+                sql_truncated: false,
+              })),
+          };
+        }
+        if (sql.includes('INSERT INTO fl_state_kv') && sql.includes("jsonb_build_object('step_ids'")) {
+          const ns = String(params[1]);
+          const key = String(params[2]);
+          const patch = JSON.parse(String(params[3])) as Json;
+          const prev = kv.get(kvKey(ns, key));
+          const merged = { ...(prev && typeof prev.step_ids === 'object' ? (prev.step_ids as Json) : {}), ...patch };
+          kv.set(kvKey(ns, key), { step_ids: merged });
+          return { rows: [] };
+        }
+        if (sql.includes('SELECT value_json FROM fl_state_kv WHERE namespace=$1 AND key=$2')) {
+          const val = kv.get(kvKey(String(params[0]), String(params[1])));
+          return { rows: val ? [{ value_json: val }] : [] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+
+  const app = createApp({
+    pool: mockPool,
+    authResolver: createStaticTokenAuthResolver({
+      viewer: { orgId, actorId: 'v_1', orgRole: 'viewer', scopes: ['flows:read'] },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: internalSecret,
+    nowSec: () => NOW,
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const postInternal = (path: string, payload: unknown) => {
+    const raw = JSON.stringify(payload);
+    return app.request(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgId,
+        'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, NOW),
+      },
+      body: raw,
+    });
+  };
+
+  // 1. Non-boolean simulated fails closed with 400
+  const badSim = await postInternal('/internal/runs/run_sim/steps', {
+    org_id: orgId,
+    run_id: 'run_sim',
+    node_id: 'bad_step',
+    status: 'succeeded',
+    simulated: 'yes',
+  });
+  assert.equal(badSim.status, 400);
+
+  // 2. Internal KV endpoint blocks direct tampering with _simulated_steps namespace
+  const tamperPath = `/internal/state/${orgId}/_simulated_steps/run_sim`;
+  const tamperRaw = JSON.stringify({ value: { step_ids: {} } });
+  const tamperRes = await app.request(tamperPath, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-archway-org-id': orgId,
+      'x-archway-internal-signature': signInternalRequest('PUT', tamperPath, tamperRaw, internalSecret, NOW),
+    },
+    body: tamperRaw,
+  });
+  assert.equal(tamperRes.status, 403);
+
+  // 3. Worker posts simulated: true on running step, then transitions to succeeded omitting simulated -> preserved!
+  const simRunningRes = await postInternal('/internal/runs/run_sim/steps', {
+    org_id: orgId,
+    run_id: 'run_sim',
+    node_id: 'demo_write',
+    status: 'running',
+    simulated: true,
+    output_json: { orderId: 'ord_1', status: 'queued' },
+  });
+  assert.equal(simRunningRes.status, 200, await simRunningRes.clone().text());
+  const simRunningBody = (await simRunningRes.json()) as Json;
+  assert.equal(simRunningBody.simulated, true);
+  assert.deepEqual(simRunningBody.output_json, { orderId: 'ord_1', status: 'queued' });
+
+  const simDoneRes = await postInternal('/internal/runs/run_sim/steps', {
+    org_id: orgId,
+    run_id: 'run_sim',
+    node_id: 'demo_write',
+    status: 'succeeded',
+    output_json: { orderId: 'ord_1', ok: true },
+  });
+  assert.equal(simDoneRes.status, 200, await simDoneRes.clone().text());
+  const simDoneBody = (await simDoneRes.json()) as Json;
+  assert.equal(simDoneBody.simulated, true, 'simulated provenance must survive non-terminal -> terminal transition');
+  assert.deepEqual(simDoneBody.output_json, { orderId: 'ord_1', ok: true }, 'output_json must remain unmutated');
+
+  // 4. Batch callback persists simulated: true (even with null output_json) alongside a live step (simulated: false)
+  const batchRes = await postInternal('/internal/runs/run_sim/steps/batch', {
+    org_id: orgId,
+    run_id: 'run_sim',
+    steps: [
+      { node_id: 'sim_null_out', status: 'succeeded', simulated: true },
+      { node_id: 'live_step_in_mixed_run', status: 'succeeded', simulated: false, output_json: { ok: true } },
+    ],
+  });
+  assert.equal(batchRes.status, 200, await batchRes.clone().text());
+
+  // 5. Live run posts ordinary live step (simulated omitted)
+  const liveRes = await postInternal('/internal/runs/run_live/steps', {
+    org_id: orgId,
+    run_id: 'run_live',
+    node_id: 'live_write',
+    status: 'succeeded',
+    output_json: { orderId: 'ord_2', ok: true },
+  });
+  assert.equal(liveRes.status, 200, await liveRes.clone().text());
+  assert.equal(((await liveRes.json()) as Json).simulated, false);
+
+  // 6. Verify GET /v1/runs/:runId/steps and GET /v1/runs/:runId for both runs
+  const simStepsRes = await app.request('/v1/runs/run_sim/steps', { headers: bearer('viewer') });
+  assert.equal(simStepsRes.status, 200);
+  const simSteps = ((await simStepsRes.json()) as { steps: Json[] }).steps;
+  assert.equal(simSteps.find(s => s.node_id === 'demo_write')?.simulated, true);
+  assert.deepEqual(simSteps.find(s => s.node_id === 'demo_write')?.output_json, { orderId: 'ord_1', ok: true });
+  assert.equal(simSteps.find(s => s.node_id === 'sim_null_out')?.simulated, true);
+  assert.equal(simSteps.find(s => s.node_id === 'sim_null_out')?.output_json, null);
+  assert.equal(simSteps.find(s => s.node_id === 'live_step_in_mixed_run')?.simulated, false);
+
+  const simRunRes = await app.request('/v1/runs/run_sim', { headers: bearer('viewer') });
+  assert.equal(simRunRes.status, 200);
+  assert.equal(((await simRunRes.json()) as Json).has_simulated_steps, true);
+
+  const liveStepsRes = await app.request('/v1/runs/run_live/steps', { headers: bearer('viewer') });
+  assert.equal(liveStepsRes.status, 200);
+  const liveSteps = ((await liveStepsRes.json()) as { steps: Json[] }).steps;
+  assert.equal(liveSteps.find(s => s.node_id === 'live_write')?.simulated, false);
+
+  const liveRunRes = await app.request('/v1/runs/run_live', { headers: bearer('viewer') });
+  assert.equal(liveRunRes.status, 200);
+  assert.equal(((await liveRunRes.json()) as Json).has_simulated_steps, false);
 });

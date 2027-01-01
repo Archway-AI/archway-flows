@@ -6,6 +6,110 @@ const DEFAULT_REPLAY_TOLERANCE_SEC = 300;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const FORBIDDEN_FORM_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isJsonValueStartDelimiter(prevNonWs: number): boolean {
+  return prevNonWs === -1 || prevNonWs === 58 /* : */ || prevNonWs === 91 /* [ */ || prevNonWs === 44 /* , */;
+}
+
+function isJsonValueEndDelimiter(nextNonWs: number): boolean {
+  return nextNonWs === -1 || nextNonWs === 44 /* , */ || nextNonWs === 93 /* ] */ || nextNonWs === 125 /* } */;
+}
+
+/**
+ * Lexically scans JSON and quotes integer tokens whose exact magnitude exceeds
+ * Number.MAX_SAFE_INTEGER (2^53 - 1) before JSON.parse so 64-bit IDs (such as
+ * Shopify order/customer/line-item IDs) are preserved losslessly as exact
+ * strings while safe integers remain ordinary numbers and string literals
+ * (including escaped quotes/backslashes) are never modified.
+ */
+export function parseJsonPreservingUnsafeIds(rawText: string): unknown {
+  const len = rawText.length;
+  let i = 0;
+  let prevNonWs = -1;
+  let lastCopied = 0;
+  let chunks: string[] | null = null;
+
+  while (i < len) {
+    const ch = rawText.charCodeAt(i);
+    if (isJsonWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === 34 /* " */) {
+      i += 1;
+      while (i < len) {
+        const sCh = rawText.charCodeAt(i);
+        if (sCh === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (sCh === 34 /* " */) break;
+      }
+      prevNonWs = 34;
+      continue;
+    }
+
+    if ((ch === 45 /* - */ || isAsciiDigit(ch)) && isJsonValueStartDelimiter(prevNonWs)) {
+      const tokenStart = i;
+      if (ch === 45) i += 1;
+      const digitsStart = i;
+      while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      const digitsEnd = i;
+      const digitCount = digitsEnd - digitsStart;
+
+      let isInteger = digitCount > 0;
+      if (i < len && rawText.charCodeAt(i) === 46 /* . */) {
+        isInteger = false;
+        i += 1;
+        while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      }
+      if (i < len && (rawText.charCodeAt(i) === 101 /* e */ || rawText.charCodeAt(i) === 69 /* E */)) {
+        isInteger = false;
+        i += 1;
+        if (i < len && (rawText.charCodeAt(i) === 43 /* + */ || rawText.charCodeAt(i) === 45 /* - */)) i += 1;
+        while (i < len && isAsciiDigit(rawText.charCodeAt(i))) i += 1;
+      }
+      const tokenEnd = i;
+
+      if (isInteger && digitCount >= 16 && rawText.charCodeAt(digitsStart) !== 48 /* '0' */) {
+        let look = tokenEnd;
+        while (look < len && isJsonWhitespace(rawText.charCodeAt(look))) look += 1;
+        const nextNonWs = look < len ? rawText.charCodeAt(look) : -1;
+        if (isJsonValueEndDelimiter(nextNonWs)) {
+          const isUnsafe =
+            digitCount > 16 || BigInt(rawText.slice(digitsStart, digitsEnd)) > MAX_SAFE_INTEGER_BIGINT;
+          if (isUnsafe) {
+            if (chunks === null) chunks = [];
+            if (tokenStart > lastCopied) chunks.push(rawText.slice(lastCopied, tokenStart));
+            chunks.push('"', rawText.slice(tokenStart, tokenEnd), '"');
+            lastCopied = tokenEnd;
+          }
+        }
+      }
+
+      prevNonWs = rawText.charCodeAt(tokenEnd - 1);
+      continue;
+    }
+
+    prevNonWs = ch;
+    i += 1;
+  }
+
+  if (chunks === null) return JSON.parse(rawText);
+  if (lastCopied < len) chunks.push(rawText.slice(lastCopied));
+  return JSON.parse(chunks.join(''));
+}
 
 export interface ProviderWebhookInput {
   readonly provider: WebhookProviderId;
@@ -83,7 +187,7 @@ function withinWindow(tsSec: number, nowSec: number, toleranceSec: number): bool
 function parseJsonBody(rawBody: Buffer): { ok: true; value: unknown } | { ok: false } {
   if (rawBody.length === 0) return { ok: true, value: {} };
   try {
-    return { ok: true, value: JSON.parse(rawBody.toString('utf8')) };
+    return { ok: true, value: parseJsonPreservingUnsafeIds(rawBody.toString('utf8')) };
   } catch {
     return { ok: false };
   }
