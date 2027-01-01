@@ -748,6 +748,8 @@ test('all 26 Shopify Admin GraphQL tools execute live against a stubbed Shopify 
     count: 1,
     has_next_page: false,
     end_cursor: null,
+    locations_complete: true,
+    truncated: false,
   });
   assert.deepEqual(outputs.get('shopify_hide_product'), {
     product_id: '777',

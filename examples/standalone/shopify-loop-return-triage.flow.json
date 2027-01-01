@@ -1,0 +1,183 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-loop-return-triage",
+  "title": "Verify Loop return order linkage, tag Shopify order, and open Gorgias triage ticket",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_loop_return_webhook",
+    "type": "webhook"
+  },
+  "nodes": [
+    {
+      "id": "extract_return",
+      "type": "transform",
+      "output": {
+        "return_id": {
+          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.return_id), str(trigger.payload.id))"
+        },
+        "customer_email": {
+          "$expr": "str(coalesce(trigger.payload.customer_email, trigger.payload.customer.email, trigger.payload.email))"
+        }
+      }
+    },
+    {
+      "id": "has_required_inputs",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.extract_return.output.return_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.extract_return.output.customer_email",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing_return_inputs",
+      "type": "stop_and_error",
+      "message": "Loop Returns webhook payload is missing required return ID or customer email."
+    },
+    {
+      "id": "get_return",
+      "type": "query",
+      "tool": "loop_returns_get_return",
+      "schemaHash": "sha256:78738d3618dcccab35d1c7fe7f4a5f5c1f72e7ae720813bfb0085ef7c79f59e1",
+      "sideEffects": "none",
+      "args": {
+        "return_id": {
+          "$expr": "steps.extract_return.output.return_id"
+        }
+      }
+    },
+    {
+      "id": "has_linked_order",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "exists",
+            "path": "steps.get_return.output.order_id",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_return.output.order_id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing_linked_order",
+      "type": "stop_and_error",
+      "message": "Loop Returns record has no linked Shopify order_id; refusing to mutate Shopify without a verified order ID."
+    },
+    {
+      "id": "tag_shopify_order",
+      "type": "connect_tool",
+      "tool": "shopify_add_order_tag",
+      "schemaHash": "sha256:91aeab8a6516ba370dd00a1ff51a7d950b95b776f4d0b94c6e8df932da0b76ae",
+      "sideEffects": "idempotent",
+      "args": {
+        "order_id": {
+          "$expr": "steps.get_return.output.order_id"
+        },
+        "tag": "loop-return-triage"
+      }
+    },
+    {
+      "id": "open_return_ticket",
+      "type": "connect_tool",
+      "tool": "gorgias_create_ticket",
+      "schemaHash": "sha256:86824ccdd6dc7bd31c0d36acfea5f5df436b80c19dbf66864c317cf33ec94a86",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"loop-return-ticket:\", steps.get_return.output.return_id)"
+      },
+      "args": {
+        "customer_email": {
+          "$expr": "steps.extract_return.output.customer_email"
+        },
+        "subject": {
+          "$expr": "concat(\"Loop Return triage for return \", steps.get_return.output.return_id)"
+        },
+        "body": {
+          "$expr": "concat(\"Loop Return \", steps.get_return.output.return_id, \" (state: \", steps.get_return.output.state, \") linked to Shopify order \", steps.get_return.output.order_id, \" was tagged for warehouse triage.\")"
+        },
+        "channel": "api",
+        "priority": "normal"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_loop_return_webhook",
+      "port": "out",
+      "to": "extract_return"
+    },
+    {
+      "from": "extract_return",
+      "port": "out",
+      "to": "has_required_inputs"
+    },
+    {
+      "from": "has_required_inputs",
+      "port": "true",
+      "to": "get_return"
+    },
+    {
+      "from": "has_required_inputs",
+      "port": "false",
+      "to": "missing_return_inputs"
+    },
+    {
+      "from": "get_return",
+      "port": "out",
+      "to": "has_linked_order"
+    },
+    {
+      "from": "has_linked_order",
+      "port": "true",
+      "to": "tag_shopify_order"
+    },
+    {
+      "from": "has_linked_order",
+      "port": "false",
+      "to": "missing_linked_order"
+    },
+    {
+      "from": "tag_shopify_order",
+      "port": "out",
+      "to": "open_return_ticket"
+    }
+  ],
+  "pinData": {
+    "on_loop_return_webhook": {
+      "deliveryId": "del_loop_1001",
+      "receivedAt": "2026-01-01T13:00:00.000Z",
+      "payload": {
+        "return_id": "lr_1001",
+        "customer_email": "returner@merchant.test"
+      }
+    },
+    "get_return": {
+      "return_id": "lr_1001",
+      "order_id": "10001",
+      "refund_cents": 14900,
+      "state": "flagged"
+    }
+  }
+}

@@ -18,9 +18,9 @@ This matrix is generated directly from structured exports in `@archwayai/flows-e
 | Built-in executable providers (`@archwayai/flows-commerce-mcp`) | 12 |
 | Built-in executable tools (`@archwayai/flows-commerce-mcp`) | 60 |
 | Shopify Admin `2026-10` built-in tools | 26 |
-| Providers covered by 10-merchant-workflow E2E suite | 8 |
-| Tools classified `Workflow tested` | 27 |
-| Tools classified `Contract tested` | 33 |
+| Providers covered by 10-merchant-workflow E2E suite | 9 |
+| Tools classified `Workflow tested` | 30 |
+| Tools classified `Contract tested` | 30 |
 | Catalog-only providers (OpenAPI pack / Archway Connect) | 13 |
 | Tools classified `Cataloged` | 28 |
 | Total curated catalog tools | 88 |
@@ -36,32 +36,42 @@ This matrix is generated directly from structured exports in `@archwayai/flows-e
 
 ## 10-Merchant-Workflow E2E Coverage (Controlled HTTP/GraphQL Mocks)
 
-Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.
+Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts), including workflow-driven execution of all 10 real [`examples/standalone/*.flow.json`](../examples/standalone/README.md) definitions (unpinned, evaluated with real `@archwayai/flows-config` kernel expressions/filters and verified against live `tools/list` digests). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.
 
 | # | Merchant Workflow | Providers | Workflow-Tested Tools | Scenarios Verified |
 | ---: | --- | --- | --- | --- |
 | 1 | Tag paid orders by spend tier (Shopify) | Shopify | `shopify_add_order_tag`, `shopify_get_order` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 2 | Alert on orders unfulfilled after 48 hours (Shopify + Slack) | Shopify, Slack | `shopify_get_order`, `shopify_get_order_data`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 3 | Hold suspicious high-value orders for review (Shopify + approval + Slack) | Shopify, Slack | `shopify_get_order`, `shopify_hold_fulfillment_order`, `shopify_update_order_note`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 4 | Upgrade repeat customers to VIP (Shopify + Klaviyo) | Klaviyo, Shopify | `klaviyo_add_profile_to_list`, `klaviyo_get_profile`, `klaviyo_track_event`, `shopify_add_customer_tags`, `shopify_get_customer` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 5 | Escalate cancelled orders (Shopify + Gorgias) | Gorgias, Shopify | `gorgias_add_internal_note`, `gorgias_create_ticket`, `gorgias_list_open_tickets`, `shopify_add_order_tag`, `shopify_get_order` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 2 | Alert on orders unfulfilled after 48 hours (Shopify + Slack) | Shopify, Slack | `shopify_get_order`, `shopify_get_order_data`, `shopify_set_metafield`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 3 | Hold or capture suspicious high-value orders behind approval (Shopify + approval + Slack) | Shopify, Slack | `shopify_add_order_tag`, `shopify_capture_payment`, `shopify_get_order`, `shopify_hold_fulfillment_order`, `shopify_update_order_note`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 4 | Upgrade repeat customers to VIP and send thank-you outreach (Shopify + Klaviyo + Resend + Slack) | Klaviyo, Resend, Shopify, Slack | `klaviyo_add_profile_to_list`, `klaviyo_get_profile`, `klaviyo_track_event`, `resend_send_email`, `shopify_add_customer_tags`, `shopify_get_customer`, `shopify_get_order`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 5 | Escalate cancelled orders (Shopify + Gorgias + Slack) | Gorgias, Shopify, Slack | `gorgias_add_internal_note`, `gorgias_create_ticket`, `gorgias_list_open_tickets`, `shopify_add_order_tag`, `shopify_get_order`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
 | 6 | Alert on low warehouse inventory (Shopify + Slack) | Shopify, Slack | `shopify_get_inventory_data`, `shopify_get_product_data`, `shopify_hide_product`, `slack_post_message` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
 | 7 | Detect delayed shipments (ShipStation + Shopify) | ShipStation, Shopify | `shipstation_get_shipment`, `shipstation_list_awaiting_shipments`, `shopify_add_order_tag`, `shopify_get_order_data`, `shopify_update_order_note` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 8 | Recover failed subscription charges (Recharge + Klaviyo) | Klaviyo, Recharge | `klaviyo_track_event`, `recharge_get_subscription`, `recharge_skip_charge` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 8 | Recover failed subscription charges (Recharge + Klaviyo + Resend) | Klaviyo, Recharge, Resend | `klaviyo_track_event`, `recharge_get_subscription`, `recharge_skip_charge`, `resend_send_email` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
 | 9 | Escalate refund or dispute exceptions (Stripe + Shopify + Slack) | Shopify, Slack, Stripe | `shopify_add_order_tag`, `shopify_get_order`, `slack_post_message`, `stripe_create_refund`, `stripe_get_payment_intent`, `stripe_list_disputes` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
-| 10 | Process approved returns (Loop Returns + Shopify) | Loop Returns, Shopify | `loop_returns_approve_return`, `loop_returns_get_return`, `shopify_add_order_tag`, `shopify_archive_order`, `shopify_get_order` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+| 10 | Process and triage returns (Loop Returns + Shopify + Gorgias) | Gorgias, Loop Returns, Shopify | `gorgias_create_ticket`, `loop_returns_approve_return`, `loop_returns_get_return`, `shopify_add_order_tag`, `shopify_archive_order`, `shopify_get_order` | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |
+
+## Idempotency & Retry Guarantees
+
+Operation-level deduplication and retry semantics span three distinct layers across `@archwayai/flows-commerce-mcp` and `crates/flows-worker`:
+
+| Layer | Guarantee | Operations | Operational Notes |
+| --- | --- | --- | --- |
+| **Provider-native idempotency** | Upstream API enforces set semantics, unique event/external IDs, or forwarded `Idempotency-Key` headers. | Shopify tags (`shopify_add_*_tag*`, `shopify_remove_*_tags`), notes (`shopify_update_order_note`), metafields (`shopify_set_metafield`), archive/publish/hide/release-hold; Stripe `stripe_create_refund` (`Idempotency-Key`); Resend `resend_send_email` (`Idempotency-Key`); Klaviyo `klaviyo_track_event` (`unique_id`), `klaviyo_add_profile_to_list`; HubSpot `hubspot_upsert_deal` (`archway_external_id`), `hubspot_associate_records` (`PUT`); Zendesk tag `PUT` tools; Recharge `recharge_skip_charge`; OpenAPI `non_idempotent` actions (`Idempotency-Key`). | Survives sidecar restarts and multi-replica deployments. |
+| **In-process coalescing + bounded TTL cache** | Concurrent identical `Idempotency-Key` requests coalesce via `inFlightByKey` into **one** upstream HTTP call; completed responses cache for 1 hour (up to 2,000 entries per handler instance), and failed in-flight entries evict in `finally` so retries proceed cleanly. | `slack_post_message` (in-flight coalescing + 1h TTL cache keyed by `orgId + profileSlug + idempotencyKey`); `hubspot_log_note` (1h TTL cache keyed by `orgId + profileSlug + external_id`). | Process-local memory only; does not persist across sidecar restarts or multiple unsharded replicas. |
+| **Temporal single-attempt policy (`max_attempts = 1`)** | `crates/flows-worker` enforces `RetryPolicy::maximum_attempts(1)` on every `non_idempotent` step, warrant-governed `connect_tool`, and `agent` with `allowGovernedWrites: true`. Read-only (`sideEffects: "none"`) and naturally idempotent (`sideEffects: "idempotent"`) actions default to 3 attempts with exponential backoff. | All `non_idempotent` actions (`shopify_capture_payment`, `shopify_hold_fulfillment_order`, `shopify_cancel_order`, `shopify_create_draft_order`, `shopify_send_order_invoice`, `shopify_add_order_line_item`, `shopify_graphql_request`, `gorgias_create_ticket`, `gorgias_add_internal_note`, `zendesk_create_ticket`, `google_sheets_append_row`, `loop_returns_approve_return`, `slack_post_message`, `stripe_create_refund`, `resend_send_email`). | Prevents automatic duplicate charges, holds, tickets, or rows on ambiguous network errors; operators recover explicitly via approval/replay. |
 
 ## Built-In Executable Providers (12 Providers, 60 Tools)
 
 | Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| Shopify | `shopify` | commerce | `oauth2` | Yes | 26 | 11 | 15 | **Workflow tested** |
+| Shopify | `shopify` | commerce | `oauth2` | Yes | 26 | 13 | 13 | **Workflow tested** |
 | Stripe | `stripe` | payments | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** |
 | Slack | `slack` | messaging | `oauth2` | Yes | 2 | 1 | 1 | **Workflow tested** |
 | Gorgias | `gorgias` | support | `api_key` | Yes | 4 | 3 | 1 | **Workflow tested** |
 | Zendesk | `zendesk` | support | `oauth2` | Yes | 5 | 0 | 5 | **Contract tested** |
 | Klaviyo | `klaviyo` | marketing | `api_key` | No | 3 | 3 | 0 | **Workflow tested** |
-| Resend | `resend` | messaging | `api_key` | No | 2 | 0 | 2 | **Contract tested** |
+| Resend | `resend` | messaging | `api_key` | No | 2 | 1 | 1 | **Workflow tested** |
 | HubSpot | `hubspot` | crm | `oauth2` | Yes | 6 | 0 | 6 | **Contract tested** |
 | Google Sheets | `google_sheets` | data | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** |
 | ShipStation | `shipstation` | operations | `api_key` | Yes | 2 | 2 | 0 | **Workflow tested** |
@@ -108,10 +118,10 @@ These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations
 | Shopify | `shopify_get_product` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_add_product_tags` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_remove_product_tags` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
-| Shopify | `shopify_set_metafield` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Shopify | `shopify_set_metafield` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_graphql_request` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_get_order_data` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
-| Shopify | `shopify_capture_payment` | `action` | `non_idempotent` | destructive | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Shopify | `shopify_capture_payment` | `action` | `non_idempotent` | destructive | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_add_order_line_item` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_archive_order` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Shopify | `shopify_get_product_data` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
@@ -136,7 +146,7 @@ These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations
 | Klaviyo | `klaviyo_get_profile` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Klaviyo | `klaviyo_track_event` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Klaviyo | `klaviyo_add_profile_to_list` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
-| Resend | `resend_send_email` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Resend | `resend_send_email` | `action` | `non_idempotent` | none | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Resend | `resend_get_email_status` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | HubSpot | `hubspot_get_contact` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | HubSpot | `hubspot_search_contacts` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |

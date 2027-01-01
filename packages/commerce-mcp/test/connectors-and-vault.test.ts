@@ -884,3 +884,256 @@ test('P0-7 loop_returns_get_return never fabricates order_id from return_id, ord
   const withShopify = await callGet('47');
   assert.deepEqual(withShopify, { return_id: '47', order_id: '5678905678', state: 'open' });
 });
+
+test('Astra 6.3 §7.1 shopify_get_inventory_data paginates inventoryLevels across 25+ locations and flags cap truncation', async (t) => {
+  const schema = top25ByName.get('shopify_get_inventory_data')!.outputSchema as JsonSchema;
+
+  // Case 1: 2-page fixture where page 1 has 30 locations with 0 stock (hasNextPage: true)
+  // and page 2 has 5 locations holding 12 total available units -> must sum all pages cleanly.
+  const multiPageQueries: string[] = [];
+  const { fetchImpl: multiPageFetch } = makeMockFetch(call => {
+    const parsedBody = JSON.parse(call.body ?? '{}') as { query: string; variables: Record<string, unknown> };
+    multiPageQueries.push(parsedBody.query);
+    if (parsedBody.query.includes('query GetInventoryData')) {
+      assert.match(parsedBody.query, /inventoryLevels\(first:\s*100\)/);
+      assert.match(parsedBody.query, /pageInfo\s*\{\s*hasNextPage\s+endCursor\s*\}/);
+      const page1Edges = Array.from({ length: 30 }, (_, idx) => ({
+        node: {
+          id: `gid://shopify/InventoryLevel/${idx + 1}`,
+          location: { id: `gid://shopify/Location/${1000 + idx}`, name: `Store-${idx + 1}` },
+          quantities: [{ name: 'available', quantity: 0 }],
+        },
+      }));
+      return {
+        body: {
+          data: {
+            inventoryItems: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/InventoryItem/9901',
+                  sku: 'MULTI-LOC-SKU',
+                  tracked: true,
+                  inventoryLevels: {
+                    edges: page1Edges,
+                    pageInfo: { hasNextPage: true, endCursor: 'lvl_cursor_page_2' },
+                  },
+                },
+              }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+    if (parsedBody.query.includes('query GetInventoryItemLevels')) {
+      assert.equal(parsedBody.variables.id, 'gid://shopify/InventoryItem/9901');
+      assert.equal(parsedBody.variables.after, 'lvl_cursor_page_2');
+      const page2Counts = [0, 3, 4, 0, 5];
+      return {
+        body: {
+          data: {
+            inventoryItem: {
+              id: 'gid://shopify/InventoryItem/9901',
+              inventoryLevels: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: page2Counts.map((qty, idx) => ({
+                  id: `gid://shopify/InventoryLevel/${31 + idx}`,
+                  location: { id: `gid://shopify/Location/${2000 + idx}`, name: `Warehouse-${idx + 1}` },
+                  quantities: [{ name: 'available', quantity: qty }],
+                })),
+              },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected GraphQL query: ${parsedBody.query}`);
+  });
+
+  const token = 'astra-7-1-inventory-pagination-token-0123456789';
+  const multiCfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SHOPIFY_SHOP_DOMAIN: 'multiloc.myshopify.com',
+    SHOPIFY_ACCESS_TOKEN: 'shpat_multiloc_001',
+  });
+  const multiServer = await startCommerceMcpServer({ ...multiCfg, fetchImpl: multiPageFetch });
+  t.after(() => multiServer.close());
+
+  const multiRes = await mcpRpc(multiServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'inv-multi-page',
+    method: 'tools/call',
+    params: { name: 'shopify_get_inventory_data', arguments: { query: 'sku:MULTI-LOC-SKU' } },
+  });
+  assert.equal(multiRes.status, 200);
+  assert.equal(multiRes.json.result.isError, false, JSON.stringify(multiRes.json.result));
+  const multiOut = multiRes.json.result.structuredContent as {
+    inventory_items: Array<{ sku: string; total_available: number; inventory_levels: unknown[] }>;
+    locations_complete: boolean;
+    truncated: boolean;
+  };
+  assert.equal(matchesJsonSchema(multiOut, schema), true, JSON.stringify(multiOut));
+  assert.equal(multiPageQueries.length, 2);
+  assert.equal(multiOut.inventory_items.length, 1);
+  assert.equal(multiOut.inventory_items[0]!.total_available, 12);
+  assert.equal(multiOut.inventory_items[0]!.inventory_levels.length, 35);
+  assert.equal(multiOut.locations_complete, true);
+  assert.equal(multiOut.truncated, false);
+
+  // Case 2: Bounded safety cap (20 pages) hit while hasNextPage remains true ->
+  // stops cleanly at 20 pages and flags locations_complete: false, truncated: true.
+  let capPageCalls = 0;
+  const { fetchImpl: capFetch } = makeMockFetch(call => {
+    capPageCalls += 1;
+    const parsedBody = JSON.parse(call.body ?? '{}') as { query: string; variables: Record<string, unknown> };
+    if (parsedBody.query.includes('query GetInventoryData')) {
+      return {
+        body: {
+          data: {
+            inventoryItems: {
+              edges: [{
+                node: {
+                  id: 'gid://shopify/InventoryItem/9902',
+                  sku: 'MEGA-CHAIN-SKU',
+                  tracked: true,
+                  inventoryLevels: {
+                    edges: [{
+                      node: {
+                        id: 'gid://shopify/InventoryLevel/p1',
+                        location: { id: 'gid://shopify/Location/3001', name: 'Loc-1' },
+                        quantities: [{ name: 'available', quantity: 2 }],
+                      },
+                    }],
+                    pageInfo: { hasNextPage: true, endCursor: 'cap_cursor_1' },
+                  },
+                },
+              }],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+    if (parsedBody.query.includes('query GetInventoryItemLevels')) {
+      return {
+        body: {
+          data: {
+            inventoryItem: {
+              id: 'gid://shopify/InventoryItem/9902',
+              inventoryLevels: {
+                pageInfo: { hasNextPage: true, endCursor: `cap_cursor_${capPageCalls}` },
+                nodes: [{
+                  id: `gid://shopify/InventoryLevel/p${capPageCalls}`,
+                  location: { id: `gid://shopify/Location/${3000 + capPageCalls}`, name: `Loc-${capPageCalls}` },
+                  quantities: [{ name: 'available', quantity: 2 }],
+                }],
+              },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected GraphQL query: ${parsedBody.query}`);
+  });
+
+  const capServer = await startCommerceMcpServer({ ...multiCfg, fetchImpl: capFetch });
+  t.after(() => capServer.close());
+
+  const capRes = await mcpRpc(capServer.url, token, {
+    jsonrpc: '2.0',
+    id: 'inv-cap-hit',
+    method: 'tools/call',
+    params: { name: 'shopify_get_inventory_data', arguments: { query: 'sku:MEGA-CHAIN-SKU' } },
+  });
+  assert.equal(capRes.status, 200);
+  assert.equal(capRes.json.result.isError, false, JSON.stringify(capRes.json.result));
+  const capOut = capRes.json.result.structuredContent as {
+    inventory_items: Array<{ total_available: number; inventory_levels: unknown[] }>;
+    locations_complete: boolean;
+    truncated: boolean;
+  };
+  assert.equal(matchesJsonSchema(capOut, schema), true, JSON.stringify(capOut));
+  assert.equal(capPageCalls, 20, 'pagination must stop at the 20-page safety cap');
+  assert.equal(capOut.inventory_items[0]!.inventory_levels.length, 20);
+  assert.equal(capOut.inventory_items[0]!.total_available, 40);
+  assert.equal(capOut.locations_complete, false);
+  assert.equal(capOut.truncated, true);
+});
+
+test('Astra 6.3 §7.2 slack_post_message coalesces concurrent duplicate deliveries into one upstream HTTP call and cleans up failed in-flight entries', async (t) => {
+  let upstreamCalls = 0;
+  let failNext = false;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    assert.ok(url.endsWith('/chat.postMessage'), `Unexpected URL: ${url}`);
+    upstreamCalls += 1;
+    const callNumber = upstreamCalls;
+    // Delay upstream response so both concurrent requests are guaranteed to overlap in-flight
+    await new Promise(resolve => setTimeout(resolve, 40));
+    if (failNext) {
+      return new Response(JSON.stringify({ ok: false, error: 'service_unavailable' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { channel: string };
+    return new Response(
+      JSON.stringify({ ok: true, channel: body.channel, ts: `1735689600.${String(callNumber).padStart(6, '0')}` }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const token = 'astra-7-2-slack-coalescing-token-0123456789';
+  const cfg = loadCommerceMcpConfigFromEnv({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    COMMERCE_MCP_TOKEN: token,
+    SLACK_BOT_TOKEN: 'xoxb-concurrent-test-token',
+  });
+  const started = await startCommerceMcpServer({ ...cfg, fetchImpl });
+  t.after(() => started.close());
+
+  const post = (id: string, key: string) =>
+    mcpRpc(
+      started.url,
+      token,
+      {
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'slack_post_message', arguments: { channel: '#ops-alerts', text: 'Order #5001 held' } },
+      },
+      { 'idempotency-key': key },
+    );
+
+  // Two concurrent calls on a fresh handler instance with identical idempotency_key -> ONE upstream HTTP call
+  const [res1, res2] = await Promise.all([post('c1', 'slack-race-key-1'), post('c2', 'slack-race-key-1')]);
+  assert.equal(res1.status, 200);
+  assert.equal(res2.status, 200);
+  assert.equal(res1.json.result.isError, false);
+  assert.equal(res2.json.result.isError, false);
+  assert.equal(upstreamCalls, 1, 'concurrent duplicate calls must coalesce into one upstream Slack POST');
+  assert.deepEqual(res1.json.result.structuredContent, res2.json.result.structuredContent);
+
+  // Subsequent sequential call hits the TTL cache -> still ONE upstream HTTP call
+  const res3 = await post('c3', 'slack-race-key-1');
+  assert.equal(res3.json.result.isError, false);
+  assert.equal(upstreamCalls, 1);
+  assert.deepEqual(res3.json.result.structuredContent, res1.json.result.structuredContent);
+
+  // Failure cleanup: transient 503 coalesces and evicts in-flight entry in finally so retry succeeds cleanly
+  failNext = true;
+  const [fail1, fail2] = await Promise.all([post('f1', 'slack-fail-retry-key'), post('f2', 'slack-fail-retry-key')]);
+  assert.equal(fail1.json.result.isError, true);
+  assert.equal(fail2.json.result.isError, true);
+  assert.equal(upstreamCalls, 2);
+
+  failNext = false;
+  const recovered = await post('f3', 'slack-fail-retry-key');
+  assert.equal(recovered.json.result.isError, false, JSON.stringify(recovered.json.result));
+  assert.equal(upstreamCalls, 3);
+  assert.equal(recovered.json.result.structuredContent.ok, true);
+});

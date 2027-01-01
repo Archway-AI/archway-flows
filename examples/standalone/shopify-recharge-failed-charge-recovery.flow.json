@@ -1,0 +1,180 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-recharge-failed-charge-recovery",
+  "title": "Recover failed Recharge subscription charges via Klaviyo and Resend",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_recharge_charge_failed",
+    "type": "webhook"
+  },
+  "nodes": [
+    {
+      "id": "extract_charge",
+      "type": "transform",
+      "output": {
+        "subscription_id": {
+          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.subscription_id), str(trigger.payload.charge.subscription_id), str(trigger.payload.id))"
+        },
+        "charge_id": {
+          "$expr": "str(coalesce(trigger.payload.charge_id, trigger.payload.charge.id, trigger.payload.id))"
+        },
+        "customer_email": {
+          "$expr": "str(coalesce(trigger.payload.customer_email, trigger.payload.customer.email, trigger.payload.charge.email, trigger.payload.email))"
+        }
+      }
+    },
+    {
+      "id": "has_required_fields",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.extract_charge.output.subscription_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.extract_charge.output.charge_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.extract_charge.output.customer_email",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing_required_fields",
+      "type": "stop_and_error",
+      "message": "Recharge failed-charge webhook payload is missing subscription_id, charge_id, or customer email."
+    },
+    {
+      "id": "get_subscription",
+      "type": "query",
+      "tool": "recharge_get_subscription",
+      "schemaHash": "sha256:226bb7a15e9aa17c20fa3a52d20c0ea88ff3551f11ad5857b82ab05f89ca21de",
+      "sideEffects": "none",
+      "args": {
+        "subscription_id": {
+          "$expr": "steps.extract_charge.output.subscription_id"
+        }
+      }
+    },
+    {
+      "id": "is_active_subscription",
+      "type": "branch",
+      "condition": {
+        "op": "eq",
+        "path": "steps.get_subscription.output.status",
+        "value": "active"
+      }
+    },
+    {
+      "id": "track_dunning_klaviyo",
+      "type": "connect_tool",
+      "tool": "klaviyo_track_event",
+      "schemaHash": "sha256:7827037ffcdd088a4b2cf5dd8ea62bd7f91bdd8113948d4b889ebf353274eca6",
+      "sideEffects": "idempotent",
+      "args": {
+        "profile_id": {
+          "$expr": "steps.extract_charge.output.customer_email"
+        },
+        "metric_name": "Subscription Charge Failed",
+        "event_id": {
+          "$expr": "concat(\"recharge-failed-charge:\", steps.extract_charge.output.charge_id)"
+        }
+      }
+    },
+    {
+      "id": "send_recovery_email",
+      "type": "connect_tool",
+      "tool": "resend_send_email",
+      "schemaHash": "sha256:3d0ff550b3d6e551d03c6905e76740024f8195d7a23f39dcc642c02ccb0341b9",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"recharge-recovery-email:\", steps.extract_charge.output.charge_id)"
+      },
+      "args": {
+        "to": {
+          "$expr": "steps.extract_charge.output.customer_email"
+        },
+        "from": "billing@store.example",
+        "subject": "Action needed: update your subscription payment method",
+        "text": {
+          "$expr": "concat(\"We could not process charge \", steps.extract_charge.output.charge_id, \" for subscription \", steps.get_subscription.output.subscription_id, \". Please update your payment method so your next shipment stays on schedule.\")"
+        }
+      }
+    },
+    {
+      "id": "skip_inactive_subscription",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_recharge_charge_failed",
+      "port": "out",
+      "to": "extract_charge"
+    },
+    {
+      "from": "extract_charge",
+      "port": "out",
+      "to": "has_required_fields"
+    },
+    {
+      "from": "has_required_fields",
+      "port": "true",
+      "to": "get_subscription"
+    },
+    {
+      "from": "has_required_fields",
+      "port": "false",
+      "to": "missing_required_fields"
+    },
+    {
+      "from": "get_subscription",
+      "port": "out",
+      "to": "is_active_subscription"
+    },
+    {
+      "from": "is_active_subscription",
+      "port": "true",
+      "to": "track_dunning_klaviyo"
+    },
+    {
+      "from": "is_active_subscription",
+      "port": "false",
+      "to": "skip_inactive_subscription"
+    },
+    {
+      "from": "track_dunning_klaviyo",
+      "port": "out",
+      "to": "send_recovery_email"
+    }
+  ],
+  "pinData": {
+    "on_recharge_charge_failed": {
+      "deliveryId": "del_rc_801",
+      "receivedAt": "2026-01-01T14:00:00.000Z",
+      "payload": {
+        "subscription_id": "rc_sub_801",
+        "charge_id": "rc_chg_801",
+        "customer_email": "vip-repeat@merchant.test"
+      }
+    },
+    "get_subscription": {
+      "subscription_id": "rc_sub_801",
+      "status": "active",
+      "next_charge_at": "2026-02-01T00:00:00Z"
+    }
+  }
+}

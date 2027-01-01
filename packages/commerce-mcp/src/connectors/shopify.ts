@@ -1584,10 +1584,30 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
     },
 
     async shopify_get_inventory_data(args, ctx) {
+      const INVENTORY_LEVELS_PAGE_SIZE = 100;
+      const MAX_INVENTORY_LEVEL_PAGES = 20;
       const first = parseBoundedIntArg(args.max_items, 'max_items', 50, 1, 250);
       const after = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
       const queryFilter = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const reverse = typeof args.reverse === 'boolean' ? args.reverse : undefined;
+
+      const mapInventoryLevels = (rawConnection: unknown) =>
+        extractConnectionNodes(rawConnection)
+          .map(level => {
+            const loc = isObject(level.location) ? level.location : {};
+            const rawLocId = typeof loc.id === 'string' && loc.id.trim()
+              ? loc.id.trim()
+              : typeof level.id === 'string' && level.id.trim()
+                ? level.id.trim()
+                : '';
+            if (!rawLocId) return null;
+            return {
+              location_id: stripGid(rawLocId),
+              location_name: typeof loc.name === 'string' && loc.name.trim() ? loc.name.trim() : null,
+              available: extractAvailableQuantity(level),
+            };
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
       const data = await runGraphql(
         `query GetInventoryData($first: Int!, $after: String, $query: String, $reverse: Boolean) {
@@ -1595,7 +1615,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             edges {
               node {
                 id sku tracked
-                inventoryLevels(first: 25) {
+                inventoryLevels(first: ${INVENTORY_LEVELS_PAGE_SIZE}) {
                   edges {
                     node {
                       id
@@ -1603,6 +1623,7 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
                       quantities(names: ["available"]) { name quantity }
                     }
                   }
+                  pageInfo { hasNextPage endCursor }
                 }
               }
             }
@@ -1619,36 +1640,83 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         'shopify_get_inventory_data',
       );
       const conn = isObject(data.inventoryItems) ? data.inventoryItems : {};
-      const nodes = extractConnectionNodes(conn);
-      const inventoryItems = nodes
-        .filter(node => typeof node.id === 'string' && node.id.trim().length > 0)
-        .map(node => {
-          const levelNodes = extractConnectionNodes(node.inventoryLevels);
-          const inventoryLevels = levelNodes
-            .map(level => {
-              const loc = isObject(level.location) ? level.location : {};
-              const rawLocId = typeof loc.id === 'string' && loc.id.trim()
-                ? loc.id.trim()
-                : typeof level.id === 'string' && level.id.trim()
-                  ? level.id.trim()
-                  : '';
-              if (!rawLocId) return null;
-              return {
-                location_id: stripGid(rawLocId),
-                location_name: typeof loc.name === 'string' && loc.name.trim() ? loc.name.trim() : null,
-                available: extractAvailableQuantity(level),
-              };
-            })
-            .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-          const totalAvailable = inventoryLevels.reduce((sum, entry) => sum + entry.available, 0);
-          return {
-            inventory_item_id: stripGid(String(node.id).trim()),
-            sku: typeof node.sku === 'string' && node.sku.trim() ? node.sku.trim() : null,
-            tracked: node.tracked === true,
-            total_available: totalAvailable,
-            inventory_levels: inventoryLevels,
-          };
+      const nodes = extractConnectionNodes(conn).filter(
+        node => typeof node.id === 'string' && node.id.trim().length > 0,
+      );
+
+      let allLocationsComplete = true;
+      const inventoryItems = [];
+      for (const node of nodes) {
+        const itemGid = String(node.id).trim();
+        const inventoryLevels = mapInventoryLevels(node.inventoryLevels);
+        const initialLevelPageInfo =
+          isObject(node.inventoryLevels) && isObject(node.inventoryLevels.pageInfo)
+            ? node.inventoryLevels.pageInfo
+            : {};
+        let itemHasNextPage = initialLevelPageInfo.hasNextPage === true;
+        let levelCursor =
+          typeof initialLevelPageInfo.endCursor === 'string' && initialLevelPageInfo.endCursor.trim()
+            ? initialLevelPageInfo.endCursor.trim()
+            : undefined;
+        let pagesFetched = 1;
+        let itemLocationsComplete = true;
+
+        while (itemHasNextPage) {
+          if (pagesFetched >= MAX_INVENTORY_LEVEL_PAGES || !levelCursor) {
+            itemLocationsComplete = false;
+            break;
+          }
+          const pageData = await runGraphql(
+            `query GetInventoryItemLevels($id: ID!, $after: String) {
+              inventoryItem(id: $id) {
+                id
+                inventoryLevels(first: ${INVENTORY_LEVELS_PAGE_SIZE}, after: $after) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    id
+                    location { id name }
+                    quantities(names: ["available"]) { name quantity }
+                  }
+                }
+              }
+            }`,
+            { id: itemGid, after: levelCursor },
+            ctx,
+            'shopify_get_inventory_data_levels',
+          );
+          pagesFetched += 1;
+          const nextItem = isObject(pageData.inventoryItem) ? pageData.inventoryItem : undefined;
+          if (!nextItem || !isObject(nextItem.inventoryLevels)) {
+            itemLocationsComplete = false;
+            break;
+          }
+          inventoryLevels.push(...mapInventoryLevels(nextItem.inventoryLevels));
+          const nextPageInfo = isObject(nextItem.inventoryLevels.pageInfo) ? nextItem.inventoryLevels.pageInfo : {};
+          itemHasNextPage = nextPageInfo.hasNextPage === true;
+          const nextCursor =
+            typeof nextPageInfo.endCursor === 'string' && nextPageInfo.endCursor.trim()
+              ? nextPageInfo.endCursor.trim()
+              : undefined;
+          if (itemHasNextPage && (!nextCursor || nextCursor === levelCursor)) {
+            itemLocationsComplete = false;
+            break;
+          }
+          levelCursor = nextCursor;
+        }
+
+        if (!itemLocationsComplete) {
+          allLocationsComplete = false;
+        }
+
+        const totalAvailable = inventoryLevels.reduce((sum, entry) => sum + entry.available, 0);
+        inventoryItems.push({
+          inventory_item_id: stripGid(itemGid),
+          sku: typeof node.sku === 'string' && node.sku.trim() ? node.sku.trim() : null,
+          tracked: node.tracked === true,
+          total_available: totalAvailable,
+          inventory_levels: inventoryLevels,
         });
+      }
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
       const hasNextPage = pageInfo.hasNextPage === true;
       const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim()
@@ -1659,6 +1727,8 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
         count: inventoryItems.length,
         has_next_page: hasNextPage,
         end_cursor: endCursor,
+        locations_complete: allLocationsComplete,
+        truncated: !allLocationsComplete,
       };
     },
 

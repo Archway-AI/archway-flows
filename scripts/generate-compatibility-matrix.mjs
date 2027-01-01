@@ -176,7 +176,7 @@ export async function generateCompatibilityMatrix() {
     '',
     '## 10-Merchant-Workflow E2E Coverage (Controlled HTTP/GraphQL Mocks)',
     '',
-    'Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.',
+    'Every workflow below runs in strict `live` mode (`COMMERCE_MCP_MODE=live`, zero demo fallback) against controlled loopback HTTP/GraphQL mock upstream servers in [`packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts`](../packages/commerce-mcp/test/ten-merchant-workflows-e2e.test.ts), including workflow-driven execution of all 10 real [`examples/standalone/*.flow.json`](../examples/standalone/README.md) definitions (unpinned, evaluated with real `@archwayai/flows-config` kernel expressions/filters and verified against live `tools/list` digests). The test suite asserts at runtime that the tools actually invoked in each workflow match `WORKFLOW_TESTED_WORKFLOWS` and `WORKFLOW_TESTED_TOOLS` exactly.',
     '',
     '| # | Merchant Workflow | Providers | Workflow-Tested Tools | Scenarios Verified |',
     '| ---: | --- | --- | --- | --- |',
@@ -190,6 +190,19 @@ export async function generateCompatibilityMatrix() {
       `| ${wf.number} | ${escapeCell(wf.title)} | ${escapeCell(providerNames.join(', '))} | ${toolList} | Positive, Negative, Duplicate/Idempotency, Unavailable (503 & Unconfigured), Safe Recovery |`,
     );
   }
+
+  lines.push(
+    '',
+    '## Idempotency & Retry Guarantees',
+    '',
+    'Operation-level deduplication and retry semantics span three distinct layers across `@archwayai/flows-commerce-mcp` and `crates/flows-worker`:',
+    '',
+    '| Layer | Guarantee | Operations | Operational Notes |',
+    '| --- | --- | --- | --- |',
+    '| **Provider-native idempotency** | Upstream API enforces set semantics, unique event/external IDs, or forwarded `Idempotency-Key` headers. | Shopify tags (`shopify_add_*_tag*`, `shopify_remove_*_tags`), notes (`shopify_update_order_note`), metafields (`shopify_set_metafield`), archive/publish/hide/release-hold; Stripe `stripe_create_refund` (`Idempotency-Key`); Resend `resend_send_email` (`Idempotency-Key`); Klaviyo `klaviyo_track_event` (`unique_id`), `klaviyo_add_profile_to_list`; HubSpot `hubspot_upsert_deal` (`archway_external_id`), `hubspot_associate_records` (`PUT`); Zendesk tag `PUT` tools; Recharge `recharge_skip_charge`; OpenAPI `non_idempotent` actions (`Idempotency-Key`). | Survives sidecar restarts and multi-replica deployments. |',
+    '| **In-process coalescing + bounded TTL cache** | Concurrent identical `Idempotency-Key` requests coalesce via `inFlightByKey` into **one** upstream HTTP call; completed responses cache for 1 hour (up to 2,000 entries per handler instance), and failed in-flight entries evict in `finally` so retries proceed cleanly. | `slack_post_message` (in-flight coalescing + 1h TTL cache keyed by `orgId + profileSlug + idempotencyKey`); `hubspot_log_note` (1h TTL cache keyed by `orgId + profileSlug + external_id`). | Process-local memory only; does not persist across sidecar restarts or multiple unsharded replicas. |',
+    '| **Temporal single-attempt policy (`max_attempts = 1`)** | `crates/flows-worker` enforces `RetryPolicy::maximum_attempts(1)` on every `non_idempotent` step, warrant-governed `connect_tool`, and `agent` with `allowGovernedWrites: true`. Read-only (`sideEffects: "none"`) and naturally idempotent (`sideEffects: "idempotent"`) actions default to 3 attempts with exponential backoff. | All `non_idempotent` actions (`shopify_capture_payment`, `shopify_hold_fulfillment_order`, `shopify_cancel_order`, `shopify_create_draft_order`, `shopify_send_order_invoice`, `shopify_add_order_line_item`, `shopify_graphql_request`, `gorgias_create_ticket`, `gorgias_add_internal_note`, `zendesk_create_ticket`, `google_sheets_append_row`, `loop_returns_approve_return`, `slack_post_message`, `stripe_create_refund`, `resend_send_email`). | Prevents automatic duplicate charges, holds, tickets, or rows on ambiguous network errors; operators recover explicitly via approval/replay. |',
+  );
 
   lines.push(
     '',

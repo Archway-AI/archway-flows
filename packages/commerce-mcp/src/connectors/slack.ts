@@ -8,6 +8,7 @@ const DEDUPE_TTL_MS = 3_600_000;
 
 export function createSlackHandlers(cfg: SlackProviderConfig): Record<string, ToolHandler> {
   const dedupeCache = new Map<string, { readonly expiresAt: number; readonly result: Record<string, unknown> }>();
+  const inFlightByKey = new Map<string, Promise<Record<string, unknown>>>();
 
   const pruneDedupe = (now: number): void => {
     for (const [key, entry] of dedupeCache) {
@@ -25,54 +26,75 @@ export function createSlackHandlers(cfg: SlackProviderConfig): Record<string, To
       const dedupeKey = ctx.idempotencyKey
         ? `${ctx.orgId}\0${ctx.profileSlug}\0${ctx.idempotencyKey}`
         : undefined;
-      const now = Date.now();
       if (dedupeKey) {
+        const now = Date.now();
         const cached = dedupeCache.get(dedupeKey);
         if (cached && cached.expiresAt > now) {
           return structuredClone(cached.result);
         }
+        const inFlight = inFlightByKey.get(dedupeKey);
+        if (inFlight) {
+          return structuredClone(await inFlight);
+        }
       }
 
-      const payload: Record<string, unknown> = {
-        channel: String(args.channel),
-        text: String(args.text),
-      };
-      if (typeof args.thread_ts === 'string' && args.thread_ts) {
-        payload.thread_ts = args.thread_ts;
-      }
+      const executePost = async (): Promise<Record<string, unknown>> => {
+        const payload: Record<string, unknown> = {
+          channel: String(args.channel),
+          text: String(args.text),
+        };
+        if (typeof args.thread_ts === 'string' && args.thread_ts) {
+          payload.thread_ts = args.thread_ts;
+        }
 
-      const response = await boundedHttpFetch(
-        'slack',
-        `${cfg.baseUrl}/chat.postMessage`,
-        {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${cfg.botToken}`,
-            'content-type': 'application/json; charset=utf-8',
-            accept: 'application/json',
+        const response = await boundedHttpFetch(
+          'slack',
+          `${cfg.baseUrl}/chat.postMessage`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${cfg.botToken}`,
+              'content-type': 'application/json; charset=utf-8',
+              accept: 'application/json',
+            },
+            body: JSON.stringify(payload),
           },
-          body: JSON.stringify(payload),
-        },
-        ctx,
-      );
-      assertUpstreamOk('slack', response, 'slack_post_message');
-      if (!isObject(response.json) || response.json.ok !== true) {
-        const errCode = isObject(response.json) && typeof response.json.error === 'string' ? response.json.error : 'slack_api_error';
-        throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', `slack chat.postMessage rejected: ${errCode}`, {
-          provider: 'slack',
-          status: response.status,
-        });
-      }
-      const result: Record<string, unknown> = {
-        channel: String(response.json.channel ?? args.channel),
-        ts: String(response.json.ts ?? ''),
-        ok: true,
+          ctx,
+        );
+        assertUpstreamOk('slack', response, 'slack_post_message');
+        if (!isObject(response.json) || response.json.ok !== true) {
+          const errCode = isObject(response.json) && typeof response.json.error === 'string' ? response.json.error : 'slack_api_error';
+          throw new CommerceMcpError('UPSTREAM_HTTP_ERROR', `slack chat.postMessage rejected: ${errCode}`, {
+            provider: 'slack',
+            status: response.status,
+          });
+        }
+        const result: Record<string, unknown> = {
+          channel: String(response.json.channel ?? args.channel),
+          ts: String(response.json.ts ?? ''),
+          ok: true,
+        };
+        if (dedupeKey) {
+          const completedAt = Date.now();
+          pruneDedupe(completedAt);
+          dedupeCache.set(dedupeKey, { expiresAt: completedAt + DEDUPE_TTL_MS, result: structuredClone(result) });
+        }
+        return result;
       };
-      if (dedupeKey) {
-        pruneDedupe(now);
-        dedupeCache.set(dedupeKey, { expiresAt: now + DEDUPE_TTL_MS, result: structuredClone(result) });
+
+      if (!dedupeKey) {
+        return executePost();
       }
-      return result;
+
+      const promise = executePost();
+      inFlightByKey.set(dedupeKey, promise);
+      try {
+        return structuredClone(await promise);
+      } finally {
+        if (inFlightByKey.get(dedupeKey) === promise) {
+          inFlightByKey.delete(dedupeKey);
+        }
+      }
     },
 
     async slack_list_channel_messages(args, ctx) {

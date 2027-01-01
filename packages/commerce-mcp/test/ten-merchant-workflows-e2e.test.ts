@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import test from 'node:test';
+import {
+  evaluateKernelExpr,
+  evaluateKernelFilter,
+  validateFlowDefinition,
+} from '@archwayai/flows-config';
 import {
   exportTop25ConnectTools,
   matchesJsonSchema,
@@ -16,7 +22,9 @@ import {
 
 export { WORKFLOW_TESTED_TOOLS, WORKFLOW_TESTED_WORKFLOWS };
 
+const STANDALONE_DIR = new URL('../../../examples/standalone/', import.meta.url);
 const observedWorkflowTools = new Map<number, Set<string>>();
+const executedStandaloneFlows = new Set<string>();
 let activeWorkflowNumber: number | null = null;
 
 function beginWorkflowTracking(workflowNumber: number): void {
@@ -157,6 +165,224 @@ async function callMcpTool(
   return { status: response.status, modeHeader, isError: false, meta: payload.result._meta, output };
 }
 
+interface FlowNodeSpec {
+  readonly id: string;
+  readonly type: string;
+  readonly tool?: string;
+  readonly schemaHash?: string;
+  readonly sideEffects?: string;
+  readonly idempotencyKey?: unknown;
+  readonly args?: unknown;
+  readonly output?: Record<string, unknown>;
+  readonly condition?: unknown;
+  readonly cases?: ReadonlyArray<{ readonly port: string; readonly condition: unknown }>;
+  readonly durationSec?: number;
+  readonly message?: string;
+  readonly items?: unknown;
+  readonly body?: {
+    readonly entry: string;
+    readonly nodes: readonly FlowNodeSpec[];
+    readonly edges: readonly { readonly from: string; readonly port: string; readonly to: string }[];
+  };
+  readonly governedTool?: string;
+  readonly governedSchemaHash?: string;
+}
+
+interface FlowDefinitionSpec {
+  readonly slug: string;
+  readonly trigger: { readonly id: string; readonly type: string };
+  readonly nodes: readonly FlowNodeSpec[];
+  readonly edges: readonly { readonly from: string; readonly port: string; readonly to: string }[];
+  pinData?: unknown;
+}
+
+function resolveExprValue(value: unknown, ctx: Record<string, unknown>): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => resolveExprValue(item, ctx));
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 1 && keys[0] === '$expr' && typeof record.$expr === 'string') {
+    return evaluateKernelExpr(record.$expr, ctx);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    out[k] = resolveExprValue(v, ctx);
+  }
+  return out;
+}
+
+async function listLiveMcpDigests(baseUrl: string): Promise<Map<string, string>> {
+  const response = await fetch(`${baseUrl}/api/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${BEARER_TOKEN}`,
+      'content-type': 'application/json',
+      'x-archway-org-id': 'org_merchant_e2e',
+      'x-archway-connect-profile': 'store-primary',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 'list-tools-e2e', method: 'tools/list' }),
+  });
+  assert.equal(response.status, 200);
+  const payload = (await response.json()) as {
+    result: { tools: Array<{ name: string; _meta?: { digest?: string } }> };
+  };
+  return new Map(
+    payload.result.tools
+      .filter(t => typeof t._meta?.digest === 'string')
+      .map(t => [t.name, t._meta!.digest!]),
+  );
+}
+
+interface FlowExecutionResult {
+  readonly ok: boolean;
+  readonly executedNodes: string[];
+  readonly waitedSec: number[];
+  readonly stoppedMessage?: string;
+  readonly toolError?: NonNullable<McpCallOutcome['error']>;
+}
+
+async function executeStandaloneFlowAgainstMcp(
+  filename: string,
+  baseUrl: string,
+  triggerPayload: Record<string, unknown>,
+  options: { readonly approvalDecision?: 'approved' | 'rejected' | 'expired' } = {},
+): Promise<FlowExecutionResult> {
+  const raw = readFileSync(new URL(filename, STANDALONE_DIR), 'utf8');
+  const definition = JSON.parse(raw) as FlowDefinitionSpec;
+  const validation = validateFlowDefinition(definition, { strict: true });
+  assert.equal(validation.ok, true, `${filename}: ${JSON.stringify(validation.findings)}`);
+
+  // Strip pinData so execution is 100% driven by live triggerPayload + live HTTP commerce-mcp responses
+  delete definition.pinData;
+  const liveDigests = await listLiveMcpDigests(baseUrl);
+  executedStandaloneFlows.add(filename);
+
+  const steps: Record<string, { output: unknown }> = {};
+  const executedNodes: string[] = [];
+  const waitedSec: number[] = [];
+
+  const runGraph = async (
+    entryId: string,
+    nodes: readonly FlowNodeSpec[],
+    edges: readonly { readonly from: string; readonly port: string; readonly to: string }[],
+    loopCtx?: { readonly item: unknown; readonly index: number },
+  ): Promise<{ readonly ok: boolean; readonly stoppedMessage?: string; readonly toolError?: NonNullable<McpCallOutcome['error']> }> => {
+    const nodeMap = new Map(nodes.map(n => [n.id, n]));
+    const nextTargets = (fromId: string, port: string): string[] =>
+      edges.filter(e => e.from === fromId && e.port === port).map(e => e.to);
+
+    const queue: string[] = nodeMap.has(entryId) ? [entryId] : nextTargets(entryId, 'out');
+
+    while (queue.length > 0) {
+      const nodeId = queue.shift()!;
+      const node = nodeMap.get(nodeId);
+      assert.ok(node, `${filename}: missing node ${nodeId}`);
+      executedNodes.push(node.id);
+
+      const ctx: Record<string, unknown> = {
+        trigger: triggerPayload,
+        steps,
+        vars: {},
+        ...(loopCtx ? { loop: loopCtx } : {}),
+      };
+
+      let outPort = 'out';
+      if (node.type === 'transform') {
+        steps[node.id] = { output: resolveExprValue(node.output ?? {}, ctx) };
+      } else if (node.type === 'branch') {
+        const matched = evaluateKernelFilter(node.condition, ctx);
+        steps[node.id] = { output: { result: matched } };
+        outPort = matched ? 'true' : 'false';
+      } else if (node.type === 'switch') {
+        outPort = 'default';
+        for (const entry of node.cases ?? []) {
+          if (evaluateKernelFilter(entry.condition, ctx)) {
+            outPort = entry.port;
+            break;
+          }
+        }
+        steps[node.id] = { output: { port: outPort } };
+      } else if (node.type === 'wait') {
+        waitedSec.push(Number(node.durationSec ?? 0));
+        steps[node.id] = { output: { waitedSec: Number(node.durationSec ?? 0) } };
+      } else if (node.type === 'noop') {
+        steps[node.id] = { output: { ok: true } };
+      } else if (node.type === 'stop_and_error') {
+        return { ok: false, stoppedMessage: node.message ?? 'STOP_AND_ERROR' };
+      } else if (node.type === 'approval') {
+        if (node.governedTool) {
+          assert.equal(
+            liveDigests.get(node.governedTool),
+            node.governedSchemaHash,
+            `${filename}:${node.id} governedSchemaHash must match live commerce-mcp digest`,
+          );
+        }
+        const decision = options.approvalDecision ?? 'approved';
+        const suffix = loopCtx ? `_${loopCtx.index}` : '';
+        steps[node.id] = {
+          output: {
+            decision,
+            ...(decision === 'approved'
+              ? { warrant: { actionId: `act_${definition.slug}_${node.id}${suffix}`, warrantId: `war_${node.id}${suffix}` } }
+              : {}),
+          },
+        };
+        outPort = decision;
+      } else if (node.type === 'for_each') {
+        const items = resolveExprValue(node.items, ctx);
+        assert.ok(Array.isArray(items), `${filename}:${node.id} items must resolve to array`);
+        assert.ok(node.body, `${filename}:${node.id} missing for_each body`);
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const iterOutcome = await runGraph(node.body.entry, node.body.nodes, node.body.edges, {
+            item: items[idx],
+            index: idx,
+          });
+          if (!iterOutcome.ok) return iterOutcome;
+        }
+        steps[node.id] = { output: { count: items.length } };
+      } else if (node.type === 'query' || node.type === 'refresh_entity' || node.type === 'connect_tool') {
+        assert.ok(node.tool, `${filename}:${node.id} missing tool`);
+        assert.equal(
+          liveDigests.get(node.tool),
+          node.schemaHash,
+          `${filename}:${node.id} schemaHash must match live commerce-mcp digest`,
+        );
+        const resolvedArgs = resolveExprValue(node.args ?? {}, ctx) as Record<string, unknown>;
+        const resolvedIdem = node.idempotencyKey !== undefined
+          ? String(resolveExprValue(node.idempotencyKey, ctx))
+          : undefined;
+        const callRes = await callMcpTool(
+          baseUrl,
+          node.tool,
+          resolvedArgs,
+          resolvedIdem ? { idempotencyKey: resolvedIdem } : {},
+        );
+        if (callRes.isError) {
+          return { ok: false, toolError: callRes.error! };
+        }
+        steps[node.id] = { output: callRes.output };
+      } else {
+        throw new Error(`${filename}: unsupported node type ${node.type}`);
+      }
+
+      for (const target of nextTargets(node.id, outPort)) {
+        queue.push(target);
+      }
+    }
+
+    return { ok: true };
+  };
+
+  const outcome = await runGraph(definition.trigger.id, definition.nodes, definition.edges);
+  return {
+    ok: outcome.ok,
+    executedNodes,
+    waitedSec,
+    ...(outcome.stoppedMessage ? { stoppedMessage: outcome.stoppedMessage } : {}),
+    ...(outcome.toolError ? { toolError: outcome.toolError } : {}),
+  };
+}
+
 interface ShopifyOrderRecord {
   id: string;
   name: string;
@@ -213,6 +439,7 @@ interface LiveMerchantHarness {
   readonly recharge: MockServerHandle;
   readonly stripe: MockServerHandle;
   readonly loopReturns: MockServerHandle;
+  readonly resend: MockServerHandle;
   readonly outage: {
     shopify: boolean;
     slack: boolean;
@@ -222,12 +449,15 @@ interface LiveMerchantHarness {
     recharge: boolean;
     stripe: boolean;
     loop_returns: boolean;
+    resend: boolean;
   };
   readonly state: {
     orders: Map<string, ShopifyOrderRecord>;
     customers: Map<string, ShopifyCustomerRecord>;
     products: Map<string, ShopifyProductRecord>;
     inventory: Map<string, ShopifyInventoryRecord>;
+    metafields: Map<string, { ownerId: string; namespace: string; key: string; type: string; value: string }>;
+    capturedPayments: Map<string, { orderId: string; transactionId: string; amount: string; currency: string }>;
     slackMessages: Array<{ channel: string; text: string; ts: string }>;
     klaviyoEvents: Map<string, { metric: string; profile: string }>;
     klaviyoLists: Map<string, Set<string>>;
@@ -238,7 +468,9 @@ interface LiveMerchantHarness {
     stripeDisputes: Array<{ id: string; charge: string; amount: number; reason: string; status: string; paymentIntentId: string; orderId: string }>;
     stripeRefundsByIdemKey: Map<string, { id: string; paymentIntent: string; amount: number; status: string }>;
     stripeRefundCount: number;
-    loopReturns: Map<string, { id: string; orderId: string; refundCents: number; state: string; notes: string[] }>;
+    loopReturns: Map<string, { id: string; orderId: string | null; refundCents: number; state: string; notes: string[] }>;
+    resendEmails: Array<{ id: string; to: string[]; from: string; subject: string; text: string; idempotencyKey?: string }>;
+    resendEmailsByIdemKey: Map<string, { id: string; to: string[]; from: string; subject: string; text: string }>;
   };
   readonly close: () => Promise<void>;
 }
@@ -253,6 +485,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     recharge: false,
     stripe: false,
     loop_returns: false,
+    resend: false,
   };
 
   const state: LiveMerchantHarness['state'] = {
@@ -377,6 +610,21 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         closedAt: null,
         createdAt: '2026-01-01T13:00:00Z',
       }],
+      ['5099', {
+        id: 'gid://shopify/Order/5099',
+        name: '#5099',
+        email: 'risk@merchant.test',
+        amount: '920.00',
+        currencyCode: 'USD',
+        displayFulfillmentStatus: 'UNFULFILLED',
+        displayFinancialStatus: 'AUTHORIZED',
+        tags: ['high-risk'],
+        note: null,
+        customerId: 'gid://shopify/Customer/8001',
+        fulfillmentOrders: [{ id: 'gid://shopify/FulfillmentOrder/95099', status: 'OPEN' }],
+        closedAt: null,
+        createdAt: '2026-01-01T14:00:00Z',
+      }],
     ]),
     customers: new Map([
       ['8001', {
@@ -441,6 +689,8 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         ],
       }],
     ]),
+    metafields: new Map(),
+    capturedPayments: new Map(),
     slackMessages: [],
     klaviyoEvents: new Map(),
     klaviyoLists: new Map(),
@@ -463,7 +713,10 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     loopReturns: new Map([
       ['lr_1001', { id: 'lr_1001', orderId: '10001', refundCents: 14900, state: 'flagged', notes: [] }],
       ['lr_1002', { id: 'lr_1002', orderId: '5002', refundCents: 4500, state: 'closed', notes: [] }],
+      ['lr_no_order', { id: 'lr_no_order', orderId: null, refundCents: 0, state: 'open', notes: [] }],
     ]),
+    resendEmails: [],
+    resendEmailsByIdemKey: new Map(),
   };
 
   const shopify = await startUpstreamServer(req => {
@@ -654,7 +907,12 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     if (query.includes('query GetInventoryData')) {
       const qStr = String(variables.query ?? '');
       const skuMatch = /sku:([A-Za-z0-9_-]+)/.exec(qStr);
-      const matching = [...state.inventory.values()].filter(item => !skuMatch || item.sku === skuMatch[1]);
+      const idMatch = /id:([A-Za-z0-9_-]+)/.exec(qStr);
+      const matching = [...state.inventory.values()].filter(item => {
+        if (skuMatch) return item.sku === skuMatch[1];
+        if (idMatch) return strip(item.id) === idMatch[1];
+        return true;
+      });
       return {
         body: {
           data: {
@@ -672,10 +930,96 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
                         quantities: [{ name: 'available', quantity: lvl.available }],
                       },
                     })),
+                    pageInfo: { hasNextPage: false, endCursor: null },
                   },
                 },
               })),
               pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('mutation MetafieldsSet')) {
+      const inputs = (variables.metafields as Array<{ ownerId: string; namespace: string; key: string; type: string; value: string }>) ?? [];
+      const created = inputs.map((mf, idx) => {
+        const mfKey = `${mf.ownerId}:${mf.namespace}.${mf.key}`;
+        state.metafields.set(mfKey, mf);
+        return { id: `gid://shopify/Metafield/${8000 + idx}`, namespace: mf.namespace, key: mf.key };
+      });
+      return {
+        body: {
+          data: {
+            metafieldsSet: {
+              metafields: created,
+              userErrors: [],
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('query GetOrderTransactions')) {
+      const order = state.orders.get(strip(String(variables.id)));
+      if (!order) return { body: { data: { order: null } } };
+      return {
+        body: {
+          data: {
+            order: {
+              id: order.id,
+              currencyCode: order.currencyCode,
+              presentmentCurrencyCode: order.currencyCode,
+              transactions: [
+                {
+                  id: `gid://shopify/OrderTransaction/auth_${strip(order.id)}`,
+                  kind: 'AUTHORIZATION',
+                  status: 'SUCCESS',
+                  amountSet: {
+                    presentmentMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                    shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                  },
+                  totalUnsettledSet: {
+                    presentmentMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                    shopMoney: { amount: order.amount, currencyCode: order.currencyCode },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }
+
+    if (query.includes('mutation OrderCapture')) {
+      const input = variables.input as { id: string; amount: string; currency?: string };
+      const orderId = strip(input.id);
+      const order = state.orders.get(orderId);
+      if (!order) {
+        return { body: { data: { orderCapture: { transaction: null, userErrors: [{ message: 'Order not found' }] } } } };
+      }
+      const txId = `cap_${orderId}`;
+      order.displayFinancialStatus = 'PAID';
+      state.capturedPayments.set(orderId, {
+        orderId,
+        transactionId: txId,
+        amount: input.amount,
+        currency: input.currency ?? order.currencyCode,
+      });
+      return {
+        body: {
+          data: {
+            orderCapture: {
+              transaction: {
+                id: `gid://shopify/OrderTransaction/${txId}`,
+                status: 'SUCCESS',
+                errorCode: null,
+                amountSet: {
+                  presentmentMoney: { amount: input.amount, currencyCode: input.currency ?? order.currencyCode },
+                  shopMoney: { amount: input.amount, currencyCode: input.currency ?? order.currencyCode },
+                },
+              },
+              userErrors: [],
             },
           },
         },
@@ -922,7 +1266,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         body: {
           return: {
             id: ret.id,
-            order_id: ret.orderId,
+            ...(ret.orderId !== null ? { order_id: ret.orderId } : {}),
             refund_cents: ret.refundCents,
             state: ret.state,
           },
@@ -939,6 +1283,24 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
       return { body: { id: ret.id, approved: true } };
     }
     return { status: 404, body: { error: 'Not found' } };
+  });
+
+  const resend = await startUpstreamServer(req => {
+    assert.equal(req.headers.authorization, 'Bearer re_live_e2e_key');
+    if (outage.resend) return { status: 503, body: { message: 'Resend unavailable' } };
+    if (req.method === 'POST' && req.url === '/emails') {
+      const idemKey = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
+      if (idemKey && state.resendEmailsByIdemKey.has(idemKey)) {
+        return { body: { id: state.resendEmailsByIdemKey.get(idemKey)!.id } };
+      }
+      const parsed = JSON.parse(req.body) as { to: string[]; from: string; subject: string; text: string };
+      const id = `email_live_${state.resendEmails.length + 1}`;
+      const record = { id, to: parsed.to, from: parsed.from, subject: parsed.subject, text: parsed.text };
+      state.resendEmails.push({ ...record, ...(idemKey ? { idempotencyKey: idemKey } : {}) });
+      if (idemKey) state.resendEmailsByIdemKey.set(idemKey, record);
+      return { body: { id } };
+    }
+    return { status: 404, body: { message: 'Not found' } };
   });
 
   const liveCfg = loadCommerceMcpConfigFromEnv({
@@ -968,6 +1330,8 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     STRIPE_API_BASE_URL: stripe.url,
     LOOP_RETURNS_API_KEY: 'loop_live_e2e_key',
     LOOP_RETURNS_API_BASE_URL: `${loopReturns.url}/api/v1`,
+    RESEND_API_KEY: 're_live_e2e_key',
+    RESEND_API_BASE_URL: resend.url,
   });
   assert.equal(liveCfg.mode, 'live');
   assert.equal(liveCfg.demoMode, false);
@@ -994,6 +1358,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
     recharge,
     stripe,
     loopReturns,
+    resend,
     outage,
     state,
     async close() {
@@ -1008,6 +1373,7 @@ async function createLiveMerchantHarness(): Promise<LiveMerchantHarness> {
         recharge.close(),
         stripe.close(),
         loopReturns.close(),
+        resend.close(),
       ]);
     },
   };
@@ -1067,6 +1433,22 @@ test('Workflow 1: Tag paid orders by spend tier (Shopify) — positive, negative
   h.outage.shopify = false;
   const recovered = await runSpendTierWorkflow(h.mcp.url, '5001');
   assert.deepEqual(recovered, { ok: true, tagged: true, tag: 'spend-platinum' });
+  assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-webhook-vip-order-tag.flow.json against live HTTP commerce-mcp
+  h.state.orders.get('5001')!.tags = [];
+  const flowRun = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-vip-order-tag.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf1_5001',
+      verified: true,
+      payload: { id: 5001, admin_graphql_api_id: 'gid://shopify/Order/5001', name: '#5001' },
+    },
+  );
+  assert.equal(flowRun.ok, true, JSON.stringify(flowRun));
   assert.deepEqual(h.state.orders.get('5001')!.tags, ['spend-platinum']);
   assertWorkflowCoverage(1);
 });
@@ -1154,6 +1536,24 @@ test('Workflow 2: Alert on orders unfulfilled after 48 hours (Shopify + Slack) �
   assert.equal(recovered.alerted, true);
   assert.equal(h.state.slackMessages.length, 2);
   assert.match(h.state.slackMessages[1]!.text, /#5003 \(5003\)/);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json (wait -> refresh_entity -> Slack + MetafieldsSet)
+  const slaFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-48h-unfulfilled-alert.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf2_7001',
+      verified: true,
+      payload: { id: 7001, admin_graphql_api_id: 'gid://shopify/Order/7001', name: '#7001' },
+    },
+  );
+  assert.equal(slaFlow.ok, true, JSON.stringify(slaFlow));
+  assert.deepEqual(slaFlow.waitedSec, [172800]);
+  assert.equal(h.state.slackMessages.length, 3);
+  assert.match(h.state.slackMessages[2]!.text, /#7001/);
+  assert.equal(h.state.metafields.get('gid://shopify/Order/7001:archway_ops.sla_48h_alerted')?.value, 'alerted');
   assertWorkflowCoverage(2);
 });
 
@@ -1246,6 +1646,57 @@ test('Workflow 3: Hold suspicious high-value orders for review (Shopify + approv
   const recovered = await runHighValueHoldWorkflow(h.mcp.url, '5001', { approved: true, actionId: 'act_hold_5001' });
   assert.deepEqual(recovered, { ok: true, held: true, fulfillmentOrderId: '95001' });
   assert.equal(h.state.orders.get('5001')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+
+  // Workflow-driven E2E (a): execute real examples/standalone/shopify-webhook-high-value-hold-slack.flow.json
+  h.state.orders.get('5003')!.fulfillmentOrders[0]!.status = 'OPEN';
+  const holdFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-value-hold-slack.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_hold_5003',
+      verified: true,
+      payload: { id: 5003, admin_graphql_api_id: 'gid://shopify/Order/5003', name: '#5003' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(holdFlow.ok, true, JSON.stringify(holdFlow));
+  assert.equal(h.state.orders.get('5003')!.fulfillmentOrders[0]!.status, 'ON_HOLD');
+
+  // Workflow-driven E2E (b): execute real examples/standalone/shopify-webhook-high-risk-approval-capture.flow.json
+  // First rejected -> tags capture-review-declined with zero capture; then approved -> captures payment + tags payment-captured-approved
+  const capRejected = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-risk-approval-capture.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_cap_rej',
+      verified: true,
+      payload: { id: 5099, admin_graphql_api_id: 'gid://shopify/Order/5099', risk_level: 'high' },
+    },
+    { approvalDecision: 'rejected' },
+  );
+  assert.equal(capRejected.ok, true, JSON.stringify(capRejected));
+  assert.equal(h.state.capturedPayments.has('5099'), false);
+  assert.ok(h.state.orders.get('5099')!.tags.includes('capture-review-declined'));
+
+  const capApproved = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-high-risk-approval-capture.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/create',
+      deliveryId: 'del_e2e_wf3_cap_ok',
+      verified: true,
+      payload: { id: 5099, admin_graphql_api_id: 'gid://shopify/Order/5099', risk_level: 'high' },
+    },
+    { approvalDecision: 'approved' },
+  );
+  assert.equal(capApproved.ok, true, JSON.stringify(capApproved));
+  assert.equal(h.state.capturedPayments.get('5099')?.amount, '920.00');
+  assert.ok(h.state.orders.get('5099')!.tags.includes('payment-captured-approved'));
   assertWorkflowCoverage(3);
 });
 
@@ -1338,6 +1789,49 @@ test('Workflow 4: Upgrade repeat customers to VIP (Shopify + Klaviyo) — positi
   const recovered = await runVipUpgradeWorkflow(h.mcp.url, '8001', '5003');
   assert.deepEqual(recovered, { ok: true, upgraded: true, profileId: 'klav_prof_8001' });
   assert.equal(h.state.klaviyoEvents.has('vip-upgrade:8001:5003'), true);
+
+  // Workflow-driven E2E (a): execute real examples/standalone/shopify-webhook-customer-vip-klaviyo.flow.json
+  const vipKlaviyoFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-customer-vip-klaviyo.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf4_vip_5001',
+      verified: true,
+      payload: {
+        id: 5001,
+        admin_graphql_api_id: 'gid://shopify/Order/5001',
+        email: 'vip-repeat@merchant.test',
+        customer: { id: 8001, admin_graphql_api_id: 'gid://shopify/Customer/8001', email: 'vip-repeat@merchant.test' },
+      },
+    },
+  );
+  assert.equal(vipKlaviyoFlow.ok, true, JSON.stringify(vipKlaviyoFlow));
+  assert.equal(h.state.klaviyoEvents.has('vip-order:gid://shopify/Order/5001'), true);
+  assert.equal(h.state.slackMessages.length, 1);
+
+  // Workflow-driven E2E (b): execute real examples/standalone/shopify-vip-order-thank-you-email.flow.json (Shopify + Resend)
+  const vipEmailFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-vip-order-thank-you-email.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_e2e_wf4_email_5001',
+      verified: true,
+      payload: {
+        id: 5001,
+        admin_graphql_api_id: 'gid://shopify/Order/5001',
+        customer: { id: 8001, admin_graphql_api_id: 'gid://shopify/Customer/8001' },
+      },
+    },
+  );
+  assert.equal(vipEmailFlow.ok, true, JSON.stringify(vipEmailFlow));
+  assert.ok(h.state.customers.get('8001')!.tags.includes('vip-thank-you-sent'));
+  assert.equal(h.state.resendEmails.length, 1);
+  assert.equal(h.state.resendEmails[0]!.to[0], 'vip-repeat@merchant.test');
+  assert.equal(h.state.resendEmails[0]!.idempotencyKey, 'vip-thank-you:5001');
   assertWorkflowCoverage(4);
 });
 
@@ -1437,6 +1931,29 @@ test('Workflow 5: Escalate cancelled orders (Shopify + Gorgias) — positive, ne
   assert.equal(recovered.ok, true);
   assert.equal(recovered.escalated, true);
   assert.equal(h.state.gorgiasTickets.length, 2);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-webhook-order-cancel-triage.flow.json
+  const cancelFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-order-cancel-triage.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'orders/cancelled',
+      deliveryId: 'del_e2e_wf5_cancel_7741',
+      verified: true,
+      payload: {
+        id: 7741,
+        admin_graphql_api_id: 'gid://shopify/Order/7741',
+        name: '#7741',
+        total_price: '189.00',
+        email: 'cancelled@merchant.test',
+        cancel_reason: 'inventory',
+      },
+    },
+  );
+  assert.equal(cancelFlow.ok, true, JSON.stringify(cancelFlow));
+  assert.equal(h.state.gorgiasTickets.length, 3);
+  assert.equal(h.state.slackMessages.length, 1);
   assertWorkflowCoverage(5);
 });
 
@@ -1518,6 +2035,27 @@ test('Workflow 6: Alert on low warehouse inventory (Shopify + Slack) — positiv
   const recovered = await runLowInventoryWorkflow(h.mcp.url, 'ESPRESSO-PRO');
   assert.deepEqual(recovered, { ok: true, alerted: true, hidden: false });
   assert.equal(h.state.slackMessages.length, 2);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-webhook-low-inventory-restock.flow.json
+  const lowInvFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-webhook-low-inventory-restock.flow.json',
+    h.mcp.url,
+    {
+      provider: 'shopify',
+      eventType: 'inventory_levels/update',
+      deliveryId: 'del_e2e_wf6_inv_6101',
+      verified: true,
+      payload: {
+        inventory_item_id: 6101,
+        location_id: 101,
+        available: 2,
+        admin_graphql_api_id: 'gid://shopify/InventoryLevel/6101',
+      },
+    },
+  );
+  assert.equal(lowInvFlow.ok, true, JSON.stringify(lowInvFlow));
+  assert.equal(h.state.slackMessages.length, 3);
+  assert.match(h.state.slackMessages[2]!.text, /ESPRESSO-PRO.*2 total unit/);
   assertWorkflowCoverage(6);
 });
 
@@ -1664,6 +2202,39 @@ test('Workflow 8: Recover failed subscription charges (Recharge + Klaviyo) — p
   assert.deepEqual(recovered, { ok: true, recovered: true, chargeId: 'rc_chg_803' });
   assert.equal(h.state.rechargeSkippedCharges.has('rc_chg_803'), true);
   assert.equal(h.state.klaviyoEvents.has('dunning:rc_chg_803'), true);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-recharge-failed-charge-recovery.flow.json (Recharge + Klaviyo + Resend)
+  const rcFlow = await executeStandaloneFlowAgainstMcp(
+    'shopify-recharge-failed-charge-recovery.flow.json',
+    h.mcp.url,
+    {
+      deliveryId: 'del_e2e_wf8_rc_804',
+      payload: {
+        subscription_id: 'rc_sub_801',
+        charge_id: 'rc_chg_804',
+        customer_email: 'vip-repeat@merchant.test',
+      },
+    },
+  );
+  assert.equal(rcFlow.ok, true, JSON.stringify(rcFlow));
+  assert.equal(h.state.klaviyoEvents.has('recharge-failed-charge:rc_chg_804'), true);
+  assert.equal(h.state.resendEmails.length, 1);
+  assert.equal(h.state.resendEmails[0]!.idempotencyKey, 'recharge-recovery-email:rc_chg_804');
+  // Duplicate delivery deduplicates Resend email via Idempotency-Key
+  const rcFlowDup = await executeStandaloneFlowAgainstMcp(
+    'shopify-recharge-failed-charge-recovery.flow.json',
+    h.mcp.url,
+    {
+      deliveryId: 'del_e2e_wf8_rc_804',
+      payload: {
+        subscription_id: 'rc_sub_801',
+        charge_id: 'rc_chg_804',
+        customer_email: 'vip-repeat@merchant.test',
+      },
+    },
+  );
+  assert.equal(rcFlowDup.ok, true);
+  assert.equal(h.state.resendEmails.length, 1);
   assertWorkflowCoverage(8);
 });
 
@@ -1854,11 +2425,46 @@ test('Workflow 10: Process approved returns (Loop Returns + Shopify) — positiv
   assert.equal(h.state.loopReturns.get('lr_1003')!.state, 'approved');
   assert.deepEqual(h.state.orders.get('5001')!.tags, ['return-approved']);
   assert.ok(h.state.orders.get('5001')!.closedAt);
+
+  // Workflow-driven E2E: execute real examples/standalone/shopify-loop-return-triage.flow.json
+  // Positive: lr_1001 has order_id 10001 -> tags Shopify order + opens Gorgias triage ticket
+  const loopTriagePos = await executeStandaloneFlowAgainstMcp(
+    'shopify-loop-return-triage.flow.json',
+    h.mcp.url,
+    {
+      deliveryId: 'del_e2e_wf10_lr_1001',
+      payload: { return_id: 'lr_1001', customer_email: 'returner@merchant.test' },
+    },
+  );
+  assert.equal(loopTriagePos.ok, true, JSON.stringify(loopTriagePos));
+  assert.ok(h.state.orders.get('10001')!.tags.includes('loop-return-triage'));
+  assert.equal(h.state.gorgiasTickets.length, 1);
+
+  // Safety guard (P0-7): lr_no_order returns order_id: null -> stops cleanly WITHOUT tagging Shopify or opening ticket
+  const tagsBeforeNull = h.shopify.requests.filter(r => r.operation === 'TagsAdd').length;
+  const loopTriageNull = await executeStandaloneFlowAgainstMcp(
+    'shopify-loop-return-triage.flow.json',
+    h.mcp.url,
+    {
+      deliveryId: 'del_e2e_wf10_lr_null',
+      payload: { return_id: 'lr_no_order', customer_email: 'returner@merchant.test' },
+    },
+  );
+  assert.equal(loopTriageNull.ok, false);
+  assert.match(loopTriageNull.stoppedMessage ?? '', /no linked Shopify order_id/);
+  assert.equal(h.shopify.requests.filter(r => r.operation === 'TagsAdd').length, tagsBeforeNull);
+  assert.equal(h.state.gorgiasTickets.length, 1);
   assertWorkflowCoverage(10);
 });
 
-test('WORKFLOW_TESTED_TOOLS matches exact union of tools exercised across Workflows 1-10', () => {
+test('WORKFLOW_TESTED_TOOLS matches exact union of tools exercised across Workflows 1-10 and all 10 standalone .flow.json files executed live', () => {
   assert.equal(observedWorkflowTools.size, 10);
   const allObserved = [...new Set([...observedWorkflowTools.values()].flatMap(set => [...set]))].sort();
   assert.deepEqual(allObserved, [...WORKFLOW_TESTED_TOOLS].sort());
+
+  const diskStandaloneFiles = readdirSync(STANDALONE_DIR)
+    .filter(name => name.endsWith('.flow.json'))
+    .sort();
+  assert.equal(diskStandaloneFiles.length, 10);
+  assert.deepEqual([...executedStandaloneFlows].sort(), diskStandaloneFiles);
 });

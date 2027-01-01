@@ -1,0 +1,263 @@
+{
+  "schema": "archway.flows.definition.v1",
+  "slug": "shopify-vip-order-thank-you-email",
+  "title": "Tag VIP Shopify customers and send a personal thank-you email via Resend",
+  "tenant": {
+    "connectProfileSlug": "store-primary",
+    "consentPolicy": {
+      "cancelOnWithdrawal": true
+    }
+  },
+  "trigger": {
+    "id": "on_shopify_order_paid",
+    "type": "webhook",
+    "provider": "shopify",
+    "eventTypes": [
+      "orders/paid"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "extract_order_customer",
+      "type": "transform",
+      "output": {
+        "order_id": {
+          "$expr": "coalesce(trigger.payload.admin_graphql_api_id, str(trigger.payload.id))"
+        },
+        "customer_id": {
+          "$expr": "coalesce(trigger.payload.customer.admin_graphql_api_id, str(trigger.payload.customer.id))"
+        }
+      }
+    },
+    {
+      "id": "has_required_ids",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "neq",
+            "path": "steps.extract_order_customer.output.order_id",
+            "value": ""
+          },
+          {
+            "op": "neq",
+            "path": "steps.extract_order_customer.output.customer_id",
+            "value": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "get_order",
+      "type": "query",
+      "tool": "shopify_get_order",
+      "schemaHash": "sha256:6825df40b1fe6d20b899cdca0a6d62872d836db74fb38b8e64f45dd53b2f99ea",
+      "sideEffects": "none",
+      "args": {
+        "order_id": {
+          "$expr": "steps.extract_order_customer.output.order_id"
+        }
+      }
+    },
+    {
+      "id": "get_customer",
+      "type": "query",
+      "tool": "shopify_get_customer",
+      "schemaHash": "sha256:2c2826f792af6e92d8037342bf5c8551bc5deb42bff014e1b8894c9c3b8002f3",
+      "sideEffects": "none",
+      "args": {
+        "customer_id": {
+          "$expr": "steps.extract_order_customer.output.customer_id"
+        }
+      }
+    },
+    {
+      "id": "is_vip_buyer",
+      "type": "branch",
+      "condition": {
+        "op": "and",
+        "children": [
+          {
+            "op": "exists",
+            "path": "steps.get_customer.output.email",
+            "value": true
+          },
+          {
+            "op": "neq",
+            "path": "steps.get_customer.output.email",
+            "value": ""
+          },
+          {
+            "op": "or",
+            "children": [
+              {
+                "op": "gte",
+                "path": "steps.get_order.output.total_cents",
+                "value": 25000
+              },
+              {
+                "op": "gte",
+                "path": "steps.get_customer.output.orders_count",
+                "value": 3
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "tag_vip_customer",
+      "type": "connect_tool",
+      "tool": "shopify_add_customer_tags",
+      "schemaHash": "sha256:f3a11ea7e034e39a8f223521d3b6ee0c54a70811912c231852361795b9f6f991",
+      "sideEffects": "idempotent",
+      "args": {
+        "customer_id": {
+          "$expr": "steps.get_customer.output.customer_id"
+        },
+        "tags": [
+          "vip",
+          "vip-thank-you-sent"
+        ]
+      }
+    },
+    {
+      "id": "send_vip_thank_you",
+      "type": "connect_tool",
+      "tool": "resend_send_email",
+      "schemaHash": "sha256:3d0ff550b3d6e551d03c6905e76740024f8195d7a23f39dcc642c02ccb0341b9",
+      "sideEffects": "non_idempotent",
+      "idempotencyKey": {
+        "$expr": "concat(\"vip-thank-you:\", steps.get_order.output.order_id)"
+      },
+      "args": {
+        "to": {
+          "$expr": "steps.get_customer.output.email"
+        },
+        "from": "concierge@store.example",
+        "subject": {
+          "$expr": "concat(\"Thank you for your VIP order \", steps.get_order.output.order_number)"
+        },
+        "text": {
+          "$expr": "concat(\"Hi \", coalesce(steps.get_customer.output.first_name, \"there\"), \", thank you for order \", steps.get_order.output.order_number, \" ($\", steps.get_order.output.total_price, \" \", steps.get_order.output.currency, \"). As one of our VIP customers (\", str(steps.get_customer.output.orders_count), \" orders, $\", steps.get_customer.output.total_spent, \" lifetime spend), your order is prioritized for fulfillment.\")"
+        }
+      }
+    },
+    {
+      "id": "skip_standard_buyer",
+      "type": "noop"
+    }
+  ],
+  "edges": [
+    {
+      "from": "on_shopify_order_paid",
+      "port": "out",
+      "to": "extract_order_customer"
+    },
+    {
+      "from": "extract_order_customer",
+      "port": "out",
+      "to": "has_required_ids"
+    },
+    {
+      "from": "has_required_ids",
+      "port": "true",
+      "to": "get_order"
+    },
+    {
+      "from": "has_required_ids",
+      "port": "false",
+      "to": "skip_standard_buyer"
+    },
+    {
+      "from": "get_order",
+      "port": "out",
+      "to": "get_customer"
+    },
+    {
+      "from": "get_customer",
+      "port": "out",
+      "to": "is_vip_buyer"
+    },
+    {
+      "from": "is_vip_buyer",
+      "port": "true",
+      "to": "tag_vip_customer"
+    },
+    {
+      "from": "is_vip_buyer",
+      "port": "false",
+      "to": "skip_standard_buyer"
+    },
+    {
+      "from": "tag_vip_customer",
+      "port": "out",
+      "to": "send_vip_thank_you"
+    }
+  ],
+  "pinData": {
+    "on_shopify_order_paid": {
+      "provider": "shopify",
+      "eventType": "orders/paid",
+      "deliveryId": "del_vip_thanks_5001",
+      "verified": true,
+      "receivedAt": "2026-01-01T15:00:00.000Z",
+      "payload": {
+        "id": 5678905001,
+        "admin_graphql_api_id": "gid://shopify/Order/5678905001",
+        "name": "#5001",
+        "total_price": "650.00",
+        "currency": "USD",
+        "email": "vip-repeat@merchant.test",
+        "customer": {
+          "id": 8001,
+          "admin_graphql_api_id": "gid://shopify/Customer/8001",
+          "email": "vip-repeat@merchant.test"
+        }
+      }
+    },
+    "get_order": {
+      "order_id": "5678905001",
+      "order_number": "#5001",
+      "name": "#5001",
+      "total_cents": 65000,
+      "total_price": "650.00",
+      "currency": "USD",
+      "fulfillment_status": "unfulfilled",
+      "display_fulfillment_status": "UNFULFILLED",
+      "financial_status": "paid",
+      "tags": [],
+      "note": null,
+      "email": "vip-repeat@merchant.test",
+      "customer_email": "vip-repeat@merchant.test",
+      "customer_id": "8001",
+      "fulfillment_orders": [
+        {
+          "id": "95001",
+          "status": "open"
+        }
+      ],
+      "holdable_fulfillment_orders": [
+        {
+          "id": "95001",
+          "status": "open"
+        }
+      ]
+    },
+    "get_customer": {
+      "customer_id": "8001",
+      "email": "vip-repeat@merchant.test",
+      "first_name": "Maya",
+      "last_name": "Chen",
+      "state": "enabled",
+      "tags": [
+        "repeat"
+      ],
+      "orders_count": 5,
+      "total_spent": "1850.00",
+      "currency": "USD",
+      "email_marketing_consent": "subscribed"
+    }
+  }
+}
