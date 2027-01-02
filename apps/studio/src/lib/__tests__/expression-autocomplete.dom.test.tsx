@@ -1,13 +1,13 @@
-import { simulateFlowDryRun, validateFlowDefinition, type FlowDefinition } from '@archwayai/flows-config';
+import { evaluateKernelExpr, simulateFlowDryRun, validateFlowDefinition, type FlowDefinition } from '@archwayai/flows-config';
 import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodeNodeEditor } from '../../components/CodeNodeEditor';
-import { ExpressionInput } from '../../components/ExpressionInput';
+import { ExpressionInput, TemplateExpressionField } from '../../components/ExpressionInput';
 import { FlowsStudioWorkspace } from '../../components/FlowsStudioWorkspace';
 import { NodeInspector } from '../../components/NodeInspector';
-import { executeCodePreview, runCodePreview } from '../code-editor-utils';
+import { executeCodePreview, resolveCodePreviewInput, runCodePreview } from '../code-editor-utils';
 import { collectExpressionSuggestions } from '../expression-autocomplete';
 import { buildNodePalette } from '../palette';
 import { createStandaloneDataSource } from '../standalone-catalog';
@@ -853,6 +853,452 @@ describe('FlowsStudioWorkspace instant canvas Jump to step (/)', () => {
       );
     } finally {
       Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+});
+
+describe('Astra v20 Studio authoring, preview, envelope, and round-trip parity (DOM)', () => {
+  it('V20-P1-07: imported Code node with omitted input previews null with inline banner, fails return input.id like worker, and succeeds after Bind code input -> trigger', async () => {
+    const baseFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v20-p1-07-omitted-input',
+      title: 'Imported Code node',
+      trigger: { id: 'start', type: 'manual', title: 'Order trigger' },
+      nodes: [
+        {
+          id: 'code_step',
+          type: 'code',
+          title: 'Read order ID',
+          language: 'javascript',
+          code: 'export default function run(input) {\n  return input.id;\n}',
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'code_step' }],
+      pinData: {
+        start: { id: 'ord_777', amount: 42 },
+      },
+    };
+    const palette = buildNodePalette([], []);
+    const dataSource = createStandaloneDataSource();
+    let currentFlow = baseFlow;
+
+    function Harness() {
+      const [flowState, setFlowState] = useState(baseFlow);
+      const codeNode = flowState.nodes[0]!;
+      return (
+        <NodeInspector
+          node={codeNode}
+          flow={flowState}
+          dataSource={dataSource}
+          manifests={[]}
+          runSteps={[]}
+          commitFlow={vi.fn()}
+          isTrigger={false}
+          palette={palette}
+          pickers={[]}
+          findings={[]}
+          disabled={false}
+          onChange={next => {
+            const updated: StudioFlow = { ...flowState, nodes: [next] };
+            currentFlow = updated;
+            setFlowState(updated);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const omittedBanner = host.querySelector('[data-code-input-banner="omitted"]');
+    expect(omittedBanner).not.toBeNull();
+    expect(omittedBanner?.textContent).toContain('runtime input is null');
+
+    const initialPreview = resolveCodePreviewInput(currentFlow, 'code_step');
+    expect(initialPreview).toEqual({ kind: 'omitted', value: null });
+    const failedRun = await runCodePreview(
+      String(currentFlow.nodes[0]!.code),
+      'javascript',
+      initialPreview.value,
+      { runner: async req => executeCodePreview(req) },
+    );
+    expect(failedRun.stage).toBe('run');
+    expect(failedRun.ok).toBe(false);
+    if (failedRun.stage === 'run') {
+      expect(failedRun.error).toMatch(/TypeError/i);
+    }
+
+    // Bind code input -> trigger persists explicit { $expr: 'trigger' } even when trigger is the only upstream source
+    const bindSelect = host.querySelector<HTMLSelectElement>('[aria-label="Bind code input"]')!;
+    expect(bindSelect).not.toBeNull();
+    expect(bindSelect.value).toBe('');
+    await act(async () => {
+      bindSelect.value = 'trigger';
+      bindSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    expect(currentFlow.nodes[0]!.input).toEqual({ $expr: 'trigger' });
+    expect(host.querySelector('[data-code-input-banner="omitted"]')).toBeNull();
+
+    const boundPreview = resolveCodePreviewInput(currentFlow, 'code_step');
+    expect(boundPreview).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger',
+      value: { id: 'ord_777', amount: 42 },
+    });
+    const okRun = await runCodePreview(
+      String(currentFlow.nodes[0]!.code),
+      'javascript',
+      boundPreview.value,
+      { runner: async req => executeCodePreview(req) },
+    );
+    expect(okRun.stage).toBe('run');
+    expect(okRun.ok).toBe(true);
+    if (okRun.stage === 'run') {
+      expect(okRun.returnJson).toBe('"ord_777"');
+    }
+  });
+
+  it('V20-P1-08: Shopify orders/paid webhook ExpressionInput suggests trigger.payload.* (never trigger.customer.email) and executes in strict dry run', async () => {
+    const tagTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_add_order_tag')!;
+    const productionEnvelope = {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_4821',
+      shopDomain: 'demo-shop.myshopify.com',
+      verified: true,
+      receivedAt: '2026-12-30T10:00:00.000Z',
+      payload: {
+        id: '5678904821',
+        name: '#4821',
+        order_number: 4821,
+        total_price: '610.00',
+        currency: 'USD',
+        financial_status: 'paid',
+        fulfillment_status: 'unfulfilled',
+        email: 'buyer@shop.test',
+        customer: { id: 'cust_55', email: 'buyer@shop.test' },
+        line_items: [{ sku: 'SKU-42', quantity: 2 }],
+        tags: 'vip',
+        created_at: '2026-12-30T09:59:59Z',
+      },
+    };
+    const webhookFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v20-p1-08-shopify-webhook',
+      title: 'Shopify webhook DOM authoring',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'on_order_paid',
+        type: 'webhook',
+        provider: 'shopify',
+        eventTypes: ['orders/paid'],
+        title: 'Order paid',
+      },
+      nodes: [
+        {
+          id: 'tag_order',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: tagTool.schemaHash,
+          sideEffects: 'idempotent',
+          args: { order_id: { $expr: 'trigger.payload.id' }, tag: '' },
+        },
+      ],
+      edges: [{ from: 'on_order_paid', port: 'out', to: 'tag_order' }],
+      pinData: { on_order_paid: productionEnvelope },
+    };
+
+    const palette = buildNodePalette([], []);
+    const dataSource = createStandaloneDataSource();
+    let latestNode = webhookFlow.nodes[0]!;
+
+    function Harness() {
+      const [node, setNode] = useState(latestNode);
+      return (
+        <NodeInspector
+          node={node}
+          flow={webhookFlow}
+          dataSource={dataSource}
+          manifests={[]}
+          runSteps={[]}
+          commitFlow={vi.fn()}
+          isTrigger={false}
+          palette={palette}
+          pickers={[]}
+          findings={[]}
+          disabled={false}
+          onChange={next => {
+            latestNode = next;
+            setNode(next);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const tagInput = host.querySelector<HTMLInputElement>('[data-expression-input="connect-arg-tag"]')!;
+    await setControlValue(tagInput, 'vip-{{ trigger.payload.customer.em');
+    const optionPaths = Array.from(host.querySelectorAll('.studio-expr-option-path')).map(el => el.textContent);
+    expect(optionPaths).toContain('trigger.payload.customer.email');
+    expect(optionPaths).not.toContain('trigger.customer.email');
+
+    await pressKey(tagInput, 'Enter');
+    expect(tagInput.value).toBe('vip-{{ trigger.payload.customer.email }}');
+    expect((latestNode.args as Record<string, unknown>).tag).toEqual({
+      $expr: 'concat("vip-", trigger.payload.customer.email)',
+    });
+
+    const executable: FlowDefinition = {
+      schema: 'archway.flows.definition.v1',
+      slug: webhookFlow.slug,
+      title: webhookFlow.title,
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'on_order_paid',
+        type: 'webhook',
+        provider: 'shopify',
+        eventTypes: ['orders/paid'],
+      },
+      nodes: [latestNode as unknown as FlowDefinition['nodes'][number]],
+      edges: [{ from: 'on_order_paid', port: 'out', to: 'tag_order' }],
+    };
+    const sim = await simulateFlowDryRun(executable, {
+      strictKernelExpr: true,
+      triggerPayload: productionEnvelope,
+    });
+    expect(sim.ok, JSON.stringify(sim)).toBe(true);
+    const args = (sim.steps.find(step => step.nodeId === 'tag_order')?.output as Record<string, unknown>)
+      .args as Record<string, unknown>;
+    expect(args).toEqual({
+      order_id: '5678904821',
+      tag: 'vip-buyer@shop.test',
+    });
+  });
+
+  it('V20-P2-01: TemplateExpressionField keeps concat("", trigger.id) string coercion intact across mode switches', async () => {
+    let stored: string | { readonly $expr: string } | undefined = { $expr: 'concat("", trigger.id)' };
+
+    function Harness() {
+      const [val, setVal] = useState<string | { readonly $expr: string } | undefined>(stored);
+      return (
+        <TemplateExpressionField
+          fieldKey="step-1-tag"
+          label="Order tag"
+          ariaLabel="Order tag"
+          value={val}
+          suggestions={[]}
+          onChange={next => {
+            stored = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const clickMode = async (label: 'Template' | '$expr' | 'Literal') => {
+      const btn = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Order tag mode"] button')).find(
+        b => b.textContent?.trim() === label,
+      )!;
+      await act(async () => {
+        btn.click();
+      });
+    };
+
+    await clickMode('Template');
+    expect(host.querySelector('[data-template-error="true"]')).not.toBeNull();
+    expect(stored).toEqual({ $expr: 'concat("", trigger.id)' });
+
+    // Even switching Template -> Literal -> Template preserves exact string "12" evaluation, NEVER number 12
+    await clickMode('Literal');
+    await clickMode('Template');
+    expect(stored).toEqual({ $expr: 'concat("", trigger.id)' });
+    const evaluated = evaluateKernelExpr((stored as { $expr: string }).$expr, { trigger: { id: 12 } });
+    expect(evaluated).toBe('12');
+    expect(typeof evaluated).toBe('string');
+  });
+
+  it('V20-P2-02: switching expr -> Literal (edit) -> expr -> Literal preserves intentional literal edit', async () => {
+    let stored: string | { readonly $expr: string } | undefined = { $expr: 'trigger.oldUrl' };
+
+    function Harness() {
+      const [val, setVal] = useState<string | { readonly $expr: string } | undefined>(stored);
+      return (
+        <TemplateExpressionField
+          fieldKey="http-1-url"
+          label="URL"
+          ariaLabel="URL"
+          value={val}
+          suggestions={[]}
+          dataAttribute="v20-url"
+          onChange={next => {
+            stored = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const clickMode = async (label: 'Template' | '$expr' | 'Literal') => {
+      const btn = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="URL mode"] button')).find(
+        b => b.textContent?.trim() === label,
+      )!;
+      await act(async () => {
+        btn.click();
+      });
+    };
+
+    const getInput = () => host.querySelector<HTMLInputElement>('[data-expression-input="v20-url"]')!;
+    expect(getInput().value).toBe('trigger.oldUrl');
+
+    await clickMode('Literal');
+    await setControlValue(getInput(), 'https://new.example/hook');
+    expect(stored).toBe('https://new.example/hook');
+
+    await clickMode('$expr');
+    expect(stored).toEqual({ $expr: '"https://new.example/hook"' });
+
+    await clickMode('Literal');
+    expect(getInput().value).toBe('https://new.example/hook');
+    expect(stored).toBe('https://new.example/hook');
+
+    // Also verify editing $expr separately does not clobber the user's literal draft when switching back
+    await clickMode('$expr');
+    await setControlValue(getInput(), 'trigger.brandNewUrl');
+    expect(stored).toEqual({ $expr: 'trigger.brandNewUrl' });
+
+    await clickMode('Literal');
+    expect(getInput().value).toBe('https://new.example/hook');
+    expect(stored).toBe('https://new.example/hook');
+
+    await clickMode('$expr');
+    expect(getInput().value).toBe('trigger.brandNewUrl');
+    expect(stored).toEqual({ $expr: 'trigger.brandNewUrl' });
+  });
+
+  it('V20-P2-03: Code node bound to unpinned upstream step displays unpinned banner and every clickable chip runs with zero TypeError, then evaluates real data once pinned', async () => {
+    const baseFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v20-p2-03-unpinned-code',
+      title: 'Unpinned upstream into Code',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'], title: 'Order paid' },
+      nodes: [
+        { id: 'fetch_order', type: 'connect_tool', tool: 'shopify_get_order', title: 'Fetch order details' },
+        {
+          id: 'transform_code',
+          type: 'code',
+          title: 'Transform order',
+          language: 'javascript',
+          input: { $expr: 'steps.fetch_order.output' },
+          code: 'export default function run(input) {\n  return ',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'fetch_order' },
+        { from: 'fetch_order', port: 'out', to: 'transform_code' },
+      ],
+    };
+    const palette = buildNodePalette([], []);
+    const dataSource = createStandaloneDataSource();
+    let setExternalFlow: ((next: StudioFlow) => void) | null = null;
+    let latestCode = String(baseFlow.nodes[1]!.code);
+
+    function Harness() {
+      const [flowState, setFlowState] = useState(baseFlow);
+      setExternalFlow = setFlowState;
+      const codeNode = flowState.nodes[1]!;
+      return (
+        <NodeInspector
+          node={codeNode}
+          flow={flowState}
+          dataSource={dataSource}
+          manifests={[]}
+          runSteps={[]}
+          commitFlow={vi.fn()}
+          isTrigger={false}
+          palette={palette}
+          pickers={[]}
+          findings={[]}
+          disabled={false}
+          onChange={next => {
+            latestCode = String(next.code ?? '');
+            setFlowState({ ...flowState, nodes: [flowState.nodes[0]!, next] });
+          }}
+        />
+      );
+    }
+
+    const host = await mountNode(<Harness />);
+    const unpinnedBanner = host.querySelector('[data-code-input-banner="unpinned"]');
+    expect(unpinnedBanner).not.toBeNull();
+    expect(unpinnedBanner?.textContent).toContain('Fetch order details');
+    expect(unpinnedBanner?.textContent).toContain('null');
+
+    const moreBtn = host.querySelector<HTMLButtonElement>('.studio-code-chip-more');
+    if (moreBtn) {
+      await act(async () => {
+        moreBtn.click();
+      });
+    }
+
+    const chips = Array.from(host.querySelectorAll<HTMLButtonElement>('.studio-code-chip'));
+    expect(chips.length).toBeGreaterThan(1);
+    const chipTexts = chips.map(btn => btn.querySelector('span')!.textContent!);
+    expect(chipTexts).toContain('input?.order_id');
+    expect(chipTexts).not.toContain('input.order_id');
+
+    // Click and execute every generated chip against the actual unpinned preview input (null)
+    const previewInput = resolveCodePreviewInput(baseFlow, 'transform_code').value;
+    expect(previewInput).toBeNull();
+    for (const chipText of chipTexts) {
+      const exec = await runCodePreview(
+        `export default function run(input) {\n  return ${chipText};\n}`,
+        'javascript',
+        previewInput,
+        { runner: async req => executeCodePreview(req) },
+      );
+      expect(exec.stage, chipText).toBe('run');
+      if (exec.stage === 'run') {
+        expect(exec.error ?? '', chipText).not.toMatch(/TypeError/i);
+      }
+    }
+
+    // Clicking the chip in DOM inserts the null-safe expression
+    const orderIdChip = chips.find(btn => btn.querySelector('span')?.textContent === 'input?.order_id')!;
+    const textarea = host.querySelector<HTMLTextAreaElement>('.w5c-code-input')!;
+    await act(async () => {
+      textarea.focus();
+      textarea.setSelectionRange(latestCode.length, latestCode.length);
+    });
+    await act(async () => {
+      orderIdChip.click();
+    });
+    expect(latestCode).toBe('export default function run(input) {\n  return input?.order_id');
+
+    // Pinning a sample on fetch_order removes the unpinned banner and evaluates real order_id
+    const pinnedFlow: StudioFlow = {
+      ...baseFlow,
+      nodes: [baseFlow.nodes[0]!, { ...baseFlow.nodes[1]!, code: `${latestCode};\n}` }],
+      pinData: {
+        fetch_order: { order_id: '5678904821', total_price: '420.00' },
+      },
+    };
+    await act(async () => {
+      setExternalFlow?.(pinnedFlow);
+    });
+    expect(host.querySelector('[data-code-input-banner="unpinned"]')).toBeNull();
+    const pinnedPreview = resolveCodePreviewInput(pinnedFlow, 'transform_code');
+    expect(pinnedPreview.kind).toBe('bound_pinned');
+    const pinnedRun = await runCodePreview(
+      String(pinnedFlow.nodes[1]!.code),
+      'javascript',
+      pinnedPreview.value,
+      { runner: async req => executeCodePreview(req) },
+    );
+    expect(pinnedRun.stage).toBe('run');
+    expect(pinnedRun.ok).toBe(true);
+    if (pinnedRun.stage === 'run') {
+      expect(pinnedRun.returnJson).toBe('"5678904821"');
     }
   });
 });

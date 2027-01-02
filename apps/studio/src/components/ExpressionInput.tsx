@@ -386,10 +386,14 @@ export interface TemplateExpressionFieldProps {
   readonly dataAttribute?: string;
 }
 
-interface ModeStash {
-  expr?: string;
-  template?: string;
-  literal?: string;
+interface ModeDrafts {
+  exprDraft?: string;
+  templateDraft?: string;
+  literalDraft?: string;
+  literalSeededFromExpr?: {
+    readonly literalText: string;
+    readonly expr: string;
+  };
 }
 
 const AUTHORING_MODE_OPTIONS: ReadonlyArray<{
@@ -435,7 +439,7 @@ export function TemplateExpressionField({
   const [mode, setMode] = useState<ExpressionInputMode>(() => deriveInitialAuthoringMode(value));
   const [draft, setDraft] = useState<string | null>(null);
   const [draftError, setDraftError] = useState<string | null>(null);
-  const [stash, setStash] = useState<ModeStash>({});
+  const [drafts, setDrafts] = useState<ModeDrafts>({});
 
   const valueSig = serializeFlowValueSig(value);
 
@@ -445,12 +449,13 @@ export function TemplateExpressionField({
     setMode(deriveInitialAuthoringMode(value));
     setDraft(null);
     setDraftError(null);
-    setStash({});
+    setDrafts({});
   } else if (valueSig !== syncedValueSig) {
-    // External update (e.g. Undo/Redo or outside mutation): clear stale draft and reconcile mode.
+    // External update (e.g. Undo/Redo or outside mutation): clear stale drafts and reconcile mode.
     setSyncedValueSig(valueSig);
     if (draft !== null) setDraft(null);
     if (draftError !== null) setDraftError(null);
+    setDrafts({});
     const incomingExpr = readExprString(value);
     if (incomingExpr !== undefined) {
       if (mode === 'literal') {
@@ -494,7 +499,13 @@ export function TemplateExpressionField({
 
   const handleInputChange = (nextText: string) => {
     if (mode === 'literal') {
-      setStash(prev => ({ ...prev, literal: nextText }));
+      setDrafts(prev => ({
+        ...prev,
+        literalDraft: nextText,
+        literalSeededFromExpr: undefined,
+        exprDraft: undefined,
+        templateDraft: undefined,
+      }));
       setDraft(null);
       setDraftError(null);
       commit(nextText === '' ? emptyValue : nextText);
@@ -502,7 +513,11 @@ export function TemplateExpressionField({
     }
 
     if (mode === 'expr') {
-      setStash(prev => ({ ...prev, expr: nextText }));
+      setDrafts(prev => ({
+        ...prev,
+        exprDraft: nextText,
+        literalSeededFromExpr: undefined,
+      }));
       setDraft(null);
       setDraftError(null);
       commit({ $expr: nextText });
@@ -510,8 +525,13 @@ export function TemplateExpressionField({
     }
 
     // mode === 'template'
-    setStash(prev => ({ ...prev, template: nextText }));
     if (nextText === '') {
+      setDrafts(prev => ({
+        ...prev,
+        templateDraft: '',
+        exprDraft: undefined,
+        literalSeededFromExpr: undefined,
+      }));
       setDraft(null);
       setDraftError(null);
       commit(emptyValue);
@@ -520,14 +540,22 @@ export function TemplateExpressionField({
 
     const compiled = compileTemplateToFlowValue(nextText);
     if (!compiled.ok) {
+      setDrafts(prev => ({
+        ...prev,
+        templateDraft: nextText,
+        literalSeededFromExpr: undefined,
+      }));
       setDraft(nextText);
       setDraftError(compiled.error);
       return;
     }
 
-    if (compiled.compiledExpr !== undefined) {
-      setStash(prev => ({ ...prev, template: nextText, expr: compiled.compiledExpr }));
-    }
+    setDrafts(prev => ({
+      ...prev,
+      templateDraft: nextText,
+      exprDraft: compiled.compiledExpr,
+      literalSeededFromExpr: undefined,
+    }));
     setDraft(null);
     setDraftError(null);
     commit(compiled.value);
@@ -535,15 +563,6 @@ export function TemplateExpressionField({
 
   const handleSwitchMode = (targetMode: ExpressionInputMode) => {
     if (disabled || targetMode === mode) return;
-
-    const nextStash: ModeStash = { ...stash };
-    if (mode === 'expr' && displayedText) {
-      nextStash.expr = displayedText;
-    } else if (mode === 'template' && displayedText) {
-      nextStash.template = displayedText;
-    } else if (mode === 'literal' && displayedText) {
-      nextStash.literal = displayedText;
-    }
 
     if (targetMode === 'template') {
       setMode('template');
@@ -553,7 +572,7 @@ export function TemplateExpressionField({
           if (dec.lossless) {
             setDraft(null);
             setDraftError(null);
-            if (dec.template) nextStash.template = dec.template;
+            setDrafts(prev => ({ ...prev, templateDraft: dec.template }));
           } else {
             setDraft(dec.template);
             setDraftError('Complex expression kept as-is; edit to recompile or switch back to $expr.');
@@ -562,14 +581,12 @@ export function TemplateExpressionField({
           setDraft(null);
           setDraftError(null);
         }
-        setStash(nextStash);
         return;
       }
 
       // literal -> template
-      const candidate = typeof value === 'string' ? value : (nextStash.template ?? '');
+      const candidate = typeof value === 'string' ? value : (drafts.templateDraft ?? '');
       if (candidate === '') {
-        setStash(nextStash);
         setDraft(null);
         setDraftError(null);
         commit(emptyValue);
@@ -577,15 +594,16 @@ export function TemplateExpressionField({
       }
       const compiled = compileTemplateToFlowValue(candidate);
       if (compiled.ok) {
-        if (compiled.compiledExpr !== undefined) {
-          nextStash.expr = compiled.compiledExpr;
-        }
-        setStash(nextStash);
+        setDrafts(prev => ({
+          ...prev,
+          templateDraft: candidate,
+          ...(compiled.compiledExpr !== undefined ? { exprDraft: compiled.compiledExpr } : {}),
+        }));
         setDraft(null);
         setDraftError(null);
         commit(compiled.value);
       } else {
-        setStash(nextStash);
+        setDrafts(prev => ({ ...prev, templateDraft: candidate }));
         setDraft(candidate);
         setDraftError(compiled.error);
       }
@@ -597,38 +615,42 @@ export function TemplateExpressionField({
       setDraft(null);
       setDraftError(null);
       if (exprVal !== undefined) {
-        setStash(nextStash);
         return;
       }
-      if (mode === 'literal' && nextStash.expr && displayedText === nextStash.literal) {
-        setStash(nextStash);
-        commit({ $expr: nextStash.expr });
+      if (
+        mode === 'literal' &&
+        drafts.literalSeededFromExpr &&
+        displayedText === drafts.literalSeededFromExpr.literalText
+      ) {
+        const restoredExpr = drafts.literalSeededFromExpr.expr;
+        setDrafts(prev => ({ ...prev, exprDraft: restoredExpr, literalSeededFromExpr: undefined }));
+        commit({ $expr: restoredExpr });
+        return;
+      }
+      if (mode === 'literal' && drafts.exprDraft !== undefined) {
+        commit({ $expr: drafts.exprDraft });
         return;
       }
       const sourceText = draft ?? displayedText;
       if (sourceText) {
         const compiled = compileTemplateToFlowValue(sourceText);
         if (compiled.ok && compiled.compiledExpr !== undefined) {
-          nextStash.expr = compiled.compiledExpr;
-          setStash(nextStash);
+          setDrafts(prev => ({ ...prev, exprDraft: compiled.compiledExpr }));
           commit({ $expr: compiled.compiledExpr });
           return;
         }
         if (validateKernelExprSyntax(sourceText).ok) {
           const trimmed = sourceText.trim();
-          nextStash.expr = trimmed;
-          setStash(nextStash);
+          setDrafts(prev => ({ ...prev, exprDraft: trimmed }));
           commit({ $expr: trimmed });
           return;
         }
         const encodedLiteral = encodeKernelStringLiteral(sourceText);
-        nextStash.expr = encodedLiteral;
-        setStash(nextStash);
+        setDrafts(prev => ({ ...prev, exprDraft: encodedLiteral }));
         commit({ $expr: encodedLiteral });
         return;
       }
-      const seed = nextStash.expr ?? defaultExprSeed;
-      setStash(nextStash);
+      const seed = drafts.exprDraft ?? defaultExprSeed;
       commit({ $expr: seed });
       return;
     }
@@ -638,29 +660,29 @@ export function TemplateExpressionField({
     setDraft(null);
     setDraftError(null);
     if (draft !== null) {
-      nextStash.literal = draft;
-      setStash(nextStash);
+      setDrafts(prev => ({ ...prev, literalDraft: draft, literalSeededFromExpr: undefined }));
       commit(draft === '' ? emptyValue : draft);
       return;
     }
     if (typeof value === 'string') {
-      nextStash.literal = value;
-      setStash(nextStash);
+      return;
+    }
+    if (drafts.literalDraft !== undefined) {
+      const preserved = drafts.literalDraft;
+      commit(preserved === '' ? emptyValue : preserved);
       return;
     }
     if (exprVal !== undefined) {
-      nextStash.expr = exprVal;
       const dec = decompileFlowValueToTemplate(value);
-      const nextLiteral = dec.template || nextStash.literal || exprVal;
-      nextStash.literal = nextLiteral;
-      setStash(nextStash);
-      commit(nextLiteral === '' ? emptyValue : nextLiteral);
+      const seeded = dec.template || exprVal;
+      setDrafts(prev => ({
+        ...prev,
+        literalSeededFromExpr: { literalText: seeded, expr: exprVal },
+      }));
+      commit(seeded === '' ? emptyValue : seeded);
       return;
     }
-    const nextLiteral = nextStash.literal ?? '';
-    nextStash.literal = nextLiteral;
-    setStash(nextStash);
-    commit(nextLiteral === '' ? emptyValue : nextLiteral);
+    commit(emptyValue);
   };
 
   const resolvedAriaLabel = mode === 'expr' && exprAriaLabel ? exprAriaLabel : ariaLabel;

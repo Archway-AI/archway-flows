@@ -654,20 +654,23 @@ describe('Wave 5C CodeNodeEditor input parity', () => {
     nodes: [
       { id: 'lookup', type: 'noop' },
       { id: 'calc', type: 'code' },
+      { id: 'trigger_expr', type: 'code', input: { $expr: 'trigger' } },
       { id: 'expr', type: 'code', input: { $expr: 'steps.lookup.output' } },
       { id: 'literal', type: 'code', input: { fixed: 1 } },
     ],
     edges: [
       { from: 'start', port: 'out', to: 'lookup' },
       { from: 'lookup', port: 'out', to: 'calc' },
+      { from: 'lookup', port: 'out', to: 'trigger_expr' },
       { from: 'lookup', port: 'out', to: 'expr' },
       { from: 'lookup', port: 'out', to: 'literal' },
     ],
     pinData: { start: { orderId: 'o1', items: [{ sku: 'a' }] }, lookup: { customer: { tier: 'gold' } } },
   };
 
-  it('passes the evaluated node input, defaulting to the trigger payload', () => {
-    expect(buildPreviewInput(flow, 'calc')).toEqual({ orderId: 'o1', items: [{ sku: 'a' }] });
+  it('passes the evaluated node input and returns null when input is omitted, matching the worker', () => {
+    expect(buildPreviewInput(flow, 'calc')).toBeNull();
+    expect(buildPreviewInput(flow, 'trigger_expr')).toEqual({ orderId: 'o1', items: [{ sku: 'a' }] });
     expect(buildPreviewInput(flow, 'expr')).toEqual({ customer: { tier: 'gold' } });
     expect(buildPreviewInput(flow, 'literal')).toEqual({ fixed: 1 });
   });

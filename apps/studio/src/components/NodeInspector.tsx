@@ -20,7 +20,7 @@ import {
   WebhookSecretRefField,
 } from './ExtendedNodeFields';
 import { TriggerEndpointShare } from './TriggerEndpointShare';
-import { buildPreviewInput } from '../lib/code-editor-utils';
+import { resolveCodePreviewInput } from '../lib/code-editor-utils';
 
 import { clearInlineUnbroughtForNode } from '../lib/import-flow';
 import { clearManualReviewAtPath, findManualReviewItems } from '../lib/migration-placeholders';
@@ -2882,43 +2882,51 @@ export function NodeInspector({
           </label>
 
           <p className="studio-help">JavaScript, TypeScript or WebAssembly / TransformSpec.</p>
-          {!isWasmMode && (
-            <CodeNodeEditor
-              label="Source code"
-              disabled={disabled}
-              language={node.language === 'typescript' || node.language === 'ts' ? 'typescript' : 'javascript'}
-              value={typeof node.code === 'string' ? node.code : ''}
-              contextSuggestions={autocompleteSuggestions}
-              inputExpr={codeExprInput ? String((node.input as { $expr: string }).$expr) : node.input === undefined ? 'trigger' : ''}
-              onBindInputExpr={nextExpr => onChange({ ...node, input: { $expr: nextExpr } })}
-              previewInput={
-                flow.pinData && Object.keys(flow.pinData).length > 0
-                  ? buildPreviewInput(flow, node.id)
-                  : node.input === undefined || (isCodeInputExpr(node.input) && node.input.$expr === 'trigger')
-                    ? previewBundle.triggerPayload
-                    : buildPreviewInput(flow, node.id)
-              }
-              onChange={nextCode => {
-                const next: StudioNode = { ...node, code: nextCode };
-                if (!next.language || next.language === 'wasm') {
-                  next.language = 'javascript';
-                }
-                onChange(next);
-              }}
-              onLanguageChange={nextLang => {
-                const next: StudioNode = { ...node, language: nextLang };
-                delete next.wasmBase64;
-                delete next.transformSpec;
-                if (typeof next.code !== 'string' || !next.code.trim()) {
-                  next.code =
-                    nextLang === 'typescript'
-                      ? 'export default function run(input: Record<string, unknown>) {\n  return input;\n}'
-                      : 'export default function run(input) {\n  return input;\n}';
-                }
-                onChange(next);
-              }}
-            />
-          )}
+          {!isWasmMode && (() => {
+            const codePreviewState = resolveCodePreviewInput(flow, node.id);
+            const unpinnedSourceLabel =
+              codePreviewState.kind === 'bound_unpinned' && codePreviewState.sourceId
+                ? codePreviewState.sourceId === flow.trigger.id
+                  ? String(flow.trigger.title || flow.trigger.name || 'Trigger')
+                  : (() => {
+                      const src = flow.nodes.find(entry => entry.id === codePreviewState.sourceId);
+                      return String(src?.title || src?.name || codePreviewState.sourceId);
+                    })()
+                : undefined;
+            return (
+              <CodeNodeEditor
+                label="Source code"
+                disabled={disabled}
+                language={node.language === 'typescript' || node.language === 'ts' ? 'typescript' : 'javascript'}
+                value={typeof node.code === 'string' ? node.code : ''}
+                contextSuggestions={autocompleteSuggestions}
+                inputExpr={codeExprInput ? String((node.input as { $expr: string }).$expr) : undefined}
+                inputBindingState={codePreviewState.kind}
+                unpinnedSourceLabel={unpinnedSourceLabel}
+                onBindInputExpr={nextExpr => onChange({ ...node, input: { $expr: nextExpr } })}
+                previewInput={codePreviewState.value}
+                onChange={nextCode => {
+                  const next: StudioNode = { ...node, code: nextCode };
+                  if (!next.language || next.language === 'wasm') {
+                    next.language = 'javascript';
+                  }
+                  onChange(next);
+                }}
+                onLanguageChange={nextLang => {
+                  const next: StudioNode = { ...node, language: nextLang };
+                  delete next.wasmBase64;
+                  delete next.transformSpec;
+                  if (typeof next.code !== 'string' || !next.code.trim()) {
+                    next.code =
+                      nextLang === 'typescript'
+                        ? 'export default function run(input: Record<string, unknown>) {\n  return input;\n}'
+                        : 'export default function run(input) {\n  return input;\n}';
+                  }
+                  onChange(next);
+                }}
+              />
+            );
+          })()}
 
           <CodeWasmAndTimeoutFields
             node={node}

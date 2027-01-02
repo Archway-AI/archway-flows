@@ -59,16 +59,25 @@ function shopifyOrderFlow(): StudioFlow {
 }
 
 describe('collectExpressionSuggestions', () => {
-  it('derives realistic Shopify orders/paid trigger fields plus pinData fields with previews', () => {
+  it('derives realistic Shopify orders/paid webhook envelope fields under trigger.payload plus pinData previews', () => {
     const flow: StudioFlow = {
       ...shopifyOrderFlow(),
       pinData: {
         start: {
-          id: 'ord_991',
-          order_number: 4042,
-          total_price: '749.00',
-          custom_channel: 'pos-nyc',
-          customer: { email: 'vip@example.com', id: 'cust_7' },
+          provider: 'shopify',
+          eventType: 'orders/paid',
+          deliveryId: 'del_991',
+          shopDomain: 'demo-shop.myshopify.com',
+          verified: true,
+          receivedAt: '2026-12-30T00:00:00.000Z',
+          payload: {
+            id: 'ord_991',
+            name: '#4042',
+            order_number: 4042,
+            total_price: '749.00',
+            custom_channel: 'pos-nyc',
+            customer: { email: 'vip@example.com', id: 'cust_7' },
+          },
         },
       },
     };
@@ -77,20 +86,33 @@ describe('collectExpressionSuggestions', () => {
     const paths = suggestions.map(item => item.path);
 
     for (const expected of [
-      'trigger.id',
-      'trigger.order_number',
-      'trigger.total_price',
-      'trigger.currency',
-      'trigger.financial_status',
-      'trigger.customer.email',
-      'trigger.customer.id',
-      'trigger.line_items',
-      'trigger.custom_channel',
+      'trigger.provider',
+      'trigger.eventType',
+      'trigger.deliveryId',
+      'trigger.shopDomain',
+      'trigger.verified',
+      'trigger.receivedAt',
+      'trigger.payload',
+      'trigger.payload.id',
+      'trigger.payload.name',
+      'trigger.payload.order_number',
+      'trigger.payload.total_price',
+      'trigger.payload.currency',
+      'trigger.payload.financial_status',
+      'trigger.payload.customer.email',
+      'trigger.payload.customer.id',
+      'trigger.payload.line_items',
+      'trigger.payload.custom_channel',
     ]) {
       expect(paths).toContain(expected);
     }
 
-    const email = suggestions.find(item => item.path === 'trigger.customer.email');
+    expect(paths).not.toContain('trigger.id');
+    expect(paths).not.toContain('trigger.customer.email');
+    expect(paths).not.toContain('trigger.total_price');
+    expect(paths).not.toContain('trigger.order_number');
+
+    const email = suggestions.find(item => item.path === 'trigger.payload.customer.email');
     expect(email?.fromPinData).toBe(true);
     expect(email?.preview).toBe('"vip@example.com"');
     expect(email?.source).toBe('trigger');
@@ -355,11 +377,11 @@ describe('token detection, filtering, and application', () => {
 
   it('ranks exact and prefix matches before substring and fuzzy matches', () => {
     const suggestions = collectExpressionSuggestions(shopifyOrderFlow(), 'capture');
-    const filtered = filterExpressionSuggestions(suggestions, 'trigger.order');
-    expect(filtered[0]?.path).toBe('trigger.order_number');
+    const filtered = filterExpressionSuggestions(suggestions, 'trigger.payload.order');
+    expect(filtered[0]?.path).toBe('trigger.payload.order_number');
 
     const fuzzy = filterExpressionSuggestions(suggestions, 'trgcustem');
-    expect(fuzzy.some(item => item.path === 'trigger.customer.email')).toBe(true);
+    expect(fuzzy.some(item => item.path === 'trigger.payload.customer.email')).toBe(true);
 
     const fnSearch = filterExpressionSuggestions(suggestions, 'coal');
     expect(fnSearch[0]?.path).toBe('coalesce()');
@@ -367,31 +389,31 @@ describe('token detection, filtering, and application', () => {
 
   it('applies suggestions cleanly in template and expr modes without duplicating closing braces', () => {
     const suggestions = collectExpressionSuggestions(shopifyOrderFlow(), 'capture');
-    const email = suggestions.find(item => item.path === 'trigger.customer.email')!;
+    const email = suggestions.find(item => item.path === 'trigger.payload.customer.email')!;
     const lowerFn = suggestions.find(item => item.path === 'lower()')!;
 
-    const t1 = findActiveExpressionToken('Hi {{ trigger.c', 15, 'template')!;
-    const applied1 = applyExpressionSuggestion('Hi {{ trigger.c', t1, email, 'template');
-    expect(applied1.value).toBe('Hi {{ trigger.customer.email }}');
+    const t1 = findActiveExpressionToken('Hi {{ trigger.payload.c', 23, 'template')!;
+    const applied1 = applyExpressionSuggestion('Hi {{ trigger.payload.c', t1, email, 'template');
+    expect(applied1.value).toBe('Hi {{ trigger.payload.customer.email }}');
     expect(applied1.cursor).toBe(applied1.value.length);
 
     const t2 = findActiveExpressionToken('Hi {{', 5, 'template')!;
     const applied2 = applyExpressionSuggestion('Hi {{', t2, email, 'template');
-    expect(applied2.value).toBe('Hi {{ trigger.customer.email }}');
+    expect(applied2.value).toBe('Hi {{ trigger.payload.customer.email }}');
 
-    const t3 = findActiveExpressionToken('Hi {{ trigger.c }}!', 15, 'template')!;
-    const applied3 = applyExpressionSuggestion('Hi {{ trigger.c }}!', t3, email, 'template');
-    expect(applied3.value).toBe('Hi {{ trigger.customer.email }}!');
+    const t3 = findActiveExpressionToken('Hi {{ trigger.payload.c }}!', 23, 'template')!;
+    const applied3 = applyExpressionSuggestion('Hi {{ trigger.payload.c }}!', t3, email, 'template');
+    expect(applied3.value).toBe('Hi {{ trigger.payload.customer.email }}!');
 
     const t4 = findActiveExpressionToken('{{ low', 6, 'template')!;
     const applied4 = applyExpressionSuggestion('{{ low', t4, lowerFn, 'template');
     expect(applied4.value).toBe('{{ lower() }}');
     expect(applied4.cursor).toBe('{{ lower('.length);
 
-    const e1 = findActiveExpressionToken('lower(trigger.c)', 15, 'expr')!;
-    const applied5 = applyExpressionSuggestion('lower(trigger.c)', e1, email, 'expr');
-    expect(applied5.value).toBe('lower(trigger.customer.email)');
-    expect(applied5.cursor).toBe('lower(trigger.customer.email'.length);
+    const e1 = findActiveExpressionToken('lower(trigger.payload.c)', 23, 'expr')!;
+    const applied5 = applyExpressionSuggestion('lower(trigger.payload.c)', e1, email, 'expr');
+    expect(applied5.value).toBe('lower(trigger.payload.customer.email)');
+    expect(applied5.cursor).toBe('lower(trigger.payload.customer.email'.length);
   });
 
   it('evaluates auto-open rules for expr and template modes', () => {
@@ -440,9 +462,17 @@ describe('token detection, filtering, and application', () => {
       undefined,
       'steps.fetch_order.output',
     );
-    expect(stepBoundChips.some(chip => chip.insertText === 'input.total_price')).toBe(true);
-    expect(stepBoundChips.some(chip => chip.insertText === 'input.order_id')).toBe(true);
-    expect(stepBoundChips.every(chip => chip.insertText === 'input' || chip.insertText.startsWith('input.') || chip.insertText.startsWith('input['))).toBe(true);
+    expect(stepBoundChips.some(chip => chip.insertText === 'input?.total_price')).toBe(true);
+    expect(stepBoundChips.some(chip => chip.insertText === 'input?.order_id')).toBe(true);
+    expect(stepBoundChips.every(chip => /^input($|\??\.|\??\[)/.test(chip.insertText))).toBe(true);
+
+    const pinnedStepChips = buildCodeContextChips(
+      collectExpressionSuggestions(flow, 'capture'),
+      { order_id: '55', total_price: '120.00' },
+      'steps.fetch_order.output',
+    );
+    expect(pinnedStepChips.some(chip => chip.insertText === 'input.total_price')).toBe(true);
+    expect(pinnedStepChips.some(chip => chip.insertText === 'input.order_id')).toBe(true);
 
     const bindable = collectBindableCodeInputSources(collectExpressionSuggestions(flow, 'capture'));
     expect(bindable.map(entry => entry.expr)).toEqual(
@@ -710,31 +740,28 @@ describe('P1-04 Code quick-insert chips execute in runCodePreview without Refere
       readonly sampleInput: Record<string, unknown>;
     }> = [
       {
-        name: 'trigger-bound input with nested customer and hyphenated key',
+        name: 'trigger-bound Shopify webhook envelope with nested customer and hyphenated key',
         inputExpr: 'trigger',
         sampleInput: {
-          id: 'ord_991',
-          order_number: 4042,
-          total_price: '749.00',
-          currency: 'USD',
-          financial_status: 'paid',
-          fulfillment_status: 'unfulfilled',
-          customer: { email: 'vip@example.com', id: 'cust_7' },
-          line_items: [{ sku: 'SKU-1', quantity: 2 }],
-          tags: 'vip',
-          created_at: '2026-12-27T00:00:00Z',
           provider: 'shopify',
           eventType: 'orders/paid',
           deliveryId: 'del_1',
+          shopDomain: 'demo-shop.myshopify.com',
           receivedAt: '2026-12-27T00:00:01Z',
           verified: true,
           payload: {
-            id: 820982911946154500,
+            id: 'ord_991',
             name: '#4042',
+            order_number: 4042,
             total_price: '749.00',
             currency: 'USD',
             financial_status: 'paid',
+            fulfillment_status: 'unfulfilled',
             email: 'vip@example.com',
+            customer: { email: 'vip@example.com', id: 'cust_7' },
+            line_items: [{ sku: 'SKU-1', quantity: 2 }],
+            tags: 'vip',
+            created_at: '2026-12-27T00:00:00Z',
           },
           'foo-bar': 'hyphen-val',
         },
@@ -1060,7 +1087,7 @@ describe('P1-05 Shopify tool outputs and schedule trigger autocomplete match run
 describe('P2-05 zero-width insertion before existing word on manual Ctrl+Space', () => {
   it('preserves existing words immediately after the caret in template and expr modes', () => {
     const suggestions = collectExpressionSuggestions(shopifyOrderFlow(), 'capture');
-    const email = suggestions.find(item => item.path === 'trigger.customer.email')!;
+    const email = suggestions.find(item => item.path === 'trigger.payload.customer.email')!;
 
     const manualBeforeWord = findActiveExpressionToken('Hello world', 6, 'template', { manual: true })!;
     expect(manualBeforeWord).toEqual({
@@ -1071,19 +1098,281 @@ describe('P2-05 zero-width insertion before existing word on manual Ctrl+Space',
       hasClosingBraces: false,
     });
     const appliedManual = applyExpressionSuggestion('Hello world', manualBeforeWord, email, 'template');
-    expect(appliedManual.value).toBe('Hello {{ trigger.customer.email }}world');
-    expect(appliedManual.cursor).toBe('Hello {{ trigger.customer.email }}'.length);
+    expect(appliedManual.value).toBe('Hello {{ trigger.payload.customer.email }}world');
+    expect(appliedManual.cursor).toBe('Hello {{ trigger.payload.customer.email }}'.length);
 
     const openBraceBeforeWord = findActiveExpressionToken('Hello {{ world', 9, 'template')!;
     expect(openBraceBeforeWord.start).toBe(9);
     expect(openBraceBeforeWord.end).toBe(9);
     const appliedOpenBrace = applyExpressionSuggestion('Hello {{ world', openBraceBeforeWord, email, 'template');
-    expect(appliedOpenBrace.value).toBe('Hello {{ trigger.customer.email }}world');
+    expect(appliedOpenBrace.value).toBe('Hello {{ trigger.payload.customer.email }}world');
 
     const exprBeforeWord = findActiveExpressionToken('concat(world)', 7, 'expr')!;
     expect(exprBeforeWord.start).toBe(7);
     expect(exprBeforeWord.end).toBe(7);
     const appliedExpr = applyExpressionSuggestion('concat(world)', exprBeforeWord, email, 'expr');
-    expect(appliedExpr.value).toBe('concat(trigger.customer.emailworld)');
+    expect(appliedExpr.value).toBe('concat(trigger.payload.customer.emailworld)');
+  });
+});
+
+describe('V20-P1-08 provider webhook autocomplete matches production trigger.payload.* envelope', () => {
+  it('resolves EVERY suggested Shopify orders/paid webhook path against apps/api envelope and executes compiled template in strict dry run', async () => {
+    const tagTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_add_order_tag')!;
+    const productionShopifyEnvelope = {
+      provider: 'shopify',
+      eventType: 'orders/paid',
+      deliveryId: 'del_shopify_4821',
+      shopDomain: 'espresso-store.myshopify.com',
+      verified: true,
+      receivedAt: '2026-12-30T12:00:00.000Z',
+      payload: {
+        id: '5678904821',
+        name: '#4821',
+        order_number: 4821,
+        total_price: '610.00',
+        currency: 'USD',
+        financial_status: 'paid',
+        fulfillment_status: 'unfulfilled',
+        email: 'vip@espresso.example',
+        customer: { id: 'cust_8800', email: 'vip@espresso.example' },
+        line_items: [{ id: 'li_1', sku: 'GRINDER-01', quantity: 1, price: '610.00' }],
+        tags: 'vip',
+        created_at: '2026-12-30T11:59:58Z',
+      },
+    };
+
+    const flow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-v20-webhook-envelope',
+      title: 'Shopify webhook envelope parity',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'on_order_paid',
+        type: 'webhook',
+        provider: 'shopify',
+        eventTypes: ['orders/paid'],
+        title: 'Shopify order paid',
+      },
+      nodes: [
+        {
+          id: 'tag_vip',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: tagTool.schemaHash,
+          sideEffects: 'idempotent',
+          args: { order_id: '', tag: '' },
+        },
+      ],
+      edges: [{ from: 'on_order_paid', port: 'out', to: 'tag_vip' }],
+    };
+
+    const triggerSuggestions = collectExpressionSuggestions(flow, 'tag_vip').filter(
+      item => item.source === 'trigger',
+    );
+    const paths = triggerSuggestions.map(item => item.path);
+
+    expect(paths).toContain('trigger.provider');
+    expect(paths).toContain('trigger.eventType');
+    expect(paths).toContain('trigger.deliveryId');
+    expect(paths).toContain('trigger.shopDomain');
+    expect(paths).toContain('trigger.verified');
+    expect(paths).toContain('trigger.receivedAt');
+    expect(paths).toContain('trigger.payload.id');
+    expect(paths).toContain('trigger.payload.name');
+    expect(paths).toContain('trigger.payload.total_price');
+    expect(paths).toContain('trigger.payload.customer.email');
+    expect(paths).toContain('trigger.payload.line_items');
+
+    expect(paths).not.toContain('trigger.id');
+    expect(paths).not.toContain('trigger.customer.email');
+    expect(paths).not.toContain('trigger.total_price');
+    expect(paths).not.toContain('trigger.order_number');
+    expect(paths).not.toContain('trigger.line_items');
+
+    for (const suggestion of triggerSuggestions) {
+      const value = evaluateKernelExpr(suggestion.path, { trigger: productionShopifyEnvelope });
+      expect(value, `Shopify webhook suggestion ${suggestion.path} resolved to null/undefined`).not.toBeNull();
+      expect(value, `Shopify webhook suggestion ${suggestion.path} resolved to undefined`).not.toBeUndefined();
+    }
+
+    const compiledOrderId = compileTemplateToFlowValue('{{ trigger.payload.id }}');
+    const compiledTag = compileTemplateToFlowValue('vip-{{ trigger.payload.customer.email }}');
+    expect(compiledOrderId.ok && compiledTag.ok).toBe(true);
+    if (!compiledOrderId.ok || !compiledTag.ok) return;
+
+    const executableFlow: FlowDefinition = {
+      schema: 'archway.flows.definition.v1',
+      slug: flow.slug,
+      title: flow.title,
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'on_order_paid',
+        type: 'webhook',
+        provider: 'shopify',
+        eventTypes: ['orders/paid'],
+      },
+      nodes: [
+        {
+          id: 'tag_vip',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: tagTool.schemaHash,
+          sideEffects: 'idempotent',
+          args: {
+            order_id: compiledOrderId.value,
+            tag: compiledTag.value,
+          },
+        },
+      ],
+      edges: [{ from: 'on_order_paid', port: 'out', to: 'tag_vip' }],
+    };
+
+    const sim = await simulateFlowDryRun(executableFlow, {
+      strictKernelExpr: true,
+      triggerPayload: productionShopifyEnvelope,
+    });
+    expect(sim.ok, JSON.stringify(sim)).toBe(true);
+    expect(sim.finalStatus).toBe('succeeded');
+    const tagArgs = (sim.steps.find(step => step.nodeId === 'tag_vip')?.output as Record<string, unknown>)
+      .args as Record<string, unknown>;
+    expect(tagArgs).toEqual({
+      order_id: '5678904821',
+      tag: 'vip-vip@espresso.example',
+    });
+  });
+
+  it('scopes Stripe webhooks and Shopify customer/product webhooks strictly under trigger.payload.* and connections_event under trigger.properties.*', () => {
+    const stripeFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'stripe-webhook-envelope',
+      title: 'Stripe webhook',
+      trigger: { id: 'start', type: 'webhook', provider: 'stripe', eventTypes: ['payment_intent.succeeded'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+    };
+    const stripeSuggestions = collectExpressionSuggestions(stripeFlow, 'next').filter(s => s.source === 'trigger');
+    const stripePaths = stripeSuggestions.map(s => s.path);
+    expect(stripePaths).toContain('trigger.payload.id');
+    expect(stripePaths).toContain('trigger.payload.data.object.id');
+    expect(stripePaths).toContain('trigger.payload.data.object.amount');
+    expect(stripePaths).not.toContain('trigger.id');
+    expect(stripePaths).not.toContain('trigger.data.object.id');
+
+    const productionStripeEnvelope = {
+      provider: 'stripe',
+      eventType: 'payment_intent.succeeded',
+      deliveryId: 'evt_1QSample',
+      verified: true,
+      receivedAt: '2026-12-30T12:00:00.000Z',
+      payload: {
+        id: 'evt_1QSample',
+        type: 'payment_intent.succeeded',
+        data: {
+          object: {
+            id: 'pi_123',
+            amount: 4900,
+            currency: 'usd',
+            customer: 'cus_99',
+            status: 'succeeded',
+          },
+        },
+      },
+    };
+    for (const suggestion of stripeSuggestions) {
+      const value = evaluateKernelExpr(suggestion.path, { trigger: productionStripeEnvelope });
+      expect(value, `Stripe webhook suggestion ${suggestion.path}`).not.toBeNull();
+      expect(value, `Stripe webhook suggestion ${suggestion.path}`).not.toBeUndefined();
+    }
+
+    const customerWebhookFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-customer-webhook',
+      title: 'Shopify customer webhook',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['customers/create'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+    };
+    const customerPaths = collectExpressionSuggestions(customerWebhookFlow, 'next')
+      .filter(s => s.source === 'trigger')
+      .map(s => s.path);
+    expect(customerPaths).toContain('trigger.payload.email');
+    expect(customerPaths).toContain('trigger.payload.orders_count');
+    expect(customerPaths).not.toContain('trigger.payload.total_price');
+    expect(customerPaths).not.toContain('trigger.email');
+
+    const connectionsFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-connections-event',
+      title: 'Shopify connections event',
+      trigger: { id: 'start', type: 'connections_event', eventName: 'order_paid' },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+    };
+    const connPaths = collectExpressionSuggestions(connectionsFlow, 'next')
+      .filter(s => s.source === 'trigger')
+      .map(s => s.path);
+    expect(connPaths).toContain('trigger.properties.total_price');
+    expect(connPaths).toContain('trigger.properties.customer.email');
+    expect(connPaths).not.toContain('trigger.total_price');
+    expect(connPaths).not.toContain('trigger.customer.email');
+  });
+});
+
+describe('V20-P2-01 decompileFlowValueToTemplate preserves concat string coercion semantics', () => {
+  it('marks concat("", trigger.id) and similar coercion forms lossless: false and preserves string evaluation "12"', () => {
+    const coercionCases = [
+      'concat("", trigger.id)',
+      'concat(trigger.id, "")',
+      'concat("", trigger.id, "")',
+      'concat("", 12)',
+      'concat("{", "{", trigger.id)',
+      'concat("{{ trigger.id }}", trigger.id)',
+    ];
+
+    for (const expr of coercionCases) {
+      const originalValue = { $expr: expr };
+      const decompiled = decompileFlowValueToTemplate(originalValue);
+      expect(decompiled.lossless, expr).toBe(false);
+
+      // Even if the fallback template text is compiled back, it MUST preserve the exact evaluated type and value
+      const recompiled = compileTemplateToFlowValue(decompiled.template);
+      expect(recompiled.ok, expr).toBe(true);
+      if (recompiled.ok && recompiled.compiledExpr) {
+        const ctx = { trigger: { id: 12 } };
+        const before = evaluateKernelExpr(expr, ctx);
+        const after = evaluateKernelExpr(recompiled.compiledExpr, ctx);
+        expect(after, expr).toBe(before);
+        expect(typeof after, expr).toBe('string');
+      }
+    }
+
+    // Exact Astra counterexample: concat("", trigger.id) with trigger.id = 12 stays string "12", NEVER number 12
+    const exact = decompileFlowValueToTemplate({ $expr: 'concat("", trigger.id)' });
+    expect(exact.lossless).toBe(false);
+    expect(exact.template).toBe('{{ concat("", trigger.id) }}');
+    const rt = compileTemplateToFlowValue(exact.template);
+    expect(rt.ok).toBe(true);
+    if (rt.ok && rt.compiledExpr) {
+      const evaluated = evaluateKernelExpr(rt.compiledExpr, { trigger: { id: 12 } });
+      expect(evaluated).toBe('12');
+      expect(typeof evaluated).toBe('string');
+    }
+
+    // Genuine lossless concat templates still round-trip cleanly with identical evaluated value and type
+    for (const losslessExpr of [
+      'concat("vip-", trigger.id)',
+      'concat(trigger.a, trigger.b)',
+      'concat(" ", trigger.id)',
+    ]) {
+      const dec = decompileFlowValueToTemplate({ $expr: losslessExpr });
+      expect(dec.lossless, losslessExpr).toBe(true);
+      const compiled = compileTemplateToFlowValue(dec.template);
+      expect(compiled.ok, losslessExpr).toBe(true);
+      if (compiled.ok && compiled.compiledExpr) {
+        const ctx = { trigger: { id: 12, a: 1, b: 2 } };
+        expect(evaluateKernelExpr(compiled.compiledExpr, ctx)).toBe(evaluateKernelExpr(losslessExpr, ctx));
+        expect(typeof evaluateKernelExpr(compiled.compiledExpr, ctx)).toBe('string');
+      }
+    }
   });
 });

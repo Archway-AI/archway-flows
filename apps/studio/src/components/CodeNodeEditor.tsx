@@ -23,6 +23,8 @@ import {
 } from '../lib/expression-autocomplete';
 import '../wave5c.css';
 
+export type CodeInputBindingState = 'omitted' | 'literal' | 'bound_pinned' | 'bound_unpinned';
+
 export interface CodeNodeEditorProps {
   value: string;
   language: CodeLanguage;
@@ -31,6 +33,8 @@ export interface CodeNodeEditorProps {
   previewInput?: unknown;
   contextSuggestions?: readonly ExpressionSuggestion[];
   inputExpr?: string;
+  inputBindingState?: CodeInputBindingState;
+  unpinnedSourceLabel?: string;
   onBindInputExpr?: (expr: string) => void;
   runner?: CodePreviewRunner | null;
   label?: string;
@@ -120,9 +124,11 @@ export function CodeNodeEditor({
   language,
   onChange,
   onLanguageChange,
-  previewInput = {},
+  previewInput,
   contextSuggestions,
   inputExpr,
+  inputBindingState,
+  unpinnedSourceLabel,
   onBindInputExpr,
   runner,
   label = 'Code',
@@ -135,18 +141,34 @@ export function CodeNodeEditor({
   const [showAllChips, setShowAllChips] = useState(false);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<CodePreviewResult | null>(null);
-  const suggestions = useMemo(() => buildInputSuggestions(previewInput), [previewInput]);
+  const effectivePreviewInput = previewInput === undefined ? null : previewInput;
+  const normalizedInputExpr = typeof inputExpr === 'string' ? inputExpr.trim() : '';
+  const effectiveBindingState: CodeInputBindingState =
+    inputBindingState ??
+    (normalizedInputExpr
+      ? effectivePreviewInput === null
+        ? 'bound_unpinned'
+        : 'bound_pinned'
+      : previewInput === undefined
+        ? 'omitted'
+        : 'literal');
+  const suggestions = useMemo(() => buildInputSuggestions(effectivePreviewInput), [effectivePreviewInput]);
   const bindableSources = useMemo(
     () => collectBindableCodeInputSources(contextSuggestions ?? []),
     [contextSuggestions],
   );
   const contextChips = useMemo(
-    () => buildCodeContextChips(contextSuggestions ?? [], previewInput, inputExpr),
-    [contextSuggestions, previewInput, inputExpr],
+    () => buildCodeContextChips(contextSuggestions ?? [], effectivePreviewInput, normalizedInputExpr),
+    [contextSuggestions, effectivePreviewInput, normalizedInputExpr],
   );
   const visibleChips = showAllChips ? contextChips : contextChips.slice(0, 8);
-  const normalizedInputExpr = inputExpr === undefined ? 'trigger' : inputExpr.trim();
   const hasMatchingBindOption = bindableSources.some(src => src.expr === normalizedInputExpr);
+  const showBindSelect = Boolean(onBindInputExpr && bindableSources.length > 0 && !disabled);
+  const showChipsBar =
+    contextChips.length > 0 ||
+    showBindSelect ||
+    effectiveBindingState === 'omitted' ||
+    effectiveBindingState === 'bound_unpinned';
   const highlighted = value.length <= HIGHLIGHT_MAX_CHARS;
   const visible = useMemo<InputSuggestion[]>(() => filterInputSuggestions(suggestions, query).slice(0, 60), [suggestions, query]);
 
@@ -171,7 +193,7 @@ export function CodeNodeEditor({
   const run = async () => {
     setRunning(true);
     try {
-      setResult(await runCodePreviewGuarded(value, language, previewInput, { flush: onChange, ...(runner === undefined ? {} : { runner }) }));
+      setResult(await runCodePreviewGuarded(value, language, effectivePreviewInput, { flush: onChange, ...(runner === undefined ? {} : { runner }) }));
     } finally {
       setRunning(false);
     }
@@ -203,20 +225,24 @@ export function CodeNodeEditor({
           <span>{running ? 'Running…' : 'Run preview'}</span>
         </button>
       </div>
-      {(contextChips.length > 0 || (onBindInputExpr && bindableSources.length > 1)) && (
+      {showChipsBar && (
         <div className="studio-code-chips" role="group" aria-label="Insert context fields">
           <div className="studio-code-chips-head">
             <span className="studio-code-chips-label">
-              Quick insert{normalizedInputExpr ? ` (input ← ${normalizedInputExpr})` : ' (input)'}
+              {effectiveBindingState === 'omitted'
+                ? 'Quick insert (unbound · input is null)'
+                : normalizedInputExpr
+                  ? `Quick insert (input ← ${normalizedInputExpr})`
+                  : 'Quick insert (input)'}
             </span>
-            {onBindInputExpr && bindableSources.length > 1 && !disabled && (
+            {showBindSelect && (
               <select
                 aria-label="Bind code input"
                 className="studio-code-bind-select mono"
                 value={hasMatchingBindOption ? normalizedInputExpr : ''}
                 onChange={event => {
                   const next = event.target.value;
-                  if (next) onBindInputExpr(next);
+                  if (next && onBindInputExpr) onBindInputExpr(next);
                 }}
               >
                 {!hasMatchingBindOption && (
@@ -232,6 +258,16 @@ export function CodeNodeEditor({
               </select>
             )}
           </div>
+          {effectiveBindingState === 'omitted' && (
+            <p className="w5c-code-warning" role="status" data-code-input-banner="omitted">
+              No input binding set — runtime input is null. Bind to Trigger or an upstream step to pass data.
+            </p>
+          )}
+          {effectiveBindingState === 'bound_unpinned' && (
+            <p className="w5c-code-warning" role="status" data-code-input-banner="unpinned">
+              Pin a sample on &ldquo;{unpinnedSourceLabel || normalizedInputExpr || 'upstream step'}&rdquo; to preview real data (current preview input is null).
+            </p>
+          )}
           {contextChips.length > 0 && (
             <div className="studio-code-chips-list">
               {visibleChips.map(chip => (
