@@ -68,7 +68,7 @@ export function createAirtableHandlers(cfg: AirtableProviderConfig): Record<stri
         .slice(0, 100);
 
       const rawNextOffset =
-        typeof response.json.offset === 'string' && response.json.offset.trim().length > 0
+        typeof response.json.offset === 'string' && response.json.offset.length > 0
           ? response.json.offset
           : undefined;
       const nextOffset = assertOpaqueCursorLength('airtable', 'next_offset', rawNextOffset, response.status);

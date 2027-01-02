@@ -50,7 +50,7 @@
       "id": "get_inventory",
       "type": "query",
       "tool": "shopify_get_inventory_data",
-      "schemaHash": "sha256:565cb15d4786091f65ebdb57c049b6f628b51a0760d67da4406e90fe639832ca",
+      "schemaHash": "sha256:15dbc1fa6a6f1730caef01655ab3fb846106f37bc1d4f7d554ccf6c999d4a48b",
       "sideEffects": "none",
       "args": {
         "query": {

@@ -724,7 +724,7 @@ interface ShopifyTokenManager {
 }
 
 function getShopifyMonotonicNowMs(cfg: ShopifyProviderConfig): () => number {
-  return cfg.monotonicNowMs ?? cfg.nowMs ?? (() => performance.now());
+  return cfg.monotonicNowMs ?? (() => performance.now());
 }
 
 function getShopifyWallClockNowMs(cfg: ShopifyProviderConfig): () => number {
@@ -929,26 +929,35 @@ interface ShopifyThrottleCostParams {
   readonly restoreRate: number;
 }
 
+export type ShopifyGraphqlExecutionCostState = 'zero' | 'positive' | 'unknown';
+
 export interface ShopifyGraphqlCostEvidence {
+  readonly executionCostState: ShopifyGraphqlExecutionCostState;
   readonly hasExecutionEvidence: boolean;
   readonly throttleCost?: ShopifyThrottleCostParams;
 }
 
 function inspectCostContainer(
   extensions: unknown,
-  acc: { hasExecutionEvidence: boolean; throttleCost?: ShopifyThrottleCostParams },
+  acc: { executionCostState: ShopifyGraphqlExecutionCostState; throttleCost?: ShopifyThrottleCostParams },
 ): void {
   if (!isObject(extensions) || !Object.hasOwn(extensions, 'cost')) return;
   const rawCost = extensions.cost;
   if (rawCost === undefined || rawCost === null) return;
   if (!isObject(rawCost)) {
-    acc.hasExecutionEvidence = true;
+    acc.executionCostState = 'positive';
     return;
   }
   if (Object.hasOwn(rawCost, 'actualQueryCost')) {
     const actual = rawCost.actualQueryCost;
-    if (actual !== undefined && actual !== null && actual !== 0) {
-      acc.hasExecutionEvidence = true;
+    if (actual !== undefined && actual !== null) {
+      if (Object.is(actual, 0)) {
+        if (acc.executionCostState === 'unknown') {
+          acc.executionCostState = 'zero';
+        }
+      } else {
+        acc.executionCostState = 'positive';
+      }
     }
   }
   if (!acc.throttleCost && isObject(rawCost.throttleStatus)) {
@@ -980,8 +989,8 @@ function inspectCostContainer(
 export function parseShopifyGraphqlCostEvidence(
   payload: Record<string, unknown>,
 ): ShopifyGraphqlCostEvidence {
-  const acc: { hasExecutionEvidence: boolean; throttleCost?: ShopifyThrottleCostParams } = {
-    hasExecutionEvidence: false,
+  const acc: { executionCostState: ShopifyGraphqlExecutionCostState; throttleCost?: ShopifyThrottleCostParams } = {
+    executionCostState: 'unknown',
   };
   inspectCostContainer(payload.extensions, acc);
   if (Array.isArray(payload.errors)) {
@@ -991,7 +1000,11 @@ export function parseShopifyGraphqlCostEvidence(
       }
     }
   }
-  return acc;
+  return {
+    executionCostState: acc.executionCostState,
+    hasExecutionEvidence: acc.executionCostState === 'positive',
+    ...(acc.throttleCost ? { throttleCost: acc.throttleCost } : {}),
+  };
 }
 
 function computeShopifyThrottleWaitMsFromEvidence(
@@ -1029,12 +1042,13 @@ interface ShopifyPreExecutionThrottleCheck {
 
 function inspectShopifyGraphqlThrottlePayload(
   payload: unknown,
+  operationKind: ShopifyGraphqlOperationKind,
 ): ShopifyPreExecutionThrottleCheck {
   if (!isObject(payload)) {
     return {
       isStrictPreExecutionThrottle: false,
       hasGraphqlErrors: false,
-      costEvidence: { hasExecutionEvidence: false },
+      costEvidence: { executionCostState: 'unknown', hasExecutionEvidence: false },
     };
   }
   const gqlErrors = payload.errors;
@@ -1046,10 +1060,14 @@ function inspectShopifyGraphqlThrottlePayload(
     };
   }
   const costEvidence = parseShopifyGraphqlCostEvidence(payload);
+  const costAllowsRetry =
+    operationKind === 'mutation'
+      ? costEvidence.executionCostState === 'zero'
+      : costEvidence.executionCostState !== 'positive';
   const isStrictPreExecutionThrottle =
     gqlErrors.every(isStrictPreExecutionThrottleError) &&
     hasNoResolvedGraphqlData(payload.data) &&
-    !costEvidence.hasExecutionEvidence;
+    costAllowsRetry;
   const first = gqlErrors[0];
   const firstErrorMessage =
     isObject(first) && typeof first.message === 'string' && first.message.trim()
@@ -1130,7 +1148,7 @@ async function shopifyGraphql(
       }
     } catch (error) {
       if (error instanceof CommerceMcpError && error.code === 'UPSTREAM_RATE_LIMITED') {
-        const check = inspectShopifyGraphqlThrottlePayload(error.responseJson);
+        const check = inspectShopifyGraphqlThrottlePayload(error.responseJson, operationKind);
         if (check.hasGraphqlErrors && !check.isStrictPreExecutionThrottle) {
           throw new CommerceMcpError(
             'UPSTREAM_GRAPHQL_ERROR',
@@ -1178,7 +1196,7 @@ async function shopifyGraphql(
         status: response.status,
       });
     }
-    const check = inspectShopifyGraphqlThrottlePayload(response.json);
+    const check = inspectShopifyGraphqlThrottlePayload(response.json, operationKind);
     if (check.hasGraphqlErrors) {
       if (check.isStrictPreExecutionThrottle) {
         const waitMs = computeShopifyThrottleWaitMsFromEvidence(
@@ -1398,9 +1416,10 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           }));
         const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
         const hasNextPage = pageInfo.hasNextPage === true;
-        const endCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
+        const rawEndCursor = typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
           ? pageInfo.endCursor
           : undefined;
+        const endCursor = assertOpaqueCursorLength('shopify', 'fulfillment_orders.endCursor', rawEndCursor);
         return { items, hasNextPage, endCursor };
       };
       const firstFoPage = parseFulfillmentOrderPage(order.fulfillmentOrders);
@@ -2743,10 +2762,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
             ? node.inventoryLevels.pageInfo
             : {};
         let itemHasNextPage = initialLevelPageInfo.hasNextPage === true;
-        let levelCursor =
+        const rawInitialLevelCursor =
           typeof initialLevelPageInfo.endCursor === 'string' && initialLevelPageInfo.endCursor.length > 0
             ? initialLevelPageInfo.endCursor
             : undefined;
+        let levelCursor = assertOpaqueCursorLength(
+          'shopify',
+          'inventory_levels.endCursor',
+          rawInitialLevelCursor,
+        );
         let pagesFetched = 1;
         let itemLocationsComplete = true;
 
@@ -2783,10 +2807,15 @@ export function createShopifyHandlers(cfg: ShopifyProviderConfig): Record<string
           inventoryLevels.push(...mapInventoryLevels(nextItem.inventoryLevels));
           const nextPageInfo = isObject(nextItem.inventoryLevels.pageInfo) ? nextItem.inventoryLevels.pageInfo : {};
           itemHasNextPage = nextPageInfo.hasNextPage === true;
-          const nextCursor =
+          const rawNextCursor =
             typeof nextPageInfo.endCursor === 'string' && nextPageInfo.endCursor.length > 0
               ? nextPageInfo.endCursor
               : undefined;
+          const nextCursor = assertOpaqueCursorLength(
+            'shopify',
+            'inventory_levels.endCursor',
+            rawNextCursor,
+          );
           if (itemHasNextPage && (!nextCursor || nextCursor === levelCursor)) {
             itemLocationsComplete = false;
             break;

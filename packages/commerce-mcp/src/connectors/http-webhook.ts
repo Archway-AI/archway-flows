@@ -405,9 +405,9 @@ export function createHttpWebhookHandlers(cfg: HttpWebhookProviderConfig): Recor
       });
 
       const rawNextCursor = isObject(response.json)
-        ? (typeof response.json.next_cursor === 'string' && response.json.next_cursor.trim().length > 0
+        ? (typeof response.json.next_cursor === 'string' && response.json.next_cursor.length > 0
             ? response.json.next_cursor
-            : typeof response.json.nextCursor === 'string' && response.json.nextCursor.trim().length > 0
+            : typeof response.json.nextCursor === 'string' && response.json.nextCursor.length > 0
               ? response.json.nextCursor
               : undefined)
         : undefined;

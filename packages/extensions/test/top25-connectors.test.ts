@@ -429,8 +429,8 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
   const discoveredPaginatedTools: string[] = [];
   for (const connector of TOP25_CONNECTOR_PACK) {
     for (const tool of connector.tools) {
-      const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
-      const outputProps = (tool.outputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
+      const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number; 'x-maxUtf8Bytes'?: number; pattern?: string }>;
+      const outputProps = (tool.outputSchema.properties ?? {}) as Record<string, { maxLength?: number; 'x-maxUtf8Bytes'?: number; pattern?: string }>;
       const matchedInputs = Object.keys(inputProps).filter(k => paginationFieldNames.has(k));
       const matchedOutputs = Object.keys(outputProps).filter(k => paginationFieldNames.has(k));
       if (matchedInputs.length > 0 || matchedOutputs.length > 0) {
@@ -443,12 +443,22 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
             MAX_OPAQUE_CURSOR_BYTES,
             `${tool.name}.inputSchema.${field}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
           );
+          assert.equal(
+            inputProps[field]?.['x-maxUtf8Bytes'],
+            MAX_OPAQUE_CURSOR_BYTES,
+            `${tool.name}.inputSchema.${field}['x-maxUtf8Bytes'] must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+          );
         }
         for (const field of matchedOutputs) {
           assert.equal(
             outputProps[field]?.maxLength,
             MAX_OPAQUE_CURSOR_BYTES,
             `${tool.name}.outputSchema.${field}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+          );
+          assert.equal(
+            outputProps[field]?.['x-maxUtf8Bytes'],
+            MAX_OPAQUE_CURSOR_BYTES,
+            `${tool.name}.outputSchema.${field}['x-maxUtf8Bytes'] must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
           );
         }
       }
@@ -463,26 +473,47 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
   for (const [toolName, inputField, outputField] of paginatedCursorContracts) {
     const tool = byName.get(toolName);
     assert.ok(tool, `missing tool ${toolName}`);
-    const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number }>;
-    const outputProps = (tool.outputSchema?.properties ?? {}) as Record<string, { maxLength?: number }>;
+    const inputProps = (tool.inputSchema.properties ?? {}) as Record<string, { maxLength?: number; 'x-maxUtf8Bytes'?: number; pattern?: string }>;
+    const outputProps = (tool.outputSchema?.properties ?? {}) as Record<string, { maxLength?: number; 'x-maxUtf8Bytes'?: number; pattern?: string }>;
     assert.equal(
       inputProps[inputField]?.maxLength,
       MAX_OPAQUE_CURSOR_BYTES,
       `${toolName}.inputSchema.${inputField}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
     );
     assert.equal(
+      inputProps[inputField]?.['x-maxUtf8Bytes'],
+      MAX_OPAQUE_CURSOR_BYTES,
+      `${toolName}.inputSchema.${inputField}['x-maxUtf8Bytes'] must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+    );
+    assert.equal(
       outputProps[outputField]?.maxLength,
       MAX_OPAQUE_CURSOR_BYTES,
       `${toolName}.outputSchema.${outputField}.maxLength must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
     );
+    assert.equal(
+      outputProps[outputField]?.['x-maxUtf8Bytes'],
+      MAX_OPAQUE_CURSOR_BYTES,
+      `${toolName}.outputSchema.${outputField}['x-maxUtf8Bytes'] must equal ${MAX_OPAQUE_CURSOR_BYTES}`,
+    );
   }
 
-  // V21-P1-06: 257-char cursor passes both output (end_cursor) and next-page input (after) schema validation
-  // on shopify_get_order_data, shopify_get_product_data, and shopify_get_inventory_data
+  // V22-P2-03: validateJsonSchema checks x-maxUtf8Bytes bounds and matchesJsonSchema enforces UTF-8 byte length
+  assert.equal(validateJsonSchema({ type: 'string', minLength: 1, maxLength: 4096, 'x-maxUtf8Bytes': 4096 }), true);
+  assert.equal(validateJsonSchema({ type: 'string', 'x-maxUtf8Bytes': -1 }), false);
+  assert.equal(validateJsonSchema({ type: 'string', 'x-maxUtf8Bytes': 1.5 }), false);
+  assert.equal(validateJsonSchema({ type: 'string', minLength: 10, 'x-maxUtf8Bytes': 9 }), false);
+
+  // V21-P1-06 & V22-P2-03: 257-char cursor and 4096-byte UTF-8 cursors pass, while 4097 ASCII and
+  // 2049 'é' chars (4098 UTF-8 bytes, < 4096 JS chars) are rejected by direct JSON Schema validation
   const cursor257 = `eyJsYXN0X2lkIjoxfQ_${'a'.repeat(238)}`;
   assert.equal(cursor257.length, 257);
   const cursor4096 = 'b'.repeat(MAX_OPAQUE_CURSOR_BYTES);
   const cursor4097 = 'c'.repeat(MAX_OPAQUE_CURSOR_BYTES + 1);
+  const accented4096Bytes = 'é'.repeat(2048);
+  const accented4098Bytes = 'é'.repeat(2049);
+  assert.equal(Buffer.byteLength(accented4096Bytes, 'utf8'), 4096);
+  assert.equal(Buffer.byteLength(accented4098Bytes, 'utf8'), 4098);
+  assert.equal([...accented4098Bytes].length, 2049);
   const shopifyDataFixtures: ReadonlyArray<{ readonly name: string; readonly output: (c: string) => Record<string, unknown> }> = [
     {
       name: 'shopify_get_order_data',
@@ -503,8 +534,34 @@ test('Astra v20 V20-P1-10 / V20-P2-07 / V20-P2-09: paginated Top-25 tools share 
     assert.equal(matchesJsonSchema({ after: cursor257 }, tool.inputSchema), true, `${fixture.name} input 257`);
     assert.equal(matchesJsonSchema(fixture.output(cursor4096), tool.outputSchema!), true, `${fixture.name} output 4096`);
     assert.equal(matchesJsonSchema({ after: cursor4096 }, tool.inputSchema), true, `${fixture.name} input 4096`);
+    assert.equal(matchesJsonSchema(fixture.output(accented4096Bytes), tool.outputSchema!), true, `${fixture.name} output 4096 UTF-8 bytes`);
+    assert.equal(matchesJsonSchema({ after: accented4096Bytes }, tool.inputSchema), true, `${fixture.name} input 4096 UTF-8 bytes`);
     assert.equal(matchesJsonSchema(fixture.output(cursor4097), tool.outputSchema!), false, `${fixture.name} output 4097 rejected`);
     assert.equal(matchesJsonSchema({ after: cursor4097 }, tool.inputSchema), false, `${fixture.name} input 4097 rejected`);
+    assert.equal(matchesJsonSchema(fixture.output(accented4098Bytes), tool.outputSchema!), false, `${fixture.name} output 4098 UTF-8 bytes rejected`);
+    assert.equal(matchesJsonSchema({ after: accented4098Bytes }, tool.inputSchema), false, `${fixture.name} input 4098 UTF-8 bytes rejected`);
+  }
+
+  // V22-P2-04: ShipStation & GitHub page cursors enforce canonical positive-integer pattern ^[1-9][0-9]*$ at schema level
+  for (const toolName of ['shipstation_list_awaiting_shipments', 'github_list_pull_requests'] as const) {
+    const tool = byName.get(toolName)!;
+    assert.equal(validateJsonSchema(tool.inputSchema, 0, { strictPatterns: true }), true, `${toolName} strict input pattern`);
+    assert.equal(validateJsonSchema(tool.outputSchema, 0, { strictPatterns: true }), true, `${toolName} strict output pattern`);
+    const inputCursor = (tool.inputSchema.properties as Record<string, { pattern?: string }>).cursor;
+    const outputCursor = (tool.outputSchema!.properties as Record<string, { pattern?: string }>).next_cursor;
+    assert.equal(inputCursor?.pattern, '^[1-9][0-9]*$', `${toolName} input pattern`);
+    assert.equal(outputCursor?.pattern, '^[1-9][0-9]*$', `${toolName} output pattern`);
+
+    const baseInput = toolName === 'github_list_pull_requests' ? { repo: 'archway/storefront' } : {};
+    const baseOutput = toolName === 'github_list_pull_requests' ? { pull_requests: [] } : { shipments: [] };
+    for (const validPage of ['1', '2', '1000000']) {
+      assert.equal(matchesJsonSchema({ ...baseInput, cursor: validPage }, tool.inputSchema), true, `${toolName} input ${validPage}`);
+      assert.equal(matchesJsonSchema({ ...baseOutput, next_cursor: validPage }, tool.outputSchema!), true, `${toolName} output ${validPage}`);
+    }
+    for (const invalidPage of ['01', '0002', '0', '-1', ' 2 ', '1e2', 'abc']) {
+      assert.equal(matchesJsonSchema({ ...baseInput, cursor: invalidPage }, tool.inputSchema), false, `${toolName} input rejects ${invalidPage}`);
+      assert.equal(matchesJsonSchema({ ...baseOutput, next_cursor: invalidPage }, tool.outputSchema!), false, `${toolName} output rejects ${invalidPage}`);
+    }
   }
 
   const sfContacts = byName.get('salesforce_search_contacts')!;

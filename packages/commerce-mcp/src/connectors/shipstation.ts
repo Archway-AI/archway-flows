@@ -175,18 +175,46 @@ export function createShipStationHandlers(cfg: ShipStationProviderConfig): Recor
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .slice(0, 100);
 
-      const currentPage =
-        typeof response.json.page === 'number' &&
-        Number.isSafeInteger(response.json.page) &&
-        response.json.page >= 1
-          ? response.json.page
-          : page;
-      const totalPages =
-        typeof response.json.pages === 'number' &&
-        Number.isSafeInteger(response.json.pages) &&
-        response.json.pages >= 1
-          ? response.json.pages
-          : currentPage;
+      const rawPage = response.json.page;
+      const rawPages = response.json.pages;
+      let totalPages = 0;
+      if (rawPages !== undefined) {
+        if (typeof rawPages !== 'number' || !Number.isSafeInteger(rawPages) || rawPages < 0) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            'shipstation response pages must be a non-negative integer',
+            { provider: 'shipstation', status: response.status },
+          );
+        }
+        totalPages = rawPages;
+      }
+
+      let currentPage: number;
+      if (rawPage !== undefined) {
+        if (
+          typeof rawPage !== 'number' ||
+          !Number.isSafeInteger(rawPage) ||
+          rawPage < 1 ||
+          rawPage > MAX_SHIPSTATION_PAGE ||
+          rawPage !== page
+        ) {
+          throw new CommerceMcpError(
+            'UPSTREAM_ERROR',
+            `shipstation response page (${String(rawPage)}) did not match requested page ${page}`,
+            { provider: 'shipstation', status: response.status },
+          );
+        }
+        currentPage = rawPage;
+      } else if (page > 1 || totalPages > 1) {
+        throw new CommerceMcpError(
+          'UPSTREAM_ERROR',
+          `shipstation response omitted page for requested page ${page}`,
+          { provider: 'shipstation', status: response.status },
+        );
+      } else {
+        currentPage = page;
+      }
+
       const rawNextCursor = currentPage < totalPages
         ? String(parseShipStationPageCursor(String(currentPage + 1), 'UPSTREAM_ERROR', response.status))
         : undefined;

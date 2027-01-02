@@ -148,7 +148,7 @@ export function createLinearHandlers(cfg: LinearProviderConfig): Record<string, 
 
       const pageInfo = isObject(conn.pageInfo) ? conn.pageInfo : {};
       const rawNextCursor =
-        pageInfo.hasNextPage === true && typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.trim().length > 0
+        pageInfo.hasNextPage === true && typeof pageInfo.endCursor === 'string' && pageInfo.endCursor.length > 0
           ? pageInfo.endCursor
           : undefined;
       const nextCursor = assertOpaqueCursorLength('linear', 'next_cursor', rawNextCursor);
