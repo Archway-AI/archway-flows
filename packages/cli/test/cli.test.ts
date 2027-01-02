@@ -3334,11 +3334,11 @@ test('diff --fail-on-risk catches draft-to-live write activation and live write 
   assert.equal(disabledOut.riskFlags.length, 0);
 });
 
-test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write activation and all 4 manual confirmation removal counterexamples', async (t) => {
+test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write activation (item, after_loop, done) while leaving out unflagged, and catches all 4 manual confirmation removal counterexamples', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-v21-'));
   t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
 
-  // 1. V21-P1-02: Edge-defined for_each draft -> live (direct item edge, multi-hop item chain, and after_loop excluded)
+  // 1. Edge-defined for_each draft -> live activates item, after_loop, and done writes, while out executes in both
   const makeEdgeLoopFlow = (draft: boolean, multiHop: boolean) => ({
     schema: 'archway.flows.definition.v1',
     slug: 'cli-edge-loop-activation',
@@ -3364,6 +3364,14 @@ test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write 
         body: { done: true },
         idempotencyKey: { $expr: 'trigger.id' },
       },
+      {
+        id: 'out_write',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/always',
+        body: { always: true },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
     ],
     edges: [
       { from: 'start', port: 'out', to: 'each' },
@@ -3374,6 +3382,7 @@ test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write 
           ]
         : [{ from: 'each', port: 'item', to: 'send' }]),
       { from: 'each', port: 'after_loop', to: 'after_write' },
+      { from: 'each', port: 'out', to: 'out_write' },
     ],
   });
 
@@ -3398,11 +3407,116 @@ test('diff --fail-on-risk exits 2 for edge-defined for_each draft-to-live write 
       out.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'send'),
       `${label}: expected external_write_activated on send, got ${JSON.stringify(out.riskFlags)}`,
     );
-    assert.equal(
-      out.riskFlags.some(f => f.target === 'after_write'),
-      false,
-      `${label}: after_loop node must not be flagged as part of loop body`,
+    assert.ok(
+      out.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'after_write'),
+      `${label}: expected external_write_activated on after_write, got ${JSON.stringify(out.riskFlags)}`,
     );
+    assert.equal(
+      out.riskFlags.some(f => f.target === 'out_write'),
+      false,
+      `${label}: out port node executes in both draft and live and must not be flagged`,
+    );
+  }
+
+  // 1b. V22-P1-04: All 3 Astra v22 continuation-port rows verified against strict dry-run execution + diff --fail-on-risk
+  const triggerInput = JSON.stringify({ id: 'evt_v22_cli', items: [{ id: 'item_1' }] });
+  const makeContinuationPortFlow = (port: 'after_loop' | 'done' | 'out', draft: boolean) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: `cli-v22-foreach-${port.replace(/_/g, '-')}`,
+    title: `CLI V22 ForEach ${port}`,
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        ...(draft ? { runMode: 'draft' } : {}),
+      },
+      { id: 'item_noop', type: 'noop' },
+      {
+        id: 'post_continuation',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/finalize',
+        body: { eventId: { $expr: 'trigger.id' } },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'each' },
+      { from: 'each', port: 'item', to: 'item_noop' },
+      { from: 'each', port, to: 'post_continuation' },
+    ],
+  });
+
+  for (const [port, expectedExit, shouldActivate] of [
+    ['after_loop', 2, true],
+    ['done', 2, true],
+    ['out', 0, false],
+  ] as const) {
+    const beforePath = join(workDir, `v22-${port}-before.flow.json`);
+    const afterPath = join(workDir, `v22-${port}-after.flow.json`);
+    await writeFile(beforePath, JSON.stringify(makeContinuationPortFlow(port, true), null, 2));
+    await writeFile(afterPath, JSON.stringify(makeContinuationPortFlow(port, false), null, 2));
+
+    const simBeforeCap = capture();
+    assert.equal(
+      await runCli(['test', beforePath, '--input', triggerInput, '--strict', '--dry-run'], simBeforeCap.io),
+      0,
+      `strict dry-run before failed for ${port}: ${simBeforeCap.err()}`,
+    );
+    const simBeforeOut = JSON.parse(simBeforeCap.out()) as {
+      ok: boolean;
+      steps: Array<{ nodeId: string }>;
+    };
+    assert.equal(simBeforeOut.ok, true, `before dry-run ok for ${port}`);
+    assert.equal(
+      simBeforeOut.steps.some(s => s.nodeId === 'post_continuation'),
+      !shouldActivate,
+      `before strict runtime parity mismatch for ${port}`,
+    );
+
+    const simAfterCap = capture();
+    assert.equal(
+      await runCli(['test', afterPath, '--input', triggerInput, '--strict', '--dry-run'], simAfterCap.io),
+      0,
+      `strict dry-run after failed for ${port}: ${simAfterCap.err()}`,
+    );
+    const simAfterOut = JSON.parse(simAfterCap.out()) as {
+      ok: boolean;
+      steps: Array<{ nodeId: string }>;
+    };
+    assert.equal(simAfterOut.ok, true, `after dry-run ok for ${port}`);
+    assert.equal(
+      simAfterOut.steps.some(s => s.nodeId === 'post_continuation'),
+      true,
+      `after strict runtime parity mismatch for ${port}`,
+    );
+
+    const diffCap = capture();
+    assert.equal(
+      await runCli(['diff', beforePath, afterPath, '--fail-on-risk', '--json'], diffCap.io),
+      expectedExit,
+      `diff --fail-on-risk exit mismatch for ${port}`,
+    );
+    const diffOut = JSON.parse(diffCap.out()) as {
+      ok: boolean;
+      riskGateFailed: boolean;
+      summary: { hasRiskFlags: boolean };
+      riskFlags: Array<{ kind: string; target: string }>;
+    };
+    assert.equal(diffOut.ok, !shouldActivate, port);
+    assert.equal(diffOut.riskGateFailed, shouldActivate, port);
+    assert.equal(diffOut.summary.hasRiskFlags, shouldActivate, port);
+    assert.equal(
+      diffOut.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'post_continuation'),
+      shouldActivate,
+      `${port}: unexpected riskFlags ${JSON.stringify(diffOut.riskFlags)}`,
+    );
+    if (!shouldActivate) {
+      assert.equal(diffOut.riskFlags.length, 0, port);
+    }
   }
 
   // 2. V21-P1-03: All 4 manual confirmation removal counterexamples on HTTP POST exit 2 under --fail-on-risk
