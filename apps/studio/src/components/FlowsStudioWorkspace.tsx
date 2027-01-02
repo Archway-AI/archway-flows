@@ -512,11 +512,13 @@ export function FlowsStudioWorkspace({
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpQuery, setJumpQuery] = useState('');
   const [jumpActiveIndex, setJumpActiveIndex] = useState(0);
+  const [jumpNavTick, setJumpNavTick] = useState(0);
   const jumpListId = useId();
   const jumpInputRef = useRef<HTMLInputElement>(null);
   const jumpPopoverRef = useRef<HTMLDivElement>(null);
   const jumpTriggerRef = useRef<HTMLButtonElement>(null);
   const jumpReturnFocusRef = useRef<HTMLElement | null>(null);
+  const jumpOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [assistantQuery, setAssistantQuery] = useState('');
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -1279,6 +1281,11 @@ export function FlowsStudioWorkspace({
   const boundedJumpIndex =
     jumpMatches.length > 0 ? Math.max(0, Math.min(jumpActiveIndex, jumpMatches.length - 1)) : 0;
   const jumpModalBlockedRef = useRef(false);
+
+  useEffect(() => {
+    if (!jumpOpen || jumpNavTick === 0) return;
+    jumpOptionRefs.current[boundedJumpIndex]?.scrollIntoView?.({ block: 'nearest' });
+  }, [jumpOpen, boundedJumpIndex, jumpNavTick]);
 
   const openJump = useCallback((origin?: HTMLElement | null) => {
     jumpReturnFocusRef.current = origin ?? (document.activeElement as HTMLElement | null);
@@ -3002,9 +3009,11 @@ export function FlowsStudioWorkspace({
                               if (event.key === 'ArrowDown' && jumpMatches.length > 0) {
                                 event.preventDefault();
                                 setJumpActiveIndex(index => (index + 1) % jumpMatches.length);
+                                setJumpNavTick(tick => tick + 1);
                               } else if (event.key === 'ArrowUp' && jumpMatches.length > 0) {
                                 event.preventDefault();
                                 setJumpActiveIndex(index => (index - 1 + jumpMatches.length) % jumpMatches.length);
+                                setJumpNavTick(tick => tick + 1);
                               } else if (event.key === 'Enter' && jumpMatches[boundedJumpIndex]) {
                                 event.preventDefault();
                                 handleJumpToStep(jumpMatches[boundedJumpIndex]!);
@@ -3033,28 +3042,34 @@ export function FlowsStudioWorkspace({
                           {jumpMatches.length === 0 ? (
                             <p className="studio-jump-empty">No matching steps</p>
                           ) : (
-                            jumpMatches.map((step, index) => {
-                              const active = index === boundedJumpIndex;
-                              return (
-                                <button
-                                  key={`${step.selectableId}:${step.id}`}
-                                  id={`${jumpListId}-opt-${index}`}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={active}
-                                  className={`studio-jump-option${active ? ' is-active' : ''}`}
-                                  onMouseEnter={() => setJumpActiveIndex(index)}
-                                  onClick={() => handleJumpToStep(step)}
-                                >
-                                  <span className="studio-jump-option-title">{step.title}</span>
-                                  <span className="studio-jump-option-meta">
-                                    <code className="mono">{step.id}</code>
-                                    <span>{step.toolName ?? step.type}</span>
-                                    {step.parentLoopTitle && <span>in {step.parentLoopTitle}</span>}
-                                  </span>
-                                </button>
-                              );
-                            })
+                            (() => {
+                              jumpOptionRefs.current.length = jumpMatches.length;
+                              return jumpMatches.map((step, index) => {
+                                const active = index === boundedJumpIndex;
+                                return (
+                                  <button
+                                    key={`${step.selectableId}:${step.id}`}
+                                    ref={el => {
+                                      jumpOptionRefs.current[index] = el;
+                                    }}
+                                    id={`${jumpListId}-opt-${index}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={active}
+                                    className={`studio-jump-option${active ? ' is-active' : ''}`}
+                                    onMouseEnter={() => setJumpActiveIndex(index)}
+                                    onClick={() => handleJumpToStep(step)}
+                                  >
+                                    <span className="studio-jump-option-title">{step.title}</span>
+                                    <span className="studio-jump-option-meta">
+                                      <code className="mono">{step.id}</code>
+                                      <span>{step.toolName ?? step.type}</span>
+                                      {step.parentLoopTitle && <span>in {step.parentLoopTitle}</span>}
+                                    </span>
+                                  </button>
+                                );
+                              });
+                            })()
                           )}
                         </div>
                         <div className="studio-jump-foot" aria-hidden="true">

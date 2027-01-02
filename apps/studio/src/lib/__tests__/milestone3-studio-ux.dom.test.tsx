@@ -527,12 +527,14 @@ describe('Template capability readiness classification and filtering', () => {
     expect(zeroToolReadiness.label).toBe('Ready to activate');
     expect(zeroToolReadiness.requiredTools).toEqual([]);
 
-    // Catalog-only template (`linear_create_issue` is NOT in the 12 built-in executable providers)
-    // stays `needs_integration` / `unsupported` until live Connect discovery supplies it.
+    // All 25 Top-25 providers (including `linear_create_issue`) ship built-in executable standalone
+    // handlers in `commerce-mcp`, so when unconfigured they classify as `needs_account` / `configuration_required`
+    // (never `needs_integration`), while estate-only tools (`commerce_get_order`, `helpdesk_get_ticket`) remain `needs_integration`.
     const linearTpl = getStudioTemplate('support-intake-form-routing')!;
-    expect(standaloneStates.get('support-intake-form-routing')?.state).toBe('needs_integration');
-    expect(standaloneStates.get('support-intake-form-routing')?.providerCapability.state).toBe('unsupported');
-    expect(standaloneStates.get('support-intake-form-routing')?.missingTools).toContain('linear_create_issue');
+    expect(linearTpl).toBeDefined();
+    expect(standaloneStates.get('support-intake-form-routing')?.state).toBe('needs_account');
+    expect(standaloneStates.get('support-intake-form-routing')?.providerCapability.state).toBe('configuration_required');
+    expect(standaloneStates.get('support-intake-form-routing')?.missingTools).toEqual([]);
 
     expect(standaloneStates.get('ops-webhook-sync-enrichment')?.state).toBe('needs_account');
     expect(standaloneStates.get('ops-webhook-sync-enrichment')?.label).toBe(TEMPLATE_READINESS_LABELS.needs_account);
@@ -584,7 +586,8 @@ describe('Template capability readiness classification and filtering', () => {
     expect(shopifyLiveWithAccount.state).toBe('ready');
     expect(shopifyLiveWithAccount.providerCapability.state).toBe('connected');
 
-    // Catalog-only Linear template cannot be enabled by credentials alone; live discovery is required.
+    // Linear is a built-in executable standalone provider; without live discovery it stays `needs_account`,
+    // and once live discovery returns `linear_create_issue` alongside a connected account it becomes `ready`.
     expect(
       classifyTemplateReadiness(linearTpl, {
         standaloneMode: true,
@@ -592,7 +595,7 @@ describe('Template capability readiness classification and filtering', () => {
           { profileSlug: 'linear', displayName: 'Linear', enabled: true, status: 'connected' },
         ],
       }).state,
-    ).toBe('needs_integration');
+    ).toBe('needs_account');
     expect(
       classifyTemplateReadiness(linearTpl, {
         standaloneMode: true,
@@ -1725,16 +1728,29 @@ describe('Provider capability and template readiness across catalog, demo, and l
     expect(unconfiguredExecutableSibling.providerCapability.state).toBe('configuration_required');
     expect(unconfiguredExecutableSibling.providerCapability.label).toBe('Configuration required');
 
-    // Catalog-only sibling (linear_create_issue) absent from live discovery -> External integration required + unsupported.
+    // Built-in executable sibling (linear_create_issue, now part of the 25 built-in providers)
+    // absent from live discovery -> Configure accounts + Configuration required.
     const linearTpl = getStudioTemplate('support-intake-form-routing')!;
-    const catalogOnlySibling = classifyTemplateReadiness(linearTpl, {
+    const linearSibling = classifyTemplateReadiness(linearTpl, {
       standaloneMode: true,
       liveDiscovery,
     });
-    expect(catalogOnlySibling.state).toBe('needs_integration');
-    expect(catalogOnlySibling.label).toBe('External integration required');
-    expect(catalogOnlySibling.providerCapability.state).toBe('unsupported');
-    expect(catalogOnlySibling.providerCapability.label).toBe('Requires paired Connect / external service');
+    expect(linearSibling.state).toBe('needs_account');
+    expect(linearSibling.label).toBe('Configure accounts');
+    expect(linearSibling.providerCapability.state).toBe('configuration_required');
+    expect(linearSibling.providerCapability.label).toBe('Configuration required');
+
+    // Estate-only sibling (`commerce_get_order`, no built-in standalone handler) absent from live discovery
+    // -> External integration required + unsupported.
+    const estateTpl = getStudioTemplate('commerce-high-value-order-hold')!;
+    const estateSibling = classifyTemplateReadiness(estateTpl, {
+      standaloneMode: true,
+      liveDiscovery,
+    });
+    expect(estateSibling.state).toBe('needs_integration');
+    expect(estateSibling.label).toBe('External integration required');
+    expect(estateSibling.providerCapability.state).toBe('unsupported');
+    expect(estateSibling.providerCapability.label).toBe('Requires paired Connect / external service');
   });
 
   it('renders Configuration required (never Connected) in TemplatesPage when live Connect discovery returns zero tools or fails, and renders Demo mode / Connected accurately', async () => {
@@ -1870,9 +1886,9 @@ describe('Provider capability and template readiness across catalog, demo, and l
   });
 });
 
-describe('Demo mode normalization and standalone executable vs catalog-only tool separation', () => {
-  function buildSimulatedSixtyTools(): PinnedConnectToolDescriptor[] {
-    const baseTools = exportTop25ConnectTools()
+describe('Demo mode normalization and 25-provider / 88-tool standalone executable capability classification', () => {
+  function buildSimulatedBuiltinTools(): PinnedConnectToolDescriptor[] {
+    return exportTop25ConnectTools()
       .filter(tool => BUILT_IN_EXECUTABLE_PROVIDERS.has(tool.connectorSlug))
       .map<PinnedConnectToolDescriptor>(tool => ({
         name: tool.name,
@@ -1880,39 +1896,29 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
         inputSchema: tool.inputSchema,
         schemaHash: tool.schemaHash,
       }));
-    const result = [...baseTools];
-    let idx = 1;
-    while (result.length < 60) {
-      result.push({
-        name: `shopify_demo_builtin_tool_${idx++}`,
-        description: `Built-in commerce-mcp tool ${idx}`,
-        inputSchema: { type: 'object', properties: {} },
-      });
-    }
-    return result.slice(0, 60);
   }
 
   it('classifies demo-mode discovery payloads as Ready to simulate and Demo mode, never Ready to activate or Connected', async () => {
-    const sixtyTools = buildSimulatedSixtyTools();
-    expect(sixtyTools).toHaveLength(60);
+    const builtinTools = buildSimulatedBuiltinTools();
+    expect(builtinTools).toHaveLength(88);
 
     // Direct normalizeConnectDiscovery + classifyProviderCapability (workspace & tool level).
     const directNormalized = normalizeConnectDiscovery({
       available: true,
       demoMode: true,
       runtimeMode: 'demo',
-      tools: sixtyTools,
+      tools: builtinTools,
     });
     expect(directNormalized.status).toBe('demo');
     expect(directNormalized.demoMode).toBe(true);
     expect(directNormalized.runtimeMode).toBe('demo');
-    expect(directNormalized.tools).toHaveLength(60);
+    expect(directNormalized.tools).toHaveLength(88);
 
     const workspaceCap = classifyProviderCapability({ liveDiscovery: directNormalized });
     expect(workspaceCap.state).toBe('demo');
     expect(workspaceCap.label).toBe('Demo mode');
     expect(workspaceCap.label).not.toBe('Connected');
-    expect(workspaceCap.liveToolCount).toBe(60);
+    expect(workspaceCap.liveToolCount).toBe(88);
 
     const shopifyToolCap = classifyProviderCapability({
       requiredTools: ['shopify_get_order'],
@@ -1935,14 +1941,14 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
 
     // End-to-end through FlowsApiClient + createApiDataSource across every demo/runtimeMode response shape.
     const demoPayloads: Array<Record<string, unknown>> = [
-      { available: true, demoMode: true, runtimeMode: 'demo', tools: sixtyTools },
-      { liveAvailable: true, demoMode: true, runtimeMode: 'demo', tools: sixtyTools },
-      { live_available: true, demo_mode: true, runtime_mode: 'demo', tools: sixtyTools },
-      { liveAvailable: true, runtimeMode: 'demo', tools: sixtyTools },
-      { liveAvailable: true, runtime_mode: 'demo', tools: sixtyTools },
-      { liveAvailable: true, _meta: { mode: 'demo' }, tools: sixtyTools },
-      { liveAvailable: true, _meta: { demoMode: true }, tools: sixtyTools },
-      { liveAvailable: true, _meta: { simulated: true }, tools: sixtyTools },
+      { available: true, demoMode: true, runtimeMode: 'demo', tools: builtinTools },
+      { liveAvailable: true, demoMode: true, runtimeMode: 'demo', tools: builtinTools },
+      { live_available: true, demo_mode: true, runtime_mode: 'demo', tools: builtinTools },
+      { liveAvailable: true, runtimeMode: 'demo', tools: builtinTools },
+      { liveAvailable: true, runtime_mode: 'demo', tools: builtinTools },
+      { liveAvailable: true, _meta: { mode: 'demo' }, tools: builtinTools },
+      { liveAvailable: true, _meta: { demoMode: true }, tools: builtinTools },
+      { liveAvailable: true, _meta: { simulated: true }, tools: builtinTools },
     ];
 
     for (const payload of demoPayloads) {
@@ -1955,7 +1961,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       expect(discovered.liveAvailable).toBe(true);
       expect(discovered.demoMode).toBe(true);
       expect(discovered.runtimeMode).toBe('demo');
-      expect(discovered.tools).toHaveLength(60);
+      expect(discovered.tools).toHaveLength(88);
 
       const normalized = normalizeConnectDiscovery(discovered);
       expect(normalized.status).toBe('demo');
@@ -1975,7 +1981,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       expect(toolCap.label).toBe('Demo mode');
     }
 
-    // TemplatesPage rendered with { available: true, demoMode: true, runtimeMode: 'demo', tools: [...60 tools] }
+    // TemplatesPage rendered with { available: true, demoMode: true, runtimeMode: 'demo', tools: [...88 tools] }
     // defaults to Ready to simulate and renders Demo mode with ZERO Ready to activate or Connected badges.
     mockApiDataSource.listExtensions.mockResolvedValue(PROVIDER_MANIFESTS as unknown as ExtensionManifest[]);
     mockApiDataSource.listConnectTools.mockResolvedValue({
@@ -1983,7 +1989,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       available: true,
       demoMode: true,
       runtimeMode: 'demo',
-      tools: sixtyTools,
+      tools: builtinTools,
       skippedCount: 0,
       truncated: false,
     });
@@ -1996,25 +2002,40 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
     expect(host.querySelectorAll('[data-provider-state="connected"]')).toHaveLength(0);
   });
 
-  it('separates the 12 built-in executable providers from catalog-only tools', () => {
+  it('classifies all 25 Top-25 providers (88 tools) as built-in executable with 0 catalog-only Top-25 tools, while external/estate tools stay unsupported', () => {
     expect([...BUILT_IN_EXECUTABLE_PROVIDERS].sort()).toEqual([
+      'airtable',
+      'attentive',
+      'github',
       'google_sheets',
       'gorgias',
+      'http_webhook',
       'hubspot',
+      'intercom',
+      'jira',
       'klaviyo',
+      'linear',
       'loop_returns',
+      'notion',
+      'postgres',
+      'postmark',
       'recharge',
       'resend',
+      'salesforce',
+      'segment',
       'shipstation',
       'shopify',
       'slack',
       'stripe',
+      'twilio',
       'zendesk',
     ]);
+    expect(BUILT_IN_EXECUTABLE_PROVIDERS.size).toBe(25);
+    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.size).toBe(88);
+    expect(CATALOG_ONLY_TOOL_NAMES.size).toBe(0);
     expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('shopify_get_order')).toBe(true);
-    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('postmark_send_email')).toBe(false);
-    expect(CATALOG_ONLY_TOOL_NAMES.has('postmark_send_email')).toBe(true);
-    expect(CATALOG_ONLY_TOOL_NAMES.size).toBe(28);
+    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('postmark_send_email')).toBe(true);
+    expect(STANDALONE_EXECUTABLE_TOOL_NAMES.has('linear_create_issue')).toBe(true);
 
     const emptyDiscovery = normalizeConnectDiscovery({
       liveAvailable: true,
@@ -2023,19 +2044,16 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       truncated: false,
     });
 
-    // postmark_send_email (catalog-only, absent from live discovery) -> unsupported (NEVER Configuration required).
+    // postmark_send_email is now a built-in executable provider -> configuration_required when unconfigured.
     const postmarkCap = classifyProviderCapability({
       requiredTools: ['postmark_send_email'],
       liveDiscovery: emptyDiscovery,
     });
-    expect(postmarkCap.state).toBe('unsupported');
-    expect(postmarkCap.label).toBe('Requires paired Connect / external service');
-    expect(postmarkCap.label).not.toBe('Configuration required');
-    expect(postmarkCap.unsupportedTools).toEqual(['postmark_send_email']);
-    expect(postmarkCap.reason).toMatch(/no built-in standalone handler/i);
-    expect(postmarkCap.reason).toMatch(/credentials alone/i);
+    expect(postmarkCap.state).toBe('configuration_required');
+    expect(postmarkCap.label).toBe('Configuration required');
+    expect(postmarkCap.missingLiveTools).toEqual(['postmark_send_email']);
+    expect(postmarkCap.unsupportedTools).toEqual([]);
 
-    // Even inside classifyTemplateReadiness, a template calling postmark_send_email classifies as unsupported / needs_integration.
     const postmarkTemplate = {
       apps: ['postmark'],
       definition: {
@@ -2051,12 +2069,43 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       standaloneMode: true,
       liveDiscovery: emptyDiscovery,
     });
-    expect(postmarkReadiness.state).toBe('needs_integration');
-    expect(postmarkReadiness.label).toBe('External integration required');
-    expect(postmarkReadiness.providerCapability.state).toBe('unsupported');
-    expect(postmarkReadiness.providerCapability.label).toBe('Requires paired Connect / external service');
-    expect(postmarkReadiness.providerCapability.label).not.toBe('Configuration required');
-    expect(postmarkReadiness.missingTools).toEqual(['postmark_send_email']);
+    expect(postmarkReadiness.state).toBe('needs_account');
+    expect(postmarkReadiness.label).toBe('Configure accounts');
+    expect(postmarkReadiness.providerCapability.state).toBe('configuration_required');
+    expect(postmarkReadiness.providerCapability.label).toBe('Configuration required');
+    expect(postmarkReadiness.missingTools).toEqual([]);
+
+    // Custom / estate tool with no built-in standalone handler -> unsupported (NEVER Configuration required).
+    const externalCap = classifyProviderCapability({
+      requiredTools: ['custom_erp_sync'],
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(externalCap.state).toBe('unsupported');
+    expect(externalCap.label).toBe('Requires paired Connect / external service');
+    expect(externalCap.label).not.toBe('Configuration required');
+    expect(externalCap.unsupportedTools).toEqual(['custom_erp_sync']);
+    expect(externalCap.reason).toMatch(/no built-in standalone handler/i);
+
+    const externalTemplate = {
+      apps: ['custom_erp'],
+      definition: {
+        schema: 'archway.flows.definition.v1',
+        slug: 'custom-erp-sync',
+        title: 'Custom ERP sync',
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [{ id: 'sync_erp', type: 'connect_tool', tool: 'custom_erp_sync' }],
+        edges: [{ from: 'start', port: 'out', to: 'sync_erp' }],
+      } as unknown as Parameters<typeof classifyTemplateReadiness>[0]['definition'],
+    };
+    const externalReadiness = classifyTemplateReadiness(externalTemplate, {
+      standaloneMode: true,
+      liveDiscovery: emptyDiscovery,
+    });
+    expect(externalReadiness.state).toBe('needs_integration');
+    expect(externalReadiness.label).toBe('External integration required');
+    expect(externalReadiness.providerCapability.state).toBe('unsupported');
+    expect(externalReadiness.providerCapability.label).toBe('Requires paired Connect / external service');
+    expect(externalReadiness.missingTools).toEqual(['custom_erp_sync']);
 
     // shopify_get_order (built-in executable, absent from live discovery) -> configuration_required.
     const shopifyCap = classifyProviderCapability({
@@ -2079,7 +2128,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
   });
 
   it('treats non-live or unrecognized runtimeMode (e.g. catalog) as configuration_required / needs_account while keeping explicit live and legacy live discovery connected', async () => {
-    const sixtyTools = buildSimulatedSixtyTools();
+    const builtinTools = buildSimulatedBuiltinTools();
     const shopifyTpl = getStudioTemplate('ops-assistant-chat-triage')!;
 
     for (const nonLiveMode of ['catalog', 'offline', 'unrecognized_mode']) {
@@ -2087,7 +2136,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
         available: true,
         demoMode: false,
         runtimeMode: nonLiveMode,
-        tools: sixtyTools,
+        tools: builtinTools,
       });
       expect(normalized.status).toBe('unknown');
       expect(normalized.tools).toEqual([]);
@@ -2122,7 +2171,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
           status: 'live',
           demoMode: false,
           runtimeMode: nonLiveMode,
-          tools: sixtyTools,
+          tools: builtinTools,
         },
       });
       expect(directReadiness.state).toBe('needs_account');
@@ -2131,8 +2180,8 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
 
     // Explicit runtimeMode: 'live' AND legacy live discovery (no runtimeMode) both report Connected / Ready to activate.
     for (const livePayload of [
-      { available: true, demoMode: false, runtimeMode: 'live', tools: sixtyTools },
-      { liveAvailable: true, tools: sixtyTools },
+      { available: true, demoMode: false, runtimeMode: 'live', tools: builtinTools },
+      { liveAvailable: true, tools: builtinTools },
     ]) {
       const liveNormalized = normalizeConnectDiscovery(livePayload);
       expect(liveNormalized.status).toBe('live');
@@ -2160,7 +2209,7 @@ describe('Demo mode normalization and standalone executable vs catalog-only tool
       available: true,
       demoMode: false,
       runtimeMode: 'catalog',
-      tools: sixtyTools,
+      tools: builtinTools,
       skippedCount: 0,
       truncated: false,
     });
@@ -2432,7 +2481,8 @@ describe('Guided merchant configuration checklist and pre-activation summary', (
     expect(unconfiguredSummary.providerState.state).toBe('configuration_required');
     expect(unconfiguredSummary.providerState.label).toBe('Configuration required');
 
-    const unsupportedFlow: StudioFlow = {
+    // Postmark is now a built-in executable provider (all 25 Top-25 providers), so unconfigured -> configuration_required.
+    const postmarkFlow: StudioFlow = {
       schema: 'archway.flows.definition.v1',
       slug: 'postmark-sample',
       title: 'Postmark Sample',
@@ -2448,6 +2498,29 @@ describe('Guided merchant configuration checklist and pre-activation summary', (
         },
       ],
       edges: [{ from: 'start', port: 'out', to: 'send_postmark' }],
+    };
+    const postmarkSummary = buildPreActivationSummary(postmarkFlow, null);
+    expect(postmarkSummary.providerState.state).toBe('configuration_required');
+    expect(postmarkSummary.providerState.label).toBe('Configuration required');
+    expect(postmarkSummary.placeholderDefaults).toHaveLength(2);
+
+    // Custom / external tool with no built-in standalone handler still classifies as unsupported.
+    const unsupportedFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'external-erp-sample',
+      title: 'External ERP Sample',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'sync_erp',
+          type: 'connect_tool',
+          title: 'Sync external ERP',
+          tool: 'custom_erp_sync',
+          sideEffects: 'non_idempotent',
+          args: { from: 'billing@store.example', to: 'concierge@store.example' },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'sync_erp' }],
     };
     const unsupportedSummary = buildPreActivationSummary(unsupportedFlow, null);
     expect(unsupportedSummary.providerState.state).toBe('unsupported');

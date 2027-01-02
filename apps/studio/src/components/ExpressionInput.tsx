@@ -1,11 +1,15 @@
 'use client';
 
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   applyExpressionSuggestion,
+  compileTemplateToFlowValue,
+  decompileFlowValueToTemplate,
+  encodeKernelStringLiteral,
   filterExpressionSuggestions,
   findActiveExpressionToken,
   shouldAutoOpenExpressionToken,
+  validateKernelExprSyntax,
   type ExpressionInputMode,
   type ExpressionSuggestion,
 } from '../lib/expression-autocomplete';
@@ -49,24 +53,43 @@ export function ExpressionInput({
   const wrapperRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [cursorPos, setCursorPos] = useState(value.length);
   const [open, setOpen] = useState(false);
+  const [manualAnchor, setManualAnchor] = useState<number | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [keyboardNavTick, setKeyboardNavTick] = useState(0);
 
   const clampedCursor = Math.max(0, Math.min(cursorPos, value.length));
   const activeToken = useMemo(
-    () => findActiveExpressionToken(value, clampedCursor, mode),
-    [value, clampedCursor, mode],
+    () =>
+      findActiveExpressionToken(value, clampedCursor, mode, {
+        manual: open && manualAnchor !== null,
+        manualAnchor,
+      }),
+    [value, clampedCursor, mode, open, manualAnchor],
   );
 
   const filtered = useMemo(() => {
-    if (!open || !activeToken) return [];
+    if (!open || !activeToken || mode === 'literal') return [];
     return filterExpressionSuggestions(suggestions, activeToken.query).slice(0, MAX_VISIBLE_SUGGESTIONS);
-  }, [open, activeToken, suggestions]);
+  }, [open, activeToken, suggestions, mode]);
 
-  const isOpen = open && !disabled && activeToken !== null && filtered.length > 0;
+  const isOpen = open && !disabled && mode !== 'literal' && activeToken !== null && filtered.length > 0;
   const boundedIndex = filtered.length > 0 ? Math.max(0, Math.min(activeIndex, filtered.length - 1)) : -1;
   const activeOptionId = isOpen && boundedIndex >= 0 ? `${listboxId}-opt-${boundedIndex}` : undefined;
+
+  useEffect(() => {
+    if (mode === 'literal') {
+      setOpen(false);
+      setManualAnchor(null);
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    if (!isOpen || boundedIndex < 0 || keyboardNavTick === 0) return;
+    optionRefs.current[boundedIndex]?.scrollIntoView?.({ block: 'nearest' });
+  }, [isOpen, boundedIndex, keyboardNavTick]);
 
   const currentField = (): HTMLInputElement | HTMLTextAreaElement | null =>
     multiline ? textareaRef.current : inputRef.current;
@@ -89,6 +112,7 @@ export function ExpressionInput({
     onChange(applied.value);
     setCursorPos(applied.cursor);
     setOpen(false);
+    setManualAnchor(null);
     setActiveIndex(0);
     window.requestAnimationFrame(() => {
       const el = currentField();
@@ -105,46 +129,57 @@ export function ExpressionInput({
   const handleValueChange = (nextValue: string, nextCursor: number) => {
     onChange(nextValue);
     setCursorPos(nextCursor);
-    const token = findActiveExpressionToken(nextValue, nextCursor, mode);
-    if (shouldAutoOpenExpressionToken(token, mode, suggestions)) {
+    if (mode === 'literal') {
+      setOpen(false);
+      setManualAnchor(null);
+      return;
+    }
+
+    let nextAnchor = manualAnchor;
+    if (nextAnchor !== null && nextCursor < nextAnchor) {
+      nextAnchor = null;
+      setManualAnchor(null);
+    }
+
+    const token = findActiveExpressionToken(nextValue, nextCursor, mode, {
+      manual: open && nextAnchor !== null,
+      manualAnchor: nextAnchor,
+    });
+
+    if (token?.insideBraces && nextAnchor !== null) {
+      nextAnchor = null;
+      setManualAnchor(null);
+    }
+
+    if (nextAnchor !== null && token && !token.insideBraces) {
+      setOpen(true);
+      setActiveIndex(0);
+    } else if (shouldAutoOpenExpressionToken(token, mode, suggestions)) {
       setOpen(true);
       setActiveIndex(0);
     } else if (!token) {
       setOpen(false);
+      setManualAnchor(null);
     } else if (mode === 'expr' && !token.query) {
       setOpen(false);
     }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    if (disabled) return;
+    if (disabled || mode === 'literal') return;
     if (event.ctrlKey && !event.altKey && (event.code === 'Space' || event.key === ' ')) {
       event.preventDefault();
       const nextCursor = readCursor(event.currentTarget, value.length);
       setCursorPos(nextCursor);
       const token = findActiveExpressionToken(value, nextCursor, mode);
       if (token) {
+        setManualAnchor(null);
         setOpen(true);
         setActiveIndex(0);
       } else if (mode === 'template') {
-        const before = value.slice(0, nextCursor);
-        const after = value.slice(nextCursor);
-        const inserted = `${before}{{ ${after}`;
-        const updatedCursor = nextCursor + 3;
-        onChange(inserted);
-        setCursorPos(updatedCursor);
+        setManualAnchor(nextCursor);
         setOpen(true);
         setActiveIndex(0);
-        window.requestAnimationFrame(() => {
-          const el = currentField();
-          if (!el) return;
-          el.focus();
-          try {
-            el.setSelectionRange(updatedCursor, updatedCursor);
-          } catch {
-            return;
-          }
-        });
       }
       return;
     }
@@ -154,12 +189,14 @@ export function ExpressionInput({
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setActiveIndex(index => (index + 1) % filtered.length);
+      setKeyboardNavTick(tick => tick + 1);
       return;
     }
 
     if (event.key === 'ArrowUp') {
       event.preventDefault();
       setActiveIndex(index => (index - 1 + filtered.length) % filtered.length);
+      setKeyboardNavTick(tick => tick + 1);
       return;
     }
 
@@ -176,6 +213,7 @@ export function ExpressionInput({
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
+      setManualAnchor(null);
       setActiveIndex(0);
     }
   };
@@ -184,17 +222,27 @@ export function ExpressionInput({
     const nextCursor = readCursor(element, value.length);
     setCursorPos(nextCursor);
     if (open) {
-      const token = findActiveExpressionToken(value, nextCursor, mode);
-      if (!token) setOpen(false);
+      const anchor = manualAnchor !== null && nextCursor >= manualAnchor ? manualAnchor : null;
+      if (anchor !== manualAnchor) setManualAnchor(anchor);
+      const token = findActiveExpressionToken(value, nextCursor, mode, {
+        manual: anchor !== null,
+        manualAnchor: anchor,
+      });
+      if (!token) {
+        setOpen(false);
+        setManualAnchor(null);
+      }
     }
   };
 
+  optionRefs.current.length = filtered.length;
+
   const commonProps = {
     id,
-    role: 'combobox' as const,
+    role: mode === 'literal' ? undefined : ('combobox' as const),
     'aria-label': ariaLabel,
-    'aria-expanded': isOpen,
-    'aria-autocomplete': 'list' as const,
+    'aria-expanded': mode === 'literal' ? undefined : isOpen,
+    'aria-autocomplete': mode === 'literal' ? undefined : ('list' as const),
     'aria-controls': isOpen ? listboxId : undefined,
     'aria-activedescendant': activeOptionId,
     'aria-describedby': ariaDescribedBy,
@@ -210,6 +258,7 @@ export function ExpressionInput({
     onBlur: (event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       if (wrapperRef.current?.contains(event.relatedTarget as Node | null)) return;
       setOpen(false);
+      setManualAnchor(null);
     },
   };
 
@@ -253,6 +302,9 @@ export function ExpressionInput({
             return (
               <button
                 key={`${item.source}:${item.path}`}
+                ref={el => {
+                  optionRefs.current[index] = el;
+                }}
                 id={`${listboxId}-opt-${index}`}
                 type="button"
                 role="option"
@@ -287,6 +339,391 @@ export function ExpressionInput({
             );
           })}
         </div>
+      )}
+    </div>
+  );
+}
+
+function readExprString(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 1 && typeof record.$expr === 'string' ? record.$expr : undefined;
+}
+
+function serializeFlowValueSig(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function deriveInitialAuthoringMode(value: unknown): ExpressionInputMode {
+  if (readExprString(value) !== undefined) return 'expr';
+  if (typeof value === 'string' && value.includes('{{')) return 'literal';
+  return 'template';
+}
+
+export interface TemplateExpressionFieldProps {
+  readonly fieldKey: string;
+  readonly label: string;
+  readonly ariaLabel: string;
+  readonly exprAriaLabel?: string;
+  readonly value: unknown;
+  readonly onChange: (nextValue: string | { readonly $expr: string } | undefined) => void;
+  readonly suggestions: readonly ExpressionSuggestion[];
+  readonly emptyValue?: '' | undefined;
+  readonly defaultExprSeed?: string;
+  readonly multiline?: boolean;
+  readonly rows?: number;
+  readonly disabled?: boolean;
+  readonly placeholder?: string;
+  readonly exprPlaceholder?: string;
+  readonly literalPlaceholder?: string;
+  readonly helpText?: string;
+  readonly required?: boolean;
+  readonly dataAttribute?: string;
+}
+
+interface ModeStash {
+  expr?: string;
+  template?: string;
+  literal?: string;
+}
+
+const AUTHORING_MODE_OPTIONS: ReadonlyArray<{
+  readonly id: ExpressionInputMode;
+  readonly label: string;
+  readonly title: string;
+}> = [
+  { id: 'template', label: 'Template', title: 'Compile {{ ... }} placeholders into executable $expr' },
+  { id: 'expr', label: '$expr', title: 'Write raw kernel expression syntax' },
+  { id: 'literal', label: 'Literal', title: 'Save plain text verbatim without interpolation' },
+];
+
+/**
+ * Authoring control for expression-bearing string fields (HTTP URL/body, LLM/Agent
+ * instructions, Connect tool string arguments). Compiles `Template` `{{ ... }}`
+ * inputs into validated `{ $expr }` values that the simulator and worker actually
+ * evaluate, preserves expressions losslessly across `Template` / `$expr` / `Literal`
+ * mode switches, and surfaces inline syntax feedback instead of saving broken placeholders.
+ */
+export function TemplateExpressionField({
+  fieldKey,
+  label,
+  ariaLabel,
+  exprAriaLabel,
+  value,
+  onChange,
+  suggestions,
+  emptyValue = '',
+  defaultExprSeed = '',
+  multiline = false,
+  rows = 3,
+  disabled = false,
+  placeholder,
+  exprPlaceholder,
+  literalPlaceholder,
+  helpText,
+  required = false,
+  dataAttribute,
+}: TemplateExpressionFieldProps) {
+  const hintId = useId();
+  const [trackedKey, setTrackedKey] = useState(fieldKey);
+  const [syncedValueSig, setSyncedValueSig] = useState(() => serializeFlowValueSig(value));
+  const [mode, setMode] = useState<ExpressionInputMode>(() => deriveInitialAuthoringMode(value));
+  const [draft, setDraft] = useState<string | null>(null);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [stash, setStash] = useState<ModeStash>({});
+
+  const valueSig = serializeFlowValueSig(value);
+
+  if (trackedKey !== fieldKey) {
+    setTrackedKey(fieldKey);
+    setSyncedValueSig(valueSig);
+    setMode(deriveInitialAuthoringMode(value));
+    setDraft(null);
+    setDraftError(null);
+    setStash({});
+  } else if (valueSig !== syncedValueSig) {
+    // External update (e.g. Undo/Redo or outside mutation): clear stale draft and reconcile mode.
+    setSyncedValueSig(valueSig);
+    if (draft !== null) setDraft(null);
+    if (draftError !== null) setDraftError(null);
+    const incomingExpr = readExprString(value);
+    if (incomingExpr !== undefined) {
+      if (mode === 'literal') {
+        setMode('expr');
+      } else if (mode === 'template') {
+        const decompiled = decompileFlowValueToTemplate(value);
+        if (!decompiled.lossless) {
+          setMode('expr');
+        }
+      }
+    } else if (typeof value === 'string' && mode === 'expr') {
+      setMode(value.includes('{{') ? 'literal' : 'template');
+    }
+  }
+
+  const exprVal = readExprString(value);
+  const decompiled = useMemo(
+    () => (mode === 'template' ? decompileFlowValueToTemplate(value) : null),
+    [mode, value],
+  );
+
+  const displayedText = (() => {
+    if (draft !== null) return draft;
+    if (mode === 'expr') return exprVal ?? (typeof value === 'string' ? value : '');
+    if (mode === 'literal') return typeof value === 'string' ? value : decompileFlowValueToTemplate(value).template;
+    return decompiled ? decompiled.template : typeof value === 'string' ? value : '';
+  })();
+
+  const exprSyntaxError = useMemo(() => {
+    if (mode !== 'expr' || !displayedText.trim()) return null;
+    const check = validateKernelExprSyntax(displayedText);
+    return check.ok ? null : check.error;
+  }, [mode, displayedText]);
+
+  const activeError = mode === 'template' ? draftError : exprSyntaxError;
+
+  const commit = (nextVal: string | { readonly $expr: string } | undefined) => {
+    setSyncedValueSig(serializeFlowValueSig(nextVal));
+    onChange(nextVal);
+  };
+
+  const handleInputChange = (nextText: string) => {
+    if (mode === 'literal') {
+      setStash(prev => ({ ...prev, literal: nextText }));
+      setDraft(null);
+      setDraftError(null);
+      commit(nextText === '' ? emptyValue : nextText);
+      return;
+    }
+
+    if (mode === 'expr') {
+      setStash(prev => ({ ...prev, expr: nextText }));
+      setDraft(null);
+      setDraftError(null);
+      commit({ $expr: nextText });
+      return;
+    }
+
+    // mode === 'template'
+    setStash(prev => ({ ...prev, template: nextText }));
+    if (nextText === '') {
+      setDraft(null);
+      setDraftError(null);
+      commit(emptyValue);
+      return;
+    }
+
+    const compiled = compileTemplateToFlowValue(nextText);
+    if (!compiled.ok) {
+      setDraft(nextText);
+      setDraftError(compiled.error);
+      return;
+    }
+
+    if (compiled.compiledExpr !== undefined) {
+      setStash(prev => ({ ...prev, template: nextText, expr: compiled.compiledExpr }));
+    }
+    setDraft(null);
+    setDraftError(null);
+    commit(compiled.value);
+  };
+
+  const handleSwitchMode = (targetMode: ExpressionInputMode) => {
+    if (disabled || targetMode === mode) return;
+
+    const nextStash: ModeStash = { ...stash };
+    if (mode === 'expr' && displayedText) {
+      nextStash.expr = displayedText;
+    } else if (mode === 'template' && displayedText) {
+      nextStash.template = displayedText;
+    } else if (mode === 'literal' && displayedText) {
+      nextStash.literal = displayedText;
+    }
+
+    if (targetMode === 'template') {
+      setMode('template');
+      if (mode === 'expr') {
+        if (exprVal !== undefined) {
+          const dec = decompileFlowValueToTemplate(value);
+          if (dec.lossless) {
+            setDraft(null);
+            setDraftError(null);
+            if (dec.template) nextStash.template = dec.template;
+          } else {
+            setDraft(dec.template);
+            setDraftError('Complex expression kept as-is; edit to recompile or switch back to $expr.');
+          }
+        } else {
+          setDraft(null);
+          setDraftError(null);
+        }
+        setStash(nextStash);
+        return;
+      }
+
+      // literal -> template
+      const candidate = typeof value === 'string' ? value : (nextStash.template ?? '');
+      if (candidate === '') {
+        setStash(nextStash);
+        setDraft(null);
+        setDraftError(null);
+        commit(emptyValue);
+        return;
+      }
+      const compiled = compileTemplateToFlowValue(candidate);
+      if (compiled.ok) {
+        if (compiled.compiledExpr !== undefined) {
+          nextStash.expr = compiled.compiledExpr;
+        }
+        setStash(nextStash);
+        setDraft(null);
+        setDraftError(null);
+        commit(compiled.value);
+      } else {
+        setStash(nextStash);
+        setDraft(candidate);
+        setDraftError(compiled.error);
+      }
+      return;
+    }
+
+    if (targetMode === 'expr') {
+      setMode('expr');
+      setDraft(null);
+      setDraftError(null);
+      if (exprVal !== undefined) {
+        setStash(nextStash);
+        return;
+      }
+      if (mode === 'literal' && nextStash.expr && displayedText === nextStash.literal) {
+        setStash(nextStash);
+        commit({ $expr: nextStash.expr });
+        return;
+      }
+      const sourceText = draft ?? displayedText;
+      if (sourceText) {
+        const compiled = compileTemplateToFlowValue(sourceText);
+        if (compiled.ok && compiled.compiledExpr !== undefined) {
+          nextStash.expr = compiled.compiledExpr;
+          setStash(nextStash);
+          commit({ $expr: compiled.compiledExpr });
+          return;
+        }
+        if (validateKernelExprSyntax(sourceText).ok) {
+          const trimmed = sourceText.trim();
+          nextStash.expr = trimmed;
+          setStash(nextStash);
+          commit({ $expr: trimmed });
+          return;
+        }
+        const encodedLiteral = encodeKernelStringLiteral(sourceText);
+        nextStash.expr = encodedLiteral;
+        setStash(nextStash);
+        commit({ $expr: encodedLiteral });
+        return;
+      }
+      const seed = nextStash.expr ?? defaultExprSeed;
+      setStash(nextStash);
+      commit({ $expr: seed });
+      return;
+    }
+
+    // targetMode === 'literal'
+    setMode('literal');
+    setDraft(null);
+    setDraftError(null);
+    if (draft !== null) {
+      nextStash.literal = draft;
+      setStash(nextStash);
+      commit(draft === '' ? emptyValue : draft);
+      return;
+    }
+    if (typeof value === 'string') {
+      nextStash.literal = value;
+      setStash(nextStash);
+      return;
+    }
+    if (exprVal !== undefined) {
+      nextStash.expr = exprVal;
+      const dec = decompileFlowValueToTemplate(value);
+      const nextLiteral = dec.template || nextStash.literal || exprVal;
+      nextStash.literal = nextLiteral;
+      setStash(nextStash);
+      commit(nextLiteral === '' ? emptyValue : nextLiteral);
+      return;
+    }
+    const nextLiteral = nextStash.literal ?? '';
+    nextStash.literal = nextLiteral;
+    setStash(nextStash);
+    commit(nextLiteral === '' ? emptyValue : nextLiteral);
+  };
+
+  const resolvedAriaLabel = mode === 'expr' && exprAriaLabel ? exprAriaLabel : ariaLabel;
+  const resolvedPlaceholder =
+    mode === 'expr'
+      ? exprPlaceholder ?? placeholder
+      : mode === 'literal'
+        ? literalPlaceholder ?? placeholder
+        : placeholder;
+
+  return (
+    <div
+      className="studio-field"
+      data-authoring-mode={mode}
+      data-compiled-expr={exprVal}
+    >
+      <div className="studio-field-heading">
+        <span className="studio-field-label">
+          {label}
+          {required && <span className="studio-sr-only"> required</span>}
+        </span>
+        {!disabled && (
+          <div className="studio-segmented studio-expr-mode-group" role="group" aria-label={`${label} mode`}>
+            {AUTHORING_MODE_OPTIONS.map(option => (
+              <button
+                key={option.id}
+                type="button"
+                className="studio-segment-btn"
+                aria-pressed={mode === option.id}
+                title={option.title}
+                onClick={() => handleSwitchMode(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {helpText && <p className="studio-help">{helpText}</p>}
+      <ExpressionInput
+        ariaLabel={resolvedAriaLabel}
+        ariaDescribedBy={activeError ? hintId : undefined}
+        ariaInvalid={Boolean(activeError)}
+        mode={mode}
+        multiline={multiline}
+        rows={rows}
+        value={displayedText}
+        suggestions={suggestions}
+        disabled={disabled}
+        placeholder={resolvedPlaceholder}
+        dataAttribute={dataAttribute}
+        onChange={handleInputChange}
+      />
+      {activeError && (
+        <p
+          id={hintId}
+          className="studio-expr-hint is-error"
+          role="status"
+          data-template-error={mode === 'template' ? 'true' : undefined}
+          data-expr-syntax-error={mode === 'expr' ? 'true' : undefined}
+        >
+          {activeError}
+        </p>
       )}
     </div>
   );

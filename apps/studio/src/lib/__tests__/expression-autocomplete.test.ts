@@ -1,10 +1,23 @@
-import { KERNEL_EXPR_FUNCTIONS } from '@archwayai/flows-config';
+import {
+  KERNEL_EXPR_FUNCTIONS,
+  evaluateKernelExpr,
+  parseKernelExpr,
+  simulateFlowDryRun,
+  validateFlowDefinition,
+  type FlowDefinition,
+} from '@archwayai/flows-config';
+import { exportTop25ConnectTools } from '@archwayai/flows-extensions';
 import { describe, expect, it } from 'vitest';
+import { executeCodePreview, runCodePreview } from '../code-editor-utils';
 import {
   applyExpressionSuggestion,
   buildCodeContextChips,
+  collectBindableCodeInputSources,
   collectExpressionSuggestions,
   collectJumpableSteps,
+  compileTemplateToFlowValue,
+  decompileFlowValueToTemplate,
+  encodeKernelStringLiteral,
   filterExpressionSuggestions,
   filterJumpableSteps,
   findActiveExpressionToken,
@@ -86,7 +99,17 @@ describe('collectExpressionSuggestions', () => {
   it('derives canonical trigger fields for webhook, schedule, manual, form, and chat triggers', () => {
     const cases: Array<[StudioFlow['trigger'], string[]]> = [
       [{ id: 't', type: 'webhook' }, ['trigger.body', 'trigger.headers', 'trigger.query']],
-      [{ id: 't', type: 'schedule', cron: '0 9 * * *' }, ['trigger.scheduled_at', 'trigger.run_at', 'trigger.cron', 'trigger.timezone']],
+      [
+        { id: 't', type: 'schedule', cron: '0 9 * * *' },
+        [
+          'trigger.scheduledAt',
+          'trigger.executionId',
+          'trigger.event_id',
+          'trigger.scheduleId',
+          'trigger.flowId',
+          'trigger.type',
+        ],
+      ],
       [{ id: 't', type: 'manual' }, ['trigger.actor', 'trigger.triggered_at', 'trigger.input']],
       [
         { id: 't', type: 'form', fields: [{ name: 'company_email', type: 'email', label: 'Company email' }] },
@@ -117,9 +140,14 @@ describe('collectExpressionSuggestions', () => {
     const paths = suggestions.map(item => item.path);
 
     expect(paths).toContain('steps.fetch_order.output');
-    expect(paths).toContain('steps.fetch_order.output.order.id');
-    expect(paths).toContain('steps.fetch_order.output.order.total_price');
-    expect(paths).toContain('steps.fetch_order.output.order.fulfillment_status');
+    expect(paths).toContain('steps.fetch_order.output.order_id');
+    expect(paths).toContain('steps.fetch_order.output.total_price');
+    expect(paths).toContain('steps.fetch_order.output.fulfillment_status');
+    expect(paths).toContain('steps.fetch_order.output.email');
+    expect(paths).toContain('steps.fetch_order.output.customer_id');
+    expect(paths).not.toContain('steps.fetch_order.output.order.id');
+    expect(paths).not.toContain('steps.fetch_order.output.order.total_price');
+    expect(paths).not.toContain('steps.fetch_order.output.order.customer.email');
     expect(paths).toContain('steps.risk_llm.output.text');
     expect(paths).toContain('steps.risk_llm.output.json');
     expect(paths).toContain('steps.risk_llm.output.model');
@@ -401,12 +429,661 @@ describe('token detection, filtering, and application', () => {
       'trigger',
     );
     expect(chips.some(chip => chip.insertText === 'input.order_number')).toBe(true);
-    expect(chips.some(chip => chip.insertText === 'steps.fetch_order.output.order.total_price')).toBe(true);
+    expect(chips.every(chip => chip.insertText === 'input' || chip.insertText.startsWith('input.') || chip.insertText.startsWith('input['))).toBe(true);
+    expect(chips.some(chip => chip.insertText.startsWith('steps.'))).toBe(false);
+    expect(chips.some(chip => chip.insertText.startsWith('trigger.'))).toBe(false);
+    expect(chips.some(chip => chip.insertText.startsWith('vars.'))).toBe(false);
+    expect(chips.some(chip => chip.insertText.startsWith('loop.'))).toBe(false);
+
+    const stepBoundChips = buildCodeContextChips(
+      collectExpressionSuggestions(flow, 'capture'),
+      undefined,
+      'steps.fetch_order.output',
+    );
+    expect(stepBoundChips.some(chip => chip.insertText === 'input.total_price')).toBe(true);
+    expect(stepBoundChips.some(chip => chip.insertText === 'input.order_id')).toBe(true);
+    expect(stepBoundChips.every(chip => chip.insertText === 'input' || chip.insertText.startsWith('input.') || chip.insertText.startsWith('input['))).toBe(true);
+
+    const bindable = collectBindableCodeInputSources(collectExpressionSuggestions(flow, 'capture'));
+    expect(bindable.map(entry => entry.expr)).toEqual(
+      expect.arrayContaining(['trigger', 'steps.fetch_order.output', 'steps.risk_llm.output']),
+    );
 
     const steps = collectJumpableSteps(flow);
     expect(steps.some(step => step.id === 'tag_sku' && step.selectableId === 'line_loop' && step.parentLoopTitle === 'Each line item')).toBe(true);
     expect(filterJumpableSteps(steps, 'shopify_capture_payment')[0]?.id).toBe('capture');
     expect(filterJumpableSteps(steps, 'tag_sku')[0]?.selectableId).toBe('line_loop');
     expect(filterJumpableSteps(steps, 'approval')[0]?.id).toBe('review');
+  });
+});
+
+describe('P1-03 bidirectional template <-> kernel $expr compilation and simulation execution', () => {
+  it('compiles plain literals, pure single tokens, interpolated templates, and escaped strings into validated kernel $expr', () => {
+    expect(compileTemplateToFlowValue('https://api.example.com/orders')).toEqual({
+      ok: true,
+      value: 'https://api.example.com/orders',
+      isDynamic: false,
+    });
+
+    const single = compileTemplateToFlowValue('{{ trigger.payload.id }}');
+    expect(single).toEqual({
+      ok: true,
+      value: { $expr: 'trigger.payload.id' },
+      compiledExpr: 'trigger.payload.id',
+      isDynamic: true,
+    });
+
+    const interpolated = compileTemplateToFlowValue('vip-{{ trigger.customer.email }}');
+    expect(interpolated).toEqual({
+      ok: true,
+      value: { $expr: 'concat("vip-", trigger.customer.email)' },
+      compiledExpr: 'concat("vip-", trigger.customer.email)',
+      isDynamic: true,
+    });
+
+    const multi = compileTemplateToFlowValue(
+      'Order {{ trigger.payload.name }}: {{ steps.fetch.output.total_price }}',
+    );
+    expect(multi).toEqual({
+      ok: true,
+      value: { $expr: 'concat("Order ", trigger.payload.name, ": ", steps.fetch.output.total_price)' },
+      compiledExpr: 'concat("Order ", trigger.payload.name, ": ", steps.fetch.output.total_price)',
+      isDynamic: true,
+    });
+
+    // Special characters (quotes, backslashes, newlines, tabs, nested JSON closing braces)
+    const escapedTemplate = '{"note":"Line 1\\n\\t\\"{{ trigger.id }}\\"\\\\end"}';
+    const escaped = compileTemplateToFlowValue(escapedTemplate);
+    expect(escaped.ok).toBe(true);
+    if (escaped.ok && escaped.compiledExpr) {
+      expect(() => parseKernelExpr(escaped.compiledExpr!)).not.toThrow();
+      expect(evaluateKernelExpr(escaped.compiledExpr, { trigger: { id: '42' } })).toBe(
+        '{"note":"Line 1\\n\\t\\"42\\"\\\\end"}',
+      );
+      expect(decompileFlowValueToTemplate(escaped.value)).toEqual({
+        template: escapedTemplate,
+        lossless: true,
+        expr: escaped.compiledExpr,
+        isConcatTemplate: true,
+      });
+    }
+
+    // Real newline/tab/quote characters inside literal segments
+    const multilineTemplate = 'Line 1\n\t"quoted" {{ trigger.id }}\\tail';
+    const multiline = compileTemplateToFlowValue(multilineTemplate);
+    expect(multiline.ok).toBe(true);
+    if (multiline.ok && multiline.compiledExpr) {
+      expect(evaluateKernelExpr(multiline.compiledExpr, { trigger: { id: '99' } })).toBe(
+        'Line 1\n\t"quoted" 99\\tail',
+      );
+      expect(decompileFlowValueToTemplate(multiline.value).template).toBe(multilineTemplate);
+    }
+
+    // Closing braces inside quoted string argument inside {{ ... }}
+    const quotedBraces = compileTemplateToFlowValue('Tag: {{ coalesce(trigger.tag, "a}}b") }}');
+    expect(quotedBraces.ok).toBe(true);
+    if (quotedBraces.ok && quotedBraces.compiledExpr) {
+      expect(evaluateKernelExpr(quotedBraces.compiledExpr, { trigger: {} })).toBe('Tag: a}}b');
+    }
+
+    // Unclosed / empty / invalid expressions fail cleanly instead of saving broken placeholders
+    const unclosed = compileTemplateToFlowValue('vip-{{ trigger.customer.email');
+    expect(unclosed.ok).toBe(false);
+    const empty = compileTemplateToFlowValue('vip-{{ }}');
+    expect(empty.ok).toBe(false);
+    const badScope = compileTemplateToFlowValue('vip-{{ unknown.field }}');
+    expect(badScope.ok).toBe(false);
+
+    // Kernel string literal encoding only emits escapes valid in both TS and Rust parsers
+    const encoded = encodeKernelStringLiteral('a"b\\c\nd\re\tf');
+    expect(evaluateKernelExpr(encoded, {})).toBe('a"b\\c\nd\re\tf');
+  });
+
+  it('decompiles plain strings, pure $expr, concat(...) templates, and complex/invalid $expr safely', () => {
+    expect(decompileFlowValueToTemplate('plain text')).toEqual({
+      template: 'plain text',
+      lossless: true,
+    });
+    expect(decompileFlowValueToTemplate({ $expr: 'trigger.payload.id' })).toEqual({
+      template: '{{ trigger.payload.id }}',
+      lossless: true,
+      expr: 'trigger.payload.id',
+      isConcatTemplate: false,
+    });
+    expect(decompileFlowValueToTemplate({ $expr: 'concat("vip-", trigger.customer.email)' })).toEqual({
+      template: 'vip-{{ trigger.customer.email }}',
+      lossless: true,
+      expr: 'concat("vip-", trigger.customer.email)',
+      isConcatTemplate: true,
+    });
+    expect(decompileFlowValueToTemplate({ $expr: 'concat("{{raw}}", trigger.id)' }).lossless).toBe(false);
+    const invalid = decompileFlowValueToTemplate({ $expr: 'broken((' });
+    expect(invalid.lossless).toBe(false);
+    expect(invalid.template).toBe('{{ broken(( }}');
+  });
+
+  it('validates and executes compiled templates through validateFlowDefinition and simulateFlowDryRun with real runtime values', async () => {
+    const tagTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_add_order_tag')!;
+    const getOrderTool = exportTop25ConnectTools().find(tool => tool.name === 'shopify_get_order')!;
+
+    const compiledOrderId = compileTemplateToFlowValue('{{ trigger.payload.id }}');
+    const compiledTag = compileTemplateToFlowValue('vip-{{ trigger.customer.email }}');
+    const compiledUrl = compileTemplateToFlowValue('https://api.example.com/orders/{{ steps.fetch.output.order_id }}');
+    const compiledBody = compileTemplateToFlowValue('{"email":"{{ trigger.customer.email }}","total":"{{ steps.fetch.output.total_price }}"}');
+    const compiledInstructions = compileTemplateToFlowValue('Summarize order {{ steps.fetch.output.order_number }} for {{ trigger.customer.email }}');
+
+    expect(compiledOrderId.ok && compiledTag.ok && compiledUrl.ok && compiledBody.ok && compiledInstructions.ok).toBe(true);
+    if (!compiledOrderId.ok || !compiledTag.ok || !compiledUrl.ok || !compiledBody.ok || !compiledInstructions.ok) return;
+
+    const flow: FlowDefinition = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'compiled-template-e2e',
+      title: 'Compiled template E2E',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        {
+          id: 'fetch',
+          type: 'query',
+          tool: 'shopify_get_order',
+          schemaHash: getOrderTool.schemaHash,
+          sideEffects: 'none',
+          args: { order_id: compiledOrderId.value },
+        },
+        {
+          id: 'tag_order',
+          type: 'connect_tool',
+          tool: 'shopify_add_order_tag',
+          schemaHash: tagTool.schemaHash,
+          sideEffects: 'idempotent',
+          args: {
+            order_id: compiledOrderId.value,
+            tag: compiledTag.value,
+          },
+        },
+        {
+          id: 'notify',
+          type: 'http_request',
+          method: 'POST',
+          url: compiledUrl.value,
+          body: compiledBody.value,
+          sideEffects: 'idempotent',
+          idempotencyKey: { $expr: 'concat("notify:", trigger.payload.id)' },
+        },
+        {
+          id: 'summary',
+          type: 'llm',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          sideEffects: 'none',
+          instructions: compiledInstructions.value,
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'fetch' },
+        { from: 'fetch', port: 'out', to: 'tag_order' },
+        { from: 'tag_order', port: 'out', to: 'notify' },
+        { from: 'notify', port: 'out', to: 'summary' },
+      ],
+    };
+
+    const validation = validateFlowDefinition(flow, {
+      strict: true,
+      toolSchemas: new Map([
+        [
+          getOrderTool.name,
+          {
+            name: getOrderTool.name,
+            schemaHash: getOrderTool.schemaHash,
+            inputSchema: getOrderTool.inputSchema as Record<string, unknown>,
+            outputSchema: getOrderTool.outputSchema as Record<string, unknown>,
+            readOnly: true,
+            idempotent: true,
+          },
+        ],
+        [
+          tagTool.name,
+          {
+            name: tagTool.name,
+            schemaHash: tagTool.schemaHash,
+            inputSchema: tagTool.inputSchema as Record<string, unknown>,
+            outputSchema: tagTool.outputSchema as Record<string, unknown>,
+            idempotent: true,
+          },
+        ],
+      ]),
+    });
+    expect(validation.ok, JSON.stringify(validation.findings)).toBe(true);
+
+    const capturedReadOnlyCalls: Array<{ tool: string; args: unknown }> = [];
+    const dryRun = await simulateFlowDryRun(flow, {
+      strictKernelExpr: true,
+      triggerPayload: {
+        payload: { id: 'gid://shopify/Order/1001' },
+        customer: { email: 'ada@example.com' },
+      },
+      onReadOnlyTool: async (node, args) => {
+        capturedReadOnlyCalls.push({ tool: String(node.tool), args });
+        return {
+          order_id: '1001',
+          order_number: '#1001',
+          total_price: '420.00',
+          email: 'ada@example.com',
+        };
+      },
+    });
+
+    expect(dryRun.ok, JSON.stringify(dryRun)).toBe(true);
+    expect(dryRun.finalStatus).toBe('succeeded');
+    expect(capturedReadOnlyCalls[0]).toEqual({
+      tool: 'shopify_get_order',
+      args: { order_id: 'gid://shopify/Order/1001' },
+    });
+    const tagStep = dryRun.steps.find(step => step.nodeId === 'tag_order');
+    const tagOutput = tagStep?.output as Record<string, unknown>;
+    expect(tagOutput.args ?? tagOutput).toEqual(
+      expect.objectContaining({
+        order_id: 'gid://shopify/Order/1001',
+        tag: 'vip-ada@example.com',
+      }),
+    );
+    const notifyStep = dryRun.steps.find(step => step.nodeId === 'notify');
+    const notifyArgs = (notifyStep?.output as Record<string, unknown>).args as Record<string, unknown>;
+    expect(notifyArgs.url).toBe('https://api.example.com/orders/1001');
+    expect(notifyArgs.body).toBe('{"email":"ada@example.com","total":"420.00"}');
+    const summaryStep = dryRun.steps.find(step => step.nodeId === 'summary');
+    expect((summaryStep?.output as Record<string, unknown>).instructions).toBe(
+      'Summarize order #1001 for ada@example.com',
+    );
+    expect(JSON.stringify(dryRun.steps)).not.toContain('{{');
+  });
+});
+
+describe('P1-04 Code quick-insert chips execute in runCodePreview without ReferenceError', () => {
+  it('executes every generated Code chip expression against bound trigger, step, and special-key inputs', async () => {
+    const flow = shopifyOrderFlow();
+    const suggestions = collectExpressionSuggestions(flow, 'capture');
+
+    const scenarios: Array<{
+      readonly name: string;
+      readonly inputExpr: string;
+      readonly sampleInput: Record<string, unknown>;
+    }> = [
+      {
+        name: 'trigger-bound input with nested customer and hyphenated key',
+        inputExpr: 'trigger',
+        sampleInput: {
+          id: 'ord_991',
+          order_number: 4042,
+          total_price: '749.00',
+          currency: 'USD',
+          financial_status: 'paid',
+          fulfillment_status: 'unfulfilled',
+          customer: { email: 'vip@example.com', id: 'cust_7' },
+          line_items: [{ sku: 'SKU-1', quantity: 2 }],
+          tags: 'vip',
+          created_at: '2026-12-27T00:00:00Z',
+          provider: 'shopify',
+          eventType: 'orders/paid',
+          deliveryId: 'del_1',
+          receivedAt: '2026-12-27T00:00:01Z',
+          verified: true,
+          payload: {
+            id: 820982911946154500,
+            name: '#4042',
+            total_price: '749.00',
+            currency: 'USD',
+            financial_status: 'paid',
+            email: 'vip@example.com',
+          },
+          'foo-bar': 'hyphen-val',
+        },
+      },
+      {
+        name: 'step-bound shopify_get_order output',
+        inputExpr: 'steps.fetch_order.output',
+        sampleInput: {
+          order_id: '5678904821',
+          order_number: '#4821',
+          name: '#4821',
+          total_cents: 78500,
+          total_price: '785.00',
+          currency: 'USD',
+          presentment_total_price: '785.00',
+          presentment_currency: 'USD',
+          capturable_amount: '785.00',
+          capturable_currency: 'USD',
+          authorization_transaction_id: 'tx_1',
+          fulfillment_status: 'unfulfilled',
+          display_fulfillment_status: 'UNFULFILLED',
+          financial_status: 'paid',
+          tags: ['vip'],
+          note: 'rush',
+          email: 'buyer@example.com',
+          customer_email: 'buyer@example.com',
+          customer_id: '88001234',
+          fulfillment_orders: [{ id: '99004821', status: 'open' }],
+          holdable_fulfillment_orders: [{ id: '99004821', status: 'open' }],
+          fulfillment_orders_truncated: false,
+        },
+      },
+      {
+        name: 'JSON literal input (unbound)',
+        inputExpr: '',
+        sampleInput: {
+          'order-id': '55',
+          nested: { 'sub-key': 'ok', count: 3 },
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const chips = buildCodeContextChips(suggestions, scenario.sampleInput, scenario.inputExpr);
+      expect(chips.length, scenario.name).toBeGreaterThan(0);
+      for (const chip of chips) {
+        expect(chip.insertText, `${scenario.name}: ${chip.insertText}`).toMatch(/^input($|\.|\[)/);
+        expect(chip.insertText).not.toMatch(/^(steps|trigger|vars|loop)\b/);
+        const exec = await runCodePreview(
+          `export default function run(input) {\n  return ${chip.insertText};\n}`,
+          'javascript',
+          scenario.sampleInput,
+          { runner: async req => executeCodePreview(req) },
+        );
+        expect(exec.stage, `${scenario.name} chip ${chip.insertText}`).toBe('run');
+        expect(exec.ok, `${scenario.name} chip ${chip.insertText} failed: ${exec.ok ? '' : exec.error}`).toBe(true);
+        if (exec.stage === 'run') {
+          expect(exec.error).toBeUndefined();
+          expect(exec.returned).toBe(true);
+        }
+      }
+    }
+  });
+});
+
+describe('P1-05 Shopify tool outputs and schedule trigger autocomplete match runtime payloads', () => {
+  it('resolves EVERY suggested concrete output path for Shopify order/customer/product/inventory tools against actual runtime shapes', () => {
+    const toolRuntimeFixtures: ReadonlyArray<{
+      readonly tool: string;
+      readonly runtimeOutput: Record<string, unknown>;
+    }> = [
+      {
+        tool: 'shopify_get_order',
+        runtimeOutput: {
+          order_id: '5678904821',
+          order_number: '#4821',
+          name: '#4821',
+          total_cents: 78500,
+          total_price: '785.00',
+          currency: 'USD',
+          presentment_total_price: '785.00',
+          presentment_currency: 'USD',
+          capturable_amount: '785.00',
+          capturable_currency: 'USD',
+          authorization_transaction_id: 'gid://shopify/OrderTransaction/1',
+          fulfillment_status: 'unfulfilled',
+          display_fulfillment_status: 'UNFULFILLED',
+          financial_status: 'paid',
+          tags: ['vip', 'demo'],
+          note: 'Handle with care',
+          email: 'demo-buyer@example.com',
+          customer_email: 'demo-buyer@example.com',
+          customer_id: '88001234',
+          fulfillment_orders: [{ id: '99004821', status: 'open' }],
+          holdable_fulfillment_orders: [{ id: '99004821', status: 'open' }],
+          fulfillment_orders_truncated: false,
+        },
+      },
+      {
+        tool: 'shopify_get_customer',
+        runtimeOutput: {
+          customer_id: '88001234',
+          email: 'vip-demo@example.com',
+          first_name: 'Maya',
+          last_name: 'Chen',
+          state: 'enabled',
+          tags: ['vip', 'repeat'],
+          orders_count: 5,
+          total_spent: '1450.00',
+          currency: 'USD',
+          email_marketing_consent: 'subscribed',
+        },
+      },
+      {
+        tool: 'shopify_get_product',
+        runtimeOutput: {
+          product_id: '77001001',
+          title: 'Demo Espresso Grinder',
+          handle: 'demo-espresso-grinder',
+          status: 'active',
+          tags: 'featured, coffee',
+        },
+      },
+      {
+        tool: 'shopify_get_order_data',
+        runtimeOutput: {
+          orders: [
+            {
+              order_id: '5678904821',
+              order_number: '#4821',
+              total_cents: 78500,
+              total_price: '785.00',
+              currency: 'USD',
+              fulfillment_status: 'unfulfilled',
+              financial_status: 'paid',
+              tags: ['vip'],
+              email: 'demo-buyer@example.com',
+              created_at: '2026-01-01T09:00:00Z',
+            },
+          ],
+          count: 1,
+          has_next_page: false,
+          end_cursor: 'cursor_ord_1',
+        },
+      },
+      {
+        tool: 'shopify_get_product_data',
+        runtimeOutput: {
+          products: [
+            {
+              product_id: '77001001',
+              title: 'Demo Espresso Grinder',
+              handle: 'demo-espresso-grinder',
+              status: 'active',
+              total_inventory: 12,
+              tags: ['featured'],
+              vendor: 'Archway Demo',
+              product_type: 'Equipment',
+            },
+          ],
+          count: 1,
+          has_next_page: false,
+          end_cursor: 'cursor_prod_1',
+        },
+      },
+      {
+        tool: 'shopify_get_inventory_data',
+        runtimeOutput: {
+          inventory_items: [
+            {
+              inventory_item_id: '88001001',
+              sku: 'SKU-100',
+              tracked: true,
+              total_available: 4,
+              inventory_levels: [{ location_id: 'loc_1', location_name: 'PDX', available: 4 }],
+            },
+          ],
+          count: 1,
+          has_next_page: false,
+          end_cursor: 'cursor_inv_1',
+          locations_complete: true,
+          truncated: false,
+        },
+      },
+      {
+        tool: 'shopify_list_orders',
+        runtimeOutput: {
+          orders: [{ order_id: '5678904821', order_number: '#4821', total_cents: 78500, fulfillment_status: 'unfulfilled' }],
+          next_cursor: 'cursor_list_1',
+        },
+      },
+      {
+        tool: 'shopify_capture_payment',
+        runtimeOutput: {
+          order_id: '5678904821',
+          transaction_id: 'demo_tx_01',
+          status: 'success',
+          captured: true,
+          pending: false,
+          amount: '785.00',
+          currency: 'USD',
+        },
+      },
+      {
+        tool: 'shopify_add_order_tag',
+        runtimeOutput: {
+          order_id: '5678904821',
+          tag: 'vip',
+          applied: true,
+        },
+      },
+    ];
+
+    for (const fixture of toolRuntimeFixtures) {
+      const flow: StudioFlow = {
+        schema: 'archway.flows.definition.v1',
+        slug: `verify-${fixture.tool}`,
+        title: `Verify ${fixture.tool}`,
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          { id: 'fetch_step', type: 'connect_tool', tool: fixture.tool, title: fixture.tool },
+          { id: 'next_step', type: 'noop', title: 'Next' },
+        ],
+        edges: [
+          { from: 'start', port: 'out', to: 'fetch_step' },
+          { from: 'fetch_step', port: 'out', to: 'next_step' },
+        ],
+      };
+
+      const stepSuggestions = collectExpressionSuggestions(flow, 'next_step').filter(
+        item => item.source === 'step' && item.path.startsWith('steps.fetch_step.output.'),
+      );
+      expect(stepSuggestions.length, `${fixture.tool} should emit concrete output paths`).toBeGreaterThan(0);
+
+      const runtimeContext = {
+        trigger: {},
+        steps: { fetch_step: { output: fixture.runtimeOutput } },
+        vars: {},
+      };
+      for (const suggestion of stepSuggestions) {
+        const resolved = evaluateKernelExpr(suggestion.path, runtimeContext);
+        expect(resolved, `${fixture.tool} suggested nonexistent path ${suggestion.path}`).not.toBeNull();
+        expect(resolved, `${fixture.tool} suggested undefined path ${suggestion.path}`).not.toBeUndefined();
+      }
+    }
+
+    // Loop over shopify_get_order_data.orders infers real item fields from authoritative outputSchema
+    const loopFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'shopify-orders-loop',
+      title: 'Orders loop',
+      trigger: { id: 'start', type: 'manual' },
+      nodes: [
+        { id: 'get_orders', type: 'connect_tool', tool: 'shopify_get_order_data', title: 'Get orders' },
+        {
+          id: 'each_order',
+          type: 'for_each',
+          title: 'Each order',
+          items: { $expr: 'steps.get_orders.output.orders' },
+          body: {
+            nodes: [{ id: 'tag_each', type: 'connect_tool', tool: 'shopify_add_order_tag', title: 'Tag order' }],
+            edges: [],
+          },
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'get_orders' },
+        { from: 'get_orders', port: 'out', to: 'each_order' },
+      ],
+    };
+    const loopItemSuggestions = collectExpressionSuggestions(loopFlow, 'tag_each').filter(
+      item => item.path.startsWith('loop.item.'),
+    );
+    expect(loopItemSuggestions.map(item => item.path)).toEqual(
+      expect.arrayContaining(['loop.item.order_id', 'loop.item.order_number', 'loop.item.total_price']),
+    );
+    const sampleOrderItem = toolRuntimeFixtures.find(f => f.tool === 'shopify_get_order_data')!.runtimeOutput.orders as unknown[];
+    for (const suggestion of loopItemSuggestions) {
+      expect(evaluateKernelExpr(suggestion.path, { loop: { item: sampleOrderItem[0], index: 0 } })).not.toBeNull();
+    }
+  });
+
+  it('resolves EVERY suggested schedule trigger path against the worker runtime schedule event payload', () => {
+    const flow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'nightly-schedule',
+      title: 'Nightly sync',
+      trigger: { id: 'start', type: 'schedule', cron: '0 9 * * *' },
+      nodes: [{ id: 'sync', type: 'noop', title: 'Sync' }],
+      edges: [{ from: 'start', port: 'out', to: 'sync' }],
+    };
+
+    const triggerSuggestions = collectExpressionSuggestions(flow, 'sync').filter(
+      item => item.source === 'trigger',
+    );
+    const paths = triggerSuggestions.map(item => item.path);
+    expect(paths).toContain('trigger.scheduledAt');
+    expect(paths).toContain('trigger.executionId');
+    expect(paths).toContain('trigger.scheduleId');
+    expect(paths).not.toContain('trigger.scheduled_at');
+    expect(paths).not.toContain('trigger.run_at');
+    expect(paths).not.toContain('trigger.cron');
+    expect(paths).not.toContain('trigger.timezone');
+
+    // Matches crates/flows-worker/src/bridge/schedules.rs:190 + workflow.rs:588-608
+    const runtimeSchedulePayload = {
+      type: 'schedule',
+      scheduleId: 'nightly',
+      flowId: 'flow_nightly_sync',
+      executionId: 'sched:org:flow:nightly-2026-12-27T09:00:00Z',
+      event_id: 'sched:org:flow:nightly-2026-12-27T09:00:00Z',
+      scheduledAt: '2026-12-27T09:00:00Z',
+    };
+
+    for (const suggestion of triggerSuggestions) {
+      const resolved = evaluateKernelExpr(suggestion.path, { trigger: runtimeSchedulePayload });
+      expect(resolved, `schedule trigger suggested nonexistent path ${suggestion.path}`).not.toBeNull();
+      expect(resolved).not.toBeUndefined();
+    }
+  });
+});
+
+describe('P2-05 zero-width insertion before existing word on manual Ctrl+Space', () => {
+  it('preserves existing words immediately after the caret in template and expr modes', () => {
+    const suggestions = collectExpressionSuggestions(shopifyOrderFlow(), 'capture');
+    const email = suggestions.find(item => item.path === 'trigger.customer.email')!;
+
+    const manualBeforeWord = findActiveExpressionToken('Hello world', 6, 'template', { manual: true })!;
+    expect(manualBeforeWord).toEqual({
+      start: 6,
+      end: 6,
+      query: '',
+      insideBraces: false,
+      hasClosingBraces: false,
+    });
+    const appliedManual = applyExpressionSuggestion('Hello world', manualBeforeWord, email, 'template');
+    expect(appliedManual.value).toBe('Hello {{ trigger.customer.email }}world');
+    expect(appliedManual.cursor).toBe('Hello {{ trigger.customer.email }}'.length);
+
+    const openBraceBeforeWord = findActiveExpressionToken('Hello {{ world', 9, 'template')!;
+    expect(openBraceBeforeWord.start).toBe(9);
+    expect(openBraceBeforeWord.end).toBe(9);
+    const appliedOpenBrace = applyExpressionSuggestion('Hello {{ world', openBraceBeforeWord, email, 'template');
+    expect(appliedOpenBrace.value).toBe('Hello {{ trigger.customer.email }}world');
+
+    const exprBeforeWord = findActiveExpressionToken('concat(world)', 7, 'expr')!;
+    expect(exprBeforeWord.start).toBe(7);
+    expect(exprBeforeWord.end).toBe(7);
+    const appliedExpr = applyExpressionSuggestion('concat(world)', exprBeforeWord, email, 'expr');
+    expect(appliedExpr.value).toBe('concat(trigger.customer.emailworld)');
   });
 });
