@@ -95,6 +95,8 @@ export interface DoctorEnvFileReport {
   readonly permissionsOk: boolean | null;
   readonly mode: string | null;
   readonly missingRequiredKeys: readonly string[];
+  readonly ingressConfigured: boolean | null;
+  readonly ingressError?: string;
   readonly fixed?: boolean;
 }
 
@@ -377,8 +379,17 @@ async function probeDockerDaemon(
   };
 }
 
-function parseEnvFilePopulatedKeys(raw: string): Set<string> {
-  const populated = new Set<string>();
+const RESERVED_INGRESS_SLUGS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_INGRESS_TARGET_FIELDS = new Set(['orgId', 'webhookSecret', 'ledgerWebhookSecret']);
+const INGRESS_SLUG_RE = /^[a-z0-9_-]{1,64}$/;
+const INGRESS_ORG_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function isValidSigningSecretValue(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && Buffer.byteLength(value, 'utf8') >= 32;
+}
+
+function parseEnvFileValues(raw: string): Map<string, string> {
+  const values = new Map<string, string>();
   for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -388,45 +399,121 @@ function parseEnvFilePopulatedKeys(raw: string): Set<string> {
     const key = withoutExport.slice(0, eqIdx).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     let val = withoutExport.slice(eqIdx + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) || (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
       val = val.slice(1, -1).trim();
     } else {
       const commentIdx = val.indexOf(' #');
       if (commentIdx !== -1) val = val.slice(0, commentIdx).trim();
     }
-    if (val.length > 0) populated.add(key);
+    if (val.length > 0) values.set(key, val);
+    else values.delete(key);
   }
-  return populated;
+  return values;
+}
+
+function validateEnvIngressConfig(values: ReadonlyMap<string, string>): {
+  readonly configured: boolean;
+  readonly error?: string;
+} {
+  const rawTargets = values.get('ARCHWAY_FLOWS_INGRESS_TARGETS_JSON');
+  const webhookSecret = values.get('ARCHWAY_FLOWS_WEBHOOK_SECRET');
+  if (rawTargets !== undefined) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawTargets);
+    } catch {
+      return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must contain valid JSON' };
+    }
+    if (!isRecord(parsed) || Object.keys(parsed).length === 0) {
+      return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON must be a non-empty JSON object' };
+    }
+    for (const [slug, entry] of Object.entries(parsed)) {
+      if (!INGRESS_SLUG_RE.test(slug) || RESERVED_INGRESS_SLUGS.has(slug)) {
+        return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON contains an invalid target slug' };
+      }
+      if (!isRecord(entry) || Object.keys(entry).some(field => !ALLOWED_INGRESS_TARGET_FIELDS.has(field))) {
+        return {
+          configured: false,
+          error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON entries must contain only orgId, webhookSecret, and optional ledgerWebhookSecret',
+        };
+      }
+      if (typeof entry.orgId !== 'string' || !INGRESS_ORG_ID_RE.test(entry.orgId.trim())) {
+        return { configured: false, error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON entries require a valid orgId' };
+      }
+      if (
+        !isValidSigningSecretValue(entry.webhookSecret) ||
+        (entry.ledgerWebhookSecret !== undefined && !isValidSigningSecretValue(entry.ledgerWebhookSecret))
+      ) {
+        return {
+          configured: false,
+          error: 'ARCHWAY_FLOWS_INGRESS_TARGETS_JSON secrets must be non-blank strings of at least 32 bytes',
+        };
+      }
+    }
+    return { configured: true };
+  }
+  if (webhookSecret !== undefined && webhookSecret.trim().length > 0) {
+    return { configured: true };
+  }
+  return {
+    configured: false,
+    error: 'missing ARCHWAY_FLOWS_WEBHOOK_SECRET or ARCHWAY_FLOWS_INGRESS_TARGETS_JSON',
+  };
+}
+
+function resolveEnvOverride(
+  env: NodeJS.ProcessEnv,
+  dotenvValues: ReadonlyMap<string, string>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const fromEnv = env[key];
+    if (fromEnv !== undefined && fromEnv.trim().length > 0) return fromEnv;
+  }
+  for (const key of keys) {
+    const fromFile = dotenvValues.get(key);
+    if (fromFile !== undefined && fromFile.trim().length > 0) return fromFile;
+  }
+  return undefined;
 }
 
 async function inspectEnvFile(
   workDir: string,
   applyFix: boolean,
   fixesApplied: DoctorFixApplied[],
-): Promise<DoctorEnvFileReport> {
+): Promise<{ readonly report: DoctorEnvFileReport; readonly values: ReadonlyMap<string, string> }> {
   const envPath = join(workDir, '.env');
+  const emptyValues = new Map<string, string>();
   let linkInfo;
   try {
     linkInfo = await lstat(envPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return {
-        path: envPath,
-        exists: false,
-        permissionsOk: null,
-        mode: null,
-        missingRequiredKeys: [],
+        report: {
+          path: envPath,
+          exists: false,
+          permissionsOk: null,
+          mode: null,
+          missingRequiredKeys: [],
+          ingressConfigured: null,
+        },
+        values: emptyValues,
       };
     }
     throw error;
   }
   if (!linkInfo.isFile()) {
     return {
-      path: envPath,
-      exists: false,
-      permissionsOk: null,
-      mode: null,
-      missingRequiredKeys: [],
+      report: {
+        path: envPath,
+        exists: false,
+        permissionsOk: null,
+        mode: null,
+        missingRequiredKeys: [],
+        ingressConfigured: null,
+      },
+      values: emptyValues,
     };
   }
 
@@ -453,16 +540,22 @@ async function inspectEnvFile(
   }
 
   const raw = await readFile(envPath, 'utf8');
-  const populated = parseEnvFilePopulatedKeys(raw);
-  const missingRequiredKeys = REQUIRED_ENV_KEYS.filter(key => !populated.has(key));
+  const values = parseEnvFileValues(raw);
+  const missingRequiredKeys = REQUIRED_ENV_KEYS.filter(key => !values.has(key));
+  const ingress = validateEnvIngressConfig(values);
 
   return {
-    path: envPath,
-    exists: true,
-    permissionsOk,
-    mode: process.platform === 'win32' ? null : formatOctalMode(currentModeNum),
-    missingRequiredKeys,
-    ...(fixed ? { fixed: true } : {}),
+    report: {
+      path: envPath,
+      exists: true,
+      permissionsOk,
+      mode: process.platform === 'win32' ? null : formatOctalMode(currentModeNum),
+      missingRequiredKeys,
+      ingressConfigured: ingress.configured,
+      ...(ingress.error ? { ingressError: ingress.error } : {}),
+      ...(fixed ? { fixed: true } : {}),
+    },
+    values,
   };
 }
 
@@ -564,17 +657,18 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
     join(repoRoot, 'target', 'debug', 'flows-worker'),
   ];
 
+  const fixesApplied: DoctorFixApplied[] = [];
+  const { report: envFile, values: dotenvValues } = await inspectEnvFile(workDir, params.fix, fixesApplied);
+
   const portSpecs: readonly { readonly service: DoctorPortService; readonly label: string; readonly port: number }[] = [
-    { service: 'api', label: 'Flows API', port: parsePortOverride(env.FLOWS_API_PORT, 4101) },
-    { service: 'studio', label: 'Flows Studio', port: parsePortOverride(env.FLOWS_STUDIO_PORT, 4102) },
-    { service: 'commerce-mcp', label: 'Commerce MCP', port: parsePortOverride(env.COMMERCE_MCP_PORT, 4105) },
-    { service: 'temporal', label: 'Temporal', port: parsePortOverride(env.TEMPORAL_PORT, 7233) },
-    { service: 'postgres', label: 'Postgres', port: parsePortOverride(env.PGPORT, 5432) },
+    { service: 'api', label: 'Flows API', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_API_PORT']), 4101) },
+    { service: 'studio', label: 'Flows Studio', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_STUDIO_PORT']), 4102) },
+    { service: 'commerce-mcp', label: 'Commerce MCP', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['COMMERCE_MCP_PORT']), 4105) },
+    { service: 'temporal', label: 'Temporal', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_TEMPORAL_PORT', 'TEMPORAL_PORT']), 7233) },
+    { service: 'postgres', label: 'Postgres', port: parsePortOverride(resolveEnvOverride(env, dotenvValues, ['FLOWS_PG_PORT']), 5439) },
   ];
 
-  const fixesApplied: DoctorFixApplied[] = [];
-
-  const [wasmReport, dockerPath, temporalPath, cargoPath, flowsWorkerPath, ports, envFile] = await Promise.all([
+  const [wasmReport, dockerPath, temporalPath, cargoPath, flowsWorkerPath, ports] = await Promise.all([
     probeWasmKernel(params.sanitize),
     findExecutable('docker', envPath),
     findExecutable('temporal', envPath),
@@ -605,7 +699,6 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
             };
           }),
         ),
-    inspectEnvFile(workDir, params.fix, fixesApplied),
   ]);
 
   const dockerDaemon = params.probes?.checkDockerDaemon
@@ -685,6 +778,16 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
       command: 'openssl rand -hex 32  # populate missing keys in .env or run ./deploy/single-host/up.sh',
     });
   }
+  if (envFile.exists && envFile.ingressConfigured === false) {
+    remediations.push({
+      id: 'env_missing_ingress',
+      severity: 'warning',
+      message: envFile.ingressError
+        ? `.env API ingress configuration is incomplete or invalid: ${envFile.ingressError}.`
+        : '.env must configure API ingress via ARCHWAY_FLOWS_WEBHOOK_SECRET or ARCHWAY_FLOWS_INGRESS_TARGETS_JSON.',
+      command: 'openssl rand -hex 32  # set ARCHWAY_FLOWS_WEBHOOK_SECRET or valid ARCHWAY_FLOWS_INGRESS_TARGETS_JSON in .env, or run ./deploy/single-host/up.sh',
+    });
+  }
   for (const port of ports) {
     if (port.status === 'in_use') {
       remediations.push({
@@ -756,7 +859,7 @@ export async function runDoctorCommand(params: RunDoctorParams): Promise<number>
       return `  ${icon} ${entry.label} (:${entry.port}): ${entry.status.replace('_', ' ')}${detail}`;
     }),
     envFile.exists
-      ? `  ${envFile.permissionsOk === false || envFile.missingRequiredKeys.length > 0 ? '!' : '✓'} .env: mode=${envFile.mode ?? 'n/a'}${envFile.fixed ? ' (fixed)' : ''}, missingRequiredKeys=${envFile.missingRequiredKeys.length}`
+      ? `  ${envFile.permissionsOk === false || envFile.missingRequiredKeys.length > 0 || envFile.ingressConfigured === false ? '!' : '✓'} .env: mode=${envFile.mode ?? 'n/a'}${envFile.fixed ? ' (fixed)' : ''}, missingRequiredKeys=${envFile.missingRequiredKeys.length}, ingress=${envFile.ingressConfigured ? 'ok' : 'missing'}`
       : '  ○ .env: not present in working directory (optional for local authoring)',
   ];
 

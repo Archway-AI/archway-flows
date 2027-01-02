@@ -5,7 +5,7 @@ import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, diffFlowDefinitions, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, diffFlowDocuments, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
 import { attachImportWarningHints, attachValidationHints, formatValidationDiagnosticsHuman, suggestImportWarningHint, suggestValidationHint } from './diagnostics.js';
 import { runDoctorCommand, type DoctorProbeOverrides } from './doctor.js';
@@ -184,10 +184,10 @@ const COMMANDS: readonly CommandHelp[] = [
     name: 'diff',
     group: 'authoring',
     usage: 'archway-flows diff <before.flow.json> <after.flow.json> [--json] [--include-layout] [--fail-on-risk]',
-    summary: 'Compute a semantic diff and commerce governance risk report between two flow JSON files.',
+    summary: 'Compute a semantic diff and commerce governance risk report between two flow definitions or config envelopes.',
     options: [
-      ['<before.flow.json>', 'Path to the baseline flow definition JSON file'],
-      ['<after.flow.json>', 'Path to the updated flow definition JSON file'],
+      ['<before.flow.json>', 'Path to the baseline flow definition or archway.flows.config.v1 JSON file'],
+      ['<after.flow.json>', 'Path to the updated flow definition or archway.flows.config.v1 JSON file'],
       ['--json', 'Emit machine-readable JSON diff and risk report'],
       ['--include-layout', 'Include ui coordinate and position changes in the diff'],
       ['--fail-on-risk', 'Exit with status 2 when one or more governance risk flags are detected'],
@@ -211,12 +211,12 @@ const COMMANDS: readonly CommandHelp[] = [
       ['--json', 'Emit machine-readable JSON health report'],
       ['--fix', 'Apply safe, reversible local hygiene fixes (chmod 0600 .env; scaffold starter config in an empty project or with --init)'],
       ['--init', 'With --fix, scaffold a starter archway.flows.config.json if missing (never overwrites existing config)'],
-      ['--skip-ports', 'Skip local 127.0.0.1 TCP port availability probes (4101, 4102, 4105, 7233, 5432)'],
+      ['--skip-ports', 'Skip local 127.0.0.1 TCP port availability probes (4101, 4102, 4105, 7233, 5439)'],
       ['--dir <path>', 'Project directory to inspect for .env and archway.flows.config.json (defaults to current working directory)'],
     ],
     notes: [
       'Required checks cover local authoring and CLI execution (Node.js >= 22 and @archwayai/flows-config).',
-      'Optional checks report compiled @archwayai/flows-kernel-wasm parity, self-hosted tooling (docker daemon, temporal, cargo, flows-worker), local stack ports (4101/4102/4105/7233/5432), and .env 0600 hygiene.',
+      'Optional checks report compiled @archwayai/flows-kernel-wasm parity, self-hosted tooling (docker daemon, temporal, cargo, flows-worker), local stack ports (4101/4102/4105/7233/5439), and .env 0600 hygiene.',
       '--fix never overwrites existing configs or modifies .env secret contents.',
     ],
     examples: [
@@ -1814,7 +1814,7 @@ async function diffFlowFiles(options: Options, io: CliIo): Promise<number> {
     readBoundedFlowJson(options.path, 'before'),
     readBoundedFlowJson(options.secondPath, 'after'),
   ]);
-  const diff = diffFlowDefinitions(beforeDoc, afterDoc, { includeLayout: options.includeLayout });
+  const diff = diffFlowDocuments(beforeDoc, afterDoc, { includeLayout: options.includeLayout });
   const riskGateFailed = options.failOnRisk && diff.riskFlags.length > 0;
   if (options.json) {
     io.stdout(json({

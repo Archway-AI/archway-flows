@@ -23,11 +23,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const STICKY_COMMENT_MARKER = '<!-- archway-flows-diff-guard -->';
+export const DEFAULT_PATHS = '**/*.flow.json,**/archway.flows.config.json';
 const MAX_BLOB_BYTES = 10 * 1024 * 1024;
+const MAX_COMMENT_PAGES = 50;
 const EMPTY_FLOW = Object.freeze({ nodes: [], edges: [] });
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const JSON_INTEGER_TOKEN_RE = /^-?(?:0|[1-9]\d*)$/;
+
+function parseDiffMode(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 'merge-base';
+  const norm = String(raw).trim().toLowerCase();
+  if (norm === 'merge-base' || norm === 'direct') return norm;
+  throw new Error(`Invalid diff-mode "${raw}": expected "merge-base" or "direct"`);
+}
 
 function parseBool(raw, defaultValue) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return defaultValue;
@@ -145,7 +154,7 @@ export function compileGlob(pattern) {
 }
 
 export function buildPathMatcher(rawPaths) {
-  const tokens = String(rawPaths || '**/*.flow.json')
+  const tokens = String(rawPaths || DEFAULT_PATHS)
     .split(/[\n,]/)
     .map(part => part.trim())
     .filter(Boolean);
@@ -161,7 +170,9 @@ export function buildPathMatcher(rawPaths) {
     }
   }
   if (positive.length === 0) {
-    positive.push(compileGlob('**/*.flow.json'));
+    for (const defToken of DEFAULT_PATHS.split(',')) {
+      positive.push(compileGlob(defToken));
+    }
   }
   return (filePath) => {
     const posixPath = String(filePath).replace(/\\/g, '/').replace(/^\.\//, '');
@@ -205,6 +216,21 @@ function resolveCommitSha(ref, label, cwd) {
   } catch (err) {
     const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '').trim() : '';
     throw new Error(`Failed to resolve ${label} (${safeRef}) as a Git commit${stderr ? `: ${stderr}` : ''}`);
+  }
+}
+
+function resolveMergeBaseSha(baseSha, headSha, cwd) {
+  try {
+    const sha = runGit(['merge-base', baseSha, headSha], cwd).trim();
+    if (!/^[0-9a-f]{40,64}$/i.test(sha)) {
+      throw new Error(`Unexpected merge-base commit hash: "${sha}"`);
+    }
+    return sha;
+  } catch (err) {
+    const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '').trim() : '';
+    throw new Error(
+      `Failed to compute git merge-base between ${baseSha.slice(0, 8)} and ${headSha.slice(0, 8)} (ensure actions/checkout uses fetch-depth: 0, or pass --diff-mode direct)${stderr ? `: ${stderr}` : ''}`,
+    );
   }
 }
 
@@ -274,7 +300,7 @@ async function loadConfigModule(cwd, explicitPackage) {
   for (const specifier of candidates) {
     try {
       const mod = await import(specifier);
-      if (typeof mod.diffFlowDefinitions === 'function') {
+      if (typeof mod.diffFlowDocuments === 'function' || typeof mod.diffFlowDefinitions === 'function') {
         return mod;
       }
     } catch (err) {
@@ -282,7 +308,7 @@ async function loadConfigModule(cwd, explicitPackage) {
     }
   }
   throw new Error(
-    `Unable to load @archwayai/flows-config (diffFlowDefinitions). Build packages/config or install @archwayai/flows-config. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    `Unable to load @archwayai/flows-config (diffFlowDocuments / diffFlowDefinitions). Build packages/config or install @archwayai/flows-config. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
   );
 }
 
@@ -377,11 +403,29 @@ function writeGitHubStepSummary(summaryPath, markdown) {
   appendFileSync(summaryPath, `${markdown}\n`, 'utf8');
 }
 
+function parseNextLinkUrl(linkHeader, expectedOrigin) {
+  if (!linkHeader || typeof linkHeader !== 'string') return null;
+  for (const part of linkHeader.split(',')) {
+    const match = /<([^>]+)>\s*;\s*[^,]*\brel\s*=\s*["']?next["']?/i.exec(part);
+    if (!match) continue;
+    try {
+      const parsed = new URL(match[1], expectedOrigin);
+      if (parsed.origin === expectedOrigin) {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 async function upsertPrComment(markdown, env) {
   const token = env.GITHUB_TOKEN;
   const repository = env.GITHUB_REPOSITORY;
   const eventPath = env.GITHUB_EVENT_PATH;
   const apiUrl = (env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+  const apiOrigin = new URL(apiUrl).origin;
 
   if (!token || !repository || !eventPath || !existsSync(eventPath)) {
     process.stderr.write('flow-diff-guard: skipping PR comment (missing GITHUB_TOKEN, GITHUB_REPOSITORY, or pull_request event payload).\n');
@@ -414,15 +458,42 @@ async function upsertPrComment(markdown, env) {
     'x-github-api-version': '2022-11-28',
   };
 
-  const listUrl = `${apiUrl}/repos/${repository}/issues/${prNumber}/comments?per_page=100`;
-  const listRes = await fetch(listUrl, { headers });
-  if (!listRes.ok) {
-    throw new Error(`Failed to list PR comments (HTTP ${listRes.status})`);
+  let existing;
+  let page = 1;
+  let nextUrl = `${apiUrl}/repos/${repository}/issues/${prNumber}/comments?per_page=100&page=1`;
+  const visitedUrls = new Set();
+
+  while (nextUrl && page <= MAX_COMMENT_PAGES) {
+    if (visitedUrls.has(nextUrl)) break;
+    visitedUrls.add(nextUrl);
+
+    const listRes = await fetch(nextUrl, { headers });
+    if (!listRes.ok) {
+      throw new Error(`Failed to list PR comments (HTTP ${listRes.status})`);
+    }
+    const comments = await listRes.json();
+    if (!Array.isArray(comments)) break;
+
+    const match = comments.find(
+      comment => typeof comment?.body === 'string' && comment.body.includes(STICKY_COMMENT_MARKER),
+    );
+    if (match) {
+      existing = match;
+      break;
+    }
+
+    const linkHeader = listRes.headers?.get?.('link') ?? null;
+    if (linkHeader !== null && linkHeader.trim().length > 0) {
+      nextUrl = parseNextLinkUrl(linkHeader, apiOrigin);
+    } else if (comments.length >= 100) {
+      page += 1;
+      nextUrl = `${apiUrl}/repos/${repository}/issues/${prNumber}/comments?per_page=100&page=${page}`;
+      continue;
+    } else {
+      nextUrl = null;
+    }
+    page += 1;
   }
-  const comments = await listRes.json();
-  const existing = Array.isArray(comments)
-    ? comments.find(comment => typeof comment?.body === 'string' && comment.body.includes(STICKY_COMMENT_MARKER))
-    : undefined;
 
   if (existing && typeof existing.id === 'number') {
     const updateUrl = `${apiUrl}/repos/${repository}/issues/comments/${existing.id}`;
@@ -451,7 +522,8 @@ function parseCliArgs(argv, env) {
   const opts = {
     baseRef: env.INPUT_BASE_REF || 'HEAD~1',
     headRef: env.INPUT_HEAD_REF || 'HEAD',
-    paths: env.INPUT_PATHS || '**/*.flow.json',
+    diffMode: parseDiffMode(env.INPUT_DIFF_MODE || 'merge-base'),
+    paths: env.INPUT_PATHS || DEFAULT_PATHS,
     failOnRisk: parseBool(env.INPUT_FAIL_ON_RISK, true),
     includeLayout: parseBool(env.INPUT_INCLUDE_LAYOUT, false),
     commentPr: parseBool(env.INPUT_COMMENT_PR, false),
@@ -469,6 +541,7 @@ function parseCliArgs(argv, env) {
     };
     if (arg === '--base-ref') opts.baseRef = nextValue();
     else if (arg === '--head-ref') opts.headRef = nextValue();
+    else if (arg === '--diff-mode') opts.diffMode = parseDiffMode(nextValue());
     else if (arg === '--paths') opts.paths = nextValue();
     else if (arg === '--fail-on-risk') opts.failOnRisk = true;
     else if (arg === '--no-fail-on-risk') opts.failOnRisk = false;
@@ -479,7 +552,7 @@ function parseCliArgs(argv, env) {
     else if (arg === '--json') opts.json = true;
     else if (arg === '-h' || arg === '--help') {
       process.stdout.write(
-        'Usage: node .github/actions/flow-diff-guard/run.mjs [--base-ref <ref>] [--head-ref <ref>] [--paths <globs>] [--fail-on-risk|--no-fail-on-risk] [--include-layout] [--comment-pr] [--cwd <dir>] [--json]\n',
+        'Usage: node .github/actions/flow-diff-guard/run.mjs [--base-ref <ref>] [--head-ref <ref>] [--diff-mode merge-base|direct] [--paths <globs>] [--fail-on-risk|--no-fail-on-risk] [--include-layout] [--comment-pr] [--cwd <dir>] [--json]\n',
       );
       process.exit(0);
     } else {
@@ -490,9 +563,15 @@ function parseCliArgs(argv, env) {
 }
 
 export async function runFlowDiffGuard(options, env = process.env) {
-  const { diffFlowDefinitions } = await loadConfigModule(options.cwd, options.configPackage);
-  const baseSha = resolveCommitSha(options.baseRef, 'base-ref', options.cwd);
+  const configMod = await loadConfigModule(options.cwd, options.configPackage);
+  const diffFlowDocuments = configMod.diffFlowDocuments ?? configMod.diffFlowDefinitions;
+  const requestedBaseSha = resolveCommitSha(options.baseRef, 'base-ref', options.cwd);
   const headSha = resolveCommitSha(options.headRef, 'head-ref', options.cwd);
+  const diffMode = parseDiffMode(options.diffMode ?? 'merge-base');
+  const baseSha =
+    diffMode === 'merge-base'
+      ? resolveMergeBaseSha(requestedBaseSha, headSha, options.cwd)
+      : requestedBaseSha;
   const matchesPath = buildPathMatcher(options.paths);
 
   const rawNameStatus = runGit(
@@ -550,7 +629,7 @@ export async function runFlowDiffGuard(options, env = process.env) {
       }
     }
 
-    const diff = diffFlowDefinitions(beforeDoc, afterDoc, {
+    const diff = diffFlowDocuments(beforeDoc, afterDoc, {
       includeLayout: options.includeLayout,
     });
     results.push({
@@ -582,19 +661,30 @@ export async function runFlowDiffGuard(options, env = process.env) {
     'summary-markdown': summaryMarkdown,
   });
 
+  let commentWarning = null;
   if (options.commentPr) {
-    await upsertPrComment(summaryMarkdown, env);
+    try {
+      await upsertPrComment(summaryMarkdown, env);
+    } catch (err) {
+      commentWarning = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `flow-diff-guard: warning: failed to post/update PR comment (${commentWarning}); preserving governance exit status.\n`,
+      );
+    }
   }
 
   const exitCode = options.failOnRisk && hasRiskFlags ? 2 : 0;
   return {
     baseSha,
+    requestedBaseSha,
     headSha,
+    diffMode,
     changedCount,
     riskCount,
     hasRiskFlags,
     failOnRisk: options.failOnRisk,
     exitCode,
+    commentWarning,
     summaryMarkdown,
     results,
   };

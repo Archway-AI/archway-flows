@@ -394,8 +394,8 @@ export function renderFlowsGuardWorkflow(guardRef = DEFAULT_FLOW_DIFF_GUARD_REF)
     'on:',
     '  pull_request:',
     '    paths:',
-    "      - 'flows/**/*.flow.json'",
-    "      - 'archway.flows.config.json'",
+    "      - '**/*.flow.json'",
+    "      - '**/archway.flows.config.json'",
     '',
     'permissions:',
     '  contents: read',
@@ -413,7 +413,7 @@ export function renderFlowsGuardWorkflow(guardRef = DEFAULT_FLOW_DIFF_GUARD_REF)
     '      - name: Run Archway Flows semantic diff guard',
     `        uses: Archway-AI/archway-flows/.github/actions/flow-diff-guard@${ref}`,
     '        with:',
-    "          flows-glob: 'flows/**/*.flow.json'",
+    "          paths: '**/*.flow.json,**/archway.flows.config.json'",
     "          fail-on-risk: 'true'",
     '',
   ].join('\n');
@@ -564,10 +564,9 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
   const targetDir = options.outDir ? options.outDir : join(options.cwd, slug);
 
   const flowPath = join(targetDir, 'flows', `${slug}.flow.json`);
-  const configPath = join(targetDir, 'archway.flows.config.json');
   const fixturePath = join(targetDir, 'fixtures', `${slug}.trigger.json`);
   const guardPath = join(targetDir, '.github', 'workflows', 'flows-guard.yml');
-  const plannedPaths = [flowPath, configPath, fixturePath, guardPath] as const;
+  const plannedPaths = [flowPath, fixturePath, guardPath] as const;
 
   if (!options.force) {
     const existing: string[] = [];
@@ -601,7 +600,6 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
   const writeFlag = options.force ? 'w' : 'wx';
   await Promise.all([
     writeFile(flowPath, `${JSON.stringify(definition, null, 2)}\n`, { flag: writeFlag }),
-    writeFile(configPath, `${JSON.stringify(configEnvelope, null, 2)}\n`, { flag: writeFlag }),
     writeFile(fixturePath, `${JSON.stringify(fixture, null, 2)}\n`, { flag: writeFlag }),
     writeFile(guardPath, guardYaml, { flag: writeFlag }),
   ]);
@@ -642,7 +640,6 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
   }
 
   const relFlowPath = formatRelPath(options.cwd, flowPath);
-  const relConfigPath = formatRelPath(options.cwd, configPath);
   const relFixturePath = formatRelPath(options.cwd, fixturePath);
   const relGuardPath = formatRelPath(options.cwd, guardPath);
 
@@ -653,9 +650,9 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
   } else {
     nextSteps.push(`archway-flows test ${relFlowPath} --payload ${relFixturePath} --dry-run`);
   }
-  nextSteps.push(`archway-flows validate ${relConfigPath}`);
+  nextSteps.push(`archway-flows validate ${relFlowPath}`);
   nextSteps.push('archway-flows init --mcp-client claude  # or cursor / codex');
-  nextSteps.push(`archway-flows plan ${relConfigPath} --api http://127.0.0.1:4101`);
+  nextSteps.push(`archway-flows plan ${relFlowPath} --api http://127.0.0.1:4101`);
 
   const summaryPayload = {
     ok: validationOk && (dryRun.ran ? dryRun.ok === true : true),
@@ -671,7 +668,6 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
     },
     files: {
       flow: flowPath,
-      config: configPath,
       fixture: fixturePath,
       guardWorkflow: guardPath,
     },
@@ -696,7 +692,6 @@ export async function runInitMigrationScaffold(options: MigrationScaffoldOptions
     '',
     'Files written:',
     `  - ${relFlowPath}`,
-    `  - ${relConfigPath}`,
     `  - ${relFixturePath}`,
     `  - ${relGuardPath}`,
     '',

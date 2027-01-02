@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateKernelExprUncached, parseKernelExpr, parseKernelExprUncached, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateKernelExprUncached, parseKernelExpr, parseKernelExprUncached, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, diffFlowDocuments, isFlowsConfigEnvelope, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -5305,4 +5305,383 @@ test('diffFlowDefinitions compares manual confirmation, requireApproval, approva
     makeHttpFlow({ runMode: 'manual' }),
   );
   assert.equal(liveToManual.summary.hasRiskFlags, false);
+});
+
+test('validateFlowDefinition enforces x-maxUtf8Bytes and pattern on static tool arguments (query, connect_tool, and poll trigger)', () => {
+  const pinHash = `sha256:${'a'.repeat(64)}`;
+  const toolSchemas = new Map([
+    [
+      'shopify_list_orders',
+      {
+        name: 'shopify_list_orders',
+        schemaHash: pinHash,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            cursor: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 4096,
+              'x-maxUtf8Bytes': 4096,
+            },
+          },
+          additionalProperties: false,
+        },
+        readOnly: true,
+      },
+    ],
+    [
+      'shipstation_list_awaiting_shipments',
+      {
+        name: 'shipstation_list_awaiting_shipments',
+        schemaHash: pinHash,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            cursor: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 4096,
+              'x-maxUtf8Bytes': 4096,
+              pattern: '^(?:[1-9][0-9]{0,5}|1000000)$',
+            },
+          },
+          additionalProperties: false,
+        },
+        readOnly: true,
+      },
+    ],
+    [
+      'unsafe_pattern_tool',
+      {
+        name: 'unsafe_pattern_tool',
+        schemaHash: pinHash,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            cursor: {
+              type: 'string',
+              pattern: '^(a+)+$',
+            },
+          },
+          additionalProperties: false,
+        },
+        readOnly: true,
+      },
+    ],
+  ]);
+
+  const makeQueryFlow = (tool, args) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'cursor-check',
+    title: 'Cursor check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'fetch', type: 'query', tool, schemaHash: pinHash, args },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'fetch' }],
+  });
+
+  const makePollFlow = (tool, args) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'poll-cursor-check',
+    title: 'Poll cursor check',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: {
+      id: 'start',
+      type: 'poll',
+      intervalSec: 60,
+      source: { kind: 'connect_tool', tool, schemaHash: pinHash, args, sideEffects: 'none' },
+      itemsPath: 'shipments',
+      dedupeKeyPath: 'id',
+    },
+    nodes: [{ id: 'done', type: 'noop' }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  });
+
+  // 4,095 and 4,096 UTF-8 bytes pass (ASCII, 4-byte emoji, and mixed); 4,097 and 4,100 bytes fail
+  const validCursors = [
+    'a'.repeat(4095),
+    'a'.repeat(4096),
+    '🚀'.repeat(1024), // 1,024 chars = 4,096 UTF-8 bytes
+    `${'🚀'.repeat(1023)}abc`, // 4,095 UTF-8 bytes
+    `${'🚀'.repeat(1023)}abcd`, // 4,096 UTF-8 bytes
+  ];
+  for (const cursor of validCursors) {
+    const queryRes = validateFlowDefinition(makeQueryFlow('shopify_list_orders', { cursor }), { strict: true, toolSchemas });
+    assert.equal(queryRes.ok, true, `expected query cursor (${Buffer.byteLength(cursor, 'utf8')} bytes) to pass: ${JSON.stringify(queryRes.findings)}`);
+    const pollRes = validateFlowDefinition(makePollFlow('shopify_list_orders', { cursor }), { strict: true, toolSchemas });
+    assert.equal(pollRes.ok, true, `expected poll cursor (${Buffer.byteLength(cursor, 'utf8')} bytes) to pass: ${JSON.stringify(pollRes.findings)}`);
+  }
+
+  const oversizedCursors = [
+    'a'.repeat(4097), // 4,097 UTF-8 bytes
+    '🚀'.repeat(1025), // 1,025 chars (within maxLength 4096), 4,100 UTF-8 bytes (> 4,096)
+    `${'🚀'.repeat(1023)}abcde`, // 4,097 UTF-8 bytes
+  ];
+  for (const cursor of oversizedCursors) {
+    const queryRes = validateFlowDefinition(makeQueryFlow('shopify_list_orders', { cursor }), { strict: true, toolSchemas });
+    assert.equal(queryRes.ok, false, `expected oversized query cursor (${Buffer.byteLength(cursor, 'utf8')} bytes) to fail`);
+    assert.ok(queryRes.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+    const pollRes = validateFlowDefinition(makePollFlow('shopify_list_orders', { cursor }), { strict: true, toolSchemas });
+    assert.equal(pollRes.ok, false, `expected oversized poll cursor (${Buffer.byteLength(cursor, 'utf8')} bytes) to fail`);
+    assert.ok(pollRes.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+  }
+
+  // Runtime $expr cursor on query node remains allowed
+  const dynamicQuery = validateFlowDefinition(
+    makeQueryFlow('shopify_list_orders', { cursor: { $expr: 'trigger.cursor' } }),
+    { strict: true, toolSchemas },
+  );
+  assert.equal(dynamicQuery.ok, true, JSON.stringify(dynamicQuery.findings));
+
+  // ShipStation page pattern enforcement: valid canonical 1..1000000 pass; "01", "0", "1000001", "-1", "abc" fail
+  for (const goodPage of ['1', '42', '999999', '1000000']) {
+    const queryRes = validateFlowDefinition(
+      makeQueryFlow('shipstation_list_awaiting_shipments', { cursor: goodPage }),
+      { strict: true, toolSchemas },
+    );
+    assert.equal(queryRes.ok, true, `expected ShipStation cursor "${goodPage}" to pass: ${JSON.stringify(queryRes.findings)}`);
+    const pollRes = validateFlowDefinition(
+      makePollFlow('shipstation_list_awaiting_shipments', { cursor: goodPage }),
+      { strict: true, toolSchemas },
+    );
+    assert.equal(pollRes.ok, true, `expected ShipStation poll cursor "${goodPage}" to pass: ${JSON.stringify(pollRes.findings)}`);
+  }
+
+  for (const badPage of ['01', '0', '-1', '1000001', 'abc']) {
+    const queryRes = validateFlowDefinition(
+      makeQueryFlow('shipstation_list_awaiting_shipments', { cursor: badPage }),
+      { strict: true, toolSchemas },
+    );
+    assert.equal(queryRes.ok, false, `expected ShipStation cursor "${badPage}" to fail`);
+    assert.ok(queryRes.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+    const pollRes = validateFlowDefinition(
+      makePollFlow('shipstation_list_awaiting_shipments', { cursor: badPage }),
+      { strict: true, toolSchemas },
+    );
+    assert.equal(pollRes.ok, false, `expected ShipStation poll cursor "${badPage}" to fail`);
+    assert.ok(pollRes.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+  }
+
+  // Unsafe / catastrophic regex patterns in tool schemas fail closed
+  const unsafePatternRes = validateFlowDefinition(
+    makeQueryFlow('unsafe_pattern_tool', { cursor: 'aaa' }),
+    { strict: true, toolSchemas },
+  );
+  assert.equal(unsafePatternRes.ok, false);
+  assert.ok(unsafePatternRes.findings.some(f => f.rule === 'INVALID_ARGUMENTS'));
+});
+
+test('diffFlowDefinitions handles high-fan-out 200-case switch nodes linearly with exact reachability', () => {
+  const caseCount = 200;
+  const buildWideSwitchFlow = ({ includeExtraCase = false, reverseEdges = false } = {}) => {
+    const cases = [];
+    const nodes = [];
+    const edges = [{ from: 'start', port: 'out', to: 'router' }];
+    for (let i = 0; i < caseCount; i += 1) {
+      const port = `case_${i}`;
+      cases.push(i % 2 === 0 ? { port, condition: { field: 'trigger.bucket', op: 'eq', value: i } } : port);
+      const writeId = `write_${i}`;
+      nodes.push({
+        id: writeId,
+        type: 'http_request',
+        method: 'POST',
+        url: `https://erp.example/bucket/${i}`,
+        idempotencyKey: { $expr: 'trigger.id' },
+      });
+      edges.push({ from: 'router', port, to: writeId });
+    }
+    if (includeExtraCase) {
+      cases.push({ name: 'case_extra', condition: { field: 'trigger.bucket', op: 'eq', value: 999 } });
+    }
+    nodes.push({
+      id: 'write_default',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://erp.example/bucket/default',
+      idempotencyKey: { $expr: 'trigger.id' },
+    });
+    nodes.push({
+      id: 'write_extra',
+      type: 'http_request',
+      method: 'POST',
+      url: 'https://erp.example/bucket/extra',
+      idempotencyKey: { $expr: 'trigger.id' },
+    });
+    edges.push({ from: 'router', port: 'default', to: 'write_default' });
+    edges.push({ from: 'router', port: 'case_extra', to: 'write_extra' });
+    nodes.unshift({ id: 'router', type: 'switch', cases });
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: 'wide-switch',
+      title: 'Wide Switch',
+      tenant: { connectProfileSlug: 'store-primary' },
+      trigger: { id: 'start', type: 'manual' },
+      nodes,
+      edges: reverseEdges ? [...edges].reverse() : edges,
+    };
+  };
+
+  const baseline = buildWideSwitchFlow({ includeExtraCase: false });
+  const reordered = buildWideSwitchFlow({ includeExtraCase: false, reverseEdges: true });
+  const activated = buildWideSwitchFlow({ includeExtraCase: true });
+
+  const t0 = performance.now();
+  const cosmeticDiff = diffFlowDefinitions(baseline, reordered);
+  const activatedDiff = diffFlowDefinitions(baseline, activated);
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(cosmeticDiff.summary.hasChanges, false);
+  assert.equal(cosmeticDiff.summary.riskCount, 0);
+  assert.equal(activatedDiff.summary.hasRiskFlags, true);
+  assert.deepEqual(
+    activatedDiff.riskFlags.map(f => ({ kind: f.kind, target: f.target })),
+    [{ kind: 'external_write_activated', target: 'write_extra' }],
+  );
+  assert.ok(elapsedMs < 1000, `Expected linear 200-case switch diff to finish rapidly, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('diffFlowDocuments compares archway.flows.config.v1 envelopes by slug, flags write/approval/pin/publish/schedule risks, and ignores layout-only digest churn', () => {
+  const pinA = `sha256:${'1'.repeat(64)}`;
+  const pinB = `sha256:${'2'.repeat(64)}`;
+
+  const makeOrderHoldFlow = ({ runMode = 'draft', withApproval = true, schemaHash = pinA, x = 100 } = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'order-hold',
+    title: 'Order Hold',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      ...(withApproval ? [{ id: 'approve_hold', type: 'approval', ui: { x, y: 80 } }] : []),
+      {
+        id: 'apply_hold',
+        type: 'connect_tool',
+        tool: 'shopify.fulfillment_orders.hold',
+        sideEffects: 'non_idempotent',
+        runMode,
+        schemaHash,
+        ui: { x: x + 200, y: 80 },
+        args: { orderId: { $expr: 'trigger.id' } },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: withApproval
+      ? [
+          { from: 'start', port: 'out', to: 'approve_hold' },
+          { from: 'approve_hold', port: 'approved', to: 'apply_hold' },
+        ]
+      : [{ from: 'start', port: 'out', to: 'apply_hold' }],
+  });
+
+  const readOnlyFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'order-lookup',
+    title: 'Order Lookup',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [{ id: 'done', type: 'noop', ui: { x: 100, y: 100 } }],
+    edges: [{ from: 'start', port: 'out', to: 'done' }],
+  };
+
+  const baseEnvelope = buildFlowsConfigEnvelope({
+    flows: [makeOrderHoldFlow(), readOnlyFlow],
+    schedules: [
+      { slug: 'nightly-audit', flowSlug: 'order-lookup', cron: '0 2 * * *', timezone: 'UTC', enabled: true },
+    ],
+  });
+  assert.equal(isFlowsConfigEnvelope(baseEnvelope), true);
+  assert.equal(isFlowsConfigEnvelope(readOnlyFlow), false);
+
+  // 1. Reordered flows[], moved ui coordinates, recomputed content_sha256, and enabled:true -> omitted => 0 changes & 0 risks
+  const cosmeticEnvelope = buildFlowsConfigEnvelope({
+    flows: [
+      { ...readOnlyFlow, nodes: [{ id: 'done', type: 'noop', ui: { x: 900, y: 700 } }] },
+      makeOrderHoldFlow({ x: 640 }),
+    ],
+    schedules: [
+      { slug: 'nightly-audit', flowSlug: 'order-lookup', cron: '0 2 * * *', timezone: 'UTC' },
+    ],
+  });
+  assert.notEqual(baseEnvelope.content_sha256, cosmeticEnvelope.content_sha256);
+  const cosmeticDiff = diffFlowDocuments(baseEnvelope, cosmeticEnvelope);
+  assert.equal(cosmeticDiff.summary.hasChanges, false);
+  assert.equal(cosmeticDiff.summary.riskCount, 0);
+  assert.equal(cosmeticDiff.metadata.layoutChanged, true);
+
+  // 2. Activating draft write + removing approval + mutating schemaHash + adding write flow + activating schedule inside envelope
+  const addedWriteFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'auto-cancel',
+    title: 'Auto Cancel',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'cancel_order',
+        type: 'connect_tool',
+        tool: 'shopify.orders.cancel',
+        sideEffects: 'non_idempotent',
+        runMode: 'live',
+        schemaHash: pinB,
+        args: { orderId: { $expr: 'trigger.id' } },
+        idempotencyKey: { $expr: 'trigger.id' },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'cancel_order' }],
+  };
+  const riskyEnvelope = buildFlowsConfigEnvelope({
+    flows: [
+      makeOrderHoldFlow({ runMode: 'live', withApproval: false, schemaHash: pinB }),
+      readOnlyFlow,
+      addedWriteFlow,
+    ],
+    schedules: [
+      { slug: 'nightly-audit', flowSlug: 'order-lookup', cron: '*/15 * * * *', timezone: 'UTC', enabled: true },
+    ],
+  });
+  const riskyDiff = diffFlowDocuments(baseEnvelope, riskyEnvelope);
+  assert.equal(riskyDiff.summary.hasRiskFlags, true);
+  assert.ok(riskyDiff.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'flow:order-hold > apply_hold'));
+  assert.ok(riskyDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'flow:order-hold > approve_hold'));
+  assert.ok(riskyDiff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'flow:order-hold > apply_hold'));
+  assert.ok(riskyDiff.riskFlags.some(f => f.kind === 'new_external_write' && f.target === 'flow:auto-cancel > cancel_order'));
+  assert.ok(riskyDiff.riskFlags.some(f => f.kind === 'trigger_changed' && f.target === 'schedule:nightly-audit'));
+
+  // 3. Added and deleted config envelopes against EMPTY_FLOW sentinel
+  const addedEnvDiff = diffFlowDocuments({ nodes: [], edges: [] }, buildFlowsConfigEnvelope({ flows: [addedWriteFlow] }));
+  assert.ok(addedEnvDiff.riskFlags.some(f => f.kind === 'new_external_write' && f.target === 'flow:auto-cancel > cancel_order'));
+  const deletedEnvDiff = diffFlowDocuments(baseEnvelope, { nodes: [], edges: [] });
+  assert.ok(deletedEnvDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'flow:order-hold > approve_hold'));
+
+  // 4. Flat wrapper-entry config envelope: publishing a draft flow with live write + activating disabled read-only flow
+  const draftWrapperEnvelope = {
+    version: 'archway.flows.config.v1',
+    flows: [
+      { slug: 'auto-cancel', status: 'draft', definition: addedWriteFlow },
+      { slug: 'order-lookup', enabled: false, definition: readOnlyFlow },
+    ],
+  };
+  const publishedWrapperEnvelope = {
+    version: 'archway.flows.config.v1',
+    flows: [
+      { slug: 'auto-cancel', status: 'published', definition: addedWriteFlow },
+      { slug: 'order-lookup', enabled: true, definition: readOnlyFlow },
+    ],
+  };
+  const publishDiff = diffFlowDefinitions(draftWrapperEnvelope, publishedWrapperEnvelope);
+  assert.equal(publishDiff.summary.hasRiskFlags, true);
+  assert.ok(
+    publishDiff.riskFlags.some(
+      f => f.kind === 'external_write_activated' && f.target === 'flow:auto-cancel > cancel_order',
+    ),
+    JSON.stringify(publishDiff.riskFlags),
+  );
+  assert.ok(
+    publishDiff.riskFlags.some(
+      f => f.kind === 'trigger_changed' && f.target === 'flow:order-lookup > lifecycle',
+    ),
+    JSON.stringify(publishDiff.riskFlags),
+  );
 });

@@ -89,6 +89,16 @@ export interface FlowSemanticDiff {
   readonly summary: FlowDiffSummary;
 }
 
+const CONFIG_ENVELOPE_SCHEMA_ID = 'archway.flows.config.v1';
+const INACTIVE_FLOW_STATUSES = new Set([
+  'draft',
+  'disabled',
+  'inactive',
+  'paused',
+  'archived',
+  'suspended',
+]);
+const EMPTY_FLOW_DEF: Record<string, unknown> = Object.freeze({ nodes: [], edges: [] });
 const MAX_TRAVERSAL_DEPTH = 16;
 const LAYOUT_FIELD_KEYS = new Set(['ui', 'position']);
 const COSMETIC_NODE_FIELD_KEYS = new Set([
@@ -381,19 +391,25 @@ function isEffectivelySkippedNode(
   return isSkippedRunMode(ownMode) && !isUnskippableControlFlowNode(node);
 }
 
-function isDeclaredSwitchCasePort(node: Record<string, unknown>, port: string): boolean {
-  if (!Array.isArray(node.cases)) return true;
+function collectDeclaredSwitchCasePorts(node: Record<string, unknown>): ReadonlySet<string> | null {
+  if (!Array.isArray(node.cases)) return null;
+  const ports = new Set<string>();
   for (const entry of node.cases) {
-    if (typeof entry === 'string' && entry === port) return true;
-    if (isPlainRecord(entry) && (entry.port === port || entry.name === port)) return true;
+    if (typeof entry === 'string') {
+      ports.add(entry);
+    } else if (isPlainRecord(entry)) {
+      if (typeof entry.port === 'string') ports.add(entry.port);
+      if (typeof entry.name === 'string') ports.add(entry.name);
+    }
   }
-  return false;
+  return ports;
 }
 
 function canTraverseOutgoingPort(
   node: Record<string, unknown>,
   ownMode: FlowEffectiveRunMode,
   port: string,
+  declaredSwitchCasePorts?: ReadonlySet<string> | null,
 ): boolean {
   // Skipped non-control-flow nodes short-circuit and emit Output::out ("out") only
   // (crates/flows-worker/src/workflow/run_mode.rs, packages/config/src/simulator.ts).
@@ -420,7 +436,12 @@ function canTraverseOutgoingPort(
     case 'branch':
       return port === 'true' || port === 'false' || (onError === 'continue' && port === 'out');
     case 'switch':
-      return port === 'default' || (onError === 'continue' && port === 'out') || isDeclaredSwitchCasePort(node, port);
+      return (
+        port === 'default' ||
+        (onError === 'continue' && port === 'out') ||
+        declaredSwitchCasePorts === null ||
+        (declaredSwitchCasePorts !== undefined && declaredSwitchCasePorts.has(port))
+      );
     case 'approval':
       return (
         port === 'approved' ||
@@ -513,6 +534,13 @@ function computeScopeReachableNodeIds(
     }
   }
 
+  const switchCasePortsByNodeId = new Map<string, ReadonlySet<string> | null>();
+  for (const [id, node] of scopeNodes) {
+    if (node.type === 'switch') {
+      switchCasePortsByNodeId.set(id, collectDeclaredSwitchCasePorts(node));
+    }
+  }
+
   let head = 0;
   while (head < roots.length) {
     const currentId = roots[head++]!;
@@ -521,9 +549,11 @@ function computeScopeReachableNodeIds(
     const edges = outgoing.get(currentId);
     if (!edges) continue;
     const ownMode = normalizeRunMode(currentNode);
+    const declaredSwitchCasePorts =
+      currentNode.type === 'switch' ? (switchCasePortsByNodeId.get(currentId) ?? null) : undefined;
     for (const edge of edges) {
       if (reachable.has(edge.to)) continue;
-      if (!canTraverseOutgoingPort(currentNode, ownMode, edge.port)) continue;
+      if (!canTraverseOutgoingPort(currentNode, ownMode, edge.port, declaredSwitchCasePorts)) continue;
       reachable.add(edge.to);
       roots.push(edge.to);
     }
@@ -1245,14 +1275,140 @@ function diffSemanticTriggerRecords(
   return changes;
 }
 
-export function diffFlowDefinitions(
-  before: unknown,
-  after: unknown,
-  options: FlowDiffOptions = {},
+interface EnvelopeFlowEntry {
+  readonly slug: string;
+  readonly definition: Record<string, unknown>;
+  readonly entryMeta: Record<string, unknown>;
+}
+
+interface ExtractedConfigEnvelope {
+  readonly flows: Map<string, EnvelopeFlowEntry>;
+  readonly schedules: Map<string, Record<string, unknown>>;
+  readonly topMetadata: Record<string, unknown>;
+}
+
+export function isFlowsConfigEnvelope(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (value.schema === CONFIG_ENVELOPE_SCHEMA_ID || value.version === CONFIG_ENVELOPE_SCHEMA_ID) {
+    return true;
+  }
+  if (!Array.isArray(value.nodes)) {
+    if (isPlainRecord(value.resources) && Array.isArray(value.resources.flows)) return true;
+    if (Array.isArray(value.flows)) return true;
+  }
+  return false;
+}
+
+function isEmptyFlowSentinel(doc: Record<string, unknown>): boolean {
+  if (isFlowsConfigEnvelope(doc)) return false;
+  for (const key of Object.keys(doc)) {
+    if (key === 'nodes' || key === 'edges') {
+      const value = doc[key];
+      if (!Array.isArray(value) || value.length > 0) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractConfigEnvelope(doc: Record<string, unknown>): ExtractedConfigEnvelope {
+  const flows = new Map<string, EnvelopeFlowEntry>();
+  const schedules = new Map<string, Record<string, unknown>>();
+  const topMetadata: Record<string, unknown> = {};
+
+  if (isEmptyFlowSentinel(doc)) {
+    return { flows, schedules, topMetadata };
+  }
+
+  if (!isFlowsConfigEnvelope(doc)) {
+    const slug = nonEmptyString(doc.slug) ?? 'flow_0';
+    flows.set(slug, { slug, definition: doc, entryMeta: {} });
+    return { flows, schedules, topMetadata };
+  }
+
+  for (const key of Object.keys(doc)) {
+    if (key === 'resources' || key === 'flows' || key === 'schedules' || key === 'content_sha256') {
+      continue;
+    }
+    topMetadata[key] = doc[key];
+  }
+
+  const rawFlows =
+    isPlainRecord(doc.resources) && Array.isArray(doc.resources.flows)
+      ? doc.resources.flows
+      : Array.isArray(doc.flows)
+        ? doc.flows
+        : [];
+  const rawSchedules =
+    isPlainRecord(doc.resources) && Array.isArray(doc.resources.schedules)
+      ? doc.resources.schedules
+      : Array.isArray(doc.schedules)
+        ? doc.schedules
+        : [];
+
+  rawFlows.forEach((rawEntry, idx) => {
+    if (!isPlainRecord(rawEntry)) return;
+    let definition: Record<string, unknown>;
+    const entryMeta: Record<string, unknown> = {};
+    if (isPlainRecord(rawEntry.definition)) {
+      definition = rawEntry.definition;
+      for (const key of Object.keys(rawEntry)) {
+        if (key !== 'definition') entryMeta[key] = rawEntry[key];
+      }
+    } else {
+      definition = rawEntry;
+    }
+    const baseSlug =
+      nonEmptyString(rawEntry.slug) ??
+      nonEmptyString(definition.slug) ??
+      `flow_${idx}`;
+    const slug = flows.has(baseSlug) ? `${baseSlug}#${idx}` : baseSlug;
+    flows.set(slug, { slug, definition, entryMeta });
+  });
+
+  rawSchedules.forEach((rawSched, idx) => {
+    if (!isPlainRecord(rawSched)) return;
+    const baseSlug = nonEmptyString(rawSched.slug) ?? `schedule_${idx}`;
+    const slug = schedules.has(baseSlug) ? `${baseSlug}#${idx}` : baseSlug;
+    schedules.set(slug, rawSched);
+  });
+
+  return { flows, schedules, topMetadata };
+}
+
+function extractFlowActivationState(
+  entryMeta: Record<string, unknown>,
+  definition: Record<string, unknown>,
+): { readonly inactive: boolean; readonly label: string } {
+  const enabled = entryMeta.enabled !== undefined ? entryMeta.enabled : definition.enabled;
+  if (enabled === false) return { inactive: true, label: 'enabled=false' };
+  const disabled = entryMeta.disabled !== undefined ? entryMeta.disabled : definition.disabled;
+  if (disabled === true) return { inactive: true, label: 'disabled=true' };
+  const active = entryMeta.active !== undefined ? entryMeta.active : definition.active;
+  if (active === false) return { inactive: true, label: 'active=false' };
+  const paused = entryMeta.paused !== undefined ? entryMeta.paused : definition.paused;
+  if (paused === true) return { inactive: true, label: 'paused=true' };
+  const rawStatus = nonEmptyString(entryMeta.status) ?? nonEmptyString(definition.status);
+  if (rawStatus !== null) {
+    const normalized = rawStatus.toLowerCase();
+    if (INACTIVE_FLOW_STATUSES.has(normalized)) {
+      return { inactive: true, label: `status=${normalized}` };
+    }
+    return { inactive: false, label: `status=${normalized}` };
+  }
+  if (enabled === true) return { inactive: false, label: 'enabled=true' };
+  if (disabled === false) return { inactive: false, label: 'disabled=false' };
+  if (active === true) return { inactive: false, label: 'active=true' };
+  if (paused === false) return { inactive: false, label: 'paused=false' };
+  return { inactive: false, label: 'active' };
+}
+
+function diffSingleFlowDefinitions(
+  beforeFlow: Record<string, unknown>,
+  afterFlow: Record<string, unknown>,
+  includeLayout: boolean,
 ): FlowSemanticDiff {
-  const includeLayout = options.includeLayout === true;
-  const beforeFlow = normalizeRootFlow(before, 'before');
-  const afterFlow = normalizeRootFlow(after, 'after');
 
   let layoutChanged = !valuesEqual(beforeFlow.ui, afterFlow.ui);
 
@@ -1698,4 +1854,296 @@ export function diffFlowDefinitions(
       riskCount: riskFlags.length,
     },
   };
+}
+
+function diffConfigEnvelopes(
+  beforeDoc: Record<string, unknown>,
+  afterDoc: Record<string, unknown>,
+  includeLayout: boolean,
+): FlowSemanticDiff {
+  const beforeEnv = extractConfigEnvelope(beforeDoc);
+  const afterEnv = extractConfigEnvelope(afterDoc);
+
+  let layoutChanged = false;
+  const metadataChanges: FlowFieldChange[] = [];
+  const triggerChanges: FlowFieldChange[] = [];
+  const addedNodes: FlowNodeSummary[] = [];
+  const removedNodes: FlowNodeSummary[] = [];
+  const modifiedNodes: FlowModifiedNode[] = [];
+  const addedEdges: FlowEdgeKey[] = [];
+  const removedEdges: FlowEdgeKey[] = [];
+  const riskFlags: FlowRiskFlag[] = [];
+
+  if (!isEmptyFlowSentinel(beforeDoc) && !isEmptyFlowSentinel(afterDoc)) {
+    const topKeys = new Set<string>([
+      ...Object.keys(beforeEnv.topMetadata),
+      ...Object.keys(afterEnv.topMetadata),
+    ]);
+    for (const key of [...topKeys].sort(compareLex)) {
+      if (LAYOUT_FIELD_KEYS.has(key)) {
+        if (!valuesEqual(beforeEnv.topMetadata[key], afterEnv.topMetadata[key])) layoutChanged = true;
+        if (!includeLayout) continue;
+      }
+      if (!valuesEqual(beforeEnv.topMetadata[key], afterEnv.topMetadata[key])) {
+        metadataChanges.push(makeFieldChange(key, beforeEnv.topMetadata[key], afterEnv.topMetadata[key]));
+      }
+    }
+  }
+
+  const allFlowSlugs = new Set<string>([...beforeEnv.flows.keys(), ...afterEnv.flows.keys()]);
+  for (const slug of [...allFlowSlugs].sort(compareLex)) {
+    const flowScope = `flow:${slug}`;
+    const beforeEntry = beforeEnv.flows.get(slug);
+    const afterEntry = afterEnv.flows.get(slug);
+
+    const flowDiff = diffSingleFlowDefinitions(
+      beforeEntry ? beforeEntry.definition : EMPTY_FLOW_DEF,
+      afterEntry ? afterEntry.definition : EMPTY_FLOW_DEF,
+      includeLayout,
+    );
+
+    if (flowDiff.metadata.layoutChanged) layoutChanged = true;
+
+    for (const change of flowDiff.metadata.changes) {
+      metadataChanges.push({ ...change, field: `${flowScope}.${change.field}` });
+    }
+    for (const change of flowDiff.metadata.triggerChanges) {
+      triggerChanges.push({ ...change, field: `${flowScope}.${change.field}` });
+    }
+    for (const node of flowDiff.nodes.added) {
+      addedNodes.push({ ...node, id: qualifyScope(flowScope, node.id) });
+    }
+    for (const node of flowDiff.nodes.removed) {
+      removedNodes.push({ ...node, id: qualifyScope(flowScope, node.id) });
+    }
+    for (const mod of flowDiff.nodes.modified) {
+      modifiedNodes.push({ ...mod, id: qualifyScope(flowScope, mod.id) });
+    }
+    for (const edge of flowDiff.edges.added) {
+      addedEdges.push({
+        from: qualifyScope(flowScope, edge.from),
+        to: qualifyScope(flowScope, edge.to),
+        port: edge.port,
+        label: `[${flowScope}] ${edge.label}`,
+      });
+    }
+    for (const edge of flowDiff.edges.removed) {
+      removedEdges.push({
+        from: qualifyScope(flowScope, edge.from),
+        to: qualifyScope(flowScope, edge.to),
+        port: edge.port,
+        label: `[${flowScope}] ${edge.label}`,
+      });
+    }
+
+    const flaggedWriteActivationTargets = new Set<string>();
+    for (const flag of flowDiff.riskFlags) {
+      const target = qualifyScope(flowScope, flag.target);
+      if (flag.kind === 'external_write_activated' || flag.kind === 'new_external_write') {
+        flaggedWriteActivationTargets.add(target);
+      }
+      riskFlags.push({ ...flag, target });
+    }
+
+    if (beforeEntry && afterEntry) {
+      const metaKeys = new Set<string>([
+        ...Object.keys(beforeEntry.entryMeta),
+        ...Object.keys(afterEntry.entryMeta),
+      ]);
+      for (const key of [...metaKeys].sort(compareLex)) {
+        if (LAYOUT_FIELD_KEYS.has(key)) {
+          if (!valuesEqual(beforeEntry.entryMeta[key], afterEntry.entryMeta[key])) layoutChanged = true;
+          if (!includeLayout) continue;
+        }
+        if (!valuesEqual(beforeEntry.entryMeta[key], afterEntry.entryMeta[key])) {
+          const fieldChange = makeFieldChange(`${flowScope}.${key}`, beforeEntry.entryMeta[key], afterEntry.entryMeta[key]);
+          metadataChanges.push(fieldChange);
+          if (key === 'trigger' || key === 'schedule' || key === 'cron' || key === 'timezone') {
+            triggerChanges.push(fieldChange);
+            riskFlags.push({
+              kind: 'trigger_changed',
+              severity: 'high',
+              target: qualifyScope(flowScope, key),
+              message: `Flow "${slug}" ${key} configuration changed`,
+              before: beforeEntry.entryMeta[key] ?? null,
+              after: afterEntry.entryMeta[key] ?? null,
+            });
+          }
+        }
+      }
+
+      const beforeState = extractFlowActivationState(beforeEntry.entryMeta, beforeEntry.definition);
+      const afterState = extractFlowActivationState(afterEntry.entryMeta, afterEntry.definition);
+      if (beforeState.inactive && !afterState.inactive) {
+        const afterGraph = collectFlowGraph(afterEntry.definition);
+        let activatedWriteCount = 0;
+        for (const nodeId of [...afterGraph.nodes.keys()].sort(compareLex)) {
+          const node = afterGraph.nodes.get(nodeId);
+          if (!node || !isExternalWriteNode(node)) continue;
+          const mode = afterGraph.effectiveRunModes.get(nodeId) ?? normalizeRunMode(node);
+          if (isSkippedRunMode(mode) || !afterGraph.reachableNodeIds.has(nodeId)) continue;
+          const target = qualifyScope(flowScope, nodeId);
+          activatedWriteCount += 1;
+          if (flaggedWriteActivationTargets.has(target)) continue;
+          flaggedWriteActivationTargets.add(target);
+          riskFlags.push({
+            kind: 'external_write_activated',
+            severity: 'high',
+            target,
+            message: `Activated external write (${describeExternalWriteNode(node)}) by activating flow "${slug}" (${beforeState.label} -> ${afterState.label})`,
+            before: { ...summarizeNode(node), flowState: beforeState.label },
+            after: { ...summarizeNode(node), flowState: afterState.label },
+          });
+        }
+        if (activatedWriteCount === 0) {
+          riskFlags.push({
+            kind: 'trigger_changed',
+            severity: 'high',
+            target: qualifyScope(flowScope, 'lifecycle'),
+            message: `Activated flow "${slug}" (${beforeState.label} -> ${afterState.label})`,
+            before: beforeState.label,
+            after: afterState.label,
+          });
+        }
+      }
+    }
+  }
+
+  const allScheduleSlugs = new Set<string>([...beforeEnv.schedules.keys(), ...afterEnv.schedules.keys()]);
+  for (const schedSlug of [...allScheduleSlugs].sort(compareLex)) {
+    const schedTarget = `schedule:${schedSlug}`;
+    const beforeSched = beforeEnv.schedules.get(schedSlug);
+    const afterSched = afterEnv.schedules.get(schedSlug);
+    if (!beforeSched && afterSched) {
+      const change = makeFieldChange(schedTarget, undefined, afterSched);
+      metadataChanges.push(change);
+      triggerChanges.push(change);
+      if (afterSched.enabled !== false) {
+        const flowSlug = nonEmptyString(afterSched.flowSlug) ?? 'unknown';
+        const cron = nonEmptyString(afterSched.cron) ?? '';
+        const tz = nonEmptyString(afterSched.timezone) ?? '';
+        const detail = [cron, tz].filter(Boolean).join(' ');
+        riskFlags.push({
+          kind: 'trigger_changed',
+          severity: 'high',
+          target: schedTarget,
+          message: `Added active schedule for flow "${flowSlug}"${detail ? ` (${detail})` : ''}`,
+          after: afterSched,
+        });
+      }
+    } else if (beforeSched && !afterSched) {
+      const change = makeFieldChange(schedTarget, beforeSched, undefined);
+      metadataChanges.push(change);
+      triggerChanges.push(change);
+      const flowSlug = nonEmptyString(beforeSched.flowSlug) ?? 'unknown';
+      riskFlags.push({
+        kind: 'trigger_changed',
+        severity: 'high',
+        target: schedTarget,
+        message: `Removed schedule for flow "${flowSlug}"`,
+        before: beforeSched,
+      });
+    } else if (beforeSched && afterSched) {
+      const normBeforeSched: Record<string, unknown> = { ...beforeSched, enabled: beforeSched.enabled !== false };
+      const normAfterSched: Record<string, unknown> = { ...afterSched, enabled: afterSched.enabled !== false };
+      if (!valuesEqual(normBeforeSched, normAfterSched)) {
+        const changedFields: string[] = [];
+        const schedKeys = new Set<string>([...Object.keys(normBeforeSched), ...Object.keys(normAfterSched)]);
+        for (const key of [...schedKeys].sort(compareLex)) {
+          if (!valuesEqual(normBeforeSched[key], normAfterSched[key])) {
+            changedFields.push(key);
+          }
+        }
+        const change = makeFieldChange(schedTarget, beforeSched, afterSched);
+        metadataChanges.push(change);
+        triggerChanges.push(change);
+        const flowSlug = nonEmptyString(afterSched.flowSlug) ?? nonEmptyString(beforeSched.flowSlug) ?? 'unknown';
+        const activatedSchedule = normBeforeSched.enabled === false && normAfterSched.enabled === true;
+        riskFlags.push({
+          kind: 'trigger_changed',
+          severity: 'high',
+          target: schedTarget,
+          message: activatedSchedule
+            ? `Activated schedule for flow "${flowSlug}" (${changedFields.join(', ')})`
+            : `Schedule for flow "${flowSlug}" changed (${changedFields.join(', ')})`,
+          before: beforeSched,
+          after: afterSched,
+        });
+      }
+    }
+  }
+
+  addedNodes.sort((a, b) => compareLex(a.id, b.id));
+  removedNodes.sort((a, b) => compareLex(a.id, b.id));
+  modifiedNodes.sort((a, b) => compareLex(a.id, b.id));
+  addedEdges.sort((a, b) => compareLex(a.label, b.label));
+  removedEdges.sort((a, b) => compareLex(a.label, b.label));
+  riskFlags.sort(
+    (a, b) =>
+      compareLex(a.target, b.target) ||
+      compareLex(a.kind, b.kind) ||
+      compareLex(a.message, b.message),
+  );
+
+  const hasChanges =
+    metadataChanges.length > 0 ||
+    triggerChanges.length > 0 ||
+    addedNodes.length > 0 ||
+    removedNodes.length > 0 ||
+    modifiedNodes.length > 0 ||
+    addedEdges.length > 0 ||
+    removedEdges.length > 0;
+
+  return {
+    includeLayout,
+    metadata: {
+      changes: metadataChanges,
+      triggerChanges,
+      layoutChanged,
+    },
+    nodes: {
+      added: addedNodes,
+      removed: removedNodes,
+      modified: modifiedNodes,
+    },
+    edges: {
+      added: addedEdges,
+      removed: removedEdges,
+    },
+    riskFlags,
+    summary: {
+      hasChanges,
+      hasRiskFlags: riskFlags.length > 0,
+      addedNodes: addedNodes.length,
+      removedNodes: removedNodes.length,
+      modifiedNodes: modifiedNodes.length,
+      addedEdges: addedEdges.length,
+      removedEdges: removedEdges.length,
+      metadataChanges: metadataChanges.length,
+      triggerChanges: triggerChanges.length,
+      riskCount: riskFlags.length,
+    },
+  };
+}
+
+export function diffFlowDefinitions(
+  before: unknown,
+  after: unknown,
+  options: FlowDiffOptions = {},
+): FlowSemanticDiff {
+  const includeLayout = options.includeLayout === true;
+  const beforeDoc = normalizeRootFlow(before, 'before');
+  const afterDoc = normalizeRootFlow(after, 'after');
+  if (isFlowsConfigEnvelope(beforeDoc) || isFlowsConfigEnvelope(afterDoc)) {
+    return diffConfigEnvelopes(beforeDoc, afterDoc, includeLayout);
+  }
+  return diffSingleFlowDefinitions(beforeDoc, afterDoc, includeLayout);
+}
+
+export function diffFlowDocuments(
+  before: unknown,
+  after: unknown,
+  options: FlowDiffOptions = {},
+): FlowSemanticDiff {
+  return diffFlowDefinitions(before, after, options);
 }

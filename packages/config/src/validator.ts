@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ALLOWED_SECRET_PREFIXES, isValidSecretRef, scanRawSecrets } from './secret-scanner.js';
 import { canonicalizeJson } from './canonical-json.js';
-import { findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
+import { checkSchemaPattern, findSchemaPatternIssue, formatSchemaPatternIssue, matchesStaticType, validFormInputSchema, validJsonSchemaSubset, type SchemaPatternOptions } from './form-schema.js';
 import { validateFilterAst } from './filter.js';
 import { isWebhookProviderId } from './webhook-providers.js';
 import {
@@ -88,7 +88,8 @@ const MAX_SUBFLOW_DEPTH = 4;
 const MAX_INLINE_CODE_BYTES = 512 * 1024;
 export const DEFAULT_CHAT_MAX_MESSAGE_BYTES = 4096;
 const trimAsciiWs = (s: string): string => s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
-const utf8ByteLength = (s: string): number => new TextEncoder().encode(s).byteLength;
+const UTF8_ENCODER = new TextEncoder();
+const utf8ByteLength = (s: string): number => UTF8_ENCODER.encode(s).byteLength;
 
 function validCronAtom(atom: string, min: number, max: number): boolean {
   if (!atom) return false;
@@ -157,6 +158,36 @@ function containsRuntimeTemplate(value: unknown, depth = 0): boolean {
   return Object.values(rec).some(child => containsRuntimeTemplate(child, depth + 1));
 }
 
+function matchesStaticStringConstraints(
+  value: string,
+  rec: Record<string, unknown>,
+  nonEmpty = false,
+): boolean {
+  const len = [...value].length;
+  if (nonEmpty && len < 1) return false;
+  if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
+  if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
+  const maxUtf8Bytes = rec['x-maxUtf8Bytes'];
+  if (
+    typeof maxUtf8Bytes === 'number' &&
+    (!Number.isFinite(maxUtf8Bytes) || utf8ByteLength(value) > maxUtf8Bytes)
+  ) {
+    return false;
+  }
+  if (typeof rec.pattern === 'string') {
+    if (len > 4096) return false;
+    if (rec.pattern.length > 0) {
+      if (checkSchemaPattern(rec.pattern, { allowLegacyPatterns: true }) !== null) return false;
+      try {
+        if (!new RegExp(rec.pattern, 'u').test(value)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, allowRuntimeTemplates = true): boolean {
   if (depth > 64) return false;
   if (allowRuntimeTemplates && isRuntimeTemplateValue(value)) return true;
@@ -177,10 +208,7 @@ function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, all
     try { if (canonicalizeJson(value) !== canonicalizeJson(rec.const)) return false; } catch { return false; }
   }
   if (typeof value === 'string') {
-    const len = [...value].length;
-    if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
-    if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
-    return true;
+    return matchesStaticStringConstraints(value, rec);
   }
   if (typeof value === 'number') {
     if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
@@ -604,8 +632,14 @@ export function schemaAllowsType(schema: unknown, target: string, nonEmptyString
   if (target === 'string') {
     const minLen = typeof rec.minLength === 'number' && Number.isSafeInteger(rec.minLength) ? rec.minLength : undefined;
     const maxLen = typeof rec.maxLength === 'number' && Number.isSafeInteger(rec.maxLength) ? rec.maxLength : undefined;
+    const maxUtf8Bytes =
+      typeof rec['x-maxUtf8Bytes'] === 'number' && Number.isSafeInteger(rec['x-maxUtf8Bytes'])
+        ? rec['x-maxUtf8Bytes']
+        : undefined;
     if (minLen !== undefined && maxLen !== undefined && minLen > maxLen) return false;
+    if (minLen !== undefined && maxUtf8Bytes !== undefined && minLen > maxUtf8Bytes) return false;
     if (nonEmptyString && maxLen !== undefined && maxLen < 1) return false;
+    if (nonEmptyString && maxUtf8Bytes !== undefined && maxUtf8Bytes < 1) return false;
   } else if (target === 'integer' || target === 'number') {
     const min = typeof rec.minimum === 'number' && Number.isFinite(rec.minimum) ? rec.minimum : undefined;
     const max = typeof rec.maximum === 'number' && Number.isFinite(rec.maximum) ? rec.maximum : undefined;
@@ -618,10 +652,7 @@ export function schemaAllowsType(schema: unknown, target: string, nonEmptyString
   const valueFits = (value: unknown): boolean => {
     if (!matchesStaticType(value, target)) return false;
     if (typeof value === 'string') {
-      const len = [...value].length;
-      if (nonEmptyString && len < 1) return false;
-      if (typeof rec.minLength === 'number' && len < rec.minLength) return false;
-      if (typeof rec.maxLength === 'number' && len > rec.maxLength) return false;
+      if (!matchesStaticStringConstraints(value, rec, nonEmptyString)) return false;
     } else if (typeof value === 'number') {
       if (typeof rec.minimum === 'number' && value < rec.minimum) return false;
       if (typeof rec.maximum === 'number' && value > rec.maximum) return false;

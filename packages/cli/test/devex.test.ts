@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,9 +46,12 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.match(res.out(), /archway-flows test .* --payload .* --dry-run/);
 
   const flowPath = join(projectDir, 'flows', 'vip-order-tag-and-slack-alert.flow.json');
-  const configPath = join(projectDir, 'archway.flows.config.json');
+  const legacyConfigPath = join(projectDir, 'archway.flows.config.json');
   const fixturePath = join(projectDir, 'fixtures', 'vip-order-tag-and-slack-alert.trigger.json');
   const guardPath = join(projectDir, '.github', 'workflows', 'flows-guard.yml');
+
+  // Single canonical flow definition: must NOT scaffold a divergent duplicate archway.flows.config.json
+  assert.equal(existsSync(legacyConfigPath), false);
 
   const flowDoc = JSON.parse(await readFile(flowPath, 'utf8')) as {
     schema: string;
@@ -60,13 +63,6 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.equal(flowDoc.slug, 'vip-order-tag-and-slack-alert');
   assert.equal(flowDoc.tenant.connectProfileSlug, 'acme-store');
   assert.equal(flowDoc.trigger.provider, 'shopify');
-
-  const configDoc = JSON.parse(await readFile(configPath, 'utf8')) as {
-    schema: string;
-    resources: { flows: Array<{ slug: string }> };
-  };
-  assert.equal(configDoc.schema, 'archway.flows.config.v1');
-  assert.equal(configDoc.resources.flows[0]?.slug, 'vip-order-tag-and-slack-alert');
 
   const fixtureDoc = JSON.parse(await readFile(fixturePath, 'utf8')) as {
     provider: string;
@@ -87,12 +83,34 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
 
   const guardYaml = await readFile(guardPath, 'utf8');
   assert.match(guardYaml, /uses: Archway-AI\/archway-flows\/\.github\/actions\/flow-diff-guard@v0\.2\.0/);
+  assert.match(guardYaml, /paths: '\*\*\/\*\.flow\.json,\*\*\/archway\.flows\.config\.json'/);
+  assert.equal(guardYaml.includes('flows-glob:'), false);
   assert.match(guardYaml, /fail-on-risk: 'true'/);
 
-  // Validate scaffolded config pack
+  // Next steps reference the single canonical flow file for validate, test, and plan
+  assert.match(res.out(), /archway-flows validate .*vip-order-tag-and-slack-alert\.flow\.json/);
+  assert.match(res.out(), /archway-flows plan .*vip-order-tag-and-slack-alert\.flow\.json/);
+
+  // Validate scaffolded canonical flow directly
   const valRes = capture({ cwd: workDir });
-  assert.equal(await runCli(['validate', configPath], valRes.io), 0);
+  assert.equal(await runCli(['validate', flowPath], valRes.io), 0);
   assert.deepEqual(JSON.parse(valRes.out()), { ok: true, findings: [] });
+
+  // Plan directly against the canonical .flow.json file (CLI wraps it into archway.flows.config.v1)
+  const plannedBodies: Array<{ config?: { schema?: string; resources?: { flows?: Array<{ slug?: string }> } } }> = [];
+  const planRes = capture({
+    cwd: workDir,
+    fetch: async (_input, init) => {
+      plannedBodies.push(JSON.parse(String(init?.body ?? '{}')) as (typeof plannedBodies)[number]);
+      return new Response(JSON.stringify({ ok: true, operations: [{ resource: 'flow', action: 'create', slug: 'vip-order-tag-and-slack-alert' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(await runCli(['plan', flowPath, '--api', 'http://127.0.0.1:4101'], planRes.io), 0, planRes.err());
+  assert.equal(plannedBodies[0]?.config?.schema, 'archway.flows.config.v1');
+  assert.equal(plannedBodies[0]?.config?.resources?.flows?.[0]?.slug, 'vip-order-tag-and-slack-alert');
 
   // First-run test --payload --dry-run --strict works immediately
   const testRes = capture({ cwd: workDir });
@@ -109,11 +127,11 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.equal(simPayload.liveProviderVerified, false);
 
   // Refuses silent overwrite without --force
-  await writeFile(configPath, '{"sentinel":true}\n');
+  await writeFile(flowPath, '{"sentinel":true}\n');
   const blockedOverwrite = capture({ cwd: workDir });
   assert.equal(await runCli(['init', '--from-shopify', sourcePath, '--dir', projectDir], blockedOverwrite.io), 1);
   assert.match(JSON.parse(blockedOverwrite.err()).error, /Refusing to overwrite existing file/);
-  assert.equal(await readFile(configPath, 'utf8'), '{"sentinel":true}\n');
+  assert.equal(await readFile(flowPath, 'utf8'), '{"sentinel":true}\n');
 
   // Allows overwrite with --force, supports --guard-ref, --skip-test, and --json
   const forcedJson = capture({ cwd: workDir });
@@ -130,12 +148,13 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
     source: string;
     slug: string;
     dryRun: { ran: boolean; skippedReason?: string };
-    files: { guardWorkflow: string };
+    files: { flow: string; fixture: string; guardWorkflow: string; config?: string };
   };
   assert.equal(jsonSummary.ok, true);
   assert.equal(jsonSummary.source, 'shopify');
   assert.equal(jsonSummary.dryRun.ran, false);
   assert.equal(jsonSummary.dryRun.skippedReason, 'skip_test_flag');
+  assert.equal(jsonSummary.files.config, undefined);
   const mainGuardYaml = await readFile(guardPath, 'utf8');
   assert.match(mainGuardYaml, /flow-diff-guard@main/);
 
@@ -144,13 +163,14 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.equal(await runCli(['init', '--from-shopify', sourcePath, '--dir', join(workDir, 'bad'), '--guard-ref', '../evil'], badRef.io), 1);
   assert.match(JSON.parse(badRef.err()).error, /--guard-ref must be a valid git ref/);
 
-  // Default directory (when --dir omitted) creates ./<slug> inside cwd
+  // Default directory (when --dir omitted) creates ./<slug> inside cwd with single canonical .flow.json
   const defaultDirRes = capture({ cwd: workDir });
   assert.equal(await runCli(['init', '--from-shopify', sourcePath, '--slug', 'default-dir-flow', '--json'], defaultDirRes.io), 0);
   const defaultSummary = JSON.parse(defaultDirRes.out()) as { dir: string; ok: boolean };
   assert.equal(defaultSummary.ok, true);
   assert.equal(defaultSummary.dir, join(workDir, 'default-dir-flow'));
-  assert.ok(statSync(join(workDir, 'default-dir-flow', 'archway.flows.config.json')).isFile());
+  assert.ok(statSync(join(workDir, 'default-dir-flow', 'flows', 'default-dir-flow.flow.json')).isFile());
+  assert.equal(existsSync(join(workDir, 'default-dir-flow', 'archway.flows.config.json')), false);
 });
 
 test('init --from-n8n scaffolds batch loops and JS code flows with passing zero-write dry-run', async (t) => {
@@ -165,7 +185,7 @@ test('init --from-n8n scaffolds batch loops and JS code flows with passing zero-
     const summary = JSON.parse(res.out()) as {
       ok: boolean;
       source: string;
-      files: { flow: string; config: string; fixture: string; guardWorkflow: string };
+      files: { flow: string; fixture: string; guardWorkflow: string };
       validation: { ok: boolean };
       dryRun: { ran: boolean; ok: boolean; executedExternalWrites: number; simulatedDecisionPathVerified: boolean };
     };
@@ -607,4 +627,134 @@ test('help text documents all new init/doctor flags and real CLI subprocess runs
   if (process.platform !== 'win32') {
     assert.equal(statSync(envPath).mode & 0o777, 0o600);
   }
+});
+
+test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port overrides, and validates API ingress alternatives', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-doctor-env-ports-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const probedPorts: number[] = [];
+  const baseKeys = [
+    'POSTGRES_ADMIN_PASSWORD=test_pg_admin_password_value_0123456789',
+    'FLOWS_APP_PASSWORD=test_app_password_value_0123456789',
+    'ARCHWAY_FLOWS_INTERNAL_SECRET=test_internal_secret_value_0123456789',
+    'ARCHWAY_FLOWS_BRIDGE_SECRET=test_bridge_secret_value_0123456789',
+    'ARCHWAY_FLOWS_TOKEN=test_flows_token_value_0123456789',
+    'COMMERCE_MCP_TOKEN=test_commerce_mcp_token_value_0123456789',
+  ];
+
+  // 1. No .env, no env overrides -> defaults to launcher ports including Postgres 5439 (NOT 5432)
+  const defaultRes = capture({
+    cwd: workDir,
+    env: { PATH: '', PGPORT: '5432' },
+    doctorProbes: {
+      checkPort: async (port) => {
+        probedPorts.push(port);
+        return { status: 'available' };
+      },
+    },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--json'], defaultRes.io), 0);
+  const defaultReport = JSON.parse(defaultRes.out()) as {
+    ports: Array<{ service: string; port: number }>;
+    envFile: { exists: boolean; ingressConfigured: boolean | null };
+  };
+  assert.deepEqual(
+    defaultReport.ports.map(p => [p.service, p.port]),
+    [
+      ['api', 4101],
+      ['studio', 4102],
+      ['commerce-mcp', 4105],
+      ['temporal', 7233],
+      ['postgres', 5439],
+    ],
+  );
+  assert.deepEqual(probedPorts, [4101, 4102, 4105, 7233, 5439]);
+  assert.equal(defaultReport.envFile.ingressConfigured, null);
+
+  // 2. .env port overrides respected (FLOWS_PG_PORT, FLOWS_TEMPORAL_PORT, etc.); process.env still wins; missing ingress flagged
+  const envPath = join(workDir, '.env');
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      'FLOWS_API_PORT=4201',
+      'FLOWS_STUDIO_PORT=4202',
+      'COMMERCE_MCP_PORT=4205',
+      'FLOWS_TEMPORAL_PORT=7333',
+      'FLOWS_PG_PORT=5544',
+    ].join('\n') + '\n',
+  );
+  if (process.platform !== 'win32') await chmod(envPath, 0o600);
+
+  const dotenvRes = capture({
+    cwd: workDir,
+    env: { PATH: '', FLOWS_STUDIO_PORT: '4902' },
+    doctorProbes: {
+      checkPort: async () => ({ status: 'available' }),
+    },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--json'], dotenvRes.io), 0);
+  const dotenvReport = JSON.parse(dotenvRes.out()) as {
+    ports: Array<{ service: string; port: number }>;
+    envFile: { missingRequiredKeys: string[]; ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string; message: string }>;
+  };
+  assert.deepEqual(
+    dotenvReport.ports.map(p => [p.service, p.port]),
+    [
+      ['api', 4201],
+      ['studio', 4902], // explicit env wins over .env
+      ['commerce-mcp', 4205],
+      ['temporal', 7333],
+      ['postgres', 5544], // FLOWS_PG_PORT from .env
+    ],
+  );
+  assert.deepEqual(dotenvReport.envFile.missingRequiredKeys, []);
+  assert.equal(dotenvReport.envFile.ingressConfigured, false);
+  assert.ok(dotenvReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 3. Valid ARCHWAY_FLOWS_WEBHOOK_SECRET clears ingress remediation without leaking the secret
+  const secretValue = 'super_secret_ingress_webhook_key_0123456789abcdef';
+  await writeFile(envPath, [...baseKeys, `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`].join('\n') + '\n');
+  const withSecretRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], withSecretRes.io), 0);
+  const withSecretReport = JSON.parse(withSecretRes.out()) as {
+    envFile: { ingressConfigured: boolean | null };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(withSecretReport.envFile.ingressConfigured, true);
+  assert.equal(withSecretReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  assert.equal(withSecretRes.out().includes(secretValue), false);
+
+  // 4. Valid ARCHWAY_FLOWS_INGRESS_TARGETS_JSON (without ARCHWAY_FLOWS_WEBHOOK_SECRET) also satisfies ingress check
+  const targetsSecret = 'target_org_a_webhook_secret_value_0123456789abcdef';
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"org-a":{"orgId":"org_a","webhookSecret":"${targetsSecret}"}}'`,
+    ].join('\n') + '\n',
+  );
+  const withTargetsRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], withTargetsRes.io), 0);
+  const withTargetsReport = JSON.parse(withTargetsRes.out()) as {
+    envFile: { ingressConfigured: boolean | null };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(withTargetsReport.envFile.ingressConfigured, true);
+  assert.equal(withTargetsReport.remediations.some(r => r.id === 'env_missing_ingress'), false);
+  assert.equal(withTargetsRes.out().includes(targetsSecret), false);
+
+  // 5. Malformed ARCHWAY_FLOWS_INGRESS_TARGETS_JSON flags env_missing_ingress with actionable error
+  await writeFile(envPath, [...baseKeys, "ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{not-json'"].join('\n') + '\n');
+  const badTargetsRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], badTargetsRes.io), 0);
+  const badTargetsReport = JSON.parse(badTargetsRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string; message: string }>;
+  };
+  assert.equal(badTargetsReport.envFile.ingressConfigured, false);
+  assert.match(badTargetsReport.envFile.ingressError ?? '', /valid JSON/i);
+  assert.ok(badTargetsReport.remediations.some(r => r.id === 'env_missing_ingress'));
 });
