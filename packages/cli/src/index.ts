@@ -1625,7 +1625,7 @@ function formatHumanFlowDiff(beforePath: string, afterPath: string, diff: FlowSe
     `Flow diff: ${beforePath} -> ${afterPath}`,
   ];
   const s = diff.summary;
-  if (!s.hasChanges) {
+  if (!s.hasChanges && !s.hasRiskFlags) {
     lines.push('No semantic changes.');
     if (diff.metadata.layoutChanged && !diff.includeLayout) {
       lines.push('Note: layout coordinates changed (pass --include-layout to inspect).');

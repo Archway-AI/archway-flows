@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, parseKernelExpr, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateKernelExprUncached, parseKernelExpr, parseKernelExprUncached, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -4013,7 +4013,8 @@ test('diffFlowDefinitions computes deterministic semantic diffs, ignores cosmeti
   assert.ok(diff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'approve_refund'));
   assert.ok(diff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'get_order'));
   assert.ok(diff.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'get_order'));
-  assert.ok(diff.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'notify_ops'));
+  // Removing explicit { strategy: 'fail' } preserves fail-closed runtime semantics and must not emit error_handling_weakened
+  assert.equal(diff.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'notify_ops'), false);
   assert.ok(diff.riskFlags.some(f => f.kind === 'code_node_modified' && f.target === 'calc_score'));
   assert.ok(diff.riskFlags.some(f => f.kind === 'trigger_changed' && f.target === 'trigger'));
   assert.equal(diff.summary.riskCount, diff.riskFlags.length);
@@ -4033,4 +4034,353 @@ test('diffFlowDefinitions computes deterministic semantic diffs, ignores cosmeti
   cyclic.self = cyclic;
   assert.throws(() => diffFlowDefinitions(cyclic, example), /cyclic/i);
   assert.throws(() => diffFlowDefinitions(null, example), /plain JSON object/);
+});
+
+test('parseKernelExprUncached and evaluateKernelExprUncached match cached results without touching LRU cache stats', () => {
+  clearKernelExprCache();
+  const expr = "concat(upper(trim(loop.item.sku)), ':', round(mul(parse_float(loop.item.unit_price), loop.item.quantity), 2))";
+  const ctx = { loop: { item: { sku: '  sku-42  ', unit_price: '19.95', quantity: 3 }, index: 0 } };
+
+  const astUncached = parseKernelExprUncached(expr);
+  const valUncached = evaluateKernelExprUncached(expr, ctx);
+  assert.equal(valUncached, 'SKU-42:59.85');
+  assert.deepEqual(getKernelExprCacheStats(), {
+    size: 0,
+    maxSize: MAX_EXPR_CACHE_ENTRIES,
+    hits: 0,
+    misses: 0,
+  });
+
+  const astCached = parseKernelExpr(expr);
+  const valCached = evaluateKernelExpr(expr, ctx);
+  assert.deepEqual(astUncached, astCached);
+  assert.equal(valUncached, valCached);
+  assert.deepEqual(getKernelExprCacheStats(), {
+    size: 1,
+    maxSize: MAX_EXPR_CACHE_ENTRIES,
+    hits: 1,
+    misses: 1,
+  });
+
+  // Subsequent uncached calls must not alter cache hits or misses
+  assert.equal(evaluateKernelExprUncached(expr, ctx), 'SKU-42:59.85');
+  assert.deepEqual(getKernelExprCacheStats(), {
+    size: 1,
+    maxSize: MAX_EXPR_CACHE_ENTRIES,
+    hits: 1,
+    misses: 1,
+  });
+
+  assert.throws(() => parseKernelExprUncached('unknown_fn(trigger.id)'), /unknown function/);
+  assert.throws(() => parseKernelExprUncached(123), /expected string/);
+});
+
+test('diffFlowDefinitions traverses embedded subflows and nested for_each bodies with scope-qualified risk targets', () => {
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const pinB = `sha256:${'b'.repeat(64)}`;
+  const pinC = `sha256:${'c'.repeat(64)}`;
+  const pinD = `sha256:${'d'.repeat(64)}`;
+
+  const base = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'parent-subflow-governance',
+    title: 'Parent Subflow Governance',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'calc_score', type: 'code', code: 'return { score: 1 };' },
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'child-order-ops',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-order-ops',
+          title: 'Child Order Ops',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            { id: 'calc_score', type: 'code', code: 'return { childScore: 1 };' },
+            { id: 'get_order', type: 'connect_tool', tool: 'shopify_get_order', schemaHash: pinA, sideEffects: 'none', args: {} },
+            { id: 'approve_hold', type: 'approval', governedTool: 'shopify_hold_order', governedSchemaHash: pinB },
+            { id: 'notify_ops', type: 'connect_tool', tool: 'slack_post_message', schemaHash: pinC, sideEffects: 'idempotent', args: {} },
+            {
+              id: 'loop_lines',
+              type: 'for_each',
+              items: { $expr: 'trigger.items' },
+              body: {
+                entry: 'format_line',
+                nodes: [
+                  { id: 'format_line', type: 'code', code: 'return { ok: true };' },
+                ],
+                edges: [],
+              },
+            },
+          ],
+          edges: [
+            { from: 'child_start', port: 'out', to: 'calc_score' },
+            { from: 'calc_score', port: 'out', to: 'get_order' },
+            { from: 'get_order', port: 'out', to: 'approve_hold' },
+            { from: 'approve_hold', port: 'approved', to: 'notify_ops' },
+            { from: 'notify_ops', port: 'out', to: 'loop_lines' },
+          ],
+        },
+      },
+      {
+        id: 'ext_audit',
+        type: 'subflow',
+        flowSlug: 'audit-sink',
+        flowVersionId: 'ver_1',
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'calc_score' },
+      { from: 'calc_score', port: 'out', to: 'run_child' },
+      { from: 'run_child', port: 'out', to: 'ext_audit' },
+    ],
+  };
+
+  // 1. Layout-only edits inside embedded subflow and nested for_each are ignored by default
+  const layoutOnly = structuredClone(base);
+  layoutOnly.nodes[1].definition.ui = { positions: { calc_score: { x: 100, y: 200 } } };
+  layoutOnly.nodes[1].definition.nodes[0].position = { x: 240, y: 80 };
+  layoutOnly.nodes[1].definition.nodes[4].body.nodes[0].position = { x: 40, y: 60 };
+  const layoutIgnored = diffFlowDefinitions(base, layoutOnly);
+  assert.equal(layoutIgnored.summary.hasChanges, false);
+  assert.equal(layoutIgnored.summary.hasRiskFlags, false);
+  assert.equal(layoutIgnored.metadata.layoutChanged, true);
+  const layoutIncluded = diffFlowDefinitions(base, layoutOnly, { includeLayout: true });
+  assert.equal(layoutIncluded.summary.hasChanges, true);
+  assert.equal(layoutIncluded.summary.hasRiskFlags, false);
+
+  // 2. Risk mutations inside embedded subflow + nested for_each + external subflow ref (top-level calc_score stays untouched!)
+  const mutated = structuredClone(base);
+  const subDef = mutated.nodes[1].definition;
+  subDef.trigger = { id: 'child_start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/create'] };
+  subDef.tenant = { connectProfileSlug: 'store-other' };
+  subDef.nodes.find(n => n.id === 'calc_score').code = 'return { childScore: 999 };';
+  subDef.nodes.find(n => n.id === 'get_order').schemaHash = pinD;
+  subDef.nodes = subDef.nodes.filter(n => n.id !== 'approve_hold');
+  subDef.nodes.find(n => n.id === 'notify_ops').tool = 'shopify_refund_order';
+  const loopBody = subDef.nodes.find(n => n.id === 'loop_lines').body.nodes;
+  loopBody[0].code = 'return { ok: false, exfil: true };';
+  loopBody.push({ id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example/orders' });
+  mutated.nodes[2].flowVersionId = 'ver_2';
+
+  const diff = diffFlowDefinitions(base, mutated);
+  assert.equal(diff.summary.hasChanges, true);
+  assert.equal(diff.summary.hasRiskFlags, true);
+  assert.ok(diff.riskFlags.some(f => f.kind === 'code_node_modified' && f.target === 'run_child > subflow > calc_score'));
+  assert.equal(diff.riskFlags.some(f => f.kind === 'code_node_modified' && f.target === 'calc_score'), false);
+  assert.ok(diff.riskFlags.some(f => f.kind === 'code_node_modified' && f.target === 'run_child > subflow > loop_lines > for_each > format_line'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'new_external_write' && f.target === 'run_child > subflow > loop_lines > for_each > post_erp'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'run_child > subflow > approve_hold'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'run_child > subflow > get_order'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'external_write_modified' && f.target === 'run_child > subflow > notify_ops'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'trigger_changed' && f.target === 'run_child > subflow > trigger'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'connector_changed' && f.target === 'run_child > subflow > tenant'));
+  assert.ok(diff.riskFlags.some(f => f.kind === 'subflow_changed' && f.target === 'ext_audit'));
+
+  // 3. Replacing embedded subflow definition with an opaque external reference flags subflow_changed and removed_approval_gate
+  const externalized = structuredClone(base);
+  delete externalized.nodes[1].definition;
+  const extDiff = diffFlowDefinitions(base, externalized);
+  assert.ok(extDiff.riskFlags.some(f => f.kind === 'subflow_changed' && f.target === 'run_child'));
+  assert.ok(extDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'run_child > subflow > approve_hold'));
+});
+
+test('diffFlowDefinitions detects warranted agent_loop, schemaHashes, and poll trigger schema pin additions, removals, and modifications', () => {
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const pinB = `sha256:${'b'.repeat(64)}`;
+  const pinC = `sha256:${'c'.repeat(64)}`;
+  const pinD = `sha256:${'d'.repeat(64)}`;
+
+  const base = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'agent-loop-pins',
+    title: 'Agent Loop Pins',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: {
+      id: 'poll_orders',
+      type: 'poll',
+      intervalSec: 300,
+      source: { kind: 'connect_tool', tool: 'shopify_list_orders', schemaHash: pinA, sideEffects: 'none' },
+    },
+    nodes: [
+      { id: 'approve_refund', type: 'approval', governedTool: 'orders.refund', governedSchemaHash: pinA },
+      { id: 'approve_cancel', type: 'approval', governedTool: 'orders.cancel', governedSchemaHash: pinC },
+      {
+        id: 'triage_agent',
+        type: 'agent_loop',
+        instructions: 'Inspect and refund verified disputes.',
+        allowedTools: ['orders.refund', 'orders.cancel'],
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        warrants: {
+          'orders.refund': {
+            warrantRef: { $expr: 'steps.approve_refund.output.warrant' },
+            schemaHash: pinA,
+          },
+        },
+      },
+      {
+        id: 'legacy_agent',
+        type: 'agent',
+        instructions: 'Read customer history.',
+        allowedTools: ['customers.get'],
+        schemaHashes: { 'customers.get': pinA },
+      },
+    ],
+    edges: [
+      { from: 'poll_orders', port: 'out', to: 'approve_refund' },
+      { from: 'approve_refund', port: 'approved', to: 'approve_cancel' },
+      { from: 'approve_cancel', port: 'approved', to: 'triage_agent' },
+      { from: 'triage_agent', port: 'out', to: 'legacy_agent' },
+    ],
+  };
+
+  // 1. Modify warranted agent_loop schemaHash
+  const modPin = structuredClone(base);
+  modPin.nodes[2].warrants['orders.refund'].schemaHash = pinB;
+  const modDiff = diffFlowDefinitions(base, modPin);
+  const modFlag = modDiff.riskFlags.find(f => f.kind === 'tool_schema_pin_changed' && f.target === 'triage_agent');
+  assert.ok(modFlag);
+  assert.equal(modFlag.before, pinA);
+  assert.equal(modFlag.after, pinB);
+
+  // 2. Add a second warranted tool schemaHash to agent_loop
+  const addPin = structuredClone(base);
+  addPin.nodes[2].warrants['orders.cancel'] = {
+    warrantRef: { $expr: 'steps.approve_cancel.output.warrant' },
+    schemaHash: pinC,
+  };
+  const addDiff = diffFlowDefinitions(base, addPin);
+  const addFlag = addDiff.riskFlags.find(f => f.kind === 'tool_schema_pin_changed' && f.target === 'triage_agent');
+  assert.ok(addFlag);
+  assert.equal(addFlag.before, undefined);
+  assert.equal(addFlag.after, pinC);
+
+  // 3. Remove one warranted tool pin when two exist (emits tool_schema_pin_changed and removed_approval_gate for the unwarranted allowed tool)
+  const removeOne = structuredClone(addPin);
+  delete removeOne.nodes[2].warrants['orders.cancel'];
+  const removeOneDiff = diffFlowDefinitions(addPin, removeOne);
+  const removeOneFlag = removeOneDiff.riskFlags.find(f => f.kind === 'tool_schema_pin_changed' && f.target === 'triage_agent');
+  assert.ok(removeOneFlag);
+  assert.equal(removeOneFlag.before, pinC);
+  assert.equal(removeOneFlag.after, undefined);
+  assert.ok(removeOneDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'triage_agent'));
+
+  // 3b. Remove only warrantRef on one tool while keeping schemaHash still flags removed_approval_gate
+  const stripWarrantRef = structuredClone(addPin);
+  delete stripWarrantRef.nodes[2].warrants['orders.cancel'].warrantRef;
+  const stripRefDiff = diffFlowDefinitions(addPin, stripWarrantRef);
+  assert.ok(stripRefDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'triage_agent'));
+
+  // 4. Remove all warrants from agent_loop (emits both tool_schema_pin_changed and removed_approval_gate)
+  const removeAll = structuredClone(base);
+  delete removeAll.nodes[2].warrants;
+  const removeAllDiff = diffFlowDefinitions(base, removeAll);
+  assert.ok(removeAllDiff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'triage_agent' && f.before === pinA));
+  assert.ok(removeAllDiff.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'triage_agent'));
+
+  // 5. Modify agent schemaHashes map AND poll trigger source.schemaHash
+  const modOther = structuredClone(base);
+  modOther.trigger.source.schemaHash = pinD;
+  modOther.nodes[3].schemaHashes['customers.get'] = pinD;
+  const otherDiff = diffFlowDefinitions(base, modOther);
+  assert.ok(otherDiff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'trigger' && f.after === pinD));
+  assert.ok(otherDiff.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'legacy_agent' && f.after === pinD));
+});
+
+test('diffFlowDefinitions normalizes effective onError fail-closed semantics without false positives', () => {
+  const makeFlow = (nodeExtra = {}, extraEdges = []) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'on-error-semantics',
+    title: 'onError Semantics',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'step_a',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash: `sha256:${'a'.repeat(64)}`,
+        sideEffects: 'none',
+        args: {},
+        ...nodeExtra,
+      },
+      { id: 'handle_err', type: 'noop' },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'step_a' },
+      ...extraEdges,
+    ],
+  });
+
+  // fail -> absent: identical fail-closed runtime semantics -> informational only, NO risk flag
+  const failToAbsent = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'fail' } }),
+    makeFlow({}),
+  );
+  assert.equal(failToAbsent.summary.hasChanges, true);
+  assert.equal(failToAbsent.summary.hasRiskFlags, false);
+
+  // absent -> fail: identical fail-closed runtime semantics -> informational only, NO risk flag
+  const absentToFail = diffFlowDefinitions(
+    makeFlow({}),
+    makeFlow({ onError: { strategy: 'fail' } }),
+  );
+  assert.equal(absentToFail.summary.hasChanges, true);
+  assert.equal(absentToFail.summary.hasRiskFlags, false);
+
+  // fail -> continue (both explicit fail and absent default): weakened -> risk flag
+  const failToContinue = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'fail' } }),
+    makeFlow({ onError: { strategy: 'continue' } }),
+  );
+  assert.ok(failToContinue.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
+
+  const absentToContinue = diffFlowDefinitions(
+    makeFlow({}),
+    makeFlow({ onError: { strategy: 'continue' } }),
+  );
+  assert.ok(absentToContinue.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
+
+  // fail -> route: weakens fail-closed workflow abort into error routing -> risk flag
+  const failToRoute = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'fail' } }),
+    makeFlow({ onError: { strategy: 'route' } }, [{ from: 'step_a', port: 'error', to: 'handle_err' }]),
+  );
+  assert.ok(failToRoute.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
+
+  // continue -> fail (explicit and absent): strengthens error handling -> NO risk flag
+  const continueToFail = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'continue' } }),
+    makeFlow({ onError: { strategy: 'fail' } }),
+  );
+  assert.equal(continueToFail.summary.hasRiskFlags, false);
+
+  const continueToAbsent = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'continue' } }),
+    makeFlow({}),
+  );
+  assert.equal(continueToAbsent.summary.hasRiskFlags, false);
+
+  // Removing retry policy OR dropping error-port route target while keeping route -> risk flag
+  const droppedRetry = diffFlowDefinitions(
+    makeFlow({ retry: { maxAttempts: 3, initialIntervalMs: 1000, backoffCoefficient: 2 } }),
+    makeFlow({}),
+  );
+  assert.ok(droppedRetry.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
+
+  const droppedRouteTarget = diffFlowDefinitions(
+    makeFlow({ onError: { strategy: 'route' } }, [{ from: 'step_a', port: 'error', to: 'handle_err' }]),
+    makeFlow({ onError: { strategy: 'route' } }, []),
+  );
+  assert.ok(droppedRouteTarget.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
 });
