@@ -1,6 +1,12 @@
+import { isNativeLlmBlockedByGovernance } from './agent-limits.js';
 import { findSchemaPatternIssue, formatSchemaPatternIssue, validFormInputSchema, type SchemaPatternOptions } from './form-schema.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import type { FlowValidationFinding } from './validator.js';
+
+export interface Wave4ContractOptions extends SchemaPatternOptions {
+  readonly allowLegacyApprovals?: boolean;
+  readonly allowLegacyWave4?: boolean;
+}
 
 export type ReentryPolicy = 'always' | 'once' | { readonly kind: 'cooldown'; readonly seconds: number };
 export type NodeRunMode = 'live' | 'manual' | 'draft';
@@ -466,7 +472,7 @@ function checkLlm(
   node: Obj,
   path: string,
   connectProfileSlug: string,
-  options: SchemaPatternOptions,
+  options: Wave4ContractOptions,
   report: Report,
 ): void {
   if (!Object.hasOwn(node, 'llm')) return;
@@ -475,6 +481,13 @@ function checkLlm(
   if (node.type !== 'agent' && node.type !== 'agent_loop') {
     report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm is only valid on agent, agent_loop, and llm nodes.');
     return;
+  }
+  if (!options.allowLegacyWave4 && !options.allowLegacyApprovals && isNativeLlmBlockedByGovernance(node)) {
+    report(
+      'LLM_NATIVE_TOOLS_UNSUPPORTED',
+      `${path}.llm`,
+      'Native llm configuration cannot be combined with governed writes, warrants, or non-read-only sideEffects on agent or agent_loop steps; remove llm so execution routes through the governed agent worker.',
+    );
   }
   if (!isObj(llm)) {
     report('INVALID_LLM_CONFIG', `${path}.llm`, 'llm must be an object.');
@@ -505,7 +518,7 @@ function checkNode(
   node: Obj,
   base: string,
   connectProfileSlug: string,
-  options: SchemaPatternOptions,
+  options: Wave4ContractOptions,
   report: Report,
 ): void {
   if (Object.hasOwn(node, 'runMode') && !isNodeRunMode(node.runMode)) {
@@ -518,7 +531,7 @@ function checkNode(
 function checkNodes(
   root: unknown,
   connectProfileSlug: string,
-  options: SchemaPatternOptions,
+  options: Wave4ContractOptions,
   report: Report,
 ): void {
   const pending: Array<{ nodes: unknown; path: string }> = [{ nodes: root, path: '$.nodes' }];
@@ -543,11 +556,11 @@ function checkNodes(
 
 export function validateWave4Contracts(
   definition: unknown,
-  options: SchemaPatternOptions = {},
+  options: Wave4ContractOptions = {},
 ): FlowValidationFinding[] {
   const findings: FlowValidationFinding[] = [];
   const report: Report = (rule, path, message) => { findings.push({ rule, severity: 'error', path, message }); };
-  if (!isObj(definition)) return findings;
+  if (options.allowLegacyWave4 || !isObj(definition)) return findings;
   if (isObj(definition.trigger)) {
     checkReentryPolicy(definition.trigger, report);
     checkEmailTrigger(definition.trigger, definition.trigger.type === 'email', report);

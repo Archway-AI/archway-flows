@@ -1,8 +1,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  AGENT_LOOP_EXECUTION_LIMITS,
   canonicalDigest,
   canonicalizeJson,
   evaluateKernelFilter,
+  isValidAgentModel,
   scanRawSecrets,
   sha256Hex,
   validateKernelFilter,
@@ -176,9 +178,9 @@ const PROFILE_SLUG_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const FINISH_REASONS: readonly string[] = ['stop', 'tool_calls', 'length'];
 const MAX_TOOL_CALLS_PER_TURN = 16;
 const MAX_TOTAL_TOOL_CALLS = 200;
-const MAX_INSTRUCTION_CODE_POINTS = 16_000;
+const MAX_INSTRUCTION_CODE_POINTS = AGENT_LOOP_EXECUTION_LIMITS.maxInstructionCodePoints;
 const CANONICAL_MAX_DEPTH = 64;
-export const MIN_MAX_TOKENS = 512;
+export const MIN_MAX_TOKENS = AGENT_LOOP_EXECUTION_LIMITS.minTokens;
 const MESSAGE_FRAMING_TOKENS = 16;
 const TOOL_FRAMING_TOKENS = 16;
 const REQUEST_FRAMING_TOKENS = 64;
@@ -555,16 +557,16 @@ export async function runAgentLoop(
       Array.from(request.instructions).length > MAX_INSTRUCTION_CODE_POINTS ||
       !Array.isArray(request.allowedTools) ||
       request.allowedTools.length < 1 ||
-      request.allowedTools.length > 32 ||
+      request.allowedTools.length > AGENT_LOOP_EXECUTION_LIMITS.maxTools ||
       request.allowedTools.some(name => typeof name !== 'string' || !TOOL_NAME_RE.test(name)) ||
       new Set(request.allowedTools).size !== request.allowedTools.length ||
-      !isBoundedInteger(request.maxTurns, 1, 25) ||
-      !isBoundedInteger(request.maxTokens, MIN_MAX_TOKENS, 200_000) ||
-      !isBoundedInteger(request.timeoutMs, 1_000, 300_000) ||
+      !isBoundedInteger(request.maxTurns, AGENT_LOOP_EXECUTION_LIMITS.minTurns, AGENT_LOOP_EXECUTION_LIMITS.maxTurns) ||
+      !isBoundedInteger(request.maxTokens, MIN_MAX_TOKENS, AGENT_LOOP_EXECUTION_LIMITS.maxTokens) ||
+      !isBoundedInteger(request.timeoutMs, AGENT_LOOP_EXECUTION_LIMITS.minTimeoutMs, AGENT_LOOP_EXECUTION_LIMITS.maxTimeoutMs) ||
       (request.mutationPolicy !== undefined &&
         request.mutationPolicy !== 'read_only' &&
         request.mutationPolicy !== 'warrant_required') ||
-      (request.model !== undefined && (typeof request.model !== 'string' || request.model.trim().length === 0)) ||
+      (request.model !== undefined && !isValidAgentModel(request.model)) ||
       (request.workflowId !== undefined && typeof request.workflowId !== 'string') ||
       (request.nodeId !== undefined && typeof request.nodeId !== 'string') ||
       (request.invocationId !== undefined &&
@@ -576,9 +578,14 @@ export async function runAgentLoop(
       (request.temperature !== undefined &&
         (typeof request.temperature !== 'number' ||
           !Number.isFinite(request.temperature) ||
-          request.temperature < 0 ||
-          request.temperature > 2)) ||
-      (request.maxToolOutputBytes !== undefined && !isBoundedInteger(request.maxToolOutputBytes, 1, 524_288))
+          request.temperature < AGENT_LOOP_EXECUTION_LIMITS.minTemperature ||
+          request.temperature > AGENT_LOOP_EXECUTION_LIMITS.maxTemperature)) ||
+      (request.maxToolOutputBytes !== undefined &&
+        !isBoundedInteger(
+          request.maxToolOutputBytes,
+          AGENT_LOOP_EXECUTION_LIMITS.minToolOutputBytes,
+          AGENT_LOOP_EXECUTION_LIMITS.maxToolOutputBytes,
+        ))
     ) {
       invalid();
     }

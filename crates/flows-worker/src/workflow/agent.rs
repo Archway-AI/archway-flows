@@ -12,6 +12,17 @@ use crate::activities::{AgentRunRequest, FlowActivities};
 
 const INVALID: &str = "INVALID_AGENT";
 const AGENT_COMPENSATE_V1_PATCH: &str = "flows-agent-compensate-v1";
+pub(super) const AGENT_ECMA_WHITESPACE_V1_PATCH: &str = "flows-agent-ecma-whitespace-v1";
+
+pub(super) fn trim_agent_str(raw: &str, use_ecma: impl FnOnce() -> bool) -> &str {
+    let rust_trimmed = raw.trim();
+    let ecma_trimmed = flows_kernel::trim_ecma_whitespace(raw);
+    if rust_trimmed != ecma_trimmed && use_ecma() {
+        ecma_trimmed
+    } else {
+        rust_trimmed
+    }
+}
 
 pub(super) fn self_approval(tool: &str) -> bool {
     let normalized = tool
@@ -57,12 +68,24 @@ struct AgentDispatch {
     queue: Option<String>,
 }
 
+#[cfg(test)]
 fn prepare_agent(
     run: &FlowRunInput,
     profile: &str,
     workflow_id: &str,
     node: &NodeSpec,
     data: &Value,
+) -> StepResult<AgentDispatch> {
+    prepare_agent_with_ecma(run, profile, workflow_id, node, data, || true)
+}
+
+fn prepare_agent_with_ecma(
+    run: &FlowRunInput,
+    profile: &str,
+    workflow_id: &str,
+    node: &NodeSpec,
+    data: &Value,
+    use_ecma: impl FnOnce() -> bool,
 ) -> StepResult<AgentDispatch> {
     let NodeKind::Agent {
         allowed_tools,
@@ -79,7 +102,7 @@ fn prepare_agent(
     let instructions = template(extra.get("instructions").ok_or(INVALID)?, data)?;
     let instructions = instructions
         .as_str()
-        .map(str::trim)
+        .map(|s| trim_agent_str(s, use_ecma))
         .filter(|s| !s.is_empty())
         .ok_or(INVALID)?;
     let timeout_ms = timeout_ms
@@ -171,12 +194,13 @@ impl<W: State> Execution<'_, W> {
             mut request,
             warrant_ref,
             queue,
-        } = prepare_agent(
+        } = prepare_agent_with_ecma(
             self.run,
             self.graph.profile,
             self.ctx.workflow_id(),
             node,
             data,
+            || self.ctx.patched(AGENT_ECMA_WHITESPACE_V1_PATCH),
         )?;
         step.input = json!(request);
         let mut opts = self.run.options(Some(node));
@@ -283,6 +307,13 @@ mod tests {
         run.agent_task_queue = Some("other".into());
         assert_eq!(prepare(&run, json!({})).err(), Some(INVALID));
         assert!(prepare(&run, json!({"taskQueue":"flows-agent"})).is_ok());
+        assert!(
+            prepare(
+                &run,
+                json!({"taskQueue":"flows-agent", "instructions":"\u{0085}"})
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -298,6 +329,7 @@ mod tests {
             json!({"timeoutSec":u64::MAX, "timeout":2}),
             json!({"timeoutMs":300001}),
             json!({"instructions":" "}),
+            json!({"instructions":"\u{FEFF}"}),
             json!({"outputSchema":{}}),
             json!({"taskQueue":"flows-runner-org"}),
             json!({"taskQueue":null}),
