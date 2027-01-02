@@ -2,11 +2,14 @@ import { canonicalizeJson } from './canonical-json.js';
 
 export type FlowRiskFlagKind =
   | 'new_external_write'
+  | 'external_write_modified'
   | 'removed_approval_gate'
   | 'tool_schema_pin_changed'
   | 'error_handling_weakened'
   | 'trigger_changed'
-  | 'code_node_modified';
+  | 'code_node_modified'
+  | 'subflow_changed'
+  | 'connector_changed';
 
 export type FlowRiskSeverity = 'high' | 'medium';
 
@@ -85,9 +88,35 @@ export interface FlowSemanticDiff {
   readonly summary: FlowDiffSummary;
 }
 
+const MAX_TRAVERSAL_DEPTH = 16;
 const LAYOUT_FIELD_KEYS = new Set(['ui', 'position']);
 const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const CODE_BODY_FIELDS = ['code', 'language', 'wasmBase64', 'transformSpec'] as const;
+const APPROVAL_INPUT_PIN_FIELDS = ['governedSchemaHash', 'schemaHash', '_governed_schema_hash'] as const;
+const ARRAY_PIN_CONTAINERS = ['tools', 'approvals', 'toolPins'] as const;
+
+type EffectiveOnErrorStrategy = 'fail' | 'route' | 'continue' | 'custom';
+
+const ON_ERROR_STRICTNESS: Readonly<Record<EffectiveOnErrorStrategy, number>> = {
+  fail: 2,
+  route: 1,
+  custom: 1,
+  continue: 0,
+};
+
+interface CollectedFlowGraph {
+  readonly nodes: Map<string, Record<string, unknown>>;
+  readonly triggers: Map<string, Record<string, unknown>>;
+  readonly tenants: Map<string, Record<string, unknown>>;
+  readonly errorRouteTargets: Map<string, Set<string>>;
+}
+
+interface ExtractedSchemaPin {
+  readonly scope: string;
+  readonly toolIdentity: string;
+  readonly label: string;
+  readonly value: unknown;
+}
 
 function compareLex(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -152,29 +181,54 @@ function canonicalKey(value: unknown): string {
   return canonicalizeJson(value);
 }
 
-function stripNodeLayoutFromRecord(node: unknown): unknown {
-  if (!isPlainRecord(node)) return node;
+function stripNodeLayout(node: unknown, depth = 0): unknown {
+  if (depth > MAX_TRAVERSAL_DEPTH || !isPlainRecord(node)) return node;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(node)) {
     if (LAYOUT_FIELD_KEYS.has(key)) continue;
-    out[key] = node[key];
+    if (key === 'body' && node.type === 'for_each') {
+      out[key] = stripForEachBodyLayout(node[key], depth + 1);
+    } else if (key === 'definition' && node.type === 'subflow') {
+      out[key] = stripDefinitionLayout(node[key], depth + 1);
+    } else {
+      out[key] = node[key];
+    }
   }
   return out;
 }
 
-function stripForEachBodyLayout(body: unknown): unknown {
+function stripForEachBodyLayout(body: unknown, depth = 0): unknown {
+  if (depth > MAX_TRAVERSAL_DEPTH) return body;
   if (Array.isArray(body)) {
-    return body.map(stripNodeLayoutFromRecord);
+    return body.map(child => stripNodeLayout(child, depth + 1));
   }
-  if (isPlainRecord(body) && Array.isArray(body.nodes)) {
+  if (isPlainRecord(body)) {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(body)) {
       if (LAYOUT_FIELD_KEYS.has(key)) continue;
-      out[key] = key === 'nodes' ? (body.nodes as unknown[]).map(stripNodeLayoutFromRecord) : body[key];
+      out[key] = key === 'nodes' && Array.isArray(body.nodes)
+        ? body.nodes.map(child => stripNodeLayout(child, depth + 1))
+        : body[key];
     }
     return out;
   }
   return body;
+}
+
+function stripDefinitionLayout(def: unknown, depth = 0): unknown {
+  if (depth > MAX_TRAVERSAL_DEPTH || !isPlainRecord(def)) return def;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(def)) {
+    if (LAYOUT_FIELD_KEYS.has(key)) continue;
+    if (key === 'trigger' && isPlainRecord(def.trigger)) {
+      out[key] = stripNodeLayout(def.trigger, depth + 1);
+    } else if (key === 'nodes' && Array.isArray(def.nodes)) {
+      out[key] = def.nodes.map(child => stripNodeLayout(child, depth + 1));
+    } else {
+      out[key] = def[key];
+    }
+  }
+  return out;
 }
 
 function valuesEqual(before: unknown, after: unknown): boolean {
@@ -215,23 +269,104 @@ function indexTopLevelNodes(flow: Record<string, unknown>): Map<string, Record<s
   return map;
 }
 
-function collectAllNodes(
-  rawNodes: unknown,
-  out: Map<string, Record<string, unknown>>,
-  depth = 0,
+function qualifyScope(scopePrefix: string, segment: string): string {
+  return scopePrefix.length > 0 ? `${scopePrefix} > ${segment}` : segment;
+}
+
+function collectErrorRouteEdges(
+  rawEdges: unknown,
+  scopePrefix: string,
+  out: Map<string, Set<string>>,
 ): void {
-  if (depth > 16 || !Array.isArray(rawNodes)) return;
+  if (!Array.isArray(rawEdges)) return;
+  for (const entry of rawEdges) {
+    if (
+      !isPlainRecord(entry) ||
+      typeof entry.from !== 'string' ||
+      typeof entry.to !== 'string' ||
+      entry.port !== 'error'
+    ) {
+      continue;
+    }
+    const fromScoped = qualifyScope(scopePrefix, entry.from);
+    let targets = out.get(fromScoped);
+    if (!targets) {
+      targets = new Set<string>();
+      out.set(fromScoped, targets);
+    }
+    targets.add(entry.to);
+  }
+}
+
+function collectNodeList(
+  rawNodes: unknown,
+  scopePrefix: string,
+  out: CollectedFlowGraph,
+  active: Set<object>,
+  depth: number,
+): void {
+  if (depth > MAX_TRAVERSAL_DEPTH || !Array.isArray(rawNodes)) return;
   for (const entry of rawNodes) {
     if (!isPlainRecord(entry) || typeof entry.id !== 'string' || entry.id.length === 0) continue;
-    if (!out.has(entry.id)) out.set(entry.id, entry);
-    if (entry.type === 'for_each') {
-      if (Array.isArray(entry.body)) {
-        collectAllNodes(entry.body, out, depth + 1);
-      } else if (isPlainRecord(entry.body) && Array.isArray(entry.body.nodes)) {
-        collectAllNodes(entry.body.nodes, out, depth + 1);
+    if (active.has(entry)) continue;
+    active.add(entry);
+    try {
+      const scopedId = qualifyScope(scopePrefix, entry.id);
+      if (!out.nodes.has(scopedId)) {
+        out.nodes.set(scopedId, entry);
       }
+      if (entry.type === 'for_each') {
+        const loopPrefix = `${scopedId} > for_each`;
+        if (Array.isArray(entry.body)) {
+          collectNodeList(entry.body, loopPrefix, out, active, depth + 1);
+        } else if (isPlainRecord(entry.body)) {
+          collectErrorRouteEdges(entry.body.edges, loopPrefix, out.errorRouteTargets);
+          if (Array.isArray(entry.body.nodes)) {
+            collectNodeList(entry.body.nodes, loopPrefix, out, active, depth + 1);
+          }
+        }
+      } else if (entry.type === 'subflow' && isPlainRecord(entry.definition)) {
+        const subflowPrefix = `${scopedId} > subflow`;
+        collectDefinitionGraph(entry.definition, subflowPrefix, out, active, depth + 1);
+      }
+    } finally {
+      active.delete(entry);
     }
   }
+}
+
+function collectDefinitionGraph(
+  definition: Record<string, unknown>,
+  scopePrefix: string,
+  out: CollectedFlowGraph,
+  active: Set<object>,
+  depth: number,
+): void {
+  if (depth > MAX_TRAVERSAL_DEPTH || active.has(definition)) return;
+  active.add(definition);
+  try {
+    if (isPlainRecord(definition.trigger)) {
+      out.triggers.set(qualifyScope(scopePrefix, 'trigger'), definition.trigger);
+    }
+    if (isPlainRecord(definition.tenant)) {
+      out.tenants.set(qualifyScope(scopePrefix, 'tenant'), definition.tenant);
+    }
+    collectErrorRouteEdges(definition.edges, scopePrefix, out.errorRouteTargets);
+    collectNodeList(definition.nodes, scopePrefix, out, active, depth);
+  } finally {
+    active.delete(definition);
+  }
+}
+
+function collectFlowGraph(flow: Record<string, unknown>): CollectedFlowGraph {
+  const out: CollectedFlowGraph = {
+    nodes: new Map<string, Record<string, unknown>>(),
+    triggers: new Map<string, Record<string, unknown>>(),
+    tenants: new Map<string, Record<string, unknown>>(),
+    errorRouteTargets: new Map<string, Set<string>>(),
+  };
+  collectDefinitionGraph(flow, '', out, new Set<object>(), 0);
+  return out;
 }
 
 function normalizeEdges(flow: Record<string, unknown>): Map<string, FlowEdgeKey> {
@@ -277,13 +412,86 @@ function isExternalWriteNode(node: Record<string, unknown>): boolean {
   if (type === 'cli') {
     return node.sideEffects !== 'none';
   }
+  if (type === 'agent_loop') {
+    return node.mutationPolicy === 'warrant_required';
+  }
+  if (type === 'agent') {
+    return node.writePolicy === 'warrant_required' || node.allowGovernedWrites === true;
+  }
   return false;
+}
+
+function describeWriteModification(
+  beforeNode: Record<string, unknown>,
+  afterNode: Record<string, unknown>,
+): string | null {
+  const beforeType = typeof beforeNode.type === 'string' ? beforeNode.type : '';
+  const afterType = typeof afterNode.type === 'string' ? afterNode.type : '';
+  if (beforeType !== afterType) {
+    return `External write node changed type from ${beforeType || 'unknown'} to ${afterType || 'unknown'}`;
+  }
+  if (afterType === 'connect_tool') {
+    if (!valuesEqual(beforeNode.tool, afterNode.tool)) {
+      return `External write tool changed from ${String(beforeNode.tool ?? 'unset')} to ${String(afterNode.tool ?? 'unset')}`;
+    }
+    if (beforeNode.sideEffects === 'idempotent' && afterNode.sideEffects === 'non_idempotent') {
+      return 'External write sideEffects escalated from idempotent to non_idempotent';
+    }
+  } else if (afterType === 'http_request') {
+    const beforeMethod = typeof beforeNode.method === 'string' ? beforeNode.method.toUpperCase() : 'GET';
+    const afterMethod = typeof afterNode.method === 'string' ? afterNode.method.toUpperCase() : 'GET';
+    if (beforeMethod !== afterMethod || !valuesEqual(beforeNode.url, afterNode.url)) {
+      return `External write HTTP target changed (${beforeMethod} -> ${afterMethod})`;
+    }
+  } else if (afterType === 'file_transform') {
+    if (!valuesEqual(beforeNode.operation, afterNode.operation)) {
+      return 'External write file_transform operation changed';
+    }
+  } else if (afterType === 'cli') {
+    if (!valuesEqual(beforeNode.command, afterNode.command)) {
+      return 'External write CLI command changed';
+    }
+  } else if (afterType === 'agent_loop' || afterType === 'agent') {
+    const beforeTools = new Set(
+      Array.isArray(beforeNode.allowedTools)
+        ? beforeNode.allowedTools.filter((t): t is string => typeof t === 'string')
+        : [],
+    );
+    const addedTools = Array.isArray(afterNode.allowedTools)
+      ? afterNode.allowedTools.filter((t): t is string => typeof t === 'string' && !beforeTools.has(t))
+      : [];
+    if (addedTools.length > 0) {
+      return `External write agent allowedTools added: ${addedTools.sort(compareLex).join(', ')}`;
+    }
+  }
+  return null;
+}
+
+function extractWarrantedTools(node: Record<string, unknown>): Set<string> {
+  const out = new Set<string>();
+  const warrants = node.warrants;
+  if (isPlainRecord(warrants)) {
+    for (const [tool, entry] of Object.entries(warrants)) {
+      if (isPlainRecord(entry) && entry.warrantRef !== undefined && entry.warrantRef !== null) {
+        out.add(tool);
+      }
+    }
+  } else if (Array.isArray(warrants)) {
+    warrants.forEach((entry, idx) => {
+      if (isPlainRecord(entry) && entry.warrantRef !== undefined && entry.warrantRef !== null) {
+        const tool = nonEmptyString(entry.tool) ?? nonEmptyString(entry.name) ?? nonEmptyString(entry.governedTool) ?? String(idx);
+        out.add(tool);
+      }
+    });
+  }
+  return out;
 }
 
 function hasApprovalGate(node: Record<string, unknown>): boolean {
   if (node.type === 'approval') return true;
   if (node.runMode === 'manual') return true;
   if (node.warrantRef !== undefined && node.warrantRef !== null) return true;
+  if (extractWarrantedTools(node).size > 0) return true;
   const approval = node.approval;
   if (approval === true) return true;
   if (typeof approval === 'string' && approval.trim().length > 0 && approval !== 'none' && approval !== 'false') {
@@ -296,20 +504,223 @@ function hasApprovalGate(node: Record<string, unknown>): boolean {
   return false;
 }
 
-function extractOnErrorStrategy(node: Record<string, unknown>): string {
+function extractEffectiveOnErrorStrategy(node: Record<string, unknown>): {
+  readonly explicit: string;
+  readonly effective: EffectiveOnErrorStrategy;
+} {
   const onError = node.onError;
-  if (onError === undefined || onError === null) return 'unset';
-  if (typeof onError === 'string') return onError.trim().toLowerCase() || 'unset';
-  if (isPlainRecord(onError) && typeof onError.strategy === 'string') {
-    return onError.strategy.trim().toLowerCase() || 'unset';
+  if (onError === undefined || onError === null) {
+    return { explicit: 'unset', effective: 'fail' };
   }
-  return 'custom';
+  const raw = typeof onError === 'string'
+    ? onError.trim().toLowerCase()
+    : isPlainRecord(onError) && typeof onError.strategy === 'string'
+      ? onError.strategy.trim().toLowerCase()
+      : '';
+  if (raw === '' || raw === 'fail') {
+    return { explicit: raw || 'unset', effective: 'fail' };
+  }
+  if (raw === 'route' || raw === 'continue') {
+    return { explicit: raw, effective: raw };
+  }
+  return { explicit: raw || 'custom', effective: 'custom' };
 }
 
-function extractSchemaPin(node: Record<string, unknown>): { field: 'schemaHash' | 'governedSchemaHash'; value: unknown } | null {
-  if (Object.hasOwn(node, 'schemaHash')) return { field: 'schemaHash', value: node.schemaHash };
-  if (Object.hasOwn(node, 'governedSchemaHash')) return { field: 'governedSchemaHash', value: node.governedSchemaHash };
-  return null;
+function extractRetryAttempts(node: Record<string, unknown>): {
+  readonly hasRetry: boolean;
+  readonly maxAttempts: number | null;
+} {
+  const retry = node.retry;
+  if (!isPlainRecord(retry) || Object.keys(retry).length === 0) {
+    return { hasRetry: false, maxAttempts: null };
+  }
+  const maxAttempts =
+    typeof retry.maxAttempts === 'number' && Number.isFinite(retry.maxAttempts)
+      ? retry.maxAttempts
+      : null;
+  return { hasRetry: true, maxAttempts };
+}
+
+function extractOnErrorTarget(node: Record<string, unknown>): unknown {
+  return isPlainRecord(node.onError) ? node.onError.target : undefined;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function addSchemaPin(
+  out: Map<string, ExtractedSchemaPin>,
+  scope: string,
+  toolIdentity: string,
+  label: string,
+  value: unknown,
+): void {
+  const key = `${scope}\u0000${toolIdentity}`;
+  if (!out.has(key)) {
+    out.set(key, { scope, toolIdentity, label, value });
+  }
+}
+
+function extractNodeSchemaPins(scope: string, node: Record<string, unknown>): Map<string, ExtractedSchemaPin> {
+  const out = new Map<string, ExtractedSchemaPin>();
+
+  if (Object.hasOwn(node, 'schemaHash')) {
+    const tool = nonEmptyString(node.tool);
+    addSchemaPin(
+      out,
+      scope,
+      tool ? `tool:${tool}` : 'node:schemaHash',
+      tool ? `schemaHash (${tool})` : 'schemaHash',
+      node.schemaHash,
+    );
+  }
+
+  if (Object.hasOwn(node, 'governedSchemaHash')) {
+    const tool = nonEmptyString(node.governedTool);
+    addSchemaPin(
+      out,
+      scope,
+      tool ? `governed:${tool}` : 'node:governedSchemaHash',
+      tool ? `governedSchemaHash (${tool})` : 'governedSchemaHash',
+      node.governedSchemaHash,
+    );
+  }
+
+  if (node.type === 'approval' && isPlainRecord(node.input)) {
+    const inputTool =
+      nonEmptyString(node.input.governedTool) ??
+      nonEmptyString(node.input.tool) ??
+      nonEmptyString(node.input._governed_tool) ??
+      nonEmptyString(node.governedTool);
+    for (const field of APPROVAL_INPUT_PIN_FIELDS) {
+      if (Object.hasOwn(node.input, field)) {
+        addSchemaPin(
+          out,
+          scope,
+          inputTool ? `approval_input:${inputTool}:${field}` : `approval_input:${field}`,
+          `input.${field}`,
+          node.input[field],
+        );
+      }
+    }
+  }
+
+  if (isPlainRecord(node.warrants)) {
+    for (const tool of Object.keys(node.warrants).sort(compareLex)) {
+      const entry = node.warrants[tool];
+      if (isPlainRecord(entry) && Object.hasOwn(entry, 'schemaHash')) {
+        addSchemaPin(out, scope, `warrant:${tool}`, `warrants[${tool}].schemaHash`, entry.schemaHash);
+      } else if (typeof entry === 'string') {
+        addSchemaPin(out, scope, `warrant:${tool}`, `warrants[${tool}]`, entry);
+      }
+    }
+  } else if (Array.isArray(node.warrants)) {
+    node.warrants.forEach((entry, idx) => {
+      if (!isPlainRecord(entry)) return;
+      const tool = nonEmptyString(entry.tool) ?? nonEmptyString(entry.name) ?? nonEmptyString(entry.governedTool) ?? String(idx);
+      if (Object.hasOwn(entry, 'schemaHash')) {
+        addSchemaPin(out, scope, `warrant:${tool}:schemaHash`, `warrants[${tool}].schemaHash`, entry.schemaHash);
+      }
+      if (Object.hasOwn(entry, 'governedSchemaHash')) {
+        addSchemaPin(out, scope, `warrant:${tool}:governedSchemaHash`, `warrants[${tool}].governedSchemaHash`, entry.governedSchemaHash);
+      }
+    });
+  }
+
+  if (isPlainRecord(node.schemaHashes)) {
+    for (const tool of Object.keys(node.schemaHashes).sort(compareLex)) {
+      addSchemaPin(out, scope, `schemaHashes:${tool}`, `schemaHashes[${tool}]`, node.schemaHashes[tool]);
+    }
+  }
+
+  for (const container of ARRAY_PIN_CONTAINERS) {
+    const arr = node[container];
+    if (!Array.isArray(arr)) continue;
+    arr.forEach((entry, idx) => {
+      if (!isPlainRecord(entry)) return;
+      const tool = nonEmptyString(entry.tool) ?? nonEmptyString(entry.governedTool) ?? nonEmptyString(entry.name) ?? String(idx);
+      if (Object.hasOwn(entry, 'schemaHash')) {
+        addSchemaPin(out, scope, `${container}:${tool}:schemaHash`, `${container}[${tool}].schemaHash`, entry.schemaHash);
+      }
+      if (Object.hasOwn(entry, 'governedSchemaHash')) {
+        addSchemaPin(
+          out,
+          scope,
+          `${container}:${tool}:governedSchemaHash`,
+          `${container}[${tool}].governedSchemaHash`,
+          entry.governedSchemaHash,
+        );
+      }
+    });
+  }
+
+  return out;
+}
+
+function extractTriggerSchemaPins(scope: string, trigger: Record<string, unknown>): Map<string, ExtractedSchemaPin> {
+  const out = new Map<string, ExtractedSchemaPin>();
+  if (isPlainRecord(trigger.source) && Object.hasOwn(trigger.source, 'schemaHash')) {
+    const tool = nonEmptyString(trigger.source.tool) ?? 'source';
+    addSchemaPin(
+      out,
+      scope,
+      `trigger_source:${tool}`,
+      `source.schemaHash (${tool})`,
+      trigger.source.schemaHash,
+    );
+  }
+  return out;
+}
+
+function compareSchemaPinMaps(
+  beforePins: Map<string, ExtractedSchemaPin>,
+  afterPins: Map<string, ExtractedSchemaPin>,
+  riskFlags: FlowRiskFlag[],
+): void {
+  const keys = new Set<string>([...beforePins.keys(), ...afterPins.keys()]);
+  for (const key of [...keys].sort(compareLex)) {
+    const beforePin = beforePins.get(key);
+    const afterPin = afterPins.get(key);
+    if (!beforePin && afterPin) {
+      riskFlags.push({
+        kind: 'tool_schema_pin_changed',
+        severity: 'high',
+        target: afterPin.scope,
+        message: `Tool schema pin (${afterPin.label}) added`,
+        after: afterPin.value,
+      });
+    } else if (beforePin && !afterPin) {
+      riskFlags.push({
+        kind: 'tool_schema_pin_changed',
+        severity: 'high',
+        target: beforePin.scope,
+        message: `Tool schema pin (${beforePin.label}) removed`,
+        before: beforePin.value,
+      });
+    } else if (beforePin && afterPin && !valuesEqual(beforePin.value, afterPin.value)) {
+      riskFlags.push({
+        kind: 'tool_schema_pin_changed',
+        severity: 'high',
+        target: afterPin.scope,
+        message: `Tool schema pin (${afterPin.label}) changed`,
+        before: beforePin.value,
+        after: afterPin.value,
+      });
+    }
+  }
+}
+
+function extractSubflowRef(node: Record<string, unknown>): {
+  readonly slug: string | null;
+  readonly versionId: string | null;
+  readonly hasEmbeddedDefinition: boolean;
+} {
+  return {
+    slug: nonEmptyString(node.flowSlug) ?? nonEmptyString(node.slug),
+    versionId: nonEmptyString(node.flowVersionId),
+    hasEmbeddedDefinition: isPlainRecord(node.definition),
+  };
 }
 
 function nodeBodyChanged(
@@ -320,6 +731,31 @@ function nodeBodyChanged(
   const beforeBody = includeLayout ? beforeNode.body : stripForEachBodyLayout(beforeNode.body);
   const afterBody = includeLayout ? afterNode.body : stripForEachBodyLayout(afterNode.body);
   return !valuesEqual(beforeBody, afterBody);
+}
+
+function subflowDefinitionChanged(
+  beforeNode: Record<string, unknown>,
+  afterNode: Record<string, unknown>,
+  includeLayout: boolean,
+): boolean {
+  const beforeDef = includeLayout ? beforeNode.definition : stripDefinitionLayout(beforeNode.definition);
+  const afterDef = includeLayout ? afterNode.definition : stripDefinitionLayout(afterNode.definition);
+  return !valuesEqual(beforeDef, afterDef);
+}
+
+function diffSemanticTriggerRecords(
+  beforeTrigger: Record<string, unknown>,
+  afterTrigger: Record<string, unknown>,
+): FlowFieldChange[] {
+  const changes: FlowFieldChange[] = [];
+  const keys = new Set<string>([...Object.keys(beforeTrigger), ...Object.keys(afterTrigger)]);
+  for (const key of [...keys].sort(compareLex)) {
+    if (LAYOUT_FIELD_KEYS.has(key)) continue;
+    if (!valuesEqual(beforeTrigger[key], afterTrigger[key])) {
+      changes.push(makeFieldChange(key, beforeTrigger[key], afterTrigger[key]));
+    }
+  }
+  return changes;
 }
 
 export function diffFlowDefinitions(
@@ -394,6 +830,15 @@ export function diffFlowDefinitions(
         }
         continue;
       }
+      if (field === 'definition' && beforeNode.type === 'subflow' && afterNode.type === 'subflow') {
+        if (!valuesEqual(beforeNode.definition, afterNode.definition) && !subflowDefinitionChanged(beforeNode, afterNode, false)) {
+          layoutChanged = true;
+        }
+        if (subflowDefinitionChanged(beforeNode, afterNode, includeLayout)) {
+          changedFields.push(makeFieldChange(field, beforeNode.definition, afterNode.definition));
+        }
+        continue;
+      }
       if (!valuesEqual(beforeNode[field], afterNode[field])) {
         changedFields.push(makeFieldChange(field, beforeNode[field], afterNode[field]));
       }
@@ -422,28 +867,73 @@ export function diffFlowDefinitions(
   removedEdges.sort((a, b) => compareLex(a.label, b.label));
 
   const riskFlags: FlowRiskFlag[] = [];
-  const semanticTriggerChanges = triggerChanges.filter(c => !LAYOUT_FIELD_KEYS.has(c.field));
-  if (semanticTriggerChanges.length > 0) {
-    const fields = semanticTriggerChanges.map(c => c.field).join(', ');
-    riskFlags.push({
-      kind: 'trigger_changed',
-      severity: 'high',
-      target: 'trigger',
-      message: `Trigger configuration changed (${fields})`,
-      before: Object.fromEntries(semanticTriggerChanges.map(c => [c.field, c.before])),
-      after: Object.fromEntries(semanticTriggerChanges.map(c => [c.field, c.after])),
-    });
+  const beforeGraph = collectFlowGraph(beforeFlow);
+  const afterGraph = collectFlowGraph(afterFlow);
+
+  // Compare triggers across top-level and all embedded subflow scopes
+  const allTriggerScopes = new Set<string>([...beforeGraph.triggers.keys(), ...afterGraph.triggers.keys()]);
+  for (const triggerTarget of [...allTriggerScopes].sort(compareLex)) {
+    const prevTrigger = beforeGraph.triggers.get(triggerTarget);
+    const nextTrigger = afterGraph.triggers.get(triggerTarget);
+    if (!prevTrigger || !nextTrigger) continue;
+    const semanticChanges = diffSemanticTriggerRecords(prevTrigger, nextTrigger);
+    if (semanticChanges.length > 0) {
+      const fields = semanticChanges.map(c => c.field).join(', ');
+      riskFlags.push({
+        kind: 'trigger_changed',
+        severity: 'high',
+        target: triggerTarget,
+        message: `Trigger configuration changed (${fields})`,
+        before: Object.fromEntries(semanticChanges.map(c => [c.field, c.before])),
+        after: Object.fromEntries(semanticChanges.map(c => [c.field, c.after])),
+      });
+    }
+    compareSchemaPinMaps(
+      extractTriggerSchemaPins(triggerTarget, prevTrigger),
+      extractTriggerSchemaPins(triggerTarget, nextTrigger),
+      riskFlags,
+    );
   }
 
-  const allBeforeNodes = new Map<string, Record<string, unknown>>();
-  const allAfterNodes = new Map<string, Record<string, unknown>>();
-  collectAllNodes(beforeFlow.nodes, allBeforeNodes);
-  collectAllNodes(afterFlow.nodes, allAfterNodes);
-  const allNodeIds = new Set<string>([...allBeforeNodes.keys(), ...allAfterNodes.keys()]);
+  // Compare tenant connector profile changes across top-level and embedded subflows
+  const rootAfterConnector = isPlainRecord(afterFlow.tenant)
+    ? nonEmptyString(afterFlow.tenant.connectProfileSlug)
+    : null;
+  const allTenantScopes = new Set<string>([...beforeGraph.tenants.keys(), ...afterGraph.tenants.keys()]);
+  for (const tenantTarget of [...allTenantScopes].sort(compareLex)) {
+    const prevTenant = beforeGraph.tenants.get(tenantTarget);
+    const nextTenant = afterGraph.tenants.get(tenantTarget);
+    if (prevTenant && nextTenant) {
+      if (!valuesEqual(prevTenant.connectProfileSlug, nextTenant.connectProfileSlug)) {
+        riskFlags.push({
+          kind: 'connector_changed',
+          severity: 'high',
+          target: tenantTarget,
+          message: 'Tenant Connect profile changed',
+          before: prevTenant.connectProfileSlug ?? null,
+          after: nextTenant.connectProfileSlug ?? null,
+        });
+      }
+    } else if (!prevTenant && nextTenant && tenantTarget !== 'tenant') {
+      const nextConnector = nonEmptyString(nextTenant.connectProfileSlug);
+      if (nextConnector !== null && rootAfterConnector !== null && nextConnector !== rootAfterConnector) {
+        riskFlags.push({
+          kind: 'connector_changed',
+          severity: 'high',
+          target: tenantTarget,
+          message: 'Embedded subflow Connect profile differs from parent flow',
+          before: rootAfterConnector,
+          after: nextConnector,
+        });
+      }
+    }
+  }
 
+  // Compare all nodes across top-level, for_each bodies, and embedded subflows
+  const allNodeIds = new Set<string>([...beforeGraph.nodes.keys(), ...afterGraph.nodes.keys()]);
   for (const id of [...allNodeIds].sort(compareLex)) {
-    const beforeNode = allBeforeNodes.get(id);
-    const afterNode = allAfterNodes.get(id);
+    const beforeNode = beforeGraph.nodes.get(id);
+    const afterNode = afterGraph.nodes.get(id);
 
     if (!beforeNode && afterNode) {
       if (isExternalWriteNode(afterNode)) {
@@ -467,6 +957,19 @@ export function diffFlowDefinitions(
           after: afterNode.code ?? afterNode.wasmBase64 ?? afterNode.transformSpec ?? null,
         });
       }
+      if (afterNode.type === 'subflow') {
+        const ref = extractSubflowRef(afterNode);
+        if (!ref.hasEmbeddedDefinition) {
+          const refLabel = [ref.slug, ref.versionId].filter(Boolean).join('@') || 'unspecified';
+          riskFlags.push({
+            kind: 'subflow_changed',
+            severity: 'high',
+            target: id,
+            message: `Added external subflow reference (${refLabel})`,
+            after: { flowSlug: ref.slug, flowVersionId: ref.versionId },
+          });
+        }
+      }
       continue;
     }
 
@@ -485,7 +988,9 @@ export function diffFlowDefinitions(
 
     if (!beforeNode || !afterNode) continue;
 
-    if (!isExternalWriteNode(beforeNode) && isExternalWriteNode(afterNode)) {
+    const beforeWrite = isExternalWriteNode(beforeNode);
+    const afterWrite = isExternalWriteNode(afterNode);
+    if (!beforeWrite && afterWrite) {
       riskFlags.push({
         kind: 'new_external_write',
         severity: 'high',
@@ -494,6 +999,18 @@ export function diffFlowDefinitions(
         before: summarizeNode(beforeNode),
         after: summarizeNode(afterNode),
       });
+    } else if (beforeWrite && afterWrite) {
+      const writeModMsg = describeWriteModification(beforeNode, afterNode);
+      if (writeModMsg !== null) {
+        riskFlags.push({
+          kind: 'external_write_modified',
+          severity: 'high',
+          target: id,
+          message: writeModMsg,
+          before: summarizeNode(beforeNode),
+          after: summarizeNode(afterNode),
+        });
+      }
     }
 
     if (hasApprovalGate(beforeNode) && !hasApprovalGate(afterNode)) {
@@ -502,41 +1019,98 @@ export function diffFlowDefinitions(
         severity: 'high',
         target: id,
         message: 'Removed approval requirement from node',
-        before: beforeNode.type === 'approval' ? 'approval' : (beforeNode.approval ?? beforeNode.warrantRef ?? beforeNode.runMode),
-        after: afterNode.type === 'approval' ? 'approval' : (afterNode.approval ?? afterNode.warrantRef ?? afterNode.runMode ?? null),
+        before: beforeNode.type === 'approval'
+          ? 'approval'
+          : (beforeNode.approval ?? beforeNode.warrantRef ?? beforeNode.warrants ?? beforeNode.runMode),
+        after: afterNode.type === 'approval'
+          ? 'approval'
+          : (afterNode.approval ?? afterNode.warrantRef ?? afterNode.warrants ?? afterNode.runMode ?? null),
       });
+    } else {
+      const beforeWarranted = extractWarrantedTools(beforeNode);
+      const afterWarranted = extractWarrantedTools(afterNode);
+      const afterAllowedTools = new Set(
+        Array.isArray(afterNode.allowedTools)
+          ? afterNode.allowedTools.filter((t): t is string => typeof t === 'string')
+          : [],
+      );
+      for (const tool of [...beforeWarranted].sort(compareLex)) {
+        if (!afterWarranted.has(tool) && (afterAllowedTools.has(tool) || (isPlainRecord(afterNode.warrants) && Object.hasOwn(afterNode.warrants, tool)))) {
+          riskFlags.push({
+            kind: 'removed_approval_gate',
+            severity: 'high',
+            target: id,
+            message: `Removed warrant approval binding for tool ${tool}`,
+            before: tool,
+            after: null,
+          });
+        }
+      }
     }
 
-    const beforePin = extractSchemaPin(beforeNode);
-    const afterPin = extractSchemaPin(afterNode);
-    if (
-      (beforePin !== null || afterPin !== null) &&
-      (beforePin?.field !== afterPin?.field || !valuesEqual(beforePin?.value, afterPin?.value))
-    ) {
-      riskFlags.push({
-        kind: 'tool_schema_pin_changed',
-        severity: 'high',
-        target: id,
-        message: `Tool schema pin (${afterPin?.field ?? beforePin?.field}) changed`,
-        ...(beforePin ? { before: beforePin.value } : {}),
-        ...(afterPin ? { after: afterPin.value } : {}),
-      });
-    }
+    compareSchemaPinMaps(
+      extractNodeSchemaPins(id, beforeNode),
+      extractNodeSchemaPins(id, afterNode),
+      riskFlags,
+    );
 
-    const beforeOnError = extractOnErrorStrategy(beforeNode);
-    const afterOnError = extractOnErrorStrategy(afterNode);
-    const weakened =
-      ((beforeOnError === 'route' || beforeOnError === 'fail') &&
-        (afterOnError === 'continue' || afterOnError === 'unset')) ||
-      (beforeOnError === 'unset' && afterOnError === 'continue');
-    if (weakened) {
+    const beforeOnError = extractEffectiveOnErrorStrategy(beforeNode);
+    const afterOnError = extractEffectiveOnErrorStrategy(afterNode);
+    const beforeRank = ON_ERROR_STRICTNESS[beforeOnError.effective];
+    const afterRank = ON_ERROR_STRICTNESS[afterOnError.effective];
+    if (afterRank < beforeRank) {
       riskFlags.push({
         kind: 'error_handling_weakened',
         severity: 'medium',
         target: id,
-        message: `Error handling weakened from ${beforeOnError} to ${afterOnError}`,
+        message: `Error handling weakened from ${beforeOnError.effective} to ${afterOnError.effective}`,
         before: beforeNode.onError ?? null,
         after: afterNode.onError ?? null,
+      });
+    } else if (beforeOnError.effective === 'route' && afterOnError.effective === 'route') {
+      const beforeRouteTargets = beforeGraph.errorRouteTargets.get(id);
+      const afterRouteTargets = afterGraph.errorRouteTargets.get(id);
+      const droppedRouteEdge =
+        (beforeRouteTargets?.size ?? 0) > 0 && (afterRouteTargets?.size ?? 0) === 0;
+      const beforeTargetProp = extractOnErrorTarget(beforeNode);
+      const afterTargetProp = extractOnErrorTarget(afterNode);
+      const droppedTargetProp = beforeTargetProp !== undefined && afterTargetProp === undefined;
+      if (droppedRouteEdge || droppedTargetProp) {
+        riskFlags.push({
+          kind: 'error_handling_weakened',
+          severity: 'medium',
+          target: id,
+          message: 'Error route target removed while onError strategy remains route',
+          before: droppedRouteEdge ? [...(beforeRouteTargets ?? [])].sort(compareLex) : beforeTargetProp,
+          after: droppedRouteEdge ? [] : null,
+        });
+      }
+    }
+
+    const beforeRetry = extractRetryAttempts(beforeNode);
+    const afterRetry = extractRetryAttempts(afterNode);
+    if (beforeRetry.hasRetry && !afterRetry.hasRetry) {
+      riskFlags.push({
+        kind: 'error_handling_weakened',
+        severity: 'medium',
+        target: id,
+        message: 'Removed retry policy from node',
+        before: beforeNode.retry ?? null,
+        after: null,
+      });
+    } else if (
+      beforeRetry.maxAttempts !== null &&
+      beforeRetry.maxAttempts > 1 &&
+      afterRetry.maxAttempts !== null &&
+      afterRetry.maxAttempts <= 1
+    ) {
+      riskFlags.push({
+        kind: 'error_handling_weakened',
+        severity: 'medium',
+        target: id,
+        message: `Disabled node retries (maxAttempts ${beforeRetry.maxAttempts} -> ${afterRetry.maxAttempts})`,
+        before: beforeNode.retry ?? null,
+        after: afterNode.retry ?? null,
       });
     }
 
@@ -549,15 +1123,63 @@ export function diffFlowDefinitions(
           kind: 'code_node_modified',
           severity: 'high',
           target: id,
-          message: beforeNode.type !== 'code' ? 'Node converted to code execution node' : 'Code node body or configuration modified',
+          message: beforeNode.type !== 'code'
+            ? 'Node converted to code execution node'
+            : 'Code node body or configuration modified',
           ...(beforeNode.code !== undefined ? { before: beforeNode.code } : {}),
           ...(afterNode.code !== undefined ? { after: afterNode.code } : {}),
         });
       }
     }
+
+    if (beforeNode.type === 'subflow' || afterNode.type === 'subflow') {
+      if (beforeNode.type !== afterNode.type) {
+        riskFlags.push({
+          kind: 'subflow_changed',
+          severity: 'high',
+          target: id,
+          message: `Node type changed between ${String(beforeNode.type ?? 'unknown')} and ${String(afterNode.type ?? 'unknown')}`,
+          before: summarizeNode(beforeNode),
+          after: summarizeNode(afterNode),
+        });
+      } else {
+        const beforeRef = extractSubflowRef(beforeNode);
+        const afterRef = extractSubflowRef(afterNode);
+        const refChanged = beforeRef.slug !== afterRef.slug || beforeRef.versionId !== afterRef.versionId;
+        const modeChanged = beforeRef.hasEmbeddedDefinition !== afterRef.hasEmbeddedDefinition;
+        if (refChanged || modeChanged) {
+          const message = modeChanged
+            ? (afterRef.hasEmbeddedDefinition
+              ? 'External subflow reference replaced with embedded definition'
+              : 'Embedded subflow definition replaced with external subflow reference')
+            : 'Subflow reference or pinned version changed';
+          riskFlags.push({
+            kind: 'subflow_changed',
+            severity: 'high',
+            target: id,
+            message,
+            before: {
+              flowSlug: beforeRef.slug,
+              flowVersionId: beforeRef.versionId,
+              embedded: beforeRef.hasEmbeddedDefinition,
+            },
+            after: {
+              flowSlug: afterRef.slug,
+              flowVersionId: afterRef.versionId,
+              embedded: afterRef.hasEmbeddedDefinition,
+            },
+          });
+        }
+      }
+    }
   }
 
-  riskFlags.sort((a, b) => compareLex(a.target, b.target) || compareLex(a.kind, b.kind));
+  riskFlags.sort(
+    (a, b) =>
+      compareLex(a.target, b.target) ||
+      compareLex(a.kind, b.kind) ||
+      compareLex(a.message, b.message),
+  );
 
   const hasChanges =
     metadataChanges.length > 0 ||

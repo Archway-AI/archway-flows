@@ -190,16 +190,8 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function parseKernelExpr(input: string): ParsedKernelExpr {
+export function parseKernelExprUncached(input: string): ParsedKernelExpr {
   if (typeof input !== 'string') throw new Error('invalid expression: expected string');
-  const cached = exprParseCache.get(input);
-  if (cached !== undefined) {
-    exprCacheHits += 1;
-    exprParseCache.delete(input);
-    exprParseCache.set(input, cached);
-    return cached;
-  }
-  exprCacheMisses += 1;
   if (input.length > KERNEL_MAX_EXPR_LEN) {
     let charCount = 0;
     for (const _ch of input) {
@@ -375,7 +367,20 @@ export function parseKernelExpr(input: string): ParsedKernelExpr {
     }
   };
   collectStepRefs(root, false);
-  const parsed = freezeParsedKernelExpr({ root, paths, stepRefs });
+  return { root, paths, stepRefs };
+}
+
+export function parseKernelExpr(input: string): ParsedKernelExpr {
+  if (typeof input !== 'string') throw new Error('invalid expression: expected string');
+  const cached = exprParseCache.get(input);
+  if (cached !== undefined) {
+    exprCacheHits += 1;
+    exprParseCache.delete(input);
+    exprParseCache.set(input, cached);
+    return cached;
+  }
+  exprCacheMisses += 1;
+  const parsed = freezeParsedKernelExpr(parseKernelExprUncached(input));
   if (exprParseCache.size >= MAX_EXPR_CACHE_ENTRIES) {
     const oldestKey = exprParseCache.keys().next().value;
     if (oldestKey !== undefined) exprParseCache.delete(oldestKey);
@@ -705,8 +710,7 @@ function evalKernelCall(fn: KernelCallFn, args: readonly RawEvalResult[]): unkno
 const SAFE_INT_MIN_BI = -9007199254740991n;
 const SAFE_INT_MAX_BI = 9007199254740991n;
 
-export function evaluateKernelExpr(source: string, context: unknown): unknown {
-  const parsed = parseKernelExpr(source);
+function evaluateParsedKernelExpr(parsed: ParsedKernelExpr, context: unknown): unknown {
   const res = evalTermRaw(parsed.root, context);
   if (res.rawInt !== undefined) {
     const bi = BigInt(res.rawInt);
@@ -716,6 +720,14 @@ export function evaluateKernelExpr(source: string, context: unknown): unknown {
   }
   assertCanonicalSafeNumbers(res.value);
   return res.value;
+}
+
+export function evaluateKernelExpr(source: string, context: unknown): unknown {
+  return evaluateParsedKernelExpr(parseKernelExpr(source), context);
+}
+
+export function evaluateKernelExprUncached(source: string, context: unknown): unknown {
+  return evaluateParsedKernelExpr(parseKernelExprUncached(source), context);
 }
 
 function isKernelScalar(value: unknown): boolean {

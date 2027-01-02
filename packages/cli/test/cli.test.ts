@@ -2971,6 +2971,200 @@ test('diff command ignores layout noise by default, supports --include-layout, f
   }
 });
 
+test('diff --fail-on-risk exits 2 on embedded subflow, nested for_each, and warranted agent_loop pin changes, and exits 0 when removing explicit fail onError', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-v19-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const pinB = `sha256:${'b'.repeat(64)}`;
+  const pinC = `sha256:${'c'.repeat(64)}`;
+
+  const subflowBase = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-subflow-risk',
+    title: 'CLI Subflow Risk',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'child-ops',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-ops',
+          title: 'Child Ops',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            { id: 'calc_score', type: 'code', code: 'return { score: 1 };' },
+            { id: 'get_order', type: 'connect_tool', tool: 'shopify_get_order', schemaHash: pinA, sideEffects: 'none', onError: { strategy: 'fail' }, args: {} },
+            { id: 'approve_hold', type: 'approval', governedTool: 'shopify_hold_order', governedSchemaHash: pinB },
+            {
+              id: 'loop_lines',
+              type: 'for_each',
+              items: { $expr: 'trigger.items' },
+              body: {
+                entry: 'noop_line',
+                nodes: [{ id: 'noop_line', type: 'noop' }],
+                edges: [],
+              },
+            },
+          ],
+          edges: [
+            { from: 'child_start', port: 'out', to: 'calc_score' },
+            { from: 'calc_score', port: 'out', to: 'get_order' },
+            { from: 'get_order', port: 'out', to: 'approve_hold' },
+            { from: 'approve_hold', port: 'approved', to: 'loop_lines' },
+          ],
+        },
+      },
+    ],
+    edges: [{ from: 'start', port: 'out', to: 'run_child' }],
+  };
+
+  const basePath = join(workDir, 'subflow-base.flow.json');
+  await writeFile(basePath, JSON.stringify(subflowBase, null, 2));
+
+  const runRiskCase = async (name: string, mutate: (doc: typeof subflowBase) => void, expectedKind: string, expectedTarget: string) => {
+    const next = structuredClone(subflowBase);
+    mutate(next);
+    const nextPath = join(workDir, `${name}.flow.json`);
+    await writeFile(nextPath, JSON.stringify(next, null, 2));
+    const res = capture();
+    assert.equal(await runCli(['diff', basePath, nextPath, '--fail-on-risk', '--json'], res.io), 2, name);
+    const parsed = JSON.parse(res.out()) as {
+      ok: boolean;
+      riskGateFailed: boolean;
+      riskFlags: Array<{ kind: string; target: string }>;
+    };
+    assert.equal(parsed.ok, false, name);
+    assert.equal(parsed.riskGateFailed, true, name);
+    assert.ok(
+      parsed.riskFlags.some(f => f.kind === expectedKind && f.target === expectedTarget),
+      `${name}: expected ${expectedKind} on ${expectedTarget}, got ${JSON.stringify(parsed.riskFlags)}`,
+    );
+  };
+
+  await runRiskCase(
+    'subflow-code-modified',
+    doc => { (doc.nodes[0]!.definition.nodes[0] as Record<string, unknown>).code = 'return { score: 999 };'; },
+    'code_node_modified',
+    'run_child > subflow > calc_score',
+  );
+  await runRiskCase(
+    'subflow-pin-changed',
+    doc => { (doc.nodes[0]!.definition.nodes[1] as Record<string, unknown>).schemaHash = pinC; },
+    'tool_schema_pin_changed',
+    'run_child > subflow > get_order',
+  );
+  await runRiskCase(
+    'subflow-approval-removed',
+    doc => { doc.nodes[0]!.definition.nodes = doc.nodes[0]!.definition.nodes.filter(n => n.id !== 'approve_hold'); },
+    'removed_approval_gate',
+    'run_child > subflow > approve_hold',
+  );
+  await runRiskCase(
+    'subflow-nested-foreach-write-added',
+    doc => {
+      const loopNode = doc.nodes[0]!.definition.nodes.find(n => n.id === 'loop_lines') as { body: { nodes: Array<Record<string, unknown>> } };
+      loopNode.body.nodes.push({ id: 'post_erp', type: 'http_request', method: 'POST', url: 'https://erp.example/orders' });
+    },
+    'new_external_write',
+    'run_child > subflow > loop_lines > for_each > post_erp',
+  );
+
+  // Removing explicit { strategy: 'fail' } inside embedded subflow exits 0 under --fail-on-risk
+  const failRemoved = structuredClone(subflowBase);
+  delete (failRemoved.nodes[0]!.definition.nodes[1] as Record<string, unknown>).onError;
+  const failRemovedPath = join(workDir, 'subflow-fail-removed.flow.json');
+  await writeFile(failRemovedPath, JSON.stringify(failRemoved, null, 2));
+  const failRemovedRes = capture();
+  assert.equal(await runCli(['diff', basePath, failRemovedPath, '--fail-on-risk', '--json'], failRemovedRes.io), 0);
+  const failRemovedOut = JSON.parse(failRemovedRes.out()) as { ok: boolean; riskGateFailed: boolean; riskFlags: unknown[] };
+  assert.equal(failRemovedOut.ok, true);
+  assert.equal(failRemovedOut.riskGateFailed, false);
+  assert.equal(failRemovedOut.riskFlags.length, 0);
+
+  // Warranted agent_loop pin modification, addition, and removal all exit 2 under --fail-on-risk
+  const agentBase = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-agent-loop-pins',
+    title: 'CLI Agent Loop Pins',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'approve_refund', type: 'approval', governedTool: 'orders.refund', governedSchemaHash: pinA },
+      { id: 'approve_cancel', type: 'approval', governedTool: 'orders.cancel', governedSchemaHash: pinC },
+      {
+        id: 'triage_agent',
+        type: 'agent_loop',
+        instructions: 'Handle order refunds.',
+        allowedTools: ['orders.refund', 'orders.cancel'],
+        maxTurns: 4,
+        maxTokens: 2048,
+        timeoutMs: 30000,
+        mutationPolicy: 'warrant_required',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        warrants: {
+          'orders.refund': {
+            warrantRef: { $expr: 'steps.approve_refund.output.warrant' },
+            schemaHash: pinA,
+          },
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'approve_refund' },
+      { from: 'approve_refund', port: 'approved', to: 'approve_cancel' },
+      { from: 'approve_cancel', port: 'approved', to: 'triage_agent' },
+    ],
+  };
+
+  const agentBasePath = join(workDir, 'agent-base.flow.json');
+  await writeFile(agentBasePath, JSON.stringify(agentBase, null, 2));
+
+  const agentMod = structuredClone(agentBase);
+  agentMod.nodes[2]!.warrants!['orders.refund']!.schemaHash = pinB;
+  const agentModPath = join(workDir, 'agent-mod.flow.json');
+  await writeFile(agentModPath, JSON.stringify(agentMod, null, 2));
+
+  const agentAdd = structuredClone(agentBase);
+  (agentAdd.nodes[2]!.warrants as Record<string, unknown>)['orders.cancel'] = {
+    warrantRef: { $expr: 'steps.approve_cancel.output.warrant' },
+    schemaHash: pinC,
+  };
+  const agentAddPath = join(workDir, 'agent-add.flow.json');
+  await writeFile(agentAddPath, JSON.stringify(agentAdd, null, 2));
+
+  const agentRemove = structuredClone(agentAdd);
+  delete (agentRemove.nodes[2]!.warrants as Record<string, unknown>)['orders.cancel'];
+  const agentRemovePath = join(workDir, 'agent-remove.flow.json');
+  await writeFile(agentRemovePath, JSON.stringify(agentRemove, null, 2));
+
+  for (const [label, bPath, aPath] of [
+    ['agent-pin-mod', agentBasePath, agentModPath],
+    ['agent-pin-add', agentBasePath, agentAddPath],
+    ['agent-pin-remove', agentAddPath, agentRemovePath],
+  ] as const) {
+    const res = capture();
+    assert.equal(await runCli(['diff', bPath, aPath, '--fail-on-risk', '--json'], res.io), 2, label);
+    const out = JSON.parse(res.out()) as {
+      ok: boolean;
+      riskGateFailed: boolean;
+      riskFlags: Array<{ kind: string; target: string }>;
+    };
+    assert.equal(out.ok, false, label);
+    assert.equal(out.riskGateFailed, true, label);
+    assert.ok(
+      out.riskFlags.some(f => f.kind === 'tool_schema_pin_changed' && f.target === 'triage_agent'),
+      `${label}: expected tool_schema_pin_changed on triage_agent`,
+    );
+  }
+});
+
 test('doctor command reports local readiness cleanly in human and JSON modes', async () => {
   const human = capture();
   assert.equal(await runCli(['doctor'], human.io), 0);
