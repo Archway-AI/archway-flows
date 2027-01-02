@@ -187,8 +187,30 @@ function extractStepChildProvenance(step: StudioRunStep): StepChildProvenance | 
   return parseStepChildProvenance(raw.childProvenance ?? raw.child_provenance);
 }
 
+function hasConfirmedStepLedgerReceipt(
+  step: Partial<Pick<StudioRunStep, 'status' | 'receiptId' | 'actionId'>>,
+): boolean {
+  const receiptId = typeof step.receiptId === 'string' ? step.receiptId.trim() : '';
+  if (receiptId.length > 0) return true;
+  const actionId = typeof step.actionId === 'string' ? step.actionId.trim() : '';
+  return (
+    actionId.length > 0 &&
+    (step.status === 'succeeded' || step.status === 'completed')
+  );
+}
+
+function hasConnectorMetaSimulatedMarker(output: unknown): boolean {
+  if (!isRecordObject(output)) return false;
+  return (
+    isRecordObject(output._meta) &&
+    (output._meta.simulated === true ||
+      isSimulatedRuntimeModeValue(output._meta.runtimeMode) ||
+      isSimulatedRuntimeModeValue(output._meta.runtime_mode))
+  );
+}
+
 export function isStepSimulated(
-  step: Pick<StudioRunStep, 'provenance' | 'simulated' | 'output'>,
+  step: Partial<Pick<StudioRunStep, 'provenance' | 'simulated' | 'output' | 'receiptId' | 'actionId' | 'status'>>,
 ): boolean {
   if (
     step.provenance === 'unattested' ||
@@ -197,7 +219,16 @@ export function isStepSimulated(
   ) {
     return false;
   }
-  return step.provenance === 'simulated' || step.simulated === true || hasSimulatedOutputMarker(step.output);
+  if (step.simulated === false) return false;
+  // HARD INVARIANT #1 (V21-P1-04): An affirmative action ledger receipt ALWAYS overrides
+  // business-output keys (`simulated`, `shadow`, `dryRun`, `runtimeMode`).
+  if (hasConfirmedStepLedgerReceipt(step)) return false;
+  if (step.provenance === 'simulated' || step.simulated === true) {
+    return true;
+  }
+  // HARD INVARIANT #2 (V21-P1-04): Ordinary top-level business output keys (`simulated`,
+  // `shadow`, `dryRun`, `runtimeMode`) MUST NEVER establish simulated execution.
+  return hasConnectorMetaSimulatedMarker(step.output);
 }
 
 export interface RunProvenanceClassification {
@@ -687,7 +718,9 @@ export function classifyRunProvenance(
       hasSimFlag ||
       effectiveSteps.some(step => {
         const childProv = extractStepChildProvenance(step);
-        return isStepSimulated(step) || (childProv !== null && childProv.simulatedCount > 0);
+        if (childProv !== null && childProv.simulatedCount > 0) return true;
+        if (hasConfirmedStepLedgerReceipt(step)) return false;
+        return step.provenance === 'simulated' || (step.provenance === undefined && step.simulated === true);
       });
 
     // Aggregate across ALL executed external step records across ALL attempts (never collapse to max attempt).
@@ -754,6 +787,7 @@ export function classifyRunProvenance(
           EXTERNAL_PROVENANCE_STEP_TYPES.has(defNode.type)) ||
           (typeof defNode.tool === 'string' && defNode.tool.trim().length > 0));
 
+      const hasConfirmedLedgerReceipt = hasConfirmedStepLedgerReceipt(step);
       if (step.provenance !== undefined) {
         if (
           step.provenance === 'internal' &&
@@ -762,6 +796,16 @@ export function classifyRunProvenance(
           step.usedPinData !== true
         ) {
           // Never allow a stale/misclassified `'internal'` tag to hide a top-level external node.
+        } else if (
+          step.provenance !== 'internal' &&
+          !isNonExecutedStatus &&
+          step.usedPinData !== true &&
+          hasConfirmedLedgerReceipt
+        ) {
+          // HARD INVARIANT #1 (V21-P1-04): An affirmative action ledger receipt ALWAYS classifies as live.
+          liveStepCount += 1;
+          affirmativeLiveExternalCount += 1;
+          continue;
         } else {
           if (step.provenance === 'simulated') {
             simulatedStepCount += 1;
@@ -795,22 +839,25 @@ export function classifyRunProvenance(
             ? INTERNAL_PROVENANCE_STEP_TYPES.has(resolvedType)
             : triggerId !== undefined && nodeId === triggerId);
 
-      if (isStepSimulated(step)) {
-        simulatedStepCount += 1;
-        continue;
-      }
       if (isInternalOnly || step.usedPinData === true) {
         continue;
       }
-      if (
-        step.status === 'waiting_approval' ||
-        step.status === 'waiting' ||
-        step.status === 'running' ||
-        step.status === 'skipped' ||
-        step.status === 'cancelled' ||
-        step.status === 'pending' ||
-        step.status === 'queued'
-      ) {
+      if (isNonExecutedStatus) {
+        continue;
+      }
+      // HARD INVARIANT #1 (V21-P1-04 + V21-P1-05): Affirmative action ledger receipt ALWAYS
+      // establishes live execution — never simulated and never unattested, even with spoofed
+      // business output or NULL/cleared output.
+      if (hasConfirmedLedgerReceipt) {
+        liveStepCount += 1;
+        affirmativeLiveExternalCount += 1;
+        continue;
+      }
+      // Authoritative simulated attestation: explicit `step.simulated === true`, or legacy `_meta.simulated`
+      // ONLY when corroborated by run-level `has_simulated_steps: true`. Ordinary business output keys
+      // (`output.simulated`, `output.shadow`, `output.dryRun`, `output.runtimeMode`) NEVER establish simulation.
+      if (step.simulated === true || (hasSimFlag && hasConnectorMetaSimulatedMarker(step.output))) {
+        simulatedStepCount += 1;
         continue;
       }
       const hasNonNullOutput = step.output !== undefined && step.output !== null;
@@ -822,16 +869,25 @@ export function classifyRunProvenance(
         unattestedExternalStepCount += 1;
         continue;
       }
+      // Explicit `simulated: false` with concrete non-null output overrides spoofed business output keys.
+      if (step.simulated === false && hasNonNullOutput) {
+        liveStepCount += 1;
+        affirmativeLiveExternalCount += 1;
+        continue;
+      }
+      // Unattested step whose ordinary business output carries simulation-like keys without
+      // authoritative server attestation fails closed as unattested (NEVER `fully_simulated`).
+      if (hasSimulatedOutputMarker(step.output)) {
+        unattestedExternalStepCount += 1;
+        continue;
+      }
       if (hasLiveOutputMarker(step.output)) {
         liveStepCount += 1;
         affirmativeLiveExternalCount += 1;
         continue;
       }
-      const hasConfirmedLedgerReceipt =
-        Boolean(step.receiptId) ||
-        ((step.status === 'succeeded' || step.status === 'completed') && Boolean(step.actionId));
       if (step.status === 'failed' || step.status === 'timed_out') {
-        if (hasNonNullOutput || Boolean(step.receiptId)) {
+        if (hasNonNullOutput) {
           liveStepCount += 1;
           affirmativeLiveExternalCount += 1;
         } else {
@@ -839,7 +895,7 @@ export function classifyRunProvenance(
         }
         continue;
       }
-      if (hasNonNullOutput || hasConfirmedLedgerReceipt) {
+      if (hasNonNullOutput) {
         liveStepCount += 1;
         affirmativeLiveExternalCount += 1;
         continue;

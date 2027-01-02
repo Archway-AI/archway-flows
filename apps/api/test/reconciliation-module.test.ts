@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  LIVE_STEPS_NAMESPACE as indexLiveStepsNamespace,
   classifyPersistedStepProvenance as indexClassifyPersistedStepProvenance,
   runHasActiveFinancialIssue as indexRunHasActiveFinancialIssue,
   runHasReconciliationAttention as indexRunHasReconciliationAttention,
+  stepHasSimulatedEvidence as indexStepHasSimulatedEvidence,
   summarizeRunReconciliation as indexSummarizeRunReconciliation,
 } from '../dist/index.js';
 import {
   ALLOWED_RECONCILIATION_CATEGORIES,
+  LIVE_STEPS_NAMESPACE,
   RECONCILIATION_RESOLUTIONS_NAMESPACE,
   SIMULATED_STEPS_NAMESPACE,
   STEP_CHILD_PROVENANCE_NAMESPACE,
@@ -16,6 +19,7 @@ import {
   resolveDefinitionStepScope,
   decodeReconciliationCursor,
   encodeReconciliationCursor,
+  extractLiveStepIds,
   extractSimulatedStepIds,
   isLiveStepOutput,
   isSimulatedStepOutput,
@@ -29,6 +33,7 @@ import {
   runHasReconciliationAttention,
   selectRunTimestampIso,
   simulatedStepOutputSql,
+  stepHasSimulatedEvidence,
   stepMatchesLegacyStepId,
   summarizeRunReconciliation,
   type RunReconciliationIssueItem,
@@ -39,7 +44,10 @@ test('index.ts re-exports reconciliation runtime functions identically', () => {
   assert.equal(indexSummarizeRunReconciliation, summarizeRunReconciliation);
   assert.equal(indexRunHasActiveFinancialIssue, runHasActiveFinancialIssue);
   assert.equal(indexRunHasReconciliationAttention, runHasReconciliationAttention);
+  assert.equal(indexStepHasSimulatedEvidence, stepHasSimulatedEvidence);
+  assert.equal(indexLiveStepsNamespace, LIVE_STEPS_NAMESPACE);
   assert.equal(SIMULATED_STEPS_NAMESPACE, '_simulated_steps');
+  assert.equal(LIVE_STEPS_NAMESPACE, '_live_steps');
   assert.equal(RECONCILIATION_RESOLUTIONS_NAMESPACE, '_reconciliation_resolutions');
   assert.equal(ALLOWED_RECONCILIATION_CATEGORIES.size, 8);
 });
@@ -281,6 +289,7 @@ test('step alias matching, timestamp selection, and attention predicates honor d
   assert.equal(issueMatchesRequestedStepId(issue, 'other'), false);
 
   const demoSummary = summarizeRunReconciliation({
+    simulated_step_ids: { step_sim: true },
     step_facts: [
       {
         id: 'step_sim',
@@ -669,4 +678,202 @@ test('V20-P1-03: ordinary business output fields named childProvenance cannot sp
     assert.equal(normalized.provenance, 'unattested');
     assert.equal('child_provenance' in normalized, false);
   }
+});
+
+test('V21-P1-04 + V21-P1-05 + V21-P2-01 + V21-P2-02: authoritative direct-step provenance, NULL output receipt parity, empty for_each, and mixed-child simulated evidence', () => {
+  const directDef = {
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'write_ext', type: 'http_request', method: 'POST', url: 'https://api.example.test/write' },
+      {
+        id: 'each_item',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [{ id: 'sync_ext', type: 'http_request', method: 'POST', url: 'https://api.example.test/sync' }],
+      },
+    ],
+    edges: [],
+  };
+
+  // V21-P1-04 #1: Direct external step WITH ledger receipt AND spoofed business output MUST classify as live.
+  const spoofedBusinessOutput = {
+    simulated: true,
+    shadow: true,
+    dryRun: true,
+    runtimeMode: 'demo',
+  };
+  const receiptBackedSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    step_facts: [
+      {
+        id: 'step_rcpt',
+        node_id: 'write_ext',
+        attempt: 1,
+        status: 'succeeded',
+        ledger_receipt_id: 'rcpt_live_1',
+        has_output_json: true,
+        out_simulated_marker: true,
+      },
+    ],
+  });
+  assert.equal(receiptBackedSummary.summary.provenance_mode, 'fully_live');
+  assert.equal(receiptBackedSummary.summary.live_step_count, 1);
+  assert.equal(receiptBackedSummary.summary.simulated_step_count, 0);
+  assert.equal(receiptBackedSummary.hasSimulatedSteps, false);
+
+  const receiptNormalized = normalizeStepRow({
+    id: 'step_rcpt',
+    node_id: 'write_ext',
+    status: 'succeeded',
+    ledger_receipt_id: 'rcpt_live_1',
+    output_json: spoofedBusinessOutput,
+    output_simulated: true,
+    has_output_json: true,
+  });
+  assert.equal(receiptNormalized.provenance, 'live');
+  assert.equal(receiptNormalized.simulated, false);
+  assert.equal(stepHasSimulatedEvidence(receiptNormalized), false);
+
+  // V21-P1-04 #2a: Worker-attested `_live_steps` overrides spoofed business output -> live/fully_live.
+  assert.deepEqual([...extractLiveStepIds({ step_ids: { step_live: true, ignored: false } })], ['step_live']);
+  const attestedLiveSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    live_step_ids: { step_live: true },
+    step_facts: [
+      {
+        id: 'step_live',
+        node_id: 'write_ext',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+        out_simulated_marker: true,
+      },
+    ],
+  });
+  assert.equal(attestedLiveSummary.summary.provenance_mode, 'fully_live');
+  assert.equal(attestedLiveSummary.summary.live_step_count, 1);
+  assert.equal(attestedLiveSummary.summary.simulated_step_count, 0);
+  assert.equal(attestedLiveSummary.hasSimulatedSteps, false);
+
+  // V21-P1-04 #2b: Legacy step WITHOUT `_simulated_steps` / `_live_steps` / receipt and spoofed business output
+  // MUST NOT classify as fully_simulated (fails closed to unattested/unknown).
+  const unattestedSpoofSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    step_facts: [
+      {
+        id: 'step_spoof',
+        node_id: 'write_ext',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+        out_simulated_marker: true,
+      },
+    ],
+  });
+  assert.equal(unattestedSpoofSummary.summary.provenance_mode, 'unknown');
+  assert.equal(unattestedSpoofSummary.summary.simulated_step_count, 0);
+  assert.equal(unattestedSpoofSummary.summary.unattested_external_step_count, 1);
+  assert.equal(unattestedSpoofSummary.hasSimulatedSteps, false);
+
+  const unattestedNormalized = normalizeStepRow({
+    id: 'step_spoof',
+    node_id: 'write_ext',
+    status: 'succeeded',
+    output_json: spoofedBusinessOutput,
+    output_simulated: true,
+    has_output_json: true,
+  });
+  assert.equal(unattestedNormalized.provenance, 'unattested');
+  assert.equal('simulated' in unattestedNormalized, false);
+
+  // V21-P1-04 #3: Worker-attested `_simulated_steps` without receipt -> simulated/fully_simulated.
+  const simSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    simulated_step_ids: { step_sim: true },
+    step_facts: [
+      {
+        id: 'step_sim',
+        node_id: 'write_ext',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+      },
+    ],
+  });
+  assert.equal(simSummary.summary.provenance_mode, 'fully_simulated');
+  assert.equal(simSummary.summary.simulated_step_count, 1);
+  assert.equal(simSummary.hasSimulatedSteps, true);
+
+  // V21-P1-05: Receipt-backed step with NULL output_json (`has_output: false`) classifies as live identically.
+  const nullOutputReceiptRow = normalizeStepRow({
+    id: 'step_null_rcpt',
+    node_id: 'write_ext',
+    status: 'succeeded',
+    ledger_receipt_id: 'rcpt_null_out',
+    output_json: null,
+    has_output: false,
+    has_output_json: false,
+  });
+  assert.equal(nullOutputReceiptRow.provenance, 'live');
+  assert.equal(nullOutputReceiptRow.simulated, false);
+  assert.equal('has_output' in nullOutputReceiptRow, false);
+
+  // Even when outputCleared is explicitly set, an affirmative ledger receipt still proves live execution.
+  assert.equal(
+    classifyPersistedStepProvenance({
+      status: 'succeeded',
+      isInternalOnly: false,
+      isSimulated: false,
+      hasLiveMarker: false,
+      hasNonNullOutputJson: false,
+      hasOutputBlobRef: false,
+      hasLedgerReceiptId: true,
+      hasLedgerActionId: false,
+      outputCleared: true,
+    }),
+    'live',
+  );
+
+  // V21-P2-01: Empty external-capable for_each with attested {0, 0, 0} sidecar -> provenance_mode 'none', zero attention!
+  const emptyLoopSummary = summarizeRunReconciliation({
+    flow_definition_json: directDef,
+    step_child_provenance: {
+      step_empty_loop: { simulated_count: 0, live_count: 0, unattested_count: 0 },
+    },
+    step_facts: [
+      {
+        id: 'step_empty_loop',
+        node_id: 'each_item',
+        attempt: 1,
+        status: 'succeeded',
+        has_output_json: true,
+      },
+    ],
+  });
+  assert.equal(emptyLoopSummary.summary.provenance_mode, 'none');
+  assert.equal(emptyLoopSummary.summary.unattested_external_step_count, 0);
+  assert.equal(emptyLoopSummary.summary.unresolved_count, 0);
+  assert.equal(runHasReconciliationAttention({ reconciliation_summary: emptyLoopSummary.summary }), false);
+  assert.equal(emptyLoopSummary.hasSimulatedSteps, false);
+
+  // V21-P2-02: stepHasSimulatedEvidence detects mixed-child simulation even when coarse step.simulated === false.
+  assert.equal(
+    stepHasSimulatedEvidence({
+      id: 'step_mixed_loop',
+      node_id: 'each_item',
+      provenance: 'live',
+      simulated: false,
+      child_provenance: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    }),
+    true,
+  );
+  assert.equal(
+    stepHasSimulatedEvidence({
+      id: 'step_empty_loop',
+      node_id: 'each_item',
+      provenance: 'internal',
+      child_provenance: { simulated_count: 0, live_count: 0, unattested_count: 0 },
+    }),
+    false,
+  );
 });

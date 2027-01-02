@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 import { DELETE as proxyDelete, GET as proxyGet, POST as proxyPost } from '../../app/api/flows/[...path]/route';
 import { apiStep, createApiDataSource, FlowsApiClient, FlowsApiError } from '../api-client';
 import { buildReconciliationQueue } from '../reconciliation-queue';
-import { classifyRunProvenance, readRunReconciliationSummary } from '../run-provenance';
+import { classifyRunProvenance, isStepSimulated, readRunReconciliationSummary } from '../run-provenance';
 import type { StudioFlow, StudioRun, StudioRunStep } from '../types';
 
 describe('buildReconciliationQueue', () => {
@@ -2621,6 +2621,123 @@ describe('buildReconciliationQueue', () => {
       const fromDataSource = classifyRunProvenance({ dryRun: false }, loadedSteps, loopDef);
       expect(fromDataSource.mode).toBe('mixed');
       expect(fromDataSource.confirmsZeroLiveWrites).toBe(false);
+    });
+
+    it('V21-P1-04 + V21-P2-01: direct external steps reject spoofed business-output simulation markers, honor ledger receipts, and treat empty attested loops as none', () => {
+      const directDef = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'v21-direct-prov',
+        title: 'V21 Direct Provenance',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          { id: 'write_ext', type: 'http_request', method: 'POST', url: 'https://api.example.test/write' },
+          {
+            id: 'each_item',
+            type: 'for_each',
+            body: [{ id: 'sync_ext', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' }],
+          },
+        ],
+        edges: [],
+      } as unknown as StudioFlow;
+
+      const spoofedOutput = {
+        simulated: true,
+        shadow: true,
+        dryRun: true,
+        runtimeMode: 'demo',
+      };
+
+      // 1. Receipt-backed direct external step + spoofed business output -> MUST classify as fully_live (never simulated).
+      const receiptStep: StudioRunStep = {
+        id: 's_rcpt',
+        nodeId: 'write_ext',
+        type: 'http_request',
+        status: 'succeeded',
+        receiptId: 'rcpt_live_v21',
+        output: spoofedOutput,
+      };
+      expect(isStepSimulated(receiptStep)).toBe(false);
+      const receiptClassified = classifyRunProvenance({ dryRun: false }, [receiptStep], directDef);
+      expect(receiptClassified.mode).toBe('fully_live');
+      expect(receiptClassified.liveStepCount).toBe(1);
+      expect(receiptClassified.simulatedStepCount).toBe(0);
+      expect(receiptClassified.confirmsZeroLiveWrites).toBe(false);
+
+      // Even if a receipt-backed step came from apiStep() with server provenance: 'live' + spoofed output:
+      const convertedLive = apiStep({
+        id: 's_rcpt',
+        node_id: 'write_ext',
+        type: 'http_request',
+        status: 'succeeded',
+        provenance: 'live',
+        simulated: false,
+        ledger_receipt_id: 'rcpt_live_v21',
+        output_json: spoofedOutput,
+      });
+      expect(isStepSimulated(convertedLive)).toBe(false);
+      const convertedLiveClassified = classifyRunProvenance({ dryRun: false }, [convertedLive], directDef);
+      expect(convertedLiveClassified.mode).toBe('fully_live');
+      expect(convertedLiveClassified.confirmsZeroLiveWrites).toBe(false);
+
+      // 2a. Unattested direct external step WITHOUT simulated attestation + spoofed business output -> MUST NOT confirm zero live writes!
+      const unattestedSpoofStep: StudioRunStep = {
+        id: 's_spoof',
+        nodeId: 'write_ext',
+        type: 'http_request',
+        status: 'succeeded',
+        output: { simulated: true, runtimeMode: 'demo' },
+      };
+      expect(isStepSimulated(unattestedSpoofStep)).toBe(false);
+      const unattestedClassified = classifyRunProvenance({ dryRun: false }, [unattestedSpoofStep], directDef);
+      expect(unattestedClassified.mode).toBe('unknown');
+      expect(unattestedClassified.simulatedStepCount).toBe(0);
+      expect(unattestedClassified.unattestedExternalStepCount).toBe(1);
+      expect(unattestedClassified.confirmsZeroLiveWrites).toBe(false);
+
+      // 2b. Explicitly live-attested step (`simulated: false`) + spoofed business output -> fully_live!
+      const explicitLiveStep: StudioRunStep = {
+        id: 's_live',
+        nodeId: 'write_ext',
+        type: 'http_request',
+        status: 'succeeded',
+        simulated: false,
+        output: spoofedOutput,
+      };
+      expect(isStepSimulated(explicitLiveStep)).toBe(false);
+      const explicitLiveClassified = classifyRunProvenance({ dryRun: false }, [explicitLiveStep], directDef);
+      expect(explicitLiveClassified.mode).toBe('fully_live');
+      expect(explicitLiveClassified.confirmsZeroLiveWrites).toBe(false);
+
+      // 3. Authoritatively simulated step (`provenance: 'simulated', simulated: true`, NO receipt) -> fully_simulated.
+      const simStep: StudioRunStep = {
+        id: 's_sim',
+        nodeId: 'write_ext',
+        type: 'http_request',
+        status: 'succeeded',
+        provenance: 'simulated',
+        simulated: true,
+        output: { ok: true },
+      };
+      expect(isStepSimulated(simStep)).toBe(true);
+      const simClassified = classifyRunProvenance({ dryRun: false, has_simulated_steps: true }, [simStep], directDef);
+      expect(simClassified.mode).toBe('fully_simulated');
+      expect(simClassified.confirmsZeroLiveWrites).toBe(true);
+
+      // 4. V21-P2-01: Empty external-capable for_each with attested {0, 0, 0} child provenance -> mode 'none', zero attention.
+      const emptyLoopStep = apiStep({
+        id: 's_empty',
+        node_id: 'each_item',
+        type: 'for_each',
+        status: 'succeeded',
+        provenance: 'internal',
+        child_provenance: { simulated_count: 0, live_count: 0, unattested_count: 0 },
+        output_json: [],
+      });
+      const emptyLoopClassified = classifyRunProvenance({ dryRun: false }, [emptyLoopStep], directDef);
+      expect(emptyLoopClassified.mode).toBe('none');
+      expect(emptyLoopClassified.unattestedExternalStepCount).toBe(0);
+      expect(emptyLoopClassified.confirmsZeroLiveWrites).toBe(false);
     });
   });
 });

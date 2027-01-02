@@ -6,6 +6,7 @@ import type { Pool, PoolClient } from 'pg';
 import { applyControlPlaneSchema, createPool, withOrgTx } from '@archwayai/flows-db';
 import {
   classifyPersistedStepProvenance,
+  runHasReconciliationAttention,
   createApp,
   createStaticTokenAuthResolver,
   signInternalOrgRequest,
@@ -283,7 +284,7 @@ test('GET /v1/runs and GET /v1/runs/:id expose persisted reconciliation_summary 
       await client.query(
         `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
          VALUES ($1, '_simulated_steps', $2, $3)`,
-        [orgA, 'run_fully_simulated', JSON.stringify({ step_ids: { hold_order: true } })],
+        [orgA, 'run_fully_simulated', JSON.stringify({ step_ids: { hold_order: true, tag_order: true } })],
       );
 
       // 6. Fully live run
@@ -302,6 +303,11 @@ test('GET /v1/runs and GET /v1/runs/:id expose persisted reconciliation_summary 
         'succeeded',
         { hold_id: 'sim_hold_2', _meta: { runtimeMode: 'demo' } },
         1,
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_simulated_steps', $2, $3)`,
+        [orgA, 'run_mixed_prov', JSON.stringify({ step_ids: { hold_order: true } })],
       );
       await insertStep(
         client,
@@ -323,6 +329,11 @@ test('GET /v1/runs and GET /v1/runs/:id expose persisted reconciliation_summary 
         'succeeded',
         { hold_id: 'sim_hold_3', _meta: { simulated: true } },
         1,
+      );
+      await client.query(
+        `INSERT INTO fl_state_kv (org_id, namespace, key, value_json)
+         VALUES ($1, '_simulated_steps', $2, $3)`,
+        [orgA, 'run_unknown_prov', JSON.stringify({ step_ids: { hold_order: true } })],
       );
       await insertStep(
         client,
@@ -3072,6 +3083,391 @@ test('V20-P1-10: poll cursor API endpoints enforce unified 4096 UTF-8 byte limit
 
     res = await postInternalPoll({ flowId, flowVersionId: verId, expectedRevision: rev, items: [], nextCursor: emojiOver4100 });
     assert.equal(res.status, 400, '4100-byte emoji UTF-8 internal nextCursor must be rejected');
+  } finally {
+    await close();
+  }
+});
+
+
+test('V21-P1-04 + V21-P1-05 + V21-P2-01 + V21-P2-02: authoritative direct-step provenance, REST/SSE NULL-output receipt parity, empty for_each, and MCP mixed-child simulation evidence on Postgres 18 FORCE RLS', async t => {
+  const pools = await openIsolatedPools(t);
+  if (!pools) return;
+  const { pool, close } = pools;
+
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  const orgA = `v21_org_${suffix}`;
+  const flowId = `flow_v21_${suffix}`;
+  const verId = `ver_v21_${suffix}`;
+  const internalSecret = 'v21-provenance-secret';
+  const NOW = 1_760_000_000;
+
+  const definition = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'v21-provenance-e2e',
+    title: 'V21 Provenance E2E',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'on_order', type: 'manual' },
+    nodes: [
+      { id: 'write_ext', type: 'http_request', method: 'POST', url: 'https://api.example.test/write' },
+      {
+        id: 'sync_each',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: [
+          { id: 'child_write', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' },
+        ],
+      },
+    ],
+    edges: [
+      { from: 'on_order', port: 'out', to: 'write_ext' },
+      { from: 'write_ext', port: 'out', to: 'sync_each' },
+    ],
+  };
+
+  const app = createApp({
+    pool,
+    authResolver: createStaticTokenAuthResolver({
+      orgA: {
+        orgId: orgA,
+        actorId: 'ops_v21',
+        orgRole: 'admin',
+        scopes: ['flows:read', 'flows:write', 'flows:admin'],
+      },
+    }),
+    ingressResolver: () => null,
+    internalAuthSecret: internalSecret,
+    ssePollIntervalMs: 25,
+    sseHeartbeatMs: 500,
+    sseMaxDurationMs: 5000,
+    nowSec: () => NOW,
+    workflowStarter: {
+      async startWorkflow() {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const postStep = async (runId: string, payload: Json) => {
+    const path = `/internal/runs/${runId}/steps`;
+    const raw = JSON.stringify({ org_id: orgA, run_id: runId, ...payload });
+    const res = await app.request(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgA,
+        'x-archway-internal-signature': signInternalRequest('POST', path, raw, internalSecret, NOW),
+      },
+      body: raw,
+    });
+    assert.equal(res.status, 200, `${path} failed: ${await res.clone().text()}`);
+    return (await res.json()) as Json;
+  };
+
+  const parseSseEvents = (rawText: string): Array<{ event: string; data: Json }> => {
+    const events: Array<{ event: string; data: Json }> = [];
+    for (const block of rawText.split(/\r?\n\r?\n/)) {
+      let ev = '';
+      let dataLine = '';
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith('event:')) ev = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLine = line.slice(5).trim();
+      }
+      if (ev && dataLine) events.push({ event: ev, data: JSON.parse(dataLine) as Json });
+    }
+    return events;
+  };
+
+  const callMcpGetRun = async (runId: string, includeSteps: boolean): Promise<Json> => {
+    const res = await app.request('/v1/mcp/agent', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer orgA',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'archway_flows_get_run',
+          arguments: { runId, includeSteps },
+        },
+      }),
+    });
+    assert.equal(res.status, 200, `MCP get_run failed: ${await res.clone().text()}`);
+    const body = (await res.json()) as { result?: { isError?: boolean; structuredContent?: Json } };
+    assert.equal(body.result?.isError, false, `MCP tool returned error: ${JSON.stringify(body)}`);
+    return body.result!.structuredContent!;
+  };
+
+  const runIds = [
+    'run_v21_rcpt_spoof',
+    'run_v21_live_attested_spoof',
+    'run_v21_legacy_unattested_spoof',
+    'run_v21_worker_sim',
+    'run_v21_null_rcpt_terminal',
+    'run_v21_null_rcpt_stream',
+    'run_v21_empty_loop',
+    'run_v21_mcp_mixed_loop',
+  ];
+
+  try {
+    await withOrgTx(pool, orgA, async client => {
+      await client.query(
+        `INSERT INTO fl_flows (id, org_id, slug, title, status) VALUES ($1, $2, $3, $4, 'active')`,
+        [flowId, orgA, 'v21-provenance-e2e', 'V21 Provenance E2E'],
+      );
+      await client.query(
+        `INSERT INTO fl_flow_versions (id, org_id, flow_id, version_num, definition_json, content_sha256, published_by)
+         VALUES ($1, $2, $3, 1, $4::jsonb, $5, 'ops_v21')`,
+        [verId, orgA, flowId, JSON.stringify(definition), 'v'.repeat(64)],
+      );
+      for (let i = 0; i < runIds.length; i += 1) {
+        const id = runIds[i]!;
+        await client.query(
+          `INSERT INTO fl_runs (id, org_id, flow_id, flow_version_id, workflow_id, run_id, status, started_at, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, 'running', now() - ($7::int * interval '1 second'), NULL)`,
+          [id, orgA, flowId, verId, `wf_${id}`, `tr_${id}`, 20 - i],
+        );
+      }
+    });
+
+    // Guard check: internal KV endpoint MUST block direct tampering with `_live_steps` namespace (403).
+    const tamperLivePath = `/internal/state/${orgA}/_live_steps/run_v21_rcpt_spoof`;
+    const tamperLiveRaw = JSON.stringify({ value: { step_ids: { write_ext: true } } });
+    const tamperLiveRes = await app.request(tamperLivePath, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-archway-org-id': orgA,
+        'x-archway-internal-signature': signInternalRequest('PUT', tamperLivePath, tamperLiveRaw, internalSecret, NOW),
+      },
+      body: tamperLiveRaw,
+    });
+    assert.equal(tamperLiveRes.status, 403, '_live_steps KV namespace must reject external writes');
+
+    // === V21-P1-04 #1: Direct external step WITH ledger receipt AND spoofed business output ===
+    const spoofedBusinessOutput = {
+      simulated: true,
+      shadow: true,
+      dryRun: true,
+      runtimeMode: 'demo',
+    };
+    const rcptCallback = await postStep('run_v21_rcpt_spoof', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      ledger_action_id: 'act_v21_rcpt_1',
+      ledger_receipt_id: 'rcpt_v21_live_1',
+      output_json: spoofedBusinessOutput,
+    });
+    assert.equal(rcptCallback.provenance, 'live');
+    assert.equal(rcptCallback.simulated, false);
+
+    const rcptRun = (await (await app.request('/v1/runs/run_v21_rcpt_spoof', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(rcptRun.provenance_mode, 'fully_live');
+    assert.equal(rcptRun.has_simulated_steps, false);
+    assert.equal((rcptRun.reconciliation_summary as Json).live_step_count, 1);
+    assert.equal((rcptRun.reconciliation_summary as Json).simulated_step_count, 0);
+
+    const rcptSteps = ((await (await app.request('/v1/runs/run_v21_rcpt_spoof/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(rcptSteps[0]?.provenance, 'live');
+    assert.equal(rcptSteps[0]?.simulated, false);
+
+    const rcptSseEvents = parseSseEvents(
+      await (await app.request('/v1/runs/run_v21_rcpt_spoof/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    const rcptSseSnap = rcptSseEvents.find(ev => ev.event === 'snapshot')!.data;
+    assert.equal((rcptSseSnap.run as Json).has_simulated_steps, false);
+    assert.equal(((rcptSseSnap.steps as Json[])[0])?.provenance, 'live');
+    assert.equal(((rcptSseSnap.steps as Json[])[0])?.simulated, false);
+
+    for (const includeSteps of [true, false]) {
+      const mcpRcpt = await callMcpGetRun('run_v21_rcpt_spoof', includeSteps);
+      assert.equal((mcpRcpt.run as Json).has_simulated_steps, false, `MCP includeSteps=${includeSteps}`);
+    }
+
+    // === V21-P1-04 #2a: Direct external step with worker `live_attested: true` AND spoofed business output ===
+    const liveAttestedCb = await postStep('run_v21_live_attested_spoof', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      live_attested: true,
+      output_json: { simulated: true, runtimeMode: 'demo' },
+    });
+    assert.equal(liveAttestedCb.provenance, 'live');
+    assert.equal(liveAttestedCb.simulated, false);
+
+    const liveAttestedRun = (await (await app.request('/v1/runs/run_v21_live_attested_spoof', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(liveAttestedRun.provenance_mode, 'fully_live');
+    assert.equal(liveAttestedRun.has_simulated_steps, false);
+
+    // === V21-P1-04 #2b: Legacy unattested step WITHOUT `_simulated_steps` / `_live_steps` / receipt ===
+    await postStep('run_v21_legacy_unattested_spoof', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: { simulated: true, runtimeMode: 'demo' },
+    });
+    const legacySpoofRun = (await (await app.request('/v1/runs/run_v21_legacy_unattested_spoof', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(legacySpoofRun.provenance_mode, 'unknown', 'unattested spoofed business output must NEVER claim fully_simulated');
+    assert.equal(legacySpoofRun.has_simulated_steps, false);
+    assert.equal((legacySpoofRun.reconciliation_summary as Json).simulated_step_count, 0);
+    assert.equal((legacySpoofRun.reconciliation_summary as Json).unattested_external_step_count, 1);
+
+    const legacySpoofSteps = ((await (await app.request('/v1/runs/run_v21_legacy_unattested_spoof/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    assert.equal(legacySpoofSteps[0]?.provenance, 'unattested');
+    assert.equal(legacySpoofSteps[0]?.simulated, undefined);
+
+    // === V21-P1-04 #3: Worker-attested `simulated: true` without ledger receipt -> fully_simulated ===
+    await postStep('run_v21_worker_sim', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      simulated: true,
+      output_json: { ok: true },
+    });
+    const workerSimRun = (await (await app.request('/v1/runs/run_v21_worker_sim', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(workerSimRun.provenance_mode, 'fully_simulated');
+    assert.equal(workerSimRun.has_simulated_steps, true);
+    assert.equal((workerSimRun.reconciliation_summary as Json).simulated_step_count, 1);
+
+    // === V21-P1-05: Receipt-backed succeeded step with NULL `output_json` -> REST and SSE agree identically ('live') ===
+    await postStep('run_v21_null_rcpt_terminal', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      ledger_action_id: 'act_v21_null_1',
+      ledger_receipt_id: 'rcpt_v21_null_1',
+      output_json: null,
+    });
+    const restNullSteps = ((await (await app.request('/v1/runs/run_v21_null_rcpt_terminal/steps', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { steps: Json[] }).steps;
+    const restNullStep = restNullSteps.find(s => s.node_id === 'write_ext')!;
+    assert.equal(restNullStep.provenance, 'live');
+    assert.equal(restNullStep.simulated, false);
+    assert.equal(restNullStep.output_json, null);
+
+    const sseNullEvents = parseSseEvents(
+      await (await app.request('/v1/runs/run_v21_null_rcpt_terminal/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    const sseNullSnapSteps = (sseNullEvents.find(ev => ev.event === 'snapshot')!.data as { steps: Json[] }).steps;
+    const sseNullStep = sseNullSnapSteps.find(s => s.node_id === 'write_ext')!;
+    assert.equal(sseNullStep.provenance, 'live', 'SSE snapshot must match REST provenance for NULL-output receipt-backed step');
+    assert.equal(sseNullStep.simulated, false);
+    assert.equal(sseNullStep.output_cleared, undefined, 'NULL output_json must not emit false output_cleared');
+    assert.equal(sseNullStep.output_json, null);
+
+    // V21-P1-05 live incremental SSE update parity: open stream while running, then post NULL-output receipt-backed step!
+    await postStep('run_v21_null_rcpt_stream', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [] },
+    });
+    const nullLiveSseRes = await app.request('/v1/runs/run_v21_null_rcpt_stream/stream', {
+      headers: { authorization: 'Bearer orgA' },
+    });
+    assert.equal(nullLiveSseRes.status, 200);
+    const nullLiveTextPromise = nullLiveSseRes.text();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await postStep('run_v21_null_rcpt_stream', {
+      node_id: 'write_ext',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      ledger_action_id: 'act_v21_null_stream',
+      ledger_receipt_id: 'rcpt_v21_null_stream',
+      output_json: null,
+    });
+    const nullLiveEvents = parseSseEvents(await nullLiveTextPromise);
+    const incNullStep = nullLiveEvents
+      .filter(ev => ev.event === 'step')
+      .map(ev => ev.data)
+      .find(s => s.node_id === 'write_ext')!;
+    assert.ok(incNullStep, 'SSE must emit incremental step event for write_ext');
+    assert.equal(incNullStep.provenance, 'live');
+    assert.equal(incNullStep.simulated, false);
+    assert.equal(incNullStep.output_cleared, undefined);
+
+    // === V21-P2-01: Empty external-capable `for_each` with zero-count child_provenance -> provenance_mode 'none', attention false ===
+    await postStep('run_v21_empty_loop', {
+      node_id: 'on_order',
+      status: 'succeeded',
+      run_status: 'running',
+      output_json: { items: [] },
+    });
+    await postStep('run_v21_empty_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [],
+      child_provenance: { simulated_count: 0, live_count: 0, unattested_count: 0 },
+    });
+    const emptyLoopRun = (await (await app.request('/v1/runs/run_v21_empty_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(emptyLoopRun.provenance_mode, 'none');
+    assert.equal(emptyLoopRun.has_simulated_steps, false);
+    assert.equal((emptyLoopRun.reconciliation_summary as Json).unattested_external_step_count, 0);
+    assert.equal((emptyLoopRun.reconciliation_summary as Json).unresolved_count, 0);
+    assert.equal(runHasReconciliationAttention(emptyLoopRun), false);
+
+    const reconQueue = (await (await app.request('/v1/runs/reconciliation', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as { runs: Json[] };
+    assert.equal(
+      reconQueue.runs.some(r => r.id === 'run_v21_empty_loop'),
+      false,
+      'empty for_each with {0,0,0} child_provenance must NOT generate false unknown_provenance_run alerts',
+    );
+
+    // === V21-P2-02: MCP run summary reports `has_simulated_steps === true` for mixed-child loop (matching REST & SSE) ===
+    await postStep('run_v21_mcp_mixed_loop', {
+      node_id: 'sync_each',
+      status: 'succeeded',
+      run_status: 'succeeded',
+      output_json: [{ ok: true }, { ok: true }],
+      child_provenance: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    });
+    const restMixedRun = (await (await app.request('/v1/runs/run_v21_mcp_mixed_loop', {
+      headers: { authorization: 'Bearer orgA' },
+    })).json()) as Json;
+    assert.equal(restMixedRun.provenance_mode, 'mixed');
+    assert.equal(restMixedRun.has_simulated_steps, true);
+
+    const sseMixedEvents = parseSseEvents(
+      await (await app.request('/v1/runs/run_v21_mcp_mixed_loop/stream', {
+        headers: { authorization: 'Bearer orgA' },
+      })).text(),
+    );
+    const sseMixedRun = (sseMixedEvents.find(ev => ev.event === 'snapshot')!.data as { run: Json }).run;
+    assert.equal(sseMixedRun.has_simulated_steps, true);
+
+    for (const includeSteps of [true, false]) {
+      const mcpMixed = await callMcpGetRun('run_v21_mcp_mixed_loop', includeSteps);
+      assert.equal(
+        (mcpMixed.run as Json).has_simulated_steps,
+        true,
+        `MCP getRun(includeSteps=${includeSteps}) must report has_simulated_steps === true for mixed-child loop`,
+      );
+    }
   } finally {
     await close();
   }
