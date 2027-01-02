@@ -68,9 +68,9 @@
       "parameters": {
         "resource": "event",
         "operation": "create",
-        "profile_id": "={{ $json.customer_email }}",
+        "profile_id": "={{ $('Order Webhook').item.json.customer_email }}",
         "metric_name": "High Value Order Placed",
-        "event_id": "={{ $json.order_id }}"
+        "event_id": "={{ $('Order Webhook').item.json.order_id }}"
       }
     }
   ],

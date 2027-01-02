@@ -60,11 +60,15 @@ PUBLISH_WF="${ROOT_DIR}/.github/workflows/publish-images.yml"
 
 validate_publish_workflow_yaml() {
   local wf_path="$1"
-  node - "${wf_path}" <<'NODE'
+  node - "${wf_path}" "${BASH:-bash}" <<'NODE'
 'use strict';
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const wfPath = process.argv[2];
+const bashBin = process.argv[3] || 'bash';
 if (!wfPath) {
   console.error('Missing workflow path argument');
   process.exit(1);
@@ -474,9 +478,27 @@ function parseYaml(src) {
   return result.value;
 }
 
+class ValidationError extends Error {}
+
 function fail(message) {
-  console.error(`${wfPath}: ${message}`);
-  process.exit(1);
+  throw new ValidationError(`${wfPath}: ${message}`);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+  }
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
 }
 
 function assertExactStringSet(actual, expectedSorted, label) {
@@ -504,73 +526,423 @@ function assertExactStringSet(actual, expectedSorted, label) {
   }
 }
 
-let doc;
-try {
-  doc = parseYaml(fs.readFileSync(wfPath, 'utf8'));
-} catch (err) {
-  fail(`failed to parse YAML: ${err instanceof Error ? err.message : String(err)}`);
-}
-
-if (!doc || typeof doc !== 'object' || !doc.jobs || typeof doc.jobs !== 'object') {
-  fail('missing top-level jobs mapping');
-}
-
-const buildJob = doc.jobs.build;
-const mergeJob = doc.jobs.merge;
-if (!buildJob || typeof buildJob !== 'object') fail('missing jobs.build');
-if (!mergeJob || typeof mergeJob !== 'object') fail('missing jobs.merge');
-
-assertExactStringSet(buildJob.strategy?.matrix?.target, EXPECTED_TARGETS, 'jobs.build.strategy.matrix.target');
-assertExactStringSet(mergeJob.strategy?.matrix?.target, EXPECTED_TARGETS, 'jobs.merge.strategy.matrix.target');
-assertExactStringSet(buildJob.strategy?.matrix?.arch, EXPECTED_ARCHES, 'jobs.build.strategy.matrix.arch');
-
-const include = buildJob.strategy?.matrix?.include;
-if (!Array.isArray(include)) {
-  fail('jobs.build.strategy.matrix.include must be an array');
-}
-const archToPlatform = new Map();
-for (const entry of include) {
-  if (!entry || typeof entry !== 'object') {
-    fail(`jobs.build.strategy.matrix.include contains invalid entry: ${JSON.stringify(entry)}`);
+function expandGitHubActionsMatrix(matrix, label, expectedBaseAxesSorted) {
+  if (!isPlainObject(matrix)) {
+    fail(`${label} must be a mapping`);
   }
-  if (typeof entry.arch !== 'string' || typeof entry.platform !== 'string') {
-    fail(`jobs.build.strategy.matrix.include entry must define string arch and platform: ${JSON.stringify(entry)}`);
-  }
-  if (typeof entry.runner !== 'string' || entry.runner.trim() === '') {
-    fail(`jobs.build.strategy.matrix.include entry for '${entry.arch}' must define a non-empty runner`);
-  }
-  if (archToPlatform.has(entry.arch)) {
-    fail(`jobs.build.strategy.matrix.include contains duplicate arch '${entry.arch}'`);
-  }
-  archToPlatform.set(entry.arch, entry.platform);
-}
-assertExactStringSet([...archToPlatform.keys()], EXPECTED_ARCHES, 'jobs.build.strategy.matrix.include[].arch');
-for (const [arch, expectedPlatform] of Object.entries(EXPECTED_PLATFORMS)) {
-  const actualPlatform = archToPlatform.get(arch);
-  if (actualPlatform !== expectedPlatform) {
+
+  const baseAxisKeys = Object.keys(matrix)
+    .filter(key => key !== 'include' && key !== 'exclude')
+    .sort();
+
+  const unexpectedAxes = baseAxisKeys.filter(key => !expectedBaseAxesSorted.includes(key));
+  if (unexpectedAxes.length > 0) {
     fail(
-      `jobs.build.strategy.matrix.include platform mismatch for '${arch}': expected '${expectedPlatform}', got '${actualPlatform}'`,
+      `${label} contains unsupported/unknown matrix key(s): [${unexpectedAxes.join(', ')}]`,
     );
   }
+
+  for (const axis of baseAxisKeys) {
+    if (!Array.isArray(matrix[axis]) || matrix[axis].length === 0) {
+      fail(`${label}.${axis} must be a non-empty array`);
+    }
+  }
+
+  // Step 1: Cartesian product across all declared base axes.
+  let baseCombos = [Object.create(null)];
+  for (const axis of baseAxisKeys) {
+    const next = [];
+    for (const combo of baseCombos) {
+      for (const value of matrix[axis]) {
+        const copy = Object.assign(Object.create(null), combo);
+        copy[axis] = value;
+        next.push(copy);
+      }
+    }
+    baseCombos = next;
+  }
+
+  // Step 2: Apply GitHub Actions `exclude` filters against base combinations.
+  let excludedCount = 0;
+  if (Object.prototype.hasOwnProperty.call(matrix, 'exclude') && matrix.exclude !== undefined) {
+    if (!Array.isArray(matrix.exclude)) {
+      fail(`${label}.exclude must be an array`);
+    }
+    for (const entry of matrix.exclude) {
+      if (!isPlainObject(entry)) {
+        fail(`${label}.exclude contains non-object entry: ${JSON.stringify(entry)}`);
+      }
+    }
+    const kept = [];
+    for (const combo of baseCombos) {
+      const matchedExclude = matrix.exclude.some(ex =>
+        Object.entries(ex).every(
+          ([k, v]) => Object.prototype.hasOwnProperty.call(combo, k) && deepEqual(combo[k], v),
+        ),
+      );
+      if (matchedExclude) {
+        excludedCount++;
+      } else {
+        kept.push(combo);
+      }
+    }
+    baseCombos = kept;
+  }
+
+  // Step 3: Apply GitHub Actions `include` entries.
+  // An include entry merges non-axis keys into every surviving base combination where none of its
+  // base-axis keys conflict; if it matches no base combination, it creates a new combination.
+  const baseKeySet = new Set(baseAxisKeys);
+  const extraCombos = [];
+  if (Object.prototype.hasOwnProperty.call(matrix, 'include') && matrix.include !== undefined) {
+    if (!Array.isArray(matrix.include)) {
+      fail(`${label}.include must be an array`);
+    }
+    for (const entry of matrix.include) {
+      if (!isPlainObject(entry)) {
+        fail(`${label}.include contains non-object entry: ${JSON.stringify(entry)}`);
+      }
+      let matchedAny = false;
+      for (const combo of baseCombos) {
+        let conflictsBase = false;
+        for (const k of Object.keys(entry)) {
+          if (baseKeySet.has(k) && !deepEqual(combo[k], entry[k])) {
+            conflictsBase = true;
+            break;
+          }
+        }
+        if (!conflictsBase) {
+          matchedAny = true;
+          for (const [k, v] of Object.entries(entry)) {
+            if (!baseKeySet.has(k)) {
+              combo[k] = v;
+            }
+          }
+        }
+      }
+      if (!matchedAny) {
+        extraCombos.push(Object.assign(Object.create(null), entry));
+      }
+    }
+  }
+
+  return {
+    combinations: [...baseCombos, ...extraCombos],
+    excludedCount,
+  };
 }
 
-const mergeSteps = mergeJob.steps;
-if (!Array.isArray(mergeSteps)) {
-  fail('jobs.merge.steps must be an array');
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
-const expectedGuard = `[[ \${#SOURCES[@]} -eq ${EXPECTED_ARCHES.length} ]]`;
-const hasDigestGuard = mergeSteps.some(step => {
-  if (!step || typeof step !== 'object' || typeof step.run !== 'string') return false;
-  const activeLines = step.run
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line !== '' && !line.startsWith('#'));
-  const enforcesCount = activeLines.some(line => line.startsWith(expectedGuard));
-  const publishesManifest = activeLines.some(line => line.startsWith('docker buildx imagetools create'));
-  return enforcesCount && publishesManifest;
-});
-if (!hasDigestGuard) {
-  fail(`jobs.merge.steps must enforce digest count guard '${expectedGuard}' alongside 'docker buildx imagetools create'`);
+
+function verifyMergeDigestGuardExecutable(mergeSteps) {
+  const downloadStep = mergeSteps.find(
+    step => isPlainObject(step) && typeof step.uses === 'string' && step.uses.startsWith('actions/download-artifact@'),
+  );
+  if (!downloadStep || !isPlainObject(downloadStep.with) || typeof downloadStep.with.path !== 'string' || downloadStep.with.path.trim() === '') {
+    fail('jobs.merge.steps must include actions/download-artifact with a non-empty with.path');
+  }
+  const downloadPath = downloadStep.with.path.trim();
+
+  const manifestStep = mergeSteps.find(
+    step => isPlainObject(step) && step.name === 'Create multi-arch manifest and tags',
+  );
+  if (!manifestStep || typeof manifestStep.run !== 'string' || manifestStep.run.trim() === '') {
+    fail("jobs.merge.steps must include 'Create multi-arch manifest and tags' step with a shell run script");
+  }
+  if (!isPlainObject(manifestStep.env) || typeof manifestStep.env.IMAGE_TAGS !== 'string' || manifestStep.env.IMAGE_TAGS.trim() === '') {
+    fail("jobs.merge.steps 'Create multi-arch manifest and tags' must define env.IMAGE_TAGS");
+  }
+
+  const rawRun = manifestStep.run;
+  if (!rawRun.includes(downloadPath)) {
+    fail(`jobs.merge.steps 'Create multi-arch manifest and tags' run script does not read from download path '${downloadPath}'`);
+  }
+  if (!rawRun.includes('${{ matrix.target }}')) {
+    fail("jobs.merge.steps 'Create multi-arch manifest and tags' run script must reference '${{ matrix.target }}'");
+  }
+
+  const TEST_TARGET = 'worker';
+  const TEST_IMAGE = `ghcr.io/archway-ai/flows-${TEST_TARGET}`;
+  const TEST_TAGS = ['sha-0123456789abcdef0123456789abcdef01234567', 'edge', 'v0.2.0'];
+  const TEST_IMAGE_TAGS = TEST_TAGS.join(' ');
+  const SYNTHETIC_DIGESTS = [
+    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    '1111111122222222333333334444444455555555666666667777777788888888',
+    'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+  ];
+
+  const baseTmpCandidate = os.tmpdir();
+  const baseTmp = /\s/.test(baseTmpCandidate) ? '/tmp' : baseTmpCandidate;
+  const sandboxRoot = fs.mkdtempSync(path.join(baseTmp, 'flows-merge-guard-'));
+  try {
+    const stubBinDir = path.join(sandboxRoot, 'bin');
+    fs.mkdirSync(stubBinDir, { recursive: true });
+    const stubJsPath = path.join(stubBinDir, 'stub-docker.js');
+    fs.writeFileSync(
+      stubJsPath,
+      [
+        "'use strict';",
+        "const fs = require('node:fs');",
+        'const logPath = process.env.STUB_DOCKER_LOG;',
+        'if (!logPath) process.exit(2);',
+        "fs.appendFileSync(logPath, JSON.stringify(process.argv.slice(2)) + '\\n', 'utf8');",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const stubDockerPath = path.join(stubBinDir, 'docker');
+    fs.writeFileSync(
+      stubDockerPath,
+      `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(stubJsPath)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(stubDockerPath, 0o755);
+
+    const systemPath = process.env.PATH && process.env.PATH.trim() !== '' ? process.env.PATH : '/usr/bin:/bin';
+
+    for (const digestCount of [0, 1, 2, 3]) {
+      const caseDir = path.join(sandboxRoot, `case-${digestCount}`);
+      const digestsDir = path.join(caseDir, 'digests');
+      fs.mkdirSync(digestsDir, { recursive: true });
+      const activeDigests = SYNTHETIC_DIGESTS.slice(0, digestCount);
+      for (const digest of activeDigests) {
+        fs.writeFileSync(path.join(digestsDir, digest), '', 'utf8');
+      }
+
+      const renderedScript = rawRun
+        .split('${{ matrix.target }}')
+        .join(TEST_TARGET)
+        .split(downloadPath)
+        .join(digestsDir);
+
+      if (/\$\{\{[^}]+\}\}/.test(renderedScript)) {
+        fail(
+          `jobs.merge.steps 'Create multi-arch manifest and tags' contains unexpected GitHub expression after substitution`,
+        );
+      }
+
+      const scriptPath = path.join(caseDir, 'run.sh');
+      fs.writeFileSync(scriptPath, renderedScript, { mode: 0o700 });
+      const dockerLogPath = path.join(caseDir, 'docker.log');
+
+      const res = spawnSync(bashBin, ['--noprofile', '--norc', scriptPath], {
+        cwd: caseDir,
+        env: {
+          PATH: `${stubBinDir}:${systemPath}`,
+          IMAGE_TAGS: TEST_IMAGE_TAGS,
+          STUB_DOCKER_LOG: dockerLogPath,
+        },
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+
+      if (res.error) {
+        fail(
+          `jobs.merge.steps must enforce digest count guard (case ${digestCount} digest(s) failed to execute: ${res.error.message})`,
+        );
+      }
+
+      const dockerCalls = fs.existsSync(dockerLogPath)
+        ? fs
+            .readFileSync(dockerLogPath, 'utf8')
+            .split('\n')
+            .filter(line => line.trim() !== '')
+            .map(line => JSON.parse(line))
+        : [];
+
+      if (digestCount !== EXPECTED_ARCHES.length) {
+        if (res.status === 0 || dockerCalls.length > 0) {
+          fail(
+            `jobs.merge.steps must enforce digest count guard (case ${digestCount} digest(s): expected non-zero exit and 0 docker calls, got exit=${res.status}, dockerCalls=${dockerCalls.length})`,
+          );
+        }
+        continue;
+      }
+
+      if (res.status !== 0) {
+        fail(
+          `jobs.merge.steps must enforce digest count guard (case ${digestCount} digests: expected exit=0, got exit=${res.status}, stderr=${(res.stderr || '').trim()})`,
+        );
+      }
+      if (dockerCalls.length !== 1) {
+        fail(
+          `jobs.merge.steps must enforce digest count guard (case ${digestCount} digests: expected exactly 1 docker call, got ${dockerCalls.length})`,
+        );
+      }
+
+      const args = dockerCalls[0];
+      if (args[0] !== 'buildx' || args[1] !== 'imagetools' || args[2] !== 'create') {
+        fail(
+          `jobs.merge.steps must invoke 'docker buildx imagetools create', got: docker ${args.join(' ')}`,
+        );
+      }
+
+      const actualTags = [];
+      const actualSources = [];
+      for (let i = 3; i < args.length; i++) {
+        if (args[i] === '-t') {
+          if (i + 1 >= args.length) {
+            fail(`jobs.merge.steps passed dangling -t flag to docker buildx imagetools create`);
+          }
+          actualTags.push(args[++i]);
+        } else {
+          actualSources.push(args[i]);
+        }
+      }
+
+      const expectedTagArgs = TEST_TAGS.map(t => `${TEST_IMAGE}:${t}`);
+      if (
+        actualTags.length !== expectedTagArgs.length ||
+        actualTags.some((val, idx) => val !== expectedTagArgs[idx])
+      ) {
+        fail(
+          `jobs.merge.steps docker tag args mismatch: expected [${expectedTagArgs.join(', ')}], got [${actualTags.join(', ')}]`,
+        );
+      }
+
+      const expectedSourceArgs = activeDigests.map(d => `${TEST_IMAGE}@sha256:${d}`).sort();
+      const sortedActualSources = [...actualSources].sort();
+      if (
+        sortedActualSources.length !== expectedSourceArgs.length ||
+        sortedActualSources.some((val, idx) => val !== expectedSourceArgs[idx])
+      ) {
+        fail(
+          `jobs.merge.steps docker digest source args mismatch: expected [${expectedSourceArgs.join(', ')}], got [${sortedActualSources.join(', ')}]`,
+        );
+      }
+    }
+  } finally {
+    fs.rmSync(sandboxRoot, { recursive: true, force: true });
+  }
+}
+
+try {
+  let doc;
+  try {
+    doc = parseYaml(fs.readFileSync(wfPath, 'utf8'));
+  } catch (err) {
+    fail(`failed to parse YAML: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (!isPlainObject(doc) || !isPlainObject(doc.jobs)) {
+    fail('missing top-level jobs mapping');
+  }
+
+  const buildJob = doc.jobs.build;
+  const mergeJob = doc.jobs.merge;
+  if (!isPlainObject(buildJob)) fail('missing jobs.build');
+  if (!isPlainObject(mergeJob)) fail('missing jobs.merge');
+
+  const buildMatrix = buildJob.strategy?.matrix;
+  const mergeMatrix = mergeJob.strategy?.matrix;
+  if (!isPlainObject(buildMatrix)) fail('missing jobs.build.strategy.matrix');
+  if (!isPlainObject(mergeMatrix)) fail('missing jobs.merge.strategy.matrix');
+
+  assertExactStringSet(buildMatrix.target, EXPECTED_TARGETS, 'jobs.build.strategy.matrix.target');
+  assertExactStringSet(mergeMatrix.target, EXPECTED_TARGETS, 'jobs.merge.strategy.matrix.target');
+  assertExactStringSet(buildMatrix.arch, EXPECTED_ARCHES, 'jobs.build.strategy.matrix.arch');
+
+  // Effective GitHub Actions matrix expansion for jobs.build (cartesian product - exclude + include).
+  const buildExpanded = expandGitHubActionsMatrix(
+    buildMatrix,
+    'jobs.build.strategy.matrix',
+    ['arch', 'target'],
+  );
+  const expectedBuildCount = EXPECTED_TARGETS.length * EXPECTED_ARCHES.length;
+  const effectiveBuildByPair = new Map();
+  for (const tuple of buildExpanded.combinations) {
+    if (typeof tuple.target !== 'string' || typeof tuple.arch !== 'string') {
+      fail(`jobs.build.strategy.matrix effective tuple missing string target/arch: ${JSON.stringify(tuple)}`);
+    }
+    const pairKey = `${tuple.target}/${tuple.arch}`;
+    if (effectiveBuildByPair.has(pairKey)) {
+      fail(`jobs.build.strategy.matrix effective expansion produced duplicate tuple '${pairKey}'`);
+    }
+    effectiveBuildByPair.set(pairKey, tuple);
+  }
+
+  const missingBuildPairs = [];
+  for (const target of EXPECTED_TARGETS) {
+    for (const arch of EXPECTED_ARCHES) {
+      const pairKey = `${target}/${arch}`;
+      if (!effectiveBuildByPair.has(pairKey)) {
+        missingBuildPairs.push(pairKey);
+      }
+    }
+  }
+  if (missingBuildPairs.length > 0 || buildExpanded.combinations.length !== expectedBuildCount) {
+    fail(
+      `jobs.build.strategy.matrix effective expansion mismatch: expected ${expectedBuildCount} (target, arch) tuples, got ${buildExpanded.combinations.length}` +
+        (missingBuildPairs.length > 0 ? ` (missing: ${missingBuildPairs.join(', ')})` : ''),
+    );
+  }
+
+  for (const target of EXPECTED_TARGETS) {
+    for (const arch of EXPECTED_ARCHES) {
+      const tuple = effectiveBuildByPair.get(`${target}/${arch}`);
+      const expectedPlatform = EXPECTED_PLATFORMS[arch];
+      if (tuple.platform === undefined || tuple.platform === null) {
+        fail(
+          `jobs.build.strategy.matrix effective tuple (${target}, ${arch}) is missing required platform (expected '${expectedPlatform}')`,
+        );
+      }
+      if (tuple.platform !== expectedPlatform) {
+        fail(
+          `jobs.build.strategy.matrix.include platform mismatch for (${target}, ${arch}): expected '${expectedPlatform}', got '${tuple.platform}'`,
+        );
+      }
+      if (typeof tuple.runner !== 'string' || tuple.runner.trim() === '') {
+        fail(
+          `jobs.build.strategy.matrix effective tuple (${target}, ${arch}) must define a non-empty string runner`,
+        );
+      }
+    }
+  }
+
+  // Effective GitHub Actions matrix expansion for jobs.merge (must cover all 5 targets with zero exclusions).
+  const mergeExpanded = expandGitHubActionsMatrix(
+    mergeMatrix,
+    'jobs.merge.strategy.matrix',
+    ['target'],
+  );
+  const effectiveMergeTargets = new Set();
+  for (const tuple of mergeExpanded.combinations) {
+    if (typeof tuple.target !== 'string' || tuple.target.trim() === '') {
+      fail(`jobs.merge.strategy.matrix effective tuple missing string target: ${JSON.stringify(tuple)}`);
+    }
+    if (effectiveMergeTargets.has(tuple.target)) {
+      fail(`jobs.merge.strategy.matrix effective expansion produced duplicate target '${tuple.target}'`);
+    }
+    effectiveMergeTargets.add(tuple.target);
+  }
+  const missingMergeTargets = EXPECTED_TARGETS.filter(t => !effectiveMergeTargets.has(t));
+  if (
+    mergeExpanded.excludedCount > 0 ||
+    missingMergeTargets.length > 0 ||
+    mergeExpanded.combinations.length !== EXPECTED_TARGETS.length
+  ) {
+    fail(
+      `jobs.merge.strategy.matrix effective expansion mismatch: expected ${EXPECTED_TARGETS.length} targets with zero exclusions, got ${mergeExpanded.combinations.length} (excluded: ${mergeExpanded.excludedCount}` +
+        (missingMergeTargets.length > 0 ? `, missing: ${missingMergeTargets.join(', ')}` : '') +
+        ')',
+    );
+  }
+
+  const mergeSteps = mergeJob.steps;
+  if (!Array.isArray(mergeSteps)) {
+    fail('jobs.merge.steps must be an array');
+  }
+
+  // Executable verification of the actual extracted merge manifest/digest-guard shell script.
+  verifyMergeDigestGuardExecutable(mergeSteps);
+} catch (err) {
+  if (err instanceof ValidationError) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  throw err;
 }
 NODE
 }
@@ -650,11 +1022,35 @@ mutate_publish_wf "${TMP_DIR}/neg6-bad-include-platform.yml" \
 assert_publish_wf_rejected "mismatched include platform mapping for arm64" \
   "${TMP_DIR}/neg6-bad-include-platform.yml" 'jobs\.build\.strategy\.matrix\.include platform mismatch'
 
-# Negative 7: weakened merge digest count guard -> MUST FAIL!
+# Negative 7: weakened merge digest count guard (-eq 1) -> MUST FAIL!
 mutate_publish_wf "${TMP_DIR}/neg7-bad-digest-guard.yml" \
   "return src.replace('[[ \${#SOURCES[@]} -eq 2 ]]', '[[ \${#SOURCES[@]} -eq 1 ]]');"
-assert_publish_wf_rejected "weakened merge digest count guard" \
+assert_publish_wf_rejected "weakened merge digest count guard (-eq 1)" \
   "${TMP_DIR}/neg7-bad-digest-guard.yml" 'jobs\.merge\.steps must enforce digest count guard'
+
+# Negative 8: build.strategy.matrix.exclude drops worker -> MUST FAIL!
+mutate_publish_wf "${TMP_DIR}/neg8-build-exclude-worker.yml" \
+  "return src.replace('arch: [amd64, arm64]', 'arch: [amd64, arm64]\\n        exclude: [{ target: worker }]');"
+assert_publish_wf_rejected "build.strategy.matrix.exclude drops worker" \
+  "${TMP_DIR}/neg8-build-exclude-worker.yml" 'jobs\.build\.strategy\.matrix effective expansion mismatch.*worker/amd64.*worker/arm64'
+
+# Negative 9: merge.strategy.matrix.exclude drops api -> MUST FAIL!
+mutate_publish_wf "${TMP_DIR}/neg9-merge-exclude-api.yml" \
+  "const marker = 'target: [api, studio, worker, commerce-mcp, agent-worker]'; const idx = src.lastIndexOf(marker); return idx === -1 ? src : src.slice(0, idx) + marker + '\\n        exclude: [{ target: api }]' + src.slice(idx + marker.length);"
+assert_publish_wf_rejected "merge.strategy.matrix.exclude drops api" \
+  "${TMP_DIR}/neg9-merge-exclude-api.yml" 'jobs\.merge\.strategy\.matrix effective expansion mismatch.*missing: api'
+
+# Negative 10: target-restricted include entry (arm64 restricted to target: api) -> MUST FAIL!
+mutate_publish_wf "${TMP_DIR}/neg10-target-restricted-include.yml" \
+  "return src.replace('- arch: arm64\\n            platform: linux/arm64\\n            runner: ubuntu-24.04-arm', '- arch: arm64\\n            target: api\\n            platform: linux/arm64\\n            runner: ubuntu-24.04-arm');"
+assert_publish_wf_rejected "target-restricted include entry restricts arm64 to api only" \
+  "${TMP_DIR}/neg10-target-restricted-include.yml" 'jobs\.build\.strategy\.matrix effective tuple \(agent-worker, arm64\) is missing required platform'
+
+# Negative 11: weakened merge digest guard with || true -> MUST FAIL when executed with 1 synthetic digest!
+mutate_publish_wf "${TMP_DIR}/neg11-digest-guard-or-true.yml" \
+  "return src.replace('[[ \${#SOURCES[@]} -eq 2 ]] || { echo \"Expected an image digest for each architecture\"; exit 1; }', '[[ \${#SOURCES[@]} -eq 2 ]] || true');"
+assert_publish_wf_rejected "weakened merge digest guard with || true bypass" \
+  "${TMP_DIR}/neg11-digest-guard-or-true.yml" 'jobs\.merge\.steps must enforce digest count guard \(case 1 digest\(s\): expected non-zero exit and 0 docker calls, got exit=0, dockerCalls=1\)'
 
 # Positive structural sanity: block-sequence YAML syntax + quoted target + comment must still pass!
 mutate_publish_wf "${TMP_DIR}/pos-block-sequence.yml" \
