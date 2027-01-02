@@ -6,7 +6,7 @@ import { AgentError } from './provider.js';
 import { assertSafeObject, cleanValue, raceAbort, readJson, safeUrl, truncateUtf8 } from './util.js';
 
 export type ProfileTokenResolver = (orgId: string, connectProfileSlug: string, signal?: AbortSignal) => Promise<string> | string;
-export interface AgentWarrant { warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number }
+export interface AgentWarrant { warrantToken?: string; actionId: string; orgId?: string; tool?: string; expiresAt?: string | number; warrantId?: string; payloadSha256?: string }
 export type WarrantVerifier = (params: { orgId: string; connectProfileSlug: string; toolName: string; schemaHash: string; arguments: Record<string, unknown>; warrant: AgentWarrant }, signal?: AbortSignal) => Promise<{ ok: true; actionId: string } | { ok: false; reason?: string }>;
 export interface ConnectMcpToolDescriptor extends PinnedConnectToolDescriptor { _meta?: Record<string, unknown> }
 export interface AgentToolContext { orgId: string; connectProfileSlug: string; allowedTools: readonly string[]; schemaHashes?: Readonly<Record<string, string>>; allowGovernedWrites?: boolean; warrant?: AgentWarrant; consumedActionIds?: Set<string>; idempotencyKey?: string; maxToolOutputBytes?: number; toolResultSecretPolicy?: 'redact' | 'fail_closed' }

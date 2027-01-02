@@ -2,13 +2,46 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { validateFlowDefinition } from '../packages/config/dist/index.js';
+import {
+  canonicalizeJson,
+  evaluateKernelExpr,
+  parseKernelExpr,
+  sha256Hex,
+  validateFlowDefinition,
+} from '../packages/config/dist/index.js';
+import {
+  computeToolDigest,
+  TOP25_CONNECTOR_PACK,
+  validateJsonSchema,
+} from '../packages/extensions/dist/index.js';
+import {
+  createAgentActivityServer,
+  signInternalRequest,
+  signStandaloneWarrant,
+} from '../packages/agent-worker/dist/index.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOC_REL_PATH = 'docs/AGENT-FIRST-GUIDE.md';
 const DOC_ABS_PATH = path.join(ROOT, DOC_REL_PATH);
 
 const errors = [];
+
+const SAMPLE_TRIGGER_CONTEXT = {
+  trigger: {
+    eventType: 'orders/create',
+    payload: {
+      id: 5678905099,
+      admin_graphql_api_id: 'gid://shopify/Order/5678905099',
+      name: '#1042',
+      total_price: '920.00',
+      currency: 'USD',
+    },
+  },
+};
+
+const BUILTIN_TOOLS_BY_NAME = new Map(
+  TOP25_CONNECTOR_PACK.flatMap((pack) => pack.tools.map((tool) => [tool.name, tool])),
+);
 
 function lineAt(text, offset) {
   let line = 1;
@@ -39,6 +72,11 @@ function stripFencedCodeBlocks(markdown) {
   return markdown.replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, (m) =>
     m.replace(/[^\n]/g, ' '),
   );
+}
+
+function isWasmRequired() {
+  const raw = (process.env.FLOWS_REQUIRE_WASM ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
 async function loadWasmValidator() {
@@ -116,7 +154,302 @@ function collectApiRoutes() {
   return routes;
 }
 
-function validateAgentWorkerRuntimeContract(flow, blockLine) {
+function evaluateTemplateValue(value, context) {
+  if (isPlainObject(value) && Object.keys(value).length === 1 && typeof value.$expr === 'string') {
+    return evaluateKernelExpr(value.$expr, context);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => evaluateTemplateValue(item, context));
+  }
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = evaluateTemplateValue(entry, context);
+    }
+    return out;
+  }
+  return value;
+}
+
+function collectTriggerExprReferences(value, out = []) {
+  if (isPlainObject(value) && Object.keys(value).length === 1 && typeof value.$expr === 'string') {
+    const parsed = parseKernelExpr(value.$expr);
+    for (const segments of parsed.paths) {
+      if (segments[0] === 'trigger' && segments.length > 1) {
+        out.push(segments.join('.'));
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectTriggerExprReferences(item, out);
+  } else if (isPlainObject(value)) {
+    for (const entry of Object.values(value)) collectTriggerExprReferences(entry, out);
+  }
+  return out;
+}
+
+function validateAgentInputBinding(node, label, blockLine) {
+  if (!isPlainObject(node.input) || Object.keys(node.input).length === 0) {
+    errors.push(
+      `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" must declare a non-empty "input" object referencing trigger fields so the agent executor never receives null business input.`,
+    );
+    return null;
+  }
+  let triggerRefs = [];
+  try {
+    triggerRefs = collectTriggerExprReferences(node.input);
+  } catch (err) {
+    errors.push(
+      `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" has an invalid $expr in input: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+  if (triggerRefs.length === 0) {
+    errors.push(
+      `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" input must reference at least one trigger.* field via $expr.`,
+    );
+    return null;
+  }
+  let evaluated;
+  try {
+    evaluated = evaluateTemplateValue(node.input, SAMPLE_TRIGGER_CONTEXT);
+  } catch (err) {
+    errors.push(
+      `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" input failed to evaluate against sample trigger payload: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+  if (!isPlainObject(evaluated) || Object.keys(evaluated).length === 0) {
+    errors.push(
+      `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" input evaluated to an empty or non-object value.`,
+    );
+    return null;
+  }
+  for (const [key, val] of Object.entries(evaluated)) {
+    if (val === null || val === undefined || (typeof val === 'string' && val.trim().length === 0)) {
+      errors.push(
+        `[agent-input] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" input.${key} evaluated to empty/null against sample Shopify orders/create trigger.`,
+      );
+    }
+  }
+  return evaluated;
+}
+
+function buildAgentWorkerHttpRequest(flow, node, evaluatedInput, internalSecret, approvalById) {
+  const orgId = 'org_docs_contract';
+  const connectProfileSlug = flow?.tenant?.connectProfileSlug ?? 'store-primary';
+  const instructions = typeof node.instructions === 'string'
+    ? node.instructions
+    : String(evaluateTemplateValue(node.instructions, SAMPLE_TRIGGER_CONTEXT));
+  const nowMs = Date.now();
+  const issuedAt = new Date(nowMs - 5_000).toISOString();
+  const expiresAt = new Date(nowMs + 900_000).toISOString();
+  const samplePayloadSha256 = sha256Hex(canonicalizeJson({ orderId: evaluatedInput.orderId ?? 'sample' }));
+
+  if (node.type === 'agent') {
+    const refExpr = isPlainObject(node.warrantRef) ? node.warrantRef.$expr : null;
+    const match = typeof refExpr === 'string' ? /^steps\.([a-z_][a-z0-9_]{0,62})\.output\.warrant$/.exec(refExpr) : null;
+    const approval = match ? approvalById.get(match[1]) : undefined;
+    const governedTool = approval?.governedTool ?? 'shopify_capture_payment';
+    const actionId = 'local_act_docs_agent_1';
+    const warrantToken = signStandaloneWarrant(
+      {
+        warrantId: 'local_war_docs_agent_1',
+        actionId,
+        orgId,
+        action: approval?.ledgerAction ?? 'shopify.order.capture_payment',
+        payloadSha256: samplePayloadSha256,
+        issuedAt,
+        expiresAt,
+      },
+      internalSecret,
+    );
+    return {
+      orgId,
+      connectProfileSlug,
+      instructions,
+      input: evaluatedInput,
+      allowedTools: node.allowedTools,
+      maxSteps: node.maxSteps,
+      timeoutMs: node.timeoutMs,
+      outputSchema: node.outputSchema,
+      allowGovernedWrites: node.allowGovernedWrites === true,
+      ...(isPlainObject(node.schemaHashes) ? { schemaHashes: node.schemaHashes } : {}),
+      ...(node.allowGovernedWrites === true
+        ? {
+            warrant: {
+              actionId,
+              warrantToken,
+              orgId,
+              tool: governedTool,
+              expiresAt,
+            },
+          }
+        : {}),
+      workflowId: `wf_${flow.slug}`,
+      nodeId: node.id,
+    };
+  }
+
+  const idempotencyKey = node.idempotencyKey !== undefined
+    ? String(evaluateTemplateValue(node.idempotencyKey, SAMPLE_TRIGGER_CONTEXT))
+    : undefined;
+  const resolvedWarrants = {};
+  if (node.mutationPolicy === 'warrant_required' && isPlainObject(node.warrants)) {
+    for (const [tool, binding] of Object.entries(node.warrants)) {
+      const refExpr = isPlainObject(binding) && isPlainObject(binding.warrantRef) ? binding.warrantRef.$expr : null;
+      const match = typeof refExpr === 'string' ? /^steps\.([a-z_][a-z0-9_]{0,62})\.output\.warrant$/.exec(refExpr) : null;
+      const approval = match ? approvalById.get(match[1]) : undefined;
+      const actionId = `local_act_docs_loop_${tool}`;
+      const warrantToken = signStandaloneWarrant(
+        {
+          warrantId: `local_war_docs_loop_${tool}`,
+          actionId,
+          orgId,
+          action: approval?.ledgerAction ?? 'shopify.order.capture_payment',
+          payloadSha256: samplePayloadSha256,
+          issuedAt,
+          expiresAt,
+        },
+        internalSecret,
+      );
+      resolvedWarrants[tool] = {
+        actionId,
+        warrantToken,
+        orgId,
+        tool,
+        expiresAt,
+        schemaHash: binding.schemaHash,
+        argsSha256: `sha256:${sha256Hex(canonicalizeJson({ order_id: String(evaluatedInput.orderId ?? 'gid://shopify/Order/5678905099') }))}`,
+      };
+    }
+  }
+
+  return {
+    mode: 'agent_loop',
+    orgId,
+    connectProfileSlug,
+    instructions,
+    input: evaluatedInput,
+    allowedTools: node.allowedTools,
+    maxTurns: node.maxTurns,
+    maxTokens: node.maxTokens,
+    timeoutMs: node.timeoutMs,
+    mutationPolicy: node.mutationPolicy ?? 'read_only',
+    ...(Object.keys(resolvedWarrants).length > 0 ? { resolvedWarrants } : {}),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    outputSchema: node.outputSchema,
+    workflowId: `wf_${flow.slug}`,
+    nodeId: node.id,
+    invocationId: `inv_${flow.slug}_${node.id}`,
+  };
+}
+
+async function verifyAgentWorkerHttpContract(payloads) {
+  if (payloads.length === 0) return;
+  const internalSecret = 'docs-example-contract-check-secret-0123456789';
+  const receivedUserMessages = [];
+  const server = createAgentActivityServer({
+    internalAuthSecret: internalSecret,
+    deps: {
+      provider: {
+        system: 'docs_contract_stub',
+        defaultModel: 'docs-contract-model',
+        async complete(req) {
+          const userMsg = req.messages.find((m) => m.role === 'user');
+          receivedUserMessages.push(userMsg?.content ?? null);
+          return {
+            content: JSON.stringify({ captured: false, summary: 'Verified request payload contract' }),
+            usage: { inputTokens: 16, outputTokens: 12 },
+            finishReason: 'stop',
+          };
+        },
+      },
+      toolExecutor: {
+        async listTools(ctx) {
+          return ctx.allowedTools.map((name) => {
+            const builtin = BUILTIN_TOOLS_BY_NAME.get(name);
+            if (!builtin) {
+              return { name, inputSchema: { type: 'object' }, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } };
+            }
+            return {
+              name: builtin.name,
+              description: builtin.description,
+              inputSchema: builtin.inputSchema,
+              outputSchema: builtin.outputSchema,
+              annotations: builtin.annotations,
+            };
+          });
+        },
+        async callTool() {
+          throw new Error('unexpected tool call during contract check');
+        },
+      },
+    },
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  try {
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let idx = 0;
+    for (const { label, blockLine, flow, node, evaluatedInput, approvalById } of payloads) {
+      idx += 1;
+      const reqPayload = buildAgentWorkerHttpRequest(flow, node, evaluatedInput, internalSecret, approvalById);
+      const rawBody = JSON.stringify(reqPayload);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sig = signInternalRequest('POST', '/activities/agent.run', rawBody, internalSecret, nowSec);
+      const res = await fetch(`${baseUrl}/activities/agent.run`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-archway-org-id': reqPayload.orgId,
+          'x-archway-internal-signature': sig,
+          'x-archway-request-id': `docs_contract_${idx}`,
+        },
+        body: rawBody,
+      });
+      if (res.status !== 200) {
+        errors.push(
+          `[agent-http-contract] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" HTTP request returned status ${res.status} (${await res.text()}).`,
+        );
+        continue;
+      }
+      const body = await res.json();
+      if (!body?.ok) {
+        errors.push(
+          `[agent-http-contract] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" rejected by packages/agent-worker: ${body?.code ?? 'UNKNOWN'} (${body?.message ?? ''}).`,
+        );
+        continue;
+      }
+      const userContent = receivedUserMessages.at(-1);
+      let parsedUser;
+      try {
+        parsedUser = typeof userContent === 'string' ? JSON.parse(userContent) : null;
+      } catch {
+        parsedUser = null;
+      }
+      if (!isPlainObject(parsedUser) || Object.keys(parsedUser).length === 0) {
+        errors.push(
+          `[agent-http-contract] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" delivered empty/null business input to model prompt.`,
+        );
+      }
+    }
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+}
+
+function validateAgentWorkerRuntimeContract(flow, blockLine, httpContractTargets) {
   const nodes = Array.isArray(flow.nodes) ? flow.nodes : [];
   const edges = Array.isArray(flow.edges) ? flow.edges : [];
   const approvalById = new Map(
@@ -135,17 +468,31 @@ function validateAgentWorkerRuntimeContract(flow, blockLine) {
       schema.type !== 'object' ||
       !isPlainObject(schema.properties) ||
       Object.keys(schema.properties).length === 0 ||
-      schema.additionalProperties !== false
+      schema.additionalProperties !== false ||
+      !validateJsonSchema(schema)
     ) {
       errors.push(
-        `[workflow-schema] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" must declare a closed object outputSchema with properties and additionalProperties: false.`,
+        `[workflow-schema] ${DOC_REL_PATH}:${blockLine}: ${label} node "${node.id}" must declare a valid closed object outputSchema with properties and additionalProperties: false.`,
+      );
+    }
+  };
+
+  const verifyBuiltinPin = (toolName, schemaHash, label) => {
+    const builtin = BUILTIN_TOOLS_BY_NAME.get(toolName);
+    if (!builtin) return;
+    const expected = computeToolDigest(builtin);
+    if (schemaHash !== expected) {
+      errors.push(
+        `[schema-hash-drift] ${DOC_REL_PATH}:${blockLine}: ${label} pins "${toolName}" to ${schemaHash}, expected ${expected}.`,
       );
     }
   };
 
   for (const node of nodes) {
     if (!isPlainObject(node)) continue;
-    if (node.type === 'agent') {
+    if (node.type === 'approval' && typeof node.governedTool === 'string' && typeof node.governedSchemaHash === 'string') {
+      verifyBuiltinPin(node.governedTool, node.governedSchemaHash, `approval node "${node.id}"`);
+    } else if (node.type === 'agent') {
       const instr = node.instructions;
       const validInstr =
         (typeof instr === 'string' && instr.trim().length > 0) ||
@@ -165,6 +512,11 @@ function validateAgentWorkerRuntimeContract(flow, blockLine) {
         errors.push(`[agent-runtime] ${DOC_REL_PATH}:${blockLine}: agent node "${node.id}" requires timeoutMs in 100..300000.`);
       }
       checkClosedOutputSchema(node, 'agent');
+      if (isPlainObject(node.schemaHashes)) {
+        for (const [toolName, hash] of Object.entries(node.schemaHashes)) {
+          if (typeof hash === 'string') verifyBuiltinPin(toolName, hash, `agent node "${node.id}"`);
+        }
+      }
       if (node.allowGovernedWrites === true) {
         const refExpr = isPlainObject(node.warrantRef) ? node.warrantRef.$expr : null;
         const m = typeof refExpr === 'string' ? /^steps\.([a-z_][a-z0-9_]{0,62})\.output\.warrant$/.exec(refExpr) : null;
@@ -178,6 +530,10 @@ function validateAgentWorkerRuntimeContract(flow, blockLine) {
           );
         }
       }
+      const evaluatedInput = validateAgentInputBinding(node, 'agent', blockLine);
+      if (evaluatedInput) {
+        httpContractTargets.push({ label: 'agent', blockLine, flow, node, evaluatedInput, approvalById });
+      }
     } else if (node.type === 'agent_loop') {
       checkClosedOutputSchema(node, 'agent_loop');
       if (node.mutationPolicy === 'warrant_required' && isPlainObject(node.warrants)) {
@@ -189,7 +545,14 @@ function validateAgentWorkerRuntimeContract(flow, blockLine) {
               `[agent-loop-runtime] ${DOC_REL_PATH}:${blockLine}: warranted tool "${tool}" on agent_loop "${node.id}" must be gated by an approval "approved" edge.`,
             );
           }
+          if (isPlainObject(warrant) && typeof warrant.schemaHash === 'string') {
+            verifyBuiltinPin(tool, warrant.schemaHash, `agent_loop node "${node.id}"`);
+          }
         }
+      }
+      const evaluatedInput = validateAgentInputBinding(node, 'agent_loop', blockLine);
+      if (evaluatedInput) {
+        httpContractTargets.push({ label: 'agent_loop', blockLine, flow, node, evaluatedInput, approvalById });
       }
     }
   }
@@ -261,7 +624,22 @@ async function main() {
     process.exit(1);
   }
   const markdown = readFileSync(DOC_ABS_PATH, 'utf8');
-  const wasmValidateFlow = await loadWasmValidator();
+  const requireWasm = isWasmRequired();
+  let wasmValidateFlow = null;
+  try {
+    wasmValidateFlow = await loadWasmValidator();
+  } catch (err) {
+    if (requireWasm) {
+      errors.push(
+        `[wasm-required] FLOWS_REQUIRE_WASM=1 is set, but loading packages/kernel-wasm/dist failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (requireWasm && !wasmValidateFlow) {
+    errors.push(
+      '[wasm-required] FLOWS_REQUIRE_WASM=1 is set, but packages/kernel-wasm/dist/index.js or flows_kernel.wasm is missing or does not export validateFlow.',
+    );
+  }
 
   // 1. Parse and validate all fenced JSON workflow examples
   const blocks = extractFencedCodeBlocks(markdown);
@@ -269,6 +647,7 @@ async function main() {
   let workflowExamplesChecked = 0;
   let sawAgentNode = false;
   let sawAgentLoopNode = false;
+  const httpContractTargets = [];
 
   for (const block of jsonBlocks) {
     let parsed;
@@ -318,7 +697,7 @@ async function main() {
       }
     }
 
-    validateAgentWorkerRuntimeContract(parsed, block.startLine);
+    validateAgentWorkerRuntimeContract(parsed, block.startLine, httpContractTargets);
   }
 
   if (workflowExamplesChecked < 2 || !sawAgentNode || !sawAgentLoopNode) {
@@ -327,7 +706,22 @@ async function main() {
     );
   }
 
-  // 2. Verify every documented API route exists in apps/api, commerce-mcp, or studio
+  if (httpContractTargets.length > 0) {
+    await verifyAgentWorkerHttpContract(httpContractTargets);
+  }
+
+  // 2. Verify accurate agent-worker HTTP execution wiring documentation
+  for (const needle of [
+    'ARCHWAY_FLOWS_AGENT_WORKER_URL=http://127.0.0.1:4106',
+    'docker compose --profile agents up -d',
+    'ARCHWAY_FLOWS_STANDALONE_APPROVALS=1',
+  ]) {
+    if (!markdown.includes(needle)) {
+      errors.push(`[agent-wiring-doc] ${DOC_REL_PATH}: missing required agent-worker wiring reference "${needle}".`);
+    }
+  }
+
+  // 3. Verify every documented API route exists in apps/api, commerce-mcp, or studio
   const knownRoutes = collectApiRoutes();
   const documentedRoutes = extractDocumentedRoutes(markdown);
   if (documentedRoutes.length === 0) {
@@ -344,7 +738,7 @@ async function main() {
     }
   }
 
-  // 3. Verify every internal Markdown link resolves to an existing file
+  // 4. Verify every internal Markdown link resolves to an existing file
   const links = extractInternalMarkdownLinks(markdown);
   const docDir = path.dirname(DOC_ABS_PATH);
   for (const { target, line } of links) {
@@ -366,6 +760,7 @@ async function main() {
     `docs/AGENT-FIRST-GUIDE.md verification PASSED: ` +
       `${jsonBlocks.length} JSON blocks parsed, ` +
       `${workflowExamplesChecked} workflow examples validated (TS strict${wasmValidateFlow ? ' + WASM' : ', WASM unavailable'}), ` +
+      `${httpContractTargets.length} agent-worker HTTP payloads verified, ` +
       `${documentedRoutes.length} documented API routes verified, ` +
       `${links.length} internal Markdown links resolved.`,
   );

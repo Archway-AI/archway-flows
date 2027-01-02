@@ -1,7 +1,13 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConnectMcpToolExecutor, type AgentToolExecutor } from './connect-tools.js';
+import {
+  createGovernanceAdapter,
+  type GovernanceMode,
+  type StandaloneActionCompletionRecord,
+} from './governance.js';
 import { AgentError, OpenAiCompatibleProvider } from './provider.js';
 import { createAgentActivityServer } from './server.js';
 
@@ -14,6 +20,9 @@ export interface AgentWorkerRuntimeConfig {
   readonly llmModel?: string;
   readonly connectUrl?: string;
   readonly connectToken?: string;
+  readonly actionLedgerUrl?: string;
+  readonly actionLedgerApiKey?: string;
+  readonly standaloneApprovals?: boolean;
   readonly allowLoopbackHttp: boolean;
   readonly maxConcurrentRuns: number;
   readonly requestTimeoutMs: number;
@@ -22,6 +31,8 @@ export interface AgentWorkerRuntimeConfig {
 export interface StartedAgentWorkerServer {
   readonly url: string;
   readonly port: number;
+  readonly governanceMode: GovernanceMode;
+  readonly getStandaloneRecord?: (actionId: string) => StandaloneActionCompletionRecord | undefined;
   readonly close: () => Promise<void>;
 }
 
@@ -57,6 +68,24 @@ function parseBoolFlag(value: string | undefined): boolean {
   return norm === '1' || norm === 'true' || norm === 'yes';
 }
 
+function parseStrictBoolFlag(value: string | undefined, fallback: boolean, name: string): boolean {
+  const raw = nonEmpty(value);
+  if (!raw) return fallback;
+  const norm = raw.toLowerCase();
+  if (norm === '1' || norm === 'true' || norm === 'yes') return true;
+  if (norm === '0' || norm === 'false' || norm === 'no') return false;
+  throw new Error(`${name} must be 1/true/yes or 0/false/no`);
+}
+
+function isDirectExecution(argv1: string | undefined, moduleUrl: string): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(path.resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
 export function loadAgentWorkerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): AgentWorkerRuntimeConfig {
   const internalAuthSecret = nonEmpty(env.ARCHWAY_FLOWS_INTERNAL_SECRET);
   if (!internalAuthSecret) throw new Error('ARCHWAY_FLOWS_INTERNAL_SECRET is required');
@@ -67,6 +96,14 @@ export function loadAgentWorkerConfigFromEnv(env: NodeJS.ProcessEnv = process.en
   if (connectUrl && !connectToken) {
     throw new Error('ARCHWAY_CONNECT_TOKEN is required when ARCHWAY_CONNECT_URL is set');
   }
+  const actionLedgerUrl = nonEmpty(env.ACTION_LEDGER_URL);
+  const actionLedgerApiKey = nonEmpty(env.ACTION_LEDGER_API_KEY);
+  if ((actionLedgerUrl && !actionLedgerApiKey) || (!actionLedgerUrl && actionLedgerApiKey)) {
+    throw new Error('ACTION_LEDGER_URL and ACTION_LEDGER_API_KEY must either both be set or both be unset');
+  }
+  const standaloneApprovals = actionLedgerUrl
+    ? false
+    : parseStrictBoolFlag(env.ARCHWAY_FLOWS_STANDALONE_APPROVALS, true, 'ARCHWAY_FLOWS_STANDALONE_APPROVALS');
 
   return {
     host: nonEmpty(env.HOST) ?? '0.0.0.0',
@@ -76,6 +113,8 @@ export function loadAgentWorkerConfigFromEnv(env: NodeJS.ProcessEnv = process.en
     ...(nonEmpty(env.ARCHWAY_AGENT_LLM_API_KEY) ? { llmApiKey: nonEmpty(env.ARCHWAY_AGENT_LLM_API_KEY) } : {}),
     ...(nonEmpty(env.ARCHWAY_AGENT_LLM_MODEL) ? { llmModel: nonEmpty(env.ARCHWAY_AGENT_LLM_MODEL) } : {}),
     ...(connectUrl ? { connectUrl, connectToken } : {}),
+    ...(actionLedgerUrl && actionLedgerApiKey ? { actionLedgerUrl, actionLedgerApiKey } : {}),
+    standaloneApprovals,
     allowLoopbackHttp: parseBoolFlag(env.ARCHWAY_AGENT_ALLOW_LOOPBACK_HTTP),
     maxConcurrentRuns: parsePositiveInt(env.ARCHWAY_AGENT_MAX_CONCURRENT_RUNS, 16, 'ARCHWAY_AGENT_MAX_CONCURRENT_RUNS', 256),
     requestTimeoutMs: parsePositiveInt(env.ARCHWAY_AGENT_REQUEST_TIMEOUT_MS, 30_000, 'ARCHWAY_AGENT_REQUEST_TIMEOUT_MS', 300_000),
@@ -104,10 +143,21 @@ export async function startAgentWorkerServer(
     requestTimeoutMs: config.requestTimeoutMs,
   });
 
+  const governance = createGovernanceAdapter({
+    internalAuthSecret: config.internalAuthSecret,
+    actionLedgerUrl: config.actionLedgerUrl,
+    actionLedgerApiKey: config.actionLedgerApiKey,
+    standaloneApprovals: config.standaloneApprovals,
+    allowLoopbackHttp: config.allowLoopbackHttp,
+    requestTimeoutMs: config.requestTimeoutMs,
+  });
+
   const toolExecutor: AgentToolExecutor = config.connectUrl && config.connectToken
     ? new ConnectMcpToolExecutor({
         baseUrl: config.connectUrl,
         tokenResolver: () => config.connectToken!,
+        ...(governance.warrantVerifier ? { warrantVerifier: governance.warrantVerifier } : {}),
+        ...(governance.completeAction ? { completeAction: governance.completeAction } : {}),
         allowLoopbackHttp: config.allowLoopbackHttp,
         requestTimeoutMs: config.requestTimeoutMs,
       })
@@ -136,17 +186,23 @@ export async function startAgentWorkerServer(
     service: 'archway-flows-agent-worker',
     listen: `${config.host}:${actualPort}`,
     connectConfigured: Boolean(config.connectUrl),
+    governanceMode: governance.mode,
     defaultModel: config.llmModel ?? null,
   })}\n`);
 
   const close = () => new Promise<void>((resolve, reject) => {
     server.close(err => (err ? reject(err) : resolve()));
   });
-  return { url, port: actualPort, close };
+  return {
+    url,
+    port: actualPort,
+    governanceMode: governance.mode,
+    ...(governance.getStandaloneRecord ? { getStandaloneRecord: governance.getStandaloneRecord } : {}),
+    close,
+  };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isDirectExecution(process.argv[1], import.meta.url)) {
   const started = await startAgentWorkerServer();
   const shutdown = (): void => {
     void started.close().finally(() => process.exit(0));

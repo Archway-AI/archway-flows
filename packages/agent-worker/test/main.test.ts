@@ -56,6 +56,55 @@ test('loadAgentWorkerConfigFromEnv validates required env vars cleanly', () => {
   assert.equal(cfg.host, '0.0.0.0');
   assert.equal(cfg.llmModel, 'gpt-4o-mini');
   assert.equal(cfg.allowLoopbackHttp, false);
+  assert.equal(cfg.standaloneApprovals, true);
+  assert.equal(cfg.actionLedgerUrl, undefined);
+  assert.equal(cfg.actionLedgerApiKey, undefined);
+
+  // Fail closed when only one of ACTION_LEDGER_URL / ACTION_LEDGER_API_KEY is set
+  assert.throws(
+    () => loadAgentWorkerConfigFromEnv({
+      ARCHWAY_FLOWS_INTERNAL_SECRET: 'sec',
+      ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+      ACTION_LEDGER_URL: 'https://ledger.example.com',
+    }),
+    /ACTION_LEDGER_URL and ACTION_LEDGER_API_KEY/,
+  );
+  assert.throws(
+    () => loadAgentWorkerConfigFromEnv({
+      ARCHWAY_FLOWS_INTERNAL_SECRET: 'sec',
+      ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+      ACTION_LEDGER_API_KEY: 'ledger-key',
+    }),
+    /ACTION_LEDGER_URL and ACTION_LEDGER_API_KEY/,
+  );
+  assert.throws(
+    () => loadAgentWorkerConfigFromEnv({
+      ARCHWAY_FLOWS_INTERNAL_SECRET: 'sec',
+      ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+      ARCHWAY_FLOWS_STANDALONE_APPROVALS: 'maybe',
+    }),
+    /ARCHWAY_FLOWS_STANDALONE_APPROVALS/,
+  );
+
+  // Explicit disabled standalone mode
+  const disabled = loadAgentWorkerConfigFromEnv({
+    ARCHWAY_FLOWS_INTERNAL_SECRET: 'sec-123',
+    ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+    ARCHWAY_FLOWS_STANDALONE_APPROVALS: '0',
+  });
+  assert.equal(disabled.standaloneApprovals, false);
+
+  // Action Ledger takes precedence over ARCHWAY_FLOWS_STANDALONE_APPROVALS=1
+  const ledgerCfg = loadAgentWorkerConfigFromEnv({
+    ARCHWAY_FLOWS_INTERNAL_SECRET: 'sec-123',
+    ARCHWAY_AGENT_LLM_BASE_URL: 'https://api.openai.com/v1',
+    ACTION_LEDGER_URL: 'https://ledger.example.com',
+    ACTION_LEDGER_API_KEY: 'ledger-key-123',
+    ARCHWAY_FLOWS_STANDALONE_APPROVALS: '1',
+  });
+  assert.equal(ledgerCfg.actionLedgerUrl, 'https://ledger.example.com');
+  assert.equal(ledgerCfg.actionLedgerApiKey, 'ledger-key-123');
+  assert.equal(ledgerCfg.standaloneApprovals, false);
 });
 
 test('startAgentWorkerServer serves /healthz and runs a signed bounded agent activity against OpenAI-compatible LLM + MCP Connect server', async (t) => {
