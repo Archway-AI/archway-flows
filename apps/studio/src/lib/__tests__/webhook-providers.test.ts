@@ -94,6 +94,50 @@ describe('Provider webhook Studio integration', () => {
     if (shopifyTotalPreview.ok) expect(shopifyTotalPreview.value).toBe('99.00');
   });
 
+  it('V25-P2-04: preserves business fields on ambiguous raw HubSpot and Shopify samples containing both payload and overlapping keys in wasm-preview and upstream-schema', () => {
+    const ambiguousHubspotFlow = makeWebhookFlow(
+      { provider: 'hubspot' },
+      { trig: { eventType: 'change', objectId: 42, payload: { x: 1 } } },
+    );
+    const hsCtx = buildPreviewContext(ambiguousHubspotFlow, 'step_noop', []);
+    expect(hsCtx.context.trigger).toEqual({
+      payload: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    });
+    const hsObjId = previewExpression('trigger.payload.objectId', hsCtx.context, []);
+    expect(hsObjId.ok).toBe(true);
+    if (hsObjId.ok) expect(hsObjId.value).toBe(42);
+    const hsEventType = previewExpression('trigger.payload.eventType', hsCtx.context, []);
+    expect(hsEventType.ok).toBe(true);
+    if (hsEventType.ok) expect(hsEventType.value).toBe('change');
+    const hsNestedX = previewExpression('trigger.payload.payload.x', hsCtx.context, []);
+    expect(hsNestedX.ok).toBe(true);
+    if (hsNestedX.ok) expect(hsNestedX.value).toBe(1);
+    const hsUpstream = computeUpstreamPaths(ambiguousHubspotFlow, 'step_noop', []);
+    expect(hsUpstream.find(p => p.path === 'trigger.payload.objectId' && p.sampleSource === 'pinned')?.sampleValue).toBe(42);
+    expect(hsUpstream.find(p => p.path === 'trigger.payload.payload.x' && p.sampleSource === 'pinned')?.sampleValue).toBe(1);
+
+    const ambiguousShopifyFlow = makeWebhookFlow(
+      { provider: 'shopify' },
+      { trig: { verified: true, id: 123, payload: { x: 1 } } },
+    );
+    const shopifyCtx = buildPreviewContext(ambiguousShopifyFlow, 'step_noop', []);
+    expect(shopifyCtx.context.trigger).toEqual({
+      payload: { verified: true, id: 123, payload: { x: 1 } },
+    });
+    const shopifyId = previewExpression('trigger.payload.id', shopifyCtx.context, []);
+    expect(shopifyId.ok).toBe(true);
+    if (shopifyId.ok) expect(shopifyId.value).toBe(123);
+    const shopifyVerified = previewExpression('trigger.payload.verified', shopifyCtx.context, []);
+    expect(shopifyVerified.ok).toBe(true);
+    if (shopifyVerified.ok) expect(shopifyVerified.value).toBe(true);
+    const shopifyNestedX = previewExpression('trigger.payload.payload.x', shopifyCtx.context, []);
+    expect(shopifyNestedX.ok).toBe(true);
+    if (shopifyNestedX.ok) expect(shopifyNestedX.value).toBe(1);
+    const shopifyUpstream = computeUpstreamPaths(ambiguousShopifyFlow, 'step_noop', []);
+    expect(shopifyUpstream.find(p => p.path === 'trigger.payload.id' && p.sampleSource === 'pinned')?.sampleValue).toBe(123);
+    expect(shopifyUpstream.find(p => p.path === 'trigger.payload.payload.x' && p.sampleSource === 'pinned')?.sampleValue).toBe(1);
+  });
+
   it('builds unpinned preview context matching provider envelope and HubSpot batch shape', () => {
     const shopifyFlow = makeWebhookFlow({ provider: 'shopify' });
     const shopifyCtx = buildPreviewContext(shopifyFlow, 'step_noop', []);

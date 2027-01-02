@@ -921,4 +921,120 @@ describe('V22-P2-07 nested-loop Code preview preserves outer-to-inner loop conte
       value: '99.00',
     });
   });
+
+  it('V25-P2-04: preserves business fields on ambiguous raw HubSpot and Shopify samples containing both payload and overlapping keys in Code preview', () => {
+    const ambiguousHubspotFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v25-ambiguous-hubspot-code-preview',
+      title: 'Ambiguous raw HubSpot code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.propertyChange'] },
+      nodes: [
+        {
+          id: 'inspect_object_id',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.objectId' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'inspect_nested_x',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.payload.x' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'inspect_whole',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'inspect_object_id' },
+        { from: 'start', port: 'out', to: 'inspect_nested_x' },
+        { from: 'start', port: 'out', to: 'inspect_whole' },
+      ],
+      pinData: {
+        start: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+      },
+    };
+    expect(resolveCodePreviewInput(ambiguousHubspotFlow, 'inspect_object_id')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.objectId',
+      value: 42,
+    });
+    expect(resolveCodePreviewInput(ambiguousHubspotFlow, 'inspect_nested_x')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.payload.x',
+      value: 1,
+    });
+    expect(resolveCodePreviewInput(ambiguousHubspotFlow, 'inspect_whole')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload',
+      value: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    });
+
+    const ambiguousShopifyFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v25-ambiguous-shopify-code-preview',
+      title: 'Ambiguous raw Shopify code preview',
+      tenant: { connectProfileSlug: 'default' },
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+      nodes: [
+        {
+          id: 'inspect_id',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.id' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'inspect_nested_x',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload.payload.x' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+        {
+          id: 'inspect_whole',
+          type: 'code',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: { $expr: 'trigger.payload' },
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [
+        { from: 'start', port: 'out', to: 'inspect_id' },
+        { from: 'start', port: 'out', to: 'inspect_nested_x' },
+        { from: 'start', port: 'out', to: 'inspect_whole' },
+      ],
+      pinData: {
+        start: { verified: true, id: 123, payload: { x: 1 } },
+      },
+    };
+    expect(resolveCodePreviewInput(ambiguousShopifyFlow, 'inspect_id')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.id',
+      value: 123,
+    });
+    expect(resolveCodePreviewInput(ambiguousShopifyFlow, 'inspect_nested_x')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.payload.x',
+      value: 1,
+    });
+    expect(resolveCodePreviewInput(ambiguousShopifyFlow, 'inspect_whole')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload',
+      value: { verified: true, id: 123, payload: { x: 1 } },
+    });
+  });
 });

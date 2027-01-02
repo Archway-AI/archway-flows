@@ -47,12 +47,33 @@ const LEGACY_POLLUTED_ENVELOPE_KEYS: ReadonlySet<string> = new Set([
   'rawTopic',
   'topic',
   'event_id',
+  'webhookId',
 ]);
+
+const ALL_KNOWN_ENVELOPE_AND_LEGACY_ROOT_KEYS: ReadonlySet<string> = new Set([
+  ...WEBHOOK_ENVELOPE_MARKER_KEYS,
+  ...LEGACY_POLLUTED_ENVELOPE_KEYS,
+]);
+
+const STRICT_FLOWS_ENVELOPE_STRING_MARKERS: readonly string[] = [
+  'shopDomain',
+  'apiVersion',
+  'triggeredAt',
+  'deliveryId',
+];
 
 type TriggerLike = Pick<StudioNode, 'type'> & { readonly provider?: unknown };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwnNonEmptyString(record: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(record, key) &&
+    typeof record[key] === 'string' &&
+    record[key].trim().length > 0
+  );
 }
 
 function cleanHubspotEventType(value: unknown): string | undefined {
@@ -78,6 +99,37 @@ function isValidEnvelopeMetadataField(key: string, value: unknown): boolean {
   return typeof value === 'string';
 }
 
+function hasExplicitFlowsProviderTag(
+  sample: Record<string, unknown>,
+  providerId: string,
+): boolean {
+  if (!Object.prototype.hasOwnProperty.call(sample, 'provider')) return false;
+  if (typeof sample.provider !== 'string') return false;
+  const candidate = sample.provider.trim().toLowerCase();
+  if (!candidate) return false;
+  return candidate === providerId || getWebhookProvider(candidate) !== undefined;
+}
+
+function hasStrongFlowsEnvelopeIdentity(
+  sample: Record<string, unknown>,
+  providerId: string,
+): boolean {
+  if (hasExplicitFlowsProviderTag(sample, providerId)) {
+    return true;
+  }
+  if (STRICT_FLOWS_ENVELOPE_STRING_MARKERS.some(key => hasOwnNonEmptyString(sample, key))) {
+    return true;
+  }
+  if (
+    hasOwnNonEmptyString(sample, 'receivedAt') &&
+    Object.prototype.hasOwnProperty.call(sample, 'verified') &&
+    typeof sample.verified === 'boolean'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isNormalizedWebhookEnvelope(
   sample: Record<string, unknown>,
   providerId: string,
@@ -91,19 +143,21 @@ function isNormalizedWebhookEnvelope(
   const keys = Object.keys(sample);
   if (keys.length === 1) return true;
 
-  if (keys.some(key => key !== 'payload' && isValidEnvelopeMetadataField(key, sample[key]))) {
-    return true;
+  const allKeysKnown = keys.every(key => ALL_KNOWN_ENVELOPE_AND_LEGACY_ROOT_KEYS.has(key));
+  if (allKeysKnown) {
+    if (keys.some(key => key !== 'payload' && isValidEnvelopeMetadataField(key, sample[key]))) {
+      return true;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(sample, 'headers') &&
+      isPlainRecord(sample.headers)
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  if (
-    Object.prototype.hasOwnProperty.call(sample, 'headers') &&
-    isPlainRecord(sample.headers) &&
-    keys.every(key => LEGACY_POLLUTED_ENVELOPE_KEYS.has(key))
-  ) {
-    return true;
-  }
-
-  return false;
+  return hasStrongFlowsEnvelopeIdentity(sample, providerId);
 }
 
 export function normalizedWebhookProvider(trigger: TriggerLike): string {

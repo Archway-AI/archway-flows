@@ -805,3 +805,281 @@ describe('V24-P2-09 shared canonical unpinned webhook envelope field discovery',
     }
   });
 });
+
+describe('V25-P2-04 ambiguous raw webhook samples with both payload and overlapping keys across all 4 Studio consumers', () => {
+  const AMBIGUOUS_RAW_HUBSPOT = { eventType: 'change', objectId: 42, payload: { x: 1 } };
+  const AMBIGUOUS_RAW_SHOPIFY = { verified: true, id: 123, payload: { x: 1 } };
+
+  function makeAmbiguousWebhookFlow(
+    provider: string,
+    pin: unknown,
+    codeInput: unknown,
+    eventTypes: string[],
+  ): StudioFlow {
+    return {
+      schema: 'archway.flows.definition.v1',
+      slug: `v25-${provider}-ambiguous-raw`,
+      title: `V25 ${provider} ambiguous raw`,
+      tenant: { connectProfileSlug: 'default' },
+      trigger: {
+        id: 'trig',
+        type: 'webhook',
+        provider,
+        eventTypes,
+      },
+      nodes: [
+        {
+          id: 'inspect_step',
+          type: 'code',
+          title: 'Inspect ambiguous raw webhook',
+          language: 'javascript',
+          sideEffects: 'none',
+          input: codeInput,
+          code: 'export default function run(input) {\n  return input;\n}',
+        },
+      ],
+      edges: [{ from: 'trig', port: 'out', to: 'inspect_step' }],
+      pinData: {
+        trig: structuredClone(pin),
+      },
+    };
+  }
+
+  it('classifies ambiguous raw payloads with business keys as raw while keeping strong polluted-envelope sanitation', () => {
+    const hsRaw = structuredClone(AMBIGUOUS_RAW_HUBSPOT);
+    const hsNormalized = normalizeExplicitProviderWebhookSample({ type: 'webhook', provider: 'hubspot' }, hsRaw);
+    expect(hsNormalized).toEqual({
+      payload: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    });
+    expect(
+      normalizeExplicitProviderWebhookSample({ type: 'webhook', provider: 'hubspot' }, hsNormalized),
+    ).toEqual(hsNormalized);
+
+    const shopifyRaw = structuredClone(AMBIGUOUS_RAW_SHOPIFY);
+    const shopifyNormalized = normalizeExplicitProviderWebhookSample({ type: 'webhook', provider: 'shopify' }, shopifyRaw);
+    expect(shopifyNormalized).toEqual({
+      payload: { verified: true, id: 123, payload: { x: 1 } },
+    });
+    expect(
+      normalizeExplicitProviderWebhookSample({ type: 'webhook', provider: 'shopify' }, shopifyNormalized),
+    ).toEqual(shopifyNormalized);
+
+    // Combined generic envelope-like keys + unknown business key without explicit Flows provenance stays raw.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'hubspot' },
+        { eventType: 'change', verified: true, objectId: 42, payload: { x: 1 } },
+      ),
+    ).toEqual({
+      payload: { eventType: 'change', verified: true, objectId: 42, payload: { x: 1 } },
+    });
+
+    // Non-Flows vendor `provider` value + unknown business key stays raw.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'shopify' },
+        { provider: 'fedex', id: 123, payload: { x: 1 } },
+      ),
+    ).toEqual({
+      payload: { provider: 'fedex', id: 123, payload: { x: 1 } },
+    });
+
+    // Raw Linear-style payload containing `webhookId` + unknown business keys stays raw.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'linear' },
+        { action: 'create', type: 'Issue', webhookId: 'wh_linear_01', payload: { x: 1 } },
+      ),
+    ).toEqual({
+      payload: { action: 'create', type: 'Issue', webhookId: 'wh_linear_01', payload: { x: 1 } },
+    });
+
+    // Raw payload with `receivedAt` alone + unknown business key stays raw.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'hubspot' },
+        { receivedAt: '2026-12-30T00:00:00Z', id: 123, payload: { x: 1 } },
+      ),
+    ).toEqual({
+      payload: { receivedAt: '2026-12-30T00:00:00Z', id: 123, payload: { x: 1 } },
+    });
+
+    // Prototype-inherited strong envelope keys must never classify a raw sample as a Flows envelope.
+    const inheritedStrongMarkers = Object.assign(
+      Object.create({
+        provider: 'hubspot',
+        shopDomain: 'evil.myshopify.com',
+        deliveryId: 'del_inherited',
+        receivedAt: '2026-12-30T00:00:00Z',
+      }) as Record<string, unknown>,
+      { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    );
+    expect(
+      normalizeExplicitProviderWebhookSample({ type: 'webhook', provider: 'hubspot' }, inheritedStrongMarkers),
+    ).toEqual({
+      payload: inheritedStrongMarkers,
+    });
+
+    // Strong Flows envelope markers with unknown keys still sanitize cleanly.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'hubspot' },
+        {
+          receivedAt: '2026-12-30T00:00:00Z',
+          verified: true,
+          bogus: 'drop-me',
+          payload: { items: [{ objectId: 42 }] },
+        },
+      ),
+    ).toEqual({
+      receivedAt: '2026-12-30T00:00:00Z',
+      verified: true,
+      payload: { items: [{ objectId: 42 }] },
+    });
+
+    // Clean/legacy envelopes whose every root key is in the known envelope universe still sanitize cleanly.
+    expect(
+      normalizeExplicitProviderWebhookSample(
+        { type: 'webhook', provider: 'stripe' },
+        {
+          eventType: 'payment_intent.succeeded',
+          shopDomain: 'leak.myshopify.com',
+          headers: { 'stripe-signature': 't=1,v1=abc' },
+          webhookId: 'wh_legacy',
+          payload: { id: 'pi_1' },
+        },
+      ),
+    ).toEqual({
+      eventType: 'payment_intent.succeeded',
+      payload: { id: 'pi_1' },
+    });
+  });
+
+  it('preserves objectId, eventType, and nested payload.x for raw HubSpot {"eventType":"change","objectId":42,"payload":{"x":1}} across ALL FOUR consumers', () => {
+    const flow = makeAmbiguousWebhookFlow(
+      'hubspot',
+      AMBIGUOUS_RAW_HUBSPOT,
+      { $expr: 'trigger.payload' },
+      ['contact.propertyChange'],
+    );
+
+    // 1. expression-autocomplete.ts
+    const suggestions = collectExpressionSuggestions(flow, 'inspect_step').filter(s => s.source === 'trigger');
+    expect(suggestions.find(s => s.path === 'trigger.payload.objectId')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.objectId')?.preview).toBe('42');
+    expect(suggestions.find(s => s.path === 'trigger.payload.eventType')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.eventType')?.preview).toBe('"change"');
+    expect(suggestions.find(s => s.path === 'trigger.payload.payload.x')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.payload.x')?.preview).toBe('1');
+    expect(suggestions.find(s => s.path === 'trigger.eventType')?.fromPinData).toBeUndefined();
+    expect(suggestions.some(s => s.path === 'trigger.objectId')).toBe(false);
+
+    // 2. upstream-schema.ts
+    const upstream = computeUpstreamPaths(flow, 'inspect_step', []);
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.objectId' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe(42);
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.eventType' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe('change');
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.payload.x' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe(1);
+    expect(upstream.find(p => p.path === 'trigger.eventType')?.sampleSource).toBeUndefined();
+    expect(upstream.some(p => p.path === 'trigger.objectId')).toBe(false);
+
+    // 3. wasm-preview.ts
+    const preview = buildPreviewContext(flow, 'inspect_step', []);
+    expect(preview.context.trigger).toEqual({
+      payload: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    });
+    const evalObjectId = previewExpression('trigger.payload.objectId', preview.context, []);
+    expect(evalObjectId.ok).toBe(true);
+    if (evalObjectId.ok) expect(evalObjectId.value).toBe(42);
+    const evalNestedX = previewExpression('trigger.payload.payload.x', preview.context, []);
+    expect(evalNestedX.ok).toBe(true);
+    if (evalNestedX.ok) expect(evalNestedX.value).toBe(1);
+
+    // 4. code-editor-utils.ts
+    expect(resolveCodePreviewInput(flow, 'inspect_step')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload',
+      value: { eventType: 'change', objectId: 42, payload: { x: 1 } },
+    });
+    const objIdFlow = makeAmbiguousWebhookFlow(
+      'hubspot',
+      AMBIGUOUS_RAW_HUBSPOT,
+      { $expr: 'trigger.payload.objectId' },
+      ['contact.propertyChange'],
+    );
+    expect(resolveCodePreviewInput(objIdFlow, 'inspect_step')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.objectId',
+      value: 42,
+    });
+  });
+
+  it('preserves id, verified, and nested payload.x for raw Shopify {"verified":true,"id":123,"payload":{"x":1}} across ALL FOUR consumers', () => {
+    const flow = makeAmbiguousWebhookFlow(
+      'shopify',
+      AMBIGUOUS_RAW_SHOPIFY,
+      { $expr: 'trigger.payload' },
+      ['orders/paid'],
+    );
+
+    // 1. expression-autocomplete.ts
+    const suggestions = collectExpressionSuggestions(flow, 'inspect_step').filter(s => s.source === 'trigger');
+    expect(suggestions.find(s => s.path === 'trigger.payload.id')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.id')?.preview).toBe('123');
+    expect(suggestions.find(s => s.path === 'trigger.payload.verified')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.verified')?.preview).toBe('true');
+    expect(suggestions.find(s => s.path === 'trigger.payload.payload.x')?.fromPinData).toBe(true);
+    expect(suggestions.find(s => s.path === 'trigger.payload.payload.x')?.preview).toBe('1');
+    expect(suggestions.find(s => s.path === 'trigger.verified')?.fromPinData).toBeUndefined();
+    expect(suggestions.some(s => s.path === 'trigger.id')).toBe(false);
+
+    // 2. upstream-schema.ts
+    const upstream = computeUpstreamPaths(flow, 'inspect_step', []);
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.id' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe(123);
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.verified' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe(true);
+    expect(
+      upstream.find(p => p.path === 'trigger.payload.payload.x' && p.sampleSource === 'pinned')?.sampleValue,
+    ).toBe(1);
+    expect(upstream.find(p => p.path === 'trigger.verified')?.sampleSource).toBeUndefined();
+    expect(upstream.some(p => p.path === 'trigger.id')).toBe(false);
+
+    // 3. wasm-preview.ts
+    const preview = buildPreviewContext(flow, 'inspect_step', []);
+    expect(preview.context.trigger).toEqual({
+      payload: { verified: true, id: 123, payload: { x: 1 } },
+    });
+    const evalId = previewExpression('trigger.payload.id', preview.context, []);
+    expect(evalId.ok).toBe(true);
+    if (evalId.ok) expect(evalId.value).toBe(123);
+    const evalNestedX = previewExpression('trigger.payload.payload.x', preview.context, []);
+    expect(evalNestedX.ok).toBe(true);
+    if (evalNestedX.ok) expect(evalNestedX.value).toBe(1);
+
+    // 4. code-editor-utils.ts
+    expect(resolveCodePreviewInput(flow, 'inspect_step')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload',
+      value: { verified: true, id: 123, payload: { x: 1 } },
+    });
+    const idFlow = makeAmbiguousWebhookFlow(
+      'shopify',
+      AMBIGUOUS_RAW_SHOPIFY,
+      { $expr: 'trigger.payload.id' },
+      ['orders/paid'],
+    );
+    expect(resolveCodePreviewInput(idFlow, 'inspect_step')).toEqual({
+      kind: 'bound_pinned',
+      expr: 'trigger.payload.id',
+      value: 123,
+    });
+  });
+});
