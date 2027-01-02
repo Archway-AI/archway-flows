@@ -1,6 +1,6 @@
 # Standalone Commerce Examples
 
-10 standalone self-hosted commerce workflows validated against bundled `@archwayai/flows-commerce-mcp` discovery (60 executable tools across 12 commerce providers) and controlled loopback mock suites; verify on a Shopify Partners development store before production cutover. None of these workflows require external Archway Connect or Archway Estate modules.
+10 standalone self-hosted commerce workflows validated against bundled `@archwayai/flows-commerce-mcp` discovery (88 executable tools across 25 built-in providers, including 26 Shopify Admin `2026-10` tools) and controlled loopback mock suites; verify on a Shopify Partners development store before production cutover. None of these workflows require external Archway Connect or Archway Estate modules.
 
 Every file in this directory mirrors `STANDALONE_SHOPIFY_RECIPE_CATALOG` (`@archwayai/flows-extensions`) and `TOP25_STARTER_TEMPLATES` 1:1, so Studio, the Flows API, and CLI examples stay aligned from one authoritative catalog.
 
@@ -43,7 +43,7 @@ Every file in this directory mirrors `STANDALONE_SHOPIFY_RECIPE_CATALOG` (`@arch
 ## Usage
 
 1. Start the standalone quickstart stack (`docker compose -f compose.quickstart.yml up`) or run `@archwayai/flows-commerce-mcp` locally with the provider env vars (or encrypted credentials vault) for the workflow you want to run.
-2. Validate or dry-run any workflow locally with the Flows CLI — every tool reference and `schemaHash` pin matches the bundled 60-tool `commerce-mcp` registry with zero `UNKNOWN_TOOL` findings and passes both the strict TypeScript validator and the Rust/WASM kernel validator:
+2. Validate or dry-run any workflow locally with the Flows CLI — every tool reference and `schemaHash` pin matches the bundled 88-tool `commerce-mcp` registry across 25 built-in providers with zero `UNKNOWN_TOOL` findings and passes both the strict TypeScript validator and the Rust/WASM kernel validator:
 
 ```sh
 archway-flows validate examples/standalone/shopify-webhook-48h-unfulfilled-alert.flow.json
