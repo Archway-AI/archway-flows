@@ -88,7 +88,7 @@ runs:
           CANDIDATE="$1" node --input-type=module -e '
             import { pathToFileURL } from "node:url";
             const mod = await import(pathToFileURL(process.env.CANDIDATE).href);
-            if (typeof mod.diffFlowDocuments !== "function" && typeof mod.diffFlowDefinitions !== "function") {
+            if (typeof mod.diffFlowDocuments !== "function") {
               process.exit(1);
             }
           ' >/dev/null 2>&1
@@ -107,13 +107,39 @@ runs:
           exit 0
         fi
         if node --input-type=module -e '
+          import { existsSync, readFileSync } from "node:fs";
           import { createRequire } from "node:module";
           import path from "node:path";
           import { pathToFileURL } from "node:url";
-          const req = createRequire(path.resolve(process.env.INPUT_WORKING_DIRECTORY || ".", "package.json"));
-          const resolved = req.resolve("@archwayai/flows-config");
+          const startDir = path.resolve(process.env.INPUT_WORKING_DIRECTORY || ".");
+          let resolved = null;
+          let dir = startDir;
+          while (true) {
+            const pkgDir = path.join(dir, "node_modules", "@archwayai", "flows-config");
+            const pkgJsonPath = path.join(pkgDir, "package.json");
+            if (existsSync(pkgJsonPath)) {
+              try {
+                const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+                const dotExport = pkg?.exports?.["."];
+                const entryRel =
+                  (typeof dotExport === "string" ? dotExport : dotExport?.import ?? dotExport?.default) ??
+                  (typeof pkg?.main === "string" ? pkg.main : "dist/index.js");
+                const entryAbs = path.resolve(pkgDir, entryRel);
+                if (existsSync(entryAbs)) { resolved = entryAbs; break; }
+              } catch {}
+              const fallback = path.join(pkgDir, "dist/index.js");
+              if (existsSync(fallback)) { resolved = fallback; break; }
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir) break;
+            dir = parent;
+          }
+          if (!resolved) {
+            const req = createRequire(path.join(startDir, "package.json"));
+            resolved = req.resolve("@archwayai/flows-config");
+          }
           const mod = await import(pathToFileURL(resolved).href);
-          if (typeof mod.diffFlowDocuments !== "function" && typeof mod.diffFlowDefinitions !== "function") {
+          if (typeof mod.diffFlowDocuments !== "function") {
             process.exit(1);
           }
         ' >/dev/null 2>&1; then

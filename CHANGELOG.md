@@ -12,6 +12,20 @@ All notable changes to Archway Flows are documented in this file.
 - Added Shopify 2026 Dev Dashboard OAuth client-credentials 24-hour auto-refresh (`SHOPIFY_CLIENT_ID`/`SHOPIFY_CLIENT_SECRET`), canonical 166 active ISO-4217 Table A.1 decimal currency precision, AES-256-GCM encrypted sidecar credentials vaulting (`packages/commerce-mcp/dist/seal-cli.js` / `archway-commerce-mcp-seal`), strict `live` vs `demo` discovery separation, and dynamic OpenAPI 3.x connector packs (`COMMERCE_MCP_OPENAPI_PACKS`).
 - Shipped 10 standalone OSS merchant recipes in `examples/standalone/` with 30 tools across 9 providers exercised end-to-end in strict live-mode loopback E2E suites (`ten-merchant-workflows-e2e.test.ts`), plus native signed webhook verification for Shopify (`X-Shopify-Hmac-Sha256`), Loop Returns (`X-Loop-Signature`), and Recharge V2 (`X-Recharge-Webhook-Signature` + `X-Recharge-Webhook-Timestamp` via `HMAC-SHA256(clientSecret, "<timestamp>.<rawBody>")`) alongside legacy `X-Recharge-Hmac-Sha256` (`SHA-256(clientSecret + rawBody)`) and event+payload digest fallbacks.
 
+### Connector Tool Schema Pin Migrations
+Tightening the numeric `pageCursor` JSON Schema pattern from `^[1-9][0-9]*$` to `^(?:[1-9][0-9]{0,5}|1000000)$` (aligning schema validation with the bounded `1..1_000_000` runtime pagination limit) changed the `connect-tool-digest/v1` `schemaHash` of two built-in query tools. Existing published flows pinned to the prior digests will fail closed with `SCHEMA_HASH_MISMATCH` until operators publish a new flow version with the updated pins (historical immutable `flow_version_id` snapshots remain untouched for in-flight Temporal replay compatibility):
+
+| Tool | Changed Fields | Previous `connect-tool-digest/v1` `schemaHash` | New `connect-tool-digest/v1` `schemaHash` |
+| --- | --- | --- | --- |
+| `shipstation_list_awaiting_shipments` | `inputSchema`, `outputSchema` | `sha256:25457b219d6e6036013ce281519497ac813968580bc429b83a44055a425ca0b4` (`25457b219...`) | `sha256:b84e443825cd7de3233764c9fdab47dc518737a230e2d96975f1b8ae7be0aa14` (`b84e44382...`) |
+| `github_list_pull_requests` | `inputSchema`, `outputSchema` | `sha256:8142becc2f2a5081088f2f3a808bd8b89508e640692f2af987f26b1dfc5a70d6` (`8142becc2...`) | `sha256:9e78ee36e6fe1842c0d2db33dfbb6add1522584bd629fdb5b2ea4a9ecd90bd5d` (`9e78ee36e...`) |
+
+Migration procedure (`discover -> review -> repin -> validate`):
+1. **Discover** refreshed tool descriptors and digests from your live Connect / Commerce MCP profile: `archway-flows discover-tools <profile-slug> --refresh --api <api-url>` (or run `node scripts/diff-tool-schemas.mjs --base <prev-ref>` during release review).
+2. **Review** the schema diff (`pageCursor` bounded to `1..1_000_000`) and confirm no flow passes out-of-range page cursors.
+3. **Repin** `schemaHash` on affected `query` / `connect_tool` nodes in your GitOps flow source (creating a new immutable flow version on publish; never mutate historical `flow_version_id` rows).
+4. **Validate** and test before deploying: `archway-flows validate <flow.json> && archway-flows diff <before.flow.json> <after.flow.json> && archway-flows test <flow.json> --dry-run --strict`.
+
 ### Studio Authoring & Operations
 - Added zero-install stateless `/playground` in Flows Studio (evaluated server-side at `/api/playground/evaluate` with `Cache-Control: no-store`, fail-closed secret scanning, and untrusted JS `code` execution disabled).
 - Added visual execution debugger, durable Reconciliation Queue with per-issue reconciliation identity and action-scoped approval cleanup, unified run reducer, and authenticated Postgres 18 `FORCE RLS` Server-Sent Events run streaming (`GET /v1/runs/:runId/stream`).

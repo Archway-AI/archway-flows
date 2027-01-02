@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateKernelExprUncached, parseKernelExpr, parseKernelExprUncached, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, diffFlowDocuments, isFlowsConfigEnvelope, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun } from '../dist/index.js';
+import { canonicalizeJson, canonicalDigest, scanRawSecrets, evaluateExpression, evaluateKernelExpr, evaluateKernelExprUncached, parseKernelExpr, parseKernelExprUncached, getKernelExprCacheStats, clearKernelExprCache, MAX_EXPR_CACHE_ENTRIES, diffFlowDefinitions, diffFlowDocuments, isFlowsConfigEnvelope, hasResolvedDynamicIdentity, evaluateFilter, validateFilterAst, validateFlowDefinition, validateWave4Contracts, isLlmNodeConfig, buildFlowsConfigEnvelope, validateFlowsConfig, planApply, simulateFlowDryRun, TENANT_ORG_ID_RE, SYSTEM_CALLBACK_REGISTRY_ORG_ID, isValidTenantOrgId, assertValidTenantOrgId, parseIngressConfig } from '../dist/index.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../tests/conformance/action-ledger-vectors.json', import.meta.url), 'utf8'));
 const example = JSON.parse(readFileSync(new URL('../../../examples/commerce-order-review.flow.json', import.meta.url), 'utf8'));
 test('canonical digest conformance vectors', () => { for (const v of vectors.canonicalDigests) { assert.equal(canonicalizeJson(v.input), v.expectedCanonical); assert.equal(canonicalDigest(v.domain, v.input), v.expectedSha256); } });
@@ -5684,4 +5684,91 @@ test('diffFlowDocuments compares archway.flows.config.v1 envelopes by slug, flag
     ),
     JSON.stringify(publishDiff.riskFlags),
   );
+});
+
+test('canonical parseIngressConfig and tenant org ID helpers enforce strict parity (V24-P2-04)', () => {
+  const secretA = 'a'.repeat(32);
+  const secretB = 'b'.repeat(32);
+  const ledgerKey = 'l'.repeat(32);
+
+  // Tenant org ID validation
+  assert.equal(TENANT_ORG_ID_RE.test('org_demo'), true);
+  assert.equal(isValidTenantOrgId('org_demo'), true);
+  assert.equal(isValidTenantOrgId('A_9-b'), true);
+  assert.equal(assertValidTenantOrgId('org_demo'), 'org_demo');
+  assert.equal(isValidTenantOrgId('org.demo'), false);
+  assert.equal(isValidTenantOrgId(SYSTEM_CALLBACK_REGISTRY_ORG_ID), false);
+  assert.throws(() => assertValidTenantOrgId('org.demo'), /Invalid tenant orgId/);
+  assert.throws(() => assertValidTenantOrgId(SYSTEM_CALLBACK_REGISTRY_ORG_ID), /Invalid tenant orgId/);
+
+  // Valid single-org legacy secret
+  const legacyOnly = parseIngressConfig({
+    ARCHWAY_FLOWS_ORG_ID: 'org_demo',
+    ARCHWAY_FLOWS_INGRESS_ORG_SLUG: 'demo',
+    ARCHWAY_FLOWS_WEBHOOK_SECRET: secretA,
+  });
+  assert.deepEqual(legacyOnly.ingressResolver('demo'), { orgId: 'org_demo', webhookSecret: secretA });
+  assert.equal(legacyOnly.ledgerWebhookResolver('demo'), null);
+
+  // Valid multi-org JSON targets
+  const multiOrg = parseIngressConfig({
+    ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: JSON.stringify({
+      'org-a': { orgId: 'org_a', webhookSecret: secretA, ledgerWebhookSecret: ledgerKey },
+      'org-b': { orgId: 'org_b', webhookSecret: secretB },
+    }),
+  });
+  assert.deepEqual(multiOrg.ingressResolver('org-a'), { orgId: 'org_a', webhookSecret: secretA });
+  assert.deepEqual(multiOrg.ledgerWebhookResolver('org-a'), { orgId: 'org_a', webhookSecret: ledgerKey });
+  assert.deepEqual(multiOrg.ingressResolver('org-b'), { orgId: 'org_b', webhookSecret: secretB });
+  assert.equal(multiOrg.ledgerWebhookResolver('org-b'), null);
+
+  // Astra v24 repro 1: orgId containing dot ("org.demo") MUST be rejected
+  assert.throws(
+    () =>
+      parseIngressConfig({
+        ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: JSON.stringify({
+          demo: { orgId: 'org.demo', webhookSecret: secretA },
+        }),
+      }),
+    /valid tenant orgId/,
+  );
+
+  // Astra v24 repro 2: JSON target slug "demo" colliding with legacy ARCHWAY_FLOWS_INGRESS_ORG_SLUG=demo + ARCHWAY_FLOWS_WEBHOOK_SECRET
+  assert.throws(
+    () =>
+      parseIngressConfig({
+        ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: JSON.stringify({
+          demo: { orgId: 'org_demo', webhookSecret: secretA },
+        }),
+        ARCHWAY_FLOWS_ORG_ID: 'org_demo',
+        ARCHWAY_FLOWS_INGRESS_ORG_SLUG: 'demo',
+        ARCHWAY_FLOWS_WEBHOOK_SECRET: secretB,
+      }),
+    /conflicts with the legacy ingress slug/,
+  );
+  assert.throws(
+    () =>
+      parseIngressConfig({
+        ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: JSON.stringify({
+          demo: { orgId: 'org_demo', webhookSecret: secretA },
+        }),
+        ARCHWAY_FLOWS_INGRESS_ORG_SLUG: 'demo',
+        ARCHWAY_FLOWS_WEBHOOK_SECRET: secretB,
+      }),
+    /conflicts with the legacy ingress slug/,
+  );
+
+  // Astra v24 repro 3: Duplicate JSON keys (both literal and unicode-escaped) MUST be rejected
+  const entryA = JSON.stringify({ orgId: 'org_a', webhookSecret: secretA });
+  const entryB = JSON.stringify({ orgId: 'org_b', webhookSecret: secretB });
+  for (const raw of [
+    `{"demo":${entryA},"demo":${entryB}}`,
+    String.raw`{"demo":${entryA},"dem\u006f":${entryB}}`,
+    String.raw`{"demo":{"orgId":"org_a","org\u0049d":"org_b","webhookSecret":"${secretA}"}}`,
+  ]) {
+    assert.throws(
+      () => parseIngressConfig({ ARCHWAY_FLOWS_INGRESS_TARGETS_JSON: raw }),
+      /duplicate keys/,
+    );
+  }
 });

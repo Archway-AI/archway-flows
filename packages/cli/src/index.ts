@@ -120,7 +120,7 @@ const COMMANDS: readonly CommandHelp[] = [
       ['--profile <profile>', 'Set tenant.connectProfileSlug on the migrated flow'],
       ['--timezone <tz>', 'IANA time zone for Shopify Flow schedule triggers'],
       ['--descriptors <path>', 'Custom Connect tool descriptors overriding the bundled TOP25 catalog'],
-      ['--guard-ref <ref>', 'Git ref for flow-diff-guard GitHub Action (defaults to v0.2.0)'],
+      ['--guard-ref <ref>', `Git ref for flow-diff-guard GitHub Action (defaults to ${DEFAULT_FLOW_DIFF_GUARD_REF})`],
       ['--skip-test', 'Skip automatic zero-write dry-run simulation during migration scaffolding'],
       ['--mcp-client <client>', 'Generate verified MCP config for claude (.mcp.json), cursor (.cursor/mcp.json), or codex (~/.codex/config.toml)'],
       ['--mode <standalone|estate>', 'MCP deployment mode for --mcp-client (defaults to standalone)'],

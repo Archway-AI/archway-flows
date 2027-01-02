@@ -11,7 +11,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -157,6 +157,7 @@ function buildGuardEnv({
   diffMode,
   failOnRisk = 'true',
   commentPr = 'false',
+  configPackage = CONFIG_DIST_PATH,
   extraEnv = {},
   summaryFile,
   outputFile,
@@ -169,11 +170,12 @@ function buildGuardEnv({
     INPUT_INCLUDE_LAYOUT: 'false',
     INPUT_COMMENT_PR: commentPr,
     INPUT_WORKING_DIRECTORY: cwd,
-    INPUT_CONFIG_PACKAGE: CONFIG_DIST_PATH,
     GITHUB_STEP_SUMMARY: summaryFile,
     GITHUB_OUTPUT: outputFile,
     ...extraEnv,
   };
+  if (configPackage !== null && configPackage !== undefined) env.INPUT_CONFIG_PACKAGE = configPackage;
+  else delete env.INPUT_CONFIG_PACKAGE;
   if (paths !== undefined) env.INPUT_PATHS = paths;
   else delete env.INPUT_PATHS;
   if (diffMode !== undefined) env.INPUT_DIFF_MODE = diffMode;
@@ -182,7 +184,7 @@ function buildGuardEnv({
 }
 
 function runGuard(opts) {
-  return spawnSync(process.execPath, [RUNNER_PATH], {
+  return spawnSync(process.execPath, [opts.runnerPath ?? RUNNER_PATH], {
     cwd: opts.cwd,
     encoding: 'utf8',
     env: buildGuardEnv(opts),
@@ -630,8 +632,148 @@ try {
     await new Promise(resolvePromise => server.close(resolvePromise));
   }
 
+  // Case 10 (V24-P1-03): Legacy diffFlowDefinitions-only @archwayai/flows-config in a consumer repo MUST NEVER be used!
+  // Place a fake legacy packages/config/dist/index.js exporting ONLY dummy diffFlowDefinitions returning zero risks
+  // alongside the risky archway.flows.config.json PR diff.
+  const legacyDistDir = path.join(configRepoDir, 'packages/config/dist');
+  mkdirSync(legacyDistDir, { recursive: true });
+  const legacyIndexPath = path.join(legacyDistDir, 'index.js');
+  writeFileSync(
+    legacyIndexPath,
+    [
+      'export function diffFlowDefinitions() {',
+      '  return {',
+      '    risks: [],',
+      '    riskFlags: [],',
+      '    summary: { addedNodes: 0, removedNodes: 0, modifiedNodes: 0, addedEdges: 0, removedEdges: 0, riskCount: 0, hasChanges: false, hasRiskFlags: false },',
+      '  };',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // 10a: Auto-discovery with Action's own run.mjs (no INPUT_CONFIG_PACKAGE) ignores consumer's legacy dist and exits 2
+  const legacySkipOut = path.join(tempRoot, 'legacy-skip-out.txt');
+  const legacySkipSum = path.join(tempRoot, 'legacy-skip-sum.md');
+  const legacySkipRes = runGuard({
+    cwd: configRepoDir,
+    baseRef: cfgCosmeticSha,
+    headRef: cfgRiskySha,
+    configPackage: null,
+    summaryFile: legacySkipSum,
+    outputFile: legacySkipOut,
+  });
+  assert.equal(
+    legacySkipRes.status,
+    2,
+    `Expected exit 2 (skipping consumer legacy module and loading envelope-capable diffFlowDocuments), got ${legacySkipRes.status}: ${legacySkipRes.stderr}`,
+  );
+  assert.match(readFileSync(legacySkipSum, 'utf8'), /external_write_activated/);
+
+  // 10b: Isolated copy of run.mjs (NO repoFromAction dist) skips consumer's legacy packages/config/dist/index.js
+  // and fails closed (exit 1) when no envelope-capable diffFlowDocuments module exists anywhere
+  const isolatedActionDir = path.join(tempRoot, 'isolated-action/.github/actions/flow-diff-guard');
+  mkdirSync(isolatedActionDir, { recursive: true });
+  const isolatedRunnerPath = path.join(isolatedActionDir, 'run.mjs');
+  copyFileSync(RUNNER_PATH, isolatedRunnerPath);
+
+  const legacyFailClosedOut = path.join(tempRoot, 'legacy-fail-closed-out.txt');
+  const legacyFailClosedSum = path.join(tempRoot, 'legacy-fail-closed-sum.md');
+  const legacyFailClosedRes = runGuard({
+    runnerPath: isolatedRunnerPath,
+    cwd: configRepoDir,
+    baseRef: cfgCosmeticSha,
+    headRef: cfgRiskySha,
+    configPackage: null,
+    summaryFile: legacyFailClosedSum,
+    outputFile: legacyFailClosedOut,
+  });
+  assert.equal(
+    legacyFailClosedRes.status,
+    1,
+    `Expected exit 1 (fail closed) when only legacy diffFlowDefinitions-only module exists, got ${legacyFailClosedRes.status}: ${legacyFailClosedRes.stderr}`,
+  );
+  assert.match(legacyFailClosedRes.stderr, /diffFlowDocuments/);
+
+  // 10c: Isolated copy of run.mjs with BOTH consumer legacy packages/config/dist/index.js AND an envelope-capable
+  // @archwayai/flows-config in node_modules MUST skip the legacy dist and load diffFlowDocuments to exit 2
+  writeFileSync(path.join(configRepoDir, 'package.json'), JSON.stringify({ name: 'consumer-test', type: 'module' }), 'utf8');
+  const consumerScopeDir = path.join(configRepoDir, 'node_modules/@archwayai');
+  mkdirSync(consumerScopeDir, { recursive: true });
+  symlinkSync(
+    path.join(REPO_ROOT, 'packages/config'),
+    path.join(consumerScopeDir, 'flows-config'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const legacyFallbackSkipOut = path.join(tempRoot, 'legacy-fallback-skip-out.txt');
+  const legacyFallbackSkipSum = path.join(tempRoot, 'legacy-fallback-skip-sum.md');
+  const legacyFallbackSkipRes = runGuard({
+    runnerPath: isolatedRunnerPath,
+    cwd: configRepoDir,
+    baseRef: cfgCosmeticSha,
+    headRef: cfgRiskySha,
+    configPackage: null,
+    summaryFile: legacyFallbackSkipSum,
+    outputFile: legacyFallbackSkipOut,
+  });
+  assert.equal(
+    legacyFallbackSkipRes.status,
+    2,
+    `Expected isolated run.mjs to skip legacy packages/config/dist/index.js and load node_modules/@archwayai/flows-config to exit 2, got ${legacyFallbackSkipRes.status}: ${legacyFallbackSkipRes.stderr}`,
+  );
+  assert.match(readFileSync(legacyFallbackSkipSum, 'utf8'), /external_write_activated/);
+
+  // 10d: Explicit INPUT_CONFIG_PACKAGE pointing to legacy module MUST fail closed (exit 1)
+  const explicitLegacyOut = path.join(tempRoot, 'explicit-legacy-out.txt');
+  const explicitLegacySum = path.join(tempRoot, 'explicit-legacy-sum.md');
+  const explicitLegacyRes = runGuard({
+    cwd: configRepoDir,
+    baseRef: cfgCosmeticSha,
+    headRef: cfgRiskySha,
+    configPackage: legacyIndexPath,
+    summaryFile: explicitLegacySum,
+    outputFile: explicitLegacyOut,
+  });
+  assert.equal(
+    explicitLegacyRes.status,
+    1,
+    `Expected explicit legacy config-package to fail closed with exit 1, got ${explicitLegacyRes.status}: ${explicitLegacyRes.stderr}`,
+  );
+  assert.match(explicitLegacyRes.stderr, /diffFlowDocuments/);
+
+  // 10e: action.yml detect step MUST require diffFlowDocuments and emit needs-bootstrap=true when consumer only has legacy dist
+  const actionYml = readFileSync(path.join(REPO_ROOT, '.github/actions/flow-diff-guard/action.yml'), 'utf8');
+  const detectMatch = actionYml.match(
+    /id: detect[\s\S]*?run: \|\n([\s\S]*?)\n\n\s+- name: Set up pnpm/,
+  );
+  assert.ok(detectMatch, 'Expected detect step bash script in action.yml');
+  const detectScript = detectMatch[1].replace(/^ {8}/gm, '');
+  rmSync(path.join(configRepoDir, 'node_modules'), { recursive: true, force: true });
+  const detectOutputFile = path.join(tempRoot, 'detect-github-output.txt');
+  writeFileSync(detectOutputFile, '', 'utf8');
+  const detectRes = spawnSync('bash', ['-c', detectScript], {
+    cwd: configRepoDir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      ACTION_ROOT: isolatedActionDir,
+      INPUT_WORKING_DIRECTORY: configRepoDir,
+      INPUT_CONFIG_PACKAGE: '',
+      GITHUB_OUTPUT: detectOutputFile,
+      GITHUB_WORKSPACE: configRepoDir,
+    },
+  });
+  assert.equal(detectRes.status, 0, `action.yml detect step failed: ${detectRes.stderr}`);
+  const detectOutputs = parseGitHubOutput(readFileSync(detectOutputFile, 'utf8'));
+  assert.equal(
+    detectOutputs['needs-bootstrap'],
+    'true',
+    `Expected action.yml detect probe to reject legacy diffFlowDefinitions-only module and request bootstrap, got ${JSON.stringify(detectOutputs)}`,
+  );
+
   console.log(
-    `flow-diff-guard E2E test OK: safe diff exit=0 (risk-count=0), risky modify exit=2 (risk-count=${riskyOutputs['risk-count']}), warn-only exit=0, add+delete exit=2, config-envelope PR exit=2 (risk-count=${cfgRiskyOutputs['risk-count']}), diverged merge-base exit=0 (0 false positives), paginated sticky PATCH #105 OK, comment API failure preserved exit=2.`,
+    `flow-diff-guard E2E test OK: safe diff exit=0 (risk-count=0), risky modify exit=2 (risk-count=${riskyOutputs['risk-count']}), warn-only exit=0, add+delete exit=2, config-envelope PR exit=2 (risk-count=${cfgRiskyOutputs['risk-count']}), diverged merge-base exit=0 (0 false positives), paginated sticky PATCH #105 OK, comment API failure preserved exit=2, legacy diffFlowDefinitions-only rejection & bootstrap trigger OK.`,
   );
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });

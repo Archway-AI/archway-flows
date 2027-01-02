@@ -2,11 +2,11 @@
 /**
  * Archway Flows PR Diff Guard runtime.
  *
- * Compares changed *.flow.json files between two Git commits using
- * @archwayai/flows-config's semantic diffFlowDefinitions engine, renders a
- * Markdown governance report for $GITHUB_STEP_SUMMARY and PR comments, writes
- * structured outputs to $GITHUB_OUTPUT, and exits with status 2 when
- * fail-on-risk is enabled and one or more risk flags are detected.
+ * Compares changed *.flow.json and archway.flows.config.json files between two
+ * Git commits using @archwayai/flows-config's envelope-capable diffFlowDocuments
+ * engine, renders a Markdown governance report for $GITHUB_STEP_SUMMARY and PR
+ * comments, writes structured outputs to $GITHUB_OUTPUT, and exits with status 2
+ * when fail-on-risk is enabled and one or more risk flags are detected.
  *
  * Zero external runtime dependencies beyond Node.js built-ins and
  * @archwayai/flows-config. All Git commands run via execFileSync with argv
@@ -14,7 +14,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -265,50 +265,92 @@ function readGitBlob(commitSha, filePath, cwd) {
   return runGit(['show', `${commitSha}:${filePath}`], cwd);
 }
 
+function resolveNodeModulesConfigEntry(cwd) {
+  let dir = path.resolve(cwd);
+  while (true) {
+    const pkgDir = path.join(dir, 'node_modules', '@archwayai', 'flows-config');
+    const pkgJsonPath = path.join(pkgDir, 'package.json');
+    if (existsSync(pkgJsonPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+        const dotExport = pkg?.exports?.['.'];
+        const entryRel =
+          (typeof dotExport === 'string' ? dotExport : dotExport?.import ?? dotExport?.default) ??
+          (typeof pkg?.main === 'string' ? pkg.main : 'dist/index.js');
+        const entryAbs = path.resolve(pkgDir, entryRel);
+        if (existsSync(entryAbs)) return entryAbs;
+      } catch {
+        // Fall through to default dist entry check.
+      }
+      const fallbackEntry = path.join(pkgDir, 'dist/index.js');
+      if (existsSync(fallbackEntry)) return fallbackEntry;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 async function loadConfigModule(cwd, explicitPackage) {
   const candidates = [];
-  if (explicitPackage && explicitPackage.trim()) {
+  const hasExplicit = Boolean(explicitPackage && explicitPackage.trim());
+  if (hasExplicit) {
     const trimmed = explicitPackage.trim();
     if (trimmed.startsWith('.') || path.isAbsolute(trimmed)) {
       candidates.push(pathToFileURL(path.resolve(cwd, trimmed)).href);
     } else {
       candidates.push(trimmed);
     }
-  }
+  } else {
+    const repoFromAction = path.resolve(__dirname, '../../..', 'packages/config/dist/index.js');
+    if (existsSync(repoFromAction)) {
+      candidates.push(pathToFileURL(repoFromAction).href);
+    }
 
-  const repoFromAction = path.resolve(__dirname, '../../..', 'packages/config/dist/index.js');
-  if (existsSync(repoFromAction)) {
-    candidates.push(pathToFileURL(repoFromAction).href);
-  }
+    const repoFromCwd = path.resolve(cwd, 'packages/config/dist/index.js');
+    if (existsSync(repoFromCwd) && repoFromCwd !== repoFromAction) {
+      candidates.push(pathToFileURL(repoFromCwd).href);
+    }
 
-  const repoFromCwd = path.resolve(cwd, 'packages/config/dist/index.js');
-  if (existsSync(repoFromCwd) && repoFromCwd !== repoFromAction) {
-    candidates.push(pathToFileURL(repoFromCwd).href);
-  }
+    const nmEntry = resolveNodeModulesConfigEntry(cwd);
+    if (nmEntry) {
+      const nmUrl = pathToFileURL(nmEntry).href;
+      if (!candidates.includes(nmUrl)) {
+        candidates.push(nmUrl);
+      }
+    }
 
-  try {
-    const req = createRequire(path.join(cwd, 'package.json'));
-    const resolved = req.resolve('@archwayai/flows-config');
-    candidates.push(pathToFileURL(resolved).href);
-  } catch {
-    // Fall through to ambient ESM import.
-  }
+    try {
+      const req = createRequire(path.join(cwd, 'package.json'));
+      const resolved = req.resolve('@archwayai/flows-config');
+      const resolvedUrl = pathToFileURL(resolved).href;
+      if (!candidates.includes(resolvedUrl)) {
+        candidates.push(resolvedUrl);
+      }
+    } catch {
+      // Fall through to ambient ESM import.
+    }
 
-  candidates.push('@archwayai/flows-config');
+    candidates.push('@archwayai/flows-config');
+  }
 
   let lastError;
   for (const specifier of candidates) {
     try {
       const mod = await import(specifier);
-      if (typeof mod.diffFlowDocuments === 'function' || typeof mod.diffFlowDefinitions === 'function') {
+      if (typeof mod.diffFlowDocuments === 'function') {
         return mod;
       }
+      lastError = new Error(
+        `Candidate "${specifier}" does not export diffFlowDocuments (legacy diffFlowDefinitions-only modules are unsupported)`,
+      );
     } catch (err) {
       lastError = err;
     }
   }
   throw new Error(
-    `Unable to load @archwayai/flows-config (diffFlowDocuments / diffFlowDefinitions). Build packages/config or install @archwayai/flows-config. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    `Unable to load envelope-capable @archwayai/flows-config exporting diffFlowDocuments. Build packages/config or install a current @archwayai/flows-config. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
   );
 }
 
@@ -564,7 +606,10 @@ function parseCliArgs(argv, env) {
 
 export async function runFlowDiffGuard(options, env = process.env) {
   const configMod = await loadConfigModule(options.cwd, options.configPackage);
-  const diffFlowDocuments = configMod.diffFlowDocuments ?? configMod.diffFlowDefinitions;
+  const diffFlowDocuments = configMod.diffFlowDocuments;
+  if (typeof diffFlowDocuments !== 'function') {
+    throw new Error('Loaded @archwayai/flows-config module does not export diffFlowDocuments');
+  }
   const requestedBaseSha = resolveCommitSha(options.baseRef, 'base-ref', options.cwd);
   const headSha = resolveCommitSha(options.headRef, 'head-ref', options.cwd);
   const diffMode = parseDiffMode(options.diffMode ?? 'merge-base');
@@ -690,8 +735,18 @@ export async function runFlowDiffGuard(options, env = process.env) {
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isMain) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const argvPath = path.resolve(process.argv[1]);
+  if (argvPath === __filename) return true;
+  try {
+    return realpathSync(argvPath) === realpathSync(__filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   try {
     const options = parseCliArgs(process.argv.slice(2), process.env);
     const report = await runFlowDiffGuard(options, process.env);

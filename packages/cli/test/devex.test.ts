@@ -82,7 +82,12 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.equal(typeof fixtureDoc.payload, 'object');
 
   const guardYaml = await readFile(guardPath, 'utf8');
-  assert.match(guardYaml, /uses: Archway-AI\/archway-flows\/\.github\/actions\/flow-diff-guard@v0\.2\.0/);
+  assert.match(guardYaml, /uses: actions\/checkout@v4/);
+  assert.match(guardYaml, /fetch-depth: 0/);
+  assert.match(guardYaml, /# Tip: pin to a release tag \(e\.g\. @v0\.2\.0\) or full 40-char commit SHA once cut via --guard-ref <ref>/);
+  assert.match(guardYaml, /uses: Archway-AI\/archway-flows\/\.github\/actions\/flow-diff-guard@main/);
+  assert.match(guardYaml, /-\s+'\*\*\/\*\.flow\.json'/);
+  assert.match(guardYaml, /-\s+'\*\*\/archway\.flows\.config\.json'/);
   assert.match(guardYaml, /paths: '\*\*\/\*\.flow\.json,\*\*\/archway\.flows\.config\.json'/);
   assert.equal(guardYaml.includes('flows-glob:'), false);
   assert.match(guardYaml, /fail-on-risk: 'true'/);
@@ -133,11 +138,12 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.match(JSON.parse(blockedOverwrite.err()).error, /Refusing to overwrite existing file/);
   assert.equal(await readFile(flowPath, 'utf8'), '{"sentinel":true}\n');
 
-  // Allows overwrite with --force, supports --guard-ref, --skip-test, and --json
+  // Allows overwrite with --force, supports --guard-ref (commit SHA or tag), --skip-test, and --json
+  const pinnedSha = '0123456789abcdef0123456789abcdef01234567';
   const forcedJson = capture({ cwd: workDir });
   assert.equal(
     await runCli(
-      ['init', '--from-shopify', sourcePath, '--dir', projectDir, '--guard-ref', 'main', '--force', '--skip-test', '--json'],
+      ['init', '--from-shopify', sourcePath, '--dir', projectDir, '--guard-ref', pinnedSha, '--force', '--skip-test', '--json'],
       forcedJson.io,
     ),
     0,
@@ -155,8 +161,20 @@ test('init --from-shopify scaffolds a complete validated project, runs zero-writ
   assert.equal(jsonSummary.dryRun.ran, false);
   assert.equal(jsonSummary.dryRun.skippedReason, 'skip_test_flag');
   assert.equal(jsonSummary.files.config, undefined);
-  const mainGuardYaml = await readFile(guardPath, 'utf8');
-  assert.match(mainGuardYaml, /flow-diff-guard@main/);
+  const shaGuardYaml = await readFile(guardPath, 'utf8');
+  assert.match(shaGuardYaml, new RegExp(`flow-diff-guard@${pinnedSha}`));
+
+  // Explicit tag override via --guard-ref
+  const tagOverride = capture({ cwd: workDir });
+  assert.equal(
+    await runCli(
+      ['init', '--from-shopify', sourcePath, '--dir', projectDir, '--guard-ref', 'v0.2.0', '--force', '--skip-test', '--json'],
+      tagOverride.io,
+    ),
+    0,
+    tagOverride.err(),
+  );
+  assert.match(await readFile(guardPath, 'utf8'), /flow-diff-guard@v0\.2\.0/);
 
   // Rejects unsafe --guard-ref
   const badRef = capture({ cwd: workDir });
@@ -672,7 +690,7 @@ test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port
   assert.deepEqual(probedPorts, [4101, 4102, 4105, 7233, 5439]);
   assert.equal(defaultReport.envFile.ingressConfigured, null);
 
-  // 2. .env port overrides respected (FLOWS_PG_PORT, FLOWS_TEMPORAL_PORT, etc.); process.env still wins; missing ingress flagged
+  // 2. .env port overrides respected (FLOWS_PG_PORT, legacy FLOWS_TEMPORAL_PORT fallback, canonical TEMPORAL_PORT precedence); missing ingress flagged
   const envPath = join(workDir, '.env');
   await writeFile(
     envPath,
@@ -706,13 +724,48 @@ test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port
       ['api', 4201],
       ['studio', 4902], // explicit env wins over .env
       ['commerce-mcp', 4205],
-      ['temporal', 7333],
+      ['temporal', 7333], // legacy FLOWS_TEMPORAL_PORT fallback works when TEMPORAL_PORT is unset
       ['postgres', 5544], // FLOWS_PG_PORT from .env
     ],
   );
   assert.deepEqual(dotenvReport.envFile.missingRequiredKeys, []);
   assert.equal(dotenvReport.envFile.ingressConfigured, false);
   assert.ok(dotenvReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 2b. Canonical TEMPORAL_PORT wins over legacy FLOWS_TEMPORAL_PORT in both .env and process env (V24-P2-05)
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      'TEMPORAL_PORT=7444',
+      'FLOWS_TEMPORAL_PORT=7333',
+    ].join('\n') + '\n',
+  );
+  const temporalDotenvRes = capture({
+    cwd: workDir,
+    env: { PATH: '', FLOWS_TEMPORAL_PORT: '7999' },
+    doctorProbes: {
+      checkPort: async () => ({ status: 'available' }),
+    },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--json'], temporalDotenvRes.io), 0);
+  const temporalDotenvReport = JSON.parse(temporalDotenvRes.out()) as {
+    ports: Array<{ service: string; port: number }>;
+  };
+  assert.equal(temporalDotenvReport.ports.find(p => p.service === 'temporal')?.port, 7444);
+
+  const temporalEnvRes = capture({
+    cwd: workDir,
+    env: { PATH: '', TEMPORAL_PORT: '7555', FLOWS_TEMPORAL_PORT: '7333' },
+    doctorProbes: {
+      checkPort: async () => ({ status: 'available' }),
+    },
+  });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--json'], temporalEnvRes.io), 0);
+  const temporalEnvReport = JSON.parse(temporalEnvRes.out()) as {
+    ports: Array<{ service: string; port: number }>;
+  };
+  assert.equal(temporalEnvReport.ports.find(p => p.service === 'temporal')?.port, 7555);
 
   // 3. Valid ARCHWAY_FLOWS_WEBHOOK_SECRET clears ingress remediation without leaking the secret
   const secretValue = 'super_secret_ingress_webhook_key_0123456789abcdef';
@@ -757,4 +810,63 @@ test('doctor aligns stack port defaults (FLOWS_PG_PORT=5439), respects .env port
   assert.equal(badTargetsReport.envFile.ingressConfigured, false);
   assert.match(badTargetsReport.envFile.ingressError ?? '', /valid JSON/i);
   assert.ok(badTargetsReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 6. V24-P2-04 parity: dotted orgId ("org.demo") MUST be rejected by doctor just like apps/api
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"demo":{"orgId":"org.demo","webhookSecret":"${targetsSecret}"}}'`,
+    ].join('\n') + '\n',
+  );
+  const dottedOrgRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], dottedOrgRes.io), 0);
+  const dottedOrgReport = JSON.parse(dottedOrgRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(dottedOrgReport.envFile.ingressConfigured, false);
+  assert.match(dottedOrgReport.envFile.ingressError ?? '', /valid tenant orgId/i);
+  assert.ok(dottedOrgReport.remediations.some(r => r.id === 'env_missing_ingress'));
+
+  // 7. V24-P2-04 parity: JSON target slug "demo" colliding with legacy ARCHWAY_FLOWS_INGRESS_ORG_SLUG=demo + ARCHWAY_FLOWS_WEBHOOK_SECRET
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      'ARCHWAY_FLOWS_ORG_ID=org_demo',
+      'ARCHWAY_FLOWS_INGRESS_ORG_SLUG=demo',
+      `ARCHWAY_FLOWS_WEBHOOK_SECRET=${secretValue}`,
+      `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"demo":{"orgId":"org_demo","webhookSecret":"${targetsSecret}"}}'`,
+    ].join('\n') + '\n',
+  );
+  const slugCollisionRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], slugCollisionRes.io), 0);
+  const slugCollisionReport = JSON.parse(slugCollisionRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(slugCollisionReport.envFile.ingressConfigured, false);
+  assert.match(slugCollisionReport.envFile.ingressError ?? '', /conflicts with the legacy ingress slug/i);
+  assert.ok(slugCollisionReport.remediations.some(r => r.id === 'env_missing_ingress'));
+  assert.equal(slugCollisionRes.out().includes(targetsSecret), false);
+  assert.equal(slugCollisionRes.out().includes(secretValue), false);
+
+  // 8. V24-P2-04 parity: Duplicate JSON keys in ARCHWAY_FLOWS_INGRESS_TARGETS_JSON MUST be rejected by doctor
+  await writeFile(
+    envPath,
+    [
+      ...baseKeys,
+      `ARCHWAY_FLOWS_INGRESS_TARGETS_JSON='{"demo":{"orgId":"org_a","webhookSecret":"${targetsSecret}"},"demo":{"orgId":"org_b","webhookSecret":"${secretValue}"}}'`,
+    ].join('\n') + '\n',
+  );
+  const dupKeyRes = capture({ cwd: workDir, env: { PATH: '' } });
+  assert.equal(await runCli(['doctor', '--dir', workDir, '--skip-ports', '--json'], dupKeyRes.io), 0);
+  const dupKeyReport = JSON.parse(dupKeyRes.out()) as {
+    envFile: { ingressConfigured: boolean | null; ingressError?: string };
+    remediations: Array<{ id: string }>;
+  };
+  assert.equal(dupKeyReport.envFile.ingressConfigured, false);
+  assert.match(dupKeyReport.envFile.ingressError ?? '', /duplicate keys/i);
+  assert.ok(dupKeyReport.remediations.some(r => r.id === 'env_missing_ingress'));
 });
