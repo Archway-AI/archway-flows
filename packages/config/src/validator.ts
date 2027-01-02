@@ -307,6 +307,16 @@ const AGENT_MIN_STEPS = 1;
 const AGENT_MAX_STEPS = 25;
 const AGENT_MIN_TIMEOUT_MS = 100;
 const AGENT_MAX_TIMEOUT_MS = 300_000;
+const AGENT_MIN_TOTAL_TOKENS = 1;
+const AGENT_MAX_TOTAL_TOKENS = 250_000;
+const AGENT_MIN_OUTPUT_TOKENS = 1;
+const AGENT_MAX_OUTPUT_TOKENS = 250_000;
+const AGENT_MIN_TOOL_OUTPUT_BYTES = 1;
+const AGENT_MAX_TOOL_OUTPUT_BYTES = 524_288;
+const AGENT_MIN_TOOL_CALLS_PER_TURN = 1;
+const AGENT_MAX_TOOL_CALLS_PER_TURN = 16;
+const AGENT_MIN_TEMPERATURE = 0;
+const AGENT_MAX_TEMPERATURE = 2;
 const AGENT_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 type StaticApprovalExprResult =
@@ -369,6 +379,10 @@ function validApprovalExpiry(value: unknown): boolean {
 
 function validSafeNonNegInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0) && value >= 0;
+}
+
+function validSafeIntInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0) && value >= min && value <= max;
 }
 
 function validApprovalInputObject(value: unknown): value is Record<string, unknown> {
@@ -2796,6 +2810,38 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             boundsOk = false;
             add('R08_AGENT_BOUNDS', `${path}.allowGovernedWrites`, 'Agent allowGovernedWrites must be a boolean.');
           }
+          if (Object.hasOwn(n, 'maxTotalTokens') && n.maxTotalTokens !== undefined && !validSafeIntInRange(n.maxTotalTokens, AGENT_MIN_TOTAL_TOKENS, AGENT_MAX_TOTAL_TOKENS)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.maxTotalTokens`, 'Agent maxTotalTokens must be an integer from 1 to 250000.');
+          }
+          if (Object.hasOwn(n, 'maxOutputTokens') && n.maxOutputTokens !== undefined && !validSafeIntInRange(n.maxOutputTokens, AGENT_MIN_OUTPUT_TOKENS, AGENT_MAX_OUTPUT_TOKENS)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.maxOutputTokens`, 'Agent maxOutputTokens must be an integer from 1 to 250000.');
+          }
+          if (Object.hasOwn(n, 'maxToolOutputBytes') && n.maxToolOutputBytes !== undefined && !validSafeIntInRange(n.maxToolOutputBytes, AGENT_MIN_TOOL_OUTPUT_BYTES, AGENT_MAX_TOOL_OUTPUT_BYTES)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.maxToolOutputBytes`, 'Agent maxToolOutputBytes must be an integer from 1 to 524288.');
+          }
+          if (Object.hasOwn(n, 'maxToolCallsPerTurn') && n.maxToolCallsPerTurn !== undefined && !validSafeIntInRange(n.maxToolCallsPerTurn, AGENT_MIN_TOOL_CALLS_PER_TURN, AGENT_MAX_TOOL_CALLS_PER_TURN)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.maxToolCallsPerTurn`, 'Agent maxToolCallsPerTurn must be an integer from 1 to 16.');
+          }
+          if (Object.hasOwn(n, 'temperature') && n.temperature !== undefined && (typeof n.temperature !== 'number' || !Number.isFinite(n.temperature) || n.temperature < AGENT_MIN_TEMPERATURE || n.temperature > AGENT_MAX_TEMPERATURE)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.temperature`, 'Agent temperature must be a finite number from 0 to 2.');
+          }
+          if (Object.hasOwn(n, 'model') && n.model !== undefined && (typeof n.model !== 'string' || n.model.trim().length === 0)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.model`, 'Agent model must be a non-empty string.');
+          }
+          if (Object.hasOwn(n, 'preloadToolSchemas') && n.preloadToolSchemas !== undefined && typeof n.preloadToolSchemas !== 'boolean') {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.preloadToolSchemas`, 'Agent preloadToolSchemas must be a boolean.');
+          }
+          if (Object.hasOwn(n, 'toolResultSecretPolicy') && n.toolResultSecretPolicy !== undefined && n.toolResultSecretPolicy !== 'redact' && n.toolResultSecretPolicy !== 'fail_closed') {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.toolResultSecretPolicy`, 'Agent toolResultSecretPolicy must be "redact" or "fail_closed".');
+          }
           if (Object.hasOwn(n, 'schemaHashes') && n.schemaHashes !== undefined) {
             const hashesValid =
               isPlainRecord(n.schemaHashes) &&
@@ -2869,6 +2915,34 @@ export class PureTsFlowValidator implements FlowValidatorPort {
                         add('R08_AGENT_BOUNDS', `${path}.warrantRef`, `Approval governedSchemaHash must match agent schemaHashes["${staticTool}"].`);
                       }
                     }
+                  }
+                }
+              } else {
+                const allowed = Array.isArray(n.allowedTools) ? n.allowedTools : [];
+                const hashes = isPlainRecord(n.schemaHashes) ? n.schemaHashes : null;
+                const missingPin =
+                  allowed.length === 0 ||
+                  hashes === null ||
+                  allowed.some(
+                    tool =>
+                      typeof tool !== 'string' ||
+                      typeof hashes[tool] !== 'string' ||
+                      !AGENT_LOOP_SCHEMA_HASH.test(hashes[tool] as string),
+                  );
+                if (missingPin) {
+                  add(
+                    'R08_AGENT_BOUNDS',
+                    `${path}.schemaHashes`,
+                    'Governed agent with dynamic approval governedTool requires a valid sha256 pin in schemaHashes for every tool in allowedTools.',
+                  );
+                }
+                const hashRes = resolveApprovalBindingField(approval, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'schema_hash_or_expr');
+                if (hashRes.state === 'invalid') {
+                  add('R08_AGENT_BOUNDS', `${path}.warrantRef`, 'Approval gating a governed agent has an invalid, null, or conflicting governedSchemaHash binding.');
+                } else if (hashRes.state === 'present' && !missingPin && hashes !== null) {
+                  const staticHash = staticApprovalString(hashRes.value);
+                  if (staticHash !== undefined && !allowed.some(tool => typeof tool === 'string' && hashes[tool] === staticHash)) {
+                    add('R08_AGENT_BOUNDS', `${path}.warrantRef`, "Approval governedSchemaHash must match a pinned digest in the governed agent's schemaHashes.");
                   }
                 }
               }

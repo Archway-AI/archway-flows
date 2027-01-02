@@ -3942,3 +3942,55 @@ test('query key checks strip secret-shaped values including UUIDs, keep non-secr
   assert.equal(new URL(String(dupStep.url)).searchParams.getAll('key').length, 0);
   assert.equal(dup.report.strippedCredentials, 1);
 });
+
+test('V28-P2-02: manual agent schema patterns support pinned Unicode 16 \\p{...} and \\P{...} escapes while rejecting Unicode 17, malformed properties, and ReDoS', async () => {
+  const importWithSchema = (propSchema) =>
+    importN8nWorkflow(
+      agentWorkflow(
+        { text: 'Triage' },
+        [shopifyOrderTool({ returnAll: true }), manualParser({ type: 'object', properties: { word: propSchema }, required: ['word'] })],
+        { 'Shopify Tool': ai('ai_tool', 'Agent'), Parser: ai('ai_outputParser', 'Agent') },
+      ),
+    );
+
+  // Accepted Unicode 16.0 patterns and Kirat Rai (U+16D40, Unicode 16.0.0)
+  for (const [label, propSchema] of [
+    ['General_Category L + U+16D40', { type: 'string', pattern: '^\\p{L}+$', const: '\u{16D40}' }],
+    ['Script=Kirat_Rai + U+16D40', { type: 'string', pattern: '^\\p{Script=Kirat_Rai}+$', const: '\u{16D40}' }],
+    ['class with \\p{L} + U+16D40', { type: 'string', pattern: '^[\\p{L}\\d_-]+$', const: '\u{16D40}-1' }],
+    ['negated \\P{ASCII} + U+16D40', { type: 'string', pattern: '^\\P{ASCII}+$', const: '\u{16D40}' }],
+  ]) {
+    const res = importWithSchema(propSchema);
+    assert.equal(res.ok, true, `${label}: ${JSON.stringify(res.report.validation.findings)}`);
+    assert.equal(res.definition.nodes.find(n => n.id === 'agent')?.type, 'agent', label);
+    await assertParity(res);
+  }
+
+  // Unicode 17.0 codepoint U+16EA0 (Beria Erfe) rejected cleanly against pinned Unicode 16.0 \p{L}
+  const uni17 = importWithSchema({ type: 'string', pattern: '^\\p{L}+$', const: '\u{16EA0}' });
+  assert.equal(uni17.ok, false);
+  assert.ok(
+    uni17.report.validation.findings.some(f => f.rule === 'N8N_AGENT_OUTPUT_SCHEMA_UNSUPPORTED' && f.severity === 'error'),
+    JSON.stringify(uni17.report.validation.findings),
+  );
+
+  // Malformed Unicode property and ReDoS / unsafe structures rejected cleanly without throwing
+  for (const [label, pattern] of [
+    ['malformed Script=La_Tin', '^\\p{Script=La_Tin}+$'],
+    ['empty property braces', '^\\p{}+$'],
+    ['unclosed property brace', '^\\p{L+$'],
+    ['nested quantifier ReDoS', '^(\\p{L}+)+$'],
+    ['multiple unbounded quantifiers', '^\\p{L}+\\p{L}+$'],
+    ['invalid class range with \\p', '^[\\p{L}-a]+$'],
+  ]) {
+    const started = performance.now();
+    const res = importWithSchema({ type: 'string', pattern, enum: ['a'.repeat(2048)] });
+    assert.ok(performance.now() - started < 250, label);
+    assert.equal(res.ok, false, label);
+    assert.ok(
+      res.report.validation.findings.some(f => f.rule === 'N8N_AGENT_SCHEMA_PATTERN_UNSAFE' && f.severity === 'error'),
+      `${label}: ${JSON.stringify(res.report.validation.findings)}`,
+    );
+    assert.equal(res.definition.nodes.find(n => n.id === 'agent')?.type, 'noop', label);
+  }
+});

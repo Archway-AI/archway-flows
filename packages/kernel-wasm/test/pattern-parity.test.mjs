@@ -1024,3 +1024,135 @@ test("V27-P1-02 / V27-P1-03 / V27-P1-04 / V27-P2-03 cross-runtime TS vs WASM par
     assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
   }
 });
+
+test("V28-P1-02 & V28-P2-01 cross-runtime TS vs WASM parity: dynamic governedTool pins, all 8 optional agent bounds, and static $expr instructions", async () => {
+  const { validateFlowDefinition } = await loadTsConfigValidator();
+  const pinRead = `sha256:${"a".repeat(64)}`;
+  const pinWrite = `sha256:${"b".repeat(64)}`;
+  const pinOther = `sha256:${"c".repeat(64)}`;
+
+  const makeDynamicGovFlow = (approvalOverrides = {}, agentOverrides = {}, omitHashes = false) => {
+    const agent = {
+      id: "triage",
+      type: "agent",
+      instructions: "Inspect and capture.",
+      allowedTools: ["shopify_get_order", "shopify_capture_payment"],
+      ...(omitHashes ? {} : { schemaHashes: { shopify_get_order: pinRead, shopify_capture_payment: pinWrite } }),
+      allowGovernedWrites: true,
+      warrantRef: { $expr: "steps.approve.output.warrant" },
+      sideEffects: "non_idempotent",
+      idempotencyKey: { $expr: "trigger.id" },
+      maxSteps: 4,
+      timeoutMs: 30000,
+      outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, additionalProperties: false },
+      ...agentOverrides,
+    };
+    return {
+      schema: "archway.flows.definition.v1",
+      slug: "v28-dynamic-governed-parity",
+      title: "V28 Dynamic Governed Parity",
+      tenant: { connectProfileSlug: "store-primary" },
+      trigger: { id: "start", type: "manual" },
+      nodes: [
+        {
+          id: "approve",
+          type: "approval",
+          ledgerAction: "shopify.order.capture_payment",
+          target: "ord_1",
+          governedTool: { $expr: "trigger.tool" },
+          governedArgs: { order_id: "ord_1" },
+          ...approvalOverrides,
+        },
+        agent,
+      ],
+      edges: [
+        { from: "start", port: "out", to: "approve" },
+        { from: "approve", port: "approved", to: "triage" },
+      ],
+    };
+  };
+
+  for (const [label, flow, expectedOk] of [
+    ["dynamic governedTool without schemaHashes", makeDynamicGovFlow({}, {}, true), false],
+    ["dynamic governedTool with partial schemaHashes", makeDynamicGovFlow({}, { schemaHashes: { shopify_get_order: pinRead } }), false],
+    ["dynamic governedTool with all allowedTools pinned", makeDynamicGovFlow(), true],
+    ["dynamic governedTool + dynamic governedSchemaHash + full pins", makeDynamicGovFlow({ governedSchemaHash: { $expr: "trigger.schemaHash" } }), true],
+    ["dynamic governedTool + matching static governedSchemaHash + full pins", makeDynamicGovFlow({ governedSchemaHash: pinWrite }), true],
+    ["dynamic governedTool + mismatched static governedSchemaHash", makeDynamicGovFlow({ governedSchemaHash: pinOther }), false],
+  ]) {
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+
+  const makeAgentFlow = extra => ({
+    schema: "archway.flows.definition.v1",
+    slug: "v28-agent-bounds-parity",
+    title: "V28 Agent Bounds Parity",
+    tenant: { connectProfileSlug: "store-primary" },
+    trigger: { id: "start", type: "manual" },
+    nodes: [
+      {
+        id: "ag",
+        type: "agent",
+        instructions: "Inspect order.",
+        allowedTools: ["shopify_get_order"],
+        maxSteps: 4,
+        timeoutMs: 30000,
+        outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, additionalProperties: false },
+        ...extra,
+      },
+    ],
+    edges: [{ from: "start", port: "out", to: "ag" }],
+  });
+
+  for (const [label, extra, expectedOk] of [
+    ["maxTotalTokens 1", { maxTotalTokens: 1 }, true],
+    ["maxTotalTokens 250000", { maxTotalTokens: 250000 }, true],
+    ["maxTotalTokens 0", { maxTotalTokens: 0 }, false],
+    ["maxTotalTokens 250001", { maxTotalTokens: 250001 }, false],
+    ["maxTotalTokens float", { maxTotalTokens: 1.5 }, false],
+    ["maxOutputTokens 1", { maxOutputTokens: 1 }, true],
+    ["maxOutputTokens 250000", { maxOutputTokens: 250000 }, true],
+    ["maxOutputTokens 0", { maxOutputTokens: 0 }, false],
+    ["maxOutputTokens 250001", { maxOutputTokens: 250001 }, false],
+    ["maxToolOutputBytes 1", { maxToolOutputBytes: 1 }, true],
+    ["maxToolOutputBytes 524288", { maxToolOutputBytes: 524288 }, true],
+    ["maxToolOutputBytes 0", { maxToolOutputBytes: 0 }, false],
+    ["maxToolOutputBytes 524289", { maxToolOutputBytes: 524289 }, false],
+    ["maxToolCallsPerTurn 1", { maxToolCallsPerTurn: 1 }, true],
+    ["maxToolCallsPerTurn 16", { maxToolCallsPerTurn: 16 }, true],
+    ["maxToolCallsPerTurn 0", { maxToolCallsPerTurn: 0 }, false],
+    ["maxToolCallsPerTurn 17", { maxToolCallsPerTurn: 17 }, false],
+    ["temperature 0", { temperature: 0 }, true],
+    ["temperature 2", { temperature: 2 }, true],
+    ["temperature -0.1", { temperature: -0.1 }, false],
+    ["temperature 3", { temperature: 3 }, false],
+    ["model valid", { model: "gpt-4o-mini" }, true],
+    ["model U+0085 NEL accepted", { model: "\u0085" }, true],
+    ["model blank", { model: "   " }, false],
+    ["model U+FEFF BOM rejected", { model: "\uFEFF" }, false],
+    ["model number", { model: 42 }, false],
+    ["preloadToolSchemas true", { preloadToolSchemas: true }, true],
+    ["preloadToolSchemas false", { preloadToolSchemas: false }, true],
+    ["preloadToolSchemas 1", { preloadToolSchemas: 1 }, false],
+    ["preloadToolSchemas string", { preloadToolSchemas: "true" }, false],
+    ["toolResultSecretPolicy redact", { toolResultSecretPolicy: "redact" }, true],
+    ["toolResultSecretPolicy fail_closed", { toolResultSecretPolicy: "fail_closed" }, true],
+    ["toolResultSecretPolicy xxx", { toolResultSecretPolicy: "xxx" }, false],
+    ["toolResultSecretPolicy null", { toolResultSecretPolicy: null }, false],
+    ["instructions static blank", { instructions: { $expr: "'   '" } }, false],
+    ["instructions static BOM", { instructions: { $expr: "'\uFEFF'" } }, false],
+    ["instructions static number", { instructions: { $expr: "42" } }, false],
+    ["instructions dynamic expr", { instructions: { $expr: "trigger.instruction" } }, true],
+  ]) {
+    const flow = makeAgentFlow(extra);
+    const tsRes = validateFlowDefinition(flow, { strict: true });
+    const wasmRes = kernel.validateFlow(flow);
+    assert.equal(tsRes.ok, expectedOk, `[TS] ${label}: ${JSON.stringify(tsRes.findings)}`);
+    assert.equal(wasmRes.valid, expectedOk, `[WASM] ${label}: ${JSON.stringify(wasmRes.errors)}`);
+    assert.equal(wasmRes.valid, tsRes.ok, `TS/WASM divergence on ${label}`);
+  }
+});

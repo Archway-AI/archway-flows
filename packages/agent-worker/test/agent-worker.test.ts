@@ -421,3 +421,54 @@ test('ConnectMcpToolExecutor preserves prefixed MCP URL paths for both tools/lis
     );
   }
 });
+
+test('V28-P2-01: runBoundedAgent enforces identical acceptance/rejection matrix across all 8 optional bounds and instructions', async () => {
+  let providerCalls = 0;
+  const provider: AgentModelProvider = {
+    system: 'test',
+    defaultModel: 'default-model',
+    async complete() {
+      providerCalls += 1;
+      return finish();
+    },
+  };
+
+  for (const [label, overrides] of [
+    ['min bounds', { maxTotalTokens: 100, maxOutputTokens: 1, maxToolOutputBytes: 1, maxToolCallsPerTurn: 1, temperature: 0, model: 'gpt-4o-mini', preloadToolSchemas: false, toolResultSecretPolicy: 'redact' as const }],
+    ['max bounds', { maxTotalTokens: 250_000, maxOutputTokens: 250_000, maxToolOutputBytes: 524_288, maxToolCallsPerTurn: 16, temperature: 2, model: '\u0085', preloadToolSchemas: true, toolResultSecretPolicy: 'fail_closed' as const }],
+  ] as Array<[string, Partial<AgentRunRequest>]>) {
+    const res = await runBoundedAgent({ ...request, ...overrides }, { provider, toolExecutor: noTools });
+    assert.equal(res.ok, true, `${label}: ${res.ok ? 'ok' : `${res.code}: ${res.message}`}`);
+  }
+
+  const callsBeforeRejects = providerCalls;
+  for (const [label, overrides] of [
+    ['maxTotalTokens 0', { maxTotalTokens: 0 }],
+    ['maxTotalTokens 250001', { maxTotalTokens: 250_001 }],
+    ['maxTotalTokens float', { maxTotalTokens: 1.5 }],
+    ['maxOutputTokens 0', { maxOutputTokens: 0 }],
+    ['maxOutputTokens 250001', { maxOutputTokens: 250_001 }],
+    ['maxToolOutputBytes 0', { maxToolOutputBytes: 0 }],
+    ['maxToolOutputBytes 524289', { maxToolOutputBytes: 524_289 }],
+    ['maxToolCallsPerTurn 0', { maxToolCallsPerTurn: 0 }],
+    ['maxToolCallsPerTurn 17', { maxToolCallsPerTurn: 17 }],
+    ['temperature -0.1', { temperature: -0.1 }],
+    ['temperature 3', { temperature: 3 }],
+    ['temperature NaN', { temperature: Number.NaN }],
+    ['model blank', { model: '   ' }],
+    ['model BOM', { model: '\uFEFF' }],
+    ['preloadToolSchemas string', { preloadToolSchemas: 'true' as unknown as boolean }],
+    ['toolResultSecretPolicy xxx', { toolResultSecretPolicy: 'xxx' as unknown as 'redact' }],
+    ['instructions blank', { instructions: '   ' }],
+    ['instructions BOM', { instructions: '\uFEFF' }],
+    ['instructions number', { instructions: 42 as unknown as string }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const res = await runBoundedAgent({ ...request, ...overrides } as AgentRunRequest, { provider, toolExecutor: noTools });
+    assert.equal(res.ok, false, label);
+    if (!res.ok) {
+      assert.equal(res.code, 'AGENT_MODEL_ERROR', label);
+      assert.equal(res.usage.steps, 0, label);
+    }
+  }
+  assert.equal(providerCalls, callsBeforeRejects, 'rejected agent requests must make 0 provider calls');
+});
