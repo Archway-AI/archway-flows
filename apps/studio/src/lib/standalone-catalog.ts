@@ -1,10 +1,23 @@
 import { canonicalizeJson, scanRawSecrets, sha256Hex, simulateFlowDryRun, simulateSingleStep, validateFlowDefinition } from '@archwayai/flows-config';
 import * as flowsExtensions from '@archwayai/flows-extensions';
-import { TOP25_STARTER_TEMPLATES, generateSchemaLockedFlowDraft, listFlowTemplates, type ExtensionManifest, type FlowTemplateDescriptor } from '@archwayai/flows-extensions';
+import {
+  TOP25_STARTER_TEMPLATES,
+  analyzeSimulationInconclusiveProvenance,
+  computeSimulationVerificationSummary,
+  generateSchemaLockedFlowDraft,
+  listFlowTemplates,
+  type ExtensionManifest,
+  type FlowTemplateDescriptor,
+} from '@archwayai/flows-extensions';
 import { ensureBrowserBuffer } from './browser-shims/ensure-buffer';
 import { DEFAULT_STUDIO_MANIFESTS, inspectFlowUnavailableOptionalSteps } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { findManualReviewItems, findMigrationPlaceholderNodes } from './migration-placeholders';
+import {
+  normalizeSimulationPayload,
+  normalizeSimulationStepPayload,
+  resolveAuthoritativeExecutionKind,
+} from './test-results';
 import type { StudioCopilotDraftRequest, StudioCopilotDraftResponse, StudioDataSource, StudioFlow, StudioFlowVersion, StudioRun, StudioRunStep } from './types';
 import { buildStudioToolSchemas } from './validation';
 
@@ -12,6 +25,18 @@ ensureBrowserBuffer();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasFlowNodeId(nodes: readonly unknown[], targetId: string, depth = 0): boolean {
+  if (depth > 16) return false;
+  for (const item of nodes) {
+    if (!isRecord(item)) continue;
+    if (item.id === targetId) return true;
+    const body = item.body;
+    if (Array.isArray(body) && hasFlowNodeId(body, targetId, depth + 1)) return true;
+    if (isRecord(body) && Array.isArray(body.nodes) && hasFlowNodeId(body.nodes, targetId, depth + 1)) return true;
+  }
+  return false;
 }
 
 /**
@@ -215,7 +240,7 @@ export function createStandaloneDataSource(): StudioDataSource {
         flows.set(slug, { ...flow, pinData });
         return;
       }
-      if (nodeId !== flow.trigger.id && !flow.nodes.some(node => node.id === nodeId)) throw new Error('Node not found');
+      if (nodeId !== flow.trigger.id && !hasFlowNodeId(flow.nodes, nodeId)) throw new Error('Node not found');
       if (scanRawSecrets(payload).length) throw new Error('Raw secrets are forbidden in pin data');
       Object.defineProperty(pinData, nodeId, { value: structuredClone(payload), writable: true, enumerable: true, configurable: true });
       flows.set(slug, { ...flow, pinData });
@@ -228,15 +253,79 @@ export function createStandaloneDataSource(): StudioDataSource {
       if (options?.triggerPayload !== undefined && scanRawSecrets(options.triggerPayload).length) {
         throw new Error('Raw secrets are forbidden in trigger payloads');
       }
+      const definition = get(slug);
       const started = new Date();
-      const result = await simulateFlowDryRun(get(slug), {
+      const result = await simulateFlowDryRun(definition, {
         strictKernelExpr: true,
         ...(options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
       });
       const finished = new Date();
-      const steps: StudioRunStep[] = result.steps.map(step => ({ ...step }));
-      const value: StudioRun = { id: `dry-run-${++sequence}`, flowSlug: slug, status: result.finalStatus, startedAt: started.toISOString(), finishedAt: finished.toISOString(), durationMs: finished.getTime() - started.getTime(), dryRun: true, executedExternalWrites: result.executedExternalWrites, steps, ...(result.webhookResponse ? { webhookResponse: result.webhookResponse } : {}), ...(result.error ? { errorSummary: result.error } : {}) };
-      runs.set(value.id, value); return structuredClone(value);
+      const analysis = analyzeSimulationInconclusiveProvenance({
+        definition,
+        steps: result.steps,
+        resolveExecutionKind: step =>
+          resolveAuthoritativeExecutionKind(normalizeSimulationStepPayload(step)),
+        explicitInconclusive: result.provenanceSummary?.inconclusive,
+      });
+      const inconclusiveSet = new Set(analysis.inconclusive);
+      const enrichedSteps = result.steps.map(step => {
+        const deps = analysis.inconclusiveByStep.get(step.nodeId);
+        const isInc = step.inconclusive === true || inconclusiveSet.has(step.nodeId);
+        return {
+          ...step,
+          ...(isInc ? { inconclusive: true } : {}),
+          ...(deps && deps.length > 0 && !(step.dependsOnSyntheticSteps && step.dependsOnSyntheticSteps.length > 0)
+            ? { dependsOnSyntheticSteps: [...deps] }
+            : {}),
+        };
+      });
+      const enrichedProvenanceSummary = result.provenanceSummary
+        ? {
+            ...result.provenanceSummary,
+            ...(analysis.inconclusive.length > 0 ? { inconclusive: [...analysis.inconclusive] } : {}),
+          }
+        : undefined;
+      const verification = computeSimulationVerificationSummary({
+        ...result,
+        steps: enrichedSteps,
+        ...(enrichedProvenanceSummary ? { provenanceSummary: enrichedProvenanceSummary } : {}),
+      });
+      const normalized = normalizeSimulationPayload({
+        ...result,
+        steps: enrichedSteps,
+        ...(enrichedProvenanceSummary ? { provenanceSummary: enrichedProvenanceSummary } : {}),
+        requiredFixtures: [...analysis.requiredFixtures],
+        liveProviderVerified: verification.liveProviderVerified,
+        simulatedDecisionPathVerified: verification.simulatedDecisionPathVerified,
+      });
+      const value: StudioRun = {
+        id: `dry-run-${++sequence}`,
+        flowSlug: slug,
+        status: result.finalStatus,
+        startedAt: started.toISOString(),
+        finishedAt: finished.toISOString(),
+        durationMs: finished.getTime() - started.getTime(),
+        dryRun: true,
+        executedExternalWrites: result.executedExternalWrites,
+        ...(normalized.liveProviderVerified !== undefined
+          ? { liveProviderVerified: normalized.liveProviderVerified }
+          : {}),
+        ...(normalized.simulatedDecisionPathVerified !== undefined
+          ? { simulatedDecisionPathVerified: normalized.simulatedDecisionPathVerified }
+          : {}),
+        ...(normalized.requiredFixtures !== undefined
+          ? { requiredFixtures: normalized.requiredFixtures }
+          : {}),
+        ...(normalized.provenanceSummary !== undefined
+          ? { provenanceSummary: normalized.provenanceSummary }
+          : {}),
+        ...(normalized.pinWarnings !== undefined ? { pinWarnings: normalized.pinWarnings } : {}),
+        steps: normalized.steps,
+        ...(result.webhookResponse ? { webhookResponse: result.webhookResponse } : {}),
+        ...(result.error ? { errorSummary: result.error } : {}),
+      };
+      runs.set(value.id, value);
+      return structuredClone(value);
     },
     async testStep(slug, nodeId, options = {}) {
       const def = options.definition ?? get(slug);

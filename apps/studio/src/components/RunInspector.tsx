@@ -2,7 +2,14 @@
 
 import { SlowRetry } from './SlowRetry';
 import { StepIcon, classifyFlowStep, describeFlowStep } from './FlowNodeCard';
-import { classifyDryRunStepProvenance, flattenResultRows } from '../lib/test-results';
+import {
+  classifyDryRunStepProvenance,
+  describeDryRunExecutionKind,
+  flattenResultRows,
+  getInconclusiveStepIds,
+  getRequiredFixtures,
+  hasUnverifiedDecisionPath,
+} from '../lib/test-results';
 import {
   classifyRunProvenance,
   extractOperationReceipt,
@@ -922,6 +929,40 @@ export function RunInspector({
               </div>
             </div>
           )}
+          {activeRun.dryRun && hasUnverifiedDecisionPath(activeRun) && (() => {
+            const inconclusiveIds = getInconclusiveStepIds(activeRun);
+            const requiredFixtureIds = getRequiredFixtures(activeRun);
+            return (
+              <div
+                className="studio-run-provenance-banner is-inconclusive"
+                data-decision-path-verified="false"
+                role="status"
+              >
+                <TriangleAlert size={16} aria-hidden="true" />
+                <div>
+                  <Badge tone="warn" className="studio-provenance-badge is-inconclusive">
+                    Decision path inconclusive
+                  </Badge>
+                  <p className="studio-muted">
+                    {inconclusiveIds.length > 0
+                      ? `Decision depended on synthetic dry-run output (${inconclusiveIds.join(', ')}), so this path is not verified.`
+                      : 'This dry run could not verify the decision path.'}
+                  </p>
+                  {requiredFixtureIds.length > 0 && (
+                    <p className="studio-test-required-fixtures">
+                      Pin fixture for:{' '}
+                      {requiredFixtureIds.map((fixtureId, idx) => (
+                        <span key={fixtureId}>
+                          {idx > 0 ? ', ' : null}
+                          <code className="mono">{fixtureId}</code>
+                        </span>
+                      ))}
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           <dl className="studio-run-facts">
 
             <div><dt>Started</dt><dd>{activeRun.startedAt ? whenText(activeRun.startedAt) : '—'}</dd>{order && <span>By {order.replace('Order #', 'order ')}</span>}</div>
@@ -1278,7 +1319,7 @@ export function RunInspector({
                 const key = stepSelectionKey(entry, index);
                 const dryRunProvenance =
                   activeRun?.dryRun && (entry.status === 'succeeded' || entry.status === 'skipped')
-                    ? classifyDryRunStepProvenance(entry)
+                    ? classifyDryRunStepProvenance(entry, activeRun)
                     : null;
                 const recordedSimulated = !activeRun?.dryRun && isStepSimulated(entry);
                 const stepProvenanceAttr = dryRunProvenance?.kind ?? (recordedSimulated ? 'simulated' : undefined);
@@ -1305,13 +1346,35 @@ export function RunInspector({
                       </span>
                       <span className="studio-step-meta">
                         {dryRunProvenance ? (
-                          <Badge
-                            tone={dryRunProvenance.tone}
-                            className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
-                            title={dryRunProvenance.description}
-                          >
-                            {dryRunProvenance.label}
-                          </Badge>
+                          dryRunProvenance.inconclusive && dryRunProvenance.executionKind !== 'executed' ? (() => {
+                            const execInfo = describeDryRunExecutionKind(dryRunProvenance.executionKind);
+                            return (
+                              <span className="runs-status-badges">
+                                <Badge
+                                  tone={execInfo.tone}
+                                  className={`studio-provenance-badge is-${execInfo.kind}`}
+                                  title={execInfo.description}
+                                >
+                                  {execInfo.label}
+                                </Badge>
+                                <Badge
+                                  tone={dryRunProvenance.tone}
+                                  className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                                  title={dryRunProvenance.description}
+                                >
+                                  {dryRunProvenance.label}
+                                </Badge>
+                              </span>
+                            );
+                          })() : (
+                            <Badge
+                              tone={dryRunProvenance.tone}
+                              className={`studio-provenance-badge is-${dryRunProvenance.kind}`}
+                              title={dryRunProvenance.description}
+                            >
+                              {dryRunProvenance.label}
+                            </Badge>
+                          )
                         ) : recordedSimulated ? (
                           entry.status === 'failed' || entry.status === 'timed_out' ? (
                             <span className="runs-status-badges">
@@ -1398,14 +1461,40 @@ export function RunInspector({
           </div>
 
           {activeRun?.dryRun && (step.status === 'succeeded' || step.status === 'skipped') && (() => {
-            const provenance = classifyDryRunStepProvenance(step);
+            const provenance = classifyDryRunStepProvenance(step, activeRun);
+            const secondaryExecution =
+              provenance.inconclusive && provenance.executionKind !== 'executed'
+                ? describeDryRunExecutionKind(provenance.executionKind)
+                : null;
             return (
-              <p className="studio-test-provenance-detail" data-provenance={provenance.kind}>
-                <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
-                  {provenance.label}
-                </Badge>
-                <span className="studio-muted">{provenance.description}</span>
-              </p>
+              <>
+                <p
+                  className="studio-test-provenance-detail"
+                  data-provenance={provenance.kind}
+                  data-inconclusive={provenance.inconclusive ? 'true' : undefined}
+                >
+                  {secondaryExecution && (
+                    <Badge tone={secondaryExecution.tone} className={`studio-provenance-badge is-${secondaryExecution.kind}`}>
+                      {secondaryExecution.label}
+                    </Badge>
+                  )}
+                  <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
+                    {provenance.label}
+                  </Badge>
+                  <span className="studio-muted">{provenance.description}</span>
+                </p>
+                {provenance.missingFixtures && provenance.missingFixtures.length > 0 && (
+                  <p className="studio-test-required-fixtures">
+                    Pin fixture for:{' '}
+                    {provenance.missingFixtures.map((fixtureId, idx) => (
+                      <span key={fixtureId}>
+                        {idx > 0 ? ', ' : null}
+                        <code className="mono">{fixtureId}</code>
+                      </span>
+                    ))}
+                  </p>
+                )}
+              </>
             );
           })()}
 

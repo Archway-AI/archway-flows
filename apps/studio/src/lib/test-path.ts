@@ -1,5 +1,5 @@
 import { canonicalizeJson } from '@archwayai/flows-config';
-import type { SingleStepSimulationResult, StudioDataSource, StudioFlow, StudioNode, StudioObservedNodeMetadata, StudioRunStep } from './types';
+import type { StudioDataSource, StudioFlow, StudioNode, StudioObservedNodeMetadata, StudioRunStep, StudioSingleStepSimulationResult } from './types';
 import { captureNodeObservationIdentity, nodeIdentityMatches } from './upstream-schema';
 
 export type NodePathState = 'on-path' | 'failed' | 'cancelled' | 'not-reached';
@@ -470,7 +470,7 @@ export function planStepTest(input: {
 
 export type StepTestOutcome =
   | { kind: 'blocked'; message: string }
-  | { kind: 'result'; result: SingleStepSimulationResult };
+  | { kind: 'result'; result: StudioSingleStepSimulationResult };
 
 export async function runStepTest(input: {
   plan: StepTestPlan;

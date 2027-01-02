@@ -6,6 +6,11 @@ import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
 import { hasSimulatedOutputMarker, parseStepChildProvenance } from './run-provenance';
 import { RECONCILIATION_CATEGORY_SPECS } from './reconciliation-queue';
+import {
+  normalizeSimulationPayload,
+  parseSimulationExecutionKind,
+  parseUniqueStringArray,
+} from './test-results';
 import type {
   DryRunSimulationResult,
   ExtensionManifest,
@@ -29,6 +34,7 @@ import type {
   StudioRunReconciliationSummary,
   StudioRunStep,
   StudioRunStreamHandlers,
+  StudioSingleStepSimulationResult,
   StudioTriggerSummary,
   TriggerEndpointKind,
   PersistedStepProvenance,
@@ -1359,19 +1365,70 @@ export function createApiDataSource(client: FlowsApiClient): StudioDataSource {
         ...(options?.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
       };
       const result = await client.simulateFlow(slug, body);
-      const run: StudioRun = { id: `simulation-${++simulationSequence}`, flowSlug: slug, status: result.finalStatus, dryRun: true, executedExternalWrites: result.executedExternalWrites, webhookResponse: result.webhookResponse, steps: result.steps.map(s => ({ nodeId: s.nodeId, type: s.type, status: s.status, output: s.output, error: s.error, usedPinData: s.usedPinData, skippedWrite: s.skippedWrite })), ...(result.error ? { errorSummary: result.error } : {}) };
+      const normalized = normalizeSimulationPayload(result);
+      const rawRecord: ApiRecord = object(result as unknown) ? (result as unknown as ApiRecord) : {};
+      const finalStatus =
+        str(rawRecord.finalStatus) ??
+        str(rawRecord.final_status) ??
+        (result.ok ? 'succeeded' : 'failed');
+      const run: StudioRun = {
+        id: `simulation-${++simulationSequence}`,
+        flowSlug: slug,
+        status: finalStatus,
+        dryRun: true,
+        executedExternalWrites: normalized.executedExternalWrites ?? result.executedExternalWrites,
+        ...(result.webhookResponse !== undefined ? { webhookResponse: result.webhookResponse } : {}),
+        ...(normalized.liveProviderVerified !== undefined
+          ? { liveProviderVerified: normalized.liveProviderVerified }
+          : {}),
+        ...(normalized.simulatedDecisionPathVerified !== undefined
+          ? { simulatedDecisionPathVerified: normalized.simulatedDecisionPathVerified }
+          : {}),
+        ...(normalized.requiredFixtures !== undefined
+          ? { requiredFixtures: normalized.requiredFixtures }
+          : {}),
+        ...(normalized.provenanceSummary !== undefined
+          ? { provenanceSummary: normalized.provenanceSummary }
+          : {}),
+        ...(normalized.pinWarnings !== undefined ? { pinWarnings: normalized.pinWarnings } : {}),
+        steps: normalized.steps,
+        ...(result.error ? { errorSummary: result.error } : {}),
+      };
       simulations.set(run.id, run);
       return structuredClone(run);
     },
-    async testStep(slug, nodeId, options = {}) {
+    async testStep(slug, nodeId, options = {}): Promise<StudioSingleStepSimulationResult> {
       const versionId = sessionDraftVersions.get(slug) ?? loadedVersionBySlug.get(slug);
-      return client.testStep(slug, {
+      const rawResult = await client.testStep(slug, {
         nodeId,
         ...(options.definition ? { definition: options.definition } : versionId ? { flow_version_id: versionId } : {}),
         ...(options.pinData ? { pinData: options.pinData } : {}),
         ...(options.triggerPayload !== undefined ? { triggerPayload: options.triggerPayload } : {}),
         ...(options.ignoreTargetPin !== undefined ? { ignoreTargetPin: options.ignoreTargetPin } : {}),
       });
+      const rec: ApiRecord = object(rawResult as unknown) ? (rawResult as unknown as ApiRecord) : {};
+      const executionKind = parseSimulationExecutionKind(rec.executionKind ?? rec.execution_kind);
+      const dependsOnSyntheticSteps = parseUniqueStringArray(
+        rec.dependsOnSyntheticSteps ?? rec.depends_on_synthetic_steps,
+      );
+      const missingFixtures = parseUniqueStringArray(rec.missingFixtures ?? rec.missing_fixtures);
+      const inconclusive =
+        rec.inconclusive === true ||
+        Boolean(dependsOnSyntheticSteps?.length) ||
+        Boolean(missingFixtures?.length)
+          ? true
+          : rec.inconclusive === false
+            ? false
+            : undefined;
+      return {
+        ...rawResult,
+        ...(executionKind !== undefined ? { executionKind } : {}),
+        ...(inconclusive !== undefined ? { inconclusive } : {}),
+        ...(dependsOnSyntheticSteps && dependsOnSyntheticSteps.length > 0
+          ? { dependsOnSyntheticSteps }
+          : {}),
+        ...(missingFixtures && missingFixtures.length > 0 ? { missingFixtures } : {}),
+      };
     },
     async uploadBlob(contentBase64) {
       const res = await client.uploadBlob(contentBase64);

@@ -3,14 +3,21 @@
 import { displayField, displayValue, testFields } from '../lib/display-values';
 
 import { Badge, Disclosure, Button } from '@archwayai/ui/ui';
-import { AlertCircle, Check, ChevronDown } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   classifyDryRunStepProvenance,
+  describeDryRunExecutionKind,
   externalEffectMessage,
   externalEffectOf,
   flattenResultRows,
   formatDryRunProvenanceSummary,
+  getInconclusiveStepIds,
+  getRequiredFixtures,
+  getStepMissingFixtures,
+  hasUnverifiedDecisionPath,
+  isDecisionPathVerified,
+  isStepInconclusive,
   loopPassLabel,
   summarizeDryRunProvenance,
   truncationNotice,
@@ -161,14 +168,15 @@ export function ResultView({ value, timing, skippedWrite = false, raw = true }: 
 
 function testOutcome(step: StudioRunStep) {
   if (step.status !== 'succeeded') return stepStateWord(step.status);
-  if (step.usedPinData) return 'Pinned data';
+  if (step.usedPinData || step.executionKind === 'pinned') return 'Pinned data';
+  if (step.executionKind === 'simulated') return 'Simulated';
   const output = step.output;
   if (output && typeof output === 'object' && !Array.isArray(output)) {
     const rec = output as Record<string, unknown>;
     if (rec.skipped === true || rec.runMode === 'draft') return 'Draft';
     if (step.paused || rec.paused === true || rec.pendingApproval === true) return 'Paused in test';
   }
-  if (step.skippedWrite) return 'Would run';
+  if (step.skippedWrite || step.executionKind === 'suppressed') return 'Would run';
   if (output && typeof output === 'object') {
     if (step.type === 'branch' && 'result' in output && typeof output.result === 'boolean') return output.result ? 'Yes' : 'No';
     if (step.type === 'approval' && 'decision' in output) {
@@ -225,8 +233,12 @@ export function TestResultsPanel({
   const steps = run && !stale ? run.steps ?? [] : [];
   const activeIndex = resolveSelectedEntryIndex(steps, selectedNodeId, selectedIndex, stepOwner);
   const effect = run && !stale ? externalEffectOf(run) : null;
+  const inconclusiveStepIds = run && !stale ? getInconclusiveStepIds(run) : [];
+  const requiredFixtures = run && !stale ? getRequiredFixtures(run) : [];
+  const decisionPathUnverified = run && !stale ? hasUnverifiedDecisionPath(run) : false;
+  const decisionPathVerified = run && !stale ? isDecisionPathVerified(run) : false;
   const provenanceSummary = run && !stale && (steps.length > 0 || notReached.length > 0)
-    ? formatDryRunProvenanceSummary(summarizeDryRunProvenance(steps, notReached.length))
+    ? formatDryRunProvenanceSummary(summarizeDryRunProvenance(steps, notReached.length, run))
     : '';
   const pinKey = `${run?.id ?? ''}:${activeIndex ?? ''}`;
 
@@ -253,6 +265,51 @@ export function TestResultsPanel({
       {run && !busy && !stale && provenanceSummary && (
         <p className="studio-provenance-summary studio-muted" aria-label="Dry-run step provenance summary">
           {provenanceSummary}
+        </p>
+      )}
+      {run && !busy && !stale && decisionPathUnverified && (
+        <div
+          className="studio-test-inconclusive-banner"
+          role="status"
+          data-decision-path-verified="false"
+        >
+          <AlertTriangle size={14} aria-hidden="true" />
+          <div>
+            <p className="studio-test-inconclusive-title">Decision path inconclusive</p>
+            <p className="studio-muted">
+              {inconclusiveStepIds.length > 0
+                ? `Decision depended on synthetic dry-run output (${inconclusiveStepIds.join(', ')}), so this path is not verified.`
+                : 'This dry run could not verify the decision path.'}
+              {run.liveProviderVerified === false ? ' Live provider responses were not verified.' : ''}
+            </p>
+            {requiredFixtures.length > 0 && (
+              <p className="studio-test-required-fixtures">
+                Pin fixture for:{' '}
+                {requiredFixtures.map((fixtureId, idx) => (
+                  <span key={fixtureId}>
+                    {idx > 0 ? ', ' : null}
+                    <code className="mono">{fixtureId}</code>
+                  </span>
+                ))}
+              </p>
+            )}
+            {run.pinWarnings && run.pinWarnings.length > 0 && (
+              <ul className="studio-test-pin-warnings">
+                {run.pinWarnings.map((warning, idx) => (
+                  <li key={idx}>{warning}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+      {run && !busy && !stale && !decisionPathUnverified && decisionPathVerified && (
+        <p
+          className="studio-provenance-verification studio-muted"
+          data-decision-path-verified="true"
+          data-live-provider-verified={run.liveProviderVerified === false ? 'false' : undefined}
+        >
+          Simulated decision path verified{run.liveProviderVerified === false ? ' · Live provider not verified' : ''}.
         </p>
       )}
       {run && !stale && effect && (
@@ -293,7 +350,13 @@ export function TestResultsPanel({
           {steps.map((step, index) => {
             const selected = index === activeIndex;
             const showProvenance = step.status !== 'failed' && step.status !== 'cancelled';
-            const provenance = showProvenance ? classifyDryRunStepProvenance(step) : null;
+            const provenance = showProvenance ? classifyDryRunStepProvenance(step, run) : null;
+            const stepInconclusive = provenance ? provenance.inconclusive : isStepInconclusive(step, run);
+            const stepMissingFixtures = provenance?.missingFixtures ?? getStepMissingFixtures(step);
+            const secondaryExecution =
+              provenance && provenance.inconclusive && provenance.executionKind !== 'executed'
+                ? describeDryRunExecutionKind(provenance.executionKind)
+                : null;
             const outcome = testOutcome(step);
             const statusClass =
               step.status === 'succeeded' && provenance && provenance.kind !== 'executed'
@@ -307,6 +370,8 @@ export function TestResultsPanel({
                   className="studio-test-step"
                   aria-pressed={selected}
                   data-provenance={provenance?.kind}
+                  data-execution-kind={provenance?.executionKind}
+                  data-inconclusive={stepInconclusive ? 'true' : undefined}
                   onClick={() => onSelectStep(step.nodeId, index)}
                 >
                   {stepIcon?.(step.nodeId)}
@@ -314,7 +379,16 @@ export function TestResultsPanel({
                   {loopPassLabel(steps, index, stepOwner) && (
                     <span className="studio-test-step-pass">{loopPassLabel(steps, index, stepOwner)}</span>
                   )}
-                  {provenance && (
+                  {secondaryExecution && (
+                    <Badge
+                      tone={secondaryExecution.tone}
+                      className={`studio-provenance-badge is-${secondaryExecution.kind}`}
+                      title={secondaryExecution.description}
+                    >
+                      {secondaryExecution.label}
+                    </Badge>
+                  )}
+                  {provenance ? (
                     <Badge
                       tone={provenance.tone}
                       className={`studio-provenance-badge is-${provenance.kind}`}
@@ -322,6 +396,19 @@ export function TestResultsPanel({
                     >
                       {provenance.label}
                     </Badge>
+                  ) : stepInconclusive ? (
+                    <Badge
+                      tone="warn"
+                      className="studio-provenance-badge is-inconclusive"
+                      title="Depended on synthetic upstream output. Pin upstream fixtures to verify this decision path."
+                    >
+                      Inconclusive
+                    </Badge>
+                  ) : null}
+                  {stepMissingFixtures.length > 0 && (
+                    <span className="studio-test-step-note">
+                      Needs fixture: {stepMissingFixtures.join(', ')}
+                    </span>
                   )}
                   {(!provenance || outcome !== provenance.label) && (
                     <span className={`studio-node-status is-${statusClass}`}>{outcome}</span>
@@ -348,15 +435,40 @@ export function TestResultsPanel({
         if (index !== activeIndex) return null;
         const canPin = editable && Boolean(onPinOutput) && step.output !== undefined && step.output !== null;
         const showProvenance = step.status !== 'failed' && step.status !== 'cancelled';
-        const provenance = showProvenance ? classifyDryRunStepProvenance(step) : null;
+        const provenance = showProvenance ? classifyDryRunStepProvenance(step, run) : null;
+        const stepMissingFixtures = provenance?.missingFixtures ?? getStepMissingFixtures(step);
+        const secondaryExecution =
+          provenance && provenance.inconclusive && provenance.executionKind !== 'executed'
+            ? describeDryRunExecutionKind(provenance.executionKind)
+            : null;
         return <div key={index} className="studio-test-step-detail">
           <h3>{stepName(step.nodeId)}</h3>
                     {provenance && (
-                      <p className="studio-test-provenance-detail" data-provenance={provenance.kind}>
+                      <p
+                        className="studio-test-provenance-detail"
+                        data-provenance={provenance.kind}
+                        data-inconclusive={provenance.inconclusive ? 'true' : undefined}
+                      >
+                        {secondaryExecution && (
+                          <Badge tone={secondaryExecution.tone} className={`studio-provenance-badge is-${secondaryExecution.kind}`}>
+                            {secondaryExecution.label}
+                          </Badge>
+                        )}
                         <Badge tone={provenance.tone} className={`studio-provenance-badge is-${provenance.kind}`}>
                           {provenance.label}
                         </Badge>
                         <span className="studio-muted">{provenance.description}</span>
+                      </p>
+                    )}
+                    {stepMissingFixtures.length > 0 && (
+                      <p className="studio-test-required-fixtures">
+                        Pin fixture for:{' '}
+                        {stepMissingFixtures.map((fixtureId, idx) => (
+                          <span key={fixtureId}>
+                            {idx > 0 ? ', ' : null}
+                            <code className="mono">{fixtureId}</code>
+                          </span>
+                        ))}
                       </p>
                     )}
                     {step.error && (
