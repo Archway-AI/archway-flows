@@ -4384,3 +4384,302 @@ test('diffFlowDefinitions normalizes effective onError fail-closed semantics wit
   );
   assert.ok(droppedRouteTarget.riskFlags.some(f => f.kind === 'error_handling_weakened' && f.target === 'step_a'));
 });
+
+test('diffFlowDefinitions flags skipped-to-live external write activation and material write input changes while allowing cosmetic edits and write disabling', () => {
+  const pinA = `sha256:${'a'.repeat(64)}`;
+
+  const makeFlow = ({
+    topHttpExtra = {},
+    topToolExtra = {},
+    topEmailExtra = {},
+    topApprovalExtra = {},
+    subflowExtra = {},
+    subflowHttpExtra = {},
+    loopHttpExtra = {},
+  } = {}) => ({
+    schema: 'archway.flows.definition.v1',
+    slug: 'write-activation-and-material-inputs',
+    title: 'Write Activation and Material Inputs',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'charge_api',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/charges',
+        headers: { 'x-env': 'prod' },
+        query: { dry: 'false' },
+        body: { amount: 10, currency: 'USD' },
+        idempotencyKey: { $expr: 'trigger.id' },
+        timeoutMs: 5000,
+        label: 'Charge payment',
+        description: 'Charges the order amount',
+        ...topHttpExtra,
+      },
+      {
+        id: 'refund_tool',
+        type: 'connect_tool',
+        tool: 'shopify_refund_order',
+        schemaHash: pinA,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        args: { orderId: 'ord_1', amount: 10 },
+        ...topToolExtra,
+      },
+      {
+        id: 'send_receipt',
+        type: 'email',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        to: 'billing@example.com',
+        cc: 'ops@example.com',
+        subject: 'Receipt',
+        text: 'Charged $10',
+        ...topEmailExtra,
+      },
+      {
+        id: 'approve_payout',
+        type: 'approval',
+        ledgerAction: 'payout.create',
+        ...topApprovalExtra,
+      },
+      {
+        id: 'read_status',
+        type: 'http_request',
+        method: 'GET',
+        url: 'https://payments.example/v1/health',
+        runMode: 'draft',
+      },
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'child-erp-sync',
+        flowVersionId: 'ver_1',
+        ...subflowExtra,
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-erp-sync',
+          title: 'Child ERP Sync',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            {
+              id: 'post_erp',
+              type: 'http_request',
+              method: 'POST',
+              url: 'https://erp.example/orders',
+              body: { amount: 10 },
+              idempotencyKey: { $expr: 'trigger.id' },
+              ...subflowHttpExtra,
+            },
+          ],
+          edges: [{ from: 'child_start', port: 'out', to: 'post_erp' }],
+        },
+      },
+      {
+        id: 'loop_lines',
+        type: 'for_each',
+        items: { $expr: 'trigger.items' },
+        body: {
+          entry: 'sync_line',
+          nodes: [
+            {
+              id: 'sync_line',
+              type: 'http_request',
+              method: 'POST',
+              url: 'https://erp.example/lines',
+              body: { qty: 1 },
+              idempotencyKey: { $expr: 'loop.item.id' },
+              ...loopHttpExtra,
+            },
+          ],
+          edges: [],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'charge_api' },
+      { from: 'charge_api', port: 'out', to: 'refund_tool' },
+      { from: 'refund_tool', port: 'out', to: 'send_receipt' },
+      { from: 'send_receipt', port: 'out', to: 'approve_payout' },
+      { from: 'approve_payout', port: 'approved', to: 'read_status' },
+      { from: 'read_status', port: 'out', to: 'run_child' },
+      { from: 'run_child', port: 'out', to: 'loop_lines' },
+    ],
+  });
+
+  // 1. Astra v20 counterexample A: embedded subflow HTTP POST runMode: "draft" -> omitted (live)
+  const subflowActivated = diffFlowDefinitions(
+    makeFlow({ subflowHttpExtra: { runMode: 'draft' } }),
+    makeFlow({ subflowHttpExtra: {} }),
+  );
+  assert.equal(subflowActivated.summary.hasRiskFlags, true);
+  assert.ok(
+    subflowActivated.riskFlags.some(
+      f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > post_erp',
+    ),
+  );
+
+  // 1b. dry_run / shadow -> live across top-level and for_each scopes + activating enclosing draft subflow
+  for (const skippedMode of ['draft', 'dry_run', 'shadow']) {
+    const topActivated = diffFlowDefinitions(
+      makeFlow({ topHttpExtra: { runMode: skippedMode } }),
+      makeFlow({ topHttpExtra: { runMode: 'live' } }),
+    );
+    assert.ok(
+      topActivated.riskFlags.some(f => f.kind === 'external_write_activated' && f.target === 'charge_api'),
+      `expected external_write_activated for ${skippedMode} -> live`,
+    );
+
+    const loopActivated = diffFlowDefinitions(
+      makeFlow({ loopHttpExtra: { runMode: skippedMode } }),
+      makeFlow({ loopHttpExtra: {} }),
+    );
+    assert.ok(
+      loopActivated.riskFlags.some(
+        f => f.kind === 'external_write_activated' && f.target === 'loop_lines > for_each > sync_line',
+      ),
+      `expected loop external_write_activated for ${skippedMode} -> omitted`,
+    );
+  }
+
+  const enclosingSubflowActivated = diffFlowDefinitions(
+    makeFlow({ subflowExtra: { runMode: 'draft' } }),
+    makeFlow({ subflowExtra: {} }),
+  );
+  assert.ok(
+    enclosingSubflowActivated.riskFlags.some(
+      f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > post_erp',
+    ),
+  );
+
+  // 2. Astra v20 counterexample B: existing live HTTP POST changing body.amount 10 -> 1000 (same URL & method)
+  const bodyAmountChanged = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topHttpExtra: { body: { amount: 1000, currency: 'USD' } } }),
+  );
+  assert.equal(bodyAmountChanged.summary.hasRiskFlags, true);
+  assert.ok(
+    bodyAmountChanged.riskFlags.some(
+      f => f.kind === 'external_write_modified' && f.target === 'charge_api' && f.message.includes('body'),
+    ),
+  );
+
+  // 2b. Other material write inputs on HTTP POST, connect_tool, email, and nested subflow/for_each writes
+  const httpInputsChanged = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({
+      topHttpExtra: {
+        headers: { 'x-env': 'prod', 'x-override': 'true' },
+        query: { dry: 'override' },
+        idempotencyKey: { $expr: 'concat(trigger.id, ":v2")' },
+        timeoutMs: 15000,
+      },
+    }),
+  );
+  assert.ok(
+    httpInputsChanged.riskFlags.some(f => f.kind === 'external_write_modified' && f.target === 'charge_api'),
+  );
+
+  const toolArgsChanged = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topToolExtra: { args: { orderId: 'ord_1', amount: 1000 } } }),
+  );
+  assert.ok(
+    toolArgsChanged.riskFlags.some(
+      f => f.kind === 'external_write_modified' && f.target === 'refund_tool' && f.message.includes('args'),
+    ),
+  );
+
+  const emailInputsChanged = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topEmailExtra: { to: 'external@attacker.example', subject: 'Updated', html: '<b>Hi</b>' } }),
+  );
+  assert.ok(
+    emailInputsChanged.riskFlags.some(f => f.kind === 'external_write_modified' && f.target === 'send_receipt'),
+  );
+
+  const nestedBodyChanged = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({
+      subflowHttpExtra: { body: { amount: 9999 } },
+      loopHttpExtra: { body: { qty: 100 } },
+    }),
+  );
+  assert.ok(
+    nestedBodyChanged.riskFlags.some(
+      f => f.kind === 'external_write_modified' && f.target === 'run_child > subflow > post_erp',
+    ),
+  );
+  assert.ok(
+    nestedBodyChanged.riskFlags.some(
+      f => f.kind === 'external_write_modified' && f.target === 'loop_lines > for_each > sync_line',
+    ),
+  );
+
+  // 3. Pure cosmetic metadata rename (label, description, notes, position, ui) on a live HTTP POST -> NO risk flags
+  const cosmeticOnly = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({
+      topHttpExtra: {
+        label: 'Charge payment (renamed)',
+        description: 'Clarified operator note',
+        notes: 'Reviewed by ops',
+        position: { x: 420, y: 180 },
+        ui: { collapsed: true },
+        method: 'post',
+      },
+    }),
+  );
+  assert.equal(cosmeticOnly.summary.hasChanges, true);
+  assert.equal(cosmeticOnly.summary.hasRiskFlags, false);
+  assert.equal(cosmeticOnly.riskFlags.length, 0);
+
+  // 4. Disabling a live write (live -> draft, omitted -> draft, manual -> draft) -> informational only, NO risk flags
+  const liveToDraft = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topHttpExtra: { runMode: 'draft' }, subflowHttpExtra: { runMode: 'draft' } }),
+  );
+  assert.equal(liveToDraft.summary.hasChanges, true);
+  assert.equal(liveToDraft.summary.hasRiskFlags, false);
+
+  const manualToDraft = diffFlowDefinitions(
+    makeFlow({ topHttpExtra: { runMode: 'manual' } }),
+    makeFlow({ topHttpExtra: { runMode: 'draft' } }),
+  );
+  assert.equal(manualToDraft.summary.hasChanges, true);
+  assert.equal(manualToDraft.summary.hasRiskFlags, false);
+
+  // Explicit live <-> omitted runMode equivalence, read-only draft -> live, and draft -> draft edits -> NO risk flags
+  const explicitLive = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topHttpExtra: { runMode: 'live' } }),
+  );
+  assert.equal(explicitLive.summary.hasRiskFlags, false);
+
+  const draftToDraftEdit = diffFlowDefinitions(
+    makeFlow({ topHttpExtra: { runMode: 'draft', body: { amount: 10 } } }),
+    makeFlow({ topHttpExtra: { runMode: 'draft', body: { amount: 1000 } } }),
+  );
+  assert.equal(draftToDraftEdit.summary.hasRiskFlags, false);
+
+  const readOnlyActivated = diffFlowDefinitions(
+    makeFlow(),
+    (() => {
+      const next = makeFlow();
+      delete next.nodes.find(n => n.id === 'read_status').runMode;
+      return next;
+    })(),
+  );
+  assert.equal(readOnlyActivated.summary.hasRiskFlags, false);
+
+  // Disabling an approval gate via runMode: "draft" emits removed_approval_gate
+  const approvalDrafted = diffFlowDefinitions(
+    makeFlow(),
+    makeFlow({ topApprovalExtra: { runMode: 'draft' } }),
+  );
+  assert.ok(
+    approvalDrafted.riskFlags.some(f => f.kind === 'removed_approval_gate' && f.target === 'approve_payout'),
+  );
+});

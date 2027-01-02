@@ -525,8 +525,6 @@ async function main() {
   }
   const simulate250Batch = summarizeSamplesMs(simulate250Samples, 1);
   const simulate250PerItem = summarizeSamplesMs(simulate250Samples, 250);
-  const exprShareOfEndToEndPct =
-    simulate250Batch.p50Ms > 0 ? round((exprCachedBatch.p50Ms / simulate250Batch.p50Ms) * 100, 1) : 0;
 
   // 5. Microbenchmark: importShopifyFlow + importN8nWorkflow across all 12 migration-corpus fixtures
   const corpusFixtures = loadMigrationCorpusFixtures();
@@ -686,7 +684,6 @@ async function main() {
           stepsExecutedPerRun: simulate250StepCount,
           suppressedExternalWritesPerRun: simulate250SuppressedWrites,
           executedExternalWrites: 0,
-          exprShareOfEndToEndPct,
           errors: simulate250Errors,
           run: simulate250Batch,
           perItem: simulate250PerItem,
@@ -796,8 +793,8 @@ async function main() {
       '',
       formatTable('End-to-End Workflow Simulations:', e2eRows),
       '',
-      `AST parse cache speedup (250x4 exprs, uncached baseline without cache-clear): ${m.kernelExprForEach250.speedupFactor}x eval (${m.kernelExprForEach250.parseOnlySpeedupFactor}x parse-only, ${m.kernelExprForEach250.warmCacheHitRate}% warm hit rate, 0 uncached cache touches, 0 errors)`,
-      `250-item Shopify dry-run workflow: ${e2e.simulateForEach250Workflow.stepsExecutedPerRun} steps (${e2e.simulateForEach250Workflow.suppressedExternalWritesPerRun} suppressed writes, 0 executed writes, cached expr eval ~${e2e.simulateForEach250Workflow.exprShareOfEndToEndPct}% of full dry-run p50)`,
+      `AST parse cache speedup (250x4 exprs, ${m.kernelExprForEach250.uncachedBatch.iterations} paired trials, uncached baseline without cache-clear): ${m.kernelExprForEach250.speedupFactor}x eval (${m.kernelExprForEach250.parseOnlySpeedupFactor}x parse-only, ${m.kernelExprForEach250.warmCacheHitRate}% warm hit rate, ${m.kernelExprForEach250.uncachedCacheTouches} uncached cache touches, ${m.kernelExprForEach250.errors} errors)`,
+      `250-item Shopify dry-run workflow (${e2e.simulateForEach250Workflow.run.iterations} runs, measured independently): p50=${e2e.simulateForEach250Workflow.run.p50Ms.toFixed(3)} ms, p95=${e2e.simulateForEach250Workflow.run.p95Ms.toFixed(3)} ms, p99=${e2e.simulateForEach250Workflow.run.p99Ms.toFixed(3)} ms (${e2e.simulateForEach250Workflow.perItem.opsPerSec.toLocaleString()} item/s, ${e2e.simulateForEach250Workflow.stepsExecutedPerRun} steps, ${e2e.simulateForEach250Workflow.suppressedExternalWritesPerRun} suppressed writes, ${e2e.simulateForEach250Workflow.executedExternalWrites} executed writes)`,
       `Errors: expr=${m.kernelExprForEach250.errors}, validate=${m.validateExamples32.errors}, sim250=${e2e.simulateForEach250Workflow.errors}, simStandalone=${e2e.simulateStandalone10.errors}, import=${m.importMigrationCorpus12.errors}, diff=${m.diffWorkflows.errors}${m.wasmValidateExamples32.wasmAvailable ? `, wasm=${m.wasmValidateExamples32.errors}` : ''}`,
     ].join('\n') + '\n',
   );

@@ -3165,6 +3165,175 @@ test('diff --fail-on-risk exits 2 on embedded subflow, nested for_each, and warr
   }
 });
 
+test('diff --fail-on-risk catches draft-to-live write activation and live write input changes while passing cosmetic renames and live-to-draft disabling', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-diff-v20-'));
+  t.after(async () => { await rm(workDir, { recursive: true, force: true }); });
+
+  const pinA = `sha256:${'a'.repeat(64)}`;
+  const baseFlow = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'cli-write-activation-risk',
+    title: 'CLI Write Activation Risk',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'charge_api',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://payments.example/v1/charges',
+        body: { amount: 10, currency: 'USD' },
+        idempotencyKey: { $expr: 'trigger.id' },
+        label: 'Charge payment',
+      },
+      {
+        id: 'refund_tool',
+        type: 'connect_tool',
+        tool: 'shopify_refund_order',
+        schemaHash: pinA,
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: 'trigger.id' },
+        args: { orderId: 'ord_1', amount: 10 },
+      },
+      {
+        id: 'run_child',
+        type: 'subflow',
+        flowSlug: 'child-erp-sync',
+        flowVersionId: 'ver_1',
+        definition: {
+          schema: 'archway.flows.definition.v1',
+          slug: 'child-erp-sync',
+          title: 'Child ERP Sync',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'child_start', type: 'subflow' },
+          nodes: [
+            {
+              id: 'post_erp',
+              type: 'http_request',
+              method: 'POST',
+              url: 'https://erp.example/orders',
+              body: { amount: 10 },
+              idempotencyKey: { $expr: 'trigger.id' },
+              runMode: 'draft',
+            },
+          ],
+          edges: [{ from: 'child_start', port: 'out', to: 'post_erp' }],
+        },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'charge_api' },
+      { from: 'charge_api', port: 'out', to: 'refund_tool' },
+      { from: 'refund_tool', port: 'out', to: 'run_child' },
+    ],
+  };
+
+  const basePath = join(workDir, 'base.flow.json');
+  await writeFile(basePath, JSON.stringify(baseFlow, null, 2));
+
+  // 1. Embedded subflow HTTP POST changing runMode: "draft" -> omitted (live) exits 2
+  const activated = structuredClone(baseFlow);
+  delete (activated.nodes[2]!.definition!.nodes[0] as Record<string, unknown>).runMode;
+  const activatedPath = join(workDir, 'subflow-write-activated.flow.json');
+  await writeFile(activatedPath, JSON.stringify(activated, null, 2));
+
+  const activatedJson = capture();
+  assert.equal(await runCli(['diff', basePath, activatedPath, '--fail-on-risk', '--json'], activatedJson.io), 2);
+  const activatedOut = JSON.parse(activatedJson.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    summary: { hasRiskFlags: boolean };
+    riskFlags: Array<{ kind: string; target: string; message: string }>;
+  };
+  assert.equal(activatedOut.ok, false);
+  assert.equal(activatedOut.riskGateFailed, true);
+  assert.equal(activatedOut.summary.hasRiskFlags, true);
+  assert.ok(
+    activatedOut.riskFlags.some(
+      f => f.kind === 'external_write_activated' && f.target === 'run_child > subflow > post_erp',
+    ),
+  );
+
+  // 2. Existing live HTTP POST changing body.amount 10 -> 1000 (same URL & method) exits 2
+  const amountChanged = structuredClone(baseFlow);
+  (amountChanged.nodes[0]!.body as { amount: number }).amount = 1000;
+  const amountChangedPath = join(workDir, 'live-http-amount-changed.flow.json');
+  await writeFile(amountChangedPath, JSON.stringify(amountChanged, null, 2));
+
+  const amountJson = capture();
+  assert.equal(await runCli(['diff', basePath, amountChangedPath, '--fail-on-risk', '--json'], amountJson.io), 2);
+  const amountOut = JSON.parse(amountJson.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    summary: { hasRiskFlags: boolean };
+    riskFlags: Array<{ kind: string; target: string; message: string }>;
+  };
+  assert.equal(amountOut.ok, false);
+  assert.equal(amountOut.riskGateFailed, true);
+  assert.equal(amountOut.summary.hasRiskFlags, true);
+  assert.ok(
+    amountOut.riskFlags.some(
+      f => f.kind === 'external_write_modified' && f.target === 'charge_api' && f.message.includes('body'),
+    ),
+  );
+
+  // 2b. Existing live connect_tool changing args.amount exits 2
+  const toolArgsChanged = structuredClone(baseFlow);
+  (toolArgsChanged.nodes[1]!.args as { amount: number }).amount = 1000;
+  const toolArgsPath = join(workDir, 'live-tool-args-changed.flow.json');
+  await writeFile(toolArgsPath, JSON.stringify(toolArgsChanged, null, 2));
+
+  const toolArgsJson = capture();
+  assert.equal(await runCli(['diff', basePath, toolArgsPath, '--fail-on-risk', '--json'], toolArgsJson.io), 2);
+  const toolArgsOut = JSON.parse(toolArgsJson.out()) as {
+    riskFlags: Array<{ kind: string; target: string }>;
+  };
+  assert.ok(
+    toolArgsOut.riskFlags.some(f => f.kind === 'external_write_modified' && f.target === 'refund_tool'),
+  );
+
+  // 3. Pure cosmetic rename (label + position) on live HTTP POST exits 0 under --fail-on-risk
+  const cosmeticRenamed = structuredClone(baseFlow);
+  (cosmeticRenamed.nodes[0] as Record<string, unknown>).label = 'Charge payment (updated label)';
+  (cosmeticRenamed.nodes[0] as Record<string, unknown>).position = { x: 240, y: 120 };
+  const cosmeticPath = join(workDir, 'live-http-cosmetic.flow.json');
+  await writeFile(cosmeticPath, JSON.stringify(cosmeticRenamed, null, 2));
+
+  const cosmeticJson = capture();
+  assert.equal(await runCli(['diff', basePath, cosmeticPath, '--fail-on-risk', '--json'], cosmeticJson.io), 0);
+  const cosmeticOut = JSON.parse(cosmeticJson.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    summary: { hasChanges: boolean; hasRiskFlags: boolean };
+    riskFlags: unknown[];
+  };
+  assert.equal(cosmeticOut.ok, true);
+  assert.equal(cosmeticOut.riskGateFailed, false);
+  assert.equal(cosmeticOut.summary.hasChanges, true);
+  assert.equal(cosmeticOut.summary.hasRiskFlags, false);
+  assert.equal(cosmeticOut.riskFlags.length, 0);
+
+  // 4. Disabling a live write (live -> draft) exits 0 under --fail-on-risk
+  const disabledWrite = structuredClone(baseFlow);
+  (disabledWrite.nodes[0] as Record<string, unknown>).runMode = 'draft';
+  const disabledPath = join(workDir, 'live-http-disabled.flow.json');
+  await writeFile(disabledPath, JSON.stringify(disabledWrite, null, 2));
+
+  const disabledJson = capture();
+  assert.equal(await runCli(['diff', basePath, disabledPath, '--fail-on-risk', '--json'], disabledJson.io), 0);
+  const disabledOut = JSON.parse(disabledJson.out()) as {
+    ok: boolean;
+    riskGateFailed: boolean;
+    summary: { hasChanges: boolean; hasRiskFlags: boolean };
+    riskFlags: unknown[];
+  };
+  assert.equal(disabledOut.ok, true);
+  assert.equal(disabledOut.riskGateFailed, false);
+  assert.equal(disabledOut.summary.hasChanges, true);
+  assert.equal(disabledOut.summary.hasRiskFlags, false);
+  assert.equal(disabledOut.riskFlags.length, 0);
+});
+
 test('doctor command reports local readiness cleanly in human and JSON modes', async () => {
   const human = capture();
   assert.equal(await runCli(['doctor'], human.io), 0);
