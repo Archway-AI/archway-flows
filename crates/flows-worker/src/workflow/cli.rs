@@ -81,7 +81,9 @@ impl<W: State> Execution<'_, W> {
         };
         self.run.validate_runner_queue(risk, runner_queue)?;
         let org = &self.run.org_id;
-        let key = step::idempotency_key(node, data)?;
+        let key = step::idempotency_key_with_ecma(node, data, || {
+            self.ctx.patched(step::ECMA_WHITESPACE_STEP_LLM_V1_PATCH)
+        })?;
         let binary = template(extra.get("binaryId").ok_or("CLI_INVALID_ARGUMENT")?, data)?;
         let binary_id = binary
             .as_str()

@@ -14,7 +14,7 @@ use super::{
     Execution, FlowRunInput, Output, State, Step, StepResult,
     agent::{AGENT_ECMA_WHITESPACE_V1_PATCH, self_approval, trim_agent_str},
     data::json_size,
-    step::idempotency_key,
+    step::{ECMA_WHITESPACE_STEP_LLM_V1_PATCH, idempotency_key_with_ecma},
     template,
 };
 use crate::activities::{
@@ -130,9 +130,19 @@ fn prepare_agent_loop(
     config: &Config,
     data: &Value,
 ) -> StepResult<LoopDispatch> {
-    prepare_agent_loop_with_ecma(run, profile, invocation, node, config, data, || true)
+    prepare_agent_loop_with_ecma(
+        run,
+        profile,
+        invocation,
+        node,
+        config,
+        data,
+        || true,
+        || true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_agent_loop_with_ecma(
     run: &FlowRunInput,
     profile: &str,
@@ -141,6 +151,7 @@ fn prepare_agent_loop_with_ecma(
     config: &Config,
     data: &Value,
     use_ecma: impl FnOnce() -> bool,
+    use_step_ecma: impl FnMut() -> bool,
 ) -> StepResult<LoopDispatch> {
     let llm_max_tokens = config
         .get("llm")
@@ -183,7 +194,7 @@ fn prepare_agent_loop_with_ecma(
     }
     let policy = config.mutation_policy.unwrap_or(MutationPolicy::ReadOnly);
     let pins = config.warrants.unwrap_or_default();
-    let key = idempotency_key(node, data)?;
+    let key = idempotency_key_with_ecma(node, data, use_step_ecma)?;
     let warrants = match policy {
         MutationPolicy::ReadOnly => {
             if !pins.is_empty() || !matches!(node.side_effects, None | Some(SideEffects::None)) {
@@ -368,6 +379,7 @@ impl<W: State> Execution<'_, W> {
             config,
             data,
             || self.ctx.patched(AGENT_ECMA_WHITESPACE_V1_PATCH),
+            || self.ctx.patched(ECMA_WHITESPACE_STEP_LLM_V1_PATCH),
         )?;
         let mut opts = loop_options(self.run.options(Some(node)), queue, request.timeout_ms);
         opts.cancellation_token = Some(step.cancel.clone());

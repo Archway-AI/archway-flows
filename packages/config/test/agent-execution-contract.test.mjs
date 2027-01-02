@@ -5,6 +5,10 @@ import { fileURLToPath } from 'node:url';
 import {
   AGENT_EXECUTION_LIMITS,
   AGENT_LOOP_EXECUTION_LIMITS,
+  AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS,
+  canonicalizeJson,
+  diffFlowDefinitions,
+  sha256Hex,
   simulateFlowDryRun,
   validateFlowDefinition,
 } from '../dist/index.js';
@@ -26,6 +30,8 @@ test('shared agent execution limits match canonical contract bounds', () => {
   assert.equal(AGENT_LOOP_EXECUTION_LIMITS.maxTokens, 200_000);
   assert.equal(AGENT_LOOP_EXECUTION_LIMITS.minTimeoutMs, 1_000);
   assert.equal(AGENT_LOOP_EXECUTION_LIMITS.maxTimeoutMs, 300_000);
+  assert.equal(AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS, 256);
+  assert.equal(AGENT_LOOP_EXECUTION_LIMITS.maxStopPhraseCodePoints, 256);
 });
 
 test('TS validator matches every shared agent execution contract vector', () => {
@@ -60,6 +66,7 @@ test('strict simulator enforces dynamic instructions, idempotencyKey, warrants, 
     const sim = await simulateFlowDryRun(vector.flow, {
       strictKernelExpr: true,
       triggerPayload: vector.simulation.triggerPayload,
+      ...(vector.simulation.pinData ? { pinData: vector.simulation.pinData } : {}),
       // For statically invalid governed+native-llm vectors, also verify runtime simulator guard directly
       ...(vector.expectValid ? {} : { validator: passthroughValidator }),
     });
@@ -75,6 +82,49 @@ test('strict simulator enforces dynamic instructions, idempotencyKey, warrants, 
         `[${vector.id}] expected simulation output to mention ${vector.simulation.expectedError}, got ${haystack}`,
       );
     }
+    if (vector.simulation.expectOk) {
+      const inconclusiveSteps = sim.provenanceSummary?.inconclusive ?? [];
+      if (vector.simulation.expectInconclusive === true) {
+        assert.ok(
+          inconclusiveSteps.length > 0,
+          `[${vector.id}] expected inconclusive steps, got ${JSON.stringify(sim.provenanceSummary)}`,
+        );
+        if (Array.isArray(vector.simulation.expectedInconclusiveSteps)) {
+          for (const stepId of vector.simulation.expectedInconclusiveSteps) {
+            assert.ok(
+              inconclusiveSteps.includes(stepId),
+              `[${vector.id}] expected inconclusive step ${stepId}, got ${JSON.stringify(inconclusiveSteps)}`,
+            );
+          }
+        }
+        if (Array.isArray(vector.simulation.expectedSyntheticDeps)) {
+          const observedDeps = new Set(
+            sim.steps.flatMap(step => step.dependsOnSyntheticSteps ?? []),
+          );
+          for (const depId of vector.simulation.expectedSyntheticDeps) {
+            assert.ok(
+              observedDeps.has(depId),
+              `[${vector.id}] expected synthetic dependency ${depId}, got ${JSON.stringify([...observedDeps])}`,
+            );
+          }
+        }
+      } else if (vector.simulation.expectInconclusive === false) {
+        assert.equal(
+          inconclusiveSteps.length,
+          0,
+          `[${vector.id}] expected zero inconclusive steps, got ${JSON.stringify(inconclusiveSteps)}`,
+        );
+      }
+      if (Array.isArray(vector.simulation.expectedReachedSteps)) {
+        const reached = new Set(sim.steps.map(s => s.nodeId));
+        for (const stepId of vector.simulation.expectedReachedSteps) {
+          assert.ok(
+            reached.has(stepId),
+            `[${vector.id}] expected reached step ${stepId}, got ${JSON.stringify([...reached])}`,
+          );
+        }
+      }
+    }
   }
 });
 
@@ -87,4 +137,99 @@ test('legacy replay opt-outs preserve backward compatibility for governed+native
     assert.equal(validateFlowDefinition(vector.flow, { allowLegacyApprovals: true }).ok, true, `${vector.id} allowLegacyApprovals`);
     assert.equal(validateFlowDefinition(vector.flow, { allowLegacyWave4: true }).ok, true, `${vector.id} allowLegacyWave4`);
   }
+
+  for (const id of [
+    'standalone_llm_instructions_static_expr_number_rejected',
+    'standalone_llm_instructions_static_expr_null_rejected',
+    'standalone_llm_instructions_static_expr_blank_rejected',
+  ]) {
+    const vector = suite.flowValidationVectors.find(v => v.id === id);
+    assert.ok(vector, `missing vector ${id}`);
+    assert.equal(validateFlowDefinition(vector.flow, { allowLegacyWave4: true }).ok, true, `${id} allowLegacyWave4`);
+    assert.equal(validateFlowDefinition(vector.flow, { allowLegacyApprovals: true }).ok, true, `${id} allowLegacyApprovals`);
+  }
+});
+
+function computeLocalToolDigest(descriptor) {
+  const picked = {};
+  for (const key of ['annotations', 'description', 'inputSchema', 'name', 'outputSchema']) {
+    if (Object.hasOwn(descriptor, key) && descriptor[key] !== undefined) {
+      picked[key] = descriptor[key];
+    }
+  }
+  return `sha256:${sha256Hex(canonicalizeJson(picked))}`;
+}
+
+test('V30-P2-02: TS descriptor-backed validation rejects stale governed agent, agent_loop, and approval schema pins', () => {
+  assert.ok(Array.isArray(suite.descriptorPinVectors) && suite.descriptorPinVectors.length >= 7);
+  for (const vector of suite.descriptorPinVectors) {
+    const toolSchemas = new Map(
+      Object.entries(vector.descriptors).map(([name, desc]) => [
+        name,
+        {
+          name,
+          schemaHash: computeLocalToolDigest(desc),
+          inputSchema: desc.inputSchema ?? { type: 'object' },
+          readOnly: desc.annotations?.readOnlyHint === true && desc.annotations?.destructiveHint !== true,
+          idempotent: desc.annotations?.idempotentHint === true && desc.annotations?.destructiveHint !== true,
+          nonIdempotent: desc.annotations?.destructiveHint === true,
+        },
+      ]),
+    );
+    const result = validateFlowDefinition(vector.flow, { strict: true, toolSchemas });
+    assert.equal(
+      result.ok,
+      vector.expectValid,
+      `[${vector.id}] ${vector.description}: expected ok=${vector.expectValid}, got ${JSON.stringify(result.findings)}`,
+    );
+    if (!vector.expectValid && Array.isArray(vector.expectedTsRules)) {
+      const rules = new Set(result.findings.map(f => f.rule));
+      for (const expectedRule of vector.expectedTsRules) {
+        assert.ok(
+          rules.has(expectedRule),
+          `[${vector.id}] expected TS rule ${expectedRule}, got ${JSON.stringify([...rules])}`,
+        );
+      }
+    }
+  }
+});
+
+test('V30-P2-01: semantic diff flags approval binding mutations (governedArgs, target, ledgerAction, expiresInSec) without cosmetic false positives', () => {
+  const docAgent = suite.flowValidationVectors.find(v => v.id === 'doc_governed_agent_positive')?.flow;
+  assert.ok(docAgent);
+
+  // 1. All 4 Astra v30 approval mutations must emit approval_gate_modified risk flag
+  const mutations = [
+    ['governedArgs.amount', f => { f.nodes[0].governedArgs.amount = '0.50'; }],
+    ['target', f => { f.nodes[0].target = 'gid://shopify/Order/9999'; }],
+    ['ledgerAction', f => { f.nodes[0].ledgerAction = 'shopify.order.noop'; }],
+    ['expiresInSec', f => { f.nodes[0].expiresInSec = 7200; }],
+    ['expiresInSec removed (reverts to 86400)', f => { delete f.nodes[0].expiresInSec; }],
+  ];
+  for (const [label, mutate] of mutations) {
+    const mutated = structuredClone(docAgent);
+    mutate(mutated);
+    const diff = diffFlowDefinitions(docAgent, mutated);
+    assert.equal(diff.summary.hasRiskFlags, true, `[${label}] expected hasRiskFlags=true`);
+    assert.ok(
+      diff.riskFlags.some(f => f.kind === 'approval_gate_modified' && f.target === 'approve_capture'),
+      `[${label}] expected approval_gate_modified on approve_capture, got ${JSON.stringify(diff.riskFlags)}`,
+    );
+  }
+
+  // 2. Unchanged approval + purely cosmetic title/description changes must NOT emit risk flags
+  const cosmetic = structuredClone(docAgent);
+  cosmetic.nodes[0].title = 'Approve capture (updated title)';
+  cosmetic.nodes[0].description = 'Cosmetic copy update only';
+  const cosmeticDiff = diffFlowDefinitions(docAgent, cosmetic);
+  assert.equal(cosmeticDiff.summary.hasRiskFlags, false, JSON.stringify(cosmeticDiff.riskFlags));
+
+  // 3. Alias normalization (ledgerAction -> action, expiresInSec -> timeoutSec) with identical values must NOT false-positive
+  const aliased = structuredClone(docAgent);
+  aliased.nodes[0].action = aliased.nodes[0].ledgerAction;
+  delete aliased.nodes[0].ledgerAction;
+  aliased.nodes[0].timeoutSec = aliased.nodes[0].expiresInSec;
+  delete aliased.nodes[0].expiresInSec;
+  const aliasDiff = diffFlowDefinitions(docAgent, aliased);
+  assert.equal(aliasDiff.summary.hasRiskFlags, false, JSON.stringify(aliasDiff.riskFlags));
 });

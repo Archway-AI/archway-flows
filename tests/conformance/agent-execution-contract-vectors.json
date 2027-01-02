@@ -4057,6 +4057,1874 @@
         "expectOk": false,
         "expectedError": "WARRANT_ALREADY_CONSUMED"
       }
+    },
+    {
+      "id": "pinned_agent_valid_preflight_sim_accepted",
+      "description": "Pinned governed agent with valid dynamic instructions and valid warrant passes strict dry-run cleanly.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-valid-preflight",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": {
+              "$expr": "trigger.payload.instructions"
+            },
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD",
+            "instructions": "Inspect order and capture payment."
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "captured": true,
+            "summary": "pinned capture ok"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": false
+      }
+    },
+    {
+      "id": "pinned_agent_missing_dynamic_instructions_sim_rejected",
+      "description": "Pinned agent output must NOT bypass strict dynamic instructions preflight when trigger instructions are missing.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-missing-instructions",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": {
+              "$expr": "trigger.payload.instructions"
+            },
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "captured": true,
+            "summary": "pinned"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "AGENT_MODEL_ERROR"
+      }
+    },
+    {
+      "id": "pinned_agent_loop_missing_dynamic_instructions_sim_rejected",
+      "description": "Pinned agent_loop output must NOT bypass strict dynamic instructions preflight when trigger instructions are missing.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-loop-missing-instructions",
+        "title": "Warranted Agent Loop Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent_loop",
+            "instructions": {
+              "$expr": "trigger.payload.instructions"
+            },
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "mutationPolicy": "warrant_required",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+              }
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "status": "completed",
+            "output": {
+              "captured": true
+            }
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_AGENT_LOOP"
+      }
+    },
+    {
+      "id": "pinned_agent_duplicate_warrant_consumption_sim_rejected",
+      "description": "Pinned first governed agent still consumes approval warrant so second governed agent fails with WARRANT_ALREADY_CONSUMED.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-dup-warrant",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "id": "triage_and_capture_second",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture-second:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          },
+          {
+            "from": "triage_and_capture",
+            "port": "out",
+            "to": "triage_and_capture_second"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD",
+            "instructions": "Inspect order and capture payment."
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "captured": true,
+            "summary": "pinned first"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_ALREADY_CONSUMED"
+      }
+    },
+    {
+      "id": "pinned_agent_loop_duplicate_warrant_consumption_sim_rejected",
+      "description": "Pinned first warranted agent_loop still consumes approval warrant so second warranted agent_loop fails with WARRANT_ALREADY_CONSUMED.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-loop-dup-warrant",
+        "title": "Warranted Agent Loop Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent_loop",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "mutationPolicy": "warrant_required",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+              }
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "id": "triage_loop_second",
+            "type": "agent_loop",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "mutationPolicy": "warrant_required",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('loop-capture-second:', trigger.payload.id)"
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+              }
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          },
+          {
+            "from": "triage_and_capture",
+            "port": "out",
+            "to": "triage_loop_second"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD",
+            "instructions": "Inspect order and capture payment."
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "status": "completed",
+            "output": {
+              "captured": true
+            }
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_ALREADY_CONSUMED"
+      }
+    },
+    {
+      "id": "pinned_agent_dynamic_warrant_tool_mismatch_sim_rejected",
+      "description": "Pinned governed agent still rejects dynamic approval governedTool mismatching allowedTools.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-dynamic-warrant-mismatch",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": {
+              "$expr": "trigger.payload.tool"
+            },
+            "governedSchemaHash": {
+              "$expr": "trigger.payload.schemaHash"
+            },
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#1042",
+            "total_price": "920.00",
+            "currency": "USD",
+            "instructions": "Inspect order and capture payment.",
+            "tool": "stripe_refund_charge",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+          }
+        },
+        "pinData": {
+          "triage_and_capture": {
+            "captured": true,
+            "summary": "pinned"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_BINDING_MISMATCH"
+      }
+    },
+    {
+      "id": "pinned_agent_synthetic_instructions_inconclusive",
+      "description": "Pinned agent whose dynamic instructions read from an unpinned upstream synthetic step is marked inconclusive rather than verified.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-agent-synthetic-instructions",
+        "title": "Pinned agent with synthetic instructions",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "read",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "triage",
+            "type": "agent",
+            "instructions": {
+              "$expr": "steps.read.output.prompt"
+            },
+            "allowedTools": [
+              "shopify_get_order"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+            },
+            "maxSteps": 3,
+            "timeoutMs": 15000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "read"
+          },
+          {
+            "from": "read",
+            "port": "out",
+            "to": "triage"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "gid://shopify/Order/1"
+        },
+        "pinData": {
+          "triage": {
+            "summary": "pinned summary"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "triage"
+        ],
+        "expectedSyntheticDeps": [
+          "read"
+        ]
+      }
+    },
+    {
+      "id": "foreach_direct_lookup_results_branch_inconclusive",
+      "description": "Downstream branch over for_each.output.results returning unpinned lookup directly is marked inconclusive.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "foreach-direct-lookup-inconclusive",
+        "title": "For-each direct lookup results branch",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "orders",
+            "type": "for_each",
+            "items": {
+              "$expr": "trigger.orders"
+            },
+            "body": [
+              {
+                "id": "lookup_order",
+                "type": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+                "sideEffects": "none",
+                "args": {
+                  "order_id": {
+                    "$expr": "loop.item.id"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "check_paid",
+            "type": "branch",
+            "condition": {
+              "op": "any",
+              "path": "steps.orders.output.results",
+              "where": {
+                "op": "eq",
+                "path": "financial_status",
+                "value": "paid"
+              }
+            }
+          },
+          {
+            "id": "paid_path",
+            "type": "noop"
+          },
+          {
+            "id": "unpaid_path",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "orders"
+          },
+          {
+            "from": "orders",
+            "port": "after_loop",
+            "to": "check_paid"
+          },
+          {
+            "from": "check_paid",
+            "port": "true",
+            "to": "paid_path"
+          },
+          {
+            "from": "check_paid",
+            "port": "false",
+            "to": "unpaid_path"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "orders": [
+            {
+              "id": "ord_1"
+            },
+            {
+              "id": "ord_2"
+            }
+          ]
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "check_paid"
+        ],
+        "expectedSyntheticDeps": [
+          "lookup_order"
+        ]
+      }
+    },
+    {
+      "id": "foreach_lookup_transform_results_branch_inconclusive",
+      "description": "Downstream branch over for_each.output.results from unpinned lookup plus transform is marked inconclusive.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "foreach-lookup-transform-inconclusive",
+        "title": "For-each lookup plus transform results branch",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "orders",
+            "type": "for_each",
+            "items": {
+              "$expr": "trigger.orders"
+            },
+            "body": [
+              {
+                "id": "lookup_order",
+                "type": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+                "sideEffects": "none",
+                "args": {
+                  "order_id": {
+                    "$expr": "loop.item.id"
+                  }
+                }
+              },
+              {
+                "id": "extract_status",
+                "type": "transform",
+                "input": {
+                  "$expr": "steps.lookup_order.output"
+                },
+                "fields": {
+                  "financial_status": {
+                    "$expr": "steps.lookup_order.output.financial_status"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "check_paid",
+            "type": "branch",
+            "condition": {
+              "op": "any",
+              "path": "steps.orders.output.results",
+              "where": {
+                "op": "eq",
+                "path": "financial_status",
+                "value": "paid"
+              }
+            }
+          },
+          {
+            "id": "paid_path",
+            "type": "noop"
+          },
+          {
+            "id": "unpaid_path",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "orders"
+          },
+          {
+            "from": "orders",
+            "port": "after_loop",
+            "to": "check_paid"
+          },
+          {
+            "from": "check_paid",
+            "port": "true",
+            "to": "paid_path"
+          },
+          {
+            "from": "check_paid",
+            "port": "false",
+            "to": "unpaid_path"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "orders": [
+            {
+              "id": "ord_1"
+            }
+          ]
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "check_paid"
+        ],
+        "expectedSyntheticDeps": [
+          "lookup_order"
+        ]
+      }
+    },
+    {
+      "id": "foreach_lookup_transform_pinned_branch_verified",
+      "description": "Pinning the lookup inside for_each resolves inconclusive taint and verifies the downstream paid branch.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "foreach-lookup-transform-pinned",
+        "title": "For-each lookup plus transform results branch",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "orders",
+            "type": "for_each",
+            "items": {
+              "$expr": "trigger.orders"
+            },
+            "body": [
+              {
+                "id": "lookup_order",
+                "type": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+                "sideEffects": "none",
+                "args": {
+                  "order_id": {
+                    "$expr": "loop.item.id"
+                  }
+                }
+              },
+              {
+                "id": "extract_status",
+                "type": "transform",
+                "input": {
+                  "$expr": "steps.lookup_order.output"
+                },
+                "fields": {
+                  "financial_status": {
+                    "$expr": "steps.lookup_order.output.financial_status"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "check_paid",
+            "type": "branch",
+            "condition": {
+              "op": "any",
+              "path": "steps.orders.output.results",
+              "where": {
+                "op": "eq",
+                "path": "financial_status",
+                "value": "paid"
+              }
+            }
+          },
+          {
+            "id": "paid_path",
+            "type": "noop"
+          },
+          {
+            "id": "unpaid_path",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "orders"
+          },
+          {
+            "from": "orders",
+            "port": "after_loop",
+            "to": "check_paid"
+          },
+          {
+            "from": "check_paid",
+            "port": "true",
+            "to": "paid_path"
+          },
+          {
+            "from": "check_paid",
+            "port": "false",
+            "to": "unpaid_path"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "orders": [
+            {
+              "id": "ord_1"
+            }
+          ]
+        },
+        "pinData": {
+          "lookup_order": {
+            "financial_status": "paid"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": false,
+        "expectedReachedSteps": [
+          "paid_path"
+        ]
+      }
+    },
+    {
+      "id": "foreach_lookup_count_only_branch_verified",
+      "description": "Downstream branch checking only for_each.output.count on real trigger items stays verified despite unpinned body lookup.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "foreach-lookup-count-verified",
+        "title": "For-each count-only branch remains verified",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "orders",
+            "type": "for_each",
+            "items": {
+              "$expr": "trigger.orders"
+            },
+            "body": [
+              {
+                "id": "lookup_order",
+                "type": "connect_tool",
+                "tool": "shopify_get_order",
+                "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+                "sideEffects": "none",
+                "args": {
+                  "order_id": {
+                    "$expr": "loop.item.id"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "check_count",
+            "type": "branch",
+            "condition": {
+              "op": "gt",
+              "path": "steps.orders.output.count",
+              "value": 0
+            }
+          },
+          {
+            "id": "has_orders",
+            "type": "noop"
+          },
+          {
+            "id": "no_orders",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "orders"
+          },
+          {
+            "from": "orders",
+            "port": "after_loop",
+            "to": "check_count"
+          },
+          {
+            "from": "check_count",
+            "port": "true",
+            "to": "has_orders"
+          },
+          {
+            "from": "check_count",
+            "port": "false",
+            "to": "no_orders"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "orders": [
+            {
+              "id": "ord_1"
+            }
+          ]
+        },
+        "expectOk": true,
+        "expectInconclusive": false,
+        "expectedReachedSteps": [
+          "has_orders"
+        ]
+      }
+    },
+    {
+      "id": "idempotency_key_unpinned_lookup_inconclusive",
+      "description": "Unpinned synthetic lookup referenced in idempotencyKey marks the downstream write step inconclusive instead of verified.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "idemp-key-unpinned-lookup",
+        "title": "Idempotency key derived from read lookup",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "read",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "capture",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "steps.read.output.authorization_transaction_id"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              },
+              "amount": {
+                "$expr": "trigger.amount"
+              },
+              "currency": "USD"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "read"
+          },
+          {
+            "from": "read",
+            "port": "out",
+            "to": "capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_1",
+          "amount": "10.00"
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "capture"
+        ],
+        "expectedSyntheticDeps": [
+          "read"
+        ]
+      }
+    },
+    {
+      "id": "idempotency_key_pinned_null_lookup_rejected",
+      "description": "Pinning lookup authorization_transaction_id to null fails strict idempotency preflight with MISSING_IDEMPOTENCY_KEY.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "idemp-key-pinned-null",
+        "title": "Idempotency key derived from read lookup",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "read",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "capture",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "steps.read.output.authorization_transaction_id"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              },
+              "amount": {
+                "$expr": "trigger.amount"
+              },
+              "currency": "USD"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "read"
+          },
+          {
+            "from": "read",
+            "port": "out",
+            "to": "capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_1",
+          "amount": "10.00"
+        },
+        "pinData": {
+          "read": {
+            "authorization_transaction_id": null
+          }
+        },
+        "expectOk": false,
+        "expectedError": "MISSING_IDEMPOTENCY_KEY"
+      }
+    },
+    {
+      "id": "idempotency_key_pinned_valid_lookup_verified",
+      "description": "Pinning lookup authorization_transaction_id to tx-123 verifies the downstream write step cleanly.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "idemp-key-pinned-valid",
+        "title": "Idempotency key derived from read lookup",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "read",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "capture",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "steps.read.output.authorization_transaction_id"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              },
+              "amount": {
+                "$expr": "trigger.amount"
+              },
+              "currency": "USD"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "read"
+          },
+          {
+            "from": "read",
+            "port": "out",
+            "to": "capture"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_1",
+          "amount": "10.00"
+        },
+        "pinData": {
+          "read": {
+            "authorization_transaction_id": "tx-123"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": false
+      }
+    },
+    {
+      "id": "standalone_llm_instructions_static_expr_number_rejected",
+      "description": "Standalone llm instructions static numeric $expr rejected identically in TS and Rust/WASM.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-instr-static-num",
+        "title": "Standalone LLM instructions parity",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "42"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "expectedKernelCodes": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "cliValidate": true
+    },
+    {
+      "id": "standalone_llm_instructions_static_expr_null_rejected",
+      "description": "Standalone llm instructions static null $expr rejected identically in TS and Rust/WASM.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-instr-static-null",
+        "title": "Standalone LLM instructions parity",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "null"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "expectedKernelCodes": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "cliValidate": true
+    },
+    {
+      "id": "standalone_llm_instructions_static_expr_blank_rejected",
+      "description": "Standalone llm instructions static whitespace $expr rejected identically in TS and Rust/WASM.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-instr-static-blank",
+        "title": "Standalone LLM instructions parity",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "' '"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "expectedKernelCodes": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "cliValidate": true
+    },
+    {
+      "id": "standalone_llm_instructions_bom_rejected",
+      "description": "Standalone llm instructions U+FEFF (BOM) rejected under ECMAScript whitespace parity.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-instr-bom",
+        "title": "Standalone LLM instructions parity",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": "\ufeff"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "expectedKernelCodes": [
+        "INVALID_LLM_CONFIG"
+      ],
+      "cliValidate": true
+    },
+    {
+      "id": "standalone_llm_instructions_nel_accepted",
+      "description": "Standalone llm instructions U+0085 (NEL) accepted under ECMAScript whitespace parity.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-instr-nel",
+        "title": "Standalone LLM instructions parity",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": "\u0085"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "cliValidate": true
     }
   ],
   "agentWorkerVectors": [
@@ -5426,6 +7294,3217 @@
       },
       "expectOk": false,
       "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_agent_empty_output_schema_rejected",
+      "description": "Bounded agent rejects empty outputSchema: {} before any provider or tool call.",
+      "kind": "agent",
+      "request": {
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxSteps": 4,
+        "timeoutMs": 5000,
+        "outputSchema": {},
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_agent"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_OUTPUT_SCHEMA_INVALID"
+    },
+    {
+      "id": "worker_agent_duplicate_allowed_tools_rejected",
+      "description": "Bounded agent rejects duplicate allowedTools before any provider or tool call.",
+      "kind": "agent",
+      "request": {
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order",
+          "shopify_get_order"
+        ],
+        "maxSteps": 4,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_agent"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_MODEL_ERROR"
+    },
+    {
+      "id": "worker_loop_duplicate_allowed_tools_rejected",
+      "description": "agent_loop rejects duplicate allowedTools before any provider or tool call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order",
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_loop_stop_phrase_256_emoji_accepted",
+      "description": "agent_loop accepts 256 Unicode code points (512 UTF-16 units) stop phrase.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+      },
+      "expectOk": true
+    },
+    {
+      "id": "worker_loop_stop_phrase_257_ascii_rejected",
+      "description": "agent_loop rejects 257-character stop phrase before any provider or tool call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_loop_stop_phrase_257_emoji_rejected",
+      "description": "agent_loop rejects 257 Unicode code points stop phrase before any provider or tool call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_loop_stop_phrase_whitespace_rejected",
+      "description": "agent_loop rejects whitespace-only stop phrase before any provider or tool call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "   \t\n"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_loop_stop_phrase_bom_rejected",
+      "description": "agent_loop rejects U+FEFF (BOM) stop phrase before any provider or tool call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "\ufeff"
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
+    },
+    {
+      "id": "worker_loop_stop_phrase_nel_accepted",
+      "description": "agent_loop accepts U+0085 (NEL) stop phrase under ECMAScript whitespace parity.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "stopCondition": "\u0085"
+      },
+      "expectOk": true
+    }
+  ],
+  "descriptorPinVectors": [
+    {
+      "id": "descriptor_governed_agent_valid_pins_accepted",
+      "description": "Documented governed agent workflow passes descriptor-backed validation with live Shopify tool digests.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "shopify-warranted-agent-capture",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": true
+    },
+    {
+      "id": "descriptor_governed_agent_stale_write_pin_rejected",
+      "description": "Mutating governed agent + approval pins to a well-formed stale SHA-256 digest fails with SCHEMA_HASH_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "stale-governed-agent-pin",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "SCHEMA_HASH_MISMATCH"
+      ],
+      "expectedKernelCodes": [
+        "SCHEMA_HASH_MISMATCH"
+      ]
+    },
+    {
+      "id": "descriptor_governed_agent_stale_read_pin_rejected",
+      "description": "Mutating agent read-only schemaHashes pin to a stale SHA-256 digest fails with SCHEMA_HASH_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "stale-agent-read-pin",
+        "title": "Warranted Agent Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "SCHEMA_HASH_MISMATCH"
+      ],
+      "expectedKernelCodes": [
+        "SCHEMA_HASH_MISMATCH"
+      ]
+    },
+    {
+      "id": "descriptor_warranted_agent_loop_valid_pins_accepted",
+      "description": "Documented warranted agent_loop workflow passes descriptor-backed validation with live Shopify tool digests.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "shopify-warranted-agent-loop-capture",
+        "title": "Warranted Agent Loop Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent_loop",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "mutationPolicy": "warrant_required",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+              }
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": true
+    },
+    {
+      "id": "descriptor_warranted_agent_loop_stale_warrant_pin_rejected",
+      "description": "Mutating warranted agent_loop + approval pins to a well-formed stale SHA-256 digest fails with SCHEMA_HASH_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "stale-warranted-loop-pin",
+        "title": "Warranted Agent Loop Payment Capture",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600,
+            "summary": {
+              "$expr": "concat('Approve payment capture for order ', trigger.payload.name)"
+            }
+          },
+          {
+            "id": "triage_and_capture",
+            "type": "agent_loop",
+            "instructions": "Inspect the Shopify order and capture the approved payment only if the authorized balance is still open.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "orderName": {
+                "$expr": "trigger.payload.name"
+              },
+              "totalPrice": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "mutationPolicy": "warrant_required",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('capture:', trigger.payload.id)"
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              }
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "triage_and_capture"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "SCHEMA_HASH_MISMATCH"
+      ],
+      "expectedKernelCodes": [
+        "SCHEMA_HASH_MISMATCH"
+      ]
+    },
+    {
+      "id": "descriptor_approval_standalone_stale_pin_rejected",
+      "description": "Standalone approval node with static governedTool and stale governedSchemaHash fails with SCHEMA_HASH_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "stale-approval-only-pin",
+        "title": "Stale approval pin",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "trigger.order_id"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "done",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "done"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "SCHEMA_HASH_MISMATCH"
+      ],
+      "expectedKernelCodes": [
+        "SCHEMA_HASH_MISMATCH"
+      ]
+    },
+    {
+      "id": "descriptor_approval_alias_tool_stale_pin_rejected",
+      "description": "Approval node using input.tool + input.schemaHash aliases with stale digest fails with SCHEMA_HASH_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "stale-approval-alias-pin",
+        "title": "Stale approval alias pin",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "target": {
+              "$expr": "trigger.order_id"
+            },
+            "input": {
+              "tool": "shopify_capture_payment",
+              "schemaHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "governedArgs": {
+                "order_id": {
+                  "$expr": "trigger.order_id"
+                }
+              }
+            }
+          },
+          {
+            "id": "done",
+            "type": "noop"
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "done"
+          }
+        ]
+      },
+      "descriptors": {
+        "shopify_get_order": {
+          "name": "shopify_get_order",
+          "title": "Get Shopify order",
+          "description": "Fetch a single Shopify order by ID.",
+          "kind": "query",
+          "sideEffects": "none",
+          "defaultRisk": "low",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "order_number": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "total_cents": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total_price": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "presentment_total_price": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "presentment_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "capturable_amount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "capturable_currency": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 8
+              },
+              "authorization_transaction_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "display_fulfillment_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "financial_status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "maxItems": 100
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4000
+              },
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 254
+              },
+              "customer_email": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254
+              },
+              "customer_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "holdable_fulfillment_orders": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "status": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 250
+              },
+              "fulfillment_orders_truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "order_id",
+              "order_number",
+              "name",
+              "total_cents",
+              "total_price",
+              "currency",
+              "fulfillment_status",
+              "display_fulfillment_status",
+              "financial_status",
+              "tags",
+              "note",
+              "email",
+              "customer_id",
+              "fulfillment_orders",
+              "holdable_fulfillment_orders"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0"
+        },
+        "shopify_capture_payment": {
+          "name": "shopify_capture_payment",
+          "title": "Capture Shopify order payment",
+          "description": "Capture an authorized payment transaction on a Shopify order.",
+          "kind": "action",
+          "sideEffects": "non_idempotent",
+          "defaultRisk": "high",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "amount": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              },
+              "parent_transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "order_id"
+            ],
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "transaction_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "status": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "captured": {
+                "type": "boolean"
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "amount": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "currency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8
+              }
+            },
+            "required": [
+              "order_id",
+              "transaction_id",
+              "status",
+              "captured",
+              "pending",
+              "amount",
+              "currency"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+          "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+        }
+      },
+      "expectValid": false,
+      "expectedTsRules": [
+        "SCHEMA_HASH_MISMATCH"
+      ],
+      "expectedKernelCodes": [
+        "SCHEMA_HASH_MISMATCH"
+      ]
     }
   ]
 }

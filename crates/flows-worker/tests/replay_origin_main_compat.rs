@@ -730,3 +730,73 @@ async fn replays_v26_c1246369_approval_binding_histories_without_nondeterminism(
         );
     }
 }
+
+#[tokio::test]
+async fn replays_pre_patch_bom_agent_loop_and_ascii_step_history_without_ecma_whitespace_nondeterminism()
+ {
+    let _default_mode = DRAIN_MODE_LOCK.read().await;
+    // Historical flow containing a literal U+FEFF (BOM) agent_loop stopCondition & instructions
+    // on an unreached branch alongside a completed normal ASCII for_each/transform path.
+    // Strict publish validation rejects U+FEFF, while FlowRun replay validation preserves legacy
+    // Rust str::trim() semantics and never emits flows-ecma-whitespace-step-llm-v1 on ASCII steps.
+    let definition = json!({
+        "schema": "archway.flows.definition.v1",
+        "slug": "replay-v31-bom-whitespace-compat",
+        "title": "Pre-patch BOM whitespace replay compatibility",
+        "tenant": { "connectProfileSlug": "store-primary" },
+        "trigger": { "id": "start", "type": "manual" },
+        "nodes": [
+            {
+                "id": "each_item",
+                "type": "for_each",
+                "items": { "$expr": "trigger.items" },
+                "body": [
+                    {
+                        "id": "legacy_loop",
+                        "type": "agent_loop",
+                        "instructions": "\u{FEFF}",
+                        "stopCondition": "\u{FEFF}",
+                        "allowedTools": ["shopify_get_order"],
+                        "maxTurns": 2,
+                        "maxTokens": 1024,
+                        "timeoutMs": 5000
+                    }
+                ]
+            }
+        ],
+        "edges": [
+            { "from": "start", "port": "out", "to": "each_item" }
+        ]
+    });
+    assert!(
+        !flows_kernel::validate_flow_value(&definition).valid,
+        "strict publish validation must reject literal U+FEFF in agent_loop instructions/stopCondition"
+    );
+    let history_events = rewrite_split_out_template_history(
+        definition,
+        json!({ "items": [] }),
+        json!({ "status": "succeeded", "output": [] }),
+        "control_plane.record_step",
+        true,
+        None,
+    )
+    .await;
+    let patches = recorded_patch_ids(&history_events);
+    assert!(
+        !patches
+            .iter()
+            .any(|p| p == "flows-ecma-whitespace-step-llm-v1"),
+        "historical fixture must not contain flows-ecma-whitespace-step-llm-v1: {patches:?}"
+    );
+    build_replayer()
+        .replay_workflow(
+            History {
+                events: history_events,
+            }
+            .into(),
+        )
+        .await
+        .expect(
+            "pre-patch BOM literal agent_loop history must replay cleanly without nondeterminism",
+        );
+}

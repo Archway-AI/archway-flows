@@ -72,7 +72,7 @@ export interface DryRunProvenanceSummary {
   readonly inconclusive?: readonly string[];
   readonly executedExternalWrites: 0;
 }
-export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly executionKind?: DryRunStepExecutionKind; readonly inconclusive?: boolean; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
+export interface DryRunStepTrace { readonly nodeId: string; readonly type: string; readonly status: 'succeeded' | 'failed'; readonly usedPinData: boolean; readonly executionKind?: DryRunStepExecutionKind; readonly inconclusive?: boolean; readonly dependsOnSyntheticSteps?: readonly string[]; readonly durationMs?: number; readonly output?: unknown; readonly error?: string; readonly skippedWrite?: boolean; readonly paused?: true }
 export interface DryRunWebhookResponse { readonly status: number; readonly headers: Record<string, string>; readonly body: unknown }
 export interface DryRunSimulationResult { readonly ok: boolean; readonly dryRun: true; readonly executedExternalWrites: 0; readonly executedReadOnlyHooks: number; readonly finalStatus: 'succeeded' | 'failed'; readonly steps: DryRunStepTrace[]; readonly provenanceSummary?: DryRunProvenanceSummary; readonly pinWarnings?: string[]; readonly error?: string; readonly validation?: FlowValidationResult; readonly webhookResponse?: DryRunWebhookResponse }
 const PIN_SHADOW_CHECK_NODE_TYPES = new Set([
@@ -1472,14 +1472,20 @@ export function createDefaultBoundedCodeEvaluator(
   };
 }
 
-function collectExprStepRefs(exprSource: string, stepIds: Set<string>, loopFlag: { refLoop: boolean }): void {
+interface StepPathRef {
+  readonly stepId: string;
+  readonly subPath: readonly string[];
+}
+
+function collectExprStepRefs(exprSource: string, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }): void {
   try {
     const parsed = parseKernelExpr(exprSource);
-    for (const ref of parsed.stepRefs) {
-      stepIds.add(ref.stepId);
-    }
-    if (parsed.paths.some(path => path[0] === 'loop')) {
-      loopFlag.refLoop = true;
+    for (const path of parsed.paths) {
+      if (path[0] === 'steps' && typeof path[1] === 'string' && !forbidden.has(path[1])) {
+        stepRefs.push({ stepId: path[1], subPath: path.slice(2) });
+      } else if (path[0] === 'loop') {
+        loopFlag.refLoop = true;
+      }
     }
     return;
   } catch {
@@ -1494,73 +1500,91 @@ function collectExprStepRefs(exprSource: string, stepIds: Set<string>, loopFlag:
     const dot = tokens[i + 1];
     const next = tokens[i + 2];
     if (tok.value === 'steps' && dot?.kind === 'punct' && dot.value === '.' && next?.kind === 'ident') {
-      stepIds.add(next.value);
+      const subPath: string[] = [];
+      let cursor = i + 3;
+      while (cursor + 1 < tokens.length) {
+        const segDot = tokens[cursor];
+        const segIdent = tokens[cursor + 1];
+        if (segDot?.kind === 'punct' && segDot.value === '.' && segIdent?.kind === 'ident') {
+          subPath.push(segIdent.value);
+          cursor += 2;
+        } else {
+          break;
+        }
+      }
+      if (!forbidden.has(next.value)) {
+        stepRefs.push({ stepId: next.value, subPath });
+      }
     } else if (tok.value === 'loop' && (dot?.kind === 'punct' && dot.value === '.')) {
       loopFlag.refLoop = true;
     }
   }
 }
 
-function collectPathStepRef(path: string, stepIds: Set<string>, loopFlag: { refLoop: boolean }): void {
+function collectPathStepRef(path: string, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }): void {
   if (path.startsWith('steps.')) {
-    const seg = path.split('.')[1];
-    if (seg && !forbidden.has(seg)) stepIds.add(seg);
+    const parts = path.split('.');
+    const seg = parts[1];
+    if (seg && !forbidden.has(seg)) stepRefs.push({ stepId: seg, subPath: parts.slice(2) });
   } else if (path === 'loop' || path.startsWith('loop.')) {
     loopFlag.refLoop = true;
   }
 }
 
-function collectFilterStepRefs(filter: unknown, stepIds: Set<string>, loopFlag: { refLoop: boolean }, depth = 0): void {
+function collectFilterStepRefs(filter: unknown, stepRefs: StepPathRef[], loopFlag: { refLoop: boolean }, depth = 0): void {
   if (depth > 12 || !isRecord(filter)) return;
   if (typeof filter.path === 'string') {
-    collectPathStepRef(filter.path, stepIds, loopFlag);
+    collectPathStepRef(filter.path, stepRefs, loopFlag);
   }
   if (Array.isArray(filter.children)) {
-    for (const child of filter.children) collectFilterStepRefs(child, stepIds, loopFlag, depth + 1);
+    for (const child of filter.children) collectFilterStepRefs(child, stepRefs, loopFlag, depth + 1);
   }
   if (filter.child !== undefined) {
-    collectFilterStepRefs(filter.child, stepIds, loopFlag, depth + 1);
+    collectFilterStepRefs(filter.child, stepRefs, loopFlag, depth + 1);
+  }
+  if (filter.where !== undefined) {
+    collectFilterStepRefs(filter.where, stepRefs, loopFlag, depth + 1);
   }
 }
 
 function collectValueStepRefs(
   value: unknown,
-  stepIds = new Set<string>(),
+  stepRefs: StepPathRef[] = [],
   loopFlag: { refLoop: boolean } = { refLoop: false },
   depth = 0,
-): { readonly stepIds: Set<string>; readonly refLoop: boolean } {
-  if (depth > 24 || value === null || value === undefined) return { stepIds, refLoop: loopFlag.refLoop };
+): { readonly stepRefs: readonly StepPathRef[]; readonly refLoop: boolean } {
+  if (depth > 24 || value === null || value === undefined) return { stepRefs, refLoop: loopFlag.refLoop };
   if (typeof value === 'string') {
     if (value.startsWith('steps.') || value === 'loop' || value.startsWith('loop.')) {
-      collectPathStepRef(value, stepIds, loopFlag);
+      collectPathStepRef(value, stepRefs, loopFlag);
     }
     if (value.includes('{{')) {
       const re = /\{\{([\s\S]*?)\}\}/g;
       let m: RegExpExecArray | null;
       while ((m = re.exec(value)) !== null) {
-        if (m[1]?.trim()) collectExprStepRefs(m[1].trim(), stepIds, loopFlag);
+        if (m[1]?.trim()) collectExprStepRefs(m[1].trim(), stepRefs, loopFlag);
       }
     }
-    return { stepIds, refLoop: loopFlag.refLoop };
+    return { stepRefs, refLoop: loopFlag.refLoop };
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectValueStepRefs(item, stepIds, loopFlag, depth + 1);
-    return { stepIds, refLoop: loopFlag.refLoop };
+    for (const item of value) collectValueStepRefs(item, stepRefs, loopFlag, depth + 1);
+    return { stepRefs, refLoop: loopFlag.refLoop };
   }
   if (isRecord(value)) {
     if (Object.hasOwn(value, '$expr') && typeof value.$expr === 'string') {
-      collectExprStepRefs(value.$expr, stepIds, loopFlag);
-      return { stepIds, refLoop: loopFlag.refLoop };
+      collectExprStepRefs(value.$expr, stepRefs, loopFlag);
+      return { stepRefs, refLoop: loopFlag.refLoop };
     }
-    if (typeof value.op === 'string' && (typeof value.path === 'string' || Array.isArray(value.children) || value.child !== undefined)) {
-      collectFilterStepRefs(value, stepIds, loopFlag, 0);
-      return { stepIds, refLoop: loopFlag.refLoop };
+    if (typeof value.op === 'string' && (typeof value.path === 'string' || Array.isArray(value.children) || value.child !== undefined || value.where !== undefined)) {
+      collectFilterStepRefs(value, stepRefs, loopFlag, 0);
+      return { stepRefs, refLoop: loopFlag.refLoop };
     }
     for (const child of Object.values(value)) {
-      collectValueStepRefs(child, stepIds, loopFlag, depth + 1);
+      collectValueStepRefs(child, stepRefs, loopFlag, depth + 1);
     }
   }
-  return { stepIds, refLoop: loopFlag.refLoop };
+  return { stepRefs, refLoop: loopFlag.refLoop };
 }
 
 const SIM_SCHEMA_HASH_RE = /^sha256:[0-9a-f]{64}$/;
@@ -1853,27 +1877,74 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const issuedApprovals = new Map<string, SimulatedApprovalBinding>();
     const consumedApprovals = new Set<string>();
     const syntheticDryRunStepIds = new Set<string>();
-    const syntheticDataStepIds = new Set<string>();
-    let loopDataTainted = false;
-    const refsTouchSyntheticData = (value: unknown): boolean => {
-      const { stepIds, refLoop } = collectValueStepRefs(value);
-      if (refLoop && loopDataTainted) return true;
-      for (const id of stepIds) {
-        if (syntheticDataStepIds.has(id)) return true;
-      }
-      return false;
+    const syntheticDataSources = new Map<string, Set<string>>();
+    const syntheticResultsSources = new Map<string, Set<string>>();
+    const approvalSyntheticSources = new Map<string, Set<string>>();
+    let loopDataTaintedSources = new Set<string>();
+    const cloneSourceMap = (source: ReadonlyMap<string, Set<string>>): Map<string, Set<string>> => {
+      const out = new Map<string, Set<string>>();
+      for (const [k, v] of source) out.set(k, new Set(v));
+      return out;
     };
-    const nodeInputsTouchSyntheticData = (node: Node): boolean => {
+    const restoreSourceMap = (target: Map<string, Set<string>>, snapshot: ReadonlyMap<string, Set<string>>): void => {
+      target.clear();
+      for (const [k, v] of snapshot) target.set(k, new Set(v));
+    };
+    const isCountOnlyLoopPath = (subPath: readonly string[]): boolean =>
+      subPath.length >= 2 &&
+      subPath[0] === 'output' &&
+      (subPath[1] === 'count' || subPath[1] === 'batchCount');
+    const collectSyntheticDeps = (
+      value: unknown,
+      opts?: { readonly allowApprovedStepIds?: ReadonlySet<string> },
+    ): string[] => {
+      const { stepRefs, refLoop } = collectValueStepRefs(value);
+      const found = new Set<string>();
+      if (refLoop) {
+        for (const src of loopDataTaintedSources) found.add(src);
+      }
+      for (const ref of stepRefs) {
+        if (opts?.allowApprovedStepIds?.has(ref.stepId)) {
+          const approvalDeps = approvalSyntheticSources.get(ref.stepId);
+          if (approvalDeps) {
+            for (const src of approvalDeps) found.add(src);
+          }
+          continue;
+        }
+        const fullDeps = syntheticDataSources.get(ref.stepId);
+        if (fullDeps) {
+          for (const src of fullDeps) found.add(src);
+          continue;
+        }
+        const resultDeps = syntheticResultsSources.get(ref.stepId);
+        if (resultDeps && !isCountOnlyLoopPath(ref.subPath)) {
+          for (const src of resultDeps) found.add(src);
+        }
+      }
+      return [...found].sort(compareStringsByScalar);
+    };
+    const collectNodeInputSyntheticDeps = (node: Node): string[] => {
       const fieldsToCheck: unknown[] = [
         node.input, node.source, node.items, node.output, node.fields, node.merge,
         node.mapping, node.template, node.args, node.params, node.query,
         node.a, node.left, node.datasetA, node.sourceA,
         node.b, node.right, node.datasetB, node.sourceB,
+        node.groupBy, node.aggregations, node.operations, node.field, node.key, node.by,
       ];
+      const found = new Set<string>();
       for (const entry of fieldsToCheck) {
-        if (entry !== undefined && refsTouchSyntheticData(entry)) return true;
+        if (entry === undefined) continue;
+        for (const src of collectSyntheticDeps(entry)) found.add(src);
       }
-      return false;
+      return [...found].sort(compareStringsByScalar);
+    };
+    const getSyntheticIdentityStepIds = (): Set<string> => {
+      const ids = new Set<string>(syntheticDryRunStepIds);
+      for (const id of syntheticDataSources.keys()) {
+        if (!issuedApprovals.has(id) || approvalSyntheticSources.has(id)) ids.add(id);
+      }
+      for (const id of syntheticResultsSources.keys()) ids.add(id);
+      return ids;
     };
     let count = 0;
     const outgoing = (id: string, port?: string) => edges.filter(edge => edge.from === id && (port === undefined || edge.port === port));
@@ -1960,22 +2031,56 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       return ordered;
     };
     let currentStepStartedAt = Date.now();
-    const setStep = (node: Node, trace: DryRunStepTrace, contextOutput: unknown = trace.output) => {
+    type StepTaintOverride =
+      | { readonly kind: 'for_each'; readonly itemsSources: ReadonlySet<string>; readonly resultsSources: ReadonlySet<string> }
+      | { readonly kind: 'merge'; readonly branchSources: ReadonlySet<string> };
+    const setStep = (
+      node: Node,
+      trace: DryRunStepTrace,
+      contextOutput: unknown = trace.output,
+      taintOverride?: StepTaintOverride,
+    ) => {
       steps.push(trace.durationMs === undefined ? { ...trace, durationMs: Math.max(0, Date.now() - currentStepStartedAt) } : trace);
       if (trace.executionKind === 'pinned') {
-        syntheticDataStepIds.delete(node.id);
+        syntheticDataSources.delete(node.id);
+        syntheticResultsSources.delete(node.id);
+      } else if (taintOverride?.kind === 'for_each') {
+        if (taintOverride.itemsSources.size > 0) {
+          syntheticDataSources.set(node.id, new Set([...taintOverride.itemsSources, ...taintOverride.resultsSources]));
+          syntheticResultsSources.delete(node.id);
+        } else if (taintOverride.resultsSources.size > 0) {
+          syntheticDataSources.delete(node.id);
+          syntheticResultsSources.set(node.id, new Set(taintOverride.resultsSources));
+        } else {
+          syntheticDataSources.delete(node.id);
+          syntheticResultsSources.delete(node.id);
+        }
+      } else if (taintOverride?.kind === 'merge') {
+        if (taintOverride.branchSources.size > 0) {
+          syntheticDataSources.set(node.id, new Set(taintOverride.branchSources));
+        } else {
+          syntheticDataSources.delete(node.id);
+        }
+        syntheticResultsSources.delete(node.id);
       } else if (
         trace.executionKind === 'simulated' ||
         trace.executionKind === 'suppressed' ||
         trace.executionKind === 'skipped'
       ) {
-        syntheticDataStepIds.add(node.id);
+        syntheticDataSources.set(node.id, new Set([node.id]));
+        syntheticResultsSources.delete(node.id);
       } else if (trace.executionKind === 'executed') {
-        if (node.type !== 'branch' && node.type !== 'switch' && nodeInputsTouchSyntheticData(node)) {
-          syntheticDataStepIds.add(node.id);
+        if (node.type !== 'branch' && node.type !== 'switch') {
+          const inputDeps = collectNodeInputSyntheticDeps(node);
+          if (inputDeps.length > 0) {
+            syntheticDataSources.set(node.id, new Set(inputDeps));
+          } else {
+            syntheticDataSources.delete(node.id);
+          }
         } else {
-          syntheticDataStepIds.delete(node.id);
+          syntheticDataSources.delete(node.id);
         }
+        syntheticResultsSources.delete(node.id);
       }
       if (trace.status === 'failed') {
         const code = trace.error ?? 'ERROR';
@@ -2322,6 +2427,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const consumeSimulatedWarrant = (
       reference: unknown,
       checkBinding: (approved: SimulatedApprovalBinding) => void,
+      markInconclusive?: (deps: readonly string[]) => void,
     ): void => {
       if (!isRecord(reference) || !Object.hasOwn(reference, '$expr') || typeof reference.$expr !== 'string') {
         throw new Error('WARRANT_INVALID');
@@ -2356,8 +2462,21 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       if (consumedApprovals.has(matched.nodeId)) throw new Error('WARRANT_ALREADY_CONSUMED');
       checkBinding(matched);
       consumedApprovals.add(matched.nodeId);
+      const approvedIds = new Set(issuedApprovals.keys());
+      const refDeps = collectSyntheticDeps(reference, { allowApprovedStepIds: approvedIds });
+      const approvalDeps = approvalSyntheticSources.get(matched.nodeId);
+      const combined = new Set<string>(refDeps);
+      if (approvalDeps) {
+        for (const dep of approvalDeps) combined.add(dep);
+      }
+      if (combined.size > 0 && markInconclusive) {
+        markInconclusive([...combined].sort(compareStringsByScalar));
+      }
     };
-    const validateExternalIdempotency = (node: Node): void => {
+    const validateExternalIdempotency = (
+      node: Node,
+      markInconclusive?: (deps: readonly string[]) => void,
+    ): void => {
       if (!strictKernelExpr) return;
       if (
         node.type === 'connect_tool' ||
@@ -2376,6 +2495,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           typeof node.idempotencyKey.$expr === 'string'
             ? node.idempotencyKey.$expr
             : null;
+        const keySyntheticDeps =
+          node.idempotencyKey !== undefined
+            ? collectSyntheticDeps(node.idempotencyKey, { allowApprovedStepIds: new Set(issuedApprovals.keys()) })
+            : [];
         if (node.idempotencyKey !== undefined) {
           if (typeof node.idempotencyKey === 'string') {
             if (node.idempotencyKey.trim().length > 0) resolvedKey = node.idempotencyKey;
@@ -2385,19 +2508,27 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
         }
         const inLocalLoop = isRecord(context.loop) && Object.keys(context.loop).length > 0;
+        const syntheticStepIds = getSyntheticIdentityStepIds();
         if (resolvedKey === null) {
           if (
             exprKey !== null &&
-            syntheticDryRunStepIds.size > 0 &&
-            hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticDryRunStepIds, true)
+            keySyntheticDeps.length > 0 &&
+            syntheticStepIds.size > 0 &&
+            hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticStepIds, true)
           ) {
+            markInconclusive?.(keySyntheticDeps);
             return;
           }
           if (needsIdempotencyKeySpec(node)) throw new Error('MISSING_IDEMPOTENCY_KEY');
           if (node.idempotencyKey !== undefined) throw new Error('INVALID_ARGS');
-        } else if ((node.type === 'http_request' || isBlobPutSpec(node)) && needsIdempotencyKeySpec(node) && exprKey !== null) {
-          if (!hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticDryRunStepIds)) {
-            throw new Error('MISSING_IDEMPOTENCY_KEY');
+        } else {
+          if ((node.type === 'http_request' || isBlobPutSpec(node)) && needsIdempotencyKeySpec(node) && exprKey !== null) {
+            if (!hasResolvedDynamicIdentity(exprKey, context, inLocalLoop, syntheticStepIds)) {
+              throw new Error('MISSING_IDEMPOTENCY_KEY');
+            }
+          }
+          if (keySyntheticDeps.length > 0) {
+            markInconclusive?.(keySyntheticDeps);
           }
         }
       }
@@ -2407,6 +2538,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       resolvedArgs: unknown,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
+      markInconclusive?: (deps: readonly string[]) => void,
     ): void => {
       if (!strictKernelExpr) return;
       if (node.type === 'connect_tool') {
@@ -2435,7 +2567,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           ) {
             throw new Error('WARRANT_BINDING_MISMATCH');
           }
-        });
+        }, markInconclusive);
       } else if (node.type === 'agent') {
         if (node.warrant !== undefined) throw new Error('WARRANT_INVALID');
         if (node.allowGovernedWrites === true) {
@@ -2458,7 +2590,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             if (approved.schemaHash !== null && agentHash !== approved.schemaHash) {
               throw new Error('WARRANT_BINDING_MISMATCH');
             }
-          });
+          }, markInconclusive);
         }
       } else if (node.type === 'agent_loop') {
         if (node.mutationPolicy === 'warrant_required') {
@@ -2484,14 +2616,18 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               ) {
                 throw new Error('WARRANT_BINDING_MISMATCH');
               }
-            });
+            }, markInconclusive);
           }
         }
       } else if (node.type === 'cli' && node.warrantRef !== undefined) {
-        consumeSimulatedWarrant(node.warrantRef, () => {});
+        consumeSimulatedWarrant(node.warrantRef, () => {}, markInconclusive);
       }
     };
-    const validateAgentInstructions = (node: Node, budget?: OutputByteBudget): void => {
+    const validateAgentInstructions = (
+      node: Node,
+      budget?: OutputByteBudget,
+      markInconclusive?: (deps: readonly string[]) => void,
+    ): void => {
       if (node.type !== 'agent' && node.type !== 'agent_loop') return;
       if (
         strictKernelExpr &&
@@ -2507,7 +2643,14 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         if (strictKernelExpr) throw new Error(errorCode);
         return;
       }
+      const instrSyntheticDeps = collectSyntheticDeps(node.instructions, {
+        allowApprovedStepIds: new Set(issuedApprovals.keys()),
+      });
       const resolvedInstructions = resolveVal(node.instructions, context, budget);
+      if (instrSyntheticDeps.length > 0 && (resolvedInstructions === undefined || resolvedInstructions === null)) {
+        markInconclusive?.(instrSyntheticDeps);
+        return;
+      }
       if (typeof resolvedInstructions !== 'string' || resolvedInstructions.trim().length === 0) {
         throw new Error(errorCode);
       }
@@ -2516,6 +2659,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         Array.from(resolvedInstructions).length > AGENT_LOOP_EXECUTION_LIMITS.maxInstructionCodePoints
       ) {
         throw new Error(errorCode);
+      }
+      if (instrSyntheticDeps.length > 0) {
+        markInconclusive?.(instrSyntheticDeps);
       }
     };
     const simulateFileTransformInputs = (node: Node, operation: FileTransformOperation): void => {
@@ -2594,14 +2740,26 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       (node.language === undefined ||
         node.language === 'javascript' ||
         node.language === 'js');
+    interface ExecMeta {
+      attemptedCodeEval: boolean;
+      inconclusive: boolean;
+      syntheticDeps: Set<string>;
+      defaultCodeArgs?: unknown;
+      taintOverride?: StepTaintOverride;
+    }
     const executeSingleNode = async (
       node: Node,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
-      execMeta: { attemptedCodeEval: boolean; inconclusive: boolean; defaultCodeArgs?: unknown },
+      execMeta: ExecMeta,
     ): Promise<{ port: string; output: unknown; usedPin: boolean; skippedWrite: boolean; paused?: boolean; inconclusive?: boolean; executionKind: DryRunStepExecutionKind }> => {
       const hasPin = Object.hasOwn(pins, node.id); let usedPin = hasPin; let output: unknown = hasPin ? pins[node.id] : undefined;
       let skippedWrite = false; let port = 'out'; let usedHook = false; let inconclusive = false;
+      const markInconclusive = (deps: readonly string[] = []): void => {
+        inconclusive = true;
+        execMeta.inconclusive = true;
+        for (const dep of deps) execMeta.syntheticDeps.add(dep);
+      };
       const args = (budget?: OutputByteBudget) => {
         if (
           node.type === 'http_request' &&
@@ -2627,13 +2785,19 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       const runMode: NodeRunMode = declaredRunMode === 'draft' && (node.type === 'branch' || node.type === 'switch') ? 'live' : declaredRunMode;
       if (runMode !== 'live') {
         skippedWrite = fileTransform ? isBlobPutSpec(node) : external && !readOnly;
-        if (external || isBlobPutSpec(node)) validateExternalIdempotency(node);
+        if (external || isBlobPutSpec(node)) validateExternalIdempotency(node, markInconclusive);
+        if (external && (node.type === 'agent' || node.type === 'agent_loop' || !hasPin)) {
+          const modeBudget = createStepBudget(node.id);
+          validateAgentInstructions(node, modeBudget, markInconclusive);
+          validateExternalWarrant(
+            node,
+            node.type === 'agent' || node.type === 'agent_loop' ? undefined : args(modeBudget),
+            localNodes,
+            localEdges,
+            markInconclusive,
+          );
+        }
         if (!hasPin) {
-          if (external) {
-            const modeBudget = createStepBudget(node.id);
-            validateAgentInstructions(node, modeBudget);
-            validateExternalWarrant(node, args(modeBudget), localNodes, localEdges);
-          }
           syntheticDryRunStepIds.add(node.id);
           output = runMode === 'draft'
             ? { dryRun: true, runMode, skipped: true, nodeId: node.id }
@@ -2647,6 +2811,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           usedPin: hasPin,
           skippedWrite,
           paused: runMode === 'manual',
+          ...(inconclusive ? { inconclusive: true } : {}),
           executionKind: classifyExecutionKind(node, { usedPin: hasPin, runMode }),
         };
       }
@@ -2698,7 +2863,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       } else if (fileTransform) {
         const operation = node.operation as FileTransformOperation;
         skippedWrite = isBlobPutSpec(node);
-        if (skippedWrite) validateExternalIdempotency(node);
+        if (skippedWrite) validateExternalIdempotency(node, markInconclusive);
         if (!hasPin) {
           simulateFileTransformInputs(node, operation);
           syntheticDryRunStepIds.add(node.id);
@@ -2713,7 +2878,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const isJsCodeNode = isJsCodeNodeSpec(node);
         const isDefaultJsCodeNode = isDefaultJsCodeNodeSpec(node);
         skippedWrite = !readOnly;
-        validateExternalIdempotency(node);
+        validateExternalIdempotency(node, markInconclusive);
+        if (node.type === 'agent' || node.type === 'agent_loop') {
+          const agentPreflightBudget = createStepBudget(node.id);
+          validateAgentInstructions(node, agentPreflightBudget, markInconclusive);
+          validateExternalWarrant(node, undefined, localNodes, localEdges, markInconclusive);
+        }
         if (!hasPin) {
           const defaultVmMod =
             !codeHook && allowDefaultCodeEvaluator && isDefaultJsCodeNode
@@ -2726,8 +2896,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               ? undefined
               : createStepBudget(node.id);
           const resolvedArgs = args(externalBudget);
-          validateAgentInstructions(node, externalBudget);
-          validateExternalWarrant(node, resolvedArgs, localNodes, localEdges);
+          if (node.type !== 'agent' && node.type !== 'agent_loop') {
+            validateExternalWarrant(node, resolvedArgs, localNodes, localEdges, markInconclusive);
+          }
           if (readOnly && options.onReadOnlyTool) {
             syntheticDryRunStepIds.delete(node.id);
             executedReadOnlyHooks++;
@@ -2847,6 +3018,27 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             throw new Error('INVALID_APPROVAL');
           }
         }
+        const approvalInputDeps = collectSyntheticDeps(
+          [
+            node.target,
+            node.governedTool,
+            node.tool,
+            node._governed_tool,
+            node.governedSchemaHash,
+            node.schemaHash,
+            node._governed_schema_hash,
+            node.governedArgs,
+            node._governed_args,
+            node.input,
+            node.args,
+          ],
+          { allowApprovedStepIds: new Set(issuedApprovals.keys()) },
+        );
+        if (approvalInputDeps.length > 0) {
+          approvalSyntheticSources.set(node.id, new Set(approvalInputDeps));
+        } else {
+          approvalSyntheticSources.delete(node.id);
+        }
         const binding = resolveApprovalBinding(node, resolvedApprovalInput);
         if (!hasPin) output = options.onApprovalDryRun ? await options.onApprovalDryRun(node, resolvedApprovalInput) : { decision: 'approved', warrant: { actionId: `dry_run_action_${node.id}`, warrantId: `dry_run_warrant_${node.id}` }, dryRun: true };
         const decision = isRecord(output) ? output.decision : undefined;
@@ -2861,9 +3053,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           });
         }
       } else if (node.type === 'branch') {
-        if (refsTouchSyntheticData(node.condition)) {
-          inconclusive = true;
-          execMeta.inconclusive = true;
+        const condDeps = collectSyntheticDeps(node.condition);
+        if (condDeps.length > 0) {
+          markInconclusive(condDeps);
         }
         const matched = choose(node.condition);
         output = { result: matched };
@@ -2876,9 +3068,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         for (const entry of Array.isArray(node.cases) ? node.cases : []) {
           if (!isRecord(entry)) continue;
           const entryCond = entry.condition ?? entry.when;
-          if (refsTouchSyntheticData(entryCond)) {
-            inconclusive = true;
-            execMeta.inconclusive = true;
+          const entryDeps = collectSyntheticDeps(entryCond);
+          if (entryDeps.length > 0) {
+            markInconclusive(entryDeps);
           }
           if (choose(entryCond)) {
             port = typeof entry.port === 'string' ? entry.port : typeof entry.name === 'string' ? entry.name : 'default';
@@ -3594,8 +3786,12 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         const priorLoop = context.loop;
         const priorWebhookResponse = webhookResponse;
-        const priorLoopDataTainted = loopDataTainted;
-        loopDataTainted = !hasPin && refsTouchSyntheticData(strictKernelExpr ? node.items : (node.items ?? node.input));
+        const priorLoopDataTaintedSources = loopDataTaintedSources;
+        const itemsSyntheticDeps = hasPin
+          ? []
+          : collectSyntheticDeps(strictKernelExpr ? node.items : (node.items ?? node.input));
+        loopDataTaintedSources = new Set(itemsSyntheticDeps);
+        const loopResultsSyntheticSources = new Set<string>();
         const iterationResults: unknown[] = [];
         const loopBudget = createStepBudget(node.id);
         if (loopBudget) consumeBudgetBytes(loopBudget, 36);
@@ -3610,7 +3806,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               delete (context.steps as RecordValue)[bodyId];
               issuedApprovals.delete(bodyId);
               consumedApprovals.delete(bodyId);
-              syntheticDataStepIds.delete(bodyId);
+              syntheticDataSources.delete(bodyId);
+              syntheticResultsSources.delete(bodyId);
+              approvalSyntheticSources.delete(bodyId);
             }
             const iterOutcome = await walk(bodyEntryId, new Set(bodyRoots), undefined, bodyNodesMap, bodyEdgesList);
             if (stoppedAtTarget) {
@@ -3618,6 +3816,14 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             }
             if (singleStepInsideLoop) {
               break;
+            }
+            if (iterOutcome.valueSyntheticSources) {
+              for (const src of iterOutcome.valueSyntheticSources) {
+                loopResultsSyntheticSources.add(src);
+              }
+            }
+            for (const src of loopDataTaintedSources) {
+              loopResultsSyntheticSources.add(src);
             }
             const iterVal = iterOutcome.value ?? null;
             if (loopBudget) {
@@ -3638,8 +3844,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         } finally {
           context.loop = priorLoop;
           webhookResponse = priorWebhookResponse;
-          loopDataTainted = priorLoopDataTainted;
+          loopDataTaintedSources = priorLoopDataTaintedSources;
         }
+        execMeta.taintOverride = {
+          kind: 'for_each',
+          itemsSources: new Set(itemsSyntheticDeps),
+          resultsSources: loopResultsSyntheticSources,
+        };
         const batchCount = items.length === 0 ? 0 : Math.ceil(items.length / batchSize);
         output = hasPin
           ? output
@@ -3667,7 +3878,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       localEdges: Edge[],
       targetInsideParallelBranches = false,
       allowedBranchNodes?: ReadonlySet<string>,
-    ): Promise<unknown> => {
+    ): Promise<{ readonly value: unknown; readonly syntheticSources: Set<string> }> => {
       const mode = mergeNode.mode ?? mergeNode.strategy ?? mergeNode.mergeStrategy ?? 'wait_all_reachable';
       const requested = mergeNode.n ?? mergeNode.count;
       const validN = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? requested : null;
@@ -3692,6 +3903,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
 
       const reachedByBranch: Array<[string, unknown]> = [];
+      const reachedBranchSyntheticSources = new Set<string>();
       const skippedBranches: string[] = [];
       const branchErrors: Record<string, string> = {};
       const committedDeltas: Array<RecordValue> = [];
@@ -3720,9 +3932,11 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         const beforeTotalOutputBytes = totalOutputBytes;
         const beforeIssuedApprovals = new Map(issuedApprovals);
         const beforeConsumedApprovals = new Set(consumedApprovals);
-        const beforeSyntheticDataStepIds = new Set(syntheticDataStepIds);
+        const beforeSyntheticDataSources = cloneSourceMap(syntheticDataSources);
+        const beforeSyntheticResultsSources = cloneSourceMap(syntheticResultsSources);
+        const beforeApprovalSyntheticSources = cloneSourceMap(approvalSyntheticSources);
         context.steps = branchSteps;
-        let branchOutcome: { reached: boolean; value: unknown };
+        let branchOutcome: { reached: boolean; value: unknown; valueSyntheticSources?: Set<string> };
         try {
           branchOutcome = await walk(entryId, new Set(targets), mergeNode.id, localNodes, localEdges);
         } catch (err) {
@@ -3736,8 +3950,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           for (const [k, v] of beforeIssuedApprovals) issuedApprovals.set(k, v);
           consumedApprovals.clear();
           for (const k of beforeConsumedApprovals) consumedApprovals.add(k);
-          syntheticDataStepIds.clear();
-          for (const k of beforeSyntheticDataStepIds) syntheticDataStepIds.add(k);
+          restoreSourceMap(syntheticDataSources, beforeSyntheticDataSources);
+          restoreSourceMap(syntheticResultsSources, beforeSyntheticResultsSources);
+          restoreSourceMap(approvalSyntheticSources, beforeApprovalSyntheticSources);
           if (isNonRecoverable(code)) {
             branchAbortError = code;
             break;
@@ -3751,7 +3966,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         }
         context.steps = priorStepsRef;
         if (stoppedAtTarget) {
-          return null;
+          return { value: null, syntheticSources: new Set() };
         }
         const delta: RecordValue = Object.create(null) as RecordValue;
         for (const [stepId, stepVal] of Object.entries(branchSteps)) {
@@ -3760,6 +3975,11 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         committedDeltas.push(delta);
         if (branchOutcome.reached) {
           reachedByBranch.push([branchName, branchOutcome.value]);
+          if (branchOutcome.valueSyntheticSources) {
+            for (const src of branchOutcome.valueSyntheticSources) {
+              reachedBranchSyntheticSources.add(src);
+            }
+          }
         } else {
           skippedBranches.push(branchName);
         }
@@ -3855,7 +4075,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       if (Object.keys(branchErrors).length > 0 && isRecord(computedMerge)) {
         computedMerge.errors = { ...branchErrors };
       }
-      return computedMerge;
+      return { value: computedMerge, syntheticSources: reachedBranchSyntheticSources };
     };
     let stoppedAtTarget = false;
     const walk = async (
@@ -3864,17 +4084,19 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       stop: string | undefined,
       localNodes: Map<string, Node>,
       localEdges: Edge[],
-    ): Promise<{ reached: boolean; value: unknown }> => {
+    ): Promise<{ reached: boolean; value: unknown; valueSyntheticSources?: Set<string> }> => {
       const allowedIds = options.restrictToAncestorsByEntry?.get(entryId);
       const ordered = orderNodes(entryId, localNodes, localEdges);
       let last: unknown = null;
+      let lastSyntheticSources = new Set<string>();
       let mergeInput: unknown = null;
+      let mergeInputSyntheticSources = new Set<string>();
       for (const node of ordered) {
         if (stoppedAtTarget) break;
         if (!active.has(node.id)) continue;
         active.delete(node.id);
         if (stop === node.id) {
-          return { reached: true, value: mergeInput };
+          return { reached: true, value: mergeInput, valueSyntheticSources: mergeInputSyntheticSources };
         }
         if (allowedIds && !allowedIds.has(node.id)) continue;
         if (++count > maxSteps) throw new Error('Simulation step limit exceeded');
@@ -3889,9 +4111,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         let stepInconclusive = false;
         let stepExecutionKind: DryRunStepExecutionKind | undefined;
         let stepError: string | undefined;
-        const execMeta: { attemptedCodeEval: boolean; inconclusive: boolean; defaultCodeArgs?: unknown } = {
+        const execMeta: ExecMeta = {
           attemptedCodeEval: false,
           inconclusive: false,
+          syntheticDeps: new Set<string>(),
         };
 
         if (node.type === 'parallel') {
@@ -3939,7 +4162,10 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               const hasMergePin = Object.hasOwn(pins, pair.mergeNode.id);
               stepUsedPin = hasMergePin;
               stepExecutionKind = hasMergePin ? 'pinned' : 'executed';
-              stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed;
+              stepOutput = hasMergePin ? pins[pair.mergeNode.id] : computed.value;
+              if (!hasMergePin) {
+                execMeta.taintOverride = { kind: 'merge', branchSources: computed.syntheticSources };
+              }
             } catch (err) {
               if (err instanceof UnsafeSimulationData || err instanceof OutputBudgetExceededError) throw err;
               if (allowedIds && !allowedIds.has(pair.mergeNode.id)) {
@@ -3985,6 +4211,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               (isJsCodeNodeSpec(targetNode) && (Boolean(codeHook) || execMeta.attemptedCodeEval)),
           });
 
+        const stepSyntheticDeps = [...execMeta.syntheticDeps].sort(compareStringsByScalar);
         if (stepError !== undefined) {
           setStep(targetNode, {
             nodeId: targetNode.id,
@@ -3993,8 +4220,9 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
             usedPinData: false,
             executionKind: resolvedExecutionKind,
             ...(stepInconclusive ? { inconclusive: true } : {}),
+            ...(stepInconclusive && stepSyntheticDeps.length > 0 ? { dependsOnSyntheticSteps: stepSyntheticDeps } : {}),
             error: stepError,
-          });
+          }, undefined, execMeta.taintOverride);
           if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
             stoppedAtTarget = true;
             return { reached: true, value: null };
@@ -4034,22 +4262,33 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
               usedPinData: stepUsedPin,
               executionKind: resolvedExecutionKind,
               ...(stepInconclusive ? { inconclusive: true } : {}),
+              ...(stepInconclusive && stepSyntheticDeps.length > 0 ? { dependsOnSyntheticSteps: stepSyntheticDeps } : {}),
               output: traceOutput,
               ...(stepSkippedWrite ? { skippedWrite: true } : {}),
               ...(stepPaused ? { paused: true as const } : {}),
             },
             stepOutput,
+            execMeta.taintOverride,
           );
         }
 
+        const stepOutputSyntheticSources = new Set<string>(
+          syntheticDataSources.get(targetNode.id) ??
+            syntheticResultsSources.get(targetNode.id) ??
+            [],
+        );
+
         if (options.stopAfterNodeId && targetNode.id === options.stopAfterNodeId) {
           stoppedAtTarget = true;
-          return { reached: true, value: stepOutput };
+          return { reached: true, value: stepOutput, valueSyntheticSources: stepOutputSyntheticSources };
         }
         const activatePort = (p: string) => {
           for (const edge of localEdges) {
             if (edge.from !== targetNode.id || edge.port !== p) continue;
-            if (stop === edge.to) mergeInput = stepOutput;
+            if (stop === edge.to) {
+              mergeInput = stepOutput;
+              mergeInputSyntheticSources = new Set(stepOutputSyntheticSources);
+            }
             active.add(edge.to);
           }
         };
@@ -4061,8 +4300,13 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
           }
         }
         last = stepOutput;
+        lastSyntheticSources = stepOutputSyntheticSources;
       }
-      return { reached: stop === undefined, value: stop === undefined ? last : null };
+      return {
+        reached: stop === undefined,
+        value: stop === undefined ? last : null,
+        valueSyntheticSources: stop === undefined ? lastSyntheticSources : new Set(),
+      };
     };
     const initialActive = new Set(outgoing(definition.trigger.id, 'out').map(edge => edge.to));
     await walk(definition.trigger.id, initialActive, undefined, nodes, edges);

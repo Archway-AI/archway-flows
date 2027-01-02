@@ -5,6 +5,7 @@ export type FlowRiskFlagKind =
   | 'external_write_activated'
   | 'external_write_modified'
   | 'removed_approval_gate'
+  | 'approval_gate_modified'
   | 'tool_schema_pin_changed'
   | 'error_handling_weakened'
   | 'trigger_changed'
@@ -855,6 +856,157 @@ function describeWriteModification(
   return null;
 }
 
+const DEFAULT_APPROVAL_EXPIRY_SEC = 86_400;
+const APPROVAL_NORMALIZED_TOP_KEYS = new Set([
+  'ledgerAction',
+  'action',
+  'target',
+  'governedTool',
+  'tool',
+  '_governed_tool',
+  'governedArgs',
+  '_governed_args',
+  'args',
+  'input',
+  'expiresInSec',
+  'timeoutSec',
+  'risk',
+  'approvers',
+  'requiredApprovals',
+  'amountCents',
+  'currency',
+  'subject',
+  'cliPayloadSha256',
+  'schemaHash',
+  'governedSchemaHash',
+  '_governed_schema_hash',
+]);
+const APPROVAL_NORMALIZED_INPUT_KEYS = new Set([
+  'ledgerAction',
+  'action',
+  'target',
+  'governedTool',
+  'tool',
+  '_governed_tool',
+  'governedArgs',
+  '_governed_args',
+  'expiresInSec',
+  'timeoutSec',
+  'risk',
+  'approvers',
+  'requiredApprovals',
+  'amountCents',
+  'currency',
+  'subject',
+  'cliPayloadSha256',
+  'schemaHash',
+  'governedSchemaHash',
+  '_governed_schema_hash',
+]);
+
+function firstDefinedValue(...candidates: readonly unknown[]): unknown {
+  for (const candidate of candidates) {
+    if (candidate !== undefined) return candidate;
+  }
+  return undefined;
+}
+
+function normalizeApprovalBindingForDiff(node: Record<string, unknown>): Record<string, unknown> {
+  const rawInput = node.input;
+  const inputIsExpr = isPlainRecord(rawInput) && Object.hasOwn(rawInput, '$expr');
+  const inputObj = isPlainRecord(rawInput) && !inputIsExpr ? rawInput : undefined;
+  const rawArgs = node.args;
+  const argsIsExpr = isPlainRecord(rawArgs) && Object.hasOwn(rawArgs, '$expr');
+  const argsObj = isPlainRecord(rawArgs) && !argsIsExpr ? rawArgs : undefined;
+  const effectiveInputObj = inputObj ?? argsObj;
+
+  const normalized: Record<string, unknown> = {
+    ledgerAction: firstDefinedValue(node.ledgerAction, node.action, effectiveInputObj?.ledgerAction, effectiveInputObj?.action),
+    target: firstDefinedValue(node.target, effectiveInputObj?.target),
+    governedTool: firstDefinedValue(
+      node.governedTool,
+      node.tool,
+      node._governed_tool,
+      effectiveInputObj?.governedTool,
+      effectiveInputObj?.tool,
+      effectiveInputObj?._governed_tool,
+    ),
+    governedArgs: firstDefinedValue(
+      node.governedArgs,
+      node._governed_args,
+      effectiveInputObj?.governedArgs,
+      effectiveInputObj?._governed_args,
+    ),
+    expiresInSec: firstDefinedValue(
+      node.expiresInSec,
+      node.timeoutSec,
+      effectiveInputObj?.expiresInSec,
+      effectiveInputObj?.timeoutSec,
+      DEFAULT_APPROVAL_EXPIRY_SEC,
+    ),
+    risk: firstDefinedValue(node.risk, effectiveInputObj?.risk),
+    approvers: firstDefinedValue(node.approvers, effectiveInputObj?.approvers),
+    requiredApprovals: firstDefinedValue(node.requiredApprovals, effectiveInputObj?.requiredApprovals),
+    amountCents: firstDefinedValue(node.amountCents, effectiveInputObj?.amountCents),
+    currency: firstDefinedValue(node.currency, effectiveInputObj?.currency),
+    subject: firstDefinedValue(node.subject, effectiveInputObj?.subject),
+    cliPayloadSha256: firstDefinedValue(node.cliPayloadSha256, effectiveInputObj?.cliPayloadSha256),
+  };
+
+  if (inputIsExpr || (rawInput !== undefined && !isPlainRecord(rawInput))) {
+    normalized.input = rawInput;
+  } else if (effectiveInputObj !== undefined) {
+    const residualInput: Record<string, unknown> = {};
+    for (const key of Object.keys(effectiveInputObj).sort(compareLex)) {
+      if (APPROVAL_NORMALIZED_INPUT_KEYS.has(key) || COSMETIC_NODE_FIELD_KEYS.has(key)) continue;
+      if (effectiveInputObj[key] !== undefined) {
+        residualInput[key] = effectiveInputObj[key];
+      }
+    }
+    if (Object.keys(residualInput).length > 0) {
+      normalized.input = residualInput;
+    }
+  } else if (argsIsExpr || (rawArgs !== undefined && !isPlainRecord(rawArgs))) {
+    normalized.args = rawArgs;
+  }
+
+  for (const key of Object.keys(node).sort(compareLex)) {
+    if (
+      key === 'type' ||
+      COSMETIC_NODE_FIELD_KEYS.has(key) ||
+      SEPARATELY_GOVERNED_WRITE_FIELD_KEYS.has(key) ||
+      APPROVAL_NORMALIZED_TOP_KEYS.has(key)
+    ) {
+      continue;
+    }
+    if (node[key] !== undefined) {
+      normalized[key] = node[key];
+    }
+  }
+
+  return normalized;
+}
+
+function findChangedApprovalBindingFields(
+  beforeNode: Record<string, unknown>,
+  afterNode: Record<string, unknown>,
+): { readonly fields: string[]; readonly before: Record<string, unknown>; readonly after: Record<string, unknown> } {
+  const beforeNorm = normalizeApprovalBindingForDiff(beforeNode);
+  const afterNorm = normalizeApprovalBindingForDiff(afterNode);
+  const keys = new Set<string>([...Object.keys(beforeNorm), ...Object.keys(afterNorm)]);
+  const fields: string[] = [];
+  const beforeChanged: Record<string, unknown> = {};
+  const afterChanged: Record<string, unknown> = {};
+  for (const field of [...keys].sort(compareLex)) {
+    if (!valuesEqual(beforeNorm[field], afterNorm[field])) {
+      fields.push(field);
+      beforeChanged[field] = beforeNorm[field] ?? null;
+      afterChanged[field] = afterNorm[field] ?? null;
+    }
+  }
+  return { fields, before: beforeChanged, after: afterChanged };
+}
+
 function hasValidWarrantRefValue(value: unknown): boolean {
   if (value === undefined || value === null) return false;
   if (typeof value === 'string') return value.trim().length > 0;
@@ -1681,6 +1833,26 @@ function diffSingleFlowDefinitions(
     }
 
     collectRemovedApprovalGateFlags(id, beforeNode, afterNode, beforeMode, afterMode, riskFlags);
+
+    if (
+      beforeNode.type === 'approval' &&
+      afterNode.type === 'approval' &&
+      !beforeSkipped &&
+      !afterSkipped &&
+      (beforeReachable || afterReachable)
+    ) {
+      const approvalDiff = findChangedApprovalBindingFields(beforeNode, afterNode);
+      if (approvalDiff.fields.length > 0) {
+        riskFlags.push({
+          kind: 'approval_gate_modified',
+          severity: 'high',
+          target: id,
+          message: `Approval gate governance binding modified (${approvalDiff.fields.join(', ')})`,
+          before: approvalDiff.before,
+          after: approvalDiff.after,
+        });
+      }
+    }
 
     compareSchemaPinMaps(
       extractNodeSchemaPins(id, beforeNode),

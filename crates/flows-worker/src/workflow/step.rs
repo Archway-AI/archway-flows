@@ -997,12 +997,37 @@ pub(super) async fn compensate_all(
     step.settle(sealed, cause)
 }
 
+pub(super) const ECMA_WHITESPACE_STEP_LLM_V1_PATCH: &str = "flows-ecma-whitespace-step-llm-v1";
+
+pub(super) fn trim_step_or_llm_str(raw: &str, use_ecma: impl FnOnce() -> bool) -> &str {
+    let rust_trimmed = raw.trim();
+    let ecma_trimmed = flows_kernel::trim_ecma_whitespace(raw);
+    if rust_trimmed != ecma_trimmed && use_ecma() {
+        ecma_trimmed
+    } else {
+        rust_trimmed
+    }
+}
+
+#[cfg(test)]
 pub(super) fn idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Option<String>> {
+    idempotency_key_with_ecma(node, data, || true)
+}
+
+pub(super) fn idempotency_key_with_ecma(
+    node: &NodeSpec,
+    data: &Value,
+    mut use_ecma: impl FnMut() -> bool,
+) -> StepResult<Option<String>> {
+    let mut ecma_cached: Option<bool> = None;
+    let mut check_ecma = || -> bool { *ecma_cached.get_or_insert_with(&mut use_ecma) };
     let idempotency_key = match &node.idempotency_key {
-        Some(expr) if !expr.as_str().trim().is_empty() => resolve(expr, data)?
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned),
+        Some(expr) if !trim_step_or_llm_str(expr.as_str(), &mut check_ecma).is_empty() => {
+            resolve(expr, data)?
+                .as_str()
+                .filter(|s| !trim_step_or_llm_str(s, &mut check_ecma).is_empty())
+                .map(str::to_owned)
+        }
         _ => None,
     };
     if idempotency_key.is_none() {
@@ -1016,12 +1041,24 @@ pub(super) fn idempotency_key(node: &NodeSpec, data: &Value) -> StepResult<Optio
     Ok(idempotency_key)
 }
 
+#[cfg(test)]
 fn prepare_call<'a>(
     node: &'a NodeSpec,
     data: &Value,
     org_id: &str,
     graph: &Graph<'_>,
     strict_http: bool,
+) -> StepResult<(ToolCall, Option<&'a ExprOrString>)> {
+    prepare_call_with_ecma(node, data, org_id, graph, strict_http, || true)
+}
+
+fn prepare_call_with_ecma<'a>(
+    node: &'a NodeSpec,
+    data: &Value,
+    org_id: &str,
+    graph: &Graph<'_>,
+    strict_http: bool,
+    use_ecma: impl FnMut() -> bool,
 ) -> StepResult<(ToolCall, Option<&'a ExprOrString>)> {
     let write = node.side_effects == Some(SideEffects::NonIdempotent);
     let (tool, schema_hash, args, warrant_ref) = match &node.kind {
@@ -1061,7 +1098,7 @@ fn prepare_call<'a>(
         }
         _ => return Err("UNSUPPORTED_NODE"),
     };
-    let idempotency_key = idempotency_key(node, data)?;
+    let idempotency_key = idempotency_key_with_ecma(node, data, use_ecma)?;
     if let NodeKind::ConnectTool {
         extra,
         warrant_ref: None,
@@ -1142,7 +1179,10 @@ pub(super) async fn invoke(
     graph: &Graph<'_>,
 ) -> StepResult<Output> {
     let strict_http = ctx.state(|state| state.flow().strict_http_v1);
-    let (mut call, warrant_ref) = prepare_call(node, data, &step.run.org_id, graph, strict_http)?;
+    let (mut call, warrant_ref) =
+        prepare_call_with_ecma(node, data, &step.run.org_id, graph, strict_http, || {
+            ctx.patched(ECMA_WHITESPACE_STEP_LLM_V1_PATCH)
+        })?;
     step.input = json!(call);
     call.flow_slug = Some(step.run.flow_slug.clone());
     call.run_id = Some(step.run.run_record_id.clone());

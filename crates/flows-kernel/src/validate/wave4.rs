@@ -622,14 +622,8 @@ const LLM_NODE_FORBIDDEN_KEYS: [&str; 6] = [
     "warrants",
 ];
 
-fn llm_instruction_valid(value: &Value) -> bool {
-    match value {
-        Value::String(text) => {
-            !text.trim().is_empty()
-                && text.chars().count() <= super::AGENT_LOOP_MAX_INSTRUCTION_CHARS
-        }
-        other => is_expression(other),
-    }
+fn llm_instruction_valid(value: &Value, allow_legacy: bool) -> bool {
+    super::agent_loop_text(value, super::AGENT_LOOP_MAX_INSTRUCTION_CHARS, allow_legacy)
 }
 
 fn standalone_system_valid(val: &Value) -> bool {
@@ -644,12 +638,14 @@ fn standalone_system_valid(val: &Value) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_standalone_llm_node(
     node: &Value,
     base: &str,
     id: Option<&str>,
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
+    allow_legacy_approvals: bool,
     report: &mut ValidationReport,
 ) {
     let Some(obj) = node.as_object() else {
@@ -665,7 +661,10 @@ fn check_standalone_llm_node(
             );
         }
     }
-    if !obj.get("instructions").is_some_and(llm_instruction_valid) {
+    if !obj
+        .get("instructions")
+        .is_some_and(|v| llm_instruction_valid(v, allow_legacy_approvals))
+    {
         report.error(
             "INVALID_LLM_CONFIG",
             &format!("{base}.instructions"),
@@ -961,6 +960,7 @@ pub fn check_llm(
             id,
             connect_profile_slug,
             allow_legacy_patterns,
+            allow_legacy_approvals,
             report,
         );
         return;

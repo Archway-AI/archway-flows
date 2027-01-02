@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   AGENT_LOOP_EXECUTION_LIMITS,
+  AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS,
   canonicalDigest,
   canonicalizeJson,
   evaluateKernelFilter,
@@ -188,7 +189,7 @@ const MAX_INVOCATION_ID_LENGTH = 512;
 export const MAX_EVIDENCE_BYTES = 1_500_000;
 const MAX_TRANSCRIPT_RESULT_BYTES = 131_072;
 const EVIDENCE_ENTRY_OVERHEAD_BYTES = 512;
-const MAX_STOP_PHRASE_LENGTH = 512;
+const MAX_STOP_PHRASE_CODE_POINTS = AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS;
 const MAX_TOOL_RESULT_PROMPT_BYTES = 4096;
 const TOOL_RESULT_TRUNCATION_MARKER = ' [truncated]';
 
@@ -608,7 +609,7 @@ export async function runAgentLoop(
     const stopPhrase = typeof request.stopCondition === 'string' ? request.stopCondition : undefined;
     const stopFilter = isObject(request.stopCondition) ? request.stopCondition : undefined;
     if (request.stopCondition !== undefined && stopPhrase === undefined && stopFilter === undefined) invalid();
-    if (stopPhrase !== undefined && (stopPhrase.length === 0 || stopPhrase.length > MAX_STOP_PHRASE_LENGTH)) invalid();
+    if (stopPhrase !== undefined && (stopPhrase.trim().length === 0 || Array.from(stopPhrase).length > MAX_STOP_PHRASE_CODE_POINTS)) invalid();
     if (stopFilter !== undefined && !validateKernelFilter(stopFilter).ok) invalid();
 
     const shadowMode = deps?.shadowMode ?? isFlowsShadowModeEnabled();

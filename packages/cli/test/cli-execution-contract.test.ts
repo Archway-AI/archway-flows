@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { validateFlowDefinition } from '@archwayai/flows-config';
+import { computeToolDigest, TOP25_CONNECTOR_PACK } from '@archwayai/flows-extensions';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,8 +21,13 @@ interface FlowContractVector {
   readonly cliValidate?: boolean;
   readonly simulation?: {
     readonly triggerPayload: unknown;
+    readonly pinData?: Record<string, unknown>;
     readonly expectOk: boolean;
     readonly expectedError?: string;
+    readonly expectInconclusive?: boolean;
+    readonly expectedInconclusiveSteps?: readonly string[];
+    readonly expectedSyntheticDeps?: readonly string[];
+    readonly expectedReachedSteps?: readonly string[];
   };
 }
 
@@ -106,15 +113,28 @@ stderr=${res.stderr}`,
       batch.map(async vector => {
         const payloadPath = join(workDir, `${vector.id}.payload.json`);
         await writeFile(payloadPath, JSON.stringify(vector.simulation!.triggerPayload), 'utf8');
+        let targetFlowPath = flowFiles.get(vector.id)!;
+        if (vector.simulation!.pinData) {
+          const triggerId = (vector.flow.trigger as { id?: string } | undefined)?.id ?? 'start';
+          const pinnedFlow = {
+            ...vector.flow,
+            pinData: {
+              [triggerId]: vector.simulation!.triggerPayload,
+              ...vector.simulation!.pinData,
+            },
+          };
+          targetFlowPath = join(workDir, `${vector.id}.pinned.flow.json`);
+          await writeFile(targetFlowPath, JSON.stringify(pinnedFlow), 'utf8');
+        }
         const res = await runCompiledCli([
           'test',
-          flowFiles.get(vector.id)!,
+          targetFlowPath,
           '--input',
           payloadPath,
           '--dry-run',
           '--strict',
         ]);
-        const expectedExit = vector.simulation!.expectOk ? 0 : 1;
+        const expectedExit = vector.simulation!.expectOk && vector.simulation!.expectInconclusive !== true ? 0 : 1;
         assert.equal(
           res.code,
           expectedExit,
@@ -122,10 +142,38 @@ stderr=${res.stderr}`,
 stdout=${res.stdout}
 stderr=${res.stderr}`,
         );
-        const parsed = JSON.parse(res.stdout) as { ok: boolean; simulatedDecisionPathVerified?: boolean };
+        const parsed = JSON.parse(res.stdout) as {
+          ok: boolean;
+          simulatedDecisionPathVerified?: boolean;
+          steps?: Array<{ nodeId: string; inconclusive?: boolean; dependsOnSyntheticSteps?: string[] }>;
+          provenanceSummary?: { inconclusive?: string[] };
+        };
         assert.equal(parsed.ok, vector.simulation!.expectOk, `[cli test ${vector.id}] ok mismatch`);
         if (vector.simulation!.expectOk) {
-          assert.equal(parsed.simulatedDecisionPathVerified, true, `[cli test ${vector.id}] expected verified path`);
+          const expectedVerified = vector.simulation!.expectInconclusive === true ? false : true;
+          assert.equal(
+            parsed.simulatedDecisionPathVerified,
+            expectedVerified,
+            `[cli test ${vector.id}] expected simulatedDecisionPathVerified=${expectedVerified}, got ${res.stdout}`,
+          );
+          if (vector.simulation!.expectInconclusive === true && vector.simulation!.expectedInconclusiveSteps) {
+            const inc = parsed.provenanceSummary?.inconclusive ?? [];
+            for (const stepId of vector.simulation!.expectedInconclusiveSteps) {
+              assert.ok(
+                inc.includes(stepId),
+                `[cli test ${vector.id}] expected inconclusive step ${stepId}, got ${JSON.stringify(inc)}`,
+              );
+            }
+          }
+          if (vector.simulation!.expectedSyntheticDeps) {
+            const deps = new Set((parsed.steps ?? []).flatMap(s => s.dependsOnSyntheticSteps ?? []));
+            for (const depId of vector.simulation!.expectedSyntheticDeps) {
+              assert.ok(
+                deps.has(depId),
+                `[cli test ${vector.id}] expected synthetic dep ${depId}, got ${JSON.stringify([...deps])}`,
+              );
+            }
+          }
         } else if (vector.simulation!.expectedError) {
           assert.ok(
             res.stdout.includes(vector.simulation!.expectedError) || res.stderr.includes(vector.simulation!.expectedError),
@@ -135,6 +183,112 @@ ${res.stderr}`,
           );
         }
       }),
+    );
+  }
+});
+
+test('V30-P2-01: compiled CLI diff --fail-on-risk exits 2 on approval binding mutations and 0 on unchanged/cosmetic edits', async t => {
+  const workDir = await mkdtemp(join(tmpdir(), 'flows-cli-approval-diff-'));
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const docAgent = suite.flowValidationVectors.find(v => v.id === 'doc_governed_agent_positive')?.flow;
+  assert.ok(docAgent);
+  const basePath = join(workDir, 'base.flow.json');
+  await writeFile(basePath, JSON.stringify(docAgent), 'utf8');
+
+  const riskyMutations: Array<readonly [string, (flow: Record<string, unknown>) => void]> = [
+    ['amount', f => { ((f.nodes as Array<Record<string, unknown>>)[0]!.governedArgs as Record<string, unknown>).amount = '0.50'; }],
+    ['target', f => { (f.nodes as Array<Record<string, unknown>>)[0]!.target = 'gid://shopify/Order/9999'; }],
+    ['ledgerAction', f => { (f.nodes as Array<Record<string, unknown>>)[0]!.ledgerAction = 'shopify.order.noop'; }],
+    ['expiresInSec', f => { (f.nodes as Array<Record<string, unknown>>)[0]!.expiresInSec = 7200; }],
+  ];
+
+  for (const [label, mutate] of riskyMutations) {
+    const mutated = structuredClone(docAgent);
+    mutate(mutated);
+    const mutatedPath = join(workDir, `mutated-${label}.flow.json`);
+    await writeFile(mutatedPath, JSON.stringify(mutated), 'utf8');
+    const res = await runCompiledCli(['diff', basePath, mutatedPath, '--fail-on-risk', '--json']);
+    assert.equal(
+      res.code,
+      2,
+      `[cli diff ${label}] expected exit 2, got ${res.code}
+stdout=${res.stdout}
+stderr=${res.stderr}`,
+    );
+    const parsed = JSON.parse(res.stdout) as { riskFlags: Array<{ kind: string; target: string }> };
+    assert.ok(
+      parsed.riskFlags.some(f => f.kind === 'approval_gate_modified' && f.target === 'approve_capture'),
+      `[cli diff ${label}] expected approval_gate_modified, got ${res.stdout}`,
+    );
+  }
+
+  // Unchanged and purely cosmetic title/description changes must exit 0
+  const cosmetic = structuredClone(docAgent);
+  (cosmetic.nodes as Array<Record<string, unknown>>)[0]!.title = 'Updated Title';
+  (cosmetic.nodes as Array<Record<string, unknown>>)[0]!.description = 'Updated Description';
+  const cosmeticPath = join(workDir, 'cosmetic.flow.json');
+  await writeFile(cosmeticPath, JSON.stringify(cosmetic), 'utf8');
+  const cosmeticRes = await runCompiledCli(['diff', basePath, cosmeticPath, '--fail-on-risk', '--json']);
+  assert.equal(cosmeticRes.code, 0, `[cli diff cosmetic] expected exit 0, got ${cosmeticRes.code}: ${cosmeticRes.stdout}`);
+});
+
+test('V30-P2-02: 88-tool registry descriptors reject stale governed pins in both TS validator and compiled WASM kernel', async () => {
+  const allTools = TOP25_CONNECTOR_PACK.flatMap(pack => pack.tools);
+  assert.equal(allTools.length, 88, `expected 88 tools in TOP25_CONNECTOR_PACK, got ${allTools.length}`);
+
+  const tsToolSchemas = new Map(
+    allTools.map(tool => [
+      tool.name,
+      {
+        name: tool.name,
+        schemaHash: computeToolDigest(tool),
+        inputSchema: tool.inputSchema ?? { type: 'object' },
+        readOnly: tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true,
+        idempotent: tool.annotations?.idempotentHint === true && tool.annotations?.destructiveHint !== true,
+        nonIdempotent: tool.annotations?.destructiveHint === true,
+      },
+    ]),
+  );
+  const wasmDescriptors = Object.fromEntries(allTools.map(tool => [tool.name, tool]));
+  const wasmMod = await import('../../kernel-wasm/dist/index.js');
+
+  const docAgent = suite.flowValidationVectors.find(v => v.id === 'doc_governed_agent_positive')?.flow;
+  const docLoop = suite.flowValidationVectors.find(v => v.id === 'doc_warranted_agent_loop_positive')?.flow;
+  assert.ok(docAgent && docLoop);
+
+  // Positive controls: both documented governed workflows validate cleanly against the 88-tool registry
+  for (const [label, flow] of [['doc_governed_agent_positive', docAgent], ['doc_warranted_agent_loop_positive', docLoop]] as const) {
+    const tsValid = validateFlowDefinition(flow, { strict: true, toolSchemas: tsToolSchemas });
+    assert.equal(tsValid.ok, true, `[TS 88-tool ${label}] ${JSON.stringify(tsValid.findings)}`);
+    const wasmValid = await wasmMod.validateFlowWithSchemas(flow, wasmDescriptors, { strictTools: true });
+    assert.equal(wasmValid.valid, true, `[WASM 88-tool ${label}] ${JSON.stringify(wasmValid.errors)}`);
+  }
+
+  // Negative controls: mutating both approval and agent/agent_loop pins to a well-formed stale SHA-256 fails in BOTH TS and WASM
+  const staleDigest = `sha256:${'f'.repeat(64)}`;
+  const staleAgent = structuredClone(docAgent);
+  (staleAgent.nodes as Array<Record<string, unknown>>)[0]!.governedSchemaHash = staleDigest;
+  ((staleAgent.nodes as Array<Record<string, unknown>>)[1]!.schemaHashes as Record<string, unknown>).shopify_capture_payment = staleDigest;
+
+  const staleLoop = structuredClone(docLoop);
+  (staleLoop.nodes as Array<Record<string, unknown>>)[0]!.governedSchemaHash = staleDigest;
+  (((staleLoop.nodes as Array<Record<string, unknown>>)[1]!.warrants as Record<string, Record<string, unknown>>).shopify_capture_payment)!.schemaHash = staleDigest;
+
+  for (const [label, flow] of [['stale_governed_agent', staleAgent], ['stale_warranted_agent_loop', staleLoop]] as const) {
+    const tsInvalid = validateFlowDefinition(flow, { strict: true, toolSchemas: tsToolSchemas });
+    assert.equal(tsInvalid.ok, false, `[TS 88-tool ${label}] expected rejection`);
+    assert.ok(
+      tsInvalid.findings.some(f => f.rule === 'SCHEMA_HASH_MISMATCH'),
+      `[TS 88-tool ${label}] expected SCHEMA_HASH_MISMATCH, got ${JSON.stringify(tsInvalid.findings)}`,
+    );
+    const wasmInvalid = await wasmMod.validateFlowWithSchemas(flow, wasmDescriptors, { strictTools: true });
+    assert.equal(wasmInvalid.valid, false, `[WASM 88-tool ${label}] expected rejection`);
+    assert.ok(
+      wasmInvalid.errors.some(e => e.code === 'SCHEMA_HASH_MISMATCH'),
+      `[WASM 88-tool ${label}] expected SCHEMA_HASH_MISMATCH, got ${JSON.stringify(wasmInvalid.errors)}`,
     );
   }
 });

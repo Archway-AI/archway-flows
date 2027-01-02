@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use temporalio_common::ActivityCloseTimeouts;
 
 use super::{
-    Execution, FlowRunInput, Output, State, Step, StepResult, step::idempotency_key, template,
+    Execution, FlowRunInput, Output, State, Step, StepResult,
+    step::{ECMA_WHITESPACE_STEP_LLM_V1_PATCH, idempotency_key_with_ecma},
+    template,
 };
 use crate::activities::{AgentRunRequest, FlowActivities};
 
@@ -76,7 +78,7 @@ fn prepare_agent(
     node: &NodeSpec,
     data: &Value,
 ) -> StepResult<AgentDispatch> {
-    prepare_agent_with_ecma(run, profile, workflow_id, node, data, || true)
+    prepare_agent_with_ecma(run, profile, workflow_id, node, data, || true, || true)
 }
 
 fn prepare_agent_with_ecma(
@@ -86,6 +88,7 @@ fn prepare_agent_with_ecma(
     node: &NodeSpec,
     data: &Value,
     use_ecma: impl FnOnce() -> bool,
+    use_step_ecma: impl FnMut() -> bool,
 ) -> StepResult<AgentDispatch> {
     let NodeKind::Agent {
         allowed_tools,
@@ -138,7 +141,7 @@ fn prepare_agent_with_ecma(
     } else {
         None
     };
-    idempotency_key(node, data)?;
+    idempotency_key_with_ecma(node, data, use_step_ecma)?;
     let request = AgentRunRequest {
         mode: None,
         max_turns: None,
@@ -201,6 +204,7 @@ impl<W: State> Execution<'_, W> {
             node,
             data,
             || self.ctx.patched(AGENT_ECMA_WHITESPACE_V1_PATCH),
+            || self.ctx.patched(ECMA_WHITESPACE_STEP_LLM_V1_PATCH),
         )?;
         step.input = json!(request);
         let mut opts = self.run.options(Some(node));

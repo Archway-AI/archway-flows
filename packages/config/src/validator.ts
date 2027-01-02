@@ -652,6 +652,10 @@ const LLM_NODE_NESTED_KEYS: ReadonlySet<string> = new Set([
   'responseSchema',
 ]);
 export interface LlmNodeIssue { readonly field: string; readonly message: string }
+export interface LlmNodeValidationOptions extends SchemaPatternOptions {
+  readonly allowLegacyWave4?: boolean;
+  readonly allowLegacyApprovals?: boolean;
+}
 
 function validLlmCredentialRef(value: unknown, connectProfileSlug: string): boolean {
   if (isValidEnvCredentialRef(value)) return true;
@@ -667,7 +671,7 @@ function validLlmCredentialRef(value: unknown, connectProfileSlug: string): bool
 export function llmNodeIssues(
   node: Record<string, unknown>,
   connectProfileSlug = '',
-  options: SchemaPatternOptions = {},
+  options: LlmNodeValidationOptions = {},
 ): LlmNodeIssue[] {
   const issues: LlmNodeIssue[] = [];
   const reject = (field: string, message: string): void => { issues.push({ field, message }); };
@@ -684,7 +688,9 @@ export function llmNodeIssues(
   if (node.sideEffects !== undefined && node.sideEffects !== 'none') {
     reject('sideEffects', 'type: "llm" nodes are strictly pure LLM calls and only allow sideEffects: "none".');
   }
-  if (!agentLoopText(node.instructions, LLM_NODE_LIMITS.maxInstructionChars)) {
+  const allowLegacyLlmInstructions =
+    options.allowLegacyWave4 === true || options.allowLegacyApprovals === true;
+  if (!agentLoopText(node.instructions, LLM_NODE_LIMITS.maxInstructionChars, allowLegacyLlmInstructions)) {
     reject('instructions', 'Expected non-empty instructions of at most 16000 characters or one $expr.');
   }
 
@@ -2677,6 +2683,30 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           add('INVALID_APPROVAL', `${path}.risk`, 'Approval risk must be a string when provided.');
         }
       }
+      const checkDescriptorPin = (tool: string, pin: string, pinPath: string): void => {
+        if (!activeToolSchemas) return;
+        const desc = activeToolSchemas.get(tool);
+        if (desc) {
+          if (pin !== desc.schemaHash) {
+            add('SCHEMA_HASH_MISMATCH', pinPath, 'Tool name or schema hash does not match the Connect descriptor.');
+          }
+        } else if (profileDiscoveryIncomplete) {
+          add('CONNECT_DISCOVERY_INCOMPLETE', pinPath, 'Live Connect tool discovery was truncated or skipped tools; cannot verify tool descriptor.');
+        } else if (!legacyHttpCompat && this.options.requireLiveReadOnlyVerification) {
+          add('UNKNOWN_TOOL', pinPath, 'Tool is absent from live Connect discovery.');
+        }
+      };
+      if (n.type === 'approval' && activeToolSchemas) {
+        const approvalToolRes = resolveApprovalBindingField(n, 'governedTool', ['tool', '_governed_tool'], 'string_or_expr');
+        const approvalHashRes = resolveApprovalBindingField(n, 'governedSchemaHash', ['schemaHash', '_governed_schema_hash'], 'schema_hash_or_expr');
+        if (approvalToolRes.state === 'present' && approvalHashRes.state === 'present') {
+          const staticTool = staticApprovalString(approvalToolRes.value);
+          const staticHash = staticApprovalString(approvalHashRes.value);
+          if (staticTool !== undefined && staticHash !== undefined) {
+            checkDescriptorPin(staticTool, staticHash, `${path}.governedSchemaHash`);
+          }
+        }
+      }
       if (n.type === 'approval' && this.options.allowLegacyApprovals !== true) {
         const hasInputKey = Object.hasOwn(n, 'input') && n.input !== undefined;
         if (hasInputKey && !validApprovalInputObject(n.input)) {
@@ -3000,6 +3030,13 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           }
         }
       }
+      if (n.type === 'agent' && activeToolSchemas && isPlainRecord(n.schemaHashes)) {
+        for (const [tool, hash] of Object.entries(n.schemaHashes)) {
+          if (typeof hash === 'string' && AGENT_LOOP_SCHEMA_HASH.test(hash)) {
+            checkDescriptorPin(tool, hash, `${path}.schemaHashes.${tool}`);
+          }
+        }
+      }
       if (n.type === 'agent_loop') {
         const loopScope = possibleLoopBindings.get(n.id) ?? new Set<string>();
         const inScope = flow.nodes.filter(candidate =>
@@ -3011,9 +3048,29 @@ export class PureTsFlowValidator implements FlowValidatorPort {
           isApprovedDominator: (approvalId: string) => isDominatedByApprovedPort(approvalId, n.id),
         };
         for (const issue of agentLoopIssues(n, approvals, loopOpts)) add('R08_AGENT_LOOP_BOUNDS', `${path}.${issue.field}`, issue.message);
+        if (activeToolSchemas) {
+          if (isPlainRecord(n.warrants)) {
+            for (const [tool, warrant] of Object.entries(n.warrants)) {
+              if (isPlainRecord(warrant) && typeof warrant.schemaHash === 'string' && AGENT_LOOP_SCHEMA_HASH.test(warrant.schemaHash)) {
+                checkDescriptorPin(tool, warrant.schemaHash, `${path}.warrants.${tool}.schemaHash`);
+              }
+            }
+          }
+          if (isPlainRecord(n.schemaHashes)) {
+            for (const [tool, hash] of Object.entries(n.schemaHashes)) {
+              if (typeof hash === 'string' && AGENT_LOOP_SCHEMA_HASH.test(hash)) {
+                checkDescriptorPin(tool, hash, `${path}.schemaHashes.${tool}`);
+              }
+            }
+          }
+        }
       }
-      if (n.type === 'llm') {
-        for (const issue of llmNodeIssues(n, flow.tenant.connectProfileSlug, patternOpts)) {
+      if (n.type === 'llm' && this.options.allowLegacyWave4 !== true) {
+        for (const issue of llmNodeIssues(n, flow.tenant.connectProfileSlug, {
+          ...patternOpts,
+          allowLegacyWave4: false,
+          allowLegacyApprovals: this.options.allowLegacyApprovals === true,
+        })) {
           add('INVALID_LLM_CONFIG', `${path}.${issue.field}`, issue.message);
         }
       }

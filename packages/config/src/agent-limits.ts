@@ -30,12 +30,14 @@ export const AGENT_EXECUTION_LIMITS = {
   defaultTaskQueue: AGENT_DEFAULT_TASK_QUEUE,
 } as const;
 
+export const AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS = 256 as const;
+
 export const AGENT_LOOP_EXECUTION_LIMITS = {
   maxInstructionCodePoints: 16_000,
   maxInstructionChars: 16_000,
   maxTools: 32,
-  maxStopPhraseCodePoints: 256,
-  maxStopPhraseChars: 256,
+  maxStopPhraseCodePoints: AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS,
+  maxStopPhraseChars: AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS,
   minTurns: 1,
   maxTurns: 25,
   minTokens: 512,
@@ -72,6 +74,18 @@ export function isValidAgentModel(value: unknown): value is string {
     value.trim().length > 0 &&
     !ASCII_CONTROL_CHAR.test(value) &&
     Array.from(value).length <= AGENT_EXECUTION_LIMITS.maxModelChars
+  );
+}
+
+/**
+ * Validates a string `stopCondition` phrase on `agent_loop` nodes using
+ * ECMAScript whitespace trimming and Unicode code-point counting (1..=256).
+ */
+export function isValidAgentLoopStopPhrase(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    Array.from(value).length <= AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS
   );
 }
 
