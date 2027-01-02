@@ -1,6 +1,93 @@
 import { parseKernelExpr } from '@archwayai/flows-config';
-import type { ConnectToolsDiscoveryResult, DecisionSignalRequest, ConsentWithdrawalSignalRequest, EventSignalRequest, StartWorkflowRequest, StartWorkflowResult, SyncScheduleRequest, SyncWebhookResult, WorkflowStarter } from './index.js';
 import { signInternalRequest } from './webhook-signature.js';
+
+export interface StartWorkflowRequest {
+  readonly workflowId: string;
+  readonly orgId: string;
+  readonly flowId: string;
+  readonly flowSlug: string;
+  readonly flowVersionId: string;
+  readonly runRecordId?: string;
+  readonly definition?: Record<string, unknown>;
+  readonly subflows?: Record<string, Record<string, unknown>>;
+  readonly triggerEventId: string;
+  readonly event: Record<string, unknown>;
+  readonly personKey?: string;
+  readonly cancelOnWithdrawal?: boolean;
+  readonly strictHttpV1?: boolean;
+  readonly replay?: { readonly startFromNodeId: string; readonly seededSteps: Record<string, unknown>; readonly overrideNonIdempotent: boolean };
+}
+export interface StartWorkflowResult {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly alreadyExists?: boolean;
+}
+export interface SyncScheduleRequest { readonly orgId: string; readonly scheduleId: string; readonly subflows?: Record<string, Record<string, unknown>>; readonly [key: string]: unknown }
+export interface ConsentWithdrawalSignalRequest { readonly orgId: string; readonly workflowId: string; readonly personKey: string; readonly eventId: string; readonly reason?: string }
+export interface SyncWebhookResult {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly body: unknown;
+  readonly workflowId?: string;
+  readonly runId?: string;
+  readonly alreadyExists?: boolean;
+  readonly runStatus?: string;
+  readonly output?: unknown;
+  readonly [key: string]: unknown;
+}
+export type LedgerDecision = 'approved' | 'declined' | 'cancelled' | 'expired';
+export interface DecisionSignalRequest {
+  readonly workflowId: string;
+  readonly orgId: string;
+  readonly actionId: string;
+  readonly decision: LedgerDecision;
+  readonly warrantToken?: string;
+  readonly decidedAt?: string;
+  readonly reason?: string;
+}
+export interface EventSignalRequest {
+  readonly workflowId: string;
+  readonly orgId: string;
+  readonly eventName: string;
+  readonly eventId?: string;
+  readonly correlationKey?: string;
+  readonly payload: Record<string, unknown>;
+}
+export interface DiscoveredConnectTool {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly inputSchema: Record<string, unknown> | boolean;
+  readonly outputSchema?: Record<string, unknown>;
+  readonly annotations?: {
+    readonly readOnlyHint?: boolean;
+    readonly destructiveHint?: boolean;
+    readonly idempotentHint?: boolean;
+    readonly openWorldHint?: boolean;
+  };
+  readonly schemaHash: string;
+}
+export interface ConnectToolsDiscoveryResult {
+  readonly liveAvailable: boolean;
+  readonly tools: readonly DiscoveredConnectTool[];
+  readonly skippedCount: number;
+  readonly truncated: boolean;
+  readonly reason?: string;
+  readonly demoMode?: boolean;
+  readonly runtimeMode?: 'demo' | 'live' | string;
+}
+export interface WorkflowStarter {
+  signalDecision?(req: DecisionSignalRequest): Promise<void>;
+  signalEvent?(req: EventSignalRequest): Promise<void>;
+  startWorkflow(req: StartWorkflowRequest): Promise<StartWorkflowResult>;
+  syncSchedule?(req: SyncScheduleRequest): Promise<void>;
+  deleteSchedule?(orgId: string, scheduleId: string): Promise<void>;
+  signalConsentWithdrawal?(req: ConsentWithdrawalSignalRequest): Promise<void>;
+  startSyncWebhook?(req: StartWorkflowRequest & { readonly timeoutMs?: number }): Promise<SyncWebhookResult>;
+  listConnectTools?(req: { readonly orgId: string; readonly connectProfileSlug: string }): Promise<ConnectToolsDiscoveryResult>;
+  cancelWorkflow?(req: { readonly orgId: string; readonly workflowId: string; readonly reason?: string }): Promise<void>;
+  invalidateConnectBindings?(req: { readonly orgId: string }): Promise<void>;
+}
 
 export interface HttpWorkflowStarterOptions {
   readonly url: string;
