@@ -433,7 +433,7 @@ function findLineNumber(text, index) {
   return line;
 }
 
-function checkStaleConnectorCountsOnCheckedDoc(relPath, content, live, errors) {
+function checkStaleConnectorCountsOnDoc(relPath, content, live, errors) {
   const staleExecToolRe = /\b(\d+)\s+(?:built-in\s+)?executable\s+tools\b|\b(\d+)-tool\b/gi;
   let match;
   while ((match = staleExecToolRe.exec(content)) !== null) {
@@ -545,6 +545,7 @@ export function checkDocDrift(root = ROOT) {
     }
     checkIso4217CountDrift(relPath, content, errors);
     checkRechargeWebhookDrift(relPath, content, errors);
+    checkStaleConnectorCountsOnDoc(relPath, content, live, errors);
   };
 
   for (const relPath of CHECKED_DOC_FILES) {
@@ -556,7 +557,6 @@ export function checkDocDrift(root = ROOT) {
     const content = readFileSync(fullPath, 'utf8');
     docs.set(relPath, content);
     checkGlobalRulesOnFile(relPath, content);
-    checkStaleConnectorCountsOnCheckedDoc(relPath, content, live, errors);
   }
 
   // Optional docs (guarded with existsSync so standalone CI on PR #87 / origin/main passes when absent,
@@ -857,6 +857,53 @@ export function checkDocDrift(root = ROOT) {
     }
 
     checkRelativeMarkdownLinks('docs/ESTATE-COMPATIBILITY.md', estateCompat, root, errors);
+  }
+
+  // Optional examples/standalone/README.md invariants (guarded when present)
+  const standaloneReadmeRel = 'examples/standalone/README.md';
+  const standaloneReadme = docs.get(standaloneReadmeRel);
+  if (standaloneReadme !== undefined) {
+    const staleStandaloneReadmeCountRe =
+      /\b(\d+)\s+(?:ready-to-run\s+(?:(?:standalone|self-hosted|commerce|Shopify)\s+)*(?:webhook\s+)?(?:recipes|examples|workflows)|standalone\s+(?:(?:self-hosted|commerce|Shopify)\s+)*(?:webhook\s+)?(?:recipes|examples|workflows))\b/gi;
+    let standaloneReadmeMatch;
+    while ((standaloneReadmeMatch = staleStandaloneReadmeCountRe.exec(standaloneReadme)) !== null) {
+      const found = Number(standaloneReadmeMatch[1]);
+      if (found !== live.standaloneExampleCount) {
+        const line = findLineNumber(standaloneReadme, standaloneReadmeMatch.index);
+        errors.push(
+          `[standalone-readme-stale-recipe-count] ${standaloneReadmeRel}:${line}: Stale standalone workflow count (${found}); examples/standalone/ contains ${live.standaloneExampleCount} .flow.json files (matched "${standaloneReadmeMatch[0]}").`,
+        );
+      }
+    }
+
+    const isRealRoot = path.resolve(root) === path.resolve(ROOT);
+    if (isRealRoot || /\bcommerce-mcp\b/i.test(standaloneReadme)) {
+      if (!liveToolCountRe.test(standaloneReadme)) {
+        errors.push(
+          `[standalone-readme-tool-count-${live.toolCount}] ${standaloneReadmeRel}: must consistently state ${live.toolCount} executable tools.`,
+        );
+      }
+      if (!liveProviderCountRe.test(standaloneReadme)) {
+        errors.push(
+          `[standalone-readme-provider-count-${live.providerCount}] ${standaloneReadmeRel}: must consistently state ${live.providerCount} built-in providers.`,
+        );
+      }
+      if (!liveShopifyCountRe.test(standaloneReadme)) {
+        errors.push(
+          `[standalone-readme-shopify-count-${live.shopifyToolCount}] ${standaloneReadmeRel}: must consistently state ${live.shopifyToolCount} Shopify tools.`,
+        );
+      }
+      const standaloneReadmeRecipeRe = new RegExp(
+        `\\b${live.standaloneExampleCount}\\s+(?:ready-to-run\\s+)?(?:standalone\\s+)?(?:(?:self-hosted|commerce|Shopify)\\s+)*(?:webhook\\s+)?(?:recipes|examples|workflows)\\b`,
+        'i',
+      );
+      if (!standaloneReadmeRecipeRe.test(standaloneReadme)) {
+        errors.push(
+          `[standalone-readme-recipe-count] ${standaloneReadmeRel}: must state the live standalone workflow count (${live.standaloneExampleCount} workflows/recipes in examples/standalone/).`,
+        );
+      }
+      checkRelativeMarkdownLinks(standaloneReadmeRel, standaloneReadme, root, errors);
+    }
   }
 
   // Optional packages/commerce-mcp/README.md Klaviyo revision drift guard

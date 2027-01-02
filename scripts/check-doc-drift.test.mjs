@@ -30,6 +30,10 @@ const SHOPIFY_FLOW_DOC_CONTENT = readFileSync(
 );
 const ESTATE_DOC_CONTENT = readFileSync(path.join(ROOT, 'docs', 'ESTATE-COMPATIBILITY.md'), 'utf8');
 const QUICKSTART_DOC_CONTENT = readFileSync(path.join(ROOT, 'docs', 'SHOPIFY-QUICKSTART.md'), 'utf8');
+const STANDALONE_README_CONTENT = readFileSync(
+  path.join(ROOT, 'examples', 'standalone', 'README.md'),
+  'utf8',
+);
 const ROOT_PACKAGE_JSON_CONTENT = readFileSync(path.join(ROOT, 'package.json'), 'utf8');
 
 function createSyntheticDocTree(estateDocContent = ESTATE_DOC_CONTENT) {
@@ -208,6 +212,49 @@ test('broken relative Markdown links in docs/ESTATE-COMPATIBILITY.md fail closed
     const run = runDriftCheck(dir);
     assert.notEqual(run.status, 0, 'Expected broken relative Markdown link to fail');
     assert.match(run.stderr, /\[broken-doc-link\].*DOES-NOT-EXIST\.md/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('examples/standalone/README.md passes cleanly and catches stale 60/12, Shopify, and standalone workflow count mutations', () => {
+  const dir = createSyntheticDocTree();
+  try {
+    const standaloneReadmeDir = path.join(dir, 'examples', 'standalone');
+    const standaloneReadmePath = path.join(standaloneReadmeDir, 'README.md');
+    mkdirSync(standaloneReadmeDir, { recursive: true });
+    writeFileSync(standaloneReadmePath, STANDALONE_README_CONTENT);
+
+    const cleanRun = runDriftCheck(dir);
+    assert.equal(cleanRun.status, 0, `Expected clean examples/standalone/README.md to pass:\n${cleanRun.stderr}`);
+
+    // Revert back to legacy 60 executable tools / 12 commerce providers / 60-tool
+    const staleToolDoc = STANDALONE_README_CONTENT.replace(
+      '88 executable tools across 25 built-in providers',
+      '60 executable tools across 12 commerce providers',
+    ).replace('88-tool `commerce-mcp` registry across 25 built-in providers', '60-tool `commerce-mcp` registry');
+    assert.notEqual(staleToolDoc, STANDALONE_README_CONTENT);
+    writeFileSync(standaloneReadmePath, staleToolDoc);
+    const staleToolRun = runDriftCheck(dir);
+    assert.notEqual(staleToolRun.status, 0, 'Expected stale 60/12 in examples/standalone/README.md to fail');
+    assert.match(staleToolRun.stderr, /\[stale-executable-tool-count\]/);
+    assert.match(staleToolRun.stderr, /\[stale-provider-count\]/);
+    assert.match(staleToolRun.stderr, /\[stale-provider-count-12\]/);
+    assert.match(staleToolRun.stderr, /\[standalone-readme-tool-count-88\]/);
+    assert.match(staleToolRun.stderr, /\[standalone-readme-provider-count-25\]/);
+
+    // Stale Shopify tool count + stale standalone workflow count
+    const staleRecipeShopifyDoc = STANDALONE_README_CONTENT.replace(
+      '10 standalone self-hosted commerce workflows',
+      '4 standalone self-hosted commerce workflows',
+    ).replace('26 Shopify Admin `2026-10` tools', '20 Shopify Admin `2026-10` tools');
+    assert.notEqual(staleRecipeShopifyDoc, STANDALONE_README_CONTENT);
+    writeFileSync(standaloneReadmePath, staleRecipeShopifyDoc);
+    const staleRecipeShopifyRun = runDriftCheck(dir);
+    assert.notEqual(staleRecipeShopifyRun.status, 0);
+    assert.match(staleRecipeShopifyRun.stderr, /\[standalone-readme-stale-recipe-count\]/);
+    assert.match(staleRecipeShopifyRun.stderr, /\[standalone-readme-shopify-count-26\]/);
+    assert.match(staleRecipeShopifyRun.stderr, /\[stale-shopify-tool-count\]/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
