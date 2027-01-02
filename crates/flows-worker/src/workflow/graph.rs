@@ -1,7 +1,7 @@
 use super::{
     FlowRunInput, Output, State, Step, StepResult,
     actions::ActionIds,
-    children::ChildScope,
+    children::{ChildProvenance, ChildScope, node_is_external_capable},
     parallel,
     step::{FailureEvidence, GOVERNED_TERMINAL, PARTIAL_FAILURE, StepBuffer},
 };
@@ -65,6 +65,7 @@ pub(super) struct Graph<'a> {
     pub(super) ordered: Vec<&'a NodeSpec>,
     pub(super) edges: &'a [EdgeSpec],
     pub(super) profile: &'a str,
+    provenance: RefCell<ChildProvenance>,
 }
 
 impl<'a> Graph<'a> {
@@ -78,7 +79,45 @@ impl<'a> Graph<'a> {
             ordered: order(entry, nodes, edges)?,
             edges,
             profile,
+            provenance: RefCell::new(ChildProvenance::default()),
         })
+    }
+
+    pub(super) fn record_step_provenance(
+        &self,
+        node: &NodeSpec,
+        step: &Step<'_>,
+        error: Option<&str>,
+    ) {
+        if !node_is_external_capable(node, 0) {
+            return;
+        }
+        // Draft-skipped steps (`runMode: "draft"`) never perform an external call.
+        if step.skipped {
+            return;
+        }
+        let mut prov = self.provenance.borrow_mut();
+        if matches!(node.kind, NodeKind::ForEach { .. } | NodeKind::Subflow(_)) {
+            if error.is_some() {
+                prov.unattested_count = prov.unattested_count.saturating_add(1);
+            } else if let Some(nested) = step.child_provenance {
+                prov.merge(nested);
+            } else {
+                prov.unattested_count = prov.unattested_count.saturating_add(1);
+            }
+            return;
+        }
+        if error.is_some() {
+            prov.unattested_count = prov.unattested_count.saturating_add(1);
+        } else if step.simulated {
+            prov.simulated_count = prov.simulated_count.saturating_add(1);
+        } else {
+            prov.live_count = prov.live_count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn take_provenance(&self) -> ChildProvenance {
+        std::mem::take(&mut *self.provenance.borrow_mut())
     }
 
     pub(super) fn targets(&self, from: &str, port: &str) -> impl Iterator<Item = &'a str> {
@@ -440,6 +479,7 @@ impl<'a, W: State> Execution<'a, W> {
             };
             step.record(self.ctx, status, run_status, &value, error)
                 .await?;
+            self.graph.record_step_provenance(node, &step, error);
             buffer = step.buffer;
             if self.cancel.is_cancelled() {
                 buffer = self.record_consent_withdrawal(buffer).await?;

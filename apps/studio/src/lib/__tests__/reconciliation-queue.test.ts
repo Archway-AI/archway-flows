@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { DELETE as proxyDelete, GET as proxyGet, POST as proxyPost } from '../../app/api/flows/[...path]/route';
-import { createApiDataSource, FlowsApiClient, FlowsApiError } from '../api-client';
+import { apiStep, createApiDataSource, FlowsApiClient, FlowsApiError } from '../api-client';
 import { buildReconciliationQueue } from '../reconciliation-queue';
 import { classifyRunProvenance, readRunReconciliationSummary } from '../run-provenance';
 import type { StudioFlow, StudioRun, StudioRunStep } from '../types';
@@ -2346,7 +2346,7 @@ describe('buildReconciliationQueue', () => {
         expect(result.confirmsZeroLiveWrites).toBe(false);
       }
 
-      // 2. Attested all-simulated child provenance -> fully_simulated + confirmsZeroLiveWrites = true
+      // 2. Attested all-simulated child provenance (server-attached metadata) -> fully_simulated + confirmsZeroLiveWrites = true
       const allSim = classifyRunProvenance(
         baseRun,
         [
@@ -2356,7 +2356,9 @@ describe('buildReconciliationQueue', () => {
             nodeId: 'each_item',
             type: 'for_each',
             status: 'succeeded',
-            output: { $childProvenance: { simulatedCount: 2, liveCount: 0, unattestedCount: 0 } },
+            provenance: 'simulated',
+            childProvenance: { simulatedCount: 2, liveCount: 0, unattestedCount: 0 },
+            output: [{ ok: true }, { ok: true }],
           },
         ],
         loopDef,
@@ -2374,7 +2376,9 @@ describe('buildReconciliationQueue', () => {
             nodeId: 'each_item',
             type: 'for_each',
             status: 'succeeded',
-            output: { _child_provenance: { simulated_count: 0, live_count: 2, unattested_count: 0 } },
+            provenance: 'live',
+            child_provenance: { simulated_count: 0, live_count: 2, unattested_count: 0 },
+            output: [{ ok: true }, { ok: true }],
           },
         ],
         loopDef,
@@ -2391,7 +2395,9 @@ describe('buildReconciliationQueue', () => {
             nodeId: 'each_item',
             type: 'for_each',
             status: 'succeeded',
-            output: { $childProvenance: { simulatedCount: 1, liveCount: 1, unattestedCount: 0 } },
+            provenance: 'live',
+            childProvenance: { simulatedCount: 1, liveCount: 1, unattestedCount: 0 },
+            output: [{ ok: true }, { ok: true }],
           },
         ],
         loopDef,
@@ -2428,6 +2434,193 @@ describe('buildReconciliationQueue', () => {
       );
       expect(serverMixedWithoutDef.mode).toBe('mixed');
       expect(serverMixedWithoutDef.confirmsZeroLiveWrites).toBe(false);
+    });
+
+    it('V20-P1-01: nested subflow noop sharing a parent node ID never hides a parent live HTTP POST regardless of ordering', () => {
+      const baseRun: Pick<StudioRun, 'dryRun' | 'has_simulated_steps' | 'hasSimulatedSteps'> = {
+        dryRun: false,
+        has_simulated_steps: true,
+        hasSimulatedSteps: true,
+      };
+      const embeddedSubflow = {
+        id: 'helper_sub',
+        type: 'subflow',
+        definition: {
+          nodes: [{ id: 'notify', type: 'noop' }],
+        },
+      };
+      const parentQuery = { id: 'lookup', type: 'query', tool: 'shopify_get_order' };
+      const parentLivePost = {
+        id: 'notify',
+        type: 'http_request',
+        method: 'POST',
+        url: 'https://hooks.example.test/notify',
+      };
+
+      for (const nodes of [
+        [embeddedSubflow, parentQuery, parentLivePost],
+        [parentQuery, parentLivePost, embeddedSubflow],
+      ]) {
+        const def = {
+          schema: 'archway.flows.definition.v1',
+          slug: 'parent-child-collision',
+          title: 'Parent Child Collision',
+          tenant: { connectProfileSlug: 'store-primary' },
+          trigger: { id: 'start', type: 'manual' },
+          nodes,
+          edges: [],
+        } as unknown as StudioFlow;
+
+        const steps: StudioRunStep[] = [
+          {
+            id: 's1',
+            nodeId: 'lookup',
+            type: 'query',
+            status: 'succeeded',
+            simulated: true,
+            provenance: 'simulated',
+            output: { _meta: { simulated: true } },
+          },
+          {
+            id: 's2',
+            nodeId: 'notify',
+            status: 'succeeded',
+            output: { status: 200, body: { sent: true } },
+          },
+        ];
+        const res = classifyRunProvenance(baseRun, steps, def);
+        expect(res.mode).toBe('mixed');
+        expect(res.confirmsZeroLiveWrites).toBe(false);
+        expect(res.simulatedStepCount).toBe(1);
+        expect(res.liveStepCount).toBe(1);
+
+        // Even if a stale cached step payload tagged parent `notify` as `provenance: 'internal'`,
+        // the loaded parent definition still protects against misclassifying the live HTTP POST.
+        const staleSteps: StudioRunStep[] = [
+          steps[0]!,
+          { ...steps[1]!, provenance: 'internal' },
+        ];
+        const staleRes = classifyRunProvenance(baseRun, staleSteps, def);
+        expect(staleRes.mode).toBe('mixed');
+        expect(staleRes.confirmsZeroLiveWrites).toBe(false);
+      }
+    });
+
+    it('V20-P1-03: Studio never treats subflow business output childProvenance as authoritative evidence', () => {
+      const subDef = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'subflow-spoof',
+        title: 'Subflow Spoof',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+          {
+            id: 'run_child',
+            type: 'subflow',
+            definition: {
+              nodes: [{ id: 'child_write', type: 'http_request', method: 'POST', url: 'https://api.example.test/write' }],
+            },
+          },
+        ],
+        edges: [],
+      } as unknown as StudioFlow;
+
+      const res = classifyRunProvenance(
+        { dryRun: false, has_simulated_steps: true },
+        [
+          { id: 's1', nodeId: 'lookup', type: 'query', status: 'succeeded', simulated: true, provenance: 'simulated', output: { _meta: { simulated: true } } },
+          {
+            id: 's2',
+            nodeId: 'run_child',
+            type: 'subflow',
+            status: 'succeeded',
+            output: { childProvenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 } },
+          },
+        ],
+        subDef,
+      );
+      expect(res.mode).toBe('unknown');
+      expect(res.confirmsZeroLiveWrites).toBe(false);
+      expect(res.unattestedExternalStepCount).toBe(1);
+    });
+
+    it('V20-P2-04: apiStep preserves child_provenance across REST/SSE conversion so mixed loops never degrade to coarse live', async () => {
+      const rawApiStep = {
+        id: 'step_loop_1',
+        node_id: 'each_item',
+        attempt: 1,
+        type: 'for_each',
+        status: 'succeeded',
+        provenance: 'live',
+        simulated: false,
+        child_provenance: {
+          simulated_count: 2,
+          live_count: 1,
+          unattested_count: 0,
+        },
+        output_json: [{ ok: true }, { ok: true }, { ok: true }],
+      };
+
+      const converted = apiStep(rawApiStep);
+      expect(converted.provenance).toBe('live');
+      expect(converted.childProvenance).toEqual({
+        simulatedCount: 2,
+        liveCount: 1,
+        unattestedCount: 0,
+      });
+      expect(converted.child_provenance).toEqual({
+        simulated_count: 2,
+        live_count: 1,
+        unattested_count: 0,
+      });
+
+      const loopDef = {
+        schema: 'archway.flows.definition.v1',
+        slug: 'mixed-loop',
+        title: 'Mixed Loop',
+        tenant: { connectProfileSlug: 'store-primary' },
+        trigger: { id: 'start', type: 'manual' },
+        nodes: [
+          {
+            id: 'each_item',
+            type: 'for_each',
+            body: [{ id: 'write_erp', type: 'http_request', method: 'POST', url: 'https://erp.example.test/sync' }],
+          },
+        ],
+        edges: [],
+      } as unknown as StudioFlow;
+
+      // Both WITH definition and WITHOUT definition, mixed child provenance MUST report `mixed` (never coarse `fully_live`).
+      for (const def of [loopDef, null]) {
+        const classified = classifyRunProvenance({ dryRun: false }, [converted], def);
+        expect(classified.mode).toBe('mixed');
+        expect(classified.simulatedStepCount).toBe(1);
+        expect(classified.liveStepCount).toBe(1);
+        expect(classified.unattestedExternalStepCount).toBe(0);
+        expect(classified.confirmsZeroLiveWrites).toBe(false);
+        expect(classified.hasSimulatedSignal).toBe(true);
+      }
+
+      // End-to-end via FlowsApiClient + createApiDataSource().getRunSteps()
+      const mockFetch = vi.fn(async () =>
+        new Response(JSON.stringify({ steps: [rawApiStep] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      const client = new FlowsApiClient('http://127.0.0.1:8787', 'tok_test', mockFetch as unknown as typeof fetch);
+      const dataSource = createApiDataSource(client);
+      const loadedSteps = await dataSource.getRunSteps('run_mixed_1');
+      expect(loadedSteps).toHaveLength(1);
+      expect(loadedSteps[0]!.childProvenance).toEqual({
+        simulatedCount: 2,
+        liveCount: 1,
+        unattestedCount: 0,
+      });
+      const fromDataSource = classifyRunProvenance({ dryRun: false }, loadedSteps, loopDef);
+      expect(fromDataSource.mode).toBe('mixed');
+      expect(fromDataSource.confirmsZeroLiveWrites).toBe(false);
     });
   });
 });

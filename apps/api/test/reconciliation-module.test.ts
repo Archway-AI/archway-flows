@@ -195,7 +195,7 @@ test('step output provenance detection and normalizeStepRow preserve persisted i
   assert.ok(paymentReconciliationStepSql('s').includes('reconciliation_required'));
 });
 
-test('collectDefinitionGraphFacts traverses trigger, for_each, subflow, and error edges', () => {
+test('collectDefinitionGraphFacts isolates top-level parent scope while recursively analyzing composites', () => {
   const facts = collectDefinitionGraphFacts({
     trigger: { id: 'trig_1', type: 'webhook' },
     nodes: [
@@ -209,6 +209,11 @@ test('collectDefinitionGraphFacts traverses trigger, for_each, subflow, and erro
         },
       },
       {
+        id: 'edge_loop',
+        type: 'for_each',
+      },
+      { id: 'edge_child', type: 'approval' },
+      {
         id: 'sub_1',
         type: 'subflow',
         subflow: {
@@ -220,17 +225,24 @@ test('collectDefinitionGraphFacts traverses trigger, for_each, subflow, and erro
     edges: [
       { from: 'fetch', to: 'err_handler', port: 'error' },
       { from: 'fetch', to: 'loop_1', port: 'next' },
+      { from: 'edge_loop', to: 'edge_child', port: 'item' },
     ],
   });
 
   assert.equal(facts.triggerId, 'trig_1');
   assert.equal(facts.nodesById.get('fetch')?.tool, 'shopify.get_order');
   assert.equal(facts.nodesById.get('fetch')?.insideForEach, false);
-  assert.equal(facts.nodesById.get('approve_item')?.insideForEach, true);
-  assert.equal(facts.nodesById.get('sub_step')?.type, 'http_request');
+  assert.equal(facts.nodesById.get('edge_child')?.insideForEach, true);
+  // Inline nested body/subflow child nodes and edges stay out of top-level parent scope maps.
+  assert.equal(facts.nodesById.has('approve_item'), false);
+  assert.equal(facts.nodesById.has('sub_step'), false);
   assert.deepEqual([...(facts.errorEdgesByFrom.get('fetch') ?? [])], ['err_handler']);
-  assert.deepEqual([...(facts.errorEdgesByFrom.get('approve_item') ?? [])], ['notify_err']);
-  assert.deepEqual([...(facts.errorEdgesByFrom.get('sub_step') ?? [])], ['fallback']);
+  assert.equal(facts.errorEdgesByFrom.has('approve_item'), false);
+  assert.equal(facts.errorEdgesByFrom.has('sub_step'), false);
+  // Top-level composites still know they are external-capable via descendant recursion.
+  assert.equal(facts.externalCapableCompositeNodeIds.has('loop_1'), true);
+  assert.equal(facts.externalCapableCompositeNodeIds.has('edge_loop'), true);
+  assert.equal(facts.externalCapableCompositeNodeIds.has('sub_1'), true);
 });
 
 test('step alias matching, timestamp selection, and attention predicates honor demo exclusion', () => {
@@ -369,7 +381,6 @@ test('P1-13: collectDefinitionGraphFacts identifies external-capable for_each an
     'loop_arr_ext',
     'loop_edge_ext',
     'loop_nested_ext',
-    'inner_loop',
     'sub_embedded_ext',
     'sub_external_ref',
   ]) {
@@ -379,6 +390,8 @@ test('P1-13: collectDefinitionGraphFacts identifies external-capable for_each an
       isExternalCapableComposite: true,
     });
   }
+  // Nested child composites do not pollute top-level externalCapableCompositeNodeIds.
+  assert.equal(facts.externalCapableCompositeNodeIds.has('inner_loop'), false);
   for (const id of ['loop_internal_only', 'sub_embedded_internal']) {
     assert.equal(facts.externalCapableCompositeNodeIds.has(id), false, `expected ${id} to be internal-only`);
     assert.deepEqual(resolveDefinitionStepScope(id, facts), {
@@ -469,6 +482,9 @@ test('P1-13: simulated top-level query plus unattested external-capable for_each
   // 4. Attested mixed loop (both simulated and live children inside same loop) -> mixed even without top-level query
   const mixedLoop = summarizeRunReconciliation({
     flow_definition_json: loopFlowDef,
+    step_child_provenance: {
+      step_loop: { simulated_count: 1, live_count: 1, unattested_count: 0 },
+    },
     step_facts: [
       {
         id: 'step_loop',
@@ -476,7 +492,6 @@ test('P1-13: simulated top-level query plus unattested external-capable for_each
         attempt: 1,
         status: 'succeeded',
         has_output_json: true,
-        out_child_provenance: { simulatedCount: 1, liveCount: 1, unattestedCount: 0 },
       },
     ],
   }).summary;
@@ -518,4 +533,140 @@ test('P1-13: simulated top-level query plus unattested external-capable for_each
   }).summary;
   assert.equal(subflowSummary.provenance_mode, 'unknown');
   assert.equal(subflowSummary.unattested_external_step_count, 1);
+
+  // 7. Attested zero-external composite (e.g. draft-skipped external step inside loop) classifies as internal.
+  const draftSkippedLoop = summarizeRunReconciliation({
+    flow_definition_json: loopFlowDef,
+    simulated_step_ids: { step_lookup: true },
+    step_child_provenance: {
+      step_loop: { simulated_count: 0, live_count: 0, unattested_count: 0 },
+    },
+    step_facts: [
+      { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+      { id: 'step_loop', node_id: 'each_order', attempt: 1, status: 'succeeded', has_output_json: true },
+    ],
+  }).summary;
+  assert.equal(draftSkippedLoop.provenance_mode, 'fully_simulated');
+  assert.equal(draftSkippedLoop.live_step_count, 0);
+  assert.equal(draftSkippedLoop.unattested_external_step_count, 0);
+});
+
+test('V20-P1-01: nested child node IDs never shadow parent live writes regardless of node order', () => {
+  const embeddedSubflow = {
+    id: 'helper_sub',
+    type: 'subflow',
+    definition: {
+      nodes: [
+        { id: 'notify', type: 'noop' },
+        {
+          id: 'pure_parent_noop',
+          type: 'for_each',
+          body: [{ id: 'deep_http', type: 'http_request' }],
+        },
+      ],
+      edges: [{ from: 'notify', to: 'err_sink', port: 'error' }],
+    },
+  };
+  const parentQuery = { id: 'lookup', type: 'query', tool: 'shopify_get_order' };
+  const parentLivePost = {
+    id: 'notify',
+    type: 'http_request',
+    method: 'POST',
+    url: 'https://hooks.example.test/notify',
+  };
+  const parentNoop = { id: 'pure_parent_noop', type: 'noop' };
+
+  for (const [label, nodes] of [
+    ['embedded subflow declared FIRST', [embeddedSubflow, parentQuery, parentLivePost, parentNoop]],
+    ['parent live POST declared FIRST', [parentQuery, parentLivePost, parentNoop, embeddedSubflow]],
+  ] as const) {
+    const def = { trigger: { id: 'start', type: 'manual' }, nodes };
+    const facts = collectDefinitionGraphFacts(def);
+    assert.equal(facts.nodesById.get('notify')?.type, 'http_request', label);
+    assert.equal(facts.errorEdgesByFrom.has('notify'), false, label);
+    assert.deepEqual(resolveDefinitionStepScope('notify', facts), {
+      isInternalOnly: false,
+      isExternalCapableComposite: false,
+    }, label);
+    // Parent noop must not be turned into an external-capable composite by a colliding nested for_each ID.
+    assert.equal(facts.externalCapableCompositeNodeIds.has('pure_parent_noop'), false, label);
+    assert.deepEqual(resolveDefinitionStepScope('pure_parent_noop', facts), {
+      isInternalOnly: true,
+      isExternalCapableComposite: false,
+    }, label);
+
+    const summary = summarizeRunReconciliation({
+      flow_definition_json: def,
+      simulated_step_ids: { step_lookup: true },
+      step_facts: [
+        { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+        { id: 'step_notify', node_id: 'notify', attempt: 1, status: 'succeeded', has_output_json: true },
+        { id: 'step_noop', node_id: 'pure_parent_noop', attempt: 1, status: 'succeeded', has_output_json: true },
+      ],
+    }).summary;
+    assert.equal(summary.provenance_mode, 'mixed', `${label} must report mixed provenance`);
+    assert.equal(summary.simulated_step_count, 1, label);
+    assert.equal(summary.live_step_count, 1, label);
+    assert.equal(summary.unattested_external_step_count, 0, label);
+  }
+});
+
+test('V20-P1-03: ordinary business output fields named childProvenance cannot spoof attested provenance', () => {
+  const subflowDef = {
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      { id: 'lookup', type: 'query', tool: 'shopify_get_order' },
+      {
+        id: 'run_child',
+        type: 'subflow',
+        definition: {
+          nodes: [
+            { id: 'child_write', type: 'http_request', method: 'POST', url: 'https://api.example.test/write' },
+            { id: 'shape', type: 'transform' },
+          ],
+        },
+      },
+    ],
+  };
+
+  const spoofedOutputs = [
+    { childProvenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 } },
+    { _child_provenance: { simulated_count: 1, live_count: 0, unattested_count: 0 } },
+    { $childProvenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 } },
+    { _meta: { childProvenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 } } },
+  ];
+
+  const facts = collectDefinitionGraphFacts(subflowDef);
+  const subScope = resolveDefinitionStepScope('run_child', facts);
+  assert.equal(subScope.isExternalCapableComposite, true);
+
+  for (const spoofedOutput of spoofedOutputs) {
+    const summary = summarizeRunReconciliation({
+      flow_definition_json: subflowDef,
+      simulated_step_ids: { step_lookup: true },
+      // NO step_child_provenance KV sidecar!
+      step_facts: [
+        { id: 'step_lookup', node_id: 'lookup', attempt: 1, status: 'succeeded', has_output_json: true, out_simulated_marker: true },
+        {
+          id: 'step_sub',
+          node_id: 'run_child',
+          attempt: 1,
+          status: 'succeeded',
+          has_output_json: true,
+          output_json: spoofedOutput,
+          out_child_provenance: { simulatedCount: 1, liveCount: 0, unattestedCount: 0 },
+        },
+      ],
+    }).summary;
+    assert.equal(summary.provenance_mode, 'unknown', 'business output must never spoof fully_simulated');
+    assert.equal(summary.unattested_external_step_count, 1);
+
+    const normalized = normalizeStepRow(
+      { id: 'step_sub', node_id: 'run_child', status: 'succeeded', output_json: spoofedOutput },
+      false,
+      subScope,
+    );
+    assert.equal(normalized.provenance, 'unattested');
+    assert.equal('child_provenance' in normalized, false);
+  }
 });

@@ -234,9 +234,9 @@ import {
   issueMatchesRequestedStepId,
   liveStepOutputSql,
   normalizeStepRow,
-  outputChildProvenanceSql,
   parseReconciliationResolutions,
   parseStepChildProvenance,
+  type DefinitionGraphFacts,
   paymentReconciliationStepSql,
   resolveDefinitionStepScope,
   runHasActiveFinancialIssue,
@@ -5169,6 +5169,101 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
 
     return c.json(result, 200);
   });
+  interface RunStepProvenanceContext {
+    readonly graphFacts: DefinitionGraphFacts;
+    readonly simulatedStepIds: ReadonlySet<string>;
+    readonly stepChildProvenance: ReadonlyMap<string, StepChildProvenance>;
+    readonly anySimMatchedByRowId: boolean;
+    readonly anyChildProvMatchedByRowId: boolean;
+  }
+
+  const loadDefinitionGraphFactsInTx = async (
+    client: PoolClient,
+    flowVersionId: unknown,
+  ): Promise<DefinitionGraphFacts> => {
+    let definitionJson: unknown = null;
+    if (typeof flowVersionId === 'string' && flowVersionId.length > 0) {
+      const verRes = await client.query<{ definition_json: unknown }>(
+        'SELECT definition_json FROM fl_flow_versions WHERE id=$1',
+        [flowVersionId],
+      );
+      definitionJson = verRes.rows[0]?.definition_json ?? null;
+    }
+    return collectDefinitionGraphFacts(definitionJson);
+  };
+
+  const loadRunStepProvenanceContextInTx = async (
+    client: PoolClient,
+    runRecordId: string,
+    flowVersionId: unknown,
+    allStepRowIds: readonly string[],
+    cachedGraphFacts?: DefinitionGraphFacts | null,
+  ): Promise<RunStepProvenanceContext> => {
+    const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
+    const stepChildProvenance = await loadStepChildProvenanceInTx(client, runRecordId);
+    const graphFacts = cachedGraphFacts ?? await loadDefinitionGraphFactsInTx(client, flowVersionId);
+    let anySimMatchedByRowId = false;
+    let anyChildProvMatchedByRowId = false;
+    for (const stepId of allStepRowIds) {
+      if (!stepId) continue;
+      if (!anySimMatchedByRowId && simulatedStepIds.has(stepId)) anySimMatchedByRowId = true;
+      if (!anyChildProvMatchedByRowId && stepChildProvenance.has(stepId)) anyChildProvMatchedByRowId = true;
+      if (anySimMatchedByRowId && anyChildProvMatchedByRowId) break;
+    }
+    return {
+      graphFacts,
+      simulatedStepIds,
+      stepChildProvenance,
+      anySimMatchedByRowId,
+      anyChildProvMatchedByRowId,
+    };
+  };
+
+  const resolveStepProvenanceOverrides = (
+    row: ObjectValue,
+    ctx: RunStepProvenanceContext,
+  ) => {
+    const stepId = typeof row.id === 'string' ? row.id : '';
+    const nodeId = typeof row.node_id === 'string' ? row.node_id : '';
+    const defNode = nodeId ? ctx.graphFacts.nodesById.get(nodeId) : undefined;
+    const { isInternalOnly, isExternalCapableComposite } = resolveDefinitionStepScope(
+      nodeId,
+      ctx.graphFacts,
+    );
+    const isSimOverride =
+      (stepId.length > 0 && ctx.simulatedStepIds.has(stepId)) ||
+      (!ctx.anySimMatchedByRowId && nodeId.length > 0 && ctx.simulatedStepIds.has(nodeId));
+    // Authoritative child provenance comes strictly from the persisted worker KV sidecar `_step_child_provenance`.
+    const childProvenance =
+      (stepId.length > 0 ? ctx.stepChildProvenance.get(stepId) : undefined) ??
+      (!ctx.anyChildProvMatchedByRowId && nodeId.length > 0 ? ctx.stepChildProvenance.get(nodeId) : undefined) ??
+      null;
+    return { defNode, isInternalOnly, isExternalCapableComposite, isSimOverride, childProvenance };
+  };
+
+  const normalizeStepRowWithProvenanceContext = (
+    row: ObjectValue,
+    ctx: RunStepProvenanceContext,
+    extra?: { readonly outputCleared?: boolean },
+  ): ObjectValue => {
+    const { defNode, isInternalOnly, isExternalCapableComposite, isSimOverride, childProvenance } =
+      resolveStepProvenanceOverrides(row, ctx);
+    // Compute canonical step provenance BEFORE detail-response budget truncation strips oversized output_json.
+    const clean = normalizeStepRow(row, isSimOverride, {
+      isInternalOnly,
+      isExternalCapableComposite,
+      childProvenance,
+      ...(typeof row.has_output_json === 'boolean' ? { hasNonNullOutputJson: row.has_output_json } : {}),
+      ...(typeof row.output_live === 'boolean' ? { hasLiveMarker: row.output_live } : {}),
+      ...(extra?.outputCleared === true ? { outputCleared: true } : {}),
+    });
+    return {
+      ...clean,
+      ...(defNode?.type && clean.type === undefined ? { type: defNode.type } : {}),
+      ...(defNode?.tool && clean.tool_name === undefined ? { tool_name: defNode.tool } : {}),
+    };
+  };
+
   const loadBudgetedRunSteps = async (
     orgId: string,
     runIdOrRecordId: string,
@@ -5189,7 +5284,6 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                   CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
                   ${simulatedStepOutputSql('output_json')} AS output_simulated,
                   ${liveStepOutputSql('output_json')} AS output_live,
-                  ${outputChildProvenanceSql('output_json')} AS output_child_provenance,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1
          ),
@@ -5204,66 +5298,30 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 output_bytes,
                 output_simulated,
                 output_live,
-                output_child_provenance,
                 CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                 CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                 ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
          FROM budgeted ORDER BY started_at,node_id,attempt`,
         [run.rows[0].id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
       );
-      const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.rows[0].id));
-      const stepChildProvenance = await loadStepChildProvenanceInTx(client, String(run.rows[0].id));
-      let definitionJson: unknown = null;
-      if (typeof run.rows[0].flow_version_id === 'string' && run.rows[0].flow_version_id.length > 0) {
-        const verRes = await client.query<{ definition_json: unknown }>(
-          'SELECT definition_json FROM fl_flow_versions WHERE id=$1',
-          [run.rows[0].flow_version_id],
-        );
-        definitionJson = verRes.rows[0]?.definition_json ?? null;
-      }
-      return { rows: stepsRes.rows, simulatedStepIds, stepChildProvenance, definitionJson };
+      const stepRowIds = stepsRes.rows
+        .map(row => (typeof row.id === 'string' ? row.id : ''))
+        .filter(Boolean);
+      const provCtx = await loadRunStepProvenanceContextInTx(
+        client,
+        String(run.rows[0].id),
+        run.rows[0].flow_version_id,
+        stepRowIds,
+      );
+      return { rows: stepsRes.rows, provCtx };
     });
     if (!result || expired()) return null;
-    const graphFacts = collectDefinitionGraphFacts(result.definitionJson);
-    const { nodesById } = graphFacts;
-    const anyMatchedByRowId = result.rows.some(
-      row => typeof row.id === 'string' && row.id.length > 0 && result.simulatedStepIds.has(row.id),
-    );
-    const anyChildProvMatchedByRowId = result.rows.some(
-      row => typeof row.id === 'string' && row.id.length > 0 && result.stepChildProvenance.has(row.id),
-    );
     const stepsEncoder = new TextEncoder();
     let budget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
     const steps: ObjectValue[] = [];
     for (const row of result.rows) {
       const sqlTruncated = row.sql_truncated === true;
-      const stepId = typeof row.id === 'string' ? row.id : '';
-      const nodeId = typeof row.node_id === 'string' ? row.node_id : '';
-      const defNode = nodeId ? nodesById.get(nodeId) : undefined;
-      const { isInternalOnly, isExternalCapableComposite } = resolveDefinitionStepScope(
-        nodeId,
-        graphFacts,
-      );
-      const isSimOverride =
-        (stepId.length > 0 && result.simulatedStepIds.has(stepId)) ||
-        (!anyMatchedByRowId && nodeId.length > 0 && result.simulatedStepIds.has(nodeId));
-      const childProvenance =
-        (stepId.length > 0 ? result.stepChildProvenance.get(stepId) : undefined) ??
-        (!anyChildProvMatchedByRowId && nodeId.length > 0 ? result.stepChildProvenance.get(nodeId) : undefined) ??
-        parseStepChildProvenance(row.output_child_provenance);
-      // Compute canonical step provenance BEFORE detail-response budget truncation strips oversized output_json.
-      const clean = normalizeStepRow(row, isSimOverride, {
-        isInternalOnly,
-        isExternalCapableComposite,
-        ...(childProvenance !== null ? { childProvenance } : {}),
-        ...(typeof row.has_output_json === 'boolean' ? { hasNonNullOutputJson: row.has_output_json } : {}),
-        ...(typeof row.output_live === 'boolean' ? { hasLiveMarker: row.output_live } : {}),
-      });
-      const enriched: ObjectValue = {
-        ...clean,
-        ...(defNode?.type && clean.type === undefined ? { type: defNode.type } : {}),
-        ...(defNode?.tool && clean.tool_name === undefined ? { tool_name: defNode.tool } : {}),
-      };
+      const enriched = normalizeStepRowWithProvenanceContext(row, result.provCtx);
       const rawBytes = typeof enriched.output_bytes === 'number'
         ? enriched.output_bytes
         : typeof enriched.output_bytes === 'string' && /^\d+$/.test(enriched.output_bytes)
@@ -5766,8 +5824,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                       s.output_json->>'tool'
                     ) ELSE NULL END,
                     'out_simulated_marker', ${simulatedStepOutputSql('s.output_json')},
-                    'out_live_marker', ${liveStepOutputSql('s.output_json')},
-                    'out_child_provenance', ${outputChildProvenanceSql('s.output_json')}
+                    'out_live_marker', ${liveStepOutputSql('s.output_json')}
                   )
                   ORDER BY s.started_at ASC NULLS LAST, s.attempt ASC, s.node_id ASC
                 )
@@ -5932,6 +5989,22 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                    WHERE cp.org_id = masked.org_id AND cp.namespace = $11 AND cp.key = masked.id
                      AND jsonb_typeof(cp.value_json->'steps') = 'object'
                      AND cp.value_json->'steps' <> '{}'::jsonb
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM fl_flow_versions v
+                   CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(v.definition_json->'nodes') = 'array' THEN v.definition_json->'nodes' ELSE '[]'::jsonb END
+                   ) AS n
+                   JOIN fl_run_steps s
+                     ON s.org_id = masked.org_id
+                    AND s.run_record_id = masked.id
+                    AND s.node_id = n->>'id'
+                   WHERE v.org_id = masked.org_id
+                     AND v.flow_id = masked.flow_id
+                     AND v.id = masked.flow_version_id
+                     AND n->>'type' IN ('for_each', 'subflow')
+                     AND s.status NOT IN ('waiting_approval', 'waiting', 'running', 'skipped', 'cancelled', 'pending', 'queued')
                  )
                  OR EXISTS (
                    SELECT 1 FROM fl_run_steps s
@@ -11382,6 +11455,10 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     | { kind: 'retryable_error'; started: Array<{ key: string; workflow_id: string; run_id: string }>; duplicates: Array<{ key: string; workflow_id: string }>; failures: Array<{ key: string; workflow_id: string; error: string }> }
     | { kind: 'quota_exceeded'; error: QuotaExceededError; cursor: string | null; revision: number; started: Array<{ key: string; workflow_id: string; run_id: string }>; duplicates: Array<{ key: string; workflow_id: string }> };
 
+  const MAX_POLL_CURSOR_BYTES = 4096;
+  const isValidPollCursor = (value: unknown): value is string =>
+    typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= MAX_POLL_CURSOR_BYTES;
+
   const admitPollBatch = async (
     orgId: string,
     flowSlug: string,
@@ -11402,7 +11479,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       if (scanRawSecrets(item).length > 0) return { kind: 'invalid', message: 'Raw secrets forbidden in poll item' };
     }
-    if (nextCursor !== undefined && nextCursor !== null && (typeof nextCursor !== 'string' || nextCursor.length > 512)) {
+    if (nextCursor !== undefined && nextCursor !== null && !isValidPollCursor(nextCursor)) {
       return { kind: 'invalid', message: 'Invalid nextCursor' };
     }
     const state = options?.preloaded ?? await withOrgTx(deps.pool, orgId, async client => {
@@ -12136,7 +12213,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     let body: unknown;
     try { body = text.trim() ? JSON.parse(text) : {}; } catch { return invalid('Invalid JSON'); }
     if (!object(body) || scanRawSecrets(body).length > 0) return invalid('Invalid poll request');
-    if (body.cursorOverride !== undefined && body.cursorOverride !== null && (typeof body.cursorOverride !== 'string' || body.cursorOverride.length > 512)) {
+    if (body.cursorOverride !== undefined && body.cursorOverride !== null && !isValidPollCursor(body.cursorOverride)) {
       return invalid('Invalid cursorOverride');
     }
     const flowSlug = c.req.param('flowSlug');
@@ -14100,11 +14177,13 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       else activeSseStreams.set(identity.orgId, current - 1);
     };
 
-    const normalizeSseStep = (row: ObjectValue, forceTruncate = false): ObjectValue => {
-      const clean = normalizeStepRow(row, undefined, {
-        ...(typeof row.has_output_json === 'boolean' ? { hasNonNullOutputJson: row.has_output_json } : {}),
-        ...(typeof row.output_live === 'boolean' ? { hasLiveMarker: row.output_live } : {}),
-        ...(row.has_output === false ? { outputCleared: true } : {}),
+    const normalizeSseStep = (
+      row: ObjectValue,
+      provCtx: RunStepProvenanceContext,
+      forceTruncate = false,
+    ): ObjectValue => {
+      const clean = normalizeStepRowWithProvenanceContext(row, provCtx, {
+        outputCleared: row.has_output === false,
       });
       const rawBytes = typeof clean.output_bytes === 'number'
         ? clean.output_bytes
@@ -14121,11 +14200,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
       }
       if (row.has_output === false) {
         const { output_json: _dropped, ...rest } = withoutHas;
-        if (rest.simulated === false) delete rest.simulated;
+        if (rest.provenance !== 'live' && rest.simulated === false) delete rest.simulated;
         return { ...rest, output_cleared: true };
       }
       return withoutHas;
     };
+
+    const hasAnySimulatedSignal = (rows: readonly ObjectValue[], provCtx: RunStepProvenanceContext): boolean =>
+      provCtx.simulatedStepIds.size > 0 ||
+      [...provCtx.stepChildProvenance.values()].some(cp => cp.simulatedCount > 0) ||
+      rows.some(row => row.output_simulated === true || isSimulatedStepOutput(row.output_json));
+
+    let pinnedGraphFacts: DefinitionGraphFacts | null = null;
+    let pinnedFlowVersionId: unknown = null;
 
     const loadInitialSnapshot = async () =>
       withOrgTx(deps.pool, identity.orgId, async client => {
@@ -14159,14 +14246,19 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [run.id, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, String(run.id));
-        const steps: ObjectValue[] = stepsRes.rows.map((row): ObjectValue => {
-          const stepId = typeof row.id === 'string' ? row.id : '';
-          const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
-          return simulated ? { ...row, simulated: true } : row;
-        });
-        const hasSimulatedSteps = simulatedStepIds.size > 0 || steps.some(row => row.simulated === true);
-        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), steps };
+        const stepRowIds = stepsRes.rows
+          .map(row => (typeof row.id === 'string' ? row.id : ''))
+          .filter(Boolean);
+        const provCtx = await loadRunStepProvenanceContextInTx(
+          client,
+          String(run.id),
+          run.flow_version_id,
+          stepRowIds,
+        );
+        pinnedGraphFacts = provCtx.graphFacts;
+        pinnedFlowVersionId = run.flow_version_id;
+        const hasSimulatedSteps = hasAnySimulatedSignal(stepsRes.rows, provCtx);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), steps: stepsRes.rows, provCtx };
       });
 
     const loadStepMetadata = async (runRecordId: string) =>
@@ -14178,29 +14270,42 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const metaRes = await client.query<ObjectValue>(
           `SELECT id, node_id, attempt, status, output_sha256, output_blob_ref,
                   (output_json IS NOT NULL) AS has_output,
+                  (output_json IS NOT NULL AND jsonb_typeof(output_json) <> 'null') AS has_output_json,
                   ${simulatedStepOutputSql('output_json')} AS output_simulated,
+                  ${liveStepOutputSql('output_json')} AS output_live,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM fl_run_steps WHERE run_record_id=$1 ORDER BY started_at,node_id,attempt`,
           [runRecordId],
         );
-        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
-        const meta: ObjectValue[] = metaRes.rows.map((row): ObjectValue => {
-          const stepId = typeof row.id === 'string' ? row.id : '';
-          return simulatedStepIds.has(stepId) || row.output_simulated === true ? { ...row, simulated: true } : row;
-        });
-        const hasSimulatedSteps = simulatedStepIds.size > 0 || meta.some(row => row.simulated === true);
-        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), meta };
+        const stepRowIds = metaRes.rows
+          .map(row => (typeof row.id === 'string' ? row.id : ''))
+          .filter(Boolean);
+        const provCtx = await loadRunStepProvenanceContextInTx(
+          client,
+          runRecordId,
+          run.flow_version_id,
+          stepRowIds,
+          pinnedGraphFacts,
+        );
+        const hasSimulatedSteps = hasAnySimulatedSignal(metaRes.rows, provCtx);
+        return { run: sanitizeSseRun({ ...run, has_simulated_steps: hasSimulatedSteps }), meta: metaRes.rows, provCtx, allStepRowIds: stepRowIds };
       });
 
-    const loadChangedStepsByIds = async (stepIds: readonly string[], runRecordId: string) =>
+    const loadChangedStepsByIds = async (
+      stepIds: readonly string[],
+      runRecordId: string,
+      allStepRowIds: readonly string[],
+    ) =>
       withOrgTx(deps.pool, identity.orgId, async client => {
         const res = await client.query<ObjectValue>(
           `WITH sized AS (
              SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
                     (output_json IS NOT NULL) AS has_output,
+                    (output_json IS NOT NULL AND jsonb_typeof(output_json) <> 'null') AS has_output_json,
                     CASE WHEN output_json IS NULL THEN NULL ELSE octet_length(output_json::text) END AS output_bytes,
                     CASE WHEN output_json IS NULL OR octet_length(output_json::text) > $2 THEN NULL ELSE output_json END AS raw_output_json,
                     ${simulatedStepOutputSql('output_json')} AS output_simulated,
+                    ${liveStepOutputSql('output_json')} AS output_live,
                     ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
              FROM fl_run_steps WHERE id = ANY($1::text[])
            ),
@@ -14211,23 +14316,25 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
              FROM sized
            )
            SELECT id, org_id, run_record_id, node_id, attempt, status, input_sha256, output_sha256, output_blob_ref,
-                  has_output, output_bytes, output_simulated,
+                  has_output, has_output_json, output_bytes, output_simulated, output_live,
                   CASE WHEN output_bytes IS NOT NULL AND (output_bytes > $2 OR cum_bytes > $3) THEN TRUE ELSE FALSE END AS sql_truncated,
                   CASE WHEN raw_output_json IS NOT NULL AND cum_bytes <= $3 THEN raw_output_json ELSE NULL END AS output_json,
                   ledger_action_id, ledger_receipt_id, duration_ms, error_summary, started_at, finished_at
            FROM budgeted ORDER BY started_at,node_id,attempt`,
           [stepIds, SSE_MAX_STEP_OUTPUT_BYTES, SSE_MAX_SNAPSHOT_OUTPUT_BYTES],
         );
-        const simulatedStepIds = await loadSimulatedStepIdsInTx(client, runRecordId);
-        return res.rows.map((row): ObjectValue => {
-          const stepId = typeof row.id === 'string' ? row.id : '';
-          const simulated = simulatedStepIds.has(stepId) || row.output_simulated === true || isSimulatedStepOutput(row.output_json);
-          return simulated ? { ...row, simulated: true } : row;
-        });
+        const provCtx = await loadRunStepProvenanceContextInTx(
+          client,
+          runRecordId,
+          pinnedFlowVersionId,
+          allStepRowIds,
+          pinnedGraphFacts,
+        );
+        return { rows: res.rows, provCtx };
       });
 
     const seqBeforeSnapshot = runUpdateSeq;
-    let initial: { run: ObjectValue; steps: ObjectValue[] } | null;
+    let initial: { run: ObjectValue; steps: ObjectValue[]; provCtx: RunStepProvenanceContext } | null;
     try {
       activeSseStreams.set(identity.orgId, activeCount + 1);
       totalActiveSseStreams += 1;
@@ -14246,8 +14353,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
     const encoder = new TextEncoder();
     const signal = c.req.raw.signal;
     const stepKey = (row: ObjectValue) => `${String(row.node_id ?? '')}:${String(row.attempt ?? 1)}`;
-    const stepMetaDigest = (row: ObjectValue) =>
-      JSON.stringify([
+    const stepMetaDigest = (row: ObjectValue, provCtx: RunStepProvenanceContext) => {
+      const normalized = normalizeStepRowWithProvenanceContext(row, provCtx, {
+        outputCleared: row.has_output === false,
+      });
+      return JSON.stringify([
         row.status ?? null,
         row.duration_ms ?? null,
         row.finished_at ?? null,
@@ -14257,8 +14367,11 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         row.output_sha256 ?? null,
         row.output_blob_ref ?? null,
         Boolean(row.has_output),
-        row.simulated === true,
+        normalized.provenance ?? null,
+        normalized.simulated ?? null,
+        normalized.child_provenance ?? null,
       ]);
+    };
     const stepOutputKey = (row: ObjectValue) =>
       JSON.stringify([row.output_sha256 ?? null, Boolean(row.has_output)]);
     const runDigest = (row: ObjectValue) =>
@@ -14351,7 +14464,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
         const overflowSteps: ObjectValue[] = [];
         for (const row of initial!.steps) {
           const key = stepKey(row);
-          seenMeta.set(key, stepMetaDigest(row));
+          seenMeta.set(key, stepMetaDigest(row, initial!.provCtx));
           seenOutput.set(key, stepOutputKey(row));
           const rawBytes = typeof row.output_bytes === 'number'
             ? row.output_bytes
@@ -14363,9 +14476,9 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           const sqlTruncated = row.sql_truncated === true;
           let prepared: ObjectValue;
           if (sqlTruncated || rawBytes > SSE_MAX_STEP_OUTPUT_BYTES || (rawBytes > 0 && rawBytes > outputBudget)) {
-            prepared = normalizeSseStep(row, true);
+            prepared = normalizeSseStep(row, initial!.provCtx, true);
           } else {
-            prepared = normalizeSseStep(row, false);
+            prepared = normalizeSseStep(row, initial!.provCtx, false);
             if (rawBytes > 0) outputBudget -= rawBytes;
           }
           const stepFrameBytes = encoder.encode(JSON.stringify(prepared)).byteLength + 1;
@@ -14427,7 +14540,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
           const changedFullEntries: Array<{ id: string; key: string; digest: string; outKey: string }> = [];
           for (const row of latest.meta) {
             const key = stepKey(row);
-            const digest = stepMetaDigest(row);
+            const digest = stepMetaDigest(row, latest.provCtx);
             if (seenMeta.get(key) === digest) continue;
             const outKey = stepOutputKey(row);
             const outputChanged = seenOutput.get(key) !== outKey;
@@ -14446,16 +14559,20 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
               backpressured = true;
               break;
             }
-            sendEvent('step', normalizeSseStep(entry.row));
+            sendEvent('step', normalizeSseStep(entry.row, latest.provCtx));
             seenMeta.set(entry.key, entry.digest);
             seenOutput.set(entry.key, entry.outKey);
             emitted = true;
           }
           if (!backpressured && changedFullEntries.length > 0 && !closed && !signal.aborted) {
             const fullById = new Map(changedFullEntries.map(e => [e.id, e]));
-            const fullRows = await loadChangedStepsByIds(changedFullEntries.map(e => e.id), runRecordId);
+            const fullResult = await loadChangedStepsByIds(
+              changedFullEntries.map(e => e.id),
+              runRecordId,
+              latest.allStepRowIds,
+            );
             let pollOutputBudget = SSE_MAX_SNAPSHOT_OUTPUT_BYTES;
-            for (const fullRow of fullRows) {
+            for (const fullRow of fullResult.rows) {
               if (closed || signal.aborted) break;
               if ((controller.desiredSize ?? 1) <= 0) {
                 backpressured = true;
@@ -14473,7 +14590,7 @@ export function createApp(deps: ApiDependencies): Hono<{ Variables: Variables }>
                 rawBytes > SSE_MAX_STEP_OUTPUT_BYTES ||
                 (rawBytes > 0 && rawBytes > pollOutputBudget);
               if (!forceTruncate && rawBytes > 0) pollOutputBudget -= rawBytes;
-              sendEvent('step', normalizeSseStep(fullRow, forceTruncate));
+              sendEvent('step', normalizeSseStep(fullRow, fullResult.provCtx, forceTruncate));
               const meta = typeof fullRow.id === 'string' ? fullById.get(fullRow.id) : undefined;
               if (meta) {
                 seenMeta.set(meta.key, meta.digest);

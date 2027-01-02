@@ -4,7 +4,7 @@ import { normalizeConnectToolsDiscoveryPayload } from './capabilities';
 import { layoutTemplateCopy, stampNewFlowDirection } from './graph';
 import { getStudioTemplate } from './standalone-catalog';
 import { fetchFlowAnalytics, fetchFlowOverlaps, runFlowServerAudit } from './insights-api';
-import { hasSimulatedOutputMarker } from './run-provenance';
+import { hasSimulatedOutputMarker, parseStepChildProvenance } from './run-provenance';
 import { RECONCILIATION_CATEGORY_SPECS } from './reconciliation-queue';
 import type {
   DryRunSimulationResult,
@@ -332,7 +332,7 @@ function apiRun(row: ApiRecord): StudioRun {
     ...(reconciliationResolution !== undefined ? { reconciliationResolution } : {}),
   };
 }
-function apiStep(row: ApiRecord): StudioRunStep {
+export function apiStep(row: ApiRecord): StudioRunStep {
   const started = str(row.started_at); const finished = str(row.finished_at);
   const parsedDuration = typeof row.duration_ms === 'number' ? row.duration_ms : typeof row.duration_ms === 'string' && /^\d+$/.test(row.duration_ms) ? Number(row.duration_ms) : NaN;
   const duration = Number.isFinite(parsedDuration) ? parsedDuration : started && finished ? Date.parse(finished) - Date.parse(started) : NaN;
@@ -343,6 +343,7 @@ function apiStep(row: ApiRecord): StudioRunStep {
       : undefined;
   const rawOutput = row.output_json !== undefined ? row.output_json : row.output;
   const provenance = apiStepProvenance(row.provenance);
+  const childProvenance = parseStepChildProvenance(row.child_provenance ?? row.childProvenance);
   const simulated =
     provenance === 'unattested' || provenance === 'internal'
       ? undefined
@@ -361,6 +362,16 @@ function apiStep(row: ApiRecord): StudioRunStep {
     status: String(row.status ?? ''),
     ...(simulated !== undefined ? { simulated } : {}),
     ...(provenance ? { provenance } : {}),
+    ...(childProvenance
+      ? {
+          childProvenance,
+          child_provenance: {
+            simulated_count: childProvenance.simulatedCount,
+            live_count: childProvenance.liveCount,
+            unattested_count: childProvenance.unattestedCount,
+          },
+        }
+      : {}),
     ...(row.output_truncated === true ? { outputTruncated: true } : {}),
     ...(row.output_cleared === true ? { outputCleared: true } : {}),
     ...(str(row.output_blob_ref) ? { outputBlobRef: String(row.output_blob_ref) } : {}),
