@@ -179,7 +179,7 @@ docker compose --env-file .env -f compose.quickstart.yml -f compose.override.yml
 curl -fsS http://127.0.0.1:4105/healthz
 ```
 
-Confirm Flows API discovers the **26 live Shopify Admin `2026-10` tools** and their SHA-256 schema hashes. In `COMMERCE_MCP_MODE=live`, `commerce-mcp` **only advertises configured providers** — with a Shopify-only vault you will see 26 live Shopify tools rather than all 60 built-in tools across 12 providers (additional ecosystem providers appear automatically once you seal their credentials into `./vault.enc.json`; all 60 built-in tools are advertised when all 12 providers are configured or in `demo` mode):
+Confirm Flows API discovers the **26 live Shopify Admin `2026-10` tools** and their SHA-256 schema hashes. In `COMMERCE_MCP_MODE=live`, `commerce-mcp` **only advertises configured providers** — with a Shopify-only vault you will see 26 live Shopify tools rather than all 88 built-in tools across 25 providers (additional ecosystem providers appear automatically once you seal their credentials into `./vault.enc.json`; all 88 built-in tools are advertised when all 25 providers are configured or in `demo` mode):
 
 ```sh
 set -a && . ./.env && set +a
@@ -541,4 +541,4 @@ curl -fsS -X POST "http://127.0.0.1:4101/v1/runs/<run-id>/human-input" \
 - Deploying alongside Archway Connect and estate modules? Review the 18 paired Archway Estate templates in `examples/templates/` and [Standalone and paired deployments](ESTATE-COMPATIBILITY.md).
 - Read [Migrating from Shopify Flow](MIGRATING-FROM-SHOPIFY-FLOW.md) for the complete 27 exact vs 6 derived trigger mapping, Liquid filter, loop, and action reference.
 - Set up automated backups and rehearse disaster recovery using the [Backup and Restore Runbook](BACKUP-AND-RESTORE.md).
-- Need a provider beyond the 12 bundled commerce connectors? Follow the [Connector Authoring Guide](CONNECTOR-AUTHORING.md).
+- Need a provider beyond the 25 bundled connectors? Follow the [Connector Authoring Guide](CONNECTOR-AUTHORING.md).

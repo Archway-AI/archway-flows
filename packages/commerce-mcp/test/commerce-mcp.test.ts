@@ -100,9 +100,9 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
     assert.equal(health.mode, 'live');
     assert.equal(health.demoMode, false);
     assert.deepEqual(health.configuredProviders, []);
-    assert.equal((health.unconfiguredProviders as string[]).length, 12);
+    assert.equal((health.unconfiguredProviders as string[]).length, 25);
     assert.equal(health.availableToolCount, 0);
-    assert.equal(health.catalogToolCount, 60);
+    assert.equal(health.catalogToolCount, 88);
     assert.equal(health.toolCount, 0);
   }
 
@@ -138,7 +138,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(listedLiveEmpty.json.result._meta.simulated, false);
   assert.deepEqual(listedLiveEmpty.json.result.tools, []);
 
-  // In pure demo mode, tools/list advertises all 60 tools with exact schemaHash parity with top25
+  // In pure demo mode, tools/list advertises all 88 tools with exact schemaHash parity with top25
   const demoStarted = await startCommerceMcpServer(loadCommerceMcpConfigFromEnv({
     HOST: '127.0.0.1',
     PORT: '0',
@@ -155,7 +155,7 @@ test('MCP protocol handshake, auth, schemaHash parity with top25, and fail-close
   assert.equal(listed.json.result._meta.demoMode, true);
   assert.equal(listed.json.result._meta.mode, 'demo');
   const tools = listed.json.result.tools as Array<Record<string, unknown>>;
-  assert.equal(tools.length, 60);
+  assert.equal(tools.length, 88);
   const shopifyTools = tools.filter(tool => String(tool.name).startsWith('shopify_'));
   assert.equal(shopifyTools.length, 26);
 
@@ -1139,12 +1139,12 @@ test('pure demo mode (COMMERCE_MCP_DEMO_MODE=1 with no live credentials) returns
   const health = (await healthRes.json()) as Record<string, unknown>;
   assert.equal(health.mode, 'demo');
   assert.equal(health.demoMode, true);
-  assert.equal(health.availableToolCount, 60);
-  assert.equal(health.catalogToolCount, 60);
-  assert.equal(health.toolCount, 60);
+  assert.equal(health.availableToolCount, 88);
+  assert.equal(health.catalogToolCount, 88);
+  assert.equal(health.toolCount, 88);
 
   const demoList = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'demo-list', method: 'tools/list' });
-  assert.equal((demoList.json.result.tools as unknown[]).length, 60);
+  assert.equal((demoList.json.result.tools as unknown[]).length, 88);
 
   const demoCalls: Array<[string, Record<string, unknown>]> = [
     ['shopify_get_order', { order_id: '5678904821' }],
@@ -1231,10 +1231,10 @@ test('strict demo vs live mode separation: live Shopify credentials with inherit
   assert.equal(health.mode, 'live');
   assert.equal(health.demoMode, false);
   assert.deepEqual(health.configuredProviders, ['shopify']);
-  assert.equal((health.unconfiguredProviders as string[]).length, 11);
+  assert.equal((health.unconfiguredProviders as string[]).length, 24);
   assert.equal((health.unconfiguredProviders as string[]).includes('slack'), true);
   assert.equal(health.availableToolCount, 26);
-  assert.equal(health.catalogToolCount, 60);
+  assert.equal(health.catalogToolCount, 88);
   assert.equal(health.toolCount, 26);
 
   // Live mode with ONLY Shopify configured advertises ONLY the 26 Shopify tools on tools/list with affirmative live _meta

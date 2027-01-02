@@ -133,6 +133,73 @@ export interface BoundedHttpResponse {
   readonly json: unknown;
 }
 
+export interface HttpRetryOptions {
+  readonly safeToRetry: boolean;
+  readonly maxAttempts?: number;
+  readonly baseDelayMs?: number;
+  readonly nowMs?: () => number;
+  readonly random?: () => number;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+const DEFAULT_RETRY_MAX_ATTEMPTS = 3;
+const MAX_ALLOWED_RETRY_ATTEMPTS = 5;
+const DEFAULT_RETRY_BASE_DELAY_MS = 100;
+const MAX_RETRY_BASE_DELAY_MS = 10_000;
+const RETRYABLE_SERVER_STATUSES = new Set([502, 503, 504]);
+
+/**
+ * Parse RFC 7231 / RFC 9110 `Retry-After` header into milliseconds relative to `nowMs`.
+ * Accepts non-negative delta-seconds (integer or decimal) or an HTTP-date string.
+ */
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (typeof headerValue !== 'string') return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.ceil(seconds * 1000);
+  }
+  const parsedEpochMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedEpochMs)) return undefined;
+  return Math.max(0, Math.ceil(parsedEpochMs - nowMs));
+}
+
+export function sleepWithAbortSignal(
+  ms: number,
+  signal: AbortSignal,
+  provider: ProviderName,
+  action = 'retry backoff',
+): Promise<void> {
+  if (ms <= 0) {
+    if (signal.aborted) {
+      return Promise.reject(new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} ${action} aborted`, { provider }));
+    }
+    return Promise.resolve();
+  }
+  if (signal.aborted) {
+    return Promise.reject(new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} ${action} aborted`, { provider }));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} ${action} aborted`, { provider }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function computeExponentialBackoffMs(attempt: number, baseDelayMs: number, random: () => number): number {
+  const raw = baseDelayMs * (2 ** Math.max(0, attempt - 1));
+  const jitterFactor = 0.5 + 0.5 * Math.min(1, Math.max(0, random()));
+  return Math.floor(raw * jitterFactor);
+}
+
 export async function boundedHttpFetch(
   provider: ProviderName,
   url: string,
@@ -140,24 +207,115 @@ export async function boundedHttpFetch(
     readonly method: string;
     readonly headers?: Record<string, string>;
     readonly body?: string;
+    readonly retry?: HttpRetryOptions;
   },
   ctx: ToolCallContext,
 ): Promise<BoundedHttpResponse> {
-  const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(ctx.timeoutMs)]);
-  let response: Response;
-  try {
-    response = await ctx.fetchImpl(url, {
-      method: init.method,
-      headers: init.headers,
-      body: init.body,
-      redirect: 'error',
-      signal,
-    });
-  } catch (error) {
-    if (signal.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+  const method = init.method.toUpperCase();
+  const safeToRetry = init.retry?.safeToRetry ?? (method === 'GET' || method === 'HEAD');
+  const maxAttempts = safeToRetry
+    ? Math.max(1, Math.min(Math.trunc(init.retry?.maxAttempts ?? DEFAULT_RETRY_MAX_ATTEMPTS), MAX_ALLOWED_RETRY_ATTEMPTS))
+    : 1;
+  const baseDelayMs = Math.max(
+    0,
+    Math.min(Math.trunc(init.retry?.baseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS), MAX_RETRY_BASE_DELAY_MS),
+  );
+  const nowMs = init.retry?.nowMs ?? (() => Date.now());
+  const random = init.retry?.random ?? Math.random;
+  const sleep = init.retry?.sleep ?? ((ms: number, signal: AbortSignal) => sleepWithAbortSignal(ms, signal, provider));
+
+  const startMs = nowMs();
+  const deadlineMs = startMs + ctx.timeoutMs;
+
+  let response!: Response;
+  let activeSignal!: AbortSignal;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (ctx.signal.aborted) {
       throw new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} request timed out`, { provider });
     }
-    throw new CommerceMcpError('UPSTREAM_NETWORK_ERROR', `${provider} network request failed`, { provider });
+    const remainingBudgetMs = deadlineMs - nowMs();
+    if (remainingBudgetMs <= 0) {
+      throw new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} request timed out`, { provider });
+    }
+
+    const attemptSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingBudgetMs)]);
+    activeSignal = attemptSignal;
+
+    let fetched: Response;
+    try {
+      fetched = await ctx.fetchImpl(url, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        redirect: 'error',
+        signal: attemptSignal,
+      });
+    } catch (error) {
+      if (ctx.signal.aborted || attemptSignal.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+        throw new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} request timed out`, { provider });
+      }
+      if (safeToRetry && attempt < maxAttempts) {
+        const delayMs = computeExponentialBackoffMs(attempt, baseDelayMs, random);
+        const budgetLeft = deadlineMs - nowMs();
+        if (delayMs < budgetLeft) {
+          await sleep(delayMs, attemptSignal);
+          continue;
+        }
+      }
+      throw new CommerceMcpError('UPSTREAM_NETWORK_ERROR', `${provider} network request failed`, { provider });
+    }
+
+    if (fetched.status === 429) {
+      const retryAfterMs = parseRetryAfterMs(fetched.headers.get('retry-after'), nowMs());
+      const budgetLeft = deadlineMs - nowMs();
+      if (retryAfterMs !== undefined && retryAfterMs >= budgetLeft) {
+        await fetched.body?.cancel().catch(() => {});
+        throw new CommerceMcpError(
+          'UPSTREAM_RATE_LIMITED',
+          `${provider} rate limited (HTTP 429; Retry-After ${retryAfterMs}ms exceeds timeout budget)`,
+          { provider, status: 429, retryAfterMs },
+        );
+      }
+      if (safeToRetry && attempt < maxAttempts) {
+        const delayMs = retryAfterMs !== undefined
+          ? retryAfterMs
+          : computeExponentialBackoffMs(attempt, baseDelayMs, random);
+        if (delayMs >= budgetLeft) {
+          await fetched.body?.cancel().catch(() => {});
+          throw new CommerceMcpError(
+            'UPSTREAM_RATE_LIMITED',
+            `${provider} rate limited (HTTP 429; backoff ${delayMs}ms exceeds timeout budget)`,
+            { provider, status: 429, retryAfterMs: delayMs },
+          );
+        }
+        await fetched.body?.cancel().catch(() => {});
+        await sleep(delayMs, attemptSignal);
+        continue;
+      }
+      await fetched.body?.cancel().catch(() => {});
+      throw new CommerceMcpError(
+        'UPSTREAM_RATE_LIMITED',
+        `${provider} rate limited (HTTP 429)`,
+        { provider, status: 429, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
+      );
+    }
+
+    if (safeToRetry && attempt < maxAttempts && RETRYABLE_SERVER_STATUSES.has(fetched.status)) {
+      const retryAfterMs = parseRetryAfterMs(fetched.headers.get('retry-after'), nowMs());
+      const budgetLeft = deadlineMs - nowMs();
+      const delayMs = retryAfterMs !== undefined
+        ? retryAfterMs
+        : computeExponentialBackoffMs(attempt, baseDelayMs, random);
+      if (delayMs < budgetLeft) {
+        await fetched.body?.cancel().catch(() => {});
+        await sleep(delayMs, attemptSignal);
+        continue;
+      }
+    }
+
+    response = fetched;
+    break;
   }
 
   const contentLength = response.headers.get('content-length');
@@ -191,7 +349,7 @@ export async function boundedHttpFetch(
       text = Buffer.concat(chunks).toString('utf8');
     } catch (error) {
       if (error instanceof CommerceMcpError) throw error;
-      if (signal.aborted) {
+      if (activeSignal.aborted) {
         throw new CommerceMcpError('UPSTREAM_TIMEOUT', `${provider} response timed out`, { provider });
       }
       throw new CommerceMcpError('UPSTREAM_NETWORK_ERROR', `${provider} response stream failed`, { provider });

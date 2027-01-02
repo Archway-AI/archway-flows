@@ -280,10 +280,10 @@ test('HubSpot, Google Sheets, ShipStation, Recharge, and Loop Returns (14 tools)
 
   const health = await (await fetch(`${started.url}/healthz`)).json() as Record<string, unknown>;
   assert.equal(health.availableToolCount, 14);
-  assert.equal(health.catalogToolCount, 60);
+  assert.equal(health.catalogToolCount, 88);
   assert.equal(health.toolCount, 14);
   assert.deepEqual(health.configuredProviders, ['hubspot', 'google_sheets', 'shipstation', 'recharge', 'loop_returns']);
-  assert.equal((health.unconfiguredProviders as string[]).length, 7);
+  assert.equal((health.unconfiguredProviders as string[]).length, 20);
 
   // Verify exact annotations parity with top25.ts for all 14 new tools
   const listed = await mcpRpc(started.url, token, { jsonrpc: '2.0', id: 'list', method: 'tools/list' });

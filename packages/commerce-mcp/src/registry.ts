@@ -1,16 +1,29 @@
 import { TOP25_CONNECTOR_PACK } from '@archwayai/flows-extensions';
+import { createAirtableHandlers } from './connectors/airtable.js';
+import { createAttentiveHandlers } from './connectors/attentive.js';
+import { createGitHubHandlers } from './connectors/github.js';
 import { createGoogleSheetsHandlers } from './connectors/google-sheets.js';
 import { createGorgiasHandlers } from './connectors/gorgias.js';
+import { createHttpWebhookHandlers } from './connectors/http-webhook.js';
 import { createHubSpotHandlers } from './connectors/hubspot.js';
+import { createIntercomHandlers } from './connectors/intercom.js';
+import { createJiraHandlers } from './connectors/jira.js';
 import { createKlaviyoHandlers } from './connectors/klaviyo.js';
+import { createLinearHandlers } from './connectors/linear.js';
 import { createLoopReturnsHandlers } from './connectors/loop-returns.js';
+import { createNotionHandlers } from './connectors/notion.js';
 import { registerOpenApiPackTools } from './connectors/openapi-runtime.js';
+import { createPostgresHandlers } from './connectors/postgres.js';
+import { createPostmarkHandlers } from './connectors/postmark.js';
 import { createRechargeHandlers } from './connectors/recharge.js';
 import { createResendHandlers } from './connectors/resend.js';
+import { createSalesforceHandlers } from './connectors/salesforce.js';
+import { createSegmentHandlers } from './connectors/segment.js';
 import { createShipStationHandlers } from './connectors/shipstation.js';
 import { createShopifyHandlers, type ToolHandler } from './connectors/shopify.js';
 import { createSlackHandlers } from './connectors/slack.js';
 import { createStripeHandlers } from './connectors/stripe.js';
+import { createTwilioHandlers } from './connectors/twilio.js';
 import { createZendeskHandlers } from './connectors/zendesk.js';
 import { executeDemoToolFixture } from './demo-fixtures.js';
 import {
@@ -29,11 +42,24 @@ export const BUILTIN_COMMERCE_PROVIDERS: readonly Exclude<ProviderName, 'openapi
   'gorgias',
   'zendesk',
   'resend',
+  'postmark',
+  'linear',
+  'github',
   'hubspot',
   'google_sheets',
+  'postgres',
+  'airtable',
+  'twilio',
+  'intercom',
+  'notion',
+  'jira',
+  'salesforce',
   'shipstation',
   'recharge',
   'loop_returns',
+  'attentive',
+  'segment',
+  'http_webhook',
 ];
 
 const BUILTIN_SET = new Set<string>(BUILTIN_COMMERCE_PROVIDERS);
@@ -82,6 +108,18 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
       configuredProviders.push('resend');
       Object.assign(handlers, createResendHandlers(config.providers.resend));
     }
+    if (config.providers.postmark) {
+      configuredProviders.push('postmark');
+      Object.assign(handlers, createPostmarkHandlers(config.providers.postmark));
+    }
+    if (config.providers.linear) {
+      configuredProviders.push('linear');
+      Object.assign(handlers, createLinearHandlers(config.providers.linear));
+    }
+    if (config.providers.github) {
+      configuredProviders.push('github');
+      Object.assign(handlers, createGitHubHandlers(config.providers.github));
+    }
     if (config.providers.hubspot) {
       configuredProviders.push('hubspot');
       Object.assign(handlers, createHubSpotHandlers(config.providers.hubspot));
@@ -89,6 +127,34 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
     if (config.providers.google_sheets) {
       configuredProviders.push('google_sheets');
       Object.assign(handlers, createGoogleSheetsHandlers(config.providers.google_sheets));
+    }
+    if (config.providers.postgres) {
+      configuredProviders.push('postgres');
+      Object.assign(handlers, createPostgresHandlers(config.providers.postgres));
+    }
+    if (config.providers.airtable) {
+      configuredProviders.push('airtable');
+      Object.assign(handlers, createAirtableHandlers(config.providers.airtable));
+    }
+    if (config.providers.twilio) {
+      configuredProviders.push('twilio');
+      Object.assign(handlers, createTwilioHandlers(config.providers.twilio));
+    }
+    if (config.providers.intercom) {
+      configuredProviders.push('intercom');
+      Object.assign(handlers, createIntercomHandlers(config.providers.intercom));
+    }
+    if (config.providers.notion) {
+      configuredProviders.push('notion');
+      Object.assign(handlers, createNotionHandlers(config.providers.notion));
+    }
+    if (config.providers.jira) {
+      configuredProviders.push('jira');
+      Object.assign(handlers, createJiraHandlers(config.providers.jira));
+    }
+    if (config.providers.salesforce) {
+      configuredProviders.push('salesforce');
+      Object.assign(handlers, createSalesforceHandlers(config.providers.salesforce));
     }
     if (config.providers.shipstation) {
       configuredProviders.push('shipstation');
@@ -101,6 +167,18 @@ export function buildCommerceToolRegistry(config: CommerceMcpConfig): CommerceTo
     if (config.providers.loop_returns) {
       configuredProviders.push('loop_returns');
       Object.assign(handlers, createLoopReturnsHandlers(config.providers.loop_returns));
+    }
+    if (config.providers.attentive) {
+      configuredProviders.push('attentive');
+      Object.assign(handlers, createAttentiveHandlers(config.providers.attentive));
+    }
+    if (config.providers.segment) {
+      configuredProviders.push('segment');
+      Object.assign(handlers, createSegmentHandlers(config.providers.segment));
+    }
+    if (config.providers.http_webhook) {
+      configuredProviders.push('http_webhook');
+      Object.assign(handlers, createHttpWebhookHandlers(config.providers.http_webhook));
     }
   }
 

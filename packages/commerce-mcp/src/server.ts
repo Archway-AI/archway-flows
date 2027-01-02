@@ -369,6 +369,7 @@ export function createCommerceMcpServer(config: CommerceMcpConfig): CommerceMcpS
                 message: mcpErr.message,
                 ...(mcpErr.provider ? { provider: mcpErr.provider } : {}),
                 ...(mcpErr.status !== undefined ? { status: mcpErr.status } : {}),
+                ...(mcpErr.retryAfterMs !== undefined ? { retryAfterMs: mcpErr.retryAfterMs } : {}),
               }),
             }],
             isError: true,

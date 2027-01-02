@@ -26,7 +26,7 @@ const GLOBAL_FORBIDDEN_RULES = [
   {
     id: 'stale-tool-count-52',
     pattern: /\b52\s+executable\s+tools\b|\b52-tool\b/i,
-    message: 'Stale tool count ("52 executable tools" / "52-tool"); must reflect 60 executable tools across 12 commerce providers.',
+    message: 'Stale tool count ("52 executable tools" / "52-tool"); must reflect 88 executable tools across 25 built-in providers.',
   },
   {
     id: 'stale-shopify-count-18',
@@ -356,18 +356,18 @@ export function checkDocDrift(root = ROOT) {
     checkGlobalRulesOnFile(relPath, content);
   }
 
-  // Tool count consistency (60 executable tools, 26 Shopify tools, 12 providers) across README + migration guides
+  // Tool count consistency (88 executable tools, 26 Shopify tools, 25 built-in providers) across README + migration guides
   for (const relPath of ['README.md', 'docs/MIGRATING-FROM-N8N.md', 'docs/MIGRATING-FROM-SHOPIFY-FLOW.md']) {
     const content = docs.get(relPath);
     if (!content) continue;
-    if (!/\b60\s+(?:executable|built-in(?:\s+executable)?)\s+tools\b|\b60-tool\b/i.test(content)) {
-      errors.push(`[tool-count-60] ${relPath}: must consistently state 60 executable tools.`);
+    if (!/\b88\s+(?:executable|built-in(?:\s+executable)?)\s+tools\b|\b88-tool\b/i.test(content)) {
+      errors.push(`[tool-count-88] ${relPath}: must consistently state 88 executable tools.`);
     }
     if (!/\b(?:Shopify(?:\s+Admin(?:\s+`?2026-10`?)?)?\s+26|26\s+Shopify)\b/i.test(content)) {
       errors.push(`[shopify-count-26] ${relPath}: must consistently state 26 Shopify tools.`);
     }
-    if (!/\b12\s+(?:built-in\s+)?(?:commerce\s+)?providers\b/i.test(content)) {
-      errors.push(`[provider-count-12] ${relPath}: must consistently state 12 commerce providers.`);
+    if (!/\b25\s+(?:built-in\s+)?(?:commerce\s+)?providers\b/i.test(content)) {
+      errors.push(`[provider-count-25] ${relPath}: must consistently state 25 built-in providers.`);
     }
   }
 
@@ -449,8 +449,8 @@ export function checkDocDrift(root = ROOT) {
     if (!quickstart.includes('node packages/commerce-mcp/dist/seal-cli.js')) {
       errors.push('[quickstart-seal-cli-path] docs/SHOPIFY-QUICKSTART.md: must invoke "node packages/commerce-mcp/dist/seal-cli.js" from the repository root so ./vault.enc.json is written where compose.override.yml mounts it.');
     }
-    if (/discover\s+all\s+60\s+live|all\s+60\s+live\s+pinned\s+tools/i.test(quickstart)) {
-      errors.push('[quickstart-all-60-live-tools] docs/SHOPIFY-QUICKSTART.md: a Shopify-only live vault advertises 26 live Shopify tools, NOT all 60 tools across 12 providers (live mode only advertises configured providers).');
+    if (/discover\s+all\s+(?:60|88)\s+live|all\s+(?:60|88)\s+live\s+pinned\s+tools/i.test(quickstart)) {
+      errors.push('[quickstart-all-60-live-tools] docs/SHOPIFY-QUICKSTART.md: a Shopify-only live vault advertises 26 live Shopify tools, NOT all 88 tools across 25 providers (live mode only advertises configured providers).');
     }
     if (!/26\s+live\s+Shopify/i.test(quickstart) || !/only\s+advertises\s+configured\s+providers/i.test(quickstart)) {
       errors.push('[quickstart-26-live-shopify-tools] docs/SHOPIFY-QUICKSTART.md: must explicitly explain that a Shopify-only live vault advertises 26 live Shopify tools because live mode only advertises configured providers.');

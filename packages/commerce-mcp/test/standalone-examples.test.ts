@@ -92,7 +92,7 @@ function makeOrderOutput(
   };
 }
 
-test('all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) against bundled 60-tool commerce-mcp registry with zero UNKNOWN_TOOL findings', async () => {
+test('all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) against bundled 88-tool commerce-mcp registry with zero UNKNOWN_TOOL findings', async () => {
   const registry = buildCommerceToolRegistry({
     host: '127.0.0.1',
     port: 0,
@@ -107,7 +107,7 @@ test('all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) again
     openApiAuth: {},
     credentials: [],
   });
-  assert.equal(registry.tools.size, 60, 'expected bundled commerce-mcp registry to expose 60 tools');
+  assert.equal(registry.tools.size, 88, 'expected bundled commerce-mcp registry to expose 88 tools');
 
   const toolSchemas = new Map<string, ToolSchemaPinDescriptor>(
     [...registry.tools.values()].map(tool => [
@@ -158,7 +158,7 @@ test('all 10 examples/standalone/*.flow.json validate strictly (TS + WASM) again
 
     assert.deepEqual(scanRawSecrets(definition), [], `${filename} raw secret scan`);
 
-    // 1. Strict TypeScript validator against bundled 60-tool commerce-mcp catalog
+    // 1. Strict TypeScript validator against bundled 88-tool commerce-mcp catalog
     const validation = validateFlowDefinition(definition, {
       strict: true,
       toolSchemas,

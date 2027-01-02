@@ -15,14 +15,14 @@ This matrix is generated directly from structured exports in `@archwayai/flows-e
 | Metric | Value |
 | --- | --- |
 | Curated catalog connectors (`TOP25_CONNECTOR_PACK`) | 25 |
-| Built-in executable providers (`@archwayai/flows-commerce-mcp`) | 12 |
-| Built-in executable tools (`@archwayai/flows-commerce-mcp`) | 60 |
+| Built-in executable providers (`@archwayai/flows-commerce-mcp`) | 25 |
+| Built-in executable tools (`@archwayai/flows-commerce-mcp`) | 88 |
 | Shopify Admin `2026-10` built-in tools | 26 |
 | Providers covered by 10-merchant-workflow E2E suite | 9 |
 | Tools classified `Workflow tested` | 30 |
-| Tools classified `Contract tested` | 30 |
-| Catalog-only providers (OpenAPI pack / Archway Connect) | 13 |
-| Tools classified `Cataloged` | 28 |
+| Tools classified `Contract tested` | 58 |
+| Catalog-only providers (OpenAPI pack / Archway Connect) | 0 |
+| Tools classified `Cataloged` | 0 |
 | Total curated catalog tools | 88 |
 | Public migration compatibility corpus (manifest) | 12 importer corpus cases (8 Shopify `.flow`, 4 n8n `.json`: 9 strict dry-run expected, 3 expected activation blockers; enforced in CI via `FLOWS_REQUIRE_WASM=1 node scripts/verify-migration-corpus.mjs`) |
 | Live Shopify Partners dev-store verification | Pending live sandbox verification — verified against controlled HTTP/GraphQL mocks |
@@ -81,7 +81,7 @@ The public migration compatibility corpus in [`examples/migration-corpus/`](../e
 | `n8n-11-js-code-node-transform` | `n8n` | js-code-transform | `complete` | 0 | Strict dry-run expected (0 writes) |
 | `n8n-12-unsupported-node-durable-blocker` | `n8n` | unsupported-node-blocker | `partial` | 1 | Expected activation blocker (fail-closed) |
 
-## Built-In Executable Providers (12 Providers, 60 Tools)
+## Built-In Executable Providers (25 Providers, 88 Tools)
 
 | Provider | Slug | Category | Auth | Polling | Tools | Workflow tested | Contract tested | Provider Status | Live Store Qualified |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |
@@ -92,31 +92,31 @@ The public migration compatibility corpus in [`examples/migration-corpus/`](../e
 | Zendesk | `zendesk` | support | `oauth2` | Yes | 5 | 0 | 5 | **Contract tested** | Pending live sandbox run |
 | Klaviyo | `klaviyo` | marketing | `api_key` | No | 3 | 3 | 0 | **Workflow tested** | Pending live sandbox run |
 | Resend | `resend` | messaging | `api_key` | No | 2 | 1 | 1 | **Workflow tested** | Pending live sandbox run |
+| Postmark | `postmark` | messaging | `api_key` | No | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Linear | `linear` | engineering | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| GitHub | `github` | engineering | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
 | HubSpot | `hubspot` | crm | `oauth2` | Yes | 6 | 0 | 6 | **Contract tested** | Pending live sandbox run |
 | Google Sheets | `google_sheets` | data | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Postgres | `postgres` | data | `connection_string` | Yes | 1 | 0 | 1 | **Contract tested** | Pending live sandbox run |
+| Airtable | `airtable` | data | `api_key` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Twilio | `twilio` | messaging | `api_key` | No | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Intercom | `intercom` | support | `oauth2` | No | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Notion | `notion` | operations | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Jira | `jira` | engineering | `oauth2` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Salesforce | `salesforce` | crm | `oauth2` | Yes | 6 | 0 | 6 | **Contract tested** | Pending live sandbox run |
 | ShipStation | `shipstation` | operations | `api_key` | Yes | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
 | Recharge | `recharge` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
 | Loop Returns | `loop_returns` | commerce | `api_key` | No | 2 | 2 | 0 | **Workflow tested** | Pending live sandbox run |
+| Attentive | `attentive` | marketing | `api_key` | No | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
+| Segment | `segment` | data | `api_key` | No | 1 | 0 | 1 | **Contract tested** | Pending live sandbox run |
+| HTTP & Webhooks | `http_webhook` | operations | `signed_webhook` | Yes | 2 | 0 | 2 | **Contract tested** | Pending live sandbox run |
 
-## Cataloged Providers (13 Providers, 28 Tools)
+## Cataloged Providers (0 Providers, 0 Tools)
 
 These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations`, and `schemaHash` descriptors in `@archwayai/flows-extensions`, but do not have built-in handlers in `@archwayai/flows-commerce-mcp`. Wire them via an OpenAPI connector pack (`COMMERCE_MCP_OPENAPI_PACKS`) or full Archway Connect.
 
 | Provider | Slug | Category | Auth | Polling | Tools | Status |
 | --- | --- | --- | --- | --- | ---: | --- |
-| Postmark | `postmark` | messaging | `api_key` | No | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Linear | `linear` | engineering | `oauth2` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| GitHub | `github` | engineering | `oauth2` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Postgres | `postgres` | data | `connection_string` | Yes | 1 | Cataloged (OpenAPI pack / Archway Connect) |
-| Airtable | `airtable` | data | `api_key` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Twilio | `twilio` | messaging | `api_key` | No | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Intercom | `intercom` | support | `oauth2` | No | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Notion | `notion` | operations | `oauth2` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Jira | `jira` | engineering | `oauth2` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce` | crm | `oauth2` | Yes | 6 | Cataloged (OpenAPI pack / Archway Connect) |
-| Attentive | `attentive` | marketing | `api_key` | No | 2 | Cataloged (OpenAPI pack / Archway Connect) |
-| Segment | `segment` | data | `api_key` | No | 1 | Cataloged (OpenAPI pack / Archway Connect) |
-| HTTP & Webhooks | `http_webhook` | operations | `signed_webhook` | Yes | 2 | Cataloged (OpenAPI pack / Archway Connect) |
 
 ## Complete Tool-by-Tool Matrix (88 Tools Across 25 Providers)
 
@@ -168,6 +168,12 @@ These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations
 | Klaviyo | `klaviyo_add_profile_to_list` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Resend | `resend_send_email` | `action` | `non_idempotent` | none | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Resend | `resend_get_email_status` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Postmark | `postmark_send_email` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Postmark | `postmark_get_bounce_stats` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Linear | `linear_create_issue` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Linear | `linear_list_triage_issues` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| GitHub | `github_create_issue` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| GitHub | `github_list_pull_requests` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | HubSpot | `hubspot_get_contact` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | HubSpot | `hubspot_search_contacts` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | HubSpot | `hubspot_list_deals` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
@@ -176,37 +182,31 @@ These catalog connectors ship pinned `inputSchema`, `outputSchema`, `annotations
 | HubSpot | `hubspot_associate_records` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Google Sheets | `google_sheets_read_range` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | Google Sheets | `google_sheets_append_row` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Postgres | `postgres_query_readonly` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Airtable | `airtable_list_records` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Airtable | `airtable_create_record` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Twilio | `twilio_send_sms` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Twilio | `twilio_get_message_status` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Intercom | `intercom_get_conversation` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Intercom | `intercom_reply_conversation` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Notion | `notion_query_database` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Notion | `notion_create_page` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Jira | `jira_search_issues` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Jira | `jira_create_issue` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_get_account` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_search_contacts` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_list_opportunities` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_upsert_case` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_log_activity` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Salesforce | `salesforce_update_opportunity_stage` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
 | ShipStation | `shipstation_get_shipment` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | ShipStation | `shipstation_list_awaiting_shipments` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Recharge | `recharge_get_subscription` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Recharge | `recharge_skip_charge` | `action` | `idempotent` | idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Loop Returns | `loop_returns_get_return` | `query` | `none` | readOnly, idempotent | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
 | Loop Returns | `loop_returns_approve_return` | `action` | `non_idempotent` | destructive | **Workflow tested** | `@archwayai/flows-commerce-mcp` executable handler + 10-workflow E2E (controlled HTTP/GraphQL mocks) |
-| Postmark | `postmark_send_email` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Postmark | `postmark_get_bounce_stats` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Linear | `linear_create_issue` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Linear | `linear_list_triage_issues` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| GitHub | `github_create_issue` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| GitHub | `github_list_pull_requests` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Postgres | `postgres_query_readonly` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Airtable | `airtable_list_records` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Airtable | `airtable_create_record` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Twilio | `twilio_send_sms` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Twilio | `twilio_get_message_status` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Intercom | `intercom_get_conversation` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Intercom | `intercom_reply_conversation` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Notion | `notion_query_database` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Notion | `notion_create_page` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Jira | `jira_search_issues` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Jira | `jira_create_issue` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_get_account` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_search_contacts` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_list_opportunities` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_upsert_case` | `action` | `idempotent` | idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_log_activity` | `action` | `idempotent` | idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Salesforce | `salesforce_update_opportunity_stage` | `action` | `idempotent` | idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Attentive | `attentive_get_subscriber` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Attentive | `attentive_send_event` | `action` | `idempotent` | idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| Segment | `segment_track_event` | `action` | `idempotent` | idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| HTTP & Webhooks | `http_webhook_fetch_feed` | `query` | `none` | readOnly, idempotent | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
-| HTTP & Webhooks | `http_webhook_post_signed` | `action` | `non_idempotent` | none | Cataloged | Descriptor-only catalog pin (OpenAPI pack / Archway Connect) |
+| Attentive | `attentive_get_subscriber` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Attentive | `attentive_send_event` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| Segment | `segment_track_event` | `action` | `idempotent` | idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| HTTP & Webhooks | `http_webhook_fetch_feed` | `query` | `none` | readOnly, idempotent | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |
+| HTTP & Webhooks | `http_webhook_post_signed` | `action` | `non_idempotent` | none | **Contract tested** | `@archwayai/flows-commerce-mcp` executable handler + schema-hash & provider contract tests (controlled HTTP/GraphQL mocks) |

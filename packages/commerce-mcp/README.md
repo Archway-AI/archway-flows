@@ -8,24 +8,37 @@ It implements the Archway Connect wire contract (`POST /api/mcp` JSON-RPC 2.0 St
 
 All third-party API tokens, OAuth bearer tokens, and host-bound `$secretRef` values live strictly inside this independent sidecar process — **never** in Archway Flows PostgreSQL or Flow JSON definitions.
 
-## Built-In Providers (12 Providers, 60 Tools)
+## Built-In Providers (25 Providers, 88 Tools)
 
-Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotations`, and `connect-tool-digest/v1` `schemaHash`) is loaded directly from `TOP25_CONNECTOR_PACK` in `@archwayai/flows-extensions`. See [docs/COMPATIBILITY-MATRIX.md](../../docs/COMPATIBILITY-MATRIX.md) for the generated tool-by-tool status matrix across all 25 catalog connectors.
+Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotations`, and `connect-tool-digest/v1` `schemaHash`) is loaded directly from `TOP25_CONNECTOR_PACK` in `@archwayai/flows-extensions` — covering **100% (88/88)** of curated Top-25 tools with zero catalog-only stubs. See [docs/COMPATIBILITY-MATRIX.md](../../docs/COMPATIBILITY-MATRIX.md) for the generated tool-by-tool status matrix across all 25 providers.
 
 | Provider | Tools | Required Environment Variables | Optional Overrides |
 | --- | --- | --- | --- |
 | **Shopify** | 26 (`shopify_*`) | `SHOPIFY_SHOP_DOMAIN` (or `SHOPIFY_STORE_DOMAIN`) plus either `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` (2026 Dev Dashboard OAuth client-credentials with automatic 24-hour token refresh) OR static `SHOPIFY_ACCESS_TOKEN` (or `SHOPIFY_ADMIN_ACCESS_TOKEN`) | `SHOPIFY_API_VERSION` (default `2026-10`), `SHOPIFY_API_BASE_URL` |
-| **HubSpot** | 6 (`hubspot_get_contact`, `hubspot_search_contacts`, `hubspot_list_deals`, `hubspot_upsert_deal`, `hubspot_log_note`, `hubspot_associate_records`) | `HUBSPOT_ACCESS_TOKEN` | `HUBSPOT_API_BASE_URL` (default `https://api.hubapi.com`) |
+| **HubSpot** | 6 (`hubspot_*`) | `HUBSPOT_ACCESS_TOKEN` | `HUBSPOT_API_BASE_URL` (default `https://api.hubapi.com`) |
+| **Salesforce** | 6 (`salesforce_*`) | `SALESFORCE_INSTANCE_URL`, `SALESFORCE_ACCESS_TOKEN` | `SALESFORCE_API_VERSION` (default `v61.0`), `SALESFORCE_CASE_EXTERNAL_ID_FIELD`, `SALESFORCE_ACTIVITY_EXTERNAL_ID_FIELD` |
 | **Zendesk** | 5 (`zendesk_*`) | `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL`, `ZENDESK_API_TOKEN` | `ZENDESK_API_BASE_URL` |
 | **Stripe** | 4 (`stripe_*`) | `STRIPE_SECRET_KEY` | `STRIPE_API_BASE_URL` (default `https://api.stripe.com`) |
 | **Gorgias** | 4 (`gorgias_*`) | `GORGIAS_DOMAIN`, `GORGIAS_EMAIL`, `GORGIAS_API_KEY` | `GORGIAS_API_BASE_URL` |
 | **Klaviyo** | 3 (`klaviyo_*`) | `KLAVIYO_API_KEY` | `KLAVIYO_API_REVISION` (default `2026-07-15`), `KLAVIYO_API_BASE_URL` |
 | **Slack** | 2 (`slack_*`) | `SLACK_BOT_TOKEN` | `SLACK_API_BASE_URL` (default `https://slack.com/api`) |
 | **Resend** | 2 (`resend_*`) | `RESEND_API_KEY` | `RESEND_API_BASE_URL` (default `https://api.resend.com`) |
-| **Google Sheets** | 2 (`google_sheets_read_range`, `google_sheets_append_row`) | `GOOGLE_SHEETS_ACCESS_TOKEN` | `GOOGLE_SHEETS_API_BASE_URL` (default `https://sheets.googleapis.com`) |
-| **ShipStation** | 2 (`shipstation_get_shipment`, `shipstation_list_awaiting_shipments`) | `SHIPSTATION_API_KEY`, `SHIPSTATION_API_SECRET` | `SHIPSTATION_API_BASE_URL` (default `https://ssapi.shipstation.com`) |
-| **Recharge** | 2 (`recharge_get_subscription`, `recharge_skip_charge`) | `RECHARGE_API_TOKEN` | `RECHARGE_API_VERSION` (default `2021-11`), `RECHARGE_API_BASE_URL` |
-| **Loop Returns** | 2 (`loop_returns_get_return`, `loop_returns_approve_return`) | `LOOP_RETURNS_API_KEY` | `LOOP_RETURNS_API_BASE_URL` (default `https://api.loopreturns.com/api/v1`) |
+| **Postmark** | 2 (`postmark_*`) | `POSTMARK_SERVER_TOKEN` | `POSTMARK_API_BASE_URL` (default `https://api.postmarkapp.com`) |
+| **Linear** | 2 (`linear_*`) | `LINEAR_API_KEY` (or `LINEAR_ACCESS_TOKEN`) | `LINEAR_API_BASE_URL` (default `https://api.linear.app/graphql`) |
+| **GitHub** | 2 (`github_*`) | `GITHUB_TOKEN` (or `GITHUB_ACCESS_TOKEN`) | `GITHUB_API_BASE_URL` (default `https://api.github.com`) |
+| **Google Sheets** | 2 (`google_sheets_*`) | `GOOGLE_SHEETS_ACCESS_TOKEN` | `GOOGLE_SHEETS_API_BASE_URL` (default `https://sheets.googleapis.com`) |
+| **Airtable** | 2 (`airtable_*`) | `AIRTABLE_API_KEY` (or `AIRTABLE_ACCESS_TOKEN`) | `AIRTABLE_API_BASE_URL` (default `https://api.airtable.com`) |
+| **Twilio** | 2 (`twilio_*`) | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | `TWILIO_API_BASE_URL` (default `https://api.twilio.com`) |
+| **Intercom** | 2 (`intercom_*`) | `INTERCOM_ACCESS_TOKEN` | `INTERCOM_ADMIN_ID`, `INTERCOM_API_VERSION` (default `2.11`), `INTERCOM_API_BASE_URL` |
+| **Notion** | 2 (`notion_*`) | `NOTION_API_KEY` (or `NOTION_ACCESS_TOKEN`) | `NOTION_VERSION` (default `2022-06-28`), `NOTION_API_BASE_URL` |
+| **Jira** | 2 (`jira_*`) | `JIRA_BASE_URL`, `JIRA_API_TOKEN` (or `JIRA_ACCESS_TOKEN`) | `JIRA_EMAIL` (enables HTTP Basic `email:token`; omit for Bearer) |
+| **ShipStation** | 2 (`shipstation_*`) | `SHIPSTATION_API_KEY`, `SHIPSTATION_API_SECRET` | `SHIPSTATION_API_BASE_URL` (default `https://ssapi.shipstation.com`) |
+| **Recharge** | 2 (`recharge_*`) | `RECHARGE_API_TOKEN` | `RECHARGE_API_VERSION` (default `2021-11`), `RECHARGE_API_BASE_URL` |
+| **Loop Returns** | 2 (`loop_returns_*`) | `LOOP_RETURNS_API_KEY` | `LOOP_RETURNS_API_BASE_URL` (default `https://api.loopreturns.com/api/v1`) |
+| **Attentive** | 2 (`attentive_*`) | `ATTENTIVE_API_KEY` | `ATTENTIVE_API_BASE_URL` (default `https://api.attentivemobile.com`) |
+| **HTTP & Webhooks** | 2 (`http_webhook_*`) | Any of `HTTP_WEBHOOK_FEEDS_JSON`, `HTTP_WEBHOOK_FEED_BASE_URL`, `HTTP_WEBHOOK_DESTINATIONS_JSON`, `HTTP_WEBHOOK_DESTINATION_BASE_URL`, `HTTP_WEBHOOK_SIGNING_SECRET` (required for `http_webhook_post_signed`) | `HTTP_WEBHOOK_ALLOWED_HOSTS` (strict SSRF guard always blocks loopback, RFC1918, IPv6 ULA/link-local/mapped-IPv4, IMDS metadata, and non-HTTPS URLs) |
+| **Postgres** | 1 (`postgres_query_readonly`) | `POSTGRES_READONLY_URL` | `POSTGRES_READONLY_VIEWS_JSON`, `POSTGRES_READONLY_ALLOWED_VIEWS`, `POSTGRES_READONLY_MAX_ROWS` (strictly enforces `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` + pre-flight SELECT/WITH-only SQL validation) |
+| **Segment** | 1 (`segment_track_event`) | `SEGMENT_WRITE_KEY` | `SEGMENT_API_BASE_URL` (default `https://api.segment.io`) |
 | **OpenAPI Packs** | Dynamic | `COMMERCE_MCP_OPENAPI_PACKS` (comma-separated pack JSON paths) | `COMMERCE_MCP_OPENAPI_AUTH_JSON` |
 
 ### Strict Demo Mode vs Live Production Mode & Honest Tool Discovery
@@ -34,7 +47,13 @@ Every built-in tool descriptor (`name`, `inputSchema`, `outputSchema`, `annotati
   - Never falls back to demo fixtures.
   - `tools/list` advertises **only** tools belonging to actually configured providers (plus loaded OpenAPI packs) so Studio/API discovery never exposes unconfigured tools that immediately fail.
   - Direct `tools/call` requests for an unconfigured built-in tool still fail closed with `PROVIDER_UNCONFIGURED` (`status: 503`, MCP `isError: true`).
-- `COMMERCE_MCP_MODE=demo` (or legacy `COMMERCE_MCP_DEMO_MODE=1` when NO live provider credentials are configured): Pure demo mode. `tools/list` advertises all 60 built-in tools, all tool calls execute deterministic, `outputSchema`-valid fixtures (never mixed half-live / half-simulated), attach `_meta: { simulated: true, mode: 'demo' }` to MCP tool responses, and set the `x-archway-commerce-mode: demo` HTTP response header.
+- `COMMERCE_MCP_MODE=demo` (or legacy `COMMERCE_MCP_DEMO_MODE=1` when NO live provider credentials are configured): Pure demo mode. `tools/list` advertises all 88 built-in tools across all 25 providers, all tool calls execute deterministic, `outputSchema`-valid fixtures (never mixed half-live / half-simulated), attach `_meta: { simulated: true, mode: 'demo' }` to MCP tool responses, and set the `x-archway-commerce-mode: demo` HTTP response header.
+
+### Side-Effect-Safe HTTP 429/502/503/504 Backoff & Shopify GraphQL `THROTTLED` Cost-Bucket Retry
+
+- **Read-only / safe-to-retry HTTP transport (`boundedHttpFetch`):** `GET` and `HEAD` requests (and read-only `POST` queries explicitly marked `safeToRetry: true`) automatically retry HTTP `429` (parsing `Retry-After` delta-seconds and HTTP-date headers), `502`, `503`, `504`, and transient network resets with bounded exponential backoff + jitter strictly clamped within the remaining `ctx.timeoutMs` budget and aborted immediately on `ctx.signal`.
+- **Zero duplicate writes on mutations:** Non-idempotent `POST`/`PATCH`/`PUT`/`DELETE` mutations NEVER retry ambiguous `500`/`502`/`503`/`504` or network failures unless the caller explicitly sets `safeToRetry: true`. When a `429` `Retry-After` exceeds the remaining timeout budget, the client fails fast with `UPSTREAM_RATE_LIMITED` (`status: 429`, `retryAfterMs`).
+- **Shopify GraphQL `THROTTLED` cost-bucket retry:** Detects pre-execution Shopify GraphQL `errors[].extensions.code === 'THROTTLED'` responses, computes exact wait time from `extensions.cost.throttleStatus` (`(requestedQueryCost - currentlyAvailable) / restoreRate * 1000`), and retries up to 3 attempts within the remaining `ctx.timeoutMs` budget.
 
 ### Shopify 2026 Dev Dashboard OAuth Client-Credentials Auto-Refresh
 
