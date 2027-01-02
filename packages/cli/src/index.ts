@@ -1,12 +1,31 @@
 #!/usr/bin/env node
-import { access, readFile, stat, writeFile } from 'node:fs/promises';
-import { constants as fsConstants, realpathSync } from 'node:fs';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import * as nodeModule from 'node:module';
-import { delimiter, join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
-import { buildFlowsConfigEnvelope, diffFlowDefinitions, evaluateKernelExpr, getKernelExprCacheStats, importN8nWorkflow, importShopifyFlow, MAX_EXPR_CACHE_ENTRIES, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
+import { buildFlowsConfigEnvelope, diffFlowDefinitions, findUnresolvedMigrationBlockers, importN8nWorkflow, importShopifyFlow, scanRawSecrets, simulateFlowDryRun, validateFlowDefinition, validateFlowsConfig, type DryRunSimulationOptions, type DryRunSimulationResult, type DryRunStepTrace, type FlowSemanticDiff, type N8nImportOptions, type N8nImportResult, type ToolSchemaPinDescriptor } from '@archwayai/flows-config';
 import { exportTop25ConnectTools, generateConnectPackFromOpenApi, hasMintedFlowsCredential, parseOpenApiDocument, verifyRunProvenanceBundle, type OpenApiAuthKind } from '@archwayai/flows-extensions';
+import { attachImportWarningHints, attachValidationHints, formatValidationDiagnosticsHuman, suggestImportWarningHint, suggestValidationHint } from './diagnostics.js';
+import { runDoctorCommand, type DoctorProbeOverrides } from './doctor.js';
+import { buildSampleTriggerFixture, DEFAULT_FLOW_DIFF_GUARD_REF, renderFlowsGuardWorkflow, runInitMigrationScaffold } from './init-scaffold.js';
+import { generateMcpClientConfig, isMcpClientKind, isMcpDeployMode, writeMcpClientConfigFile, type McpClientKind, type McpDeployMode } from './mcp-client-config.js';
+
+export {
+  attachImportWarningHints,
+  attachValidationHints,
+  buildSampleTriggerFixture,
+  DEFAULT_FLOW_DIFF_GUARD_REF,
+  formatValidationDiagnosticsHuman,
+  generateMcpClientConfig,
+  renderFlowsGuardWorkflow,
+  suggestImportWarningHint,
+  suggestValidationHint,
+  type DoctorProbeOverrides,
+  type McpClientKind,
+  type McpDeployMode,
+};
 
 export type N8nImportOptionsWithDescriptors = N8nImportOptions & {
   readonly toolDescriptors?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
@@ -16,8 +35,10 @@ export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
   fetch?: typeof fetch;
   importN8n?: (rawWorkflow: unknown, options?: N8nImportOptionsWithDescriptors) => N8nImportResult;
+  doctorProbes?: DoctorProbeOverrides;
 }
 
 type Options = {
@@ -47,6 +68,11 @@ type Options = {
   expectedKeyId?: string;
   timezone?: string;
   descriptors?: string;
+  fromShopify?: string;
+  fromN8n?: string;
+  mcpClient?: string;
+  dir?: string;
+  guardRef?: string;
   stdout: boolean;
   prune: boolean;
   live: boolean;
@@ -59,6 +85,11 @@ type Options = {
   allowUnsigned: boolean;
   includeLayout: boolean;
   failOnRisk: boolean;
+  force: boolean;
+  skipTest: boolean;
+  fix: boolean;
+  init: boolean;
+  skipPorts: boolean;
 };
 
 type CommandGroup = 'authoring' | 'importers' | 'runtime';
@@ -77,38 +108,63 @@ const COMMANDS: readonly CommandHelp[] = [
   {
     name: 'init',
     group: 'authoring',
-    usage: 'archway-flows init [path] [--stdout]',
-    summary: 'Write a starter archway.flows.config.v1 file (defaults to archway.flows.config.json).',
+    usage: 'archway-flows init [path] [--stdout] | init --from-shopify <file.flow> | init --from-n8n <file.json> | init --mcp-client <claude|cursor|codex>',
+    summary: 'Scaffold a starter config, one-shot Shopify/n8n migration project, or verified MCP agent client config.',
     options: [
-      ['[path]', 'Output file path (fails if file already exists)'],
+      ['[path]', 'Output file path for starter config (fails if file already exists unless --force)'],
       ['--stdout', 'Print the starter config JSON to stdout instead of writing a file'],
+      ['--from-shopify <file>', 'Convert a Shopify Flow .flow/.json export into a complete project with CI diff guard and trigger fixture'],
+      ['--from-n8n <file>', 'Convert an n8n workflow JSON export into a complete project with CI diff guard and trigger fixture'],
+      ['--dir <path>', 'Target directory for --from-shopify / --from-n8n scaffolding (defaults to ./<slug>)'],
+      ['--slug <slug>', 'Override generated flow slug during migration scaffolding'],
+      ['--profile <profile>', 'Set tenant.connectProfileSlug on the migrated flow'],
+      ['--timezone <tz>', 'IANA time zone for Shopify Flow schedule triggers'],
+      ['--descriptors <path>', 'Custom Connect tool descriptors overriding the bundled TOP25 catalog'],
+      ['--guard-ref <ref>', 'Git ref for flow-diff-guard GitHub Action (defaults to v0.2.0)'],
+      ['--skip-test', 'Skip automatic zero-write dry-run simulation during migration scaffolding'],
+      ['--mcp-client <client>', 'Generate verified MCP config for claude (.mcp.json), cursor (.cursor/mcp.json), or codex (~/.codex/config.toml)'],
+      ['--mode <standalone|estate>', 'MCP deployment mode for --mcp-client (defaults to standalone)'],
+      ['--out <path>', 'Write --mcp-client config to a file instead of stdout'],
+      ['--api <url>', 'Override Archway Flows API base URL in generated --mcp-client config'],
+      ['--force', 'Allow overwriting existing files (never overwrites without --force)'],
+      ['--json', 'Emit machine-readable JSON summary'],
+    ],
+    notes: [
+      'Generated MCP configs reference environment variables only (never raw secrets).',
+      'Migration scaffolding validates the flow, checks for unresolved blockers, and runs zero-write dry-run simulation automatically.',
     ],
     examples: [
       'archway-flows init',
-      'archway-flows init flows.config.json',
-      'archway-flows init --stdout',
+      'archway-flows init --from-shopify order-tag.flow --dir ./order-tag-project',
+      'archway-flows init --from-n8n workflow.n8n.json --dir ./my-flow --json',
+      'archway-flows init --mcp-client claude',
+      'archway-flows init --mcp-client cursor --mode estate --out .cursor/mcp.json',
+      'archway-flows init --mcp-client codex --mode standalone',
     ],
   },
   {
     name: 'validate',
     group: 'authoring',
-    usage: 'archway-flows validate <file>',
-    summary: 'Validate a flow definition or archway.flows.config.v1 pack locally.',
+    usage: 'archway-flows validate <file> [--json]',
+    summary: 'Validate a flow definition or archway.flows.config.v1 pack locally with actionable diagnostics.',
     options: [
       ['<file>', 'Path to a flow definition or config pack JSON file'],
+      ['--json', 'Emit JSON output only without human diagnostic hints on stderr'],
     ],
     examples: [
       'archway-flows validate examples/commerce-order-review.flow.json',
+      'archway-flows validate examples/commerce-order-review.flow.json --json',
     ],
   },
   {
     name: 'test',
     group: 'authoring',
-    usage: 'archway-flows test <file> [--input <file|json>] [--trigger <file>] [--ignore-pins] [--strict] [--dry-run]',
+    usage: 'archway-flows test <file> [--input <file|json>] [--payload <file>] [--trigger <file>] [--ignore-pins] [--strict] [--dry-run]',
     summary: 'Simulate a flow locally with zero external writes and per-step provenance.',
     options: [
       ['<file>', 'Path to a flow definition JSON file'],
       ['--input <file|json>', 'Trigger payload JSON file or inline JSON (preserves 64-bit integer IDs losslessly)'],
+      ['--payload <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
       ['--trigger <file>', 'JSON file providing the trigger payload (alias for --input <file>)'],
       ['--ignore-pins', 'Strip non-trigger pinData entries so custom trigger input drives all branches'],
       ['--strict', 'Verify the simulated decision path (zero inconclusive branches and zero shadowed pinWarnings; zero live provider writes) and exit 1 when simulatedDecisionPathVerified is false'],
@@ -119,6 +175,7 @@ const COMMANDS: readonly CommandHelp[] = [
     ],
     examples: [
       'archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
+      'archway-flows test flow.json --payload fixture.json --dry-run',
       'archway-flows test flow.json --input payload.json --ignore-pins',
       'archway-flows test flow.json --input \'{"payload":{"id":9007199254740993,"total_price":"10.00"}}\' --ignore-pins --strict',
     ],
@@ -148,18 +205,26 @@ const COMMANDS: readonly CommandHelp[] = [
   {
     name: 'doctor',
     group: 'authoring',
-    usage: 'archway-flows doctor [--json]',
-    summary: 'Run a fast local environment readiness check for Node.js, config runtime, WASM parity, and optional tooling.',
+    usage: 'archway-flows doctor [--json] [--fix] [--init] [--skip-ports] [--dir <path>]',
+    summary: 'Run a fast local environment readiness check for Node.js, config runtime, WASM parity, stack ports, .env hygiene, and Docker.',
     options: [
       ['--json', 'Emit machine-readable JSON health report'],
+      ['--fix', 'Apply safe, reversible local hygiene fixes (chmod 0600 .env; scaffold starter config in an empty project or with --init)'],
+      ['--init', 'With --fix, scaffold a starter archway.flows.config.json if missing (never overwrites existing config)'],
+      ['--skip-ports', 'Skip local 127.0.0.1 TCP port availability probes (4101, 4102, 4105, 7233, 5432)'],
+      ['--dir <path>', 'Project directory to inspect for .env and archway.flows.config.json (defaults to current working directory)'],
     ],
     notes: [
       'Required checks cover local authoring and CLI execution (Node.js >= 22 and @archwayai/flows-config).',
-      'Optional checks report compiled @archwayai/flows-kernel-wasm parity and self-hosted tooling (docker, temporal, cargo, flows-worker).',
+      'Optional checks report compiled @archwayai/flows-kernel-wasm parity, self-hosted tooling (docker daemon, temporal, cargo, flows-worker), local stack ports (4101/4102/4105/7233/5432), and .env 0600 hygiene.',
+      '--fix never overwrites existing configs or modifies .env secret contents.',
     ],
     examples: [
       'archway-flows doctor',
       'archway-flows doctor --json',
+      'archway-flows doctor --fix',
+      'archway-flows doctor --fix --init --dir ./my-project',
+      'archway-flows doctor --skip-ports --json',
     ],
   },
   {
@@ -451,10 +516,11 @@ function formatGlobalHelp(): string {
     ]),
     '',
     'Examples:',
-    '  archway-flows init',
+    '  archway-flows init --from-shopify order-tag.flow --dir ./order-tag',
+    '  archway-flows init --mcp-client claude',
+    '  archway-flows doctor --fix',
     '  archway-flows validate examples/commerce-order-review.flow.json',
     '  archway-flows test examples/templates/commerce-high-value-order-hold.flow.json --dry-run',
-    '  archway-flows import-shopify-flow order-tag.flow --out order-tag.flow.json',
     '  archway-flows plan archway.flows.config.json --api http://127.0.0.1:4101',
     '',
     'Run `archway-flows <command> --help` for detailed flags and examples.',
@@ -494,7 +560,7 @@ async function readCliVersion(): Promise<string> {
   return cachedCliVersion;
 }
 
-const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'input' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors'>([
+const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' | 'expectedRevision' | 'trigger' | 'input' | 'from' | 'slug' | 'profile' | 'payload' | 'mode' | 'idempotencyKey' | 'waitTimeoutMs' | 'kind' | 'secretRef' | 'prefix' | 'auth' | 'maxTools' | 'hmacKeyEnv' | 'expectedKeyId' | 'timezone' | 'descriptors' | 'fromShopify' | 'fromN8n' | 'mcpClient' | 'dir' | 'guardRef'>([
   ['--api', 'api'], ['--token', 'token'], ['--out', 'out'], ['--flow', 'flow'],
   ['--limit', 'limit'], ['--expected-revision', 'expectedRevision'],
   ['--trigger', 'trigger'], ['--input', 'input'], ['--from', 'from'], ['--slug', 'slug'], ['--profile', 'profile'],
@@ -502,16 +568,21 @@ const valueOptions = new Map<string, 'api' | 'token' | 'out' | 'flow' | 'limit' 
   ['--wait-timeout-ms', 'waitTimeoutMs'], ['--kind', 'kind'], ['--secret-ref', 'secretRef'],
   ['--prefix', 'prefix'], ['--auth', 'auth'], ['--max-tools', 'maxTools'],
   ['--hmac-key-env', 'hmacKeyEnv'], ['--expected-key-id', 'expectedKeyId'], ['--timezone', 'timezone'],
-  ['--descriptors', 'descriptors'],
+  ['--descriptors', 'descriptors'], ['--from-shopify', 'fromShopify'], ['--from-n8n', 'fromN8n'],
+  ['--mcp-client', 'mcpClient'], ['--dir', 'dir'], ['--guard-ref', 'guardRef'],
 ] as const);
-const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned' | 'includeLayout' | 'failOnRisk'>([
+const flagOptions = new Map<string, 'stdout' | 'prune' | 'live' | 'dryRun' | 'overridePolicy' | 'ignorePins' | 'strict' | 'refresh' | 'json' | 'allowUnsigned' | 'includeLayout' | 'failOnRisk' | 'force' | 'skipTest' | 'fix' | 'init' | 'skipPorts'>([
   ['--stdout', 'stdout'], ['--prune', 'prune'], ['--live', 'live'],
   ['--dry-run', 'dryRun'], ['--override-policy', 'overridePolicy'], ['--ignore-pins', 'ignorePins'], ['--strict', 'strict'], ['--refresh', 'refresh'],
   ['--json', 'json'], ['--allow-unsigned', 'allowUnsigned'], ['--include-layout', 'includeLayout'], ['--fail-on-risk', 'failOnRisk'],
+  ['--force', 'force'], ['--skip-test', 'skipTest'], ['--fix', 'fix'], ['--init', 'init'], ['--skip-ports', 'skipPorts'],
 ] as const);
 
 function parseOptions(args: readonly string[]): Options {
-  const options: Options = { stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false, includeLayout: false, failOnRisk: false };
+  const options: Options = {
+    stdout: false, prune: false, live: false, dryRun: false, overridePolicy: false, ignorePins: false, strict: false, refresh: false, json: false, allowUnsigned: false, includeLayout: false, failOnRisk: false,
+    force: false, skipTest: false, fix: false, init: false, skipPorts: false,
+  };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === undefined) continue;
@@ -636,6 +707,9 @@ async function readJson(path: string | undefined): Promise<unknown> {
 async function readTestInput(options: Options): Promise<unknown> {
   if (options.trigger !== undefined) {
     return readJson(options.trigger);
+  }
+  if (options.payload !== undefined) {
+    return readJson(options.payload);
   }
   if (options.input !== undefined) {
     const trimmed = options.input.trim();
@@ -1584,12 +1658,20 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
       }));
       return 1;
     }
+    const enrichedReport = {
+      ...report,
+      warnings: attachImportWarningHints(report.warnings),
+      validation: {
+        ...report.validation,
+        findings: attachValidationHints(report.validation.findings, imported.definition),
+      },
+    };
     io.stdout(json({
       ok,
       slug,
       ...(ok && options.out ? { out: options.out } : {}),
       ...(ok && !options.out ? { definition: imported.definition } : {}),
-      report,
+      report: enrichedReport,
     }));
     return ok ? 0 : 1;
   }
@@ -1603,13 +1685,31 @@ async function importShopifyFlowFile(options: Options, io: CliIo): Promise<numbe
     );
     return 1;
   }
-  const errors = report.validation.findings.filter(finding => finding.severity === 'error');
+  const enrichedFindings = attachValidationHints(report.validation.findings, imported.definition);
+  const enrichedWarnings = attachImportWarningHints(report.warnings);
+  const errors = enrichedFindings.filter(finding => finding.severity === 'error');
   const lines = [
     `${ok ? 'Imported' : 'Failed to import'} Shopify Flow "${safeSourceName}"${slug ? ` as ${slug}` : ''}`,
     `Nodes: ${report.mappedNodes} mapped, ${report.fallbackNodes} fallback, ${report.totalSourceNodes} source`,
     `Expressions translated: ${report.translatedExpressions}; credentials stripped: ${report.strippedCredentials}; cycles dropped: ${report.droppedCycles}`,
-    ...(errors.length ? [`Errors (${errors.length}):`, ...errors.map(finding => `  - ${finding.rule} ${sanitizeUntrustedText(finding.path) ?? ''}: ${sanitizeUntrustedText(finding.message) ?? ''}`)] : []),
-    ...(report.warnings.length ? [`Warnings (${report.warnings.length}):`, ...report.warnings.map(warning => `  - ${warning.code}: ${sanitizeUntrustedText(warning.message) ?? ''}`)] : []),
+    ...(errors.length
+      ? [
+          `Errors (${errors.length}):`,
+          ...errors.flatMap(finding => [
+            `  - ${finding.rule} ${sanitizeUntrustedText(finding.path) ?? ''}: ${sanitizeUntrustedText(finding.message) ?? ''}`,
+            ...(finding.hint ? [`    Hint: ${finding.hint}`] : []),
+          ]),
+        ]
+      : []),
+    ...(enrichedWarnings.length
+      ? [
+          `Warnings (${enrichedWarnings.length}):`,
+          ...enrichedWarnings.flatMap(warning => [
+            `  - ${warning.code}: ${sanitizeUntrustedText(warning.message) ?? ''}`,
+            ...(warning.hint ? [`    Hint: ${warning.hint}`] : []),
+          ]),
+        ]
+      : []),
     ok ? (options.out ? `Wrote ${options.out}` : 'Pass --out <path> to write the definition or --json to print it') : 'Nothing written',
   ];
   (ok ? io.stdout : io.stderr)(`${lines.join('\n')}\n`);
@@ -1734,143 +1834,7 @@ async function diffFlowFiles(options: Options, io: CliIo): Promise<number> {
   return 0;
 }
 
-const DOCTOR_ALLOWED_OPTIONS = new Set<keyof Options>(['json']);
-const DOCTOR_MIN_NODE_MAJOR = 22;
-const DOCTOR_RECOMMENDED_NODE_MAJOR = 24;
-const DOCTOR_PROBE_FLOW = {
-  schema: 'archway.flows.definition.v1',
-  slug: 'doctor-probe',
-  title: 'Doctor health probe',
-  tenant: { connectProfileSlug: 'store-primary' },
-  trigger: { id: 'start', type: 'manual' },
-  nodes: [
-    { id: 'greet', type: 'transform', output: { msg: { $expr: 'concat("ok:", trigger.id)' } } },
-  ],
-  edges: [{ from: 'start', port: 'out', to: 'greet' }],
-} as const;
-
-interface DoctorWasmReport {
-  readonly available: boolean;
-  readonly ok: boolean;
-  readonly required: false;
-  readonly probeValid: boolean | null;
-  readonly probeUs: number | null;
-  readonly initMs: number | null;
-  readonly source?: string;
-  readonly reason?: string;
-  readonly hint?: string;
-}
-
-interface DoctorToolEntry {
-  readonly available: boolean;
-  readonly required: false;
-  readonly path: string | null;
-  readonly purpose: string;
-}
-
-function roundOneDecimal(value: number): number {
-  return Math.round(value * 10) / 10;
-}
-
-async function isExecutableFile(candidate: string): Promise<boolean> {
-  try {
-    const info = await stat(candidate);
-    if (!info.isFile()) return false;
-    await access(candidate, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function findExecutable(
-  binaryName: string,
-  envPath: string,
-  extraCandidates: readonly string[] = [],
-): Promise<string | null> {
-  const dirs = envPath.split(delimiter).filter(Boolean);
-  const candidates: string[] = [];
-  for (const dir of dirs) {
-    candidates.push(join(dir, binaryName));
-    if (process.platform === 'win32') {
-      candidates.push(join(dir, `${binaryName}.exe`));
-      candidates.push(join(dir, `${binaryName}.cmd`));
-    }
-  }
-  for (const extra of extraCandidates) {
-    candidates.push(extra);
-  }
-  for (const candidate of candidates) {
-    if (await isExecutableFile(candidate)) return candidate;
-  }
-  return null;
-}
-
-async function probeWasmKernel(): Promise<DoctorWasmReport> {
-  const candidates: Array<{ readonly label: string; readonly load: () => Promise<unknown> }> = [];
-  const siblingUrl = new URL('../../kernel-wasm/dist/index.js', import.meta.url);
-  try {
-    const info = await stat(siblingUrl);
-    if (info.isFile()) {
-      candidates.push({ label: fileURLToPath(siblingUrl), load: () => import(siblingUrl.href) });
-    }
-  } catch {
-    // Workspace sibling dist not present.
-  }
-  const wasmPkgName = '@archwayai/flows-kernel-wasm';
-  candidates.push({ label: wasmPkgName, load: () => import(wasmPkgName) });
-
-  let lastReason: string | undefined;
-  for (const candidate of candidates) {
-    try {
-      const mod = (await candidate.load()) as {
-        initKernel?: () => Promise<{ validateFlow: (flow: unknown) => { valid?: unknown } }>;
-        validateFlow?: (flow: unknown) => Promise<{ valid?: unknown }>;
-      };
-      const initStart = process.hrtime.bigint();
-      let probeValid = false;
-      let probeUs = 0;
-      let initMs = 0;
-      if (typeof mod.initKernel === 'function') {
-        const kernel = await mod.initKernel();
-        initMs = roundOneDecimal(Number(process.hrtime.bigint() - initStart) / 1_000_000);
-        const probeStart = process.hrtime.bigint();
-        const report = kernel.validateFlow(DOCTOR_PROBE_FLOW);
-        probeUs = roundOneDecimal(Number(process.hrtime.bigint() - probeStart) / 1_000);
-        probeValid = report?.valid === true;
-      } else if (typeof mod.validateFlow === 'function') {
-        const report = await mod.validateFlow(DOCTOR_PROBE_FLOW);
-        const elapsedNs = Number(process.hrtime.bigint() - initStart);
-        initMs = roundOneDecimal(elapsedNs / 1_000_000);
-        probeUs = roundOneDecimal(elapsedNs / 1_000);
-        probeValid = report?.valid === true;
-      } else {
-        continue;
-      }
-      return {
-        available: true,
-        ok: probeValid,
-        required: false,
-        probeValid,
-        probeUs,
-        initMs,
-        source: candidate.label,
-      };
-    } catch (error) {
-      lastReason = error instanceof Error ? error.message : String(error);
-    }
-  }
-  return {
-    available: false,
-    ok: false,
-    required: false,
-    probeValid: null,
-    probeUs: null,
-    initMs: null,
-    ...(lastReason ? { reason: sanitizeUntrustedText(lastReason) ?? 'unavailable' } : {}),
-    hint: 'Run `pnpm run wasm:build` (requires Rust wasm32-unknown-unknown) to enable compiled Rust WASM parity.',
-  };
-}
+const DOCTOR_ALLOWED_OPTIONS = new Set<keyof Options>(['json', 'fix', 'init', 'skipPorts', 'dir']);
 
 async function runDoctor(options: Options, io: CliIo): Promise<number> {
   if (options.path !== undefined || options.secondPath !== undefined) {
@@ -1881,142 +1845,140 @@ async function runDoctor(options: Options, io: CliIo): Promise<number> {
       throw new Error(`${optionFlag(key)} is not supported by doctor`);
     }
   }
-  const startNs = process.hrtime.bigint();
+  if (options.init && !options.fix) {
+    throw new Error('--init requires --fix on doctor');
+  }
+  return await runDoctorCommand({
+    json: options.json,
+    fix: options.fix,
+    init: options.init,
+    skipPorts: options.skipPorts,
+    workDir: options.dir ? resolve(io.cwd ?? process.cwd(), options.dir) : (io.cwd ?? process.cwd()),
+    env: io.env ?? process.env,
+    stdout: io.stdout,
+    sanitize: value => sanitizeUntrustedText(value),
+    ...(io.doctorProbes ? { probes: io.doctorProbes } : {}),
+  });
+}
 
-  const nodeMajor = Number(process.versions.node.split('.')[0] ?? 0);
-  const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= DOCTOR_MIN_NODE_MAJOR;
-  const nodeReport = {
-    ok: nodeOk,
-    required: true as const,
-    version: process.version,
-    major: nodeMajor,
-    minimumMajor: DOCTOR_MIN_NODE_MAJOR,
-    recommendedMajor: DOCTOR_RECOMMENDED_NODE_MAJOR,
-    platform: process.platform,
-    arch: process.arch,
-  };
+const INIT_STARTER_ALLOWED_OPTIONS = new Set<keyof Options>(['path', 'stdout', 'force', 'json']);
+const INIT_MIGRATION_ALLOWED_OPTIONS = new Set<keyof Options>([
+  'fromShopify', 'fromN8n', 'dir', 'slug', 'profile', 'timezone', 'descriptors', 'guardRef', 'force', 'skipTest', 'json',
+]);
+const INIT_MCP_ALLOWED_OPTIONS = new Set<keyof Options>(['mcpClient', 'mode', 'out', 'api', 'force', 'json']);
 
-  const valStart = process.hrtime.bigint();
-  const validation = validateFlowDefinition(DOCTOR_PROBE_FLOW);
-  const validateUs = roundOneDecimal(Number(process.hrtime.bigint() - valStart) / 1_000);
-  const validatorOk = validation.ok === true;
-
-  const probeExpr = 'concat("doctor:", trigger.id)';
-  const firstExprVal = evaluateKernelExpr(probeExpr, { trigger: { id: 'ok' } });
-  const hitsAfterFirst = getKernelExprCacheStats().hits;
-  const secondExprVal = evaluateKernelExpr(probeExpr, { trigger: { id: 'ok' } });
-  const cacheStats = getKernelExprCacheStats();
-  const exprCacheOk =
-    firstExprVal === 'doctor:ok' &&
-    secondExprVal === 'doctor:ok' &&
-    cacheStats.hits > hitsAfterFirst &&
-    cacheStats.maxSize === MAX_EXPR_CACHE_ENTRIES;
-
-  const simStart = process.hrtime.bigint();
-  const simResult = await simulateFlowDryRun(DOCTOR_PROBE_FLOW, { triggerPayload: { id: 'probe' } });
-  const simulateUs = roundOneDecimal(Number(process.hrtime.bigint() - simStart) / 1_000);
-  const simulatorOk =
-    simResult.ok === true &&
-    simResult.executedExternalWrites === 0 &&
-    isRecord(simResult.steps[0]?.output) &&
-    simResult.steps[0].output.msg === 'ok:probe';
-
-  const configOk = validatorOk && exprCacheOk && simulatorOk;
-  const configReport = {
-    ok: configOk,
-    required: true as const,
-    validatorOk,
-    exprCacheOk,
-    simulatorOk,
-    cache: cacheStats,
-    validateUs,
-    simulateUs,
-  };
-
-  const env = io.env ?? process.env;
-  const envPath = env.PATH !== undefined ? env.PATH : (process.env.PATH ?? '');
-  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
-  const workerExtras = [
-    join(repoRoot, 'target', 'release', 'flows-worker'),
-    join(repoRoot, 'target', 'debug', 'flows-worker'),
-  ];
-
-  const [wasmReport, dockerPath, temporalPath, cargoPath, flowsWorkerPath] = await Promise.all([
-    probeWasmKernel(),
-    findExecutable('docker', envPath),
-    findExecutable('temporal', envPath),
-    findExecutable('cargo', envPath),
-    findExecutable('flows-worker', envPath, workerExtras),
-  ]);
-
-  const tooling: Record<'docker' | 'temporal' | 'cargo' | 'flows-worker', DoctorToolEntry> = {
-    docker: {
-      available: dockerPath !== null,
-      required: false,
-      path: dockerPath,
-      purpose: 'Self-hosted Postgres/Temporal local stack (docker compose)',
-    },
-    temporal: {
-      available: temporalPath !== null,
-      required: false,
-      path: temporalPath,
-      purpose: 'Local Temporal dev server for durable workflow execution',
-    },
-    cargo: {
-      available: cargoPath !== null,
-      required: false,
-      path: cargoPath,
-      purpose: 'Rust toolchain for building flows-kernel WASM and flows-worker',
-    },
-    'flows-worker': {
-      available: flowsWorkerPath !== null,
-      required: false,
-      path: flowsWorkerPath,
-      purpose: 'Compiled Rust Temporal worker binary',
-    },
-  };
-
-  const durationMs = roundOneDecimal(Number(process.hrtime.bigint() - startNs) / 1_000_000);
-  const readyForLocalAuthoring = nodeOk && configOk;
-  const readyForWasmParity = wasmReport.available && wasmReport.ok;
-  const report = {
-    ok: readyForLocalAuthoring,
-    durationMs,
-    readyForLocalAuthoring,
-    readyForWasmParity,
-    node: nodeReport,
-    config: configReport,
-    wasm: wasmReport,
-    tooling,
-  };
-
-  if (options.json) {
-    io.stdout(json(report));
-    return report.ok ? 0 : 1;
+async function runInit(options: Options, io: CliIo): Promise<number> {
+  const modeCount =
+    (options.fromShopify !== undefined ? 1 : 0) +
+    (options.fromN8n !== undefined ? 1 : 0) +
+    (options.mcpClient !== undefined ? 1 : 0);
+  if (modeCount > 1) {
+    throw new Error('--from-shopify, --from-n8n, and --mcp-client are mutually exclusive');
   }
 
-  const lines: string[] = [
-    `Archway Flows Doctor (${durationMs}ms)`,
-    '',
-    'Required (local authoring & CLI):',
-    `  ${nodeOk ? '✓' : '✗'} Node.js runtime: ${nodeReport.version} (requires >=${DOCTOR_MIN_NODE_MAJOR}, recommended >=${DOCTOR_RECOMMENDED_NODE_MAJOR})`,
-    `  ${configOk ? '✓' : '✗'} @archwayai/flows-config: validator=${validatorOk ? 'ok' : 'fail'} (${validateUs}us), simulator=${simulatorOk ? 'ok' : 'fail'} (${simulateUs}us), expr-cache=${exprCacheOk ? 'ok' : 'fail'} (size ${cacheStats.size}/${cacheStats.maxSize})`,
-    '',
-    'Optional (Rust WASM parity & self-hosted builds):',
-    wasmReport.available
-      ? `  ${wasmReport.ok ? '✓' : '✗'} @archwayai/flows-kernel-wasm: validateFlow probe ${wasmReport.ok ? 'passed' : 'failed'} (${wasmReport.probeUs}us, init ${wasmReport.initMs}ms)`
-      : `  ○ @archwayai/flows-kernel-wasm: not built (${wasmReport.hint})`,
-    ...(['docker', 'temporal', 'cargo', 'flows-worker'] as const).map(name => {
-      const entry = tooling[name];
-      return entry.available
-        ? `  ✓ ${name}: ${entry.path} (${entry.purpose})`
-        : `  ○ ${name}: not found (${entry.purpose})`;
-    }),
-    '',
-    `Status: ${readyForLocalAuthoring ? 'READY for local authoring and CLI workflows' : 'NOT READY (fix required checks above)'}${readyForLocalAuthoring && readyForWasmParity ? ' (Rust WASM parity enabled)' : ''}.`,
-  ];
-  io.stdout(`${lines.join('\n')}\n`);
-  return report.ok ? 0 : 1;
+  const cwd = io.cwd ?? process.cwd();
+
+  if (options.mcpClient !== undefined) {
+    for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+      if (value !== undefined && value !== false && !INIT_MCP_ALLOWED_OPTIONS.has(key)) {
+        throw new Error(`${optionFlag(key)} is not supported by init --mcp-client`);
+      }
+    }
+    if (!isMcpClientKind(options.mcpClient)) {
+      throw new Error('--mcp-client must be claude, cursor, or codex');
+    }
+    const modeRaw = options.mode ?? 'standalone';
+    if (!isMcpDeployMode(modeRaw)) {
+      throw new Error('--mode must be standalone or estate for init --mcp-client');
+    }
+    const generated = generateMcpClientConfig({
+      client: options.mcpClient,
+      mode: modeRaw,
+      ...(options.api ? { apiUrl: options.api } : {}),
+    });
+    if (options.out) {
+      const targetOut = resolve(cwd, options.out);
+      await writeMcpClientConfigFile(targetOut, generated.content, { force: options.force });
+      if (options.json) {
+        io.stdout(json({ ok: true, out: options.out, ...generated }));
+      } else {
+        const lines = [
+          `Wrote ${generated.client} MCP config (${generated.mode} mode) to ${options.out}`,
+          `Required env vars: ${generated.requiredEnvVars.join(', ')}`,
+          ...(generated.optionalEnvVars.length > 0 ? [`Optional env vars: ${generated.optionalEnvVars.join(', ')}`] : []),
+          ...generated.notes.map(note => `Note: ${note}`),
+        ];
+        io.stdout(`${lines.join('\n')}\n`);
+      }
+      return 0;
+    }
+    if (options.json) {
+      io.stdout(json({ ok: true, ...generated }));
+      return 0;
+    }
+    io.stdout(generated.content);
+    io.stderr(
+      [
+        `# Target file: ${generated.targetPathHint} (${generated.client}, mode=${generated.mode})`,
+        `# Required env vars: ${generated.requiredEnvVars.join(', ')}`,
+        ...(generated.optionalEnvVars.length > 0 ? [`# Optional env vars: ${generated.optionalEnvVars.join(', ')}`] : []),
+        ...generated.notes.map(note => `# ${note}`),
+      ].join('\n') + '\n',
+    );
+    return 0;
+  }
+
+  if (options.fromShopify !== undefined || options.fromN8n !== undefined) {
+    for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+      if (value !== undefined && value !== false && !INIT_MIGRATION_ALLOWED_OPTIONS.has(key)) {
+        throw new Error(`${optionFlag(key)} is not supported by init migration scaffolding`);
+      }
+    }
+    const source = options.fromShopify !== undefined ? 'shopify' : 'n8n';
+    if (source === 'n8n' && options.timezone !== undefined) {
+      throw new Error('--timezone is only supported by import-shopify-flow (and init --from-shopify)');
+    }
+    const inputPath = (source === 'shopify' ? options.fromShopify : options.fromN8n)!;
+    const outDir = options.dir ? resolve(cwd, options.dir) : undefined;
+    return await runInitMigrationScaffold({
+      source,
+      inputPath,
+      ...(outDir ? { outDir } : {}),
+      cwd,
+      ...(options.slug ? { slug: options.slug } : {}),
+      ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.timezone ? { timezone: options.timezone } : {}),
+      ...(options.descriptors ? { descriptorsPath: options.descriptors } : {}),
+      ...(options.guardRef ? { guardRef: options.guardRef } : {}),
+      force: options.force,
+      skipTest: options.skipTest,
+      json: options.json,
+      loadDescriptors: loadToolDescriptors,
+      parseJsonLossless: parseJsonPreservingUnsafeIds,
+      ...(io.importN8n ? { importN8n: io.importN8n } : {}),
+      runDryRun: async (definition, triggerPayload) => {
+        const { result, provenance, pinWarnings } = await runCliDryRun(definition, triggerPayload);
+        return { result, inconclusive: provenance.inconclusive, pinWarnings };
+      },
+      sanitize: value => sanitizeUntrustedText(value),
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+  }
+
+  for (const [key, value] of Object.entries(options) as [keyof Options, unknown][]) {
+    if (value !== undefined && value !== false && !INIT_STARTER_ALLOWED_OPTIONS.has(key)) {
+      throw new Error(`${optionFlag(key)} is not supported by init`);
+    }
+  }
+  const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
+  if (options.stdout) io.stdout(content);
+  else {
+    const path = options.path ?? 'archway.flows.config.json';
+    await writeFile(path, content, { flag: options.force ? 'w' : 'wx' });
+    io.stdout(json({ ok: true, path }));
+  }
+  return 0;
 }
 
 const BUNDLE_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -2315,6 +2277,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if (options.strict && command !== 'test') throw new Error('--strict is only supported by test');
     if (options.input !== undefined && command !== 'test') throw new Error('--input is only supported by test');
     if (options.trigger !== undefined && command !== 'test') throw new Error('--trigger is only supported by test');
+    if (options.payload !== undefined && command !== 'trigger' && command !== 'test') throw new Error('--payload is only supported by trigger and test');
     if (options.refresh && command !== 'discover-tools') throw new Error('--refresh is only supported by discover-tools');
     if (options.idempotencyKey !== undefined && command !== 'trigger' && command !== 'replay') {
       throw new Error('--idempotency-key is only supported by trigger and replay');
@@ -2323,43 +2286,55 @@ export async function runCli(argv: readonly string[], io: CliIo = {
     if ((options.prefix !== undefined || options.auth !== undefined || options.maxTools !== undefined) && command !== 'import-openapi') {
       throw new Error('--prefix, --auth and --max-tools are only supported by import-openapi');
     }
-    if (options.json && command !== 'verify-bundle' && command !== 'import-shopify-flow' && command !== 'diff' && command !== 'doctor') {
-      throw new Error('--json is only supported by verify-bundle, import-shopify-flow, diff, and doctor');
+    if (options.json && command !== 'verify-bundle' && command !== 'import-shopify-flow' && command !== 'diff' && command !== 'doctor' && command !== 'init' && command !== 'validate') {
+      throw new Error('--json is only supported by verify-bundle, import-shopify-flow, diff, and doctor (plus init and validate)');
     }
     if ((options.hmacKeyEnv !== undefined || options.expectedKeyId !== undefined || options.allowUnsigned) && command !== 'verify-bundle') {
       throw new Error('--hmac-key-env, --expected-key-id and --allow-unsigned are only supported by verify-bundle');
     }
-    if (options.timezone !== undefined && command !== 'import-shopify-flow') throw new Error('--timezone is only supported by import-shopify-flow');
-    if (options.descriptors !== undefined && command !== 'import-n8n' && command !== 'import-shopify-flow') {
-      throw new Error('--descriptors is only supported by import-n8n and import-shopify-flow');
+    if (options.timezone !== undefined && command !== 'import-shopify-flow' && !(command === 'init' && options.fromShopify !== undefined)) {
+      throw new Error('--timezone is only supported by import-shopify-flow (and init --from-shopify)');
+    }
+    if (options.descriptors !== undefined && command !== 'import-n8n' && command !== 'import-shopify-flow' && !(command === 'init' && (options.fromShopify !== undefined || options.fromN8n !== undefined))) {
+      throw new Error('--descriptors is only supported by import-n8n and import-shopify-flow (and init --from-shopify/--from-n8n)');
+    }
+    if ((options.fromShopify !== undefined || options.fromN8n !== undefined || options.mcpClient !== undefined || options.guardRef !== undefined || options.force || options.skipTest) && command !== 'init') {
+      throw new Error('--from-shopify, --from-n8n, --mcp-client, --guard-ref, --force and --skip-test are only supported by init');
+    }
+    if ((options.fix || options.init || options.skipPorts) && command !== 'doctor') {
+      throw new Error('--fix, --init and --skip-ports are only supported by doctor');
+    }
+    if (options.dir !== undefined && command !== 'init' && command !== 'doctor') {
+      throw new Error('--dir is only supported by init and doctor');
     }
     if (command === 'diff') return await diffFlowFiles(options, io);
     if (command === 'doctor') return await runDoctor(options, io);
     if (command === 'import-openapi') return await importOpenApi(options, io);
     if (command === 'import-shopify-flow') return await importShopifyFlowFile(options, io);
     if (command === 'verify-bundle') return await verifyBundleFile(options, io);
-    if (command === 'init') {
-      const content = json(buildFlowsConfigEnvelope({ flows: [starter] }));
-      if (options.stdout) io.stdout(content);
-      else {
-        const path = options.path ?? 'archway.flows.config.json';
-        await writeFile(path, content, { flag: 'wx' });
-        io.stdout(json({ ok: true, path }));
-      }
-      return 0;
-    }
+    if (command === 'init') return await runInit(options, io);
     if (command === 'validate') {
-      let result;
-      try { result = validationResult(await readJson(options.path)); }
-      catch (error) {
-        result = { ok: false, findings: [{ rule: 'INPUT', severity: 'error', path: '', message: error instanceof Error ? error.message : String(error) }] };
+      let rawDoc: unknown;
+      let rawResult: { readonly ok: boolean; readonly findings: readonly { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }[] };
+      try {
+        rawDoc = await readJson(options.path);
+        rawResult = validationResult(rawDoc);
+      } catch (error) {
+        rawResult = { ok: false, findings: [{ rule: 'INPUT', severity: 'error', path: '', message: error instanceof Error ? error.message : String(error) }] };
       }
-      io.stdout(json(result));
-      return result.ok ? 0 : 1;
+      const findings = attachValidationHints(rawResult.findings, rawDoc);
+      io.stdout(json({ ok: rawResult.ok, findings }));
+      if (!options.json && findings.length > 0) {
+        io.stderr(formatValidationDiagnosticsHuman(findings, options.path));
+      }
+      return rawResult.ok ? 0 : 1;
     }
     if (command === 'test') {
       if (options.trigger !== undefined && options.input !== undefined) {
         throw new Error('--trigger cannot be combined with --input');
+      }
+      if (options.payload !== undefined && (options.input !== undefined || options.trigger !== undefined)) {
+        throw new Error('--payload cannot be combined with --input or --trigger');
       }
       const definition = await readJson(options.path);
       const triggerPayload = await readTestInput(options);
@@ -2427,13 +2402,46 @@ export async function runCli(argv: readonly string[], io: CliIo = {
         toolDescriptors,
       };
       const imported = (io.importN8n ?? importN8nWorkflow)(raw, importOptions);
+      const enrichedWarnings = attachImportWarningHints(imported.report.warnings);
+      const enrichedFindings = attachValidationHints(imported.report.validation.findings, imported.definition);
+      const enrichedReport = {
+        ...imported.report,
+        warnings: enrichedWarnings,
+        validation: {
+          ...imported.report.validation,
+          findings: enrichedFindings,
+        },
+      };
+      const enrichedResult = {
+        ...imported,
+        report: enrichedReport,
+      };
       if (options.out) {
         if (imported.ok) {
           await writeFile(options.out, json(imported.definition), { flag: 'wx' });
         }
-        io.stdout(json({ ok: imported.ok, ...(imported.ok ? { out: options.out } : {}), report: imported.report }));
+        io.stdout(json({ ok: imported.ok, ...(imported.ok ? { out: options.out } : {}), report: enrichedReport }));
       } else {
-        io.stdout(json(options.stdout ? imported.definition : imported));
+        io.stdout(json(options.stdout ? imported.definition : enrichedResult));
+      }
+      const blockers = findUnresolvedMigrationBlockers(imported.definition);
+      if (!options.stdout && (!imported.ok || blockers.length > 0)) {
+        const hintLines: string[] = [];
+        for (const finding of enrichedFindings) {
+          if (finding.severity === 'error' && finding.hint) {
+            hintLines.push(`  - [${finding.rule}] ${sanitizeUntrustedText(finding.path) ?? ''}: ${sanitizeUntrustedText(finding.message) ?? ''}`);
+            hintLines.push(`    Hint: ${finding.hint}`);
+          }
+        }
+        for (const warning of enrichedWarnings) {
+          if (warning.hint) {
+            hintLines.push(`  - [${warning.code}] ${sanitizeUntrustedText(warning.message) ?? ''}`);
+            hintLines.push(`    Hint: ${warning.hint}`);
+          }
+        }
+        if (hintLines.length > 0) {
+          io.stderr(`n8n import remediation hints:\n${hintLines.join('\n')}\n`);
+        }
       }
       return imported.ok ? 0 : 1;
     }
