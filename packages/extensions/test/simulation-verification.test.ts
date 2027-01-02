@@ -645,4 +645,76 @@ test('V30-P1-02 / V30-P2-03: authoritative provenance propagates for_each output
   });
   assert.deepEqual(simEmittedAnalysis.inconclusive, ['write_order']);
   assert.deepEqual(simEmittedAnalysis.requiredFixtures, ['lookup']);
+
+  // V31-P1-02: transform.output containing op/path sibling keys MUST NOT drop $expr dependencies
+  const opPathDef = {
+    schema: 'archway.flows.definition.v1',
+    slug: 'op-path-transform-provenance',
+    title: 'op/path transform sibling $expr taint',
+    tenant: { connectProfileSlug: 'store-primary' },
+    trigger: { id: 'start', type: 'manual' },
+    nodes: [
+      {
+        id: 'lookup_order',
+        type: 'connect_tool',
+        tool: 'shopify_get_order',
+        schemaHash: 'sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0',
+        sideEffects: 'none',
+        args: { order_id: { $expr: 'trigger.order_id' } },
+      },
+      {
+        id: 'shape_patch',
+        type: 'transform',
+        output: {
+          op: 'copy',
+          path: 'order',
+          financial_status: { $expr: 'steps.lookup_order.output.financial_status' },
+        },
+      },
+      {
+        id: 'check_paid',
+        type: 'branch',
+        condition: { op: 'eq', path: 'steps.shape_patch.output.financial_status', value: 'paid' },
+      },
+      {
+        id: 'capture_write',
+        type: 'connect_tool',
+        tool: 'shopify_capture_payment',
+        schemaHash: 'sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca',
+        sideEffects: 'non_idempotent',
+        idempotencyKey: { $expr: "concat('cap:', coalesce(steps.shape_patch.output.financial_status, 'fallback'))" },
+      },
+    ],
+    edges: [
+      { from: 'start', port: 'out', to: 'lookup_order' },
+      { from: 'lookup_order', port: 'out', to: 'shape_patch' },
+      { from: 'shape_patch', port: 'out', to: 'check_paid' },
+      { from: 'check_paid', port: 'false', to: 'capture_write' },
+    ],
+  };
+
+  const unpinnedOpPath = analyzeSimulationInconclusiveProvenance({
+    definition: opPathDef,
+    steps: [
+      { nodeId: 'lookup_order', type: 'connect_tool', executionKind: 'simulated' },
+      { nodeId: 'shape_patch', type: 'transform', executionKind: 'executed' },
+      { nodeId: 'check_paid', type: 'branch', executionKind: 'executed' },
+      { nodeId: 'capture_write', type: 'connect_tool', executionKind: 'suppressed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(unpinnedOpPath.inconclusive, ['check_paid', 'capture_write']);
+  assert.deepEqual(unpinnedOpPath.requiredFixtures, ['lookup_order']);
+
+  const pinnedOpPath = analyzeSimulationInconclusiveProvenance({
+    definition: opPathDef,
+    steps: [
+      { nodeId: 'lookup_order', type: 'connect_tool', executionKind: 'pinned' },
+      { nodeId: 'shape_patch', type: 'transform', executionKind: 'executed' },
+      { nodeId: 'check_paid', type: 'branch', executionKind: 'executed' },
+    ],
+    resolveExecutionKind: step => (step.executionKind as 'executed' | 'simulated' | 'pinned' | 'suppressed' | 'skipped') ?? 'executed',
+  });
+  assert.deepEqual(pinnedOpPath.inconclusive, []);
+  assert.deepEqual(pinnedOpPath.requiredFixtures, []);
 });

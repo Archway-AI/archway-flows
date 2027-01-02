@@ -6,7 +6,10 @@ import {
   AGENT_EXECUTION_LIMITS,
   AGENT_LOOP_EXECUTION_LIMITS,
   AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS,
+  STANDALONE_LLM_INSTRUCTIONS_MAX_CODE_POINTS,
   canonicalizeJson,
+  collectFilterStepRefs,
+  collectValueStepRefs,
   diffFlowDefinitions,
   sha256Hex,
   simulateFlowDryRun,
@@ -224,12 +227,86 @@ test('V30-P2-01: semantic diff flags approval binding mutations (governedArgs, t
   const cosmeticDiff = diffFlowDefinitions(docAgent, cosmetic);
   assert.equal(cosmeticDiff.summary.hasRiskFlags, false, JSON.stringify(cosmeticDiff.riskFlags));
 
-  // 3. Alias normalization (ledgerAction -> action, expiresInSec -> timeoutSec) with identical values must NOT false-positive
-  const aliased = structuredClone(docAgent);
-  aliased.nodes[0].action = aliased.nodes[0].ledgerAction;
-  delete aliased.nodes[0].ledgerAction;
-  aliased.nodes[0].timeoutSec = aliased.nodes[0].expiresInSec;
-  delete aliased.nodes[0].expiresInSec;
-  const aliasDiff = diffFlowDefinitions(docAgent, aliased);
-  assert.equal(aliasDiff.summary.hasRiskFlags, false, JSON.stringify(aliasDiff.riskFlags));
+  // 3. V31-P2-01: Relocating top-level governance fields into input.* or unsupported aliases MUST trigger approval_gate_modified
+  //    because crates/flows-worker/src/workflow/approval.rs reads them strictly at top-level (defaulting expiresInSec to 86400 and risk to "standard").
+  const baseApproval = structuredClone(docAgent);
+  baseApproval.nodes[0].risk = 'high';
+  baseApproval.nodes[0].currency = 'USD';
+  baseApproval.nodes[0].subject = 'Capture order #1042';
+  baseApproval.nodes[0].amountCents = 92000;
+
+  const relocationMutations = [
+    ['expiresInSec moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), expiresInSec: 3600 }; delete f.nodes[0].expiresInSec; }],
+    ['expiresInSec renamed to unsupported timeoutSec', f => { f.nodes[0].timeoutSec = 3600; delete f.nodes[0].expiresInSec; }],
+    ['ledgerAction renamed to unsupported action', f => { f.nodes[0].action = f.nodes[0].ledgerAction; delete f.nodes[0].ledgerAction; }],
+    ['ledgerAction moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), ledgerAction: f.nodes[0].ledgerAction }; delete f.nodes[0].ledgerAction; }],
+    ['risk moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), risk: 'high' }; delete f.nodes[0].risk; }],
+    ['currency moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), currency: 'USD' }; delete f.nodes[0].currency; }],
+    ['subject moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), subject: 'Capture order #1042' }; delete f.nodes[0].subject; }],
+    ['amountCents moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), amountCents: 92000 }; delete f.nodes[0].amountCents; }],
+    ['target moved into input', f => { f.nodes[0].input = { ...(f.nodes[0].input ?? {}), target: f.nodes[0].target }; delete f.nodes[0].target; }],
+  ];
+  for (const [label, mutate] of relocationMutations) {
+    const mutated = structuredClone(baseApproval);
+    mutate(mutated);
+    const diff = diffFlowDefinitions(baseApproval, mutated);
+    assert.equal(diff.summary.hasRiskFlags, true, `[${label}] expected hasRiskFlags=true`);
+    assert.ok(
+      diff.riskFlags.some(f => f.kind === 'approval_gate_modified' && f.target === 'approve_capture'),
+      `[${label}] expected approval_gate_modified, got ${JSON.stringify(diff.riskFlags)}`,
+    );
+  }
+
+  // 4. Genuine approval.rs runtime-equivalent forms MUST remain exit-0 / zero risk flags:
+  //    - omitted expiresInSec === 86400, omitted risk === "standard", omitted input === {}
+  //    - top-level governedTool/governedArgs === input.governedTool/input.governedArgs
+  const defaultBase = structuredClone(docAgent);
+  delete defaultBase.nodes[0].expiresInSec;
+  delete defaultBase.nodes[0].risk;
+  delete defaultBase.nodes[0].input;
+  const explicitDefaults = structuredClone(defaultBase);
+  explicitDefaults.nodes[0].expiresInSec = 86400;
+  explicitDefaults.nodes[0].risk = 'standard';
+  explicitDefaults.nodes[0].input = {};
+  const defaultDiff = diffFlowDefinitions(defaultBase, explicitDefaults);
+  assert.equal(defaultDiff.summary.hasRiskFlags, false, JSON.stringify(defaultDiff.riskFlags));
+
+  const promotedInInput = structuredClone(docAgent);
+  promotedInInput.nodes[0].input = {
+    ...(promotedInInput.nodes[0].input ?? {}),
+    governedTool: promotedInInput.nodes[0].governedTool,
+    governedArgs: structuredClone(promotedInInput.nodes[0].governedArgs),
+  };
+  delete promotedInInput.nodes[0].governedTool;
+  delete promotedInInput.nodes[0].governedArgs;
+  const promotedDiff = diffFlowDefinitions(docAgent, promotedInInput);
+  assert.equal(promotedDiff.summary.hasRiskFlags, false, JSON.stringify(promotedDiff.riskFlags));
+});
+
+test('V31-P1-02 & V31-P2-03: schema-position dependency extractor preserves op/path siblings and exports standalone LLM limit', () => {
+  assert.equal(STANDALONE_LLM_INSTRUCTIONS_MAX_CODE_POINTS, 100_000);
+
+  // Value position object with op/path MUST NOT drop sibling $expr references
+  const valueDeps = collectValueStepRefs({
+    op: 'copy',
+    path: 'order',
+    financial_status: { $expr: 'steps.lookup_order.output.financial_status' },
+  });
+  assert.deepEqual(
+    valueDeps.stepRefs.map(r => r.stepId),
+    ['lookup_order'],
+  );
+
+  // Filter position object extracts path AND nested children/value refs
+  const filterDeps = collectFilterStepRefs({
+    op: 'and',
+    children: [
+      { op: 'eq', path: 'steps.shape_patch.output.financial_status', value: 'paid' },
+      { op: 'eq', path: 'trigger.kind', value: { $expr: 'steps.other_step.output.kind' } },
+    ],
+  });
+  assert.deepEqual(
+    filterDeps.stepRefs.map(r => r.stepId),
+    ['shape_patch', 'other_step'],
+  );
 });

@@ -10,6 +10,7 @@ Powered by `@archwayai/flows-config` (`diffFlowDocuments`), the guard inspects b
 - `external_write_activated` — a write node promoted from `draft`, `dry_run`, or `shadow` to `live` or `manual`, an unreachable write wired onto an executable path, or a `draft`/disabled flow published/activated in a config envelope
 - `external_write_modified` — material payload, target tool, HTTP method/URL, or agent `allowedTools` expansion on a live write
 - `removed_approval_gate` — removed `approval` node, `runMode: "manual"`, `requireApproval`, `warrantRef`, or `warrants` binding
+- `approval_gate_modified` — modified approval binding on a live `approval` node (top-level `ledgerAction`, `target`, `expiresInSec`, `risk`, `subject`, `amountCents`, `currency`, `approvers` / `requiredApprovals`, governed tool / `governedArgs`, or approval `input` payload changes, including relocating top-level fields into `input`)
 - `tool_schema_pin_changed` — changed, added, or removed `schemaHash` / `governedSchemaHash` pins
 - `error_handling_weakened` — weakened `onError` strategy (`fail` -> `route`/`continue`) or removed/disabled retries
 - `trigger_changed` — semantic trigger changes across top-level flows, embedded subflows, and `archway.flows.config.v1` schedules

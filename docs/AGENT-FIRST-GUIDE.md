@@ -326,6 +326,7 @@ Run `archway-flows diff --fail-on-risk` locally or add [`.github/actions/flow-di
 - **`new_external_write` / `external_write_activated`:** A new write node or an existing write promoted from `draft`, `dry_run`, or `shadow` to `live` or `manual` (tracked across executable continuation ports, loops, and embedded subflows).
 - **`external_write_modified`:** Changed target tool, HTTP method/URL, write payload, or expanded `allowedTools` on a live agent/write step.
 - **`removed_approval_gate`:** Removed `approval` node, removed `runMode: "manual"`, or stripped `warrantRef` / `warrants` binding.
+- **`approval_gate_modified`:** Modified approval binding on a live `approval` node — top-level governed action (`ledgerAction`), `target`, `expiresInSec`, `risk`, `subject`, `amountCents`, `currency`, `approvers` / `requiredApprovals`, governed tool or `governedArgs`, or approval `input` payload changes (including relocating top-level fields into `input`).
 - **`tool_schema_pin_changed`:** Added, removed, or modified `schemaHash`, `governedSchemaHash`, or `warrants[tool].schemaHash` pins.
 - **`error_handling_weakened` / `trigger_changed` / `code_node_modified` / `subflow_changed` / `connector_changed`.**
 

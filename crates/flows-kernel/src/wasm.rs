@@ -52,6 +52,12 @@ pub fn dispatch_validate_flow_with_schemas(input: &Value) -> Value {
                     "allowLegacyApprovals is reserved for workflow replay and unavailable here.",
                 );
             }
+            if options.allow_legacy_whitespace {
+                return error(
+                    "INVALID_INPUT",
+                    "allowLegacyWhitespace is reserved for workflow replay and unavailable here.",
+                );
+            }
             options
         }
     };

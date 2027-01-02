@@ -622,8 +622,17 @@ const LLM_NODE_FORBIDDEN_KEYS: [&str; 6] = [
     "warrants",
 ];
 
-fn llm_instruction_valid(value: &Value, allow_legacy: bool) -> bool {
-    super::agent_loop_text(value, super::AGENT_LOOP_MAX_INSTRUCTION_CHARS, allow_legacy)
+fn llm_instruction_valid(
+    value: &Value,
+    allow_legacy_approvals: bool,
+    allow_legacy_whitespace: bool,
+) -> bool {
+    super::agent_loop_text(
+        value,
+        super::AGENT_LOOP_MAX_INSTRUCTION_CHARS,
+        allow_legacy_approvals,
+        allow_legacy_whitespace,
+    )
 }
 
 fn standalone_system_valid(val: &Value) -> bool {
@@ -646,6 +655,7 @@ fn check_standalone_llm_node(
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
     allow_legacy_approvals: bool,
+    allow_legacy_whitespace: bool,
     report: &mut ValidationReport,
 ) {
     let Some(obj) = node.as_object() else {
@@ -663,7 +673,7 @@ fn check_standalone_llm_node(
     }
     if !obj
         .get("instructions")
-        .is_some_and(|v| llm_instruction_valid(v, allow_legacy_approvals))
+        .is_some_and(|v| llm_instruction_valid(v, allow_legacy_approvals, allow_legacy_whitespace))
     {
         report.error(
             "INVALID_LLM_CONFIG",
@@ -950,6 +960,7 @@ pub fn check_llm(
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
     allow_legacy_approvals: bool,
+    allow_legacy_whitespace: bool,
     report: &mut ValidationReport,
 ) {
     let node_type = node.get("type").and_then(Value::as_str);
@@ -961,6 +972,7 @@ pub fn check_llm(
             connect_profile_slug,
             allow_legacy_patterns,
             allow_legacy_approvals,
+            allow_legacy_whitespace,
             report,
         );
         return;
@@ -1050,6 +1062,7 @@ pub fn check_node(
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
     allow_legacy_approvals: bool,
+    allow_legacy_whitespace: bool,
     report: &mut ValidationReport,
 ) {
     check_run_mode(node, base, id, report);
@@ -1063,6 +1076,7 @@ pub fn check_node(
         connect_profile_slug,
         allow_legacy_patterns,
         allow_legacy_approvals,
+        allow_legacy_whitespace,
         report,
     );
 }

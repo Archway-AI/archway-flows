@@ -894,7 +894,7 @@
           {
             "id": "run_loop",
             "type": "agent_loop",
-            "instructions": "\ufeff",
+            "instructions": "﻿",
             "allowedTools": [
               "shopify_get_order"
             ],
@@ -950,7 +950,7 @@
           {
             "id": "run_loop",
             "type": "agent_loop",
-            "instructions": "\u0085",
+            "instructions": "",
             "allowedTools": [
               "shopify_get_order"
             ],
@@ -1399,7 +1399,7 @@
             "id": "run_loop",
             "type": "agent_loop",
             "instructions": {
-              "$expr": "'\ufeff'"
+              "$expr": "'﻿'"
             },
             "allowedTools": [
               "shopify_get_order"
@@ -1664,7 +1664,7 @@
       "expectValid": true,
       "simulation": {
         "triggerPayload": {
-          "prompt": "\ufeff"
+          "prompt": "﻿"
         },
         "expectOk": false,
         "expectedError": "INVALID_AGENT_LOOP"
@@ -1780,7 +1780,7 @@
       "expectValid": true,
       "simulation": {
         "triggerPayload": {
-          "prompt": "\u0085"
+          "prompt": ""
         },
         "expectOk": true
       }
@@ -2909,7 +2909,7 @@
               ],
               "additionalProperties": false
             },
-            "model": "\ufeff"
+            "model": "﻿"
           }
         ],
         "edges": [
@@ -3131,7 +3131,7 @@
               ],
               "additionalProperties": false
             },
-            "model": "\u0085"
+            "model": ""
           }
         ],
         "edges": [
@@ -5872,7 +5872,7 @@
             "type": "llm",
             "provider": "openai",
             "model": "gpt-4o-mini",
-            "instructions": "\ufeff"
+            "instructions": "﻿"
           }
         ],
         "edges": [
@@ -5912,7 +5912,7 @@
             "type": "llm",
             "provider": "openai",
             "model": "gpt-4o-mini",
-            "instructions": "\u0085"
+            "instructions": ""
           }
         ],
         "edges": [
@@ -5925,6 +5925,1263 @@
       },
       "expectValid": true,
       "cliValidate": true
+    },
+    {
+      "id": "pinned_connector_arg_mismatch_sim_rejected",
+      "description": "Pinned governed connect_tool with mutated args.amount still runs warrant binding check and fails with WARRANT_BINDING_MISMATCH.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-connector-arg-mismatch",
+        "title": "Pinned connector warrant argument binding mismatch",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "risk": "high",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600
+          },
+          {
+            "id": "capture_payment",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('shopify-capture:', steps.approve_capture.output.warrant.actionId)"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": "10.00",
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "capture_payment"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#5099",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "capture_payment": {
+            "order_id": "gid://shopify/Order/5678905099",
+            "amount": "920.00",
+            "captured": true
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_BINDING_MISMATCH"
+      }
+    },
+    {
+      "id": "pinned_connector_to_pinned_agent_dup_warrant_sim_rejected",
+      "description": "Pinned governed connect_tool consumes approval warrant so downstream pinned agent fails with WARRANT_ALREADY_CONSUMED.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-connector-to-agent-dup-warrant",
+        "title": "Mixed pinned connector to pinned agent duplicate warrant consumption",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "risk": "high",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600
+          },
+          {
+            "id": "capture_payment",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('shopify-capture:', steps.approve_capture.output.warrant.actionId)"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            }
+          },
+          {
+            "id": "second_agent",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture approved payment.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('agent-capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "capture_payment"
+          },
+          {
+            "from": "capture_payment",
+            "port": "out",
+            "to": "second_agent"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#5099",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "capture_payment": {
+            "captured": true,
+            "amount": "920.00"
+          },
+          "second_agent": {
+            "captured": true,
+            "summary": "Pinned duplicate agent output"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_ALREADY_CONSUMED"
+      }
+    },
+    {
+      "id": "pinned_connector_to_pinned_agent_loop_dup_warrant_sim_rejected",
+      "description": "Pinned governed connect_tool consumes approval warrant so downstream pinned agent_loop fails with WARRANT_ALREADY_CONSUMED.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-connector-to-loop-dup-warrant",
+        "title": "Mixed pinned connector to pinned agent_loop duplicate warrant consumption",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "risk": "high",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600
+          },
+          {
+            "id": "capture_payment",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('shopify-capture:', steps.approve_capture.output.warrant.actionId)"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            }
+          },
+          {
+            "id": "second_loop",
+            "type": "agent_loop",
+            "instructions": "Inspect the Shopify order and capture approved payment.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "mutationPolicy": "warrant_required",
+            "warrants": {
+              "shopify_capture_payment": {
+                "warrantRef": {
+                  "$expr": "steps.approve_capture.output.warrant"
+                },
+                "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+              }
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('loop-capture:', trigger.payload.id)"
+            },
+            "maxTurns": 4,
+            "maxTokens": 2048,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "captured"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "capture_payment"
+          },
+          {
+            "from": "capture_payment",
+            "port": "out",
+            "to": "second_loop"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#5099",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "capture_payment": {
+            "captured": true,
+            "amount": "920.00"
+          },
+          "second_loop": {
+            "status": "completed",
+            "output": {
+              "captured": true
+            }
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_ALREADY_CONSUMED"
+      }
+    },
+    {
+      "id": "pinned_cli_to_pinned_agent_dup_warrant_sim_rejected",
+      "description": "Pinned warrant-bearing cli node consumes approval warrant so downstream pinned agent fails with WARRANT_ALREADY_CONSUMED.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "pinned-cli-to-agent-dup-warrant",
+        "title": "Pinned warrant-bearing CLI to pinned agent duplicate warrant consumption",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "on_order_created",
+          "type": "webhook",
+          "provider": "shopify",
+          "eventTypes": [
+            "orders/create"
+          ]
+        },
+        "nodes": [
+          {
+            "id": "approve_capture",
+            "type": "approval",
+            "ledgerAction": "shopify.order.capture_payment",
+            "risk": "high",
+            "target": {
+              "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+            },
+            "governedTool": "shopify_capture_payment",
+            "governedSchemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "governedArgs": {
+              "order_id": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              },
+              "amount": {
+                "$expr": "trigger.payload.total_price"
+              },
+              "currency": {
+                "$expr": "trigger.payload.currency"
+              }
+            },
+            "expiresInSec": 3600
+          },
+          {
+            "id": "run_cli",
+            "type": "cli",
+            "runnerQueue": "flows-runner-org-1",
+            "risk": "high",
+            "binaryId": "capture-cli",
+            "args": [
+              "--order",
+              "5099"
+            ],
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('cli-capture:', trigger.payload.id)"
+            },
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            }
+          },
+          {
+            "id": "second_agent",
+            "type": "agent",
+            "instructions": "Inspect the Shopify order and capture approved payment.",
+            "input": {
+              "orderId": {
+                "$expr": "str(coalesce(trigger.payload.admin_graphql_api_id, trigger.payload.id))"
+              }
+            },
+            "allowedTools": [
+              "shopify_get_order",
+              "shopify_capture_payment"
+            ],
+            "schemaHashes": {
+              "shopify_get_order": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+              "shopify_capture_payment": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca"
+            },
+            "allowGovernedWrites": true,
+            "warrantRef": {
+              "$expr": "steps.approve_capture.output.warrant"
+            },
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('agent-capture:', trigger.payload.id)"
+            },
+            "maxSteps": 4,
+            "timeoutMs": 30000,
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "captured": {
+                  "type": "boolean"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "captured",
+                "summary"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "on_order_created",
+            "port": "out",
+            "to": "approve_capture"
+          },
+          {
+            "from": "approve_capture",
+            "port": "approved",
+            "to": "run_cli"
+          },
+          {
+            "from": "run_cli",
+            "port": "out",
+            "to": "second_agent"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "payload": {
+            "id": 5678905099,
+            "admin_graphql_api_id": "gid://shopify/Order/5678905099",
+            "name": "#5099",
+            "total_price": "920.00",
+            "currency": "USD"
+          }
+        },
+        "pinData": {
+          "run_cli": {
+            "exitCode": 0,
+            "stdout": "ok"
+          },
+          "second_agent": {
+            "captured": true,
+            "summary": "Pinned duplicate agent output"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "WARRANT_ALREADY_CONSUMED"
+      }
+    },
+    {
+      "id": "transform_op_path_unpinned_branch_inconclusive",
+      "description": "Transform output with op/path sibling $expr preserves synthetic lookup_order dependency so downstream branch is inconclusive.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "transform-op-path-unpinned-branch",
+        "title": "Transform op/path sibling $expr dependency preservation",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "lookup_order",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "shape_patch",
+            "type": "transform",
+            "output": {
+              "op": "copy",
+              "path": "order",
+              "financial_status": {
+                "$expr": "steps.lookup_order.output.financial_status"
+              }
+            }
+          },
+          {
+            "id": "check_paid",
+            "type": "branch",
+            "condition": {
+              "op": "eq",
+              "path": "steps.shape_patch.output.financial_status",
+              "value": "paid"
+            }
+          },
+          {
+            "id": "paid_path",
+            "type": "transform",
+            "output": {
+              "routed": "paid"
+            }
+          },
+          {
+            "id": "unpaid_path",
+            "type": "transform",
+            "output": {
+              "routed": "unpaid"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "lookup_order"
+          },
+          {
+            "from": "lookup_order",
+            "port": "out",
+            "to": "shape_patch"
+          },
+          {
+            "from": "shape_patch",
+            "port": "out",
+            "to": "check_paid"
+          },
+          {
+            "from": "check_paid",
+            "port": "true",
+            "to": "paid_path"
+          },
+          {
+            "from": "check_paid",
+            "port": "false",
+            "to": "unpaid_path"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_5099"
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "check_paid"
+        ],
+        "expectedSyntheticDeps": [
+          "lookup_order"
+        ]
+      }
+    },
+    {
+      "id": "transform_op_path_pinned_paid_branch_verified",
+      "description": "Pinning paid lookup_order resolves transform op/path sibling $expr and verifies paid_path cleanly.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "transform-op-path-pinned-paid",
+        "title": "Transform op/path sibling $expr dependency preservation",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "lookup_order",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "shape_patch",
+            "type": "transform",
+            "output": {
+              "op": "copy",
+              "path": "order",
+              "financial_status": {
+                "$expr": "steps.lookup_order.output.financial_status"
+              }
+            }
+          },
+          {
+            "id": "check_paid",
+            "type": "branch",
+            "condition": {
+              "op": "eq",
+              "path": "steps.shape_patch.output.financial_status",
+              "value": "paid"
+            }
+          },
+          {
+            "id": "paid_path",
+            "type": "transform",
+            "output": {
+              "routed": "paid"
+            }
+          },
+          {
+            "id": "unpaid_path",
+            "type": "transform",
+            "output": {
+              "routed": "unpaid"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "lookup_order"
+          },
+          {
+            "from": "lookup_order",
+            "port": "out",
+            "to": "shape_patch"
+          },
+          {
+            "from": "shape_patch",
+            "port": "out",
+            "to": "check_paid"
+          },
+          {
+            "from": "check_paid",
+            "port": "true",
+            "to": "paid_path"
+          },
+          {
+            "from": "check_paid",
+            "port": "false",
+            "to": "unpaid_path"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_5099"
+        },
+        "pinData": {
+          "lookup_order": {
+            "financial_status": "paid"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": false,
+        "expectedReachedSteps": [
+          "paid_path"
+        ]
+      }
+    },
+    {
+      "id": "transform_op_path_unpinned_idempotency_fallback_inconclusive",
+      "description": "Transform output with op/path sibling $expr feeding idempotencyKey with coalesce fallback marks downstream write inconclusive requiring lookup_order.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "transform-op-path-idemp-fallback",
+        "title": "Transform op/path feeding idempotencyKey fallback",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "lookup_order",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "shape_patch",
+            "type": "transform",
+            "output": {
+              "op": "copy",
+              "path": "order",
+              "financial_status": {
+                "$expr": "steps.lookup_order.output.financial_status"
+              }
+            }
+          },
+          {
+            "id": "capture_step",
+            "type": "connect_tool",
+            "tool": "shopify_capture_payment",
+            "schemaHash": "sha256:d49ef615d54851dbf3ec36e084120ccda67ad6299876dbd1cd27c3ead776d3ca",
+            "sideEffects": "non_idempotent",
+            "idempotencyKey": {
+              "$expr": "concat('cap:', coalesce(steps.shape_patch.output.financial_status, 'fallback'))"
+            },
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              },
+              "amount": "10.00",
+              "currency": "USD"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "lookup_order"
+          },
+          {
+            "from": "lookup_order",
+            "port": "out",
+            "to": "shape_patch"
+          },
+          {
+            "from": "shape_patch",
+            "port": "out",
+            "to": "capture_step"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_5099"
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "capture_step"
+        ],
+        "expectedSyntheticDeps": [
+          "lookup_order"
+        ]
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_null_sim_rejected",
+      "description": "Pinned standalone llm rejects null dynamic instructions before pin short-circuit.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-null",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "trigger.prompt"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "prompt": null
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_number_sim_rejected",
+      "description": "Pinned standalone llm rejects numeric dynamic instructions (42) before pin short-circuit.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-num",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "trigger.prompt"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "prompt": 42
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_blank_sim_rejected",
+      "description": "Pinned standalone llm rejects blank dynamic instructions before pin short-circuit.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-blank",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "trigger.prompt"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "prompt": "   \t\n "
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_bom_sim_rejected",
+      "description": "Pinned standalone llm rejects U+FEFF dynamic instructions before pin short-circuit.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-bom",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "trigger.prompt"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "prompt": "﻿"
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_100001_sim_rejected",
+      "description": "Pinned standalone llm rejects 100,001-char dynamic instructions matching llm.rs MAX_INSTRUCTION_CHARS.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-100001",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "concat(concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), trigger.tail)"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "chunk": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tail": "x"
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_unpinned_dynamic_100001_sim_rejected",
+      "description": "Unpinned standalone llm rejects 100,001-char dynamic instructions matching llm.rs MAX_INSTRUCTION_CHARS.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-unpinned-dyn-100001",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "concat(concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), trigger.tail)"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "chunk": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tail": "x"
+        },
+        "expectOk": false,
+        "expectedError": "INVALID_LLM_CONFIG"
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_dynamic_100000_sim_accepted",
+      "description": "Pinned standalone llm accepts exact 100,000-char dynamic instructions cleanly.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-dyn-100000",
+        "title": "Standalone native llm dynamic instruction preflight",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "concat(concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), concat(trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk, trigger.chunk), trigger.tail)"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "chunk": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tail": ""
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned ok"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": false,
+        "expectedReachedSteps": [
+          "summarize"
+        ]
+      }
+    },
+    {
+      "id": "standalone_llm_pinned_synthetic_instructions_inconclusive",
+      "description": "Pinned standalone llm whose dynamic instructions depend on unpinned synthetic upstream step is marked inconclusive.",
+      "flow": {
+        "schema": "archway.flows.definition.v1",
+        "slug": "llm-pinned-synthetic-instr",
+        "title": "Pinned standalone llm with unpinned synthetic instructions dependency",
+        "tenant": {
+          "connectProfileSlug": "store-primary"
+        },
+        "trigger": {
+          "id": "start",
+          "type": "manual"
+        },
+        "nodes": [
+          {
+            "id": "lookup_order",
+            "type": "connect_tool",
+            "tool": "shopify_get_order",
+            "schemaHash": "sha256:60b186462a419b272936f5f8bd73ba31c6d04f92778aeb4cd3fc77be39db7dc0",
+            "sideEffects": "none",
+            "args": {
+              "order_id": {
+                "$expr": "trigger.order_id"
+              }
+            }
+          },
+          {
+            "id": "summarize",
+            "type": "llm",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "instructions": {
+              "$expr": "steps.lookup_order.output.summary"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "from": "start",
+            "port": "out",
+            "to": "lookup_order"
+          },
+          {
+            "from": "lookup_order",
+            "port": "out",
+            "to": "summarize"
+          }
+        ]
+      },
+      "expectValid": true,
+      "simulation": {
+        "triggerPayload": {
+          "order_id": "ord_5099"
+        },
+        "pinData": {
+          "summarize": {
+            "text": "Pinned summary"
+          }
+        },
+        "expectOk": true,
+        "expectInconclusive": true,
+        "expectedInconclusiveSteps": [
+          "summarize"
+        ],
+        "expectedSyntheticDeps": [
+          "lookup_order"
+        ]
+      }
     }
   ],
   "agentWorkerVectors": [
@@ -5969,7 +7226,7 @@
       "request": {
         "orgId": "org_1",
         "connectProfileSlug": "store-primary",
-        "instructions": "\u0085",
+        "instructions": "",
         "input": {
           "orderId": "ord_1001"
         },
@@ -6003,7 +7260,7 @@
       "request": {
         "orgId": "org_1",
         "connectProfileSlug": "store-primary",
-        "instructions": "\ufeff",
+        "instructions": "﻿",
         "input": {
           "orderId": "ord_1001"
         },
@@ -6679,7 +7936,7 @@
         "mode": "agent_loop",
         "orgId": "org_1",
         "connectProfileSlug": "store-primary",
-        "instructions": "\u0085",
+        "instructions": "",
         "input": {
           "orderId": "ord_1001"
         },
@@ -6715,7 +7972,7 @@
         "mode": "agent_loop",
         "orgId": "org_1",
         "connectProfileSlug": "store-primary",
-        "instructions": "\ufeff",
+        "instructions": "﻿",
         "input": {
           "orderId": "ord_1001"
         },
@@ -7426,7 +8683,7 @@
         "model": "gpt-4o-mini",
         "workflowId": "wf_1",
         "nodeId": "run_loop",
-        "stopCondition": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+        "stopCondition": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
       },
       "expectOk": true
     },
@@ -7501,7 +8758,7 @@
         "model": "gpt-4o-mini",
         "workflowId": "wf_1",
         "nodeId": "run_loop",
-        "stopCondition": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+        "stopCondition": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
       },
       "expectOk": false,
       "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
@@ -7577,7 +8834,7 @@
         "model": "gpt-4o-mini",
         "workflowId": "wf_1",
         "nodeId": "run_loop",
-        "stopCondition": "\ufeff"
+        "stopCondition": "﻿"
       },
       "expectOk": false,
       "expectedCode": "AGENT_LOOP_INVALID_REQUEST"
@@ -7615,7 +8872,146 @@
         "model": "gpt-4o-mini",
         "workflowId": "wf_1",
         "nodeId": "run_loop",
-        "stopCondition": "\u0085"
+        "stopCondition": ""
+      },
+      "expectOk": true
+    },
+    {
+      "id": "worker_loop_output_schema_omitted_accepted",
+      "description": "agent_loop with omitted outputSchema succeeds with 1 provider call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop"
+      },
+      "expectOk": true
+    },
+    {
+      "id": "worker_loop_output_schema_empty_object_rejected",
+      "description": "agent_loop rejects empty outputSchema: {} before tool discovery or provider call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "outputSchema": {}
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_OUTPUT_SCHEMA_INVALID"
+    },
+    {
+      "id": "worker_loop_output_schema_unconstrained_object_rejected",
+      "description": "agent_loop rejects unconstrained outputSchema: { type: \"object\" } before tool discovery or provider call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "outputSchema": {
+          "type": "object"
+        }
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_OUTPUT_SCHEMA_INVALID"
+    },
+    {
+      "id": "worker_loop_output_schema_string_rejected",
+      "description": "agent_loop rejects non-object outputSchema: { type: \"string\" } before tool discovery or provider call.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "outputSchema": {
+          "type": "string"
+        }
+      },
+      "expectOk": false,
+      "expectedCode": "AGENT_OUTPUT_SCHEMA_INVALID"
+    },
+    {
+      "id": "worker_loop_output_schema_constrained_object_accepted",
+      "description": "agent_loop accepts constrained object outputSchema with properties and additionalProperties: false.",
+      "kind": "agent_loop",
+      "request": {
+        "mode": "agent_loop",
+        "orgId": "org_1",
+        "connectProfileSlug": "store-primary",
+        "instructions": "Inspect the order safely.",
+        "input": {
+          "orderId": "ord_1001"
+        },
+        "allowedTools": [
+          "shopify_get_order"
+        ],
+        "maxTurns": 4,
+        "maxTokens": 2048,
+        "timeoutMs": 5000,
+        "model": "gpt-4o-mini",
+        "workflowId": "wf_1",
+        "nodeId": "run_loop",
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
       },
       "expectOk": true
     }

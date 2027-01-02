@@ -16,5 +16,6 @@ export * from './config-as-code.js';
 export * from './ingress-config.js';
 export * from './agent-limits.js';
 export * from './wave4-contracts.js';
+export * from './step-dependencies.js';
 
 export * from "./simulator.js";

@@ -32,6 +32,12 @@ export const AGENT_EXECUTION_LIMITS = {
 
 export const AGENT_LOOP_STOP_PHRASE_MAX_CODE_POINTS = 256 as const;
 
+/**
+ * Runtime instruction length limit (Unicode code points after ECMAScript trimming)
+ * enforced by `crates/flows-worker/src/workflow/llm.rs` (`MAX_INSTRUCTION_CHARS`).
+ */
+export const STANDALONE_LLM_INSTRUCTIONS_MAX_CODE_POINTS = 100_000 as const;
+
 export const AGENT_LOOP_EXECUTION_LIMITS = {
   maxInstructionCodePoints: 16_000,
   maxInstructionChars: 16_000,

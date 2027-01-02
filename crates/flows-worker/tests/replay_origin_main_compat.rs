@@ -44,6 +44,7 @@ const NEW_PATCH_IDS: &[&str] = &[
     "flows-http-shadow-blob-provenance-v1",
     "flows-http-shadow-blob-activity-contract-v2",
     "flows-approval-binding-contract-v2",
+    "flows-def-ecma-whitespace-v1",
 ];
 
 static DRAIN_MODE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -278,6 +279,16 @@ async fn mutated_workflow_fails_replay_on_origin_main_history_negative_control()
     );
 }
 
+fn set_patch_id(event: &mut HistoryEvent, id: &str) {
+    if let Some(Attributes::MarkerRecordedEventAttributes(marker)) = &mut event.attributes
+        && let Some(payloads) = marker.details.get_mut("patch-data")
+        && let Some(first) = payloads.payloads.first_mut()
+    {
+        first.data =
+            serde_json::to_vec(&json!({"id": id, "deprecated": false})).expect("encode patch");
+    }
+}
+
 async fn rewrite_split_out_template_history(
     definition: Value,
     trigger_event: Value,
@@ -370,15 +381,6 @@ async fn rewrite_split_out_template_history_with_local_activities(
     // Reorder the last two template patches to match transform/for_each execution order:
     // `Step::record` checks `flows-step-timing-v1` BEFORE `flows-runtime-batch-v1`
     // (whereas `split_out` checked `flows-runtime-batch-v1` first for inline data shaping).
-    let set_patch_id = |event: &mut HistoryEvent, id: &str| {
-        if let Some(Attributes::MarkerRecordedEventAttributes(marker)) = &mut event.attributes
-            && let Some(payloads) = marker.details.get_mut("patch-data")
-            && let Some(first) = payloads.payloads.first_mut()
-        {
-            first.data =
-                serde_json::to_vec(&json!({"id": id, "deprecated": false})).expect("encode patch");
-        }
-    };
     let patch_positions: Vec<usize> = events
         .iter()
         .enumerate()
@@ -799,4 +801,307 @@ async fn replays_pre_patch_bom_agent_loop_and_ascii_step_history_without_ecma_wh
         .expect(
             "pre-patch BOM literal agent_loop history must replay cleanly without nondeterminism",
         );
+}
+
+async fn build_reached_agent_loop_history(
+    definition: Value,
+    trigger_event: Value,
+    extra_patches_before_activity: &[&str],
+    agent_output: Value,
+) -> Vec<HistoryEvent> {
+    let base =
+        WorkflowHistory::from_json(CODE_TIMEOUT_HISTORY).expect("decode code_timeout_v2 template");
+    let template_events = base.into_events().await.expect("decode template events");
+
+    let mut started_event = template_events[0].clone();
+    if let Some(Attributes::WorkflowExecutionStartedEventAttributes(started)) =
+        &mut started_event.attributes
+    {
+        let input_payload = &mut started.input.as_mut().unwrap().payloads[0].data;
+        let mut input: Value = serde_json::from_slice(input_payload).expect("decode FlowRunInput");
+        if let Some(slug) = definition.get("slug").and_then(Value::as_str) {
+            input["flow_slug"] = json!(slug);
+        }
+        input["definition"] = definition;
+        input["trigger_event"] = trigger_event;
+        *input_payload = serde_json::to_vec(&input).expect("encode FlowRunInput");
+    } else {
+        panic!("expected WorkflowExecutionStarted at index 0");
+    }
+
+    let patch_marker_template = template_events[4].clone();
+    let patch_upsert_template = template_events[5].clone();
+
+    let mut events = vec![
+        started_event,
+        template_events[1].clone(),
+        template_events[2].clone(),
+        template_events[3].clone(),
+    ];
+    events.extend_from_slice(&template_events[4..=11]);
+    for patch_id in extra_patches_before_activity {
+        let mut marker = patch_marker_template.clone();
+        set_patch_id(&mut marker, patch_id);
+        events.push(marker);
+        events.push(patch_upsert_template.clone());
+    }
+
+    let scheduled_id = (events.len() + 1) as i64;
+    let started_id = scheduled_id + 1;
+    let mut act_sched = template_events[19].clone();
+    if let Some(Attributes::ActivityTaskScheduledEventAttributes(sched)) = &mut act_sched.attributes
+    {
+        sched.activity_id = "1".into();
+        if let Some(act_type) = &mut sched.activity_type {
+            act_type.name = "agent.run".into();
+        }
+        sched.workflow_task_completed_event_id = 4;
+    } else {
+        panic!("expected ActivityTaskScheduled at template index 19");
+    }
+    let mut act_started = template_events[20].clone();
+    if let Some(Attributes::ActivityTaskStartedEventAttributes(started)) =
+        &mut act_started.attributes
+    {
+        started.scheduled_event_id = scheduled_id;
+    }
+    let mut act_completed = template_events[21].clone();
+    if let Some(Attributes::ActivityTaskCompletedEventAttributes(completed)) =
+        &mut act_completed.attributes
+    {
+        completed.scheduled_event_id = scheduled_id;
+        completed.started_event_id = started_id;
+        if let Some(payloads) = &mut completed.result
+            && let Some(first) = payloads.payloads.first_mut()
+        {
+            first.data = serde_json::to_vec(&json!({
+                "ok": true,
+                "output": agent_output,
+            }))
+            .expect("encode AgentRunResult");
+        }
+    }
+    events.push(act_sched);
+    events.push(act_started);
+    events.push(act_completed);
+
+    let wt2_sched_id = (events.len() + 1) as i64;
+    let wt2_started_id = wt2_sched_id + 1;
+    let wt2_completed_id = wt2_started_id + 1;
+    let wt2_sched = template_events[22].clone();
+    let mut wt2_started = template_events[23].clone();
+    if let Some(Attributes::WorkflowTaskStartedEventAttributes(started)) =
+        &mut wt2_started.attributes
+    {
+        started.scheduled_event_id = wt2_sched_id;
+    }
+    let mut wt2_completed = template_events[24].clone();
+    if let Some(Attributes::WorkflowTaskCompletedEventAttributes(completed)) =
+        &mut wt2_completed.attributes
+    {
+        completed.scheduled_event_id = wt2_sched_id;
+        completed.started_event_id = wt2_started_id;
+    }
+    events.push(wt2_sched);
+    events.push(wt2_started);
+    events.push(wt2_completed);
+
+    for patch_id in ["flows-runtime-batch-v1", "flows-step-timing-v1"] {
+        let mut marker = patch_marker_template.clone();
+        set_patch_id(&mut marker, patch_id);
+        if let Some(Attributes::MarkerRecordedEventAttributes(m)) = &mut marker.attributes {
+            m.workflow_task_completed_event_id = wt2_completed_id;
+        }
+        let mut upsert = patch_upsert_template.clone();
+        if let Some(Attributes::UpsertWorkflowSearchAttributesEventAttributes(u)) =
+            &mut upsert.attributes
+        {
+            u.workflow_task_completed_event_id = wt2_completed_id;
+        }
+        events.push(marker);
+        events.push(upsert);
+    }
+
+    let mut record_step_la = template_events[25].clone();
+    if let Some(Attributes::MarkerRecordedEventAttributes(marker)) = &mut record_step_la.attributes
+    {
+        marker.workflow_task_completed_event_id = wt2_completed_id;
+        if let Some(payloads) = marker.details.get_mut("data")
+            && let Some(first) = payloads.payloads.first_mut()
+        {
+            let mut data: Value = serde_json::from_slice(&first.data).expect("decode LA data");
+            data["seq"] = json!(2);
+            data["activity_id"] = json!("2");
+            data["activity_type"] = json!("control_plane.record_step");
+            first.data = serde_json::to_vec(&data).expect("encode LA data");
+        }
+    }
+    events.push(record_step_la);
+
+    let mut wf_completed = template_events[26].clone();
+    if let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) =
+        &mut wf_completed.attributes
+    {
+        completed.workflow_task_completed_event_id = wt2_completed_id;
+        if let Some(payloads) = &mut completed.result
+            && let Some(first) = payloads.payloads.first_mut()
+        {
+            first.data = serde_json::to_vec(&json!({
+                "status": "succeeded",
+                "output": agent_output,
+            }))
+            .expect("encode workflow completion");
+        }
+    }
+    events.push(wf_completed);
+
+    for (idx, event) in events.iter_mut().enumerate() {
+        event.event_id = (idx + 1) as i64;
+    }
+    events
+}
+
+#[tokio::test]
+async fn replays_reached_bom_and_nel_agent_loop_nodes_with_def_ecma_whitespace_patch_gate() {
+    let _default_mode = DRAIN_MODE_LOCK.read().await;
+    let make_reached_loop_def = |slug: &str, instructions: &str, stop: &str| {
+        json!({
+            "schema": "archway.flows.definition.v1",
+            "slug": slug,
+            "title": "Reached agent_loop whitespace replay test",
+            "tenant": { "connectProfileSlug": "store-primary" },
+            "trigger": { "id": "start", "type": "manual" },
+            "nodes": [
+                {
+                    "id": "run_loop",
+                    "type": "agent_loop",
+                    "instructions": instructions,
+                    "stopCondition": stop,
+                    "allowedTools": ["shopify_get_order"],
+                    "maxTurns": 2,
+                    "maxTokens": 1024,
+                    "timeoutMs": 5000
+                }
+            ],
+            "edges": [
+                { "from": "start", "port": "out", "to": "run_loop" }
+            ]
+        })
+    };
+
+    // 1. Historical unpatched U+FEFF (BOM) on a genuinely REACHED agent_loop node:
+    //    - Strict publish rejects U+FEFF.
+    //    - Historical history lacks flows-def-ecma-whitespace-v1 and flows-agent-ecma-whitespace-v1,
+    //      dispatches remote agent.run, and completes cleanly.
+    //    - Replayer MUST replay it deterministically.
+    //    - Negative control: injecting flows-def-ecma-whitespace-v1 causes patched validation to reject
+    //      U+FEFF before dispatching agent.run, triggering Nondeterminism.
+    let bom_def = make_reached_loop_def("replay-v32-reached-bom", "\u{FEFF}", "\u{FEFF}");
+    assert!(
+        !flows_kernel::validate_flow_value(&bom_def).valid,
+        "strict publish validation must reject U+FEFF in agent_loop"
+    );
+    let bom_legacy_events = build_reached_agent_loop_history(
+        bom_def.clone(),
+        json!({}),
+        &[],
+        json!({ "answer": "legacy-bom-ok" }),
+    )
+    .await;
+    assert!(
+        remote_activity_types(&bom_legacy_events)
+            .iter()
+            .any(|a| a == "agent.run"),
+        "BOM history must execute reached agent_loop remote activity"
+    );
+    build_replayer()
+        .replay_workflow(
+            History {
+                events: bom_legacy_events,
+            }
+            .into(),
+        )
+        .await
+        .expect("historical unpatched reached U+FEFF agent_loop history must replay cleanly");
+
+    let bom_patched_negative = build_reached_agent_loop_history(
+        bom_def,
+        json!({}),
+        &[
+            "flows-def-ecma-whitespace-v1",
+            "flows-agent-ecma-whitespace-v1",
+        ],
+        json!({ "answer": "legacy-bom-ok" }),
+    )
+    .await;
+    let bom_neg_res = build_replayer()
+        .replay_workflow(
+            History {
+                events: bom_patched_negative,
+            }
+            .into(),
+        )
+        .await;
+    assert!(
+        bom_neg_res.is_err(),
+        "negative control: patched worker must reject U+FEFF instead of dispatching agent.run"
+    );
+
+    // 2. Patched U+0085 (NEL) on a genuinely REACHED agent_loop node:
+    //    - Strict publish ACCEPTS U+0085.
+    //    - Patched history records flows-def-ecma-whitespace-v1 + flows-agent-ecma-whitespace-v1,
+    //      dispatches remote agent.run, and completes cleanly.
+    //    - Replayer MUST replay it deterministically.
+    //    - Negative control: stripping flows-def-ecma-whitespace-v1 causes legacy validation to reject
+    //      U+0085 before dispatching agent.run, triggering Nondeterminism.
+    let nel_def = make_reached_loop_def("replay-v32-reached-nel", "\u{0085}", "\u{0085}");
+    assert!(
+        flows_kernel::validate_flow_value(&nel_def).valid,
+        "strict publish validation must accept U+0085 in agent_loop"
+    );
+    let nel_patched_events = build_reached_agent_loop_history(
+        nel_def.clone(),
+        json!({}),
+        &[
+            "flows-def-ecma-whitespace-v1",
+            "flows-agent-ecma-whitespace-v1",
+        ],
+        json!({ "answer": "patched-nel-ok" }),
+    )
+    .await;
+    assert!(
+        remote_activity_types(&nel_patched_events)
+            .iter()
+            .any(|a| a == "agent.run"),
+        "NEL history must execute reached agent_loop remote activity"
+    );
+    build_replayer()
+        .replay_workflow(
+            History {
+                events: nel_patched_events,
+            }
+            .into(),
+        )
+        .await
+        .expect("patched reached U+0085 agent_loop history must replay cleanly");
+
+    let nel_unpatched_negative = build_reached_agent_loop_history(
+        nel_def,
+        json!({}),
+        &[],
+        json!({ "answer": "patched-nel-ok" }),
+    )
+    .await;
+    let nel_neg_res = build_replayer()
+        .replay_workflow(
+            History {
+                events: nel_unpatched_negative,
+            }
+            .into(),
+        )
+        .await;
+    assert!(
+        nel_neg_res.is_err(),
+        "negative control: unpatched legacy replay must reject U+0085 before agent.run"
+    );
 }

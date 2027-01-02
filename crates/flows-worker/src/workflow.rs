@@ -63,6 +63,7 @@ pub(super) const SCHEDULE_IDENTITY_V1_PATCH: &str = "flows-schedule-identity-v1"
 pub(super) const HTTP_LOOP_KEY_DEDUPE_V2_PATCH: &str = "flows-http-loop-key-dedupe-v2";
 pub(super) const WAVE4_CONTRACTS_V1_PATCH: &str = "wave4-contracts-v1";
 pub(super) const WAVE4_RUNTIME_V1_PATCH: &str = "wave4-runtime-v1";
+pub(super) const DEF_ECMA_WHITESPACE_V1_PATCH: &str = "flows-def-ecma-whitespace-v1";
 pub(crate) const HTTP_DEDUPE_TTL_SEC: u64 = 31_536_000;
 const HTTP_DEDUPE_WINDOW_MS: i64 = 360 * 86_400 * 1_000;
 
@@ -155,7 +156,7 @@ impl ValidatedFlowKey {
     fn compute(
         flow_slug: &str,
         flow_version_id: &str,
-        flags: [bool; 5],
+        flags: [bool; 6],
         definition_bytes: &[u8],
         subflows_bytes: &[u8],
     ) -> Self {
@@ -241,7 +242,17 @@ fn store_validated_flow(key: ValidatedFlowKey, flow: Arc<FlowDefinitionV1>, appr
     }
 }
 
+fn value_has_ecma_whitespace_divergence(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\u{FEFF}') || s.contains('\u{0085}'),
+        Value::Array(items) => items.iter().any(value_has_ecma_whitespace_divergence),
+        Value::Object(map) => map.values().any(value_has_ecma_whitespace_divergence),
+        _ => false,
+    }
+}
+
 impl FlowRunInput {
+    #[cfg(test)]
     fn take_definition(
         &mut self,
         inline_js: bool,
@@ -250,10 +261,40 @@ impl FlowRunInput {
         allow_legacy_wave4: bool,
         runtime_v1: bool,
     ) -> StepResult<Arc<FlowDefinitionV1>> {
+        self.take_definition_with_ecma_whitespace(
+            inline_js,
+            strict_triggers,
+            strict_http,
+            allow_legacy_wave4,
+            runtime_v1,
+            || true,
+        )
+    }
+
+    fn take_definition_with_ecma_whitespace(
+        &mut self,
+        inline_js: bool,
+        strict_triggers: bool,
+        strict_http: bool,
+        allow_legacy_wave4: bool,
+        runtime_v1: bool,
+        patched_def_ecma_whitespace: impl FnOnce() -> bool,
+    ) -> StepResult<Arc<FlowDefinitionV1>> {
         let raw_definition = self.definition.take();
         if self.flow_version_id.is_empty() {
             return Err("INVALID_DEFINITION");
         }
+        let has_ws_divergence = value_has_ecma_whitespace_divergence(&raw_definition)
+            || (strict_http
+                && self
+                    .subflows
+                    .values()
+                    .any(value_has_ecma_whitespace_divergence));
+        let allow_legacy_whitespace = if has_ws_divergence {
+            !patched_def_ecma_whitespace()
+        } else {
+            false
+        };
         let subflows_bytes = if strict_http && !self.subflows.is_empty() {
             serde_json::to_vec(&self.subflows).ok()
         } else {
@@ -280,6 +321,7 @@ impl FlowRunInput {
                         strict_http,
                         allow_legacy_wave4,
                         runtime_v1,
+                        allow_legacy_whitespace,
                     ],
                     &bytes,
                     &sub_bytes,
@@ -311,6 +353,7 @@ impl FlowRunInput {
             allow_legacy_wave4,
             allow_legacy_patterns: true,
             allow_legacy_approvals: true,
+            allow_legacy_whitespace,
         };
         let report = if strict_http {
             validate_flow_with_schemas_and_subflows_opts(
@@ -1246,12 +1289,13 @@ async fn run_flow<W: State>(ctx: &mut WorkflowContext<W>) -> WorkflowResult<Valu
     });
     let allow_legacy_wave4 = !ctx.patched(WAVE4_CONTRACTS_V1_PATCH);
     let runtime_v1 = ctx.patched(WAVE4_RUNTIME_V1_PATCH);
-    let flow = match input.take_definition(
+    let flow = match input.take_definition_with_ecma_whitespace(
         inline_js,
         strict_triggers,
         strict_http,
         allow_legacy_wave4,
         runtime_v1,
+        || ctx.patched(DEF_ECMA_WHITESPACE_V1_PATCH),
     ) {
         Ok(flow) => flow,
         Err(code) => {
@@ -1993,5 +2037,93 @@ mod tests {
         run.unregister_batch_child("wf:loop:batch:1");
         assert_eq!(run.child_approval_target("local_act_item_1"), None);
         assert!(!run.is_child_action_forwarded("local_act_item_0"));
+    }
+
+    #[test]
+    fn take_definition_gates_ecma_whitespace_patch_lazily_and_isolates_cache() {
+        let make_input = |slug: &str, version: &str, instructions: &str, stop: &str| {
+            serde_json::from_value::<FlowRunInput>(json!({
+                "org_id": "org_ws",
+                "flow_slug": slug,
+                "flow_version_id": version,
+                "run_record_id": "run_ws",
+                "definition": {
+                    "schema": "archway.flows.definition.v1",
+                    "slug": slug,
+                    "title": "Whitespace patch gate check",
+                    "tenant": { "connectProfileSlug": "store-primary" },
+                    "trigger": { "id": "start", "type": "manual" },
+                    "nodes": [
+                        {
+                            "id": "run_loop",
+                            "type": "agent_loop",
+                            "instructions": instructions,
+                            "stopCondition": stop,
+                            "allowedTools": ["shopify_get_order"],
+                            "maxTurns": 2,
+                            "maxTokens": 1024,
+                            "timeoutMs": 5000
+                        }
+                    ],
+                    "edges": [{ "from": "start", "port": "out", "to": "run_loop" }]
+                },
+                "trigger_event": {}
+            }))
+            .expect("valid FlowRunInput")
+        };
+
+        // 1. Normal ASCII definitions MUST NOT consult the whitespace patch callback at all.
+        let mut ascii = make_input("ws-ascii-check", "ver_ascii", "Inspect the order", "DONE");
+        let mut patch_called = false;
+        assert!(
+            ascii
+                .take_definition_with_ecma_whitespace(true, true, true, false, true, || {
+                    patch_called = true;
+                    true
+                })
+                .is_ok()
+        );
+        assert!(
+            !patch_called,
+            "normal ASCII definitions must never emit flows-def-ecma-whitespace-v1"
+        );
+
+        // 2. U+0085 (NEL): accepted when patched (new runs), rejected when unpatched (legacy replay).
+        let mut nel_unpatched = make_input("ws-nel-check", "ver_nel", "\u{0085}", "\u{0085}");
+        let mut nel_called = false;
+        assert_eq!(
+            nel_unpatched
+                .take_definition_with_ecma_whitespace(true, true, true, false, true, || {
+                    nel_called = true;
+                    false
+                })
+                .err(),
+            Some("INVALID_AGENT_LOOP")
+        );
+        assert!(nel_called);
+
+        let mut nel_patched = make_input("ws-nel-check", "ver_nel", "\u{0085}", "\u{0085}");
+        assert!(
+            nel_patched
+                .take_definition_with_ecma_whitespace(true, true, true, false, true, || true)
+                .is_ok()
+        );
+
+        // 3. U+FEFF (BOM): accepted when unpatched (historical replay), rejected when patched (new runs),
+        //    and the validation cache MUST isolate the two modes for identical (slug, version, definition).
+        let mut bom_unpatched = make_input("ws-bom-cache", "ver_bom", "\u{FEFF}", "\u{FEFF}");
+        assert!(
+            bom_unpatched
+                .take_definition_with_ecma_whitespace(true, true, true, false, true, || false)
+                .is_ok()
+        );
+        let mut bom_patched = make_input("ws-bom-cache", "ver_bom", "\u{FEFF}", "\u{FEFF}");
+        assert_eq!(
+            bom_patched
+                .take_definition_with_ecma_whitespace(true, true, true, false, true, || true)
+                .err(),
+            Some("INVALID_AGENT_LOOP"),
+            "cached legacy U+FEFF validation must never poison patched execution"
+        );
     }
 }
