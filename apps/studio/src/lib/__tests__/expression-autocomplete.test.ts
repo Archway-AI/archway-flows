@@ -747,6 +747,8 @@ describe('P1-04 Code quick-insert chips execute in runCodePreview without Refere
           eventType: 'orders/paid',
           deliveryId: 'del_1',
           shopDomain: 'demo-shop.myshopify.com',
+          apiVersion: '2026-10',
+          triggeredAt: '2026-12-27T00:00:00Z',
           receivedAt: '2026-12-27T00:00:01Z',
           verified: true,
           payload: {
@@ -1123,6 +1125,8 @@ describe('V20-P1-08 provider webhook autocomplete matches production trigger.pay
       eventType: 'orders/paid',
       deliveryId: 'del_shopify_4821',
       shopDomain: 'espresso-store.myshopify.com',
+      apiVersion: '2026-10',
+      triggeredAt: '2026-12-30T11:59:59Z',
       verified: true,
       receivedAt: '2026-12-30T12:00:00.000Z',
       payload: {
@@ -1175,6 +1179,8 @@ describe('V20-P1-08 provider webhook autocomplete matches production trigger.pay
     expect(paths).toContain('trigger.eventType');
     expect(paths).toContain('trigger.deliveryId');
     expect(paths).toContain('trigger.shopDomain');
+    expect(paths).toContain('trigger.apiVersion');
+    expect(paths).toContain('trigger.triggeredAt');
     expect(paths).toContain('trigger.verified');
     expect(paths).toContain('trigger.receivedAt');
     expect(paths).toContain('trigger.payload.id');
@@ -1648,5 +1654,82 @@ describe('V21-P2-06 provider-scoped webhook autocomplete & strict pinned root en
 
     const validPaths = collectExpressionSuggestions(loopFlow, 'valid_step').map(s => s.path);
     expect(validPaths).toContain('loop.item.price_id');
+  });
+
+  it('V24-P2-08 & V24-P2-09: preserves raw HubSpot/Shopify pins with overlapping marker keys, wraps HubSpot arrays, and discovers all unpinned Shopify envelope fields', () => {
+    const rawHubspotObjectFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v24-raw-hubspot-object',
+      title: 'Raw HubSpot object pin',
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.creation'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: { eventType: 'contact.creation', objectId: 27 },
+      },
+    };
+    const hsObjSuggestions = collectExpressionSuggestions(rawHubspotObjectFlow, 'next').filter(s => s.source === 'trigger');
+    expect(hsObjSuggestions.find(s => s.path === 'trigger.payload.objectId')?.preview).toBe('27');
+    expect(hsObjSuggestions.find(s => s.path === 'trigger.payload.objectId')?.fromPinData).toBe(true);
+    expect(hsObjSuggestions.find(s => s.path === 'trigger.payload.eventType')?.preview).toBe('"contact.creation"');
+    expect(hsObjSuggestions.some(s => s.path === 'trigger.objectId')).toBe(false);
+
+    const rawHubspotArrayFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v24-raw-hubspot-array',
+      title: 'Raw HubSpot array pin',
+      trigger: { id: 'start', type: 'webhook', provider: 'hubspot', eventTypes: ['contact.creation'] },
+      nodes: [
+        {
+          id: 'each_item',
+          type: 'for_each',
+          items: { $expr: 'trigger.payload.items' },
+          body: { nodes: [{ id: 'inside', type: 'noop' }], edges: [] },
+        },
+      ],
+      edges: [{ from: 'start', port: 'out', to: 'each_item' }],
+      pinData: {
+        start: [{ subscriptionType: 'contact.creation', objectId: 27 }],
+      },
+    };
+    const hsArrSuggestions = collectExpressionSuggestions(rawHubspotArrayFlow, 'inside');
+    expect(hsArrSuggestions.find(s => s.path === 'trigger.payload.items')?.fromPinData).toBe(true);
+    expect(hsArrSuggestions.find(s => s.path === 'trigger.eventType')?.preview).toBe('"contact.creation"');
+    expect(hsArrSuggestions.find(s => s.path === 'loop.item.objectId')?.preview).toBe('27');
+    expect(hsArrSuggestions.find(s => s.path === 'loop.item.objectId')?.fromPinData).toBe(true);
+
+    const rawShopifyObjectFlow: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v24-raw-shopify-object',
+      title: 'Raw Shopify object pin',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+      pinData: {
+        start: { verified: true, id: 123, total_price: '99.00' },
+      },
+    };
+    const shopifyRawSuggestions = collectExpressionSuggestions(rawShopifyObjectFlow, 'next').filter(s => s.source === 'trigger');
+    expect(shopifyRawSuggestions.find(s => s.path === 'trigger.payload.id')?.preview).toBe('123');
+    expect(shopifyRawSuggestions.find(s => s.path === 'trigger.payload.total_price')?.preview).toBe('"99.00"');
+    expect(shopifyRawSuggestions.find(s => s.path === 'trigger.payload.verified')?.preview).toBe('true');
+    expect(shopifyRawSuggestions.find(s => s.path === 'trigger.verified')?.fromPinData).toBeUndefined();
+
+    // Unpinned Shopify webhook discovers shopDomain, apiVersion, triggeredAt from canonical spec.
+    const unpinnedShopify: StudioFlow = {
+      schema: 'archway.flows.definition.v1',
+      slug: 'v24-unpinned-shopify',
+      title: 'Unpinned Shopify webhook',
+      trigger: { id: 'start', type: 'webhook', provider: 'shopify', eventTypes: ['orders/paid'] },
+      nodes: [{ id: 'next', type: 'noop' }],
+      edges: [{ from: 'start', port: 'out', to: 'next' }],
+    };
+    const unpinnedPaths = collectExpressionSuggestions(unpinnedShopify, 'next')
+      .filter(s => s.source === 'trigger')
+      .map(s => s.path);
+    expect(unpinnedPaths).toContain('trigger.shopDomain');
+    expect(unpinnedPaths).toContain('trigger.apiVersion');
+    expect(unpinnedPaths).toContain('trigger.triggeredAt');
+    expect(unpinnedPaths).not.toContain('trigger.headers');
   });
 });
