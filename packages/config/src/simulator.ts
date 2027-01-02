@@ -9,6 +9,7 @@ import {
 } from './exact-decimal.js';
 import { scanRawSecrets } from './secret-scanner.js';
 import { evaluateFilter } from './filter.js';
+import { AGENT_LOOP_EXECUTION_LIMITS, isNativeLlmBlockedByGovernance } from './agent-limits.js';
 import { evaluateKernelExpr, hasResolvedDynamicIdentity, parseKernelExpr } from './kernel-expr.js';
 import { PureTsFlowValidator, type FlowValidationResult, type FlowValidatorPort } from './validator.js';
 import {
@@ -2196,6 +2197,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
     const isBlobPutSpec = (node: Node): boolean => node.type === 'file_transform' && node.operation === 'blob_put';
     const needsIdempotencyKeySpec = (node: Node): boolean => {
       if (node.sideEffects === 'non_idempotent') return true;
+      if (node.type === 'agent_loop' && node.mutationPolicy === 'warrant_required') return true;
       if (node.type === 'cli' || isBlobPutSpec(node)) return true;
       if (node.type === 'http_request' && !isReadOnlyHttpSpec(node)) {
         const method = typeof node.method === 'string' ? node.method.toUpperCase() : '';
@@ -2364,6 +2366,7 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
         node.type === 'http_request' ||
         node.type === 'cli' ||
         node.type === 'agent' ||
+        node.type === 'agent_loop' ||
         isBlobPutSpec(node)
       ) {
         let resolvedKey: string | null = null;
@@ -2489,15 +2492,30 @@ export async function simulateFlowDryRun(definition: unknown, options: DryRunSim
       }
     };
     const validateAgentInstructions = (node: Node, budget?: OutputByteBudget): void => {
-      if (node.type !== 'agent') return;
+      if (node.type !== 'agent' && node.type !== 'agent_loop') return;
+      if (
+        strictKernelExpr &&
+        Object.hasOwn(node, 'llm') &&
+        node.llm !== undefined &&
+        isNativeLlmBlockedByGovernance(node)
+      ) {
+        throw new Error('LLM_NATIVE_TOOLS_UNSUPPORTED');
+      }
+      const errorCode = node.type === 'agent_loop' ? 'INVALID_AGENT_LOOP' : 'AGENT_MODEL_ERROR';
       const hasInstructions = Object.hasOwn(node, 'instructions') && node.instructions !== undefined;
       if (!hasInstructions) {
-        if (strictKernelExpr) throw new Error('AGENT_MODEL_ERROR');
+        if (strictKernelExpr) throw new Error(errorCode);
         return;
       }
       const resolvedInstructions = resolveVal(node.instructions, context, budget);
       if (typeof resolvedInstructions !== 'string' || resolvedInstructions.trim().length === 0) {
-        throw new Error('AGENT_MODEL_ERROR');
+        throw new Error(errorCode);
+      }
+      if (
+        node.type === 'agent_loop' &&
+        Array.from(resolvedInstructions).length > AGENT_LOOP_EXECUTION_LIMITS.maxInstructionCodePoints
+      ) {
+        throw new Error(errorCode);
       }
     };
     const simulateFileTransformInputs = (node: Node, operation: FileTransformOperation): void => {

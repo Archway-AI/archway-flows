@@ -1,7 +1,14 @@
 'use client';
 
 import { Checkbox, Disclosure } from '@archwayai/ui/ui';
-import { LLM_MAX_COST_USD, LLM_MAX_TOKENS, LLM_PROVIDERS } from '@archwayai/flows-config';
+import {
+  AGENT_EXECUTION_LIMITS,
+  AGENT_LOOP_EXECUTION_LIMITS,
+  isStudioGovernedAgentNode,
+  LLM_MAX_COST_USD,
+  LLM_MAX_TOKENS,
+  LLM_PROVIDERS,
+} from '@archwayai/flows-config';
 import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import { useState } from 'react';
 import type { StudioNode } from '../lib/types';
@@ -1927,7 +1934,11 @@ function AgentNodeFields({
     ? node.allowedTools.filter((item): item is string => typeof item === 'string')
     : [];
   const [toolInput, setToolInput] = useState('');
+  const [toolFilter, setToolFilter] = useState('');
   const llm = isRecord(node.llm) ? node.llm : null;
+  const governedExecution = isStudioGovernedAgentNode(node);
+  const timeoutMin = isLoop ? AGENT_LOOP_EXECUTION_LIMITS.minTimeoutMs : AGENT_EXECUTION_LIMITS.minTimeoutMs;
+  const timeoutMax = isLoop ? AGENT_LOOP_EXECUTION_LIMITS.maxTimeoutMs : AGENT_EXECUTION_LIMITS.maxTimeoutMs;
   const profileSlug = connectProfileSlug?.trim() || 'default';
   const secretOptions = (connectedAccounts ?? []).filter(acc => acc.enabled && acc.credentialRef);
 
@@ -1960,6 +1971,10 @@ function AgentNodeFields({
   const availableChoices = connectTools
     .map(tool => tool.name)
     .filter(name => !allowedTools.includes(name));
+  const normalizedFilter = toolFilter.trim().toLowerCase();
+  const filteredChoices = normalizedFilter
+    ? availableChoices.filter(name => name.toLowerCase().includes(normalizedFilter))
+    : availableChoices;
 
   return (
     <section className="studio-inspector-section" aria-label="Agent settings">
@@ -1998,18 +2013,38 @@ function AgentNodeFields({
           ))}
         </div>
         {availableChoices.length > 0 && (
-          <EditorSelect
-            aria-label="Add discovered tool"
-            disabled={disabled}
-            value=""
-            onValueChange={selected => {
-              if (selected) addTool(selected);
-            }}
-            options={[
-              { value: '', label: 'Add a tool from catalog' },
-              ...availableChoices.slice(0, 80).map(name => ({ value: name, label: name })),
-            ]}
-          />
+          <div className="grid gap-2">
+            <input
+              aria-label="Filter discovered tools"
+              className="studio-input mono"
+              disabled={disabled}
+              placeholder={`Filter ${availableChoices.length} catalog tools...`}
+              value={toolFilter}
+              onChange={event => setToolFilter(event.target.value)}
+            />
+            <EditorSelect
+              aria-label="Add discovered tool"
+              disabled={disabled}
+              value=""
+              onValueChange={selected => {
+                if (selected) {
+                  addTool(selected);
+                  setToolFilter('');
+                }
+              }}
+              options={[
+                {
+                  value: '',
+                  label: normalizedFilter
+                    ? filteredChoices.length > 0
+                      ? `Add a matching tool (${filteredChoices.length} of ${availableChoices.length})`
+                      : 'No matching tools'
+                    : `Add a tool from catalog (${availableChoices.length})`,
+                },
+                ...filteredChoices.map(name => ({ value: name, label: name })),
+              ]}
+            />
+          </div>
         )}
         <div className="flex gap-2">
           <input
@@ -2039,15 +2074,21 @@ function AgentNodeFields({
               <span className="studio-field-label">Max turns</span>
               <input
                 type="number"
-                min={1}
-                max={25}
+                min={AGENT_LOOP_EXECUTION_LIMITS.minTurns}
+                max={AGENT_LOOP_EXECUTION_LIMITS.maxTurns}
                 aria-label="Max turns"
                 className="studio-input mono"
                 disabled={disabled}
                 value={typeof node.maxTurns === 'number' ? node.maxTurns : 4}
                 onChange={event => {
                   const n = event.target.valueAsNumber;
-                  if (Number.isSafeInteger(n) && n >= 1 && n <= 25) updateNodeField(node, 'maxTurns', n, onChange);
+                  if (
+                    Number.isSafeInteger(n) &&
+                    n >= AGENT_LOOP_EXECUTION_LIMITS.minTurns &&
+                    n <= AGENT_LOOP_EXECUTION_LIMITS.maxTurns
+                  ) {
+                    updateNodeField(node, 'maxTurns', n, onChange);
+                  }
                 }}
               />
             </label>
@@ -2055,15 +2096,21 @@ function AgentNodeFields({
               <span className="studio-field-label">Max tokens</span>
               <input
                 type="number"
-                min={512}
-                max={200000}
+                min={AGENT_LOOP_EXECUTION_LIMITS.minTokens}
+                max={AGENT_LOOP_EXECUTION_LIMITS.maxTokens}
                 aria-label="Max tokens"
                 className="studio-input mono"
                 disabled={disabled}
                 value={typeof node.maxTokens === 'number' ? node.maxTokens : 4096}
                 onChange={event => {
                   const n = event.target.valueAsNumber;
-                  if (Number.isSafeInteger(n) && n >= 512 && n <= 200000) updateNodeField(node, 'maxTokens', n, onChange);
+                  if (
+                    Number.isSafeInteger(n) &&
+                    n >= AGENT_LOOP_EXECUTION_LIMITS.minTokens &&
+                    n <= AGENT_LOOP_EXECUTION_LIMITS.maxTokens
+                  ) {
+                    updateNodeField(node, 'maxTokens', n, onChange);
+                  }
                 }}
               />
             </label>
@@ -2073,15 +2120,21 @@ function AgentNodeFields({
             <span className="studio-field-label">Max steps</span>
             <input
               type="number"
-              min={1}
-              max={50}
+              min={AGENT_EXECUTION_LIMITS.minSteps}
+              max={AGENT_EXECUTION_LIMITS.maxSteps}
               aria-label="Max steps"
               className="studio-input mono"
               disabled={disabled}
               value={typeof node.maxSteps === 'number' ? node.maxSteps : 6}
               onChange={event => {
                 const n = event.target.valueAsNumber;
-                if (Number.isSafeInteger(n) && n >= 1 && n <= 50) updateNodeField(node, 'maxSteps', n, onChange);
+                if (
+                  Number.isSafeInteger(n) &&
+                  n >= AGENT_EXECUTION_LIMITS.minSteps &&
+                  n <= AGENT_EXECUTION_LIMITS.maxSteps
+                ) {
+                  updateNodeField(node, 'maxSteps', n, onChange);
+                }
               }}
             />
           </label>
@@ -2090,15 +2143,17 @@ function AgentNodeFields({
           <span className="studio-field-label">Timeout (ms)</span>
           <input
             type="number"
-            min={1000}
-            max={300000}
+            min={timeoutMin}
+            max={timeoutMax}
             aria-label="Agent timeout in milliseconds"
             className="studio-input mono"
             disabled={disabled}
             value={typeof node.timeoutMs === 'number' ? node.timeoutMs : 30000}
             onChange={event => {
               const n = event.target.valueAsNumber;
-              if (Number.isSafeInteger(n) && n >= 1000 && n <= 300000) updateNodeField(node, 'timeoutMs', n, onChange);
+              if (Number.isSafeInteger(n) && n >= timeoutMin && n <= timeoutMax) {
+                updateNodeField(node, 'timeoutMs', n, onChange);
+              }
             }}
           />
         </label>
@@ -2107,9 +2162,10 @@ function AgentNodeFields({
       <Disclosure summary="Model and provider (LLM)" open={Boolean(llm)}>
         <label className="studio-checkbox-row">
           <Checkbox
-            disabled={disabled}
+            disabled={disabled || governedExecution}
             checked={Boolean(llm)}
             onCheckedChange={checked => {
+              if (governedExecution) return;
               if (checked === true) {
                 updateLlm({
                   provider: 'anthropic',
@@ -2123,6 +2179,31 @@ function AgentNodeFields({
           />
           <span>Configure LLM directly on this step</span>
         </label>
+
+        {governedExecution && !llm && (
+          <p className="studio-help mt-2">
+            Governed agent writes execute through the governed agent worker rather than direct native LLM dispatch.
+          </p>
+        )}
+
+        {governedExecution && llm && (
+          <div className="studio-error mt-2 flex flex-col gap-2" role="alert">
+            <p>
+              Direct native LLM dispatch cannot be combined with governed writes, warrants, or non-read-only side effects. Remove the direct LLM configuration so this step executes through the governed agent worker.
+            </p>
+            {!disabled && (
+              <div>
+                <button
+                  type="button"
+                  className="studio-button"
+                  onClick={() => updateLlm(null)}
+                >
+                  Remove direct LLM configuration
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {llm && (
           <div className="grid gap-3 mt-2">

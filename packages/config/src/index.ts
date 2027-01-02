@@ -14,6 +14,7 @@ export * from './validator.js';
 export * from './migration-blockers.js';
 export * from './config-as-code.js';
 export * from './ingress-config.js';
+export * from './agent-limits.js';
 export * from './wave4-contracts.js';
 
 export * from "./simulator.js";

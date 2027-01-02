@@ -326,6 +326,7 @@ fn preflight(raw: &Value, options: ValidateOptions, report: &mut ValidationRepor
                     id,
                     profile,
                     options.allow_legacy_patterns,
+                    options.allow_legacy_approvals,
                     report,
                 );
             }
@@ -597,11 +598,34 @@ pub const AGENT_LOOP_TOKENS: std::ops::RangeInclusive<i64> = 512..=200_000;
 pub const AGENT_LOOP_TIMEOUT_MS: std::ops::RangeInclusive<i64> = 1_000..=300_000;
 pub const AGENT_LOOP_TOOL_OUTPUT_BYTES: std::ops::RangeInclusive<i64> = 1..=524_288;
 pub const AGENT_LOOP_TEMPERATURE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
+pub const AGENT_TASK_QUEUE: &str = "flows-agent";
+pub const AGENT_MAX_MODEL_CHARS: usize = 128;
 
-fn agent_loop_text(value: &Value, max_chars: usize) -> bool {
+fn valid_agent_task_queue(value: &Value) -> bool {
+    value.as_str() == Some(AGENT_TASK_QUEUE)
+}
+
+fn valid_agent_model(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !trim_ecma_whitespace(s).is_empty()
+            && s.chars().count() <= AGENT_MAX_MODEL_CHARS
+            && !s.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    })
+}
+
+fn agent_loop_text(value: &Value, max_chars: usize, allow_legacy: bool) -> bool {
     match value {
-        Value::String(text) => !text.trim().is_empty() && text.chars().count() <= max_chars,
-        other => is_expression(other),
+        Value::String(text) => {
+            !trim_ecma_whitespace(text).is_empty() && text.chars().count() <= max_chars
+        }
+        other if allow_legacy => is_expression(other),
+        other => match inspect_approval_expr(other) {
+            StaticApprovalExpr::Dynamic => true,
+            StaticApprovalExpr::Static(Value::String(text)) => {
+                !trim_ecma_whitespace(&text).is_empty() && text.chars().count() <= max_chars
+            }
+            _ => false,
+        },
     }
 }
 
@@ -1309,15 +1333,34 @@ fn check_agent_bounds(
         );
     }
     if let Some(value) = node.get("model")
-        && !value
-            .as_str()
-            .is_some_and(|s| !trim_ecma_whitespace(s).is_empty())
+        && !valid_agent_model(value)
     {
         report.error(
             "INVALID_AGENT",
             &format!("{base}.model"),
             id,
-            "Agent model must be a non-empty string.",
+            "Agent model must be a non-empty string without control characters.",
+        );
+    }
+    if let Some(value) = node.get("taskQueue")
+        && !valid_agent_task_queue(value)
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.taskQueue"),
+            id,
+            "Agent taskQueue must be \"flows-agent\" when specified.",
+        );
+    }
+    if let Some(value) = node.get("idempotencyKey")
+        && !value.is_null()
+        && !valid_non_empty_string_or_expr(value)
+    {
+        report.error(
+            "INVALID_AGENT",
+            &format!("{base}.idempotencyKey"),
+            id,
+            "Agent idempotencyKey must be a non-empty string or valid $expr.",
         );
     }
     if let Some(value) = node.get("preloadToolSchemas")
@@ -1691,10 +1734,13 @@ fn check_agent_loop(
             message,
         );
     };
-    if !node
-        .get("instructions")
-        .is_some_and(|text| agent_loop_text(text, AGENT_LOOP_MAX_INSTRUCTION_CHARS))
-    {
+    if !node.get("instructions").is_some_and(|text| {
+        agent_loop_text(
+            text,
+            AGENT_LOOP_MAX_INSTRUCTION_CHARS,
+            options.allow_legacy_approvals,
+        )
+    }) {
         reject(
             "instructions",
             "Expected non-empty instructions of at most 16000 characters or one $expr.",
@@ -1768,6 +1814,35 @@ fn check_agent_loop(
             .is_some_and(|temperature| AGENT_LOOP_TEMPERATURE.contains(&temperature))
     }) {
         reject("temperature", "Expected a finite temperature from 0 to 2.");
+    }
+    if !options.allow_legacy_approvals
+        && let Some(value) = node.get("model")
+        && !valid_agent_model(value)
+    {
+        reject(
+            "model",
+            "Expected model to be a non-empty string without control characters.",
+        );
+    }
+    if !options.allow_legacy_approvals
+        && let Some(value) = node.get("taskQueue")
+        && !valid_agent_task_queue(value)
+    {
+        reject(
+            "taskQueue",
+            "Expected taskQueue to be \"flows-agent\" when specified.",
+        );
+    }
+    if !options.allow_legacy_approvals
+        && node.get("mutationPolicy").and_then(Value::as_str) != Some("warrant_required")
+        && let Some(value) = node.get("idempotencyKey")
+        && !value.is_null()
+        && !valid_non_empty_string_or_expr(value)
+    {
+        reject(
+            "idempotencyKey",
+            "Expected idempotencyKey to be a non-empty string or valid $expr.",
+        );
     }
     let side_effects = node.get("sideEffects").and_then(Value::as_str);
     match node.get("mutationPolicy").map(Value::as_str) {
@@ -1851,7 +1926,7 @@ fn check_agent_loop(
     match node.get("stopCondition") {
         None => {}
         Some(Value::String(phrase))
-            if phrase.trim().is_empty()
+            if trim_ecma_whitespace(phrase).is_empty()
                 || phrase.chars().count() > AGENT_LOOP_MAX_STOP_PHRASE_CHARS =>
         {
             reject(
@@ -4238,7 +4313,9 @@ fn node_config(
             ..
         } => {
             if allowed_tools.is_empty()
-                || allowed_tools.iter().any(|s| s.trim().is_empty())
+                || allowed_tools
+                    .iter()
+                    .any(|s| trim_ecma_whitespace(s).is_empty())
                 || *max_steps == 0
                 || ![timeout_ms, timeout_sec, timeout]
                     .iter()

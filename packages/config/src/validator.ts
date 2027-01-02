@@ -16,6 +16,12 @@ import {
   LLM_PROVIDERS,
   validateWave4Contracts,
 } from './wave4-contracts.js';
+import {
+  AGENT_EXECUTION_LIMITS,
+  AGENT_LOOP_EXECUTION_LIMITS,
+  isValidAgentModel,
+  isValidAgentTaskQueue,
+} from './agent-limits.js';
 import { evaluateKernelExpr, KERNEL_EXPR_FUNCTIONS, parseKernelExpr, validateKernelFilter, type KernelExprTerm, type ParsedKernelExpr } from './kernel-expr.js';
 
 export interface FlowValidationFinding { readonly rule: string; readonly severity: 'error' | 'warning'; readonly path: string; readonly message: string }
@@ -242,14 +248,14 @@ function matchesStaticToolSchema(value: unknown, schema: unknown, depth = 0, all
 
 
 export const AGENT_LOOP_LIMITS = {
-  maxInstructionChars: 16_000,
-  maxTools: 32,
-  maxStopPhraseChars: 256,
-  maxTurns: [1, 25],
-  maxTokens: [512, 200_000],
-  timeoutMs: [1_000, 300_000],
-  maxToolOutputBytes: [1, 524_288],
-  temperature: [0, 2],
+  maxInstructionChars: AGENT_LOOP_EXECUTION_LIMITS.maxInstructionCodePoints,
+  maxTools: AGENT_LOOP_EXECUTION_LIMITS.maxTools,
+  maxStopPhraseChars: AGENT_LOOP_EXECUTION_LIMITS.maxStopPhraseCodePoints,
+  maxTurns: [AGENT_LOOP_EXECUTION_LIMITS.minTurns, AGENT_LOOP_EXECUTION_LIMITS.maxTurns],
+  maxTokens: [AGENT_LOOP_EXECUTION_LIMITS.minTokens, AGENT_LOOP_EXECUTION_LIMITS.maxTokens],
+  timeoutMs: [AGENT_LOOP_EXECUTION_LIMITS.minTimeoutMs, AGENT_LOOP_EXECUTION_LIMITS.maxTimeoutMs],
+  maxToolOutputBytes: [AGENT_LOOP_EXECUTION_LIMITS.minToolOutputBytes, AGENT_LOOP_EXECUTION_LIMITS.maxToolOutputBytes],
+  temperature: [AGENT_LOOP_EXECUTION_LIMITS.minTemperature, AGENT_LOOP_EXECUTION_LIMITS.maxTemperature],
 } as const;
 const AGENT_LOOP_TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 const AGENT_LOOP_SCHEMA_HASH = /^sha256:[0-9a-f]{64}$/;
@@ -266,9 +272,19 @@ function kernelExprSource(value: unknown): string | null {
   return keys.length === 1 && keys[0] === '$expr' && typeof value.$expr === 'string' ? value.$expr : null;
 }
 
-function agentLoopText(value: unknown, maxChars: number): boolean {
-  if (typeof value === 'string') return value.trim().length > 0 && [...value].length <= maxChars;
-  return kernelExprSource(value) !== null;
+function agentLoopText(value: unknown, maxChars: number, allowLegacy = false): boolean {
+  if (typeof value === 'string') return value.trim().length > 0 && Array.from(value).length <= maxChars;
+  if (allowLegacy) return kernelExprSource(value) !== null;
+  const inspected = inspectApprovalExpr(value);
+  if (inspected.kind === 'dynamic') return true;
+  if (inspected.kind === 'static') {
+    return (
+      typeof inspected.value === 'string' &&
+      inspected.value.trim().length > 0 &&
+      Array.from(inspected.value).length <= maxChars
+    );
+  }
+  return false;
 }
 
 function agentLoopExprsParse(value: unknown, depth = 0): boolean {
@@ -302,21 +318,21 @@ export interface AgentLoopValidationOptions extends SchemaPatternOptions {
 
 const APPROVAL_EXPIRY_MIN_SEC = 1;
 const APPROVAL_EXPIRY_MAX_SEC = 604_800;
-const AGENT_MAX_TOOLS = 64;
-const AGENT_MIN_STEPS = 1;
-const AGENT_MAX_STEPS = 25;
-const AGENT_MIN_TIMEOUT_MS = 100;
-const AGENT_MAX_TIMEOUT_MS = 300_000;
-const AGENT_MIN_TOTAL_TOKENS = 1;
-const AGENT_MAX_TOTAL_TOKENS = 250_000;
-const AGENT_MIN_OUTPUT_TOKENS = 1;
-const AGENT_MAX_OUTPUT_TOKENS = 250_000;
-const AGENT_MIN_TOOL_OUTPUT_BYTES = 1;
-const AGENT_MAX_TOOL_OUTPUT_BYTES = 524_288;
-const AGENT_MIN_TOOL_CALLS_PER_TURN = 1;
-const AGENT_MAX_TOOL_CALLS_PER_TURN = 16;
-const AGENT_MIN_TEMPERATURE = 0;
-const AGENT_MAX_TEMPERATURE = 2;
+const AGENT_MAX_TOOLS = AGENT_EXECUTION_LIMITS.maxTools;
+const AGENT_MIN_STEPS = AGENT_EXECUTION_LIMITS.minSteps;
+const AGENT_MAX_STEPS = AGENT_EXECUTION_LIMITS.maxSteps;
+const AGENT_MIN_TIMEOUT_MS = AGENT_EXECUTION_LIMITS.minTimeoutMs;
+const AGENT_MAX_TIMEOUT_MS = AGENT_EXECUTION_LIMITS.maxTimeoutMs;
+const AGENT_MIN_TOTAL_TOKENS = AGENT_EXECUTION_LIMITS.minTotalTokens;
+const AGENT_MAX_TOTAL_TOKENS = AGENT_EXECUTION_LIMITS.maxTotalTokens;
+const AGENT_MIN_OUTPUT_TOKENS = AGENT_EXECUTION_LIMITS.minOutputTokens;
+const AGENT_MAX_OUTPUT_TOKENS = AGENT_EXECUTION_LIMITS.maxOutputTokens;
+const AGENT_MIN_TOOL_OUTPUT_BYTES = AGENT_EXECUTION_LIMITS.minToolOutputBytes;
+const AGENT_MAX_TOOL_OUTPUT_BYTES = AGENT_EXECUTION_LIMITS.maxToolOutputBytes;
+const AGENT_MIN_TOOL_CALLS_PER_TURN = AGENT_EXECUTION_LIMITS.minToolCallsPerTurn;
+const AGENT_MAX_TOOL_CALLS_PER_TURN = AGENT_EXECUTION_LIMITS.maxToolCallsPerTurn;
+const AGENT_MIN_TEMPERATURE = AGENT_EXECUTION_LIMITS.minTemperature;
+const AGENT_MAX_TEMPERATURE = AGENT_EXECUTION_LIMITS.maxTemperature;
 const AGENT_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 type StaticApprovalExprResult =
@@ -518,7 +534,7 @@ function warrantMissingGovernedArgs(warrant: Record<string, unknown>, approvals:
 export function agentLoopIssues(node: Record<string, unknown>, approvals: ApprovalNodes = new Map(), options: AgentLoopValidationOptions = {}): AgentLoopIssue[] {
   const issues: AgentLoopIssue[] = [];
   const reject = (field: string, message: string): void => { issues.push({ field, message }); };
-  if (!agentLoopText(node.instructions, AGENT_LOOP_LIMITS.maxInstructionChars)) {
+  if (!agentLoopText(node.instructions, AGENT_LOOP_LIMITS.maxInstructionChars, options.allowLegacyApprovals === true)) {
     reject('instructions', 'Expected non-empty instructions of at most 16000 characters or one $expr.');
   }
   const names = Array.isArray(node.allowedTools) ? node.allowedTools : [];
@@ -548,6 +564,22 @@ export function agentLoopIssues(node: Record<string, unknown>, approvals: Approv
     && (typeof node.temperature !== 'number' || !Number.isFinite(node.temperature)
       || node.temperature < minTemperature || node.temperature > maxTemperature)) {
     reject('temperature', 'Expected a finite temperature from 0 to 2.');
+  }
+  if (options.allowLegacyApprovals !== true && Object.hasOwn(node, 'model') && node.model !== undefined && !isValidAgentModel(node.model)) {
+    reject('model', 'Expected model to be a non-empty string without control characters.');
+  }
+  if (options.allowLegacyApprovals !== true && Object.hasOwn(node, 'taskQueue') && node.taskQueue !== undefined && !isValidAgentTaskQueue(node.taskQueue)) {
+    reject('taskQueue', 'Expected taskQueue to be "flows-agent" when specified.');
+  }
+  if (
+    options.allowLegacyApprovals !== true &&
+    node.mutationPolicy !== 'warrant_required' &&
+    Object.hasOwn(node, 'idempotencyKey') &&
+    node.idempotencyKey !== undefined &&
+    node.idempotencyKey !== null &&
+    !validNonEmptyStringOrExpr(node.idempotencyKey)
+  ) {
+    reject('idempotencyKey', 'Expected idempotencyKey to be a non-empty string or valid $expr.');
   }
   const policy = node.mutationPolicy;
   if (policy === undefined || policy === 'read_only') {
@@ -929,6 +961,7 @@ export interface PureTsValidatorOptions {
   readonly legacyHttpCompat?: boolean;
   readonly allowLegacyPatterns?: boolean;
   readonly allowLegacyApprovals?: boolean;
+  readonly allowLegacyWave4?: boolean;
   readonly toolSchemas?: ReadonlyMap<string, ToolSchemaPinDescriptor>;
   readonly toolSchemasByProfile?: ReadonlyMap<string, ReadonlyMap<string, ToolSchemaPinDescriptor>>;
   readonly incompleteDiscoveryProfiles?: ReadonlySet<string>;
@@ -1347,7 +1380,11 @@ export class PureTsFlowValidator implements FlowValidatorPort {
       return { ok: false, findings };
     }
     const patternOpts: SchemaPatternOptions = { allowLegacyPatterns: this.options.allowLegacyPatterns === true };
-    for (const f of validateWave4Contracts(definition, patternOpts)) add(f.rule, f.path, f.message);
+    for (const f of validateWave4Contracts(definition, {
+      ...patternOpts,
+      allowLegacyApprovals: this.options.allowLegacyApprovals === true,
+      allowLegacyWave4: this.options.allowLegacyWave4 === true,
+    })) add(f.rule, f.path, f.message);
     const original = parsed.data;
     const expandedNodes = [...original.nodes];
     const expandedEdges = [...original.edges];
@@ -2830,9 +2867,22 @@ export class PureTsFlowValidator implements FlowValidatorPort {
             boundsOk = false;
             add('R08_AGENT_BOUNDS', `${path}.temperature`, 'Agent temperature must be a finite number from 0 to 2.');
           }
-          if (Object.hasOwn(n, 'model') && n.model !== undefined && (typeof n.model !== 'string' || n.model.trim().length === 0)) {
+          if (Object.hasOwn(n, 'model') && n.model !== undefined && !isValidAgentModel(n.model)) {
             boundsOk = false;
-            add('R08_AGENT_BOUNDS', `${path}.model`, 'Agent model must be a non-empty string.');
+            add('R08_AGENT_BOUNDS', `${path}.model`, 'Agent model must be a non-empty string without control characters.');
+          }
+          if (Object.hasOwn(n, 'taskQueue') && n.taskQueue !== undefined && !isValidAgentTaskQueue(n.taskQueue)) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.taskQueue`, 'Agent taskQueue must be "flows-agent" when specified.');
+          }
+          if (
+            Object.hasOwn(n, 'idempotencyKey') &&
+            n.idempotencyKey !== undefined &&
+            n.idempotencyKey !== null &&
+            !validNonEmptyStringOrExpr(n.idempotencyKey)
+          ) {
+            boundsOk = false;
+            add('R08_AGENT_BOUNDS', `${path}.idempotencyKey`, 'Agent idempotencyKey must be a non-empty string or valid $expr.');
           }
           if (Object.hasOwn(n, 'preloadToolSchemas') && n.preloadToolSchemas !== undefined && typeof n.preloadToolSchemas !== 'boolean') {
             boundsOk = false;

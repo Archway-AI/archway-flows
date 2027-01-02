@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { canonicalizeJson, scanRawSecrets } from '@archwayai/flows-config';
+import { AGENT_EXECUTION_LIMITS, canonicalizeJson, isValidAgentModel, scanRawSecrets } from '@archwayai/flows-config';
 import { computeToolDigest } from '@archwayai/flows-extensions';
 import { isObject, matchesJsonSchema, validateJsonSchema, type JsonSchema } from '@archwayai/flows-extensions';
 import { AGENT_ERROR_CODES, AgentError, type AgentErrorCode, type AgentModelProvider, type ModelMessage, type ModelToolDefinition } from './provider.js';
@@ -32,7 +32,56 @@ export async function runBoundedAgent(request: AgentRunRequest, deps: AgentWorke
   if (external?.aborted) controller.abort(); else external?.addEventListener('abort', onExternalAbort, { once: true });
   try {
     const bad = () => { throw new AgentError('AGENT_MODEL_ERROR', 'Invalid agent request'); };
-    if (!isObject(request) || typeof request.orgId !== 'string' || !/^[^\s\x00-\x1f\x7f]{1,128}$/.test(request.orgId) || typeof request.connectProfileSlug !== 'string' || !/^[a-z][a-z0-9_-]{1,62}$/.test(request.connectProfileSlug) || typeof request.instructions !== 'string' || !request.instructions.trim() || !Array.isArray(request.allowedTools) || request.allowedTools.length < 1 || request.allowedTools.length > 64 || request.allowedTools.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n)) || !validInt(request.maxSteps, 1, 25) || !validInt(request.timeoutMs, 100, 300_000) || !validInt(request.maxTotalTokens ?? 32_000, 1, 250_000) || !validInt(request.maxToolOutputBytes ?? 65_536, 1, 524_288) || (request.maxOutputTokens !== undefined && !validInt(request.maxOutputTokens, 1, 250_000)) || (request.temperature !== undefined && (typeof request.temperature !== 'number' || !Number.isFinite(request.temperature) || request.temperature < 0 || request.temperature > 2)) || (request.allowGovernedWrites !== undefined && typeof request.allowGovernedWrites !== 'boolean') || (request.preloadToolSchemas !== undefined && typeof request.preloadToolSchemas !== 'boolean') || (request.toolResultSecretPolicy !== undefined && !['redact', 'fail_closed'].includes(request.toolResultSecretPolicy)) || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim())) || !resolvedModel) bad();
+    if (
+      !isObject(request) ||
+      typeof request.orgId !== 'string' ||
+      !/^[^\s\x00-\x1f\x7f]{1,128}$/.test(request.orgId) ||
+      typeof request.connectProfileSlug !== 'string' ||
+      !/^[a-z][a-z0-9_-]{1,62}$/.test(request.connectProfileSlug) ||
+      typeof request.instructions !== 'string' ||
+      !request.instructions.trim() ||
+      !Array.isArray(request.allowedTools) ||
+      request.allowedTools.length < 1 ||
+      request.allowedTools.length > AGENT_EXECUTION_LIMITS.maxTools ||
+      request.allowedTools.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(n)) ||
+      !validInt(request.maxSteps, AGENT_EXECUTION_LIMITS.minSteps, AGENT_EXECUTION_LIMITS.maxSteps) ||
+      !validInt(request.timeoutMs, AGENT_EXECUTION_LIMITS.minTimeoutMs, AGENT_EXECUTION_LIMITS.maxTimeoutMs) ||
+      (request.maxTotalTokens !== undefined &&
+        !validInt(request.maxTotalTokens, AGENT_EXECUTION_LIMITS.minTotalTokens, AGENT_EXECUTION_LIMITS.maxTotalTokens)) ||
+      (request.maxToolOutputBytes !== undefined &&
+        !validInt(
+          request.maxToolOutputBytes,
+          AGENT_EXECUTION_LIMITS.minToolOutputBytes,
+          AGENT_EXECUTION_LIMITS.maxToolOutputBytes,
+        )) ||
+      (request.maxOutputTokens !== undefined &&
+        !validInt(
+          request.maxOutputTokens,
+          AGENT_EXECUTION_LIMITS.minOutputTokens,
+          AGENT_EXECUTION_LIMITS.maxOutputTokens,
+        )) ||
+      (request.maxToolCallsPerTurn !== undefined &&
+        !validInt(
+          request.maxToolCallsPerTurn,
+          AGENT_EXECUTION_LIMITS.minToolCallsPerTurn,
+          AGENT_EXECUTION_LIMITS.maxToolCallsPerTurn,
+        )) ||
+      (request.temperature !== undefined &&
+        (typeof request.temperature !== 'number' ||
+          !Number.isFinite(request.temperature) ||
+          request.temperature < AGENT_EXECUTION_LIMITS.minTemperature ||
+          request.temperature > AGENT_EXECUTION_LIMITS.maxTemperature)) ||
+      (request.allowGovernedWrites !== undefined && typeof request.allowGovernedWrites !== 'boolean') ||
+      (request.warrant !== undefined && !isObject(request.warrant)) ||
+      (request.preloadToolSchemas !== undefined && typeof request.preloadToolSchemas !== 'boolean') ||
+      (request.toolResultSecretPolicy !== undefined &&
+        (typeof request.toolResultSecretPolicy !== 'string' ||
+          !['redact', 'fail_closed'].includes(request.toolResultSecretPolicy))) ||
+      (request.model !== undefined && !isValidAgentModel(request.model)) ||
+      (request.workflowId !== undefined && typeof request.workflowId !== 'string') ||
+      (request.nodeId !== undefined && typeof request.nodeId !== 'string') ||
+      !resolvedModel
+    ) bad();
     const allowedTools = [...new Set(request.allowedTools)];
     if (allowedTools.some(name => isSelfApprovalForbidden(name))) throw new AgentError('AGENT_SELF_APPROVAL_BLOCKED', 'Self-approval is forbidden');
     if (!validateJsonSchema(request.outputSchema)) throw new AgentError('AGENT_OUTPUT_SCHEMA_INVALID', 'Invalid output schema');

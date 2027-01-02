@@ -11,8 +11,11 @@ use temporalio_common::ActivityCloseTimeouts;
 use temporalio_sdk::{ActivityCancellationType, ActivityOptions};
 
 use super::{
-    Execution, FlowRunInput, Output, State, Step, StepResult, agent::self_approval,
-    data::json_size, step::idempotency_key, template,
+    Execution, FlowRunInput, Output, State, Step, StepResult,
+    agent::{AGENT_ECMA_WHITESPACE_V1_PATCH, self_approval, trim_agent_str},
+    data::json_size,
+    step::idempotency_key,
+    template,
 };
 use crate::activities::{
     AGENT_HEARTBEAT_TIMEOUT, AGENT_LOOP_MODE, AgentLoopFailureEvidence, AgentRunRequest,
@@ -118,6 +121,7 @@ impl Invocation<'_> {
     }
 }
 
+#[cfg(test)]
 fn prepare_agent_loop(
     run: &FlowRunInput,
     profile: &str,
@@ -125,6 +129,18 @@ fn prepare_agent_loop(
     node: &NodeSpec,
     config: &Config,
     data: &Value,
+) -> StepResult<LoopDispatch> {
+    prepare_agent_loop_with_ecma(run, profile, invocation, node, config, data, || true)
+}
+
+fn prepare_agent_loop_with_ecma(
+    run: &FlowRunInput,
+    profile: &str,
+    invocation: &Invocation<'_>,
+    node: &NodeSpec,
+    config: &Config,
+    data: &Value,
+    use_ecma: impl FnOnce() -> bool,
 ) -> StepResult<LoopDispatch> {
     let llm_max_tokens = config
         .get("llm")
@@ -158,7 +174,7 @@ fn prepare_agent_loop(
     let instructions = template(&config.instructions, data)?;
     let instructions = instructions
         .as_str()
-        .map(str::trim)
+        .map(|raw| trim_agent_str(raw, use_ecma))
         .filter(|text| !text.is_empty() && text.chars().count() <= MAX_INSTRUCTION_CHARS)
         .ok_or(INVALID)?;
     let queue = config.task_queue.or_else(|| run.agent_task_queue.clone());
@@ -344,13 +360,14 @@ impl<W: State> Execution<'_, W> {
             mut request,
             warrants,
             queue,
-        } = prepare_agent_loop(
+        } = prepare_agent_loop_with_ecma(
             self.run,
             self.graph.profile,
             &invocation,
             node,
             config,
             data,
+            || self.ctx.patched(AGENT_ECMA_WHITESPACE_V1_PATCH),
         )?;
         let mut opts = loop_options(self.run.options(Some(node)), queue, request.timeout_ms);
         opts.cancellation_token = Some(step.cancel.clone());
@@ -548,6 +565,7 @@ mod tests {
         .unwrap();
         assert!(dispatch.warrants.is_empty());
         assert_eq!(dispatch.queue.as_deref(), Some("flows-agent"));
+        assert!(prepare(&run, json!({"instructions":"\u{0085}"})).is_ok());
         assert_eq!(
             json!(dispatch.request),
             json!({
@@ -914,6 +932,7 @@ mod tests {
             json!({"timeoutMs":999}),
             json!({"timeoutMs":300001}),
             json!({"instructions":" "}),
+            json!({"instructions":"\u{FEFF}"}),
             json!({"instructions":"x".repeat(16_001)}),
             json!({"instructions":{"$expr":"trigger.ticket"}}),
             json!({"mutationPolicy":"always"}),

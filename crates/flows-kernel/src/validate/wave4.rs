@@ -925,12 +925,32 @@ fn check_standalone_llm_node(
     }
 }
 
+fn native_llm_blocked_by_governance(node: &Value) -> bool {
+    let Some(map) = node.as_object() else {
+        return false;
+    };
+    map.get("allowGovernedWrites") == Some(&Value::Bool(true))
+        || map.contains_key("warrantRef")
+        || map.contains_key("warrant")
+        || map
+            .get("warrants")
+            .and_then(Value::as_object)
+            .is_some_and(|pins| !pins.is_empty())
+        || map.get("mutationPolicy").and_then(Value::as_str) == Some("warrant_required")
+        || map
+            .get("sideEffects")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "none")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn check_llm(
     node: &Value,
     base: &str,
     id: Option<&str>,
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
+    allow_legacy_approvals: bool,
     report: &mut ValidationReport,
 ) {
     let node_type = node.get("type").and_then(Value::as_str);
@@ -957,6 +977,14 @@ pub fn check_llm(
             "llm is only valid on agent, agent_loop, and llm nodes.",
         );
         return;
+    }
+    if !allow_legacy_approvals && native_llm_blocked_by_governance(node) {
+        report.error(
+            "LLM_NATIVE_TOOLS_UNSUPPORTED",
+            &path,
+            id,
+            "Native llm configuration cannot be combined with governed writes, warrants, or non-read-only sideEffects on agent or agent_loop steps; remove llm so execution routes through the governed agent worker.",
+        );
     }
     let Some(map) = llm.as_object() else {
         report.error("INVALID_LLM_CONFIG", &path, id, "llm must be an object.");
@@ -1014,12 +1042,14 @@ pub fn check_llm(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn check_node(
     node: &Value,
     base: &str,
     id: Option<&str>,
     connect_profile_slug: &str,
     allow_legacy_patterns: bool,
+    allow_legacy_approvals: bool,
     report: &mut ValidationReport,
 ) {
     check_run_mode(node, base, id, report);
@@ -1032,6 +1062,7 @@ pub fn check_node(
         id,
         connect_profile_slug,
         allow_legacy_patterns,
+        allow_legacy_approvals,
         report,
     );
 }
