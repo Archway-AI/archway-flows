@@ -1,10 +1,42 @@
-import { KERNEL_EXPR_FUNCTIONS, getWebhookProvider, isValidKernelSegment } from '@archwayai/flows-config';
-import type { PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
+import {
+  KERNEL_EXPR_FUNCTIONS,
+  getWebhookProvider,
+  isValidKernelSegment,
+  parseKernelExpr,
+  type KernelExprTerm,
+} from '@archwayai/flows-config';
+import { exportTop25ConnectTools, type PinnedConnectToolDescriptor } from '@archwayai/flows-extensions';
 import type { ExtensionManifest, StudioEdge, StudioFlow, StudioNode } from './types';
 
 export type ExpressionSuggestionSource = 'trigger' | 'step' | 'var' | 'loop' | 'fn';
 
-export type ExpressionInputMode = 'template' | 'expr';
+export type ExpressionInputMode = 'template' | 'expr' | 'literal';
+
+export type CompiledTemplateResult =
+  | {
+      readonly ok: true;
+      readonly value: string | { readonly $expr: string };
+      readonly compiledExpr?: string;
+      readonly isDynamic: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly invalidTokens: readonly string[];
+    };
+
+export interface DecompiledTemplateResult {
+  readonly template: string;
+  readonly lossless: boolean;
+  readonly expr?: string;
+  readonly isConcatTemplate?: boolean;
+}
+
+export interface BindableCodeInputSource {
+  readonly expr: string;
+  readonly label: string;
+  readonly source: 'trigger' | 'step' | 'loop';
+}
 
 export interface ExpressionSuggestion {
   readonly path: string;
@@ -158,77 +190,323 @@ const STRIPE_WEBHOOK_FIELDS: readonly FieldSpec[] = [
   { relPath: 'data.object.status', type: 'string', detail: 'Status' },
 ];
 
-const KNOWN_TOOL_OUTPUT_FIELDS: Readonly<Record<string, readonly FieldSpec[]>> = {
-  shopify_get_order: [
-    { relPath: 'order.id', type: 'string', detail: 'Order ID' },
-    { relPath: 'order.order_number', type: 'number', detail: 'Order number' },
-    { relPath: 'order.total_price', type: 'string', detail: 'Order total price' },
-    { relPath: 'order.currency', type: 'string', detail: 'Order currency' },
-    { relPath: 'order.financial_status', type: 'string', detail: 'Financial status' },
-    { relPath: 'order.fulfillment_status', type: 'string', detail: 'Fulfillment status' },
-    { relPath: 'order.customer.email', type: 'string', detail: 'Customer email' },
-    { relPath: 'order.line_items', type: 'array', detail: 'Order line items' },
-  ],
-  shopify_capture_payment: [
-    { relPath: 'status', type: 'string', detail: 'Capture status' },
-    { relPath: 'transaction_id', type: 'string', detail: 'Payment transaction ID' },
-    { relPath: 'captured', type: 'boolean', detail: 'Whether capture succeeded' },
-    { relPath: 'amount', type: 'string', detail: 'Captured amount' },
-    { relPath: 'currency', type: 'string', detail: 'Capture currency' },
-  ],
-  shopify_get_customer: [
-    { relPath: 'customer.id', type: 'string', detail: 'Customer ID' },
-    { relPath: 'customer.email', type: 'string', detail: 'Customer email' },
-    { relPath: 'customer.first_name', type: 'string', detail: 'First name' },
-    { relPath: 'customer.last_name', type: 'string', detail: 'Last name' },
-    { relPath: 'customer.tags', type: 'string', detail: 'Customer tags' },
-  ],
-  shopify_list_orders: [
-    { relPath: 'orders', type: 'array', detail: 'Matching orders' },
-    { relPath: 'count', type: 'number', detail: 'Order count' },
-  ],
-  shopify_get_order_data: [
-    { relPath: 'orders', type: 'array', detail: 'Matching orders' },
-    { relPath: 'count', type: 'number', detail: 'Order count' },
-  ],
-  shopify_add_order_tag: [
-    { relPath: 'status', type: 'string', detail: 'Operation status' },
-    { relPath: 'order_id', type: 'string', detail: 'Updated order ID' },
-  ],
-  shopify_update_order_note: [
-    { relPath: 'status', type: 'string', detail: 'Operation status' },
-    { relPath: 'order_id', type: 'string', detail: 'Updated order ID' },
-  ],
-  shopify_cancel_order: [
-    { relPath: 'status', type: 'string', detail: 'Cancellation status' },
-    { relPath: 'order_id', type: 'string', detail: 'Cancelled order ID' },
-  ],
-  shopify_hold_fulfillment_order: [
-    { relPath: 'status', type: 'string', detail: 'Hold status' },
-    { relPath: 'fulfillment_order_id', type: 'string', detail: 'Fulfillment order ID' },
-  ],
-  shopify_release_fulfillment_order_hold: [
-    { relPath: 'status', type: 'string', detail: 'Release status' },
-    { relPath: 'fulfillment_order_id', type: 'string', detail: 'Fulfillment order ID' },
-  ],
-  stripe_create_refund: [
-    { relPath: 'id', type: 'string', detail: 'Refund ID' },
-    { relPath: 'status', type: 'string', detail: 'Refund status' },
-    { relPath: 'amount', type: 'number', detail: 'Refunded amount' },
-    { relPath: 'currency', type: 'string', detail: 'Currency code' },
-  ],
-  stripe_capture_payment_intent: [
-    { relPath: 'id', type: 'string', detail: 'PaymentIntent ID' },
-    { relPath: 'status', type: 'string', detail: 'Payment status' },
-    { relPath: 'amount', type: 'number', detail: 'Captured amount' },
-    { relPath: 'currency', type: 'string', detail: 'Currency code' },
-  ],
-  slack_post_message: [
-    { relPath: 'ok', type: 'boolean', detail: 'Delivery status' },
-    { relPath: 'channel', type: 'string', detail: 'Slack channel ID' },
-    { relPath: 'ts', type: 'string', detail: 'Message timestamp' },
-  ],
-};
+let cachedTop25ToolsByName: ReadonlyMap<string, PinnedConnectToolDescriptor> | null = null;
+
+function getTop25ToolByName(toolName: string): PinnedConnectToolDescriptor | undefined {
+  if (!cachedTop25ToolsByName) {
+    const map = new Map<string, PinnedConnectToolDescriptor>();
+    for (const tool of exportTop25ConnectTools()) {
+      map.set(tool.name, tool);
+      const normalized = normalizeToolKey(tool.name);
+      if (!map.has(normalized)) map.set(normalized, tool);
+    }
+    cachedTop25ToolsByName = map;
+  }
+  return cachedTop25ToolsByName.get(toolName) ?? cachedTop25ToolsByName.get(normalizeToolKey(toolName));
+}
+
+function resolveSchemaType(schema: Record<string, unknown>): string {
+  if (typeof schema.type === 'string') return schema.type;
+  if (Array.isArray(schema.type)) {
+    const nonNull = schema.type.find(
+      (entry): entry is string => typeof entry === 'string' && entry !== 'null',
+    );
+    if (nonNull) return nonNull;
+    if (schema.type.includes('null')) return 'null';
+  }
+  if (isPlainRecord(schema.properties)) return 'object';
+  return 'unknown';
+}
+
+function findArrayItemSchemaForExpr(
+  exprRef: string | null,
+  nodeById: ReadonlyMap<string, StudioNode>,
+  connectTools?: readonly PinnedConnectToolDescriptor[],
+): Record<string, unknown> | undefined {
+  if (!exprRef || !exprRef.startsWith('steps.')) return undefined;
+  const parts = exprRef.split('.');
+  if (parts.length < 4 || parts[2] !== 'output') return undefined;
+  const stepId = parts[1]!;
+  const step = nodeById.get(stepId);
+  if (!step || typeof step.tool !== 'string' || !step.tool.trim()) return undefined;
+  const liveTool = connectTools?.find(tool => tool.name === step.tool);
+  const catalogTool = getTop25ToolByName(step.tool);
+  let schema: unknown =
+    liveTool && isPlainRecord(liveTool.outputSchema)
+      ? liveTool.outputSchema
+      : catalogTool && isPlainRecord(catalogTool.outputSchema)
+        ? catalogTool.outputSchema
+        : undefined;
+  for (const seg of parts.slice(3)) {
+    if (!isPlainRecord(schema) || !isPlainRecord(schema.properties) || !Object.hasOwn(schema.properties, seg)) {
+      return undefined;
+    }
+    schema = schema.properties[seg];
+  }
+  if (isPlainRecord(schema) && resolveSchemaType(schema) === 'array' && isPlainRecord(schema.items)) {
+    return schema.items;
+  }
+  return undefined;
+}
+
+/**
+ * Encodes a JavaScript string as a double-quoted kernel expression literal using
+ * ONLY the escape sequences accepted identically by both `packages/config/src/kernel-expr.ts`
+ * and `crates/flows-kernel/src/expr.rs` (`\\`, `\"`, `\n`, `\r`, `\t`).
+ */
+export function encodeKernelStringLiteral(raw: string): string {
+  let out = '"';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else out += ch;
+  }
+  out += '"';
+  return out;
+}
+
+export function formatKernelExprTerm(term: KernelExprTerm): string {
+  switch (term.kind) {
+    case 'literal':
+      if (typeof term.value === 'string') return encodeKernelStringLiteral(term.value);
+      if (typeof term.value === 'number') return term.rawNumber ?? String(term.value);
+      if (typeof term.value === 'boolean') return term.value ? 'true' : 'false';
+      return 'null';
+    case 'path':
+      return term.segments.join('.');
+    case 'concat':
+      return `concat(${term.args.map(formatKernelExprTerm).join(', ')})`;
+    case 'coalesce':
+      return `coalesce(${term.args.map(formatKernelExprTerm).join(', ')})`;
+    case 'unary':
+      return `${term.fn}(${formatKernelExprTerm(term.arg)})`;
+    case 'call':
+      return `${term.fn}(${term.args.map(formatKernelExprTerm).join(', ')})`;
+  }
+}
+
+export function validateKernelExprSyntax(expr: string): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+  const trimmed = expr.trim();
+  if (!trimmed) return { ok: false, error: 'Expression cannot be empty.' };
+  try {
+    parseKernelExpr(trimmed);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Invalid expression syntax.' };
+  }
+}
+
+interface ParsedTemplateSegment {
+  readonly kind: 'literal' | 'expr';
+  readonly value: string;
+}
+
+function scanTemplateSegments(template: string):
+  | { readonly ok: true; readonly segments: readonly ParsedTemplateSegment[] }
+  | { readonly ok: false; readonly error: string; readonly invalidTokens: readonly string[] } {
+  const segments: ParsedTemplateSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < template.length) {
+    const openIdx = template.indexOf('{{', cursor);
+    if (openIdx === -1) {
+      if (cursor < template.length) {
+        segments.push({ kind: 'literal', value: template.slice(cursor) });
+      }
+      break;
+    }
+
+    if (openIdx > cursor) {
+      segments.push({ kind: 'literal', value: template.slice(cursor, openIdx) });
+    }
+
+    // Scan forward for matching `}}`, ignoring `}}` inside single- or double-quoted strings.
+    let i = openIdx + 2;
+    let quote: '"' | "'" | null = null;
+    let closeIdx = -1;
+    while (i < template.length) {
+      const ch = template[i]!;
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '}' && template[i + 1] === '}') {
+        closeIdx = i;
+        break;
+      }
+      i += 1;
+    }
+
+    if (closeIdx === -1) {
+      const unclosed = template.slice(openIdx);
+      return {
+        ok: false,
+        error: 'Unclosed {{ expression. Add closing }} or switch to Literal mode.',
+        invalidTokens: [unclosed],
+      };
+    }
+
+    const inner = template.slice(openIdx + 2, closeIdx).trim();
+    if (!inner) {
+      return {
+        ok: false,
+        error: 'Empty {{ }} expression. Choose a field or switch to Literal mode.',
+        invalidTokens: [''],
+      };
+    }
+
+    segments.push({ kind: 'expr', value: inner });
+    cursor = closeIdx + 2;
+  }
+
+  return { ok: true, segments };
+}
+
+/**
+ * Compiles a Studio template string containing optional `{{ ... }}` placeholders
+ * into an executable flow value (`string` when purely literal, or `{ $expr }`
+ * validated with `parseKernelExpr`).
+ */
+export function compileTemplateToFlowValue(template: string): CompiledTemplateResult {
+  const scanned = scanTemplateSegments(template);
+  if (!scanned.ok) return scanned;
+
+  const exprSegments = scanned.segments.filter(seg => seg.kind === 'expr');
+  if (exprSegments.length === 0) {
+    return { ok: true, value: template, isDynamic: false };
+  }
+
+  const invalidTokens: string[] = [];
+  let firstError: string | null = null;
+  for (const seg of exprSegments) {
+    try {
+      parseKernelExpr(seg.value);
+    } catch (err) {
+      invalidTokens.push(seg.value);
+      if (!firstError) {
+        firstError = err instanceof Error ? err.message : `Invalid expression "${seg.value}"`;
+      }
+    }
+  }
+  if (invalidTokens.length > 0) {
+    return {
+      ok: false,
+      error: firstError ?? 'Invalid expression inside {{ ... }}.',
+      invalidTokens,
+    };
+  }
+
+  if (scanned.segments.length === 1 && scanned.segments[0]!.kind === 'expr') {
+    const compiledExpr = scanned.segments[0]!.value;
+    return {
+      ok: true,
+      value: { $expr: compiledExpr },
+      compiledExpr,
+      isDynamic: true,
+    };
+  }
+
+  const concatArgs = scanned.segments
+    .filter(seg => seg.kind === 'expr' || seg.value.length > 0)
+    .map(seg => (seg.kind === 'literal' ? encodeKernelStringLiteral(seg.value) : seg.value));
+
+  const compiledExpr = `concat(${concatArgs.join(', ')})`;
+  try {
+    parseKernelExpr(compiledExpr);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Compiled template exceeds expression limits.',
+      invalidTokens: exprSegments.map(seg => seg.value),
+    };
+  }
+
+  return {
+    ok: true,
+    value: { $expr: compiledExpr },
+    compiledExpr,
+    isDynamic: true,
+  };
+}
+
+/**
+ * Decompiles a persisted flow value (`string` or `{ $expr: string }`) back into
+ * Studio template syntax (`{{ ... }}`) using `parseKernelExpr` AST inspection.
+ */
+export function decompileFlowValueToTemplate(value: unknown): DecompiledTemplateResult {
+  if (typeof value === 'string') {
+    return { template: value, lossless: true };
+  }
+  if (
+    !isPlainRecord(value) ||
+    Object.keys(value).length !== 1 ||
+    typeof value.$expr !== 'string'
+  ) {
+    return { template: '', lossless: value === undefined || value === null };
+  }
+
+  const rawExpr = value.$expr.trim();
+  if (!rawExpr) {
+    return { template: '', lossless: true, expr: '' };
+  }
+
+  let parsed;
+  try {
+    parsed = parseKernelExpr(rawExpr);
+  } catch {
+    return { template: `{{ ${rawExpr} }}`, lossless: false, expr: rawExpr };
+  }
+
+  if (parsed.root.kind === 'concat' && parsed.root.args.length >= 2) {
+    const hasDynamicArg = parsed.root.args.some(
+      arg => !(arg.kind === 'literal' && typeof arg.value === 'string'),
+    );
+    if (hasDynamicArg) {
+      let template = '';
+      let lossless = true;
+      for (const arg of parsed.root.args) {
+        if (arg.kind === 'literal' && typeof arg.value === 'string') {
+          if (arg.value.includes('{{')) {
+            lossless = false;
+          }
+          template += arg.value;
+        } else {
+          template += `{{ ${formatKernelExprTerm(arg)} }}`;
+        }
+      }
+      if (lossless) {
+        const roundTrip = compileTemplateToFlowValue(template);
+        if (!roundTrip.ok || !roundTrip.isDynamic) {
+          lossless = false;
+        }
+      }
+      return { template, lossless, expr: rawExpr, isConcatTemplate: true };
+    }
+  }
+
+  return {
+    template: `{{ ${rawExpr} }}`,
+    lossless: true,
+    expr: rawExpr,
+    isConcatTemplate: false,
+  };
+}
 
 const KNOWN_NODE_OUTPUT_FIELDS: Readonly<Record<string, readonly FieldSpec[]>> = {
   approval: [
@@ -765,7 +1043,7 @@ export function collectExpressionSuggestions(
       const rel = relPrefix ? `${relPrefix}.${key}` : key;
       const sample = meta.sampleRoot !== undefined ? readNestedValue(meta.sampleRoot, rel) : undefined;
       const preview = formatScalarPreview(sample);
-      const fieldType = typeof child.type === 'string' ? child.type : 'object';
+      const fieldType = resolveSchemaType(child);
       const detail = typeof child.description === 'string' && child.description.trim() ? child.description.trim() : undefined;
       add({
         path: fullPath,
@@ -884,10 +1162,12 @@ export function collectExpressionSuggestions(
   } else if (flow.trigger.type === 'schedule') {
     addFieldSpecs(
       [
-        { relPath: 'scheduled_at', type: 'string', detail: 'Scheduled run time' },
-        { relPath: 'run_at', type: 'string', detail: 'Actual execution time' },
-        { relPath: 'cron', type: 'string', detail: 'Cron schedule' },
-        { relPath: 'timezone', type: 'string', detail: 'Schedule timezone' },
+        { relPath: 'scheduledAt', type: 'string', detail: 'RFC3339 scheduled run timestamp' },
+        { relPath: 'executionId', type: 'string', detail: 'Unique scheduled execution ID' },
+        { relPath: 'event_id', type: 'string', detail: 'Scheduled event identifier' },
+        { relPath: 'scheduleId', type: 'string', detail: 'Schedule identifier' },
+        { relPath: 'flowId', type: 'string', detail: 'Flow identifier' },
+        { relPath: 'type', type: 'string', detail: 'Trigger type ("schedule")' },
       ],
       'trigger',
       { source: 'trigger', sourceLabel: triggerLabel, sampleRoot: pinnedTrigger, fromPinData: hasPinnedTrigger },
@@ -1010,7 +1290,7 @@ export function collectExpressionSuggestions(
     }
   }
 
-  const { upstreamSteps, enclosingLoops } = collectUpstreamScopeData(flow, nodeId);
+  const { upstreamSteps, enclosingLoops, nodeById } = collectUpstreamScopeData(flow, nodeId);
 
   if (isPlainRecord(flow.vars)) {
     for (const [key, value] of Object.entries(flow.vars)) {
@@ -1067,19 +1347,16 @@ export function collectExpressionSuggestions(
     }
 
     if (typeof step.tool === 'string' && step.tool.trim()) {
-      const knownFields = KNOWN_TOOL_OUTPUT_FIELDS[normalizeToolKey(step.tool)];
-      if (knownFields) {
-        addFieldSpecs(knownFields, prefix, {
-          source: 'step',
-          sourceLabel: stepLabel,
-          sampleRoot: pinnedOutput,
-          fromPinData: hasPin,
-          stepId: step.id,
-        });
-      }
       const liveTool = options?.connectTools?.find(tool => tool.name === step.tool);
-      if (liveTool && isPlainRecord(liveTool.outputSchema)) {
-        walkJsonSchema(liveTool.outputSchema, prefix, {
+      const catalogTool = getTop25ToolByName(step.tool);
+      const toolOutputSchema =
+        liveTool && isPlainRecord(liveTool.outputSchema)
+          ? liveTool.outputSchema
+          : catalogTool && isPlainRecord(catalogTool.outputSchema)
+            ? catalogTool.outputSchema
+            : undefined;
+      if (toolOutputSchema) {
+        walkJsonSchema(toolOutputSchema, prefix, {
           source: 'step',
           sourceLabel: stepLabel,
           sampleRoot: pinnedOutput,
@@ -1164,12 +1441,21 @@ export function collectExpressionSuggestions(
       }
     }
 
-    if (items.length === 0 && exprRef && /line_items$/i.test(exprRef)) {
-      addFieldSpecs(SHOPIFY_LINE_ITEM_FIELDS, 'loop.item', {
-        source: 'loop',
-        sourceLabel: loopLabel,
-        fromPinData: false,
-      });
+    if (items.length === 0) {
+      const arrayItemSchema = findArrayItemSchemaForExpr(exprRef, nodeById, options?.connectTools);
+      if (arrayItemSchema) {
+        walkJsonSchema(arrayItemSchema, 'loop.item', {
+          source: 'loop',
+          sourceLabel: loopLabel,
+          fromPinData: false,
+        });
+      } else if (exprRef && /line_items$/i.test(exprRef)) {
+        addFieldSpecs(SHOPIFY_LINE_ITEM_FIELDS, 'loop.item', {
+          source: 'loop',
+          sourceLabel: loopLabel,
+          fromPinData: false,
+        });
+      }
     }
   }
 
@@ -1206,37 +1492,68 @@ export function findActiveExpressionToken(
   text: string,
   cursorPos: number,
   mode: ExpressionInputMode,
+  options?: { readonly manual?: boolean; readonly manualAnchor?: number | null },
 ): ExpressionTokenRange | null {
+  if (mode === 'literal') return null;
   const cursor = Math.max(0, Math.min(cursorPos, text.length));
 
   if (mode === 'template') {
     const beforeCursor = text.slice(0, cursor);
     const braceStart = beforeCursor.lastIndexOf('{{');
-    if (braceStart === -1) return null;
-    const closeBeforeCursor = beforeCursor.indexOf('}}', braceStart + 2);
-    if (closeBeforeCursor !== -1) return null;
+    const closeBeforeCursor = braceStart !== -1 ? beforeCursor.indexOf('}}', braceStart + 2) : -1;
+    if (braceStart !== -1 && closeBeforeCursor === -1) {
+      let start = cursor;
+      while (start > braceStart + 2 && TOKEN_CHAR_RE.test(text[start - 1]!)) {
+        start -= 1;
+      }
+      let end = cursor;
+      if (start < cursor) {
+        while (end < text.length && TOKEN_CHAR_RE.test(text[end]!)) {
+          end += 1;
+        }
+      }
 
-    let start = cursor;
-    while (start > braceStart + 2 && TOKEN_CHAR_RE.test(text[start - 1]!)) {
-      start -= 1;
+      const nextOpen = text.indexOf('{{', end);
+      const nextClose = text.indexOf('}}', end);
+      const hasClosingBraces = nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen);
+
+      return {
+        start,
+        end,
+        query: text.slice(start, cursor),
+        insideBraces: true,
+        hasClosingBraces,
+        braceStart,
+      };
     }
-    let end = cursor;
-    while (end < text.length && TOKEN_CHAR_RE.test(text[end]!)) {
-      end += 1;
+
+    if (options?.manualAnchor !== undefined && options.manualAnchor !== null) {
+      const anchor = Math.max(0, Math.min(options.manualAnchor, text.length));
+      if (cursor >= anchor) {
+        const query = text.slice(anchor, cursor);
+        if (query === '' || /^[A-Za-z0-9_.-]+$/.test(query)) {
+          return {
+            start: anchor,
+            end: cursor,
+            query,
+            insideBraces: false,
+            hasClosingBraces: false,
+          };
+        }
+      }
     }
 
-    const nextOpen = text.indexOf('{{', end);
-    const nextClose = text.indexOf('}}', end);
-    const hasClosingBraces = nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen);
+    if (options?.manual) {
+      return {
+        start: cursor,
+        end: cursor,
+        query: '',
+        insideBraces: false,
+        hasClosingBraces: false,
+      };
+    }
 
-    return {
-      start,
-      end,
-      query: text.slice(start, cursor),
-      insideBraces: true,
-      hasClosingBraces,
-      braceStart,
-    };
+    return null;
   }
 
   let start = cursor;
@@ -1244,8 +1561,10 @@ export function findActiveExpressionToken(
     start -= 1;
   }
   let end = cursor;
-  while (end < text.length && TOKEN_CHAR_RE.test(text[end]!)) {
-    end += 1;
+  if (start < cursor) {
+    while (end < text.length && TOKEN_CHAR_RE.test(text[end]!)) {
+      end += 1;
+    }
   }
 
   return {
@@ -1262,7 +1581,7 @@ export function shouldAutoOpenExpressionToken(
   mode: ExpressionInputMode,
   suggestions: readonly ExpressionSuggestion[],
 ): boolean {
-  if (!token) return false;
+  if (!token || mode === 'literal') return false;
   if (mode === 'template') return token.insideBraces;
   const q = token.query.trim().toLowerCase();
   if (!q) return false;
@@ -1390,6 +1709,18 @@ export function applyExpressionSuggestion(
     };
   }
 
+  if (mode === 'template' && !tokenRange.insideBraces) {
+    const before = text.slice(0, start);
+    const after = text.slice(end);
+    const wrapped = `{{ ${insert} }}`;
+    const value = `${before}${wrapped}${after}`;
+    const insertedEnd = before.length + 3 + insert.length;
+    return {
+      value,
+      cursor: isFnCall ? insertedEnd - 1 : before.length + wrapped.length,
+    };
+  }
+
   const before = text.slice(0, start);
   const after = text.slice(end);
   const value = `${before}${insert}${after}`;
@@ -1400,15 +1731,58 @@ export function applyExpressionSuggestion(
   };
 }
 
+function appendJsProperty(base: string, key: string, optional: boolean): string {
+  const isIdent = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
+  if (optional) {
+    return isIdent ? `${base}?.${key}` : `${base}?.[${JSON.stringify(key)}]`;
+  }
+  return isIdent ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+}
+
 function safeJsPropertyChain(base: string, relPath: string): string {
   const parts = relPath.split('.').filter(Boolean);
   let out = base;
-  for (const part of parts) {
-    out += /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part) ? `.${part}` : `[${JSON.stringify(part)}]`;
+  for (let index = 0; index < parts.length; index += 1) {
+    out = appendJsProperty(out, parts[index]!, index > 0);
   }
   return out;
 }
 
+export function collectBindableCodeInputSources(
+  suggestions: readonly ExpressionSuggestion[],
+): BindableCodeInputSource[] {
+  const seen = new Set<string>();
+  const sources: BindableCodeInputSource[] = [];
+  const push = (entry: BindableCodeInputSource) => {
+    if (seen.has(entry.expr)) return;
+    seen.add(entry.expr);
+    sources.push(entry);
+  };
+
+  push({ expr: 'trigger', label: 'Trigger payload (trigger)', source: 'trigger' });
+  for (const item of suggestions) {
+    if (item.source === 'step' && item.stepId && item.path === `steps.${item.stepId}.output`) {
+      push({
+        expr: item.path,
+        label: `${item.sourceLabel} (${item.path})`,
+        source: 'step',
+      });
+    } else if (item.source === 'loop' && item.path === 'loop.item') {
+      push({
+        expr: 'loop.item',
+        label: `${item.sourceLabel} (loop.item)`,
+        source: 'loop',
+      });
+    }
+  }
+  return sources;
+}
+
+/**
+ * Generates JavaScript quick-insert chips rooted exclusively at `input` (the only
+ * data binding exposed in the Code node sandbox alongside `console`).
+ * Never emits undefined global identifiers like `steps.*`, `trigger.*`, `vars.*`, or `loop.*`.
+ */
 export function buildCodeContextChips(
   suggestions: readonly ExpressionSuggestion[],
   previewInput?: unknown,
@@ -1416,7 +1790,7 @@ export function buildCodeContextChips(
 ): CodeContextChip[] {
   const chips: CodeContextChip[] = [];
   const seen = new Set<string>();
-  const normalizedBinding = (inputExpr ?? 'trigger').trim();
+  const normalizedBinding = inputExpr === undefined ? 'trigger' : inputExpr.trim();
 
   const push = (chip: CodeContextChip) => {
     if (seen.has(chip.insertText)) return;
@@ -1428,7 +1802,7 @@ export function buildCodeContextChips(
     if (!isPlainRecord(value) || depth >= 4 || chips.length >= 24) return;
     for (const [key, child] of Object.entries(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      const insertText = safeJsPropertyChain(prefix, key);
+      const insertText = appendJsProperty(prefix, key, depth > 0);
       const preview = formatScalarPreview(child);
       push({
         id: `preview:${insertText}`,
@@ -1436,7 +1810,7 @@ export function buildCodeContextChips(
         insertText,
         source: 'input',
         ...(preview !== undefined ? { preview } : {}),
-        detail: `From preview input (${valueTypeOf(child)})`,
+        detail: `From bound input (${valueTypeOf(child)})`,
       });
       if (isPlainRecord(child)) {
         walkPreview(child, insertText, depth + 1);
@@ -1448,28 +1822,42 @@ export function buildCodeContextChips(
     walkPreview(previewInput, 'input');
   }
 
-  for (const suggestion of suggestions) {
-    if (suggestion.source === 'fn') continue;
-    let insertText = suggestion.path;
-    let label = suggestion.path;
-
-    if (normalizedBinding === 'trigger' && suggestion.path.startsWith('trigger.')) {
-      const rel = suggestion.path.slice('trigger.'.length);
-      insertText = safeJsPropertyChain('input', rel);
-      label = insertText;
-    } else if (normalizedBinding && suggestion.path.startsWith(`${normalizedBinding}.`)) {
+  if (normalizedBinding) {
+    for (const suggestion of suggestions) {
+      if (suggestion.source === 'fn') continue;
+      if (suggestion.path === normalizedBinding) {
+        push({
+          id: `ctx:${suggestion.path}`,
+          label: 'input',
+          insertText: 'input',
+          source: 'input',
+          ...(suggestion.preview !== undefined ? { preview: suggestion.preview } : {}),
+          detail: `${suggestion.sourceLabel} · bound to ${suggestion.path}`,
+        });
+        continue;
+      }
+      if (!suggestion.path.startsWith(`${normalizedBinding}.`)) continue;
       const rel = suggestion.path.slice(normalizedBinding.length + 1);
-      insertText = safeJsPropertyChain('input', rel);
-      label = insertText;
+      if (!rel) continue;
+      const insertText = safeJsPropertyChain('input', rel);
+      push({
+        id: `ctx:${suggestion.path}`,
+        label: insertText,
+        insertText,
+        source: 'input',
+        ...(suggestion.preview !== undefined ? { preview: suggestion.preview } : {}),
+        detail: `${suggestion.sourceLabel} · ${suggestion.path}`,
+      });
     }
+  }
 
+  if (chips.length === 0 && (previewInput !== undefined || normalizedBinding)) {
     push({
-      id: `ctx:${suggestion.path}`,
-      label,
-      insertText,
-      source: suggestion.source,
-      ...(suggestion.preview !== undefined ? { preview: suggestion.preview } : {}),
-      detail: `${suggestion.sourceLabel} · ${suggestion.path}`,
+      id: 'input:root',
+      label: 'input',
+      insertText: 'input',
+      source: 'input',
+      detail: normalizedBinding ? `Bound to ${normalizedBinding}` : 'Code node input',
     });
   }
 

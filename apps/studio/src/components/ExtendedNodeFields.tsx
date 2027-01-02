@@ -10,6 +10,8 @@ import type { ConnectedAccount } from '../lib/wave5c-api';
 import type { BrowserWasmKernel } from '../lib/wasm-preview';
 import { EditorSelect } from './EditorSelect';
 import { ExpressionEditor } from './ExpressionEditor';
+import { TemplateExpressionField } from './ExpressionInput';
+import type { ExpressionSuggestion } from '../lib/expression-autocomplete';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -1025,6 +1027,7 @@ interface CoreNodeFieldsProps {
   connectProfileSlug?: string;
   connectTools?: readonly PinnedConnectToolDescriptor[];
   connectedAccounts?: readonly ConnectedAccount[] | null;
+  autocompleteSuggestions?: readonly ExpressionSuggestion[];
   onChange: (next: StudioNode) => void;
   exprCtx: ExprContextProps;
 }
@@ -1916,6 +1919,7 @@ function AgentNodeFields({
   connectProfileSlug,
   connectTools = [],
   connectedAccounts,
+  autocompleteSuggestions = [],
   onChange,
 }: CoreNodeFieldsProps) {
   const isLoop = node.type === 'agent_loop';
@@ -1959,18 +1963,20 @@ function AgentNodeFields({
 
   return (
     <section className="studio-inspector-section" aria-label="Agent settings">
-      <label className="studio-field">
-        <span className="studio-field-label">Instructions</span>
-        <textarea
-          aria-label="Agent instructions"
-          className="studio-textarea"
-          rows={4}
-          disabled={disabled}
-          placeholder="Summarize the incoming event and choose the right read-only lookup."
-          value={typeof node.instructions === 'string' ? node.instructions : ''}
-          onChange={event => updateNodeField(node, 'instructions', event.target.value, onChange)}
-        />
-      </label>
+      <TemplateExpressionField
+        fieldKey={`${node.id}:instructions`}
+        label="Instructions"
+        ariaLabel="Agent instructions"
+        value={node.instructions}
+        suggestions={autocompleteSuggestions}
+        multiline
+        rows={4}
+        disabled={disabled}
+        placeholder="Summarize the incoming event and choose the right read-only lookup."
+        exprPlaceholder='concat("Triage order ", trigger.order_number)'
+        dataAttribute="llm-instructions"
+        onChange={nextVal => updateNodeField(node, 'instructions', nextVal, onChange)}
+      />
 
       <div className="studio-field">
         <span className="studio-field-label">Allowed tools ({allowedTools.length})</span>
@@ -2199,8 +2205,8 @@ const LLM_MAX_TIMEOUT_MS = 120_000;
 interface LlmNodeValues {
   readonly provider: string;
   readonly model: string;
-  readonly system: string;
-  readonly instructions: string;
+  readonly system: unknown;
+  readonly instructions: unknown;
   readonly credentialRef: string;
   readonly endpointUrl: string;
   readonly maxTokens: number | undefined;
@@ -2208,6 +2214,12 @@ interface LlmNodeValues {
   readonly maxCostUsd: number | undefined;
   readonly timeoutMs: number | undefined;
   readonly outputSchema: unknown;
+}
+
+function readExprOrString(value: unknown): string | { readonly $expr: string } | undefined {
+  if (typeof value === 'string') return value;
+  const expr = exprOf(value);
+  return expr !== undefined ? { $expr: expr } : undefined;
 }
 
 function readLlmNodeValues(node: StudioNode): LlmNodeValues {
@@ -2225,16 +2237,15 @@ function readLlmNodeValues(node: StudioNode): LlmNodeValues {
         ? nested.model
         : '';
   const system =
-    typeof node.system === 'string'
-      ? node.system
-      : typeof node.systemPrompt === 'string'
-        ? node.systemPrompt
-        : typeof nested?.system === 'string'
-          ? nested.system
-          : typeof nested?.systemPrompt === 'string'
-            ? nested.systemPrompt
-            : '';
-  const instructions = typeof node.instructions === 'string' ? node.instructions : '';
+    readExprOrString(node.system) ??
+    readExprOrString(node.systemPrompt) ??
+    readExprOrString(nested?.system) ??
+    readExprOrString(nested?.systemPrompt) ??
+    '';
+  const instructions =
+    readExprOrString(node.instructions) ??
+    readExprOrString(nested?.instructions) ??
+    '';
   const credentialRef =
     typeof node.credentialRef === 'string'
       ? node.credentialRef
@@ -2295,6 +2306,7 @@ function LlmNodeFields({
   disabled,
   connectProfileSlug,
   connectedAccounts,
+  autocompleteSuggestions = [],
   onChange,
   exprCtx,
 }: CoreNodeFieldsProps) {
@@ -2354,8 +2366,8 @@ function LlmNodeFields({
     patch: Partial<{
       provider: string;
       model: string;
-      system: string | undefined;
-      instructions: string | undefined;
+      system: unknown;
+      instructions: unknown;
       input: unknown;
       maxTokens: number | undefined;
       temperature: number | undefined;
@@ -2492,31 +2504,35 @@ function LlmNodeFields({
         />
       )}
 
-      <label className="studio-field">
-        <span className="studio-field-label">System prompt</span>
-        <textarea
-          aria-label="System prompt"
-          className="studio-textarea"
-          rows={3}
-          disabled={disabled}
-          placeholder="Optional system guidance for role, tone, or rules."
-          value={values.system}
-          onChange={event => commitLlmPatch({ system: event.target.value })}
-        />
-      </label>
+      <TemplateExpressionField
+        fieldKey={`${node.id}:system`}
+        label="System prompt"
+        ariaLabel="System prompt"
+        value={values.system}
+        suggestions={autocompleteSuggestions}
+        multiline
+        rows={3}
+        disabled={disabled}
+        placeholder="Optional system guidance for role, tone, or rules."
+        exprPlaceholder='concat("Respond for tenant ", vars.tenant)'
+        dataAttribute="llm-system"
+        onChange={nextSystem => commitLlmPatch({ system: nextSystem })}
+      />
 
-      <label className="studio-field">
-        <span className="studio-field-label">Instructions</span>
-        <textarea
-          aria-label="LLM instructions"
-          className="studio-textarea"
-          rows={4}
-          disabled={disabled}
-          placeholder="Summarize the incoming event and return structured JSON."
-          value={values.instructions}
-          onChange={event => commitLlmPatch({ instructions: event.target.value })}
-        />
-      </label>
+      <TemplateExpressionField
+        fieldKey={`${node.id}:instructions`}
+        label="Instructions"
+        ariaLabel="LLM instructions"
+        value={values.instructions}
+        suggestions={autocompleteSuggestions}
+        multiline
+        rows={4}
+        disabled={disabled}
+        placeholder="Summarize order {{ trigger.order_number }} for {{ trigger.customer.email }}"
+        exprPlaceholder='concat("Summarize order ", trigger.order_number)'
+        dataAttribute="llm-instructions"
+        onChange={nextInstructions => commitLlmPatch({ instructions: nextInstructions })}
+      />
 
       <BodyEditor
         label="Input"

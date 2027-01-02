@@ -144,27 +144,18 @@ export const TEMPLATE_READINESS_ORDER: Readonly<Record<TemplateReadinessState, n
 };
 
 /**
- * Exact set of 12 provider slugs that ship built-in executable handlers in the
- * standalone `commerce-mcp` sidecar. Catalog-only providers outside this set
- * (e.g. `postmark`, `twilio`, `mailchimp`, `salesforce`, `netsuite`, `linear`,
- * `jira`, `notion`, `airtable`, `intercom`, `sendgrid`, `quickbooks`, `xero`)
- * require a paired Connect or external MCP service — credentials alone cannot
- * execute them in the standalone sidecar.
+ * Exact set of 25 provider slugs that ship built-in executable handlers in the
+ * standalone `commerce-mcp` sidecar (derived directly from `exportTop25ConnectTools()`,
+ * covering all 88 tools across the Top-25 connector pack). Estate or custom external
+ * tools outside this set require a paired Connect or external MCP service.
  */
-export const BUILT_IN_EXECUTABLE_PROVIDERS: ReadonlySet<string> = new Set([
-  'shopify',
-  'hubspot',
-  'zendesk',
-  'stripe',
-  'gorgias',
-  'klaviyo',
-  'slack',
-  'resend',
-  'google_sheets',
-  'shipstation',
-  'recharge',
-  'loop_returns',
-]);
+export const BUILT_IN_EXECUTABLE_PROVIDERS: ReadonlySet<string> = new Set(
+  exportTop25ConnectTools().map(tool =>
+    typeof tool.connectorSlug === 'string' && tool.connectorSlug.trim()
+      ? tool.connectorSlug.trim().toLowerCase()
+      : connectorSlugForTool(tool.name),
+  ),
+);
 
 function partitionTop25CatalogTools(): {
   readonly executable: ReadonlySet<string>;
@@ -188,10 +179,10 @@ function partitionTop25CatalogTools(): {
 
 const TOP25_TOOL_PARTITIONS = partitionTop25CatalogTools();
 
-/** Built-in executable tool names across the 12 standalone `commerce-mcp` providers. */
+/** Built-in executable tool names across all 25 standalone `commerce-mcp` providers (88 tools). */
 export const STANDALONE_EXECUTABLE_TOOL_NAMES: ReadonlySet<string> = TOP25_TOOL_PARTITIONS.executable;
 
-/** Catalog-only tool names from `TOP25_CONNECTOR_PACK` with no built-in standalone handler. */
+/** Catalog-only tool names from `TOP25_CONNECTOR_PACK` with no built-in standalone handler (0). */
 export const CATALOG_ONLY_TOOL_NAMES: ReadonlySet<string> = TOP25_TOOL_PARTITIONS.catalogOnly;
 
 export type ConnectToolsDiscoveryInput = Partial<StudioConnectToolsDiscovery> & {
@@ -498,15 +489,15 @@ function findMissingConnectedAccounts(
  * - `connected` ("Connected"): live discovery returned every required tool (non-demo).
  * - `demo` ("Demo mode"): sidecar running in simulated demo mode (`demoMode === true`
  *   or `runtimeMode === 'demo'`) returned the tools — NEVER reported as `connected`.
- * - `configuration_required` ("Configuration required"): tools belong to the 12
- *   built-in executable standalone `commerce-mcp` providers, but live discovery
- *   returned zero tools, failed, or credentials/scopes are not yet configured.
- * - `unsupported` ("Requires paired Connect / external service"): catalog-only
- *   tools outside the 12 built-in executable providers (e.g. `postmark_send_email`)
- *   or estate tools with no built-in standalone handler installed.
+ * - `configuration_required` ("Configuration required"): tools belong to the 25
+ *   built-in executable standalone `commerce-mcp` providers (88 tools), but live
+ *   discovery returned zero tools, failed, or credentials/scopes are not yet configured.
+ * - `unsupported` ("Requires paired Connect / external service"): estate or custom
+ *   external tools outside the 25 built-in executable providers with no built-in
+ *   standalone handler installed.
  *
  * An unconfigured/unverified curated catalog fallback NEVER reports `connected`,
- * and catalog-only tools with no standalone handler NEVER report `configuration_required`.
+ * and tools with no standalone handler NEVER report `configuration_required`.
  */
 export function classifyProviderCapability(
   options: ClassifyProviderCapabilityOptions = {},
@@ -612,10 +603,14 @@ export function classifyProviderCapability(
       };
     }
     if (executableTools.size > 0) {
+      const catalogOnlySuffix =
+        catalogOnlyTools.size > 0
+          ? ` (${catalogOnlyTools.size} additional catalog-only tools require paired Connect)`
+          : '';
       return {
         state: 'configuration_required',
         label: PROVIDER_CAPABILITY_LABELS.configuration_required,
-        reason: `Bundled standalone sidecar includes ${executableTools.size} built-in executable tools (${catalogOnlyTools.size} additional catalog-only tools require paired Connect), but no live provider tools are connected yet.`,
+        reason: `Bundled standalone sidecar includes ${executableTools.size} built-in executable tools across ${BUILT_IN_EXECUTABLE_PROVIDERS.size} providers${catalogOnlySuffix}, but no live provider tools are connected yet.`,
         ...counts,
         liveToolCount: 0,
         missingLiveTools: [],
